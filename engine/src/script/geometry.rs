@@ -1699,7 +1699,7 @@ fn px(value: f32) -> String {
     format!("{}px", css_number(f64::from(value)))
 }
 
-fn color_text(color: crate::Color) -> String {
+pub(super) fn color_text(color: crate::Color) -> String {
     if color.alpha == 255 {
         format!("rgb({}, {}, {})", color.red, color.green, color.blue)
     } else {

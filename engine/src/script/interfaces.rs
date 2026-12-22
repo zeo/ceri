@@ -737,6 +737,7 @@ static INTERFACES: &[Interface] = &[
             ("queryCommandSupported", Method(1)),
             ("queryCommandEnabled", Method(1)),
             ("queryCommandState", Method(1)),
+            ("queryCommandIndeterm", Method(1)),
             ("queryCommandValue", Method(1)),
             ("activeViewTransition", ReadOnly),
             ("currentScript", ReadOnly),
@@ -4734,9 +4735,16 @@ impl ScriptRuntime {
             }
             ("queryCommandState", Access::Call) => {
                 let command = self.coerce_string(first.clone())?.to_ascii_lowercase();
-                Value::Bool(self.format_state(&command))
+                Value::Bool(self.command_state(&command)?)
             }
-            ("queryCommandValue", Access::Call) => Value::String("".into()),
+            ("queryCommandIndeterm", Access::Call) => {
+                let command = self.coerce_string(first.clone())?.to_ascii_lowercase();
+                Value::Bool(self.command_is_mixed(&command)?)
+            }
+            ("queryCommandValue", Access::Call) => {
+                let command = self.coerce_string(first.clone())?.to_ascii_lowercase();
+                Value::String(self.command_value(&command)?.into())
+            }
             ("activeViewTransition", Access::Get) => self.active_view_transition(),
             ("currentScript", Access::Get) if on_document => self.current_script_value(),
             ("attributeStyleMap", Access::Get) => self.style_property_map(node, false),

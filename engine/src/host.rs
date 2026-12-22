@@ -5576,6 +5576,367 @@ mod tests {
     }
 
     #[test]
+    fn an_editing_host_changes_its_lines_and_looks_as_commands_ask() {
+        const HELPERS: &str = r#"<script>const exec=(...a)=>document.execCommand(...a);const state=c=>document.queryCommandState(c);const value=c=>document.queryCommandValue(c);const X=(...a)=>{log(exec(...a));D()};const Q=()=>log(['bold','underline'].map(n=>+state(n)+'/'+(+document.queryCommandIndeterm(n))+'/'+value(n)).join('|'));const E=(...a)=>{h.focus();getSelection().setBaseAndExtent(...a)};const t=s=>[...document.querySelectorAll('#h *')].flatMap(e=>[...e.childNodes]).concat([...h.childNodes]).find(n=>n.data==s)</script>"#;
+        for (html, steps, expected) in [
+            (
+                "<p>ab</p><p>cd</p><p>ef</p>",
+                r#"js E(h.firstChild.firstChild,1,h.lastChild.firstChild,1); js X("insertUnorderedList"); js log(state("insertUnorderedList")+"|"+value("insertUnorderedList")); js X("insertUnorderedList"); js log(state("insertUnorderedList")+"|"+value("insertUnorderedList"))"#,
+                r#"i.insertUnorderedList.null true <p><ul><li>ab</li><li>cd</li><li>ef</li></ul></p> @"ab":1-"ef":1 true|true i.insertUnorderedList.null true <p>ab<br>cd<br>ef</p> @"ab":1-"ef":1 false|false"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p><p>ef</p>",
+                r#"js E(h.firstChild.firstChild,1,h.lastChild.firstChild,1); js X("indent"); js log(state("indent")+"|"+value("indent")); js X("indent"); js log(state("indent")+"|"+value("indent"))"#,
+                r#"i.formatIndent.null true <blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;"><p>ab</p><p>cd</p><p>ef</p></blockquote> @"ab":1-"ef":1 false| i.formatIndent.null true <blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;"><blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;"><p>ab</p><p>cd</p><p>ef</p></blockquote></blockquote> @"ab":1-"ef":1 false|"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p><p>ef</p>",
+                r#"js E(h.firstChild.firstChild,1,h.lastChild.firstChild,1); js X("outdent"); js log(state("outdent")+"|"+value("outdent")); js X("outdent"); js log(state("outdent")+"|"+value("outdent"))"#,
+                r#"i.formatOutdent.null true <p>ab</p><p>cd</p><p>ef</p> @"ab":1-"ef":1 false| i.formatOutdent.null true <p>ab</p><p>cd</p><p>ef</p> @"ab":1-"ef":1 false|"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p><p>ef</p>",
+                r#"js E(h.firstChild.firstChild,1,h.lastChild.firstChild,1); js X("justifyCenter"); js log(state("justifyCenter")+"|"+value("justifyCenter")); js X("justifyCenter"); js log(state("justifyCenter")+"|"+value("justifyCenter"))"#,
+                r#"i.formatJustifyCenter.null true <p style="text-align: center;">ab</p><p style="text-align: center;">cd</p><p style="text-align: center;">ef</p> @"ab":1-"ef":1 true|center i.formatJustifyCenter.null true <p style="text-align: center;">ab</p><p style="text-align: center;">cd</p><p style="text-align: center;">ef</p> @"ab":1-"ef":1 true|center"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p><p>ef</p>",
+                r#"js E(h.firstChild.firstChild,1,h.lastChild.firstChild,1); js X("justifyFull"); js log(state("justifyFull")+"|"+value("justifyFull")); js X("justifyFull"); js log(state("justifyFull")+"|"+value("justifyFull"))"#,
+                r#"i.formatJustifyFull.null true <p style="text-align: justify;">ab</p><p style="text-align: justify;">cd</p><p style="text-align: justify;">ef</p> @"ab":1-"ef":1 true|justify i.formatJustifyFull.null true <p style="text-align: justify;">ab</p><p style="text-align: justify;">cd</p><p style="text-align: justify;">ef</p> @"ab":1-"ef":1 true|justify"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p><p>ef</p>",
+                r#"js A(h.children[1].firstChild,1); js X("insertUnorderedList"); js A(h.lastChild.firstChild,1); js X("insertUnorderedList"); js X("insertOrderedList")"#,
+                r#"i.insertUnorderedList.null true <p>ab</p><p><ul><li>cd</li></ul></p><p>ef</p> @"cd":0 i.insertUnorderedList.null true <p>ab</p><p><ul><li>cd</li><li>ef</li></ul></p> @"ef":0 i.insertOrderedList.null true <p>ab</p><p><ul><li>cd</li></ul><ol><li>ef</li></ol></p> @"ef":0"#,
+            ),
+            (
+                "<ul><li>ab</li><li>cd</li><li>ef</li></ul>",
+                r#"js A(document.querySelectorAll("li")[1].firstChild,1); js X("indent"); js X("outdent"); js X("outdent")"#,
+                r#"i.formatIndent.null true <ul><li>ab</li><ul><li>cd</li></ul><li>ef</li></ul> @"cd":1 i.formatOutdent.null true <ul><li>ab</li><li>cd</li><li>ef</li></ul> @"cd":1 i.formatOutdent.null true <ul><li>ab</li></ul>cd<br><ul><li>ef</li></ul> @"cd":1"#,
+            ),
+            (
+                "",
+                r#"js A(h,0); js X("insertUnorderedList"); type a; js D()"#,
+                r#"i.insertUnorderedList.null true <ul><li><br></li></ul> @li:0 b.insertText.ali:0-li:0 i.insertText.a <ul><li>a</li></ul> @"a":1"#,
+            ),
+            (
+                "ab<br>cd",
+                r#"js h.focus(); js getSelection().selectAllChildren(h); js X("insertUnorderedList")"#,
+                "i.insertUnorderedList.null true <ul><li>ab</li><li>cd</li></ul> @li:0-li:1",
+            ),
+            (
+                "<p>ab</p><p>cd</p><p>ef</p>",
+                r#"js E(h.firstChild.firstChild,1,h.lastChild.firstChild,1); js X("formatBlock",0,"h1"); js log(value("formatBlock")); js X("formatBlock",0,"<h2>"); js X("formatBlock",0,"blockquote"); js X("formatBlock",0,"p"); js log(exec("formatBlock",0,"span")); js X("formatBlock",0,"div")"#,
+                r#"i..null true <h1>ab<br>cd<br>ef</h1> @"ab":1-"ef":1 h1 i..null true <h2>ab<br>cd<br>ef</h2> @"ab":1-"ef":1 i..null true <blockquote>ab<br>cd<br>ef</blockquote> @"ab":1-"ef":1 i..null true <p>ab<br>cd<br>ef</p> @"ab":1-"ef":1 false i..null true <div>ab<br>cd<br>ef</div> @"ab":1-"ef":1"#,
+            ),
+            (
+                "<ul><li>ab</li></ul>",
+                r#"js A(document.querySelector("li").firstChild,1); js X("formatBlock",0,"h1")"#,
+                r#"i..null true <ul><li><h1>ab</h1></li></ul> @"ab":1"#,
+            ),
+            (
+                "<p>abcd</p>",
+                r#"js A(h.firstChild.firstChild,2); js X("insertHorizontalRule")"#,
+                "i..null true <p>ab</p><hr><p>cd</p> @h:2",
+            ),
+            (
+                "",
+                r#"js log(value("defaultParagraphSeparator")); js log(exec("defaultParagraphSeparator",0,"p")); js log(value("defaultParagraphSeparator")); js log(exec("defaultParagraphSeparator",0,"br")); js A(h,0); type a; key Enter; type b; js D()"#,
+                r#"div true p true b.insertText.ah:0-h:0 i.insertText.a b.insertParagraph.null"a":1-"a":1 i.insertParagraph.null b.insertText.bp:0-p:0 i.insertText.b a<p>b</p> @"b":1"#,
+            ),
+            (
+                "abcd",
+                r#"js E(h.firstChild,1,h.firstChild,3); js log(state("styleWithCSS")); js log(exec("styleWithCSS",0,"true")); js log(state("styleWithCSS")); js X("bold"); js X("italic"); js X("underline"); js X("bold")"#,
+                r#"false true true i.formatBold.null true a<span style="font-weight: bold;">bc</span>d @"bc":0-"bc":2 i.formatItalic.null true a<span style="font-weight: bold; font-style: italic;">bc</span>d @"bc":0-"bc":2 i.formatUnderline.null true a<span style="font-weight: bold; font-style: italic; text-decoration-line: underline;">bc</span>d @"bc":0-"bc":2 i.formatBold.null true a<span style="font-style: italic; text-decoration-line: underline;">bc</span>d @"bc":0-"bc":2"#,
+            ),
+            (
+                "abcd",
+                r##"js E(h.firstChild,1,h.firstChild,3); js log(value("foreColor")+"|"+state("foreColor")); js X("foreColor",0,"red"); js log(value("foreColor")+"|"+state("foreColor")); js X("foreColor",0,"#00ff00"); js log(value("foreColor")+"|"+state("foreColor"))"##,
+                r##"rgb(0, 0, 0)|false i..null true a<font color="#ff0000">bc</font>d @"bc":0-"bc":2 rgb(255, 0, 0)|false i..null true a<font color="#00ff00">bc</font>d @"bc":0-"bc":2 rgb(0, 255, 0)|false"##,
+            ),
+            (
+                "abcd",
+                r#"js A(h.firstChild,2); js X("foreColor",0,"red"); type x; js D()"#,
+                r##"true abcd @"abcd":2 b.insertText.x"abcd":2-"abcd":2 i.insertText.x ab<font color="#ff0000">x</font>cd @"x":1"##,
+            ),
+            (
+                "abcd",
+                r#"js E(h.firstChild,1,h.firstChild,3); js log(exec("styleWithCSS",0,"true")); js X("foreColor",0,"red")"#,
+                r#"true i..null true a<span style="color: red;">bc</span>d @"bc":0-"bc":2"#,
+            ),
+            (
+                "abcd",
+                r#"js E(h.firstChild,1,h.firstChild,3); js log(value("backColor")+"|"+state("backColor")); js X("backColor",0,"red"); js log(value("backColor")+"|"+state("backColor")); js X("backColor",0,"blue"); js log(value("backColor")+"|"+state("backColor"))"#,
+                r#"rgba(0, 0, 0, 0)|false i..null true a<span style="background-color: red;">bc</span>d @"bc":0-"bc":2 rgb(255, 0, 0)|false i..null true a<span style="background-color: blue;">bc</span>d @"bc":0-"bc":2 rgb(0, 0, 255)|false"#,
+            ),
+            (
+                "abcd",
+                r#"js E(h.firstChild,1,h.firstChild,3); js log(value("fontName")+"|"+state("fontName")); js X("fontName",0,"Arial"); js log(value("fontName")+"|"+state("fontName")); js X("fontName",0,"Courier New"); js log(value("fontName")+"|"+state("fontName"))"#,
+                r#"monospace|false i..null true a<font face="Arial">bc</font>d @"bc":0-"bc":2 Arial|false i..null true a<font face="Courier New">bc</font>d @"bc":0-"bc":2 "Courier New"|false"#,
+            ),
+            (
+                "abcd",
+                r#"js E(h.firstChild,1,h.firstChild,3); js log(value("fontSize")+"|"+state("fontSize")); js X("fontSize",0,"5"); js log(value("fontSize")+"|"+state("fontSize")); js X("fontSize",0,"2"); js log(value("fontSize")+"|"+state("fontSize"))"#,
+                r#"4|false i..null true a<font size="5">bc</font>d @"bc":0-"bc":2 5|false i..null true a<font size="2">bc</font>d @"bc":0-"bc":2 2|false"#,
+            ),
+            (
+                "abcd",
+                r#"js E(h.firstChild,1,h.firstChild,3); js log(exec("styleWithCSS",0,"true")); js X("fontSize",0,"5")"#,
+                r#"true i..null true a<span style="font-size: x-large;">bc</span>d @"bc":0-"bc":2"#,
+            ),
+            (
+                "abcd",
+                r#"js E(h.firstChild,1,h.firstChild,3); js log(exec("foreColor",0,"nope")); js log(exec("foreColor",0,"")); js X("foreColor",0,"f00"); js X("fontSize",0,"20px"); js log(exec("fontSize",0,"x")); js X("fontSize",0,"+1")"#,
+                r##"i..null true i..null true i..null true a<font color="#ff0000">bc</font>d @"bc":0-"bc":2 i..null true a<font color="#ff0000" size="7">bc</font>d @"bc":0-"bc":2 false i..null true a<font color="#ff0000" size="4">bc</font>d @"bc":0-"bc":2"##,
+            ),
+            (
+                "<ul><li>ab</li><li>cd</li><li>ef</li></ul>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("formatBlock",0,"h1"); js X("formatBlock",0,"p")"#,
+                r#"i..null true <ul><li>ab</li><li><h1>cd</h1></li><li>ef</li></ul> @"cd":1 i..null true <ul><li>ab</li><li><p>cd</p></li><li>ef</li></ul> @"cd":1"#,
+            ),
+            (
+                "<div><p>ab</p>cd</div>",
+                r#"js E(t("ab"),1,t("ab"),1); js X("formatBlock",0,"h1")"#,
+                r#"i..null true <div><h1>ab</h1>cd</div> @"ab":1"#,
+            ),
+            (
+                "<blockquote><p>ab</p><p>cd</p></blockquote>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("formatBlock",0,"h1"); js X("formatBlock",0,"div")"#,
+                r#"i..null true <blockquote><p>ab</p><h1>cd</h1></blockquote> @"cd":1 i..null true <blockquote><p>ab</p><div>cd</div></blockquote> @"cd":1"#,
+            ),
+            (
+                "<p>a<b>bc</b>d</p><p>ef</p>",
+                r#"js E(t("bc"),1,t("bc"),1); js X("formatBlock",0,"h2")"#,
+                r#"i..null true <h2>a<b>bc</b>d</h2><p>ef</p> @"bc":1"#,
+            ),
+            (
+                r#"<p class=k style="color:red">ab</p>"#,
+                r#"js E(t("ab"),1,t("ab"),1); js X("formatBlock",0,"h2")"#,
+                r#"i..null true <h2 style="color:red">ab</h2> @"ab":1"#,
+            ),
+            (
+                "<p><br></p>",
+                r#"js A(h.firstChild,0); js X("formatBlock",0,"h1")"#,
+                "i..null true <h1><br></h1> @h1:0",
+            ),
+            (
+                "<h1>ab</h1><h1>cd</h1>",
+                r#"js E(t("ab"),1,t("cd"),1); js X("formatBlock",0,"p")"#,
+                r#"i..null true <p>ab<br>cd</p> @"ab":1-"cd":1"#,
+            ),
+            (
+                "ab<br>cd<br>ef",
+                r#"js E(t("cd"),1,t("cd"),1); js X("insertUnorderedList"); js X("insertUnorderedList")"#,
+                r#"i.insertUnorderedList.null true ab<br><ul><li>cd</li></ul>ef @"cd":0 i.insertUnorderedList.null true ab<br>cd<br>ef @"cd":0"#,
+            ),
+            (
+                "<p>ab</p><p><br></p>",
+                r#"js A(h.lastChild,0); js X("insertUnorderedList"); js X("insertUnorderedList")"#,
+                "i.insertUnorderedList.null true <p>ab</p><p><ul><li><br></li></ul></p> @li:0 i.insertUnorderedList.null true <p>ab</p><p><br></p> @p:0",
+            ),
+            (
+                "<ul><li>ab</li></ul><p>cd</p><ul><li>ef</li></ul>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("insertUnorderedList")"#,
+                r#"i.insertUnorderedList.null true <ul><li>ab</li><li>cd</li><li>ef</li></ul> @"cd":0"#,
+            ),
+            (
+                "<ul><li>ab</li><li>cd</li><li>ef</li></ul>",
+                r#"js E(t("ab"),1,t("ef"),1); js X("insertOrderedList")"#,
+                r#"i.insertOrderedList.null true <ol><li>ab</li><li>cd</li><li>ef</li></ol> @"ab":1-"ef":1"#,
+            ),
+            (
+                "<ul><li>ab</li><li>cd</li><li>ef</li></ul>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("insertOrderedList")"#,
+                r#"i.insertOrderedList.null true <ul><li>ab</li></ul><ol><li>cd</li></ol><ul><li>ef</li></ul> @"cd":1"#,
+            ),
+            (
+                "<p>ab</p><ul><li>cd</li></ul>",
+                r#"js E(t("ab"),1,t("cd"),1); js X("insertUnorderedList"); js X("insertUnorderedList")"#,
+                r#"i.insertUnorderedList.null true <ul><li>ab</li><li>cd</li></ul> @"ab":1-"cd":1 i.insertUnorderedList.null true ab<br>cd @"ab":1-"cd":1"#,
+            ),
+            (
+                "<ul><li>ab<ul><li>cd</li></ul></li><li>ef</li></ul>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("insertUnorderedList")"#,
+                r#"i.insertUnorderedList.null true <ul><li>ab</li><li>cd</li><li>ef</li></ul> @"cd":1"#,
+            ),
+            (
+                "<p>a<b>bc</b>d</p>",
+                r#"js E(t("bc"),1,t("bc"),1); js X("insertUnorderedList"); js X("insertUnorderedList")"#,
+                r#"i.insertUnorderedList.null true <p><ul><li>a<b>bc</b>d</li></ul></p> @"a":0 i.insertUnorderedList.null true <p>a<b>bc</b>d</p> @"a":0"#,
+            ),
+            (
+                "<ul><li>ab</li><li>cd</li><li>ef</li></ul>",
+                r#"js E(t("ab"),1,t("ab"),1); js X("insertUnorderedList")"#,
+                r#"i.insertUnorderedList.null true ab<br><ul><li>cd</li><li>ef</li></ul> @"ab":1"#,
+            ),
+            (
+                "<ul><li>ab</li><li>cd</li><li>ef</li></ul>",
+                r#"js E(t("ef"),1,t("ef"),1); js X("insertUnorderedList")"#,
+                r#"i.insertUnorderedList.null true <ul><li>ab</li><li>cd</li></ul>ef @"ef":1"#,
+            ),
+            (
+                "<ul><li>ab</li><li>cd</li><li>ef</li></ul>",
+                r#"js E(t("cd"),1,t("ef"),1); js X("indent"); js X("outdent")"#,
+                r#"i.formatIndent.null true <ul><li>ab</li><ul><li>cd</li><li>ef</li></ul></ul> @"cd":1-"ef":1 i.formatOutdent.null true <ul><li>ab</li><li>cd</li><li>ef</li></ul> @"cd":1-"ef":1"#,
+            ),
+            (
+                "<ul><li>ab</li><ul><li>cd</li></ul><li>ef</li></ul>",
+                r#"js E(t("ef"),1,t("ef"),1); js X("indent")"#,
+                r#"i.formatIndent.null true <ul><li>ab</li><ul><li>cd</li><li>ef</li></ul></ul> @"ef":1"#,
+            ),
+            (
+                "<ul><li>ab<ul><li>cd</li><li>gh</li></ul></li><li>ef</li></ul>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("outdent")"#,
+                r#"i.formatOutdent.null true <ul><li>ab</li><li>cd</li><ul><li>gh</li></ul><li>ef</li></ul> @"cd":1"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p><p>ef</p>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("indent"); js X("outdent")"#,
+                r#"i.formatIndent.null true <p>ab</p><blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;"><p>cd</p></blockquote><p>ef</p> @"cd":1 i.formatOutdent.null true <p>ab</p><p>cd</p><p>ef</p> @"cd":1"#,
+            ),
+            (
+                "<blockquote><p>ab</p><p>cd</p><p>ef</p></blockquote>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("outdent")"#,
+                r#"i.formatOutdent.null true <blockquote><p>ab</p></blockquote><p>cd</p><blockquote><p>ef</p></blockquote> @"cd":1"#,
+            ),
+            (
+                "<blockquote>ab</blockquote>",
+                r#"js E(t("ab"),1,t("ab"),1); js X("outdent")"#,
+                r#"i.formatOutdent.null true ab @"ab":1"#,
+            ),
+            (
+                "<blockquote>ab<br>cd<br>ef</blockquote>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("outdent")"#,
+                r#"i.formatOutdent.null true <blockquote>ab<br></blockquote>cd<br><blockquote>ef</blockquote> @"cd":1"#,
+            ),
+            (
+                "ab<br>cd<br>ef",
+                r#"js E(t("cd"),1,t("cd"),1); js X("indent"); js X("outdent")"#,
+                r#"i.formatIndent.null true ab<br><blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;">cd</blockquote>ef @"cd":1 i.formatOutdent.null true ab<br>cd<br>ef @"cd":1"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p><p>ef</p>",
+                r#"js E(t("ab"),1,t("ab"),1); js X("indent"); js E(t("cd"),1,t("cd"),1); js X("indent")"#,
+                r#"i.formatIndent.null true <blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;"><p>ab</p></blockquote><p>cd</p><p>ef</p> @"ab":1 i.formatIndent.null true <blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;"><p>ab</p></blockquote><blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;"><p>cd</p></blockquote><p>ef</p> @"cd":1"#,
+            ),
+            (
+                "<ul><li>ab</li><li>cd</li><li>ef</li></ul>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("justifyCenter")"#,
+                r#"i.formatJustifyCenter.null true <ul><li>ab</li><li style="text-align: center;">cd</li><li>ef</li></ul> @"cd":1"#,
+            ),
+            (
+                "<div><p>ab</p>cd</div>",
+                r#"js E(t("cd"),1,t("cd"),1); js X("justifyCenter")"#,
+                r#"i.formatJustifyCenter.null true <div><p>ab</p><div style="text-align: center;">cd</div></div> @"cd":1"#,
+            ),
+            (
+                r#"<p style="text-align:center">ab</p>"#,
+                r#"js E(t("ab"),1,t("ab"),1); js X("justifyLeft"); js X("justifyRight"); js X("justifyNone")"#,
+                r#"i.formatJustifyLeft.null true <p style="text-align: left;">ab</p> @"ab":1 i.formatJustifyRight.null true <p style="text-align: right;">ab</p> @"ab":1 i.formatJustifyLeft.null true <p style="text-align: left;">ab</p> @"ab":1"#,
+            ),
+            (
+                "ab<br>cd<br>ef",
+                r#"js E(t("cd"),1,t("cd"),1); js X("justifyCenter"); js X("justifyLeft")"#,
+                r#"i.formatJustifyCenter.null true ab<br><div style="text-align: center;">cd</div>ef @"cd":1 i.formatJustifyLeft.null true ab<br><div style="text-align: left;">cd</div>ef @"cd":1"#,
+            ),
+            (
+                r#"<div style="text-align:center"><p>ab</p></div>"#,
+                r#"js E(t("ab"),1,t("ab"),1); js X("justifyLeft"); js X("justifyCenter")"#,
+                r#"i.formatJustifyLeft.null true <div style="text-align:center"><p style="text-align: left;">ab</p></div> @"ab":1 i.formatJustifyCenter.null true <div style="text-align:center"><p style="text-align: center;">ab</p></div> @"ab":1"#,
+            ),
+            (
+                "ab",
+                r#"js E(t("ab"),1,t("ab"),1); js X("insertHorizontalRule")"#,
+                "i..null true a<hr>b @h:2",
+            ),
+            (
+                "ab",
+                r#"js E(t("ab"),2,t("ab"),2); js X("insertHorizontalRule",0,"q")"#,
+                r#"i..null true ab<hr id="q"> @h:2"#,
+            ),
+            (
+                "<h1>ab</h1><ul><li>c<b>d</b></li></ul>",
+                r#"js E(t("ab"),1,t("ab"),1); js log(["insertUnorderedList","insertOrderedList","justifyCenter","formatBlock","bold","foreColor","fontSize","fontName"].map(n=>+state(n)+(+document.queryCommandIndeterm(n))+value(n)).join("|")); js E(t("d"),1,t("d"),1); js log(["insertUnorderedList","insertOrderedList","justifyCenter","formatBlock","bold","foreColor","fontSize","fontName"].map(n=>+state(n)+(+document.queryCommandIndeterm(n))+value(n)).join("|"))"#,
+                "0false|0false|0left|0h1|1true|0rgb(0, 0, 0)|06|0monospace 1true|0false|0left|0|1true|0rgb(0, 0, 0)|04|0monospace",
+            ),
+            (
+                r#"<p style="font-size:20px;text-align:center">ab</p>"#,
+                r#"js E(t("ab"),1,t("ab"),1); js log(["insertUnorderedList","insertOrderedList","justifyCenter","formatBlock","bold","foreColor","fontSize","fontName"].map(n=>+state(n)+(+document.queryCommandIndeterm(n))+value(n)).join("|"))"#,
+                "0false|0false|1center|0p|0false|0rgb(0, 0, 0)|05|0monospace",
+            ),
+            (
+                "<b>ab</b>cd",
+                r#"js E(t("ab"),0,t("cd"),2); js Q(); js X("bold"); js Q(); js X("bold"); js Q()"#,
+                r#"0/1/false|0/0/false i.formatBold.null true <b>abcd</b> @"ab":0-"cd":2 1/0/true|0/0/false i.formatBold.null true abcd @"ab":0-"cd":2 0/0/false|0/0/false"#,
+            ),
+            (
+                "ab<b>cd</b>",
+                r#"js E(t("ab"),0,t("cd"),2); js Q(); js X("bold"); js Q(); js X("bold"); js Q()"#,
+                r#"0/1/false|0/0/false i.formatBold.null true <b>abcd</b> @"ab":0-"cd":2 1/0/true|0/0/false i.formatBold.null true abcd @"ab":0-"cd":2 0/0/false|0/0/false"#,
+            ),
+            (
+                "<h1>ab</h1>",
+                r#"js E(t("ab"),0,t("ab"),2); js Q(); js X("bold"); js Q(); js X("bold"); js Q()"#,
+                r#"1/0/true|0/0/false i.formatBold.null true <h1><span style="font-weight: normal;">ab</span></h1> @"ab":0-"ab":2 0/0/false|0/0/false i.formatBold.null true <h1>ab</h1> @"ab":0-"ab":2 1/0/true|0/0/false"#,
+            ),
+            (
+                r#"a<span style="font-weight:bold;color:red">bc</span>d"#,
+                r#"js E(t("bc"),0,t("bc"),2); js Q(); js X("bold"); js Q(); js X("bold"); js Q()"#,
+                r#"1/0/true|0/0/false i.formatBold.null true a<span style="color: red;">bc</span>d @"bc":0-"bc":2 0/0/false|0/0/false i.formatBold.null true a<span style="color: red;"><b>bc</b></span>d @"bc":0-"bc":2 1/0/true|0/0/false"#,
+            ),
+            (
+                "a<u>bcd</u>e",
+                r#"js E(t("bcd"),1,t("bcd"),2); js Q(); js X("underline"); js Q(); js X("underline"); js Q()"#,
+                r#"0/0/false|1/0/true i.formatUnderline.null true a<u>b</u>c<u>d</u>e @"c":0-"c":1 0/0/false|0/0/false i.formatUnderline.null true a<u>bcd</u>e @"c":0-"c":1 0/0/false|1/0/true"#,
+            ),
+            (
+                "a<b>bc</b>d",
+                r#"js E(t("bc"),0,t("bc"),2); js Q(); js X("styleWithCSS",0,"true"); js Q(); js X("bold"); js Q(); js X("bold"); js Q()"#,
+                r#"1/0/true|0/0/false true a<b>bc</b>d @"bc":0-"bc":2 1/0/true|0/0/false i.formatBold.null true abcd @"bc":0-"bc":2 0/0/false|0/0/false i.formatBold.null true a<span style="font-weight: bold;">bc</span>d @"bc":0-"bc":2 1/0/true|0/0/false"#,
+            ),
+            (
+                "abcd",
+                r#"js E(t("abcd"),1,t("abcd"),3); js Q(); js X("styleWithCSS",0,"true"); js Q(); js X("underline"); js Q(); js X("strikeThrough"); js Q(); js X("underline"); js Q(); js X("subscript"); js Q(); js X("superscript"); js Q()"#,
+                r#"0/0/false|0/0/false true abcd @"abcd":1-"abcd":3 0/0/false|0/0/false i.formatUnderline.null true a<span style="text-decoration-line: underline;">bc</span>d @"bc":0-"bc":2 0/0/false|1/0/true i.formatStrikeThrough.null true a<span style="text-decoration-line: underline line-through;">bc</span>d @"bc":0-"bc":2 0/0/false|1/0/true i.formatUnderline.null true a<span style="text-decoration-line: line-through;">bc</span>d @"bc":0-"bc":2 0/0/false|0/0/false i.formatSubscript.null true a<span style="text-decoration-line: line-through; vertical-align: sub;">bc</span>d @"bc":0-"bc":2 0/0/false|0/0/false i.formatSuperscript.null true a<span style="text-decoration-line: line-through; vertical-align: super;">bc</span>d @"bc":0-"bc":2 0/0/false|0/0/false"#,
+            ),
+            (
+                "a<b>bc</b>d",
+                r#"js E(t("a"),0,t("d"),1); js Q(); js X("foreColor",0,"red"); js Q(); js X("foreColor",0,"blue"); js Q(); js X("bold"); js Q()"#,
+                r##"0/1/false|0/0/false i..null true <font color="#ff0000">a<b>bc</b>d</font> @"a":0-"d":1 0/1/false|0/0/false i..null true <font color="#0000ff">a<b>bc</b>d</font> @"a":0-"d":1 0/1/false|0/0/false i.formatBold.null true <font color="#0000ff"><b>abcd</b></font> @"a":0-"d":1 1/0/true|0/0/false"##,
+            ),
+            (
+                r#"<font color="red">abcd</font>"#,
+                r#"js E(t("abcd"),1,t("abcd"),3); js Q(); js X("foreColor",0,"blue"); js Q(); js X("fontSize",0,"5"); js Q()"#,
+                r##"0/0/false|0/0/false i..null true <font color="red">a</font><font color="#0000ff">bc</font><font color="red">d</font> @"bc":0-"bc":2 0/0/false|0/0/false i..null true <font color="red">a</font><font color="#0000ff" size="5">bc</font><font color="red">d</font> @"bc":0-"bc":2 0/0/false|0/0/false"##,
+            ),
+            (
+                "<p>ab</p><p>cd</p>",
+                r#"js E(t("ab"),1,t("cd"),1); js Q(); js X("foreColor",0,"red"); js Q(); js X("fontName",0,"Arial"); js Q()"#,
+                r##"0/0/false|0/0/false i..null true <p>a<font color="#ff0000">b</font></p><p><font color="#ff0000">c</font>d</p> @"b":0-"c":1 0/0/false|0/0/false i..null true <p>a<font color="#ff0000" face="Arial">b</font></p><p><font color="#ff0000" face="Arial">c</font>d</p> @"b":0-"c":1 0/0/false|0/0/false"##,
+            ),
+            (
+                r#"<a href="q">ab</a>"#,
+                r#"js E(t("ab"),0,t("ab"),2); js Q(); js X("foreColor",0,"rgba(255,0,0,.5)"); js Q(); js X("foreColor",0,"rgb(1,2,3)"); js Q()"#,
+                r##"0/0/false|1/0/true i..null true <a href="q"><font color="rgba(255, 0, 0, 0.5)">ab</font></a> @"ab":0-"ab":2 0/0/false|1/0/true i..null true <a href="q"><font color="#010203">ab</font></a> @"ab":0-"ab":2 0/0/false|1/0/true"##,
+            ),
+            (
+                "",
+                r#"js h.focus(); js Q(); js X("defaultParagraphSeparator",0,"p"); js Q(); js X("justifyCenter"); js Q(); js X("formatBlock",0,"h1"); js Q()"#,
+                r#"0/0/false|0/0/false true  @h:0 0/0/false|0/0/false i.formatJustifyCenter.null true <p style="text-align: center;"><br></p> @p:0 0/0/false|0/0/false i..null true <h1 style="text-align: center;"><br></h1> @h1:0 1/0/true|0/0/false"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p>",
+                r#"js E(t("ab"),1,t("cd"),1); js X("insertUnorderedList"); key ctrl+z; js D(); js X("formatBlock",0,"h1"); js X("foreColor",0,"red"); key ctrl+z; js D(); key ctrl+z; js D(); key ctrl+y; js D()"#,
+                r##"i.insertUnorderedList.null true <p><ul><li>ab</li><li>cd</li></ul></p> @"ab":1-"cd":1 b.historyUndo.null i.historyUndo.null <p>ab</p><p>cd</p> @"ab":1-"cd":1 i..null true <h1>ab<br>cd</h1> @"ab":1-"cd":1 i..null true <h1>a<font color="#ff0000">b<br>c</font>d</h1> @"b":0-"c":1 b.historyUndo.null i.historyUndo.null <h1>ab<br>cd</h1> @"ab":1-"cd":1 b.historyUndo.null i.historyUndo.null <p>ab</p><p>cd</p> @"ab":1-"cd":1 b.historyRedo.null i.historyRedo.null <h1>ab<br>cd</h1> @"ab":1-"cd":1"##,
+            ),
+        ] {
+            let steps = steps.split("; ").collect::<Vec<_>>();
+            let html = format!("{HELPERS}<div id=h contenteditable>{html}</div>");
+            assert_eq!(edited(&html, &steps), expected, "{html} {steps:?}");
+        }
+    }
+
+    #[test]
     fn an_editing_host_edits_and_moves_its_caret_as_keys_and_commands_ask() {
         for (html, steps, expected) in [
             (

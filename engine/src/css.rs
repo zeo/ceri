@@ -3766,7 +3766,7 @@ pub(crate) enum FontSizeBasis {
 
 const MEDIUM_FONT_SIZE: FontSizeBasis = FontSizeBasis::Keyword(3);
 
-const FONT_SIZE_KEYWORDS: [&str; 8] = [
+pub(crate) const FONT_SIZE_KEYWORDS: [&str; 8] = [
     "xx-small",
     "x-small",
     "small",
@@ -3778,7 +3778,7 @@ const FONT_SIZE_KEYWORDS: [&str; 8] = [
 ];
 
 // the named sizes for a 16px default font and for the 13px default monospace font
-const KEYWORD_FONT_SIZES: [[f32; 8]; 2] = [
+pub(crate) const KEYWORD_FONT_SIZES: [[f32; 8]; 2] = [
     [9.0, 10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0],
     [9.0, 10.0, 12.0, 13.0, 16.0, 20.0, 26.0, 39.0],
 ];
@@ -16771,7 +16771,7 @@ fn parse_html_integer(value: &str) -> Option<u32> {
 }
 
 // a font size from 1 to 7, or one step away from 3 with a sign
-fn parse_legacy_font_size(value: &str) -> Option<&'static str> {
+pub(crate) fn parse_legacy_font_size(value: &str) -> Option<&'static str> {
     let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let (sign, rest) = match value.as_bytes().first()? {
         b'+' => (1, &value[1..]),

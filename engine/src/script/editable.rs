@@ -8,57 +8,18 @@ use crate::text::{
     next_grapheme_boundary, next_word_boundary, previous_grapheme_boundary, previous_word_boundary,
 };
 
+mod blocks;
+mod looks;
+
+use looks::{Format, Look, format_named};
+
 const UNDO_STEPS: usize = 200;
 const UNDO_BYTES: usize = 8 << 20;
 const SPACE: u16 = b' ' as u16;
 const NEWLINE: u16 = b'\n' as u16;
 const NBSP: u16 = 0xa0;
 
-struct Format {
-    command: &'static str,
-    input_type: &'static str,
-    // the first is what the command writes, any of them is what it recognises
-    tags: &'static [&'static str],
-}
-
-const FORMATS: &[Format] = &[
-    Format {
-        command: "bold",
-        input_type: "formatBold",
-        tags: &["b", "strong"],
-    },
-    Format {
-        command: "italic",
-        input_type: "formatItalic",
-        tags: &["i", "em"],
-    },
-    Format {
-        command: "underline",
-        input_type: "formatUnderline",
-        tags: &["u"],
-    },
-    Format {
-        command: "strikethrough",
-        input_type: "formatStrikeThrough",
-        tags: &["strike", "s", "del"],
-    },
-    Format {
-        command: "subscript",
-        input_type: "formatSubscript",
-        tags: &["sub"],
-    },
-    Format {
-        command: "superscript",
-        input_type: "formatSuperscript",
-        tags: &["sup"],
-    },
-];
-
 const LINK_TAGS: &[&str] = &["a"];
-
-fn format_named(command: &str) -> Option<&'static Format> {
-    FORMATS.iter().find(|format| format.command == command)
-}
 
 // the commands other than the formats that an editing host answers
 const HOST_COMMANDS: &[&str] = &[
@@ -76,6 +37,25 @@ const HOST_COMMANDS: &[&str] = &[
     "createlink",
     "unlink",
     "removeformat",
+    "unselect",
+    "insertorderedlist",
+    "insertunorderedlist",
+    "indent",
+    "outdent",
+    "justifycenter",
+    "justifyfull",
+    "justifyleft",
+    "justifynone",
+    "justifyright",
+    "formatblock",
+    "forecolor",
+    "backcolor",
+    "hilitecolor",
+    "fontname",
+    "fontsize",
+    "defaultparagraphseparator",
+    "stylewithcss",
+    "usecss",
 ];
 
 pub(super) fn is_host_command(command: &str) -> bool {
@@ -112,10 +92,31 @@ pub(super) enum Edit {
     LineBreak,
     Delete { forward: bool, word: bool },
     Html(String),
-    Toggle(&'static [&'static str]),
+    Toggle(&'static Format),
+    Look(Look),
     Link(String),
     Unlink,
     ClearFormats,
+    List(&'static str),
+    Indent,
+    Outdent,
+    Align(&'static str),
+    Block(&'static str),
+}
+
+impl Edit {
+    // these report an input even when everything was already as asked
+    fn reshapes(&self) -> bool {
+        matches!(
+            self,
+            Edit::Look(_)
+                | Edit::List(_)
+                | Edit::Indent
+                | Edit::Outdent
+                | Edit::Align(_)
+                | Edit::Block(_)
+        )
+    }
 }
 
 struct HostState {
@@ -141,9 +142,16 @@ struct TypingStyle {
 pub(super) struct Editables {
     histories: HashMap<NodeId, HostHistory>,
     typing: Option<TypingStyle>,
+    style_with_css: bool,
+    // new lines get a p rather than a div
+    writes_p: bool,
 }
 
 impl Editables {
+    fn paragraph(&self) -> &'static str {
+        if self.writes_p { "p" } else { "div" }
+    }
+
     pub(super) fn retain(&mut self, keep: impl Fn(NodeId) -> bool) {
         self.histories.retain(|&node, _| keep(node));
         if self
@@ -196,7 +204,6 @@ impl ScriptRuntime {
         (self.focused_element == Some(host)).then_some(host)
     }
 
-    // an element that takes focus with no caret in it gets one at its start
     // the focused host with the node its caret is drawn at: a text, a br or an empty block
     pub(crate) fn host_caret(&self) -> Option<(NodeId, NodeId, usize)> {
         let host = self.focused_host()?;
@@ -246,6 +253,7 @@ impl ScriptRuntime {
         (line_break.copied().unwrap_or(node), 0)
     }
 
+    // an element that takes focus with no caret in it gets one at its start
     pub(super) fn place_first_caret(&mut self, host: NodeId) {
         if self
             .selected_host()
@@ -1347,7 +1355,7 @@ impl ScriptRuntime {
         let tail = self.neighbor(block, holder.map_or(at, |node| self.after(node)), true);
         let heading = self.has_tag(block, &["h1", "h2", "h3", "h4", "h5", "h6"]);
         let below = if heading && ends && tail.leaf.is_none() {
-            self.new_element("div")
+            self.new_element(self.editables.paragraph())
         } else {
             self.copy_shell(block)?
         };
@@ -1380,7 +1388,7 @@ impl ScriptRuntime {
         ends: bool,
     ) -> Result<Boundary, ScriptError> {
         if starts && !ends {
-            let above = self.empty_block("div")?;
+            let above = self.empty_block(self.editables.paragraph())?;
             let mut top = self.beside(caret);
             while top.node != block {
                 top = self.before(top.node);
@@ -1394,12 +1402,12 @@ impl ScriptRuntime {
             self.remove_node(line_break)?;
         }
         if starts {
-            let above = self.empty_block("div")?;
+            let above = self.empty_block(self.editables.paragraph())?;
             self.insert_at(at, above)?;
             at.offset += 1;
         }
         let rest = self.document.borrow().children(block)[at.offset..].to_vec();
-        let below = self.new_element("div");
+        let below = self.new_element(self.editables.paragraph());
         if !ends {
             for node in rest {
                 match self.flow(node) {
@@ -1440,7 +1448,11 @@ impl ScriptRuntime {
             let after = self.after(list);
             self.insert_at(after, rest)?;
         }
-        let block = self.empty_block(if nested { "li" } else { "div" })?;
+        let block = self.empty_block(if nested {
+            "li"
+        } else {
+            self.editables.paragraph()
+        })?;
         let after = self.after(if nested { outer } else { list });
         self.insert_at(after, block)?;
         self.remove_node(item)?;
@@ -1521,7 +1533,10 @@ impl ScriptRuntime {
                 };
             }
         }
-        let live = LiveRange { start, end };
+        self.touched_texts(host, LiveRange { start, end })
+    }
+
+    fn touched_texts(&mut self, host: NodeId, range: LiveRange) -> Vec<NodeId> {
         let texts = {
             let document = self.document.borrow();
             document
@@ -1531,7 +1546,13 @@ impl ScriptRuntime {
         };
         let mut covered = Vec::new();
         for node in texts {
-            let inside = node == start.node || node == end.node || self.contained(node, live);
+            let length = self.document.borrow().node_length(node);
+            let inside = if node == range.start.node || node == range.end.node {
+                (node != range.start.node || range.start.offset < length)
+                    && (node != range.end.node || range.end.offset > 0)
+            } else {
+                self.contained(node, range)
+            };
             if inside && (!is_blank(&self.units(node)) || !self.is_between_blocks(host, node)) {
                 covered.push(node);
             }
@@ -1560,13 +1581,7 @@ impl ScriptRuntime {
     fn untag(&mut self, host: NodeId, node: NodeId, tags: &[&str]) -> Result<(), ScriptError> {
         while let Some(tagged) = self.tagged_ancestor(host, node, tags) {
             let parent = self.parent_of(tagged);
-            let end = self.after(node);
-            self.split_to(end, parent)?;
-            let start = self.before(node);
-            let at = self.split_to(start, parent)?;
-            let Some(alone) = self.child_at(parent, at.offset) else {
-                break;
-            };
+            let alone = self.isolate(node, node, parent)?;
             self.unwrap(alone)?;
         }
         Ok(())
@@ -1605,20 +1620,8 @@ impl ScriptRuntime {
             return Ok(None);
         };
         match edit {
-            Edit::Toggle(tags) => {
-                if self.tagged_ancestor(host, first, tags).is_some() {
-                    for &text in &texts {
-                        self.untag(host, text, tags)?;
-                    }
-                } else {
-                    let bare = texts
-                        .iter()
-                        .copied()
-                        .filter(|&text| self.tagged_ancestor(host, text, tags).is_none())
-                        .collect::<Vec<_>>();
-                    self.wrap(&bare, &format!("<{0}></{0}>", tags[0]))?;
-                }
-            }
+            Edit::Toggle(format) => self.toggle_format(host, &texts, format)?,
+            Edit::Look(look) => self.restyle(host, &texts, look)?,
             Edit::Link(address) => {
                 for &text in &texts {
                     self.untag(host, text, LINK_TAGS)?;
@@ -1635,17 +1638,7 @@ impl ScriptRuntime {
                     self.untag(host, text, LINK_TAGS)?;
                 }
             }
-            _ => {
-                let tags = FORMATS
-                    .iter()
-                    .flat_map(|format| format.tags)
-                    .chain(&["font", "big", "small", "tt", "code", "mark"])
-                    .copied()
-                    .collect::<Vec<_>>();
-                for &text in &texts {
-                    self.untag(host, text, &tags)?;
-                }
-            }
+            _ => self.clear_looks(host, &texts)?,
         }
         Ok(Some(LiveRange {
             start: Boundary {
@@ -1659,54 +1652,9 @@ impl ScriptRuntime {
         }))
     }
 
-    // a format switched at a bare caret waits for what is typed next
-    fn toggle_typing_style(
-        &mut self,
-        host: NodeId,
-        caret: Boundary,
-        tags: &[&str],
-    ) -> Result<(), ScriptError> {
-        let mut shells = self.shells(host, caret)?;
-        let tagged = |shell: &String| shell_has_tag(shell, tags);
-        if shells.iter().any(tagged) {
-            shells.retain(|shell| !tagged(shell));
-        } else {
-            shells.push(format!("<{0}></{0}>", tags[0]));
-        }
-        self.editables.typing = Some(TypingStyle { at: caret, shells });
-        Ok(())
-    }
-
-    pub(super) fn format_state(&mut self, command: &str) -> bool {
-        let Some(format) = format_named(command) else {
-            return false;
-        };
-        let Some((host, _)) = self.selected_host() else {
-            return false;
-        };
-        let Some(range) = self.selection.range().map(|range| range.get()) else {
-            return false;
-        };
-        if let Some(style) = &self.editables.typing
-            && range.start == range.end
-            && style.at == range.start
-        {
-            return style
-                .shells
-                .iter()
-                .any(|shell| shell_has_tag(shell, format.tags));
-        }
-        let mut node = range.start.node;
-        if range.start != range.end
-            && let Some((leaf, _)) = self.neighbor(host, range.start, true).leaf.filter(|_| {
-                !self.is_text(node)
-                    || range.start.offset == self.document.borrow().node_length(node)
-            })
-        {
-            node = leaf;
-        }
-        (node != host && self.has_tag(node, format.tags))
-            || self.tagged_ancestor(host, node, format.tags).is_some()
+    fn commanded_range(&mut self) -> Option<(NodeId, LiveRange)> {
+        let (host, _) = self.selected_host()?;
+        Some((host, self.host_range(host)?))
     }
 
     fn apply_edit(
@@ -1716,6 +1664,13 @@ impl ScriptRuntime {
         edit: Edit,
     ) -> Result<Option<LiveRange>, ScriptError> {
         let collapsed = range.start == range.end;
+        match edit {
+            _ if edit.reshapes() && plain => return Ok(None),
+            Edit::Look(ref look) if look.is_empty() => return Ok(Some(range)),
+            Edit::Look(_) => return self.format_texts(host, range, &edit),
+            _ if edit.reshapes() => return self.edit_lines(host, range, &edit).map(Some),
+            _ => {}
+        }
         if let Edit::Toggle(_) | Edit::Link(_) | Edit::Unlink | Edit::ClearFormats = edit {
             return if collapsed || plain {
                 Ok(None)
@@ -1814,11 +1769,19 @@ impl ScriptRuntime {
         let Some(range) = self.host_range(host) else {
             return Ok(true);
         };
-        if let Edit::Toggle(tags) = edit
-            && range.start == range.end
+        if range.start == range.end
+            && let Edit::Toggle(_) | Edit::Look(_) = edit
         {
             if !target.1 {
-                self.toggle_typing_style(host, range.start, tags)?;
+                match &edit {
+                    Edit::Toggle(format) => {
+                        self.toggle_typing_format(host, range.start, format)?;
+                    }
+                    Edit::Look(look) if !look.is_empty() => {
+                        self.set_typing_look(host, range.start, look)?;
+                    }
+                    _ => {}
+                }
                 self.set_host_selection(range.start, range.start);
             }
             return Ok(true);
@@ -1837,10 +1800,37 @@ impl ScriptRuntime {
                 .get(&host)
                 .is_some_and(|history| history.last == Some((input_type, range.end)));
         let before = (!continues).then(|| self.host_state(host));
+        let reshapes = edit.reshapes();
         let Some(selected) = self.apply_edit(target, range, edit)? else {
             return Ok(true);
         };
         self.set_host_selection(selected.start, selected.end);
+        let unchanged = reshapes
+            && before
+                .as_ref()
+                .is_some_and(|before| before.html == self.host_state(host).html);
+        if !unchanged {
+            self.remember_edit(host, before, input_type, selected.end);
+        }
+        let fields = HostEventFields {
+            data: data.to_string(),
+            input_type,
+            value: moved.as_deref().map(transfer::text_transfer),
+            ..HostEventFields::default()
+        };
+        self.fire(ListenerTarget::Node(host), "input", fields)?;
+        self.drain_microtasks()?;
+        self.reveal_host_caret();
+        Ok(true)
+    }
+
+    fn remember_edit(
+        &mut self,
+        host: NodeId,
+        before: Option<HostState>,
+        input_type: &'static str,
+        caret: Boundary,
+    ) {
         let history = self.editables.histories.entry(host).or_default();
         if let Some(before) = before {
             history.undo.push(before);
@@ -1859,17 +1849,7 @@ impl ScriptRuntime {
             history.undo.drain(..history.undo.len() - kept);
         }
         history.redo.clear();
-        history.last = Some((input_type, selected.end));
-        let fields = HostEventFields {
-            data: data.to_string(),
-            input_type,
-            value: moved.as_deref().map(transfer::text_transfer),
-            ..HostEventFields::default()
-        };
-        self.fire(ListenerTarget::Node(host), "input", fields)?;
-        self.drain_microtasks()?;
-        self.reveal_host_caret();
-        Ok(true)
+        history.last = Some((input_type, caret));
     }
 
     fn host_state(&self, host: NodeId) -> HostState {
@@ -2110,7 +2090,7 @@ impl ScriptRuntime {
                 _ => None,
             };
             if let Some(format) = format {
-                return self.edit_host(Edit::Toggle(format.tags), format.input_type, "", true);
+                return self.edit_host(Edit::Toggle(format), format.input_type, "", true);
             }
         }
         match key {
@@ -2373,11 +2353,31 @@ impl ScriptRuntime {
         command: &str,
         value: &str,
     ) -> Result<bool, ScriptError> {
+        match command {
+            "stylewithcss" | "usecss" => {
+                let off = value.eq_ignore_ascii_case("false");
+                self.editables.style_with_css = off == (command == "usecss");
+                return Ok(true);
+            }
+            "defaultparagraphseparator" => {
+                match value.to_ascii_lowercase().as_str() {
+                    "p" => self.editables.writes_p = true,
+                    "div" => self.editables.writes_p = false,
+                    _ => {}
+                }
+                return Ok(true);
+            }
+            "unselect" => {
+                self.clear_document_selection()?;
+                return Ok(true);
+            }
+            _ => {}
+        }
         let Some((host, _)) = self.selected_host() else {
             return Ok(false);
         };
         if let Some(format) = format_named(command) {
-            return self.edit_host(Edit::Toggle(format.tags), format.input_type, "", false);
+            return self.edit_host(Edit::Toggle(format), format.input_type, "", false);
         }
         let delete = |forward| Edit::Delete {
             forward,
@@ -2400,7 +2400,16 @@ impl ScriptRuntime {
             "insertparagraph" => (Edit::Paragraph, "insertParagraph", ""),
             "insertlinebreak" => (Edit::LineBreak, "insertLineBreak", ""),
             "inserthtml" => (Edit::Html(value.to_string()), "", ""),
-            "inserthorizontalrule" => (Edit::Html("<hr>".into()), "insertHorizontalRule", ""),
+            "inserthorizontalrule" => {
+                let rule = self.new_element("hr");
+                if !value.is_empty() {
+                    self.document
+                        .borrow_mut()
+                        .set_attribute(rule, "id", value.to_string());
+                }
+                let source = self.document.borrow().outer_html(rule);
+                (Edit::Html(source), "", "")
+            }
             "insertimage" => {
                 let picture = self.new_element("img");
                 self.document
@@ -2413,17 +2422,23 @@ impl ScriptRuntime {
             "createlink" => (Edit::Link(value.to_string()), "insertLink", ""),
             "unlink" => (Edit::Unlink, "", ""),
             "removeformat" => (Edit::ClearFormats, "formatRemove", ""),
-            _ => return Ok(false),
+            "insertorderedlist" => (Edit::List("ol"), "insertOrderedList", ""),
+            "insertunorderedlist" => (Edit::List("ul"), "insertUnorderedList", ""),
+            "indent" => (Edit::Indent, "formatIndent", ""),
+            "outdent" => (Edit::Outdent, "formatOutdent", ""),
+            "justifycenter" => (Edit::Align("center"), "formatJustifyCenter", ""),
+            "justifyfull" => (Edit::Align("justify"), "formatJustifyFull", ""),
+            "justifyright" => (Edit::Align("right"), "formatJustifyRight", ""),
+            "justifyleft" | "justifynone" => (Edit::Align("left"), "formatJustifyLeft", ""),
+            "formatblock" => match blocks::block_format(value) {
+                Some(tag) => (Edit::Block(tag), "", ""),
+                None => return Ok(false),
+            },
+            _ => match Look::asked_for(command, value) {
+                Some(look) => (Edit::Look(look), "", ""),
+                None => return Ok(false),
+            },
         };
         self.edit_host(edit, input_type, data, false)
     }
-}
-
-fn shell_has_tag(shell: &str, tags: &[&str]) -> bool {
-    let name = shell
-        .trim_start_matches('<')
-        .split([' ', '>'])
-        .next()
-        .unwrap_or_default();
-    tags.contains(&name)
 }
