@@ -11441,8 +11441,10 @@ mod tests {
                         .any(|s| s.starts_with("failed:") || s.starts_with("Uncaught")),
                 "{logs:?}"
             );
-            elapsed += 16;
-            browser.advance_time(16).unwrap();
+            // the decoder opens in real time, so the page's clock starts once it has
+            let step = if logs.is_empty() { 0 } else { 16 };
+            elapsed += step;
+            browser.advance_time(step).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
         assert_eq!(loads.len(), 3);
