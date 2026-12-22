@@ -5576,6 +5576,110 @@ mod tests {
     }
 
     #[test]
+    fn selection_modify_moves_by_each_granularity() {
+        const HELPERS: &str = r#"<script>const one=h.firstChild.firstChild;const M=(from,...a)=>{const s=getSelection();if(from!==null)s.collapse(one,from);log(s.modify(...a)??S().replaceAll('"'+one.data+'"','1'))}</script>"#;
+        const TEXT: &str = "<p>One two. Three four five six. Last.</p><p>next <b>bold</b> text</p>";
+        for editable in ["", " contenteditable"] {
+            for (step, expected) in [
+                (r#"M(12,"move","forward","character")"#, "1:13"),
+                (r#"M(12,"MOVE","Left","Character")"#, "1:11"),
+                (r#"M(12,"extend","right","word")"#, "1:12-1:15"),
+                (r#"M(12,"move","backward","word")"#, "1:9"),
+                (r#"M(12,"move","forward","sentence")"#, "1:30"),
+                (
+                    r#"M(12,"extend","backward","sentenceboundary")"#,
+                    "1:12-1:9",
+                ),
+                (r#"M(9,"move","backward","sentence")"#, "1:0"),
+                (r#"M(12,"move","forward","paragraphboundary")"#, "1:35"),
+                (r#"M(12,"move","backward","paragraphboundary")"#, "1:0"),
+                (
+                    r#"M(12,"extend","forward","documentboundary")"#,
+                    r#"1:12-" text":5"#,
+                ),
+                (r#"M(12,"move","backward","lineboundary")"#, "1:0"),
+                (r#"M(2,"move","forward","paragraph")"#, r#""next ":2"#),
+                (
+                    r#"M(12,"extend","forward","word"); js M(null,"move","backward","character")"#,
+                    "1:12-1:15 1:12",
+                ),
+                (
+                    r#"getSelection().collapse(h.lastChild.firstChild,5); js M(null,"move","forward","word")"#,
+                    r#"" text":1"#,
+                ),
+                (r#"M(12,"move","forward","page")"#, "1:12"),
+                (r#"M(12,"move","up","line")"#, "1:12"),
+                (r#"M(12)"#, "1:12"),
+                (
+                    r#"getSelection().removeAllRanges(); js M(null,"move","forward","word")"#,
+                    "none",
+                ),
+            ] {
+                let html = format!("<div id=h{editable}>{TEXT}</div>{HELPERS}");
+                let script = format!("js {step}");
+                let steps: Vec<&str> = script.split("; ").collect();
+                assert_eq!(edited(&html, &steps), expected, "{editable} {step}");
+            }
+        }
+        let lines = format!("<div id=h>{TEXT}</div>{HELPERS}");
+        let kept = edited(
+            &lines,
+            &[
+                r#"js M(35,"move","backward","line")"#,
+                r#"js M(null,"move","forward","line")"#,
+                r#"js M(null,"move","forward","lineboundary")"#,
+            ],
+        );
+        let places: Vec<u32> = kept
+            .split(' ')
+            .map(|place| place.trim_start_matches("1:").parse().unwrap())
+            .collect();
+        assert!(
+            places[0] < places[1] && places[1] <= 35 && places[2] == 35,
+            "{kept}"
+        );
+        let rtl = format!("<div id=h dir=rtl>{TEXT}</div>{HELPERS}");
+        assert_eq!(
+            edited(&rtl, &[r#"js M(12,"move","left","character")"#]),
+            "1:13"
+        );
+        let picture = "<div id=h><p>Ab. <img> Cd. Ef</p></div>";
+        assert_eq!(
+            edited(
+                picture,
+                &[
+                    r#"js getSelection().collapse(h.firstChild,2)"#,
+                    r#"js getSelection().modify("move","forward","sentence")"#,
+                    r#"js log(S())"#,
+                ]
+            ),
+            r#"" Cd. Ef":5"#
+        );
+    }
+
+    #[test]
+    fn a_selection_in_a_shadow_tree_shows_its_host_unless_the_root_is_listed() {
+        let said = edited(
+            "<div id=h>ab<span id=s></span>ef</div>",
+            &[
+                r#"js r=s.attachShadow({mode:'open'})"#,
+                r#"js r.innerHTML='cdef'"#,
+                r#"js C=(...a)=>log(getSelection().getComposedRanges(...a).map(c=>[N(c.startContainer),c.startOffset,N(c.endContainer),c.endOffset,c instanceof StaticRange]).join())"#,
+                r#"js C()"#,
+                r#"js getSelection().setBaseAndExtent(r.firstChild,3,r.firstChild,1)"#,
+                r#"js C()"#,
+                r#"js C({shadowRoots:[r]})"#,
+                r#"js try{C({shadowRoots:[h]})}catch(e){log(e.name)}"#,
+                r#"js const g=getSelection();log([N(g.baseNode),g.baseOffset,N(g.extentNode),g.extentOffset].join())"#,
+            ],
+        );
+        assert_eq!(
+            said,
+            r#" h,1,h,2,true "cdef",1,"cdef",3,true TypeError "cdef",3,"cdef",1"#
+        );
+    }
+
+    #[test]
     fn an_editing_host_changes_its_lines_and_looks_as_commands_ask() {
         const HELPERS: &str = r#"<script>const exec=(...a)=>document.execCommand(...a);const state=c=>document.queryCommandState(c);const value=c=>document.queryCommandValue(c);const X=(...a)=>{log(exec(...a));D()};const Q=()=>log(['bold','underline'].map(n=>+state(n)+'/'+(+document.queryCommandIndeterm(n))+'/'+value(n)).join('|'));const E=(...a)=>{h.focus();getSelection().setBaseAndExtent(...a)};const t=s=>[...document.querySelectorAll('#h *')].flatMap(e=>[...e.childNodes]).concat([...h.childNodes]).find(n=>n.data==s)</script>"#;
         for (html, steps, expected) in [

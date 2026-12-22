@@ -10,6 +10,7 @@ use crate::text::{
 
 mod blocks;
 mod looks;
+mod travel;
 
 use looks::{Format, Look, format_named};
 
@@ -2154,26 +2155,7 @@ impl ScriptRuntime {
             return Ok(true);
         }
         let from = self.settle(host, focus);
-        let to = match self.removal(host, from, forward, word_modifier(modifiers)) {
-            Removal::Range(range) if forward => range.end,
-            Removal::Range(range) => range.start,
-            Removal::Merge { lower, .. } if forward => lower,
-            Removal::Merge { upper, .. } => upper,
-            Removal::Nothing | Removal::Block(_) => match self.neighbor(host, from, forward).leaf {
-                Some(leaf) => self.leaf_edge(leaf, !forward),
-                None => from,
-            },
-        };
-        let mut to = self.settle(host, to);
-        // going back, the caret between two texts of a line stays at the end of the first
-        if !forward && self.is_text(to.node) && to.offset == 0 {
-            let before = self.neighbor(host, to, false);
-            if let Some(leaf) = before.leaf.filter(|leaf| leaf.1 == Flow::Text)
-                && !before.crossed
-            {
-                to = self.leaf_edge(leaf, true);
-            }
-        }
+        let to = self.step_caret(host, from, forward, word_modifier(modifiers));
         self.set_host_selection(if modifiers.shift { anchor } else { to }, to);
         Ok(true)
     }
@@ -2196,33 +2178,18 @@ impl ScriptRuntime {
         let down = matches!(key, "ArrowDown" | "End");
         let by_line = key.starts_with("Arrow");
         let at_edge = !by_line && modifiers.control;
-        let goal = self
-            .line_goal
-            .filter(|goal| (goal.node, goal.caret) == (focus.node, focus.offset));
-        let drawn = self.caret_node(focus);
-        let found = self.measure().and_then(|measured| {
-            let caret = measured.layout.host_caret_rect(drawn.0, drawn.1)?;
-            let x = goal.map_or(caret.x, |goal| goal.x);
-            let document = self.document.borrow();
-            let place = if by_line {
-                measured
-                    .layout
-                    .host_place_beside_line(&document, host, caret, x, down)
-            } else {
-                measured
-                    .layout
-                    .host_line_edge(drawn.0, caret, down)
-                    .or(Some(focus))
-            };
-            Some((x, place))
-        });
-        let place = found.and_then(|(_, place)| place).filter(|_| !at_edge);
-        let to = match place {
-            Some(place) => self.settle(host, place),
-            None if down => self.last_place(host),
-            None => self.first_place(host),
+        let mut x = None;
+        let to = if by_line {
+            let kept = self.kept_x(focus);
+            let (to, kept) = self.step_line(host, focus, kept, down);
+            x = kept;
+            to
+        } else if at_edge {
+            self.edge_place(host, down)
+        } else {
+            self.line_edge(host, focus, down)
         };
-        self.line_goal = found.filter(|_| by_line).map(|(x, _)| LineGoal {
+        self.line_goal = x.map(|x| LineGoal {
             node: to.node,
             caret: to.offset,
             x,

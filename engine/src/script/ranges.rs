@@ -64,6 +64,10 @@ static SELECTION_MEMBERS: &[(&str, Kind)] = &[
     ("anchorOffset", Get),
     ("focusNode", Get),
     ("focusOffset", Get),
+    ("baseNode", Get),
+    ("baseOffset", Get),
+    ("extentNode", Get),
+    ("extentOffset", Get),
     ("isCollapsed", Get),
     ("rangeCount", Get),
     ("type", Get),
@@ -79,6 +83,8 @@ static SELECTION_MEMBERS: &[(&str, Kind)] = &[
     ("collapseToEnd", Method(0)),
     ("extend", Method(1)),
     ("setBaseAndExtent", Method(4)),
+    ("modify", Method(0)),
+    ("getComposedRanges", Method(0)),
     ("selectAllChildren", Method(1)),
     ("deleteFromDocument", Method(0)),
     ("containsNode", Method(1)),
@@ -187,6 +193,43 @@ pub(super) struct RangeRecord {
     pub(super) live: SharedRange,
     // the wrapper that carries Range.prototype and expando properties
     pub(super) object: ObjectHandle,
+}
+
+// whether a tree's root is root or lies in a shadow tree somewhere under it
+fn within_shadow(document: &Document, tree: NodeId, root: NodeId) -> bool {
+    let mut tree = tree;
+    while tree != root {
+        let Some((host, _)) = document.shadow_host(tree) else {
+            return false;
+        };
+        tree = document.ancestors(host).last().unwrap_or(host);
+    }
+    true
+}
+
+// a boundary moved out of every shadow tree that was not listed, to beside its host
+fn outside_shadows(document: &Document, at: Boundary, listed: &[NodeId], after: bool) -> Boundary {
+    let mut at = at;
+    loop {
+        let root = document.ancestors(at.node).last().unwrap_or(at.node);
+        let Some((host, _)) = document.shadow_host(root) else {
+            return at;
+        };
+        // a listed root also shows the trees its host is in
+        if listed
+            .iter()
+            .any(|&open| within_shadow(document, open, root))
+        {
+            return at;
+        }
+        let Some(parent) = document.parent(host) else {
+            return at;
+        };
+        at = Boundary {
+            node: parent,
+            offset: document.index_in_parent(host).unwrap_or(0) + usize::from(after),
+        };
+    }
 }
 
 impl RangeRecord {
@@ -1266,6 +1309,32 @@ impl ScriptRuntime {
         selection.set(Some(handle), backward);
     }
 
+    fn listed_shadow_roots(&mut self, options: Option<&Value>) -> Result<Vec<NodeId>, ScriptError> {
+        let Some(options) = options.filter(|options| !is_primitive(options)) else {
+            return Ok(Vec::new());
+        };
+        let listed = self.get_property(options, "shadowRoots")?;
+        if matches!(listed.resolve(), Value::Undefined) {
+            return Ok(Vec::new());
+        }
+        let mut roots = Vec::new();
+        for root in self.iterate_to_vec(listed)? {
+            match root.resolve() {
+                Value::Element(handle)
+                    if self.document.borrow().shadow_host(handle.id).is_some() =>
+                {
+                    roots.push(handle.id);
+                }
+                _ => {
+                    return Err(self.type_error(
+                        "Failed to execute 'getComposedRanges' on 'Selection': Failed to read the 'shadowRoots' property from 'GetComposedRangesOptions': Failed to convert value to 'ShadowRoot'.",
+                    ));
+                }
+            }
+        }
+        Ok(roots)
+    }
+
     fn call_selection(
         &mut self,
         name: &str,
@@ -1279,18 +1348,17 @@ impl ScriptRuntime {
             runtime.throw_value(dom_failure("InvalidStateError", "There is no selection."))
         };
         Ok(match name {
-            "anchorNode" | "focusNode" => anchor_focus.map_or(Value::Null, |(anchor, focus)| {
-                self.node_value(if name == "anchorNode" { anchor } else { focus }.node)
-            }),
-            "anchorOffset" | "focusOffset" => {
-                Value::Number(anchor_focus.map_or(0.0, |(anchor, focus)| {
-                    (if name == "anchorOffset" {
-                        anchor
-                    } else {
-                        focus
-                    })
-                    .offset as f64
-                }))
+            "anchorNode" | "baseNode" => {
+                anchor_focus.map_or(Value::Null, |(anchor, _)| self.node_value(anchor.node))
+            }
+            "focusNode" | "extentNode" => {
+                anchor_focus.map_or(Value::Null, |(_, focus)| self.node_value(focus.node))
+            }
+            "anchorOffset" | "baseOffset" => {
+                Value::Number(anchor_focus.map_or(0.0, |(anchor, _)| anchor.offset as f64))
+            }
+            "focusOffset" | "extentOffset" => {
+                Value::Number(anchor_focus.map_or(0.0, |(_, focus)| focus.offset as f64))
             }
             "isCollapsed" => Value::Bool(live.is_none_or(Self::is_collapsed)),
             "rangeCount" => Value::Number(if live.is_some() { 1.0 } else { 0.0 }),
@@ -1399,6 +1467,27 @@ impl ScriptRuntime {
                     self.select_points(selection, anchor, focus, true);
                 }
                 Value::Undefined
+            }
+            "modify" => {
+                let mut words = [String::new(), String::new(), String::new()];
+                for (word, argument) in words.iter_mut().zip(arguments) {
+                    *word = self.coerce_string(argument.clone())?;
+                }
+                let [alter, direction, granularity] = &words;
+                self.modify_selection(alter, direction, granularity);
+                Value::Undefined
+            }
+            "getComposedRanges" => {
+                let open = self.listed_shadow_roots(arguments.first())?;
+                Self::new_array(live.map_or(Vec::new(), |live| {
+                    let document = self.document.borrow();
+                    let range = LiveRange {
+                        start: outside_shadows(&document, live.start, &open, false),
+                        end: outside_shadows(&document, live.end, &open, true),
+                    };
+                    drop(document);
+                    vec![self.static_range(range)]
+                }))
             }
             "selectAllChildren" => {
                 let node = self.range_node_argument(arguments, 0, name, "Selection")?;
