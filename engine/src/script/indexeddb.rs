@@ -2579,7 +2579,12 @@ mod tests {
             std::fs::read_dir(&folder.0)
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
-                .find(|path| path.to_string_lossy().contains("idb-"))
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("idb-")
+                })
                 .unwrap()
         };
         let size = || std::fs::metadata(path()).unwrap().len();
