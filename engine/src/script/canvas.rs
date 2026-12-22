@@ -2,7 +2,10 @@
 // it on the cpu: rectangles cover pixels by area, and scaled pictures sample as chromium's
 // image smoothing settings choose, measured against its output
 
-use super::object::{JsObject, ObjectClass, ObjectHandle, ObjectWeak, Property, Slot, new_object};
+use super::object::{
+    JsObject, ObjectClass, ObjectHandle, ObjectWeak, PRIVATE_PREFIX, Property, Slot, new_object,
+};
+use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::typed::{ElementKind, new_typed};
 use super::*;
@@ -756,6 +759,14 @@ impl HeldBitmap {
     }
 }
 
+// what a canvas with a "bitmaprenderer" context shows
+pub(super) struct BitmapRenderer {
+    object: ObjectWeak,
+    alpha: bool,
+    shown: Option<Arc<Image>>,
+    tainted: bool,
+}
+
 pub(super) struct CanvasContextData {
     node: NodeId,
     state: DrawState,
@@ -794,6 +805,11 @@ impl Default for Settings {
             will_read_frequently: false,
         }
     }
+}
+
+// where a "bitmaprenderer" context object keeps its canvas
+fn renderer_canvas_key() -> String {
+    format!("{PRIVATE_PREFIX}canvas")
 }
 
 impl CanvasContextData {
@@ -896,9 +912,7 @@ impl CanvasContextData {
             return std::borrow::Cow::Borrowed(&self.bitmap);
         }
         let mut bitmap = self.bitmap.clone();
-        for pixel in Rc::make_mut(&mut bitmap.pixels) {
-            pixel[3] = 255;
-        }
+        bitmap.make_opaque();
         std::borrow::Cow::Owned(bitmap)
     }
 
@@ -2000,6 +2014,12 @@ impl Bitmap {
         }
     }
 
+    fn make_opaque(&mut self) {
+        for pixel in Rc::make_mut(&mut self.pixels) {
+            pixel[3] = 255;
+        }
+    }
+
     fn from_image(image: &Image) -> Self {
         let pixels = image
             .pixels
@@ -2418,6 +2438,13 @@ impl ScriptRuntime {
                 tracer.mark_object(object);
             }
         }
+        for (node, renderer) in &self.bitmap_renderers {
+            if let Some(object) = renderer.object.upgrade()
+                && self.canvas_held(*node, trees)
+            {
+                tracer.mark_object(object);
+            }
+        }
     }
 
     // whether anything but its contexts reaches a canvas: it is in the document, or something
@@ -2456,7 +2483,14 @@ impl ScriptRuntime {
                 .and_then(ObjectWeak::upgrade)
                 .is_some()
         });
-        two_d || self.webgl_contexts.contains_key(&node) || self.has_webgpu_context(node)
+        let renderer = self
+            .bitmap_renderers
+            .get(&node)
+            .is_some_and(|renderer| renderer.object.is_alive());
+        two_d
+            || renderer
+            || self.webgl_contexts.contains_key(&node)
+            || self.has_webgpu_context(node)
     }
 
     pub(super) fn call_canvas(
@@ -2522,6 +2556,11 @@ impl ScriptRuntime {
             .chain(
                 self.canvas_links
                     .pictures()
+                    .chain(
+                        self.bitmap_renderers
+                            .iter()
+                            .filter_map(|(&node, renderer)| Some((node, renderer.shown.clone()?))),
+                    )
                     .filter(|(node, _)| document.is_connected(*node)),
             )
             .map(|(node, image)| ImageLayer {
@@ -2540,14 +2579,20 @@ impl ScriptRuntime {
             Some(context) => context.borrow_mut().present(),
             None => self
                 .present_webgl(node)
-                .or_else(|| self.present_webgpu(node)),
+                .or_else(|| self.present_webgpu(node))
+                .or_else(|| self.bitmap_renderers.get(&node)?.shown.clone()),
         }
     }
 
     pub(super) fn canvas_has_context(&self, node: NodeId) -> bool {
-        self.canvas_contexts.contains_key(&node)
-            || self.has_webgl_context(node)
+        self.canvas_contexts.contains_key(&node) || self.canvas_has_other_context(node)
+    }
+
+    // whether the canvas has a context of a kind other than "2d"
+    pub(super) fn canvas_has_other_context(&self, node: NodeId) -> bool {
+        self.has_webgl_context(node)
             || self.has_webgpu_context(node)
+            || self.bitmap_renderers.contains_key(&node)
     }
 
     pub(super) fn canvas_is_tainted(&self, node: NodeId) -> bool {
@@ -2555,6 +2600,130 @@ impl ScriptRuntime {
             .get(&node)
             .is_some_and(|context| context.borrow().tainted)
             || self.canvas_links.is_tainted(node)
+            || self.renderer_is_tainted(node)
+    }
+
+    fn renderer_is_tainted(&self, node: NodeId) -> bool {
+        self.bitmap_renderers
+            .get(&node)
+            .is_some_and(|renderer| renderer.tainted)
+    }
+
+    // getContext("bitmaprenderer")
+    pub(super) fn bitmap_renderer(
+        &mut self,
+        canvas: Value,
+        node: NodeId,
+        options: &Value,
+    ) -> Result<Value, ScriptError> {
+        if let Some(object) = self
+            .bitmap_renderers
+            .get(&node)
+            .and_then(|renderer| renderer.object.upgrade())
+        {
+            return Ok(Value::Object(object));
+        }
+        if !self.bitmap_renderers.contains_key(&node) && self.canvas_has_context(node) {
+            return Ok(Value::Null);
+        }
+        let alpha = is_primitive(options)
+            || match self.get_property(options, "alpha")? {
+                Value::Undefined => true,
+                alpha => alpha.truthy(),
+            };
+        let object = new_object(JsObject::with_prototype(
+            Some(self.intrinsics.hosts["ImageBitmapRenderingContext"].clone()),
+            ObjectClass::Ordinary,
+        ));
+        object
+            .borrow_mut()
+            .define(renderer_canvas_key(), Property::hidden(canvas));
+        self.bitmap_renderers
+            .entry(node)
+            .or_insert_with(|| BitmapRenderer {
+                object: object.downgrade(),
+                alpha,
+                shown: None,
+                tainted: false,
+            })
+            .object = object.downgrade();
+        Ok(Value::Object(object))
+    }
+
+    // the canvas a "bitmaprenderer" context draws, as script sees it and as an element
+    pub(super) fn renderer_canvas(&mut self, this: &Value) -> Result<(Value, NodeId), ScriptError> {
+        let canvas = match this {
+            Value::Object(object) => object.borrow().get(&renderer_canvas_key()).cloned(),
+            _ => None,
+        };
+        let node = match &canvas {
+            Some(Value::Element(handle)) => Some(handle.id),
+            Some(canvas) => Self::offscreen_element(canvas).map(|handle| handle.id),
+            None => None,
+        };
+        match (canvas, node) {
+            (Some(canvas), Some(node)) => Ok((canvas, node)),
+            _ => Err(self.type_error("Illegal invocation")),
+        }
+    }
+
+    // transferFromImageBitmap: the canvas shows the bitmap, which is left closed
+    pub(super) fn show_image_bitmap(
+        &mut self,
+        this: &Value,
+        bitmap: Option<&Value>,
+    ) -> Result<Value, ScriptError> {
+        const PREFIX: &str =
+            "Failed to execute 'transferFromImageBitmap' on 'ImageBitmapRenderingContext'";
+        let (_, node) = self.renderer_canvas(this)?;
+        let held = match bitmap {
+            None => {
+                return Err(self.type_error(format!(
+                    "{PREFIX}: 1 argument required, but only 0 present."
+                )));
+            }
+            Some(Value::Null | Value::Undefined) => None,
+            Some(Value::Object(object)) => match &object.borrow().class {
+                ObjectClass::ImageBitmap(held) => Some(held.clone()),
+                _ => None,
+            },
+            Some(_) => None,
+        };
+        if held.is_none() && !matches!(bitmap, Some(Value::Null | Value::Undefined)) {
+            return Err(self.type_error(format!(
+                "{PREFIX}: parameter 1 is not of type 'ImageBitmap'."
+            )));
+        }
+        let mut shown = None;
+        let tainted = held.as_ref().is_some_and(|held| held.tainted);
+        if let Some(held) = held {
+            let Some(bitmap) = held.pixels.borrow_mut().take() else {
+                return Err(self.throw_value(dom_exception(
+                    "InvalidStateError",
+                    &format!("{PREFIX}: The input ImageBitmap has been detached"),
+                )));
+            };
+            shown = Some(bitmap);
+        }
+        if let Some(renderer) = self.bitmap_renderers.get_mut(&node) {
+            if let Some(bitmap) = shown.as_mut().filter(|_| !renderer.alpha) {
+                bitmap.make_opaque();
+            }
+            renderer.shown = shown.map(|bitmap| Arc::new(bitmap.to_image()));
+            renderer.tainted = tainted;
+        }
+        Ok(Value::Undefined)
+    }
+
+    // leaves the size of what a "bitmaprenderer" canvas showed, as transferToImageBitmap does
+    pub(super) fn blank_renderer(&mut self, node: NodeId) {
+        if let Some(renderer) = self.bitmap_renderers.get_mut(&node)
+            && let Some(shown) = &renderer.shown
+        {
+            let blank = Bitmap::new(shown.width, shown.height);
+            renderer.shown = Some(Arc::new(blank.to_image()));
+            renderer.tainted = false;
+        }
     }
 
     pub(super) fn canvas_element_member(
@@ -3724,7 +3893,10 @@ impl ScriptRuntime {
                     .map(|image| Bitmap::from_image(&image))
             })
             .or_else(|| {
-                let image = self.canvas_links.picture(node)?;
+                let image = self
+                    .canvas_links
+                    .picture(node)
+                    .or_else(|| self.bitmap_renderers.get(&node)?.shown.clone())?;
                 Some(Bitmap::from_image(&image))
             })
     }
@@ -4064,7 +4236,7 @@ impl ScriptRuntime {
         if let Some(context) = self.canvas_contexts.get(&node) {
             return context.borrow().tainted;
         }
-        if self.canvas_links.is_tainted(node) {
+        if self.canvas_links.is_tainted(node) || self.renderer_is_tainted(node) {
             return true;
         }
         let document = self.document.borrow();

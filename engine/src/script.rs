@@ -1820,6 +1820,7 @@ pub struct ScriptRuntime {
     viewport: ViewportMetrics,
     canvas_contexts: HashMap<NodeId, CanvasContextHandle>,
     canvas_links: offscreen::CanvasLinks,
+    bitmap_renderers: HashMap<NodeId, canvas::BitmapRenderer>,
     canvas_pictures: HashMap<NodeId, (std::sync::Arc<crate::image::Image>, canvas::Bitmap)>,
     // each canvas's WebGL context, with the object script holds
     webgl_contexts: HashMap<NodeId, webgl::WebGlHandle>,
@@ -3097,6 +3098,7 @@ impl ScriptRuntime {
             cookies: Vec::new(),
             canvas_contexts: HashMap::default(),
             canvas_links: offscreen::CanvasLinks::default(),
+            bitmap_renderers: HashMap::default(),
             canvas_pictures: HashMap::default(),
             webgl_contexts: HashMap::default(),
             #[cfg(feature = "webgpu")]
@@ -3525,6 +3527,7 @@ impl ScriptRuntime {
         self.scrolled.retain(|node| !gone(*node));
         self.canvas_contexts.retain(|node, _| !gone(*node));
         self.canvas_links.forget(&gone);
+        self.bitmap_renderers.retain(|node, _| !gone(*node));
         self.canvas_pictures.retain(|node, _| !gone(*node));
         self.forget_webgl(&gone);
         self.forget_webgpu(&gone);
@@ -11101,7 +11104,7 @@ impl ScriptRuntime {
                     )));
                 }
                 match kind.as_str() {
-                    "2d" if !self.has_webgl_context(node) && !self.has_webgpu_context(node) => {
+                    "2d" if !self.canvas_has_other_context(node) => {
                         let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                         self.canvas_context_object(Value::Element(handle.clone()), node, &options)
                     }
@@ -11115,6 +11118,10 @@ impl ScriptRuntime {
                         )
                     }
                     "webgpu" => self.webgpu_get_context(Value::Element(handle.clone()), node),
+                    "bitmaprenderer" => {
+                        let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                        self.bitmap_renderer(Value::Element(handle.clone()), node, &options)
+                    }
                     _ => Ok(Value::Null),
                 }
             }
@@ -18985,6 +18992,7 @@ impl ScriptRuntime {
             viewport: _,
             canvas_contexts: _,
             canvas_links: _,
+            bitmap_renderers: _,
             canvas_pictures: _,
             webgl_contexts: _,
             #[cfg(feature = "webgpu")]

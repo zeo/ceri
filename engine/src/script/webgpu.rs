@@ -2765,7 +2765,10 @@ impl ScriptRuntime {
         {
             return Ok(Value::Object(obj));
         }
-        if self.canvas_contexts.contains_key(&node) || self.has_webgl_context(node) {
+        if self.canvas_contexts.contains_key(&node)
+            || self.has_webgl_context(node)
+            || self.bitmap_renderers.contains_key(&node)
+        {
             return Ok(Value::Null);
         }
         let state = Rc::new(GpuCanvasContextState {

@@ -411,7 +411,7 @@ impl ScriptRuntime {
             OffscreenMember::GetContext => {
                 let kind = self.coerce_string(first)?;
                 Ok(match kind.as_str() {
-                    "2d" if !self.has_webgl_context(node) && !self.has_webgpu_context(node) => {
+                    "2d" if !self.canvas_has_other_context(node) => {
                         let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                         return self.canvas_context_object(this.clone(), node, &options);
                     }
@@ -422,7 +422,11 @@ impl ScriptRuntime {
                     "webgpu" => {
                         return self.webgpu_get_context(this.clone(), node);
                     }
-                    "2d" | "bitmaprenderer" => Value::Null,
+                    "bitmaprenderer" => {
+                        let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                        return self.bitmap_renderer(this.clone(), node, &options);
+                    }
+                    "2d" => Value::Null,
                     _ => {
                         return Err(self.type_error(format!(
                             "Failed to execute 'getContext' on 'OffscreenCanvas': The provided value '{kind}' is not a valid enum value of type OffscreenRenderingContextType."
@@ -460,6 +464,7 @@ impl ScriptRuntime {
                     .unwrap_or_else(|| Bitmap::new(width, height));
                 let tainted = self.source_is_tainted(&this);
                 self.reset_canvas(node);
+                self.blank_renderer(node);
                 Ok(self.image_bitmap_object(bitmap, tainted))
             }
         }
@@ -570,6 +575,103 @@ mod tests {
                 "InvalidStateError",
             ]
         );
+    }
+
+    #[test]
+    fn a_bitmaprenderer_context_shows_the_bitmaps_it_is_given() {
+        let mut runtime = page(
+            r#"<canvas id="a" width="20" height="10"></canvas><canvas id="b" width="4" height="4"></canvas>"#,
+        );
+        runtime
+            .execute(
+                r##"
+                const attempt = (act) => { try { return String(act()); } catch (error) { return `${error.name}: ${error.message}`; } };
+                const solid = (width, height, color) => {
+                    const canvas = new OffscreenCanvas(width, height);
+                    const pen = canvas.getContext("2d");
+                    pen.fillStyle = color;
+                    pen.fillRect(0, 0, width, height);
+                    return canvas.transferToImageBitmap();
+                };
+                const pixel = (source) => {
+                    const pen = new OffscreenCanvas(1, 1).getContext("2d");
+                    pen.drawImage(source, 0, 0);
+                    return pen.getImageData(0, 0, 1, 1).data.join();
+                };
+                const a = document.getElementById("a");
+                const show = a.getContext("bitmaprenderer");
+                console.log(String(show), show instanceof ImageBitmapRenderingContext, show.canvas === a, a.getContext("bitmaprenderer") === show);
+                console.log(a.getContext("2d"), a.getContext("webgl"), attempt(() => a.transferControlToOffscreen()).split(":")[0]);
+                const taken = document.createElement("canvas");
+                taken.getContext("2d");
+                console.log(taken.getContext("bitmaprenderer"));
+                const red = solid(5, 4, "#c80000");
+                show.transferFromImageBitmap(red);
+                console.log(pixel(a), red.width, a.width);
+                console.log(attempt(() => show.transferFromImageBitmap(red)));
+                console.log(attempt(() => show.transferFromImageBitmap()));
+                console.log(attempt(() => show.transferFromImageBitmap({})));
+                console.log(attempt(() => show.transferFromImageBitmap.call({}, null)));
+                console.log(pixel(a));
+                show.transferFromImageBitmap(null);
+                console.log(pixel(a));
+                show.transferFromImageBitmap(solid(5, 4, "#00c800"));
+                document.getElementById("b").getContext("bitmaprenderer", { alpha: false })
+                    .transferFromImageBitmap(solid(2, 2, "rgba(200, 0, 0, 0.5)"));
+                const off = new OffscreenCanvas(6, 6);
+                off.getContext("bitmaprenderer").transferFromImageBitmap(solid(3, 3, "#0000c8"));
+                const first = off.transferToImageBitmap(), second = off.transferToImageBitmap();
+                console.log(first.width, pixel(first), second.width, pixel(second));
+                "##,
+            )
+            .expect("bitmaps");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "[object ImageBitmapRenderingContext] true true true",
+                "null null InvalidStateError",
+                "null",
+                "200,0,0,255 0 20",
+                "InvalidStateError: Failed to execute 'transferFromImageBitmap' on 'ImageBitmapRenderingContext': The input ImageBitmap has been detached",
+                "TypeError: Failed to execute 'transferFromImageBitmap' on 'ImageBitmapRenderingContext': 1 argument required, but only 0 present.",
+                "TypeError: Failed to execute 'transferFromImageBitmap' on 'ImageBitmapRenderingContext': parameter 1 is not of type 'ImageBitmap'.",
+                "TypeError: Illegal invocation",
+                "200,0,0,255",
+                "0,0,0,0",
+                "3 0,0,200,255 3 0,0,0,0",
+            ]
+        );
+        let mut layers: Vec<_> = runtime
+            .canvas_layers()
+            .iter()
+            .map(|layer| {
+                let pixel = layer.image.pixels[0];
+                (layer.image.width, pixel.red, pixel.green, pixel.alpha)
+            })
+            .collect();
+        layers.sort_unstable();
+        assert_eq!(layers, [(2, 100, 0, 255), (5, 0, 200, 255)]);
+    }
+
+    #[test]
+    fn a_bitmaprenderer_context_lives_as_long_as_its_canvas() {
+        let mut runtime = page(r#"<canvas id="a"></canvas>"#);
+        runtime
+            .execute(
+                r##"
+                document.getElementById("a").getContext("bitmaprenderer").mark = "kept";
+                document.createElement("canvas").getContext("bitmaprenderer");
+                "##,
+            )
+            .expect("contexts");
+        runtime.collect_garbage();
+        runtime
+            .execute(
+                r##"console.log(document.getElementById("a").getContext("bitmaprenderer").mark);"##,
+            )
+            .expect("mark");
+        assert_eq!(runtime.logs(), ["kept"]);
+        assert_eq!(runtime.bitmap_renderers.len(), 1);
     }
 
     #[test]

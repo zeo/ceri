@@ -305,6 +305,8 @@ pub(super) enum Native {
     ImageBitmapWidth,
     ImageBitmapHeight,
     ImageBitmapClose,
+    BitmapRendererCanvas,
+    BitmapRendererTransfer,
     HostCreateRealm,
     HostEvalScript(u16),
     HostDetachArrayBuffer,
@@ -709,6 +711,7 @@ const HOST_INTERFACES: &[&str] = &[
     "CanvasGradient",
     "CanvasPattern",
     "ImageBitmap",
+    "ImageBitmapRenderingContext",
     "VisualViewport",
     "ViewTransition",
     "IntersectionObserverEntry",
@@ -3122,6 +3125,14 @@ fn init_platform_web_apis(
             .borrow_mut()
             .define_key("close", Property::hidden(Value::Object(close)));
     }
+    let renderer = &hosts["ImageBitmapRenderingContext"];
+    build.getter(renderer, "canvas", Native::BitmapRendererCanvas, None);
+    build.method(
+        renderer,
+        "transferFromImageBitmap",
+        Native::BitmapRendererTransfer,
+        1,
+    );
     let streams =
         super::streams::create(build, object_prototype, async_iterator_prototype, globals);
     let file_system = super::filesystem::create(
@@ -4962,6 +4973,8 @@ impl ScriptRuntime {
             Native::ImageBitmapWidth | Native::ImageBitmapHeight | Native::ImageBitmapClose => {
                 self.call_image_bitmap(native, this)
             }
+            Native::BitmapRendererCanvas => self.renderer_canvas(&this).map(|(canvas, _)| canvas),
+            Native::BitmapRendererTransfer => self.show_image_bitmap(&this, arguments.first()),
             Native::FetchAbort(id) => self.abort_fetch(*id),
             Native::Source(member) => self.call_source(*member, this),
             Native::Worker(member) => self.call_worker(*member, this, arguments),

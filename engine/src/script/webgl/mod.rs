@@ -832,7 +832,7 @@ impl ScriptRuntime {
                 Value::Null
             });
         }
-        if self.canvas_contexts.contains_key(&node) || self.has_webgpu_context(node) {
+        if self.canvas_has_context(node) {
             return Ok(Value::Null);
         }
         let options = self.context_options(options)?;
