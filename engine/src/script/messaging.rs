@@ -66,10 +66,11 @@ pub(super) fn create(
     PortInterfaces { prototype }
 }
 
-// a cloned value and the ports handed over with it
+// a cloned value and the ports and offscreen canvases handed over with it
 pub(super) struct Message {
     value: CloneValue,
     ports: Vec<PortEnd>,
+    canvases: Vec<offscreen::MovedCanvas>,
 }
 
 // the runtime and object a port lives in, and how to wake that runtime
@@ -211,10 +212,18 @@ impl ScriptRuntime {
                 "the transfer list contains the source port",
             ));
         }
+        let canvases: Vec<NodeId> = items
+            .iter()
+            .filter_map(|item| match item {
+                TransferItem::Canvas(node) => Some(*node),
+                _ => None,
+            })
+            .collect();
         let value = clone_in(
             value.unwrap_or(&Value::Undefined),
             CloneContext {
                 ports: ports.clone(),
+                canvases: canvases.clone(),
                 ..CloneContext::new(MAX_CLONE_BYTES)
             },
         )?;
@@ -223,7 +232,15 @@ impl ScriptRuntime {
             .into_iter()
             .filter_map(|id| self.release_port(id))
             .collect();
-        Ok(Message { value, ports })
+        let canvases = canvases
+            .into_iter()
+            .map(|node| self.release_canvas(node))
+            .collect();
+        Ok(Message {
+            value,
+            ports,
+            canvases,
+        })
     }
 
     // the message's value here, and the ports that came with it
@@ -236,8 +253,12 @@ impl ScriptRuntime {
             .into_iter()
             .map(|end| Value::Object(self.adopt_port(end)))
             .collect();
+        let mut handed = ports.clone();
+        for canvas in message.canvases {
+            handed.push(self.adopt_canvas(canvas));
+        }
         let value = match message.value {
-            CloneValue::Graph { nodes, root } => into_graph_value(nodes, *root, &ports)?,
+            CloneValue::Graph { nodes, root } => into_graph_value(nodes, *root, &handed)?,
             value => value.into_value()?,
         };
         Ok((value, ports))

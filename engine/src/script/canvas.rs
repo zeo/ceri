@@ -797,6 +797,16 @@ impl Default for Settings {
 }
 
 impl CanvasContextData {
+    fn present(&mut self) -> Option<Arc<Image>> {
+        if self.bitmap.pixels.is_empty() {
+            return None;
+        }
+        if self.snapshot.is_none() {
+            self.snapshot = Some(Arc::new(self.shown().to_image()));
+        }
+        self.snapshot.clone()
+    }
+
     pub(super) fn trace(&self, tracer: &mut heap::Tracer) {
         for state in self.saved.iter().chain([&self.state]) {
             for paint in [&state.fill_style, &state.stroke_style] {
@@ -2504,22 +2514,47 @@ impl ScriptRuntime {
             .filter_map(|context| {
                 let mut context = context.borrow_mut();
                 let node = context.node;
-                if context.bitmap.pixels.is_empty() || !document.is_connected(node) {
+                if !document.is_connected(node) {
                     return None;
                 }
-                if context.snapshot.is_none() {
-                    context.snapshot = Some(std::sync::Arc::new(context.shown().to_image()));
-                }
-                Some(ImageLayer {
-                    node,
-                    image: context.snapshot.clone()?,
-                    background: None,
-                    captions: None,
-                })
+                Some((node, context.present()?))
             })
-            .collect::<Vec<_>>();
+            .chain(
+                self.canvas_links
+                    .pictures()
+                    .filter(|(node, _)| document.is_connected(*node)),
+            )
+            .map(|(node, image)| ImageLayer {
+                node,
+                image,
+                background: None,
+                captions: None,
+            });
         layers.extend(drawn);
         layers
+    }
+
+    // what paint would show for a canvas a context draws
+    pub(super) fn present_canvas(&self, node: NodeId) -> Option<Arc<Image>> {
+        match self.canvas_contexts.get(&node) {
+            Some(context) => context.borrow_mut().present(),
+            None => self
+                .present_webgl(node)
+                .or_else(|| self.present_webgpu(node)),
+        }
+    }
+
+    pub(super) fn canvas_has_context(&self, node: NodeId) -> bool {
+        self.canvas_contexts.contains_key(&node)
+            || self.has_webgl_context(node)
+            || self.has_webgpu_context(node)
+    }
+
+    pub(super) fn canvas_is_tainted(&self, node: NodeId) -> bool {
+        self.canvas_contexts
+            .get(&node)
+            .is_some_and(|context| context.borrow().tainted)
+            || self.canvas_links.is_tainted(node)
     }
 
     pub(super) fn canvas_element_member(
@@ -2529,6 +2564,14 @@ impl ScriptRuntime {
         value: Option<Value>,
     ) -> Result<Value, ScriptError> {
         let node = handle.id;
+        if value.is_some() && self.canvas_links.is_placeholder(node) {
+            return Err(self.throw_value(dom_exception(
+                "InvalidStateError",
+                &format!(
+                    "Failed to set the '{name}' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen()."
+                ),
+            )));
+        }
         let (width, height) = canvas_size(&self.document.borrow(), node);
         Ok(match (name, value) {
             ("width", None) => Value::Number(f64::from(width)),
@@ -2588,11 +2631,7 @@ impl ScriptRuntime {
             }
             _ => 92,
         };
-        if self
-            .canvas_contexts
-            .get(&node)
-            .is_some_and(|context| context.borrow().tainted)
-        {
+        if self.canvas_is_tainted(node) {
             return Err(self.throw_value(dom_exception(
                 "SecurityError",
                 &format!(
@@ -3684,6 +3723,10 @@ impl ScriptRuntime {
                     .or_else(|| self.webgpu_image(node))
                     .map(|image| Bitmap::from_image(&image))
             })
+            .or_else(|| {
+                let image = self.canvas_links.picture(node)?;
+                Some(Bitmap::from_image(&image))
+            })
     }
 
     // the pixels a WebGL upload takes from an image source: rows from the top, alpha not
@@ -3802,11 +3845,7 @@ impl ScriptRuntime {
             }
             _ => 92,
         };
-        if self
-            .canvas_contexts
-            .get(&node)
-            .is_some_and(|context| context.borrow().tainted)
-        {
+        if self.canvas_is_tainted(node) {
             return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
                 "SecurityError",
                 "Failed to execute 'convertToBlob' on 'OffscreenCanvas': Tainted OffscreenCanvas may not be exported.",
@@ -3846,7 +3885,17 @@ impl ScriptRuntime {
 
     fn canvas_source(&mut self, source: &Value) -> Result<Option<Measured>, ScriptError> {
         // an OffscreenCanvas draws as the canvas element behind it
-        let behind = Self::offscreen_element(source).map(Value::Element);
+        let behind = Self::offscreen_element(source);
+        if behind
+            .as_ref()
+            .is_some_and(|handle| self.canvas_links.is_detached(handle.id))
+        {
+            return Err(self.throw_value(dom_exception(
+                "InvalidStateError",
+                "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The image source is detached.",
+            )));
+        }
+        let behind = behind.map(Value::Element);
         let source = behind.as_ref().unwrap_or(source);
         // an ImageBitmap carries its pixels in ObjectClass::ImageBitmap until closed
         if let Value::Object(obj) = source {
@@ -4014,6 +4063,9 @@ impl ScriptRuntime {
     fn taints_canvas(&self, node: NodeId) -> bool {
         if let Some(context) = self.canvas_contexts.get(&node) {
             return context.borrow().tainted;
+        }
+        if self.canvas_links.is_tainted(node) {
+            return true;
         }
         let document = self.document.borrow();
         let chosen = self

@@ -985,6 +985,61 @@ mod tests {
     "#;
 
     #[test]
+    fn a_worker_draws_and_resizes_the_pages_canvas() {
+        let page = r##"
+            document.body.innerHTML = '<canvas id="c" width="20" height="10"></canvas><canvas id="g" width="4" height="4"></canvas>';
+            const worker = new Worker("/w.js");
+            const c = document.getElementById("c").transferControlToOffscreen();
+            const g = document.getElementById("g").transferControlToOffscreen();
+            worker.onmessage = (event) => console.log(event.data);
+            worker.postMessage({ c, g }, [c, g]);
+        "##;
+        let source = r##"
+            onmessage = ({ data, ports }) => {
+                const pen = data.c.getContext("2d");
+                const gl = data.g.getContext("webgl");
+                gl.clearColor(0, 1, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                let frames = 0;
+                const draw = (now) => {
+                    frames += 1;
+                    if (frames === 3) data.c.width = 16;
+                    pen.fillStyle = `rgb(${frames}, 0, 0)`;
+                    pen.fillRect(0, 0, 20, 10);
+                    if (frames < 5) requestAnimationFrame(draw);
+                    else postMessage([ports.length, typeof now].join());
+                };
+                requestAnimationFrame(draw);
+            };
+        "##;
+        let (mut runtime, logs) = run(page, &[("/w.js", source)], 1);
+        assert_eq!(logs, ["0,number"]);
+        let shown = |runtime: &ScriptRuntime| {
+            let mut pictures: Vec<_> = runtime
+                .canvas_layers()
+                .iter()
+                .map(|layer| {
+                    let first = layer.image.pixels[0];
+                    (layer.image.width, first.red, first.green)
+                })
+                .collect();
+            pictures.sort_unstable();
+            pictures
+        };
+        let last = [(4, 0, 255), (16, 5, 0)];
+        step(&mut runtime, |runtime| shown(runtime) == last);
+        assert_eq!(shown(&runtime), last);
+        runtime
+            .execute(
+                r#"worker.terminate(); const shownCanvas = document.getElementById("c"); console.log(shownCanvas.width, shownCanvas.height);"#,
+            )
+            .expect("terminate");
+        runtime.pump().expect("pump");
+        assert_eq!(shown(&runtime), last);
+        assert_eq!(runtime.logs()[1], "16 10");
+    }
+
+    #[test]
     fn a_worker_has_its_own_global_scope() {
         let source = r#"
             const tag = (value) => Object.prototype.toString.call(value);

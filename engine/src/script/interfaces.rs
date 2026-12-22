@@ -1391,6 +1391,7 @@ static INTERFACES: &[Interface] = &[
             ("captureStream", Method(0)),
             ("toDataURL", Method(0)),
             ("toBlob", Method(1)),
+            ("transferControlToOffscreen", Method(0)),
         ],
     },
     Interface {
@@ -3638,6 +3639,7 @@ impl ScriptRuntime {
             | ("show" | "showModal" | "close" | "requestClose", Access::Call) => {
                 self.dialog_member(handle, member.name(), member.access, first.clone())?
             }
+            ("transferControlToOffscreen", Access::Call) => self.transfer_control(node)?,
             ("toDataURL" | "toBlob", Access::Call) => {
                 self.export_canvas(node, member.name(), arguments)?
             }

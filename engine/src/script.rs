@@ -1107,8 +1107,8 @@ enum CloneValue {
     BoxedBool(bool),
     BoxedNumber(f64),
     FileHandle(filesystem::Entry),
-    // a port the message brings, by its place among them
-    Port(usize),
+    // a port or canvas the message brings, by its place among them
+    Handed(usize),
     BoxedString(String),
     BoxedBigInt(String),
     BigInt(String),
@@ -1819,12 +1819,12 @@ pub struct ScriptRuntime {
     cookies: Vec<(String, String, Option<f64>)>,
     viewport: ViewportMetrics,
     canvas_contexts: HashMap<NodeId, CanvasContextHandle>,
+    canvas_links: offscreen::CanvasLinks,
     canvas_pictures: HashMap<NodeId, (std::sync::Arc<crate::image::Image>, canvas::Bitmap)>,
     // each canvas's WebGL context, with the object script holds
     webgl_contexts: HashMap<NodeId, webgl::WebGlHandle>,
     #[cfg(feature = "webgpu")]
     webgpu_contexts: HashMap<NodeId, webgpu::WebGpuHandle>,
-    // the OffscreenCanvas objects standing in front of canvas elements no document holds
     logs: Vec<String>,
     console_entries: VecDeque<(String, String)>,
     host_muted: bool,
@@ -3096,6 +3096,7 @@ impl ScriptRuntime {
             scroll_ended: Vec::new(),
             cookies: Vec::new(),
             canvas_contexts: HashMap::default(),
+            canvas_links: offscreen::CanvasLinks::default(),
             canvas_pictures: HashMap::default(),
             webgl_contexts: HashMap::default(),
             #[cfg(feature = "webgpu")]
@@ -3523,6 +3524,7 @@ impl ScriptRuntime {
         self.scroll_offsets.retain(|node, _| !gone(*node));
         self.scrolled.retain(|node| !gone(*node));
         self.canvas_contexts.retain(|node, _| !gone(*node));
+        self.canvas_links.forget(&gone);
         self.canvas_pictures.retain(|node, _| !gone(*node));
         self.forget_webgl(&gone);
         self.forget_webgpu(&gone);
@@ -6103,7 +6105,7 @@ impl ScriptRuntime {
         }
         let _profile = crate::profile::scope("script: workers");
         self.pump_workers()?;
-        Ok(executed)
+        Ok(executed + self.present_offscreens())
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -7414,7 +7416,7 @@ impl ScriptRuntime {
             + self.pump_media()
             + self.settle_async_waits();
         self.drain_microtasks()?;
-        Ok(processed)
+        Ok(processed + self.present_offscreens())
     }
 
     fn element_node_name_js(&self, handle: &ElementHandle) -> JsStr {
@@ -11092,6 +11094,12 @@ impl ScriptRuntime {
                     .map(|value| self.coerce_string(value.clone()))
                     .transpose()?
                     .unwrap_or_default();
+                if self.canvas_links.is_placeholder(node) {
+                    return Err(self.throw_value(dom_exception(
+                        "InvalidStateError",
+                        "Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen.",
+                    )));
+                }
                 match kind.as_str() {
                     "2d" if !self.has_webgl_context(node) && !self.has_webgpu_context(node) => {
                         let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
@@ -14258,8 +14266,10 @@ struct CloneContext {
     has_shared_or_cycle: bool,
     // a clone bound for storage outlives the memory a SharedArrayBuffer shares
     for_storage: bool,
-    // ports the transfer list hands over, the only ones a clone may hold
+    // ports and offscreen canvases the transfer list hands over, the only ones a clone may
+    // hold
     ports: Vec<u32>,
+    canvases: Vec<NodeId>,
 }
 
 impl CloneContext {
@@ -14273,6 +14283,7 @@ impl CloneContext {
             has_shared_or_cycle: false,
             for_storage: false,
             ports: Vec::new(),
+            canvases: Vec::new(),
         }
     }
 
@@ -14389,6 +14400,7 @@ enum TransferItem {
     Buffer(BytesHandle),
     ImageBitmap(canvas::ImageBitmapHandle),
     Port(u32),
+    Canvas(NodeId),
 }
 
 // a transfer hands a buffer's bytes or bitmap's pixels to the copy, leaving the original detached
@@ -14403,7 +14415,7 @@ fn detach_buffers(items: Vec<TransferItem>) {
             TransferItem::ImageBitmap(bitmap) => {
                 bitmap.pixels.borrow_mut().take();
             }
-            TransferItem::Port(_) => {}
+            TransferItem::Port(_) | TransferItem::Canvas(_) => {}
         }
     }
 }
@@ -14446,6 +14458,20 @@ impl ScriptRuntime {
                     )));
                 }
                 items.push(TransferItem::Port(id));
+                continue;
+            }
+            if let Some(handle) = Self::offscreen_element(&item) {
+                let node = handle.id;
+                self.check_canvas_moves(node)?;
+                if items
+                    .iter()
+                    .any(|seen| matches!(seen, TransferItem::Canvas(canvas) if *canvas == node))
+                {
+                    return Err(data_clone_error(format!(
+                        "OffscreenCanvas at index {index} is a duplicate of an earlier OffscreenCanvas"
+                    )));
+                }
+                items.push(TransferItem::Canvas(node));
                 continue;
             }
             match item {
@@ -14661,9 +14687,22 @@ fn clone_object_class(
                 .iter()
                 .position(|port| *port == id)
                 .ok_or_else(|| data_clone_error("value is not cloneable"))?;
-            // only a graph can point at the ports made where it arrives
+            // only a graph can point at what is made where it arrives
             context.has_shared_or_cycle = true;
-            CloneValue::Port(index)
+            CloneValue::Handed(index)
+        }
+        ObjectClass::Offscreen(handle) => {
+            let index = context
+                .canvases
+                .iter()
+                .position(|canvas| *canvas == handle.id)
+                .ok_or_else(|| {
+                    data_clone_error(
+                        "An OffscreenCanvas could not be cloned because it was not transferred.",
+                    )
+                })?;
+            context.has_shared_or_cycle = true;
+            CloneValue::Handed(context.ports.len() + index)
         }
         ObjectClass::FileSystem(object) => match object.entry() {
             Some(entry) => CloneValue::FileHandle(entry),
@@ -15108,16 +15147,16 @@ fn populate_clone_containers(
 fn into_graph_value(
     nodes: Vec<CloneValue>,
     root: CloneValue,
-    ports: &[Value],
+    handed: &[Value],
 ) -> Result<Value, ScriptError> {
     // pass 1: allocate shells for every referenced node so cycles and aliases share identity
     let mut graph_shells = Vec::with_capacity(nodes.len());
     for node in &nodes {
         graph_shells.push(match node {
-            CloneValue::Port(index) => ports
+            CloneValue::Handed(index) => handed
                 .get(*index)
                 .cloned()
-                .ok_or_else(|| data_clone_error("a message lost its port"))?,
+                .ok_or_else(|| data_clone_error("a message lost what it handed over"))?,
             node => alloc_clone_shell(node)?,
         });
     }
@@ -15521,7 +15560,9 @@ fn write_clone_value(
     }
     match value {
         CloneValue::Undefined => writer.write_u8(0),
-        CloneValue::Port(_) => return Err(storage_invalid("a port cannot be stored")),
+        CloneValue::Handed(_) => {
+            return Err(storage_invalid("a port or canvas cannot be stored"));
+        }
         CloneValue::Null => writer.write_u8(1),
         CloneValue::Bool(false) => writer.write_u8(2),
         CloneValue::Bool(true) => writer.write_u8(3),
@@ -18943,6 +18984,7 @@ impl ScriptRuntime {
             cookies: _,
             viewport: _,
             canvas_contexts: _,
+            canvas_links: _,
             canvas_pictures: _,
             webgl_contexts: _,
             #[cfg(feature = "webgpu")]

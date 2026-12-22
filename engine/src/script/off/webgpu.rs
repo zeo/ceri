@@ -74,6 +74,13 @@ impl ScriptRuntime {
         Vec::new()
     }
 
+    pub(super) fn present_webgpu(
+        &self,
+        _node: NodeId,
+    ) -> Option<std::sync::Arc<crate::image::Image>> {
+        None
+    }
+
     pub(super) fn webgpu_image(&self, _node: NodeId) -> Option<crate::image::Image> {
         None
     }

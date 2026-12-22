@@ -888,25 +888,33 @@ impl ScriptRuntime {
     pub(super) fn webgl_layers(&self) -> Vec<crate::layout::ImageLayer> {
         let document = self.document.borrow();
         self.webgl_contexts
-            .iter()
-            .filter(|(node, _)| document.is_connected(**node))
-            .filter_map(|(node, (_, context))| {
-                let mut context = context.borrow_mut();
-                if context.gl.width == 0 || context.gl.height == 0 {
-                    return None;
-                }
-                if context.gl.dirty || context.snapshot.is_none() {
-                    let image = context.gl.present();
-                    context.snapshot = Some(std::sync::Arc::new(image));
-                }
+            .keys()
+            .filter(|node| document.is_connected(**node))
+            .filter_map(|node| {
                 Some(crate::layout::ImageLayer {
                     node: *node,
-                    image: context.snapshot.clone()?,
+                    image: self.present_webgl(*node)?,
                     background: None,
                     captions: None,
                 })
             })
             .collect()
+    }
+
+    pub(super) fn present_webgl(
+        &self,
+        node: NodeId,
+    ) -> Option<std::sync::Arc<crate::image::Image>> {
+        let (_, context) = self.webgl_contexts.get(&node)?;
+        let mut context = context.borrow_mut();
+        if context.gl.width == 0 || context.gl.height == 0 {
+            return None;
+        }
+        if context.gl.dirty || context.snapshot.is_none() {
+            let image = context.gl.present();
+            context.snapshot = Some(std::sync::Arc::new(image));
+        }
+        context.snapshot.clone()
     }
 
     // the pixels of a WebGL canvas for drawImage, toDataURL and the like: the drawing buffer,

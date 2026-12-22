@@ -1,11 +1,93 @@
 // OffscreenCanvas over a canvas element no document holds: its 2d context, exports and image
-// bitmaps are the element's, and script sees only the OffscreenCanvas
+// bitmaps are the element's, and script sees only the OffscreenCanvas; one that took control of
+// a page's canvas sends it each new picture, from whichever runtime it has been handed to
 
 use super::canvas::Bitmap;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::*;
+use crate::image::Image;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+#[derive(Clone)]
+struct Picture {
+    image: Option<Arc<Image>>,
+    size: (u32, u32),
+    tainted: bool,
+}
+
+// the way from an OffscreenCanvas to the page's canvas it stands in for
+struct Screen {
+    // the latest picture, until the page takes it
+    arrived: Mutex<Option<Picture>>,
+    wake: Option<crate::bridge::Waker>,
+}
+
+impl Screen {
+    fn arrived(&self) -> MutexGuard<'_, Option<Picture>> {
+        self.arrived.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct Link {
+    screen: Arc<Screen>,
+    sent: Option<Arc<Image>>,
+    size: (u32, u32),
+}
+
+// an OffscreenCanvas on its way to another runtime
+pub(super) struct MovedCanvas {
+    size: (u32, u32),
+    link: Option<Link>,
+}
+
+struct Placeholder {
+    screen: Arc<Screen>,
+    shown: Option<Picture>,
+}
+
+#[derive(Default)]
+pub(super) struct CanvasLinks {
+    // by the element behind each OffscreenCanvas
+    linked: HashMap<NodeId, Link>,
+    detached: HashSet<NodeId>,
+    // the page's canvases that gave up control
+    placeholders: HashMap<NodeId, Placeholder>,
+}
+
+impl CanvasLinks {
+    pub(super) fn is_detached(&self, node: NodeId) -> bool {
+        self.detached.contains(&node)
+    }
+
+    pub(super) fn is_placeholder(&self, node: NodeId) -> bool {
+        self.placeholders.contains_key(&node)
+    }
+
+    pub(super) fn is_tainted(&self, node: NodeId) -> bool {
+        self.placeholders
+            .get(&node)
+            .and_then(|placeholder| placeholder.shown.as_ref())
+            .is_some_and(|shown| shown.tainted)
+    }
+
+    pub(super) fn picture(&self, node: NodeId) -> Option<Arc<Image>> {
+        self.placeholders.get(&node)?.shown.as_ref()?.image.clone()
+    }
+
+    pub(super) fn pictures(&self) -> impl Iterator<Item = (NodeId, Arc<Image>)> + '_ {
+        self.placeholders
+            .keys()
+            .filter_map(|&node| Some((node, self.picture(node)?)))
+    }
+
+    pub(super) fn forget(&mut self, gone: &dyn Fn(NodeId) -> bool) {
+        self.linked.retain(|node, _| !gone(*node));
+        self.detached.retain(|node| !gone(*node));
+        self.placeholders.retain(|node, _| !gone(*node));
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum OffscreenMember {
@@ -95,7 +177,155 @@ impl ScriptRuntime {
         }
     }
 
-    // the OffscreenCanvas a context's canvas element stands behind, for context.canvas
+    // canvas.transferControlToOffscreen()
+    pub(super) fn transfer_control(&mut self, node: NodeId) -> Result<Value, ScriptError> {
+        let refusal = if self.canvas_links.is_placeholder(node) {
+            Some("Cannot transfer control from a canvas for more than one time.")
+        } else if self.canvas_has_context(node) {
+            Some("Cannot transfer control from a canvas that has a rendering context.")
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return Err(self.throw_value(dom_exception(
+                "InvalidStateError",
+                &format!(
+                    "Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': {refusal}"
+                ),
+            )));
+        }
+        let size = super::canvas::canvas_size(&self.document.borrow(), node);
+        let screen = Arc::new(Screen {
+            arrived: Mutex::new(None),
+            wake: self.socket_waker(),
+        });
+        self.canvas_links.placeholders.insert(
+            node,
+            Placeholder {
+                screen: screen.clone(),
+                shown: None,
+            },
+        );
+        Ok(self.adopt_canvas(MovedCanvas {
+            size,
+            link: Some(Link {
+                screen,
+                sent: None,
+                size,
+            }),
+        }))
+    }
+
+    // whether a transfer list may hand the OffscreenCanvas over
+    pub(super) fn check_canvas_moves(&mut self, node: NodeId) -> Result<(), ScriptError> {
+        if self.canvas_links.is_detached(node) {
+            return Err(data_clone_error(
+                "An OffscreenCanvas could not be transferred because it was detached.",
+            ));
+        }
+        if self.canvas_has_context(node) {
+            return Err(self.throw_value(dom_exception(
+                "InvalidStateError",
+                "An OffscreenCanvas could not be transferred because it had a rendering context.",
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_canvas(&mut self, node: NodeId) -> MovedCanvas {
+        let mut document = self.document.borrow_mut();
+        let size = super::canvas::canvas_size(&document, node);
+        for name in ["width", "height"] {
+            document.set_attribute(node, name, "0".to_string());
+        }
+        self.canvas_links.detached.insert(node);
+        MovedCanvas {
+            size,
+            link: self.canvas_links.linked.remove(&node),
+        }
+    }
+
+    pub(super) fn adopt_canvas(&mut self, canvas: MovedCanvas) -> Value {
+        let prototype = self.intrinsics.offscreen.prototype.clone();
+        let (node, object) = self.new_offscreen(canvas.size, prototype);
+        if let Some(link) = canvas.link {
+            self.canvas_links.linked.insert(node, link);
+        }
+        object
+    }
+
+    fn new_offscreen(
+        &mut self,
+        (width, height): (u32, u32),
+        prototype: ObjectHandle,
+    ) -> (NodeId, Value) {
+        let node = {
+            let mut document = self.document.borrow_mut();
+            let node = document.create_element("canvas");
+            document.set_attribute(node, "width", width.to_string());
+            document.set_attribute(node, "height", height.to_string());
+            node
+        };
+        let handle = self.node_handle(node);
+        let object = new_object(JsObject::with_prototype(
+            Some(prototype),
+            ObjectClass::Offscreen(handle),
+        ));
+        (node, Value::Object(object))
+    }
+
+    // sends what was drawn since the last time to the canvases it is for, and shows what
+    // arrived for this page's own; the count is of canvases with a new picture
+    pub(super) fn present_offscreens(&mut self) -> usize {
+        let mut linked = std::mem::take(&mut self.canvas_links.linked);
+        for (&node, link) in &mut linked {
+            // the page let go of its canvas
+            if Arc::strong_count(&link.screen) == 1 {
+                continue;
+            }
+            let image = self.present_canvas(node);
+            let size = super::canvas::canvas_size(&self.document.borrow(), node);
+            let same = match (&image, &link.sent) {
+                (Some(image), Some(sent)) => Arc::ptr_eq(image, sent),
+                (None, None) => true,
+                _ => false,
+            };
+            if same && size == link.size {
+                continue;
+            }
+            link.sent.clone_from(&image);
+            link.size = size;
+            *link.screen.arrived() = Some(Picture {
+                image,
+                size,
+                tainted: self.canvas_is_tainted(node),
+            });
+            if let Some(wake) = &link.screen.wake {
+                wake();
+            }
+        }
+        self.canvas_links.linked = linked;
+        let arrived: Vec<_> = self
+            .canvas_links
+            .placeholders
+            .iter_mut()
+            .filter_map(|(&node, placeholder)| {
+                let picture = placeholder.screen.arrived().take()?;
+                let size = picture.size;
+                placeholder.shown = Some(picture);
+                Some((node, size))
+            })
+            .collect();
+        for &(node, (width, height)) in &arrived {
+            if super::canvas::canvas_size(&self.document.borrow(), node) != (width, height) {
+                let handle = self.node_handle(node);
+                self.set_element_attribute(&handle, "width", width.to_string());
+                self.set_element_attribute(&handle, "height", height.to_string());
+            }
+        }
+        arrived.len()
+    }
+
     fn offscreen_size(&mut self, value: Value) -> Result<u32, ScriptError> {
         let number = self.coerce_number(value)?;
         if !number.is_finite() || number < 0.0 || number > f64::from(u32::MAX) {
@@ -115,23 +345,11 @@ impl ScriptRuntime {
         let height = arguments.get(1).cloned().unwrap_or(Value::Undefined);
         let width = self.offscreen_size(width)?;
         let height = self.offscreen_size(height)?;
-        let node = {
-            let mut document = self.document.borrow_mut();
-            let node = document.create_element("canvas");
-            document.set_attribute(node, "width", width.to_string());
-            document.set_attribute(node, "height", height.to_string());
-            node
-        };
-        let handle = self.node_handle(node);
         let prototype = match &new_target {
             Value::Object(_) => self.prototype_from_constructor(&new_target)?,
             _ => self.intrinsics.offscreen.prototype.clone(),
         };
-        let object = new_object(JsObject::with_prototype(
-            Some(prototype),
-            ObjectClass::Offscreen(handle),
-        ));
-        Ok(Value::Object(object))
+        Ok(self.new_offscreen((width, height), prototype).1)
     }
 
     pub(super) fn call_offscreen(
@@ -148,6 +366,26 @@ impl ScriptRuntime {
         };
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         let node = handle.id;
+        if self.canvas_links.is_detached(node) {
+            let refusal = match member {
+                OffscreenMember::GetContext => {
+                    "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"
+                }
+                OffscreenMember::TransferToImageBitmap => {
+                    "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from a detached OffscreenCanvas"
+                }
+                OffscreenMember::ConvertToBlob => {
+                    return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
+                        "InvalidStateError",
+                        "Failed to execute 'convertToBlob' on 'OffscreenCanvas': OffscreenCanvas object is detached.",
+                    ))));
+                }
+                _ => "",
+            };
+            if !refusal.is_empty() {
+                return Err(self.throw_value(dom_exception("InvalidStateError", refusal)));
+            }
+        }
         match member {
             OffscreenMember::Width | OffscreenMember::Height => {
                 let name = if member == OffscreenMember::Width {
@@ -231,6 +469,128 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page(html: &str) -> ScriptRuntime {
+        let document = crate::dom::Document::parse(html).expect("document should parse");
+        ScriptRuntime::new(Rc::new(RefCell::new(document)))
+    }
+
+    #[test]
+    fn a_canvas_shows_what_is_drawn_after_it_transfers_control() {
+        let mut runtime = page(r#"<canvas id="c" width="20" height="10"></canvas>"#);
+        runtime
+            .execute(
+                r##"
+                const c = document.getElementById("c");
+                const pixel = () => {
+                    const probe = new OffscreenCanvas(1, 1).getContext("2d");
+                    probe.drawImage(c, 0, 0);
+                    return probe.getImageData(0, 0, 1, 1).data.join();
+                };
+                const attempt = (act) => { try { return String(act()); } catch (error) { return `${error.name}: ${error.message}`; } };
+                const off = c.transferControlToOffscreen();
+                console.log(off instanceof OffscreenCanvas, off.width, off.height);
+                console.log(attempt(() => c.transferControlToOffscreen()));
+                console.log(attempt(() => c.getContext("nonsense")));
+                console.log(attempt(() => { c.width = 5; }));
+                console.log(attempt(() => { c.height = 5; }));
+                const drawn = document.createElement("canvas");
+                drawn.getContext("2d");
+                console.log(attempt(() => drawn.transferControlToOffscreen()));
+                const context = off.getContext("2d");
+                context.fillStyle = "#c80000";
+                context.fillRect(0, 0, 20, 10);
+                console.log(pixel());
+                "##,
+            )
+            .expect("transfer");
+        runtime.pump().expect("frame");
+        runtime
+            .execute("console.log(pixel()); off.width = 7; off.height = 3; console.log(c.width);")
+            .expect("resize");
+        runtime.pump().expect("frame");
+        runtime
+            .execute("console.log(c.width, c.height, pixel());")
+            .expect("read");
+        assert_eq!(runtime.pump().expect("nothing new"), 0);
+        assert_eq!(
+            runtime.logs(),
+            [
+                "true 20 10",
+                "InvalidStateError: Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Cannot transfer control from a canvas for more than one time.",
+                "InvalidStateError: Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen.",
+                "InvalidStateError: Failed to set the 'width' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen().",
+                "InvalidStateError: Failed to set the 'height' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen().",
+                "InvalidStateError: Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Cannot transfer control from a canvas that has a rendering context.",
+                "0,0,0,0",
+                "200,0,0,255",
+                "20",
+                "7 3 0,0,0,0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_transferred_offscreen_canvas_leaves_a_detached_one() {
+        let mut runtime = page("<p></p>");
+        runtime
+            .execute(
+                r##"
+                const attempt = (act) => { try { return String(act()); } catch (error) { return `${error.name}: ${error.message}`; } };
+                const off = new OffscreenCanvas(6, 4);
+                console.log(attempt(() => structuredClone(off)));
+                console.log(attempt(() => structuredClone(off, { transfer: [off, off] })));
+                const moved = structuredClone({ a: off, b: [off] }, { transfer: [off] });
+                console.log(moved.a === moved.b[0], moved.a instanceof OffscreenCanvas, moved.a.width, moved.a.height, off.width, off.height);
+                console.log(attempt(() => off.getContext("2d")));
+                console.log(attempt(() => off.transferToImageBitmap()));
+                console.log(attempt(() => new OffscreenCanvas(1, 1).getContext("2d").drawImage(off, 0, 0)));
+                console.log(attempt(() => structuredClone(off, { transfer: [off] })));
+                off.convertToBlob().catch((error) => console.log(error.name));
+                off.width = 5;
+                console.log(off.width);
+                console.log(!!moved.a.getContext("2d"));
+                console.log(attempt(() => structuredClone(moved.a, { transfer: [moved.a] })));
+                "##,
+            )
+            .expect("transfers");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "DataCloneError: An OffscreenCanvas could not be cloned because it was not transferred.",
+                "DataCloneError: OffscreenCanvas at index 1 is a duplicate of an earlier OffscreenCanvas",
+                "true true 6 4 0 0",
+                "InvalidStateError: Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached",
+                "InvalidStateError: Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from a detached OffscreenCanvas",
+                "InvalidStateError: Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The image source is detached.",
+                "DataCloneError: An OffscreenCanvas could not be transferred because it was detached.",
+                "5",
+                "true",
+                "InvalidStateError: An OffscreenCanvas could not be transferred because it had a rendering context.",
+                "InvalidStateError",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_context_alone_keeps_drawing_to_the_page() {
+        let mut runtime = page(r#"<canvas id="c" width="4" height="4"></canvas>"#);
+        runtime
+            .execute(
+                r#"globalThis.context = document.getElementById("c").transferControlToOffscreen().getContext("2d");"#,
+            )
+            .expect("transfer");
+        runtime.collect_garbage();
+        runtime.collect_garbage();
+        runtime.pump().expect("frame");
+        runtime
+            .execute(r##"context.fillStyle = "#00ff00"; context.fillRect(0, 0, 4, 4);"##)
+            .expect("draw");
+        assert!(runtime.pump().expect("frame") > 0);
+        let layers = runtime.canvas_layers();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].image.pixels[5].green, 255);
+    }
 
     #[test]
     fn offscreen_canvases_draw_export_and_hand_off_bitmaps() {

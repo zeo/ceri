@@ -2820,9 +2820,15 @@ impl ScriptRuntime {
             .collect()
     }
 
+    pub(super) fn present_webgpu(
+        &self,
+        node: NodeId,
+    ) -> Option<std::sync::Arc<crate::image::Image>> {
+        self.webgpu_contexts.get(&node)?.1.present_image()
+    }
+
     pub(super) fn webgpu_image(&self, node: NodeId) -> Option<crate::image::Image> {
-        let (_, ctx) = self.webgpu_contexts.get(&node)?;
-        ctx.present_image().map(|img| (*img).clone())
+        self.present_webgpu(node).map(|image| (*image).clone())
     }
 
     pub(super) fn forget_webgpu(&mut self, gone: &dyn Fn(NodeId) -> bool) {
