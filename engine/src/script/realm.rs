@@ -152,6 +152,7 @@ pub(super) enum Native {
     EventConstructor(&'static str),
     Range(super::ranges::RangeMember),
     Highlight(super::highlights::HighlightMember),
+    Transfer(super::transfer::TransferMember),
     FileSystem(super::filesystem::FileMember),
     RangeConstructor(&'static str),
     Window(super::geometry::WindowMethod),
@@ -700,6 +701,8 @@ const HOST_INTERFACES: &[&str] = &[
     "StyleSheetList",
     "MediaQueryList",
     "FileList",
+    "DataTransferItem",
+    "DataTransferItemList",
     "TextMetrics",
     "IdleDeadline",
     "Lock",
@@ -2827,6 +2830,26 @@ fn init_intl_and_hosts(
         globals.push((name, Value::Object(constructor)));
         hosts.insert(*name, prototype);
     }
+    let transfer = plain(object_prototype);
+    build.value(
+        &transfer,
+        "@@toStringTag",
+        Value::String("DataTransfer".into()),
+    );
+    let constructor = build.constructor(
+        Native::DataTransferConstructor,
+        "DataTransfer",
+        0,
+        &transfer,
+    );
+    globals.push(("DataTransfer", Value::Object(constructor)));
+    super::transfer::define_members(
+        build,
+        &transfer,
+        &hosts["DataTransferItemList"],
+        &hosts["DataTransferItem"],
+    );
+    hosts.insert("DataTransfer", transfer);
     for name in [
         "CanvasRenderingContext2D",
         "OffscreenCanvasRenderingContext2D",
@@ -2961,20 +2984,6 @@ fn init_intl_and_hosts(
             1,
         );
     }
-    let transfer = plain(object_prototype);
-    build.value(
-        &transfer,
-        "@@toStringTag",
-        Value::String("DataTransfer".into()),
-    );
-    let constructor = build.constructor(
-        Native::DataTransferConstructor,
-        "DataTransfer",
-        0,
-        &transfer,
-    );
-    globals.push(("DataTransfer", Value::Object(constructor)));
-    hosts.insert("DataTransfer", transfer);
     for name in [
         "offsetLeft",
         "offsetTop",
@@ -4873,6 +4882,7 @@ impl ScriptRuntime {
             Native::Intl(method) => self.call_intl((**method).clone(), this, arguments),
             Native::Range(member) => self.call_range_member(*member, this, arguments),
             Native::FileSystem(member) => self.call_file_system(member.clone(), this, arguments),
+            Native::Transfer(member) => self.call_transfer(*member, this, arguments),
             Native::Highlight(member) => self.call_highlight(*member, this, arguments),
             Native::Observer(method) => self.call_observer_method(*method, this, arguments),
             Native::Xhr(member) => self.call_xhr(*member, this, arguments),

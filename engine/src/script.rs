@@ -55,6 +55,7 @@ mod navigation_api;
 pub(crate) use navigation_api::EntryRecord;
 mod navigator_apis;
 mod netfetch;
+mod transfer;
 mod traversal;
 #[cfg(feature = "windowed")]
 pub(crate) use json::quote as json_quote;
@@ -62,6 +63,7 @@ mod atomics;
 mod display_names_data;
 mod displaynames;
 mod disposables;
+mod dragging;
 mod durationformat;
 mod editing;
 mod filesystem;
@@ -1388,14 +1390,6 @@ enum Builtin {
     AbortSignalThrowIfAborted(AbortSignalHandle),
     CanvasGradientAddColorStop(canvas::GradientHandle),
     CanvasPatternSetTransform(canvas::PatternHandle),
-    ClipboardGetData(clipboard::TransferHandle),
-    ClipboardSetData(clipboard::TransferHandle),
-    ClipboardClearData(clipboard::TransferHandle),
-    ClipboardTypes(clipboard::TransferHandle),
-    ClipboardItems(clipboard::TransferHandle),
-    // an item's text for its callback, and its file; none where the item is of the other kind
-    ClipboardItemString(Box<Option<Rc<str>>>),
-    ClipboardItemFile(Option<FileHandle>),
     ClipboardItemConstructor,
     ClipboardItemGetType(clipboard::ItemHandle),
     ClipboardRead,
@@ -1782,6 +1776,7 @@ pub struct ScriptRuntime {
     file_picker: Option<Rc<dyn FilePicker>>,
     files: filesystem::FileAccess,
     clipboard_provider: Option<Rc<dyn ClipboardProvider>>,
+    drag: Option<dragging::Drag>,
     script_dialogs: Option<Rc<dyn crate::navigation::ScriptDialogs>>,
     print_handler: Option<Rc<dyn Fn()>>,
     print_requests: u32,
@@ -3072,6 +3067,7 @@ impl ScriptRuntime {
             file_picker: None,
             files: filesystem::FileAccess::new(local_storage.borrow().files.clone()),
             clipboard_provider: None,
+            drag: None,
             script_dialogs: None,
             print_handler: None,
             print_requests: 0,
@@ -5516,13 +5512,18 @@ impl ScriptRuntime {
                     last_modified: file.last_modified(),
                 })
             })
-            .collect::<Vec<_>>();
+            .collect();
+        Ok(self.choose_files(node, files))
+    }
+
+    // the files a file input holds from now on, and whether they differ from those it held
+    fn choose_files(&mut self, node: NodeId, files: Vec<FileHandle>) -> bool {
         let changed = match self.selected_files.get(&node) {
             Some(current) => !file_lists_equal(current, &files),
             None => !files.is_empty(),
         };
         if !changed {
-            return Ok(false);
+            return false;
         }
         let value = files
             .first()
@@ -5532,7 +5533,7 @@ impl ScriptRuntime {
         let files = self.selected_files.get(&node).cloned().unwrap_or_default();
         self.file_lists.borrow_mut().insert(node, Rc::new(files));
         self.control_values.insert(node, value);
-        Ok(true)
+        true
     }
 
     fn reset_form(&mut self, node: NodeId) -> Result<(), ScriptError> {
@@ -10455,13 +10456,6 @@ impl ScriptRuntime {
             | Builtin::ResponseBlob(_)
             | Builtin::ResponseFormData(_)) => self.call_builtin_response(builtin, arguments),
             builtin @ (Builtin::AbortControllerAbort(_)
-            | Builtin::ClipboardGetData(_)
-            | Builtin::ClipboardSetData(_)
-            | Builtin::ClipboardClearData(_)
-            | Builtin::ClipboardTypes(_)
-            | Builtin::ClipboardItems(_)
-            | Builtin::ClipboardItemString(_)
-            | Builtin::ClipboardItemFile(_)
             | Builtin::ClipboardItemConstructor
             | Builtin::ClipboardItemGetType(_)
             | Builtin::ClipboardRead
@@ -12074,14 +12068,7 @@ impl ScriptRuntime {
                 self.abort_signal(signal, reason)?;
                 Ok(Value::Undefined)
             }
-            builtin @ (Builtin::ClipboardGetData(_)
-            | Builtin::ClipboardSetData(_)
-            | Builtin::ClipboardClearData(_)
-            | Builtin::ClipboardTypes(_)
-            | Builtin::ClipboardItems(_)
-            | Builtin::ClipboardItemString(_)
-            | Builtin::ClipboardItemFile(_)
-            | Builtin::ClipboardItemConstructor
+            builtin @ (Builtin::ClipboardItemConstructor
             | Builtin::ClipboardItemGetType(_)
             | Builtin::ClipboardRead
             | Builtin::ClipboardWrite
@@ -14715,6 +14702,12 @@ fn clone_object_class(
             Some(entry) => CloneValue::FileHandle(entry),
             None => return Err(data_clone_error("value is not cloneable")),
         },
+        ObjectClass::Transfer(object) => {
+            return Err(data_clone_error(format!(
+                "{} object could not be cloned.",
+                object.interface()
+            )));
+        }
         ObjectClass::String(s) => {
             CloneValue::BoxedString(clone_text(&s, context, "String object")?)
         }
@@ -18966,6 +18959,7 @@ impl ScriptRuntime {
             file_picker: _,
             files: _,
             clipboard_provider: _,
+            drag: _,
             script_dialogs: _,
             print_handler: _,
             print_requests: _,

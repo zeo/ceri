@@ -888,6 +888,23 @@ fn read_file(path: &Path, name: String) -> Result<FileData, Refusal> {
     })
 }
 
+// a file held over the page, which hears its type but reads it only once it is let go
+pub(super) fn held_file(path: &Path) -> Option<FileData> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    fs::metadata(path).ok()?.is_file().then(|| FileData {
+        bytes: Vec::new(),
+        mime_type: file_type(&name).to_string(),
+        name,
+        last_modified: 0,
+    })
+}
+
+pub(super) fn dropped_file(path: &Path) -> Result<FileData, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    read_file(path, name.clone().into_owned())
+        .map_err(|Refusal(_, reason)| format!("{name} was not dropped: {reason}"))
+}
+
 // an unsigned long long as WebIDL converts one that need not be in range
 fn wrapped(number: f64) -> u64 {
     if number.is_finite() {

@@ -638,7 +638,8 @@ fn event_defaults(event_type: &str) -> (&'static str, bool, bool) {
         }
         "pointerenter" | "pointerleave" => ("PointerEvent", false, false),
         "wheel" => ("WheelEvent", true, true),
-        "dragstart" => ("DragEvent", true, true),
+        "dragstart" | "drag" | "dragenter" | "dragover" | "drop" => ("DragEvent", true, true),
+        "dragleave" | "dragend" => ("DragEvent", true, false),
         "keydown" | "keyup" | "keypress" => ("KeyboardEvent", true, true),
         "beforeinput" => ("InputEvent", true, true),
         "input" => ("InputEvent", true, false),
@@ -1050,6 +1051,7 @@ impl ScriptRuntime {
                 let name = match interface {
                     "PromiseRejectionEvent" => "promise",
                     "ClipboardEvent" => "clipboardData",
+                    "DragEvent" => "dataTransfer",
                     _ => "data",
                 };
                 set(name, value);
@@ -2178,6 +2180,14 @@ impl ScriptRuntime {
                         }
                         Self::frozen_array(ports)
                     }
+                    _ if name == "dataTransfer" => {
+                        if !matches!(value, Value::Null) && !transfer::is_data_transfer(&value) {
+                            return Err(self.type_error(
+                                "Failed to construct 'DragEvent': Failed to read the 'dataTransfer' property from 'DragEventInit': Failed to convert value to 'DataTransfer'.",
+                            ));
+                        }
+                        value
+                    }
                     _ => value,
                 };
                 event
@@ -2353,7 +2363,7 @@ impl ScriptRuntime {
         self.drain_microtasks()
     }
 
-    fn optional_node_value(&self, node: Option<NodeId>) -> Value {
+    pub(super) fn optional_node_value(&self, node: Option<NodeId>) -> Value {
         node.filter(|&node| self.document.borrow().contains(node))
             .map_or(Value::Null, |node| self.node_value(node))
     }
@@ -2647,18 +2657,17 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
-    // the dragstart of a press that moved far enough on a draggable element
-    pub(crate) fn dispatch_drag_start(&mut self, node: NodeId) -> Result<bool, ScriptError> {
-        if !self.document.borrow().is_connected(node) {
-            return Ok(false);
-        }
-        let started = self.fire(
-            ListenerTarget::Node(node),
-            "dragstart",
+    // a drag takes the pointer from the page: the press it began with is over
+    pub(super) fn cancel_pointer(&mut self, over: NodeId) -> Result<(), ScriptError> {
+        self.active_node = None;
+        self.fire(
+            ListenerTarget::Node(over),
+            "pointercancel",
             HostEventFields::default(),
         )?;
-        self.drain_microtasks()?;
-        Ok(started.handled)
+        self.pointer.pending_capture = None;
+        self.process_pointer_capture()?;
+        self.drain_microtasks()
     }
 
     // out, leave, over and enter events as the pointer moves from one node to another

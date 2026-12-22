@@ -45,7 +45,7 @@ impl HighlightRecord {
     }
 }
 
-fn accessor(
+pub(super) fn accessor(
     build: &Builder,
     target: &ObjectHandle,
     key: &str,
@@ -65,7 +65,13 @@ fn accessor(
     );
 }
 
-fn method(build: &Builder, target: &ObjectHandle, key: &str, native: Native, length: u32) -> Value {
+pub(super) fn method(
+    build: &Builder,
+    target: &ObjectHandle,
+    key: &str,
+    native: Native,
+    length: u32,
+) -> Value {
     let function = Value::Object(build.function(native, key, length));
     target.borrow_mut().define(
         key.to_string(),

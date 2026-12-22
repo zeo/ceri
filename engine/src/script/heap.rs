@@ -1941,13 +1941,6 @@ impl Tracer {
             | Builtin::CryptoRandomUuid
             | Builtin::CanvasGradientAddColorStop(_)
             | Builtin::CanvasPatternSetTransform(_)
-            | Builtin::ClipboardGetData(_)
-            | Builtin::ClipboardSetData(_)
-            | Builtin::ClipboardClearData(_)
-            | Builtin::ClipboardTypes(_)
-            | Builtin::ClipboardItems(_)
-            | Builtin::ClipboardItemString(_)
-            | Builtin::ClipboardItemFile(_)
             | Builtin::ClipboardItemConstructor
             | Builtin::ClipboardItemGetType(_)
             | Builtin::ClipboardRead
@@ -2218,6 +2211,7 @@ impl Tracer {
             }
             ObjectClass::Offscreen(handle) => self.trace_element(handle),
             ObjectClass::Navigation(record) => self.mark_object(record.1.clone()),
+            ObjectClass::Transfer(object) => object.transfer().trace(self),
             ObjectClass::Svg(value) => {
                 if let Some(owner) = value.owner() {
                     self.trace_element(&owner);

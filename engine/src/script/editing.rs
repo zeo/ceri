@@ -196,6 +196,29 @@ impl ScriptRuntime {
         Ok(true)
     }
 
+    // a drop on a field puts its text in at the point and leaves it selected
+    pub(super) fn drop_text(
+        &mut self,
+        node: NodeId,
+        offset: usize,
+        text: &str,
+    ) -> Result<(), ScriptError> {
+        self.focus_node(node)?;
+        let before = self.field_state(node).value;
+        let offset = offset.min(utf16_len(&before));
+        self.edit_text(node, (offset, offset), text, "insertFromDrop")?;
+        let FieldState { value, selection } = self.field_state(node);
+        if value == before {
+            return Ok(());
+        }
+        let selection = TextSelection {
+            start: offset.min(selection.end),
+            ..selection
+        };
+        self.set_field_state(node, value, selection);
+        Ok(())
+    }
+
     // what of a text a field takes in place of a range: its characters, up to its maxlength
     fn fit_text(&self, node: NodeId, (start, end): (usize, usize), text: &str) -> String {
         let text: String = if self.is_number_input(node) {

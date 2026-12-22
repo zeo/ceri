@@ -354,6 +354,7 @@ pub(super) enum ObjectClass {
     Set(Rc<RefCell<super::collections::Collection>>),
     Highlight(Rc<super::highlights::HighlightRecord>),
     FileSystem(Rc<super::filesystem::FileSystemObject>),
+    Transfer(Rc<super::transfer::TransferObject>),
     HighlightRegistry(Rc<RefCell<super::collections::Collection>>),
     StaticRange(Rc<super::ranges::StaticRange>),
     WeakMap(Rc<RefCell<super::collections::Collection>>),
@@ -1689,6 +1690,7 @@ fn class_jit_flags(class: &ObjectClass) -> u8 {
         | ObjectClass::ModuleNamespace
         | ObjectClass::DeferredModuleNamespace(_)
         | ObjectClass::Svg(_)
+        | ObjectClass::Transfer(_)
         | ObjectClass::Arguments(Some(_)) => JIT_FLAG_NO_PROTO_IC,
         _ => 0,
     }
@@ -3271,6 +3273,7 @@ impl JsObject {
             Some(prototype) => Some(prototype.clone()),
             None if self.orphan => Some(match &self.class {
                 ObjectClass::FileSystem(object) => object.prototype(&intrinsics.file_system),
+                ObjectClass::Transfer(object) => intrinsics.hosts[object.interface()].clone(),
                 ObjectClass::Map(_) => intrinsics.map_prototype.clone(),
                 ObjectClass::Set(_) => intrinsics.set_prototype.clone(),
                 ObjectClass::Date(_) => intrinsics.date_prototype.clone(),

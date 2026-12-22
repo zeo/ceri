@@ -218,7 +218,7 @@ const WINDOW_INTERFACES: &str = "\
     CanvasRenderingContext2D CaretPosition ChannelMergerNode ChannelSplitterNode CharacterData \
     ClipboardEvent ClipboardItem CloseWatcher CommandEvent Comment CompositionEvent \
     ConstantSourceNode ConvolverNode CustomStateSet DOMImplementation DOMParser DOMRectList \
-    DOMStringMap DOMTokenList DataTransfer DelayNode Document DocumentFragment \
+    DOMStringMap DOMTokenList DataTransfer DataTransferItem DataTransferItemList DelayNode Document DocumentFragment \
     DocumentTimeline DocumentType DragEvent DynamicsCompressorNode Element ElementInternals \
     FocusEvent FormDataEvent GainNode HashChangeEvent Highlight HighlightRegistry History \
     IIRFilterNode IdleDeadline Image InputEvent IntersectionObserver IntersectionObserverEntry \

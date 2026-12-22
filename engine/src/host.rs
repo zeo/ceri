@@ -90,6 +90,18 @@ pub enum InputEvent {
         x: f32,
         y: f32,
     },
+    // files dragged in from another program
+    FilesOver {
+        x: f32,
+        y: f32,
+        paths: Vec<std::path::PathBuf>,
+    },
+    FilesLeft,
+    FilesDropped {
+        x: f32,
+        y: f32,
+        paths: Vec<std::path::PathBuf>,
+    },
     PointerDown {
         x: f32,
         y: f32,
@@ -632,6 +644,8 @@ pub struct EngineHost {
     menu_release: bool,
     // where a primary press on a draggable element began, until it moves far enough to drag
     drag_press: Option<(f32, f32, crate::dom::NodeId)>,
+    // the press became a drag, so its release and click aren't the page's
+    drag_spent: bool,
     // the frames go to a presenter that can show videos under the canvas
     planes: bool,
     // in-flight discrete wheel scroll easing toward its target offset
@@ -1959,6 +1973,7 @@ impl EngineHost {
             region_press: false,
             menu_release: false,
             drag_press: None,
+            drag_spent: false,
             planes: false,
             smooth_scroll: None,
             pointer_buttons: 0,
@@ -2137,6 +2152,15 @@ impl EngineHost {
         result
     }
 
+    fn drag_result(&self) -> InputResult {
+        InputResult {
+            handled: true,
+            frame_requested: true,
+            cursor: Some(self.browser.cursor()),
+            ..InputResult::default()
+        }
+    }
+
     pub fn input(&mut self, event: InputEvent) -> Result<InputResult, NavigationError> {
         self.pump_workers()?;
         // a devtools session picking a node takes the pointer from the page
@@ -2227,6 +2251,53 @@ impl EngineHost {
                     ..InputResult::default()
                 }
             }
+            InputEvent::FilesOver { x, y, paths } => {
+                self.browser.hold_files(self.viewport, x, y, &paths)?;
+                self.drag_result()
+            }
+            InputEvent::FilesLeft => {
+                self.browser.cancel_drag()?;
+                self.drag_result()
+            }
+            InputEvent::FilesDropped { x, y, paths } => {
+                self.browser.drop_files(self.viewport, x, y, &paths)?;
+                self.drag_result()
+            }
+            InputEvent::PointerMove { x, y } if self.browser.dragging() => {
+                self.browser.drag_to(self.viewport, x, y)?;
+                self.drag_result()
+            }
+            InputEvent::PointerUp {
+                x,
+                y,
+                button: PointerButton::Primary,
+            } if self.drag_spent => {
+                self.pointer_buttons &= !button_mask(PointerButton::Primary);
+                if self.browser.dragging() {
+                    self.browser.drop_drag(self.viewport, x, y)?;
+                }
+                self.drag_result()
+            }
+            InputEvent::Click { .. } if self.drag_spent => {
+                self.drag_spent = false;
+                InputResult::default()
+            }
+            // the other buttons do nothing while a drag has the pointer
+            InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. }
+                if self.browser.dragging() =>
+            {
+                InputResult::default()
+            }
+            InputEvent::KeyDown { ref key }
+            | InputEvent::KeyDownWithModifiers { ref key, .. }
+            | InputEvent::Key {
+                ref key,
+                pressed: true,
+                ..
+            } if key == "Escape" && self.browser.dragging() => {
+                self.browser.cancel_drag()?;
+                self.drag_result()
+            }
             InputEvent::PointerMove { x, y } => {
                 let dispatched = self
                     .browser
@@ -2242,6 +2313,13 @@ impl EngineHost {
                     }
                     _ => false,
                 };
+                if started {
+                    self.drag_spent = true;
+                    if self.browser.dragging() {
+                        self.browser.drag_to(self.viewport, x, y)?;
+                    }
+                    return Ok(self.drag_result());
+                }
                 let dragged = match (&self.resizing, &self.selecting_thumb, &self.range_drag) {
                     (Some(drag), ..) => self.browser.drag_resize(drag, x, y)?,
                     (_, Some(drag), _) => self.browser.drag_thumb(drag, x, y)?,
@@ -2251,7 +2329,7 @@ impl EngineHost {
                 let extended =
                     self.selecting && self.browser.select_at(self.viewport, x, y, true)?;
                 InputResult {
-                    handled: dispatched || started || dragged || extended,
+                    handled: dispatched || dragged || extended,
                     frame_requested: dragged || extended,
                     cursor: Some(self.browser.cursor()),
                     ..InputResult::default()
@@ -2280,6 +2358,7 @@ impl EngineHost {
             InputEvent::PointerDown { x, y, button } => {
                 self.smooth_scroll = None;
                 self.region_press = false;
+                self.drag_spent = false;
                 self.pointer_buttons |= button_mask(button);
                 self.browser.set_pointer_button(button_index(button), true);
                 let dispatched = self

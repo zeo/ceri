@@ -1,17 +1,7 @@
 // copy, cut and paste events and the data they carry between a page and the host clipboard
 
+use super::transfer::{Access, Store, Transfer, transfer_value};
 use super::*;
-
-// what a clipboard event's clipboardData holds: the text formats by type, read from the
-// clipboard for a paste and written by the handlers of a copy or cut
-pub(super) struct Transfer {
-    data: Vec<(String, String)>,
-    files: Vec<FileHandle>,
-    // only a copy or a cut lets its handlers change the data
-    writable: bool,
-}
-
-pub(crate) type TransferHandle = Rc<RefCell<Transfer>>;
 
 // a ClipboardItem's types, each with the blob, text or promise of one it was made with
 pub(crate) type ItemHandle = Rc<Vec<(String, Value)>>;
@@ -36,14 +26,6 @@ fn not_allowed(message: &str) -> Value {
     dom_exception("NotAllowedError", message)
 }
 
-// "text" is the old name of text/plain, and types compare without case
-fn format(value: &Value) -> String {
-    match value.string_value().trim().to_ascii_lowercase().as_str() {
-        "text" => "text/plain".to_string(),
-        other => other.to_string(),
-    }
-}
-
 impl ScriptRuntime {
     // fires the copy, cut or paste that a shortcut stands for at the element the keys go to;
     // true when a handler took the default over, which for a copy or cut puts what it set on
@@ -59,8 +41,7 @@ impl ScriptRuntime {
             _ => "paste",
         };
         let provider = self.clipboard_provider.clone();
-        let mut data = Vec::new();
-        let mut files = Vec::new();
+        let mut data = Store::default();
         if name == "paste"
             && let Some(provider) = &provider
         {
@@ -68,11 +49,11 @@ impl ScriptRuntime {
             if let Ok(text) = provider.read_text()
                 && !text.is_empty()
             {
-                data.push(("text/plain".to_string(), text));
+                data.set_text("text/plain", text);
             }
             if let Ok(Some((mime_type, bytes))) = provider.read_image() {
                 let extension = mime_type.rsplit('/').next().unwrap_or("png");
-                files.push(Rc::new(FileData {
+                data.add_file(Rc::new(FileData {
                     bytes,
                     name: format!("image.{extension}"),
                     mime_type,
@@ -82,26 +63,26 @@ impl ScriptRuntime {
                 }));
             }
         }
-        let transfer = Rc::new(RefCell::new(Transfer {
-            data,
-            files,
-            writable: name != "paste",
-        }));
+        let store = Rc::new(RefCell::new(data));
+        // only a copy or a cut lets its handlers change the data
+        let access = if name == "paste" {
+            Access::Read
+        } else {
+            Access::Write
+        };
+        let transfer = Rc::new(Transfer::new(store.clone(), access));
         let fields = events::HostEventFields {
-            value: Some(self.transfer_object(&transfer)),
+            value: Some(transfer_value(&transfer)),
             ..events::HostEventFields::default()
         };
-        let outcome = self.fire(events::ListenerTarget::Node(target), name, fields)?;
+        let outcome = self.fire(events::ListenerTarget::Node(target), name, fields);
+        transfer.expire();
+        let outcome = outcome?;
         self.drain_microtasks()?;
         if !outcome.default_prevented {
             return Ok(false);
         }
-        let set = transfer
-            .borrow()
-            .data
-            .iter()
-            .find(|(kind, _)| kind == "text/plain")
-            .map(|(_, text)| text.clone());
+        let set = store.borrow().text("text/plain").map(str::to_string);
         if name != "paste"
             && let (Some(provider), Some(text)) = (provider, set)
         {
@@ -119,46 +100,6 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         Ok(match builtin {
-            Builtin::ClipboardGetData(transfer) => {
-                let wanted = format(&first);
-                let transfer = transfer.borrow();
-                let held = transfer.data.iter().find(|(kind, _)| *kind == wanted);
-                Value::String(held.map_or(String::new(), |(_, text)| text.clone()).into())
-            }
-            Builtin::ClipboardSetData(transfer) => {
-                let mut transfer = transfer.borrow_mut();
-                if transfer.writable {
-                    let kind = format(&first);
-                    let text = arguments.get(1).map_or(String::new(), Value::string_value);
-                    transfer.data.retain(|(held, _)| *held != kind);
-                    transfer.data.push((kind, text));
-                }
-                Value::Undefined
-            }
-            Builtin::ClipboardClearData(transfer) => {
-                let mut transfer = transfer.borrow_mut();
-                if transfer.writable {
-                    match arguments.first() {
-                        Some(kind) => {
-                            let kind = format(kind);
-                            transfer.data.retain(|(held, _)| *held != kind);
-                        }
-                        None => transfer.data.clear(),
-                    }
-                }
-                Value::Undefined
-            }
-            Builtin::ClipboardItemString(text) => {
-                if let Some(text) = *text
-                    && is_callable(&first)
-                {
-                    self.call(first, vec![Value::String(text.to_string().into())])?;
-                }
-                Value::Undefined
-            }
-            Builtin::ClipboardItemFile(file) => file.map_or(Value::Null, Value::File),
-            Builtin::ClipboardTypes(transfer) => Self::new_array(transfer_items(&transfer).0),
-            Builtin::ClipboardItems(transfer) => Self::new_array(transfer_items(&transfer).1),
             Builtin::ClipboardItemConstructor => {
                 let mut entries = Vec::new();
                 if let source @ Value::Object(_) = first.resolve() {
@@ -361,98 +302,6 @@ fn clipboard_item(entries: ItemHandle) -> Value {
             Value::builtin(Builtin::ClipboardItemGetType(entries)),
         ),
     ])
-}
-
-// a DataTransfer over a transfer's data: types and items read what it holds now, so data set
-// by a handler or on one script made shows at once
-pub(super) fn transfer_items(handle: &TransferHandle) -> (Vec<Value>, Vec<Value>) {
-    let text = |value: &str| Value::String(value.to_string().into());
-    let item = |kind: &str, mime: &str, string: Option<&str>, file: Option<&FileHandle>| {
-        plain_object([
-            ("kind".to_string(), text(kind)),
-            ("type".to_string(), text(mime)),
-            (
-                "getAsString".to_string(),
-                Value::builtin(Builtin::ClipboardItemString(Box::new(string.map(Rc::from)))),
-            ),
-            (
-                "getAsFile".to_string(),
-                Value::builtin(Builtin::ClipboardItemFile(file.cloned())),
-            ),
-        ])
-    };
-    let transfer = handle.borrow();
-    let mut types: Vec<Value> = transfer.data.iter().map(|(kind, _)| text(kind)).collect();
-    let mut items: Vec<Value> = transfer
-        .data
-        .iter()
-        .map(|(kind, held)| item("string", kind, Some(held), None))
-        .collect();
-    if !transfer.files.is_empty() {
-        types.push(text("Files"));
-    }
-    items.extend(
-        transfer
-            .files
-            .iter()
-            .map(|file| item("file", &file.mime_type, None, Some(file))),
-    );
-    (types, items)
-}
-
-impl ScriptRuntime {
-    pub(super) fn transfer_object(&self, handle: &TransferHandle) -> Value {
-        let text = |value: &str| Value::String(value.to_string().into());
-        let method = |builtin: Builtin| Value::builtin(builtin);
-        let files = handle.borrow().files.clone();
-        let transfer = plain_object([
-            (
-                "files".to_string(),
-                ScriptRuntime::new_array(files.into_iter().map(Value::File).collect()),
-            ),
-            ("dropEffect".to_string(), text("none")),
-            ("effectAllowed".to_string(), text("uninitialized")),
-            (
-                "getData".to_string(),
-                method(Builtin::ClipboardGetData(handle.clone())),
-            ),
-            (
-                "setData".to_string(),
-                method(Builtin::ClipboardSetData(handle.clone())),
-            ),
-            (
-                "clearData".to_string(),
-                method(Builtin::ClipboardClearData(handle.clone())),
-            ),
-        ]);
-        if let Value::Object(object) = &transfer {
-            let mut object = object.borrow_mut();
-            for (name, getter) in [
-                ("types", Builtin::ClipboardTypes(handle.clone())),
-                ("items", Builtin::ClipboardItems(handle.clone())),
-            ] {
-                object.define(
-                    name.to_string(),
-                    object::Property {
-                        slot: object::Slot::accessor(Some(Value::builtin(getter)), None),
-                        enumerable: true,
-                        writable: false,
-                        configurable: true,
-                    },
-                );
-            }
-        }
-        self.host_object(transfer, "DataTransfer")
-    }
-
-    // new DataTransfer(): an empty transfer that script may write
-    pub(super) fn new_data_transfer(&self) -> Value {
-        self.transfer_object(&Rc::new(RefCell::new(Transfer {
-            data: Vec::new(),
-            files: Vec::new(),
-            writable: true,
-        })))
-    }
 }
 
 #[cfg(test)]

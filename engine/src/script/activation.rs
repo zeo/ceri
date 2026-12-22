@@ -213,7 +213,7 @@ impl ScriptRuntime {
             })
     }
 
-    fn input_type(&self, node: NodeId) -> Option<String> {
+    pub(super) fn input_type(&self, node: NodeId) -> Option<String> {
         self.with_element(node, |element| {
             (element.name == "input").then(|| {
                 element
@@ -294,8 +294,7 @@ impl ScriptRuntime {
             if let Some(element) = element
                 && self.apply_file_picker(node, &element)?
             {
-                self.fire_value_input(node)?;
-                self.dispatch_event(node, "change")?;
+                self.fire_files_chosen(node)?;
             }
             return Ok(false);
         }

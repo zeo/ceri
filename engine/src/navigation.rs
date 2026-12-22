@@ -3286,16 +3286,95 @@ impl Browser {
             })
     }
 
-    // dragstart reports where the press began, as Blink fires it with the press event
+    // dragstart reports where the press began, as Blink fires it with the press event; true
+    // when no handler prevented it, and the pointer is the drag's until the button is let go
     pub fn start_drag(&mut self, source: NodeId, x: f32, y: f32) -> Result<bool, NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
+        let over = self.hovered_node;
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         page.runtime.set_pointer_position(x, y);
-        let handled = page
+        let started = page
             .runtime
-            .dispatch_drag_start(source)
-            .map_err(|error| NavigationError::Script(error.to_string()))?;
-        Ok(self.process_pending_navigation()?.is_some() || handled)
+            .start_drag(source, over)
+            .map_err(script_error)?;
+        self.process_pending_navigation()?;
+        Ok(started)
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|page| page.runtime.dragging())
+    }
+
+    pub fn drag_to(&mut self, viewport: Size, x: f32, y: f32) -> Result<(), NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
+        let hit = self.input_hit(viewport, x, y)?;
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        page.runtime.set_pointer_position(x, y);
+        page.runtime.drag_to(hit).map_err(script_error)?;
+        self.cursor = match page.runtime.drag_operation() {
+            "copy" => crate::css::Cursor::Copy,
+            "move" => crate::css::Cursor::Move,
+            "link" => crate::css::Cursor::Alias,
+            _ => crate::css::Cursor::NoDrop,
+        };
+        self.process_pending_navigation()?;
+        Ok(())
+    }
+
+    pub fn drop_drag(&mut self, viewport: Size, x: f32, y: f32) -> Result<(), NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
+        let hit = self.input_hit(viewport, x, y)?;
+        let layout = self.layout(viewport)?;
+        let caret = {
+            let _fonts = crate::font::use_fonts(
+                self.fonts.clone(),
+                self.effective_dpr(self.viewport.device_pixel_ratio),
+            );
+            layout.control_text_offset_at(x, y)
+        };
+        self.cursor = layout.cursor_at(x, y);
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        page.runtime.set_pointer_position(x, y);
+        page.runtime.drop_drag(hit, caret).map_err(script_error)?;
+        self.process_pending_navigation()?;
+        Ok(())
+    }
+
+    // files from outside the page, held over it at the point
+    pub fn hold_files(
+        &mut self,
+        viewport: Size,
+        x: f32,
+        y: f32,
+        paths: &[PathBuf],
+    ) -> Result<(), NavigationError> {
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        if !page.runtime.dragging() {
+            page.runtime.hold_files(paths);
+        }
+        self.drag_to(viewport, x, y)
+    }
+
+    pub fn drop_files(
+        &mut self,
+        viewport: Size,
+        x: f32,
+        y: f32,
+        paths: &[PathBuf],
+    ) -> Result<(), NavigationError> {
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        page.runtime.release_files(paths);
+        self.drop_drag(viewport, x, y)
+    }
+
+    pub fn cancel_drag(&mut self) -> Result<(), NavigationError> {
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        page.runtime.cancel_drag().map_err(script_error)?;
+        self.cursor = crate::css::Cursor::Default;
+        self.process_pending_navigation()?;
+        Ok(())
     }
 
     // moves a scrollbar thumb so the pointer stays grabbed at its press offset
@@ -10657,7 +10736,10 @@ r.join('|')"#
                     const data = event.clipboardData;
                     const file = data.items[1].getAsFile();
                     let heard = "";
-                    data.items[0].getAsString((value) => (heard = value));
+                    data.items[0].getAsString((value) => {
+                        heard = value;
+                        document.title = value;
+                    });
                     seen.push(event.constructor.name, event.bubbles && event.cancelable,
                         data.getData("text"), data.types.join(","), data.items.length,
                         data.items[1].kind + ":" + data.items[1].type, file.name + ":" + file.size,
@@ -10693,8 +10775,10 @@ r.join('|')"#
         assert!(browser.key_down_with_modifiers("v", control).unwrap());
         assert_eq!(
             element_text(&browser, "status"),
-            "ClipboardEvent|true|from outside|text/plain,Files|2|file:image/png|image.png:3|1|from outside||from outside"
+            "ClipboardEvent|true|from outside|text/plain,Files|2|file:image/png|image.png:3|1|||from outside"
         );
+        browser.advance_time(1).expect("time should pass");
+        assert_eq!(browser.title().as_deref(), Some("from outside"));
         // the handler took the paste, so the field kept its text; the copy it took writes
         // what it set
         assert!(browser.key_down_with_modifiers("c", control).unwrap());

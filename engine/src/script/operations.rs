@@ -1566,8 +1566,13 @@ impl ScriptRuntime {
                         let proxy = proxy.clone();
                         drop(borrowed);
                         return self.proxy_get_tail(&proxy, key, receiver);
-                    } else if let ObjectClass::Svg(list) = &borrowed.class {
-                        if let Some(value) = self.svg_index(list, key) {
+                    } else if let ObjectClass::Svg(_) | ObjectClass::Transfer(_) = &borrowed.class {
+                        let indexed = match &borrowed.class {
+                            ObjectClass::Svg(list) => self.svg_index(list, key),
+                            ObjectClass::Transfer(object) => object.index(key),
+                            _ => None,
+                        };
+                        if let Some(value) = indexed {
                             Found::Data(value)
                         } else {
                             match borrowed.slot_ref_with_mask(key, mask) {

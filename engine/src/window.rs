@@ -1601,6 +1601,9 @@ struct AppWindow {
     preferences: UserPreferences,
     // files are being held over the window, and the ones let go since the page last heard
     hovering: bool,
+    // the files held over the window, and where the page last heard they were
+    held: Vec<PathBuf>,
+    held_at: Option<(f32, f32)>,
     dropped: Vec<PathBuf>,
     ime_composing: bool,
     applied_ime_area: Option<([i32; 2], [u32; 2])>,
@@ -1717,6 +1720,8 @@ where
             modifiers: ModifiersState::empty(),
             preferences: UserPreferences::default(),
             hovering: false,
+            held: Vec::new(),
+            held_at: None,
             dropped: Vec::new(),
             ime_composing: false,
             applied_ime_area: None,
@@ -2275,13 +2280,18 @@ impl AppWindow {
                 self.publish();
             }
             // one event comes for each file held or let go, so the page hears once of the hold
-            WindowEvent::HoveredFile(_) => {
+            WindowEvent::HoveredFile(path) => {
+                record_dropped_path(&mut self.held, path);
                 if !self.hovering {
                     self.hovering = true;
                     self.deliver("window:file-hover", r#"{"over":true}"#);
                 }
             }
             WindowEvent::HoveredFileCancelled => {
+                self.held.clear();
+                if self.held_at.take().is_some() {
+                    self.submit(InputEvent::FilesLeft);
+                }
                 if self.hovering {
                     self.hovering = false;
                     self.deliver("window:file-hover", r#"{"over":false}"#);
@@ -2291,6 +2301,10 @@ impl AppWindow {
                 if self.hovering {
                     self.hovering = false;
                     self.deliver("window:file-hover", r#"{"over":false}"#);
+                }
+                self.held.clear();
+                if let Some(point) = self.point_under_drag() {
+                    self.held_at = Some(point);
                 }
                 record_dropped_path(&mut self.dropped, path);
             }
@@ -2613,6 +2627,50 @@ impl AppWindow {
         for button in released {
             self.pressed.retain(|&held| held != button);
             self.submit(InputEvent::PointerUp { x, y, button });
+        }
+    }
+
+    // another program's drag sends the window no pointer moves, so its place is asked for
+    #[cfg(target_os = "windows")]
+    fn point_under_drag(&self) -> Option<(f32, f32)> {
+        use windows::Win32::Foundation::{HWND, POINT};
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let Some(NativeHandle::Win32 { hwnd }) = self.handle else {
+            return None;
+        };
+        let mut point = POINT::default();
+        // safety: the handle is this live window's and the point outlives both calls
+        unsafe {
+            GetCursorPos(&mut point).ok()?;
+            ScreenToClient(HWND(hwnd as *mut _), &mut point)
+                .as_bool()
+                .then_some(())?;
+        }
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        Some((point.x as f32 / scale, point.y as f32 / scale))
+    }
+
+    // elsewhere the place is not known, and only the application hears of the files
+    #[cfg(not(target_os = "windows"))]
+    fn point_under_drag(&self) -> Option<(f32, f32)> {
+        None
+    }
+
+    // tells the page where the files held over it are now
+    fn follow_held_files(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let point = self.point_under_drag();
+        if let Some((x, y)) = point.filter(|_| point != self.held_at) {
+            self.held_at = point;
+            let paths = self.held.clone();
+            self.submit(InputEvent::FilesOver { x, y, paths });
         }
     }
 
@@ -3264,6 +3322,7 @@ where
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         for window in self.windows.values_mut() {
             window.poll_worker();
+            window.follow_held_files();
             // the files of one drop arrive one by one, and are whole once the loop has no
             // more events
             if !window.dropped.is_empty() {
@@ -3272,11 +3331,20 @@ where
                     hook(&self.control, &window.config.label, &paths);
                 }
                 window.deliver("window:file-drop", &drop_payload(&paths));
+                if let Some((x, y)) = window.held_at.take() {
+                    window.submit(InputEvent::FilesDropped { x, y, paths });
+                }
             }
         }
         self.sweep(event_loop);
         // workers keep their own clocks and wake the loop when they have something to show
-        event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        event_loop.set_control_flow(
+            if self.windows.values().any(|window| !window.held.is_empty()) {
+                winit::event_loop::ControlFlow::wait_duration(HELD_FILES_INTERVAL)
+            } else {
+                winit::event_loop::ControlFlow::Wait
+            },
+        );
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -3429,9 +3497,16 @@ fn layout_viewport(width: u32, height: u32, scale: f32) -> Size {
 
 // queues input behind what already waits; a run of moves waiting only needs its newest
 fn wait_in_backlog(backlog: &mut std::collections::VecDeque<InputEvent>, event: InputEvent) {
-    if matches!(event, InputEvent::PointerMove { .. })
-        && matches!(backlog.back(), Some(InputEvent::PointerMove { .. }))
-    {
+    if matches!(
+        (backlog.back(), &event),
+        (
+            Some(InputEvent::PointerMove { .. }),
+            InputEvent::PointerMove { .. }
+        ) | (
+            Some(InputEvent::FilesOver { .. }),
+            InputEvent::FilesOver { .. }
+        )
+    ) {
         backlog.pop_back();
     }
     backlog.push_back(event);
@@ -4696,6 +4771,9 @@ fn clamp_ime_cursor_area(
 }
 
 // ignores empty paths, normalizes file uris, and deduplicates repeated entries within one drop burst
+// how often the place of files held over a window is looked at
+const HELD_FILES_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+
 fn record_dropped_path(dropped: &mut Vec<PathBuf>, path: PathBuf) {
     if path.as_os_str().is_empty() {
         return;
