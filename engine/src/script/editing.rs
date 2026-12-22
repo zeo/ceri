@@ -70,9 +70,9 @@ pub(crate) struct LineMove {
 // the x a run of moves up and down aims for, good while the caret is where the last one left it
 #[derive(Clone, Copy)]
 pub(super) struct LineGoal {
-    node: NodeId,
-    caret: usize,
-    x: f32,
+    pub(super) node: NodeId,
+    pub(super) caret: usize,
+    pub(super) x: f32,
 }
 
 // the focused field as it was when its caret was last brought into view
@@ -121,7 +121,7 @@ impl ScriptRuntime {
             .is_some_and(|element| element.name == "textarea")
     }
 
-    fn fire_input_event(
+    pub(super) fn fire_input_event(
         &mut self,
         node: NodeId,
         event: &str,
@@ -260,7 +260,11 @@ impl ScriptRuntime {
         if std::mem::take(&mut self.key_text_suppressed) {
             return Ok(false);
         }
-        let typed = self.type_text(text, "insertText")?;
+        let typed = if self.focused_host().is_some() {
+            self.type_into_host(text, "insertText", text)?
+        } else {
+            self.type_text(text, "insertText")?
+        };
         if let Some(node) = self.focused_element.filter(|_| typed) {
             self.scroll_into_view_if_needed(node, false)?;
         }
@@ -363,10 +367,24 @@ impl ScriptRuntime {
         Ok(true)
     }
 
-    // document.execCommand for what text controls and the document selection answer: copy
-    // and cut through the host clipboard while the page is transiently active, and in a
-    // focused text control insertText, delete, forwardDelete, undo, redo and selectAll;
-    // anything else is a command that is not enabled here and reports false
+    // whether undo or redo has a step to take where the user is editing
+    pub(super) fn can_undo(&self, redo: bool) -> bool {
+        match self
+            .focused_element
+            .filter(|&node| self.is_text_control(node))
+        {
+            Some(node) => self.edit_history.get(&node).is_some_and(|history| {
+                !if redo { &history.redo } else { &history.undo }.is_empty()
+            }),
+            None => self
+                .selected_host()
+                .is_some_and(|(host, _)| self.host_has_steps(host, redo)),
+        }
+    }
+
+    // document.execCommand: copy and cut go through the host clipboard while the page is
+    // transiently active, and the rest edit the focused text control or the editing host the
+    // selection is in; a command that is not enabled reports false
     pub(super) fn exec_command(&mut self, command: &str, value: &str) -> Result<bool, ScriptError> {
         let command = command.to_ascii_lowercase();
         let control = self
@@ -402,6 +420,7 @@ impl ScriptRuntime {
             ("forwarddelete", Some(node)) => {
                 self.delete_by_key(node, "Delete", KeyModifiers::default())
             }
+            (_, None) => self.run_host_command(&command, value),
             _ => Ok(false),
         }
     }
@@ -591,6 +610,17 @@ impl ScriptRuntime {
         if let Some(composition) = &self.composition {
             return Ok(Some(composition.node));
         }
+        if let Some(host) = self.focused_host() {
+            self.dispatch_event_with_details(host, "compositionstart", "", "")?;
+            self.drain_microtasks()?;
+            let kept = self.focused_host() == Some(host);
+            self.composition = kept.then_some(TextComposition {
+                node: host,
+                start: 0,
+                end: 0,
+            });
+            return Ok(kept.then_some(host));
+        }
         let Some(control) = self
             .focused_element
             .filter(|&node| self.is_selection_control(node) && !self.is_readonly(node))
@@ -621,6 +651,9 @@ impl ScriptRuntime {
     // puts an input method's text where its last text was, within the field's maxlength
     fn compose(&mut self, composition: &TextComposition, text: &str) -> Result<bool, ScriptError> {
         let control = composition.node;
+        if self.is_editing_host(control) {
+            return self.compose_in_host(composition, text);
+        }
         let value = self.control_value(control).unwrap_or_default();
         let length = utf16_len(&value);
         let start = composition.start.min(length);
@@ -702,7 +735,9 @@ impl ScriptRuntime {
         text: &str,
     ) -> Result<bool, ScriptError> {
         let control = composition.node;
-        if !self.is_selection_control(control) || self.is_readonly(control) {
+        let editable = self.is_editing_host(control)
+            || (self.is_selection_control(control) && !self.is_readonly(control));
+        if !editable {
             self.composition = None;
             return Ok(false);
         }
@@ -761,7 +796,9 @@ impl ScriptRuntime {
             self.scroll_into_view_if_needed(focused, false)?;
         }
         // a space typed into a field is text to come and scrolls nothing
-        self.unclaimed_key = !acted && !(key == " " && self.is_text_control(focused));
+        let typed =
+            key == " " && (self.is_text_control(focused) || self.focused_host() == Some(focused));
+        self.unclaimed_key = !acted && !typed;
         Ok(dispatch.handled || acted)
     }
 
@@ -803,6 +840,13 @@ impl ScriptRuntime {
         }
         if self.is_select(focused) {
             return self.press_select_key(focused, key, modifiers);
+        }
+        if self.focused_host() == Some(focused) {
+            let taken = self.press_host_key(focused, key, modifiers)?;
+            if taken {
+                self.reveal_host_caret();
+            }
+            return Ok(taken);
         }
         if !self.is_text_control(focused) {
             return Ok(!command && !modifiers.alt && self.press_control(focused, key)?);

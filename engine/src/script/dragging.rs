@@ -155,9 +155,14 @@ impl ScriptRuntime {
         )?;
         self.set_pointer_button(0, false);
         if !prevented && self.takes_drop(&drag, target) {
+            let text = drag.store.borrow().text("text/plain").map(str::to_string);
+            let text = text.unwrap_or_default();
             if let Some((node, offset)) = caret.filter(|&(node, _)| node == target) {
-                let text = drag.store.borrow().text("text/plain").map(str::to_string);
-                self.drop_text(node, offset, &text.unwrap_or_default())?;
+                self.drop_text(node, offset, &text)?;
+            } else if let Some((host, _)) = self.editing_host(target) {
+                if let Some((node, offset)) = caret {
+                    self.drop_in_host(host, Boundary { node, offset }, &text)?;
+                }
             } else if self.is_file_input(target) {
                 let mut files = drag.store.borrow().files();
                 if !self
@@ -258,8 +263,8 @@ impl ScriptRuntime {
         let takes = if self.is_file_input(node) {
             !store.files().is_empty()
         } else {
-            self.is_selection_control(node)
-                && !self.is_readonly(node)
+            (self.editing_host(node).is_some()
+                || (self.is_selection_control(node) && !self.is_readonly(node)))
                 && store.text("text/plain").is_some()
         };
         takes && !self.is_disabled(node) && permits(drag.effect_allowed, "copy")
@@ -419,6 +424,38 @@ mod tests {
 
     fn logs(host: &mut EngineHost) -> String {
         host.browser_mut().console_logs().join("\n")
+    }
+
+    #[test]
+    fn a_drop_puts_its_text_into_an_editing_host() {
+        let mut host = page(
+            r#"s.ondragstart = (e) => e.dataTransfer.setData("text", "XY");
+            t.innerHTML = "<div id=h contenteditable>abcd</div>";
+            for (const type of ["beforeinput", "input"])
+                h.addEventListener(type, (e) => console.log([type, e.inputType, e.data, e.dataTransfer.getData("text")].join()));"#,
+        );
+        host.browser_mut()
+            .evaluate_script("var at = h.getBoundingClientRect(); 0")
+            .expect("layout");
+        let y = host
+            .browser_mut()
+            .evaluate_script("String(at.y + 8)")
+            .expect("place")
+            .parse()
+            .expect("number");
+        let said = drag(&mut host, &[(10.0, 10.0), (20.0, 10.0), (1.0, y), (0.5, y)]);
+        for told in ["beforeinput", "input"] {
+            assert!(
+                said.contains(&format!("\n{told},insertFromDrop,,XY\n")),
+                "{said}"
+            );
+        }
+        assert_eq!(
+            host.browser_mut()
+                .evaluate_script("document.activeElement.id + h.textContent")
+                .expect("text"),
+            "hXYabcd"
+        );
     }
 
     #[test]

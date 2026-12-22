@@ -5511,6 +5511,387 @@ mod tests {
         .expect("key should be accepted");
     }
 
+    // runs steps on an editing host `h` and gives the input events with their target ranges,
+    // and what `D()` says of its contents and selection
+    fn edited(html: &str, steps: &[&str]) -> String {
+        const PAGE: &str = r#"<style>body{margin:0;font:16px/20px monospace}#h{outline:none;width:300px;min-height:40px}p{margin:0}</style><script>const out=[];const log=x=>out.push(x);const N=n=>n===h?'h':n.nodeType===3?'"'+n.data+'"':n.nodeName.toLowerCase();const S=()=>{const s=getSelection();return s.rangeCount?N(s.anchorNode)+':'+s.anchorOffset+(s.isCollapsed?'':'-'+N(s.focusNode)+':'+s.focusOffset):'none'};const R=e=>e.getTargetRanges().map(r=>N(r.startContainer)+':'+r.startOffset+'-'+N(r.endContainer)+':'+r.endOffset);for(const t of ['beforeinput','input'])document.addEventListener(t,e=>log(t[0]+'.'+e.inputType+'.'+e.data+(t[0]=='b'?R(e):'')));const A=(sel,o)=>{h.focus();const n=typeof sel=='string'?document.querySelector(sel):sel;try{getSelection().collapse(n,o)}catch(e){log('!'+e.name)}};const D=()=>log(h.innerHTML+' @'+S())</script>"#;
+        let (mut host, _clipboard) = prose_host(&format!("{PAGE}{html}"), 800.0, 600.0);
+        for step in steps {
+            let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
+            match verb {
+                "js" => {
+                    host.browser_mut()
+                        .evaluate_script(rest)
+                        .expect("a step should run");
+                }
+                "press" => {
+                    let (x, y) = rest.split_once(',').expect("a press has a place");
+                    let at = (x.parse().unwrap(), y.parse().unwrap());
+                    press(&mut host, at);
+                    release(&mut host, at);
+                }
+                "key" => {
+                    let (held, key) = rest.rsplit_once('+').unwrap_or(("", rest));
+                    let key = if key == "Space" { " " } else { key };
+                    chord(
+                        &mut host,
+                        key,
+                        KeyModifiers {
+                            control: held.contains("ctrl"),
+                            shift: held.contains("shift"),
+                            ..KeyModifiers::default()
+                        },
+                    );
+                    if key == " " {
+                        host.input(InputEvent::TextInput { text: key.into() })
+                            .expect("text should be accepted");
+                    }
+                }
+                "type" => {
+                    for typed in rest.chars().map(String::from) {
+                        chord(&mut host, &typed, KeyModifiers::default());
+                        host.input(InputEvent::TextInput { text: typed })
+                            .expect("text should be accepted");
+                    }
+                }
+                "focus" => {
+                    host.browser_mut()
+                        .evaluate_script(&format!("document.getElementById('{rest}').focus()"))
+                        .expect("the element should take focus");
+                }
+                other => panic!("unknown step {other}"),
+            }
+        }
+        let browser = host.browser_mut();
+        browser
+            .evaluate_script("console.log('said' + JSON.stringify(out.join(' ')))")
+            .expect("the page should answer");
+        let said = browser
+            .console_logs()
+            .iter()
+            .rev()
+            .find_map(|line| line.strip_prefix("said"))
+            .expect("the page logs what happened");
+        serde_json::from_str(said).expect("the log is quoted")
+    }
+
+    #[test]
+    fn an_editing_host_edits_and_moves_its_caret_as_keys_and_commands_ask() {
+        for (html, steps, expected) in [
+            (
+                "ab",
+                "js A(h.firstChild,1); type xy; js D()",
+                r#"b.insertText.x"ab":1-"ab":1 i.insertText.x b.insertText.y"axb":2-"axb":2 i.insertText.y axyb @"axyb":3"#,
+            ),
+            (
+                "ab",
+                "js A(h.firstChild,2); key Space; js D(); key Space; js D(); type c; js D()",
+                r#"b.insertText. "ab":2-"ab":2 i.insertText.  ab&nbsp; @"ab ":3 b.insertText. "ab ":3-"ab ":3 i.insertText.  ab&nbsp;&nbsp; @"ab  ":4 b.insertText.c"ab  ":4-"ab  ":4 i.insertText.c ab&nbsp; c @"ab  c":5"#,
+            ),
+            (
+                "",
+                "js A(h,0); js D(); type a; js D(); key Backspace; js D(); type b; js D()",
+                r#" @h:0 b.insertText.ah:0-h:0 i.insertText.a a @"a":1 b.deleteContentBackward.null"a":0-"a":1 i.deleteContentBackward.null <br> @h:0 b.insertText.bh:0-h:0 i.insertText.b b @"b":1"#,
+            ),
+            (
+                "abcd",
+                "js A(h.firstChild,2); key Enter; js D(); type x; js D(); key Enter; js D(); key Enter; js D(); type y; js D()",
+                r#"b.insertParagraph.null"abcd":2-"abcd":2 i.insertParagraph.null ab<div>cd</div> @"cd":0 b.insertText.x"cd":0-"cd":0 i.insertText.x ab<div>xcd</div> @"xcd":1 b.insertParagraph.null"xcd":1-"xcd":1 i.insertParagraph.null ab<div>x</div><div>cd</div> @"cd":0 b.insertParagraph.null"cd":0-"cd":0 i.insertParagraph.null ab<div>x</div><div><br></div><div>cd</div> @"cd":0 b.insertText.y"cd":0-"cd":0 i.insertText.y ab<div>x</div><div><br></div><div>ycd</div> @"ycd":1"#,
+            ),
+            (
+                "abcd",
+                "js A(h.firstChild,4); key Enter; js D(); key Backspace; js D()",
+                r#"b.insertParagraph.null"abcd":4-"abcd":4 i.insertParagraph.null abcd<div><br></div> @div:0 b.deleteContentBackward.null"abcd":4-div:0 i.deleteContentBackward.null abcd @"abcd":4"#,
+            ),
+            (
+                "abcd",
+                "js A(h.firstChild,0); key Enter; js D()",
+                r#"b.insertParagraph.null"abcd":0-"abcd":0 i.insertParagraph.null <div><br></div>abcd @"abcd":0"#,
+            ),
+            (
+                "",
+                "js A(h,0); key Enter; js D(); type a; js D()",
+                r#"b.insertParagraph.nullh:0-h:0 i.insertParagraph.null <div><br></div><div><br></div> @div:0 b.insertText.adiv:0-div:0 i.insertText.a <div><br></div><div>a</div> @"a":1"#,
+            ),
+            (
+                "<p>abcd</p>",
+                "js A(h.firstChild.firstChild,2); key Enter; js D(); key Backspace; js D(); key Enter; type x; js D()",
+                r#"b.insertParagraph.null"abcd":2-"abcd":2 i.insertParagraph.null <p>ab</p><p>cd</p> @"cd":0 b.deleteContentBackward.null"ab":2-p:0 i.deleteContentBackward.null <p>abcd</p> @"abcd":2 b.insertParagraph.null"abcd":2-"abcd":2 i.insertParagraph.null b.insertText.x"cd":0-"cd":0 i.insertText.x <p>ab</p><p>xcd</p> @"xcd":1"#,
+            ),
+            (
+                "<p class=k id=z>ab</p>",
+                "js A(h.firstChild.firstChild,2); key Enter; js D()",
+                r#"b.insertParagraph.null"ab":2-"ab":2 i.insertParagraph.null <p class="k" id="z">ab</p><p class="k" id="z"><br></p> @p:0"#,
+            ),
+            (
+                "<p>a<b>bc</b>d</p>",
+                r#"js A("b",1); js getSelection().collapse(document.querySelector("b").firstChild,1); key Enter; js D()"#,
+                r#"b.insertParagraph.null"bc":1-"bc":1 i.insertParagraph.null <p>a<b>b</b></p><p><b>c</b>d</p> @"c":0"#,
+            ),
+            (
+                "<h1>ab</h1>",
+                "js A(h.firstChild.firstChild,2); key Enter; js D()",
+                r#"b.insertParagraph.null"ab":2-"ab":2 i.insertParagraph.null <h1>ab</h1><div><br></div> @div:0"#,
+            ),
+            (
+                "<h1>abc</h1>",
+                "js A(h.firstChild.firstChild,1); key Enter; js D()",
+                r#"b.insertParagraph.null"abc":1-"abc":1 i.insertParagraph.null <h1>a</h1><h1>bc</h1> @"bc":0"#,
+            ),
+            (
+                "<ul><li>ab</li></ul>",
+                r#"js A(document.querySelector("li").firstChild,2); key Enter; js D(); type c; js D(); key Enter; js D(); key Enter; js D()"#,
+                r#"b.insertParagraph.null"ab":2-"ab":2 i.insertParagraph.null <ul><li>ab</li><li><br></li></ul> @li:0 b.insertText.cli:0-li:0 i.insertText.c <ul><li>ab</li><li>c</li></ul> @"c":1 b.insertParagraph.null"c":1-"c":1 i.insertParagraph.null <ul><li>ab</li><li>c</li><li><br></li></ul> @li:0 b.insertParagraph.nullli:0-li:0 i.insertParagraph.null <ul><li>ab</li><li>c</li></ul><div><br></div> @div:0"#,
+            ),
+            (
+                "ab",
+                "js A(h.firstChild,2); key Backspace; js D(); key Backspace; js D(); key Backspace; js D()",
+                r#"b.deleteContentBackward.null"ab":1-"ab":2 i.deleteContentBackward.null a @"a":1 b.deleteContentBackward.null"a":0-"a":1 i.deleteContentBackward.null <br> @h:0 b.deleteContentBackward.nullh:0-h:0 <br> @h:0"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p>",
+                "js A(h.lastChild.firstChild,0); key Backspace; js D(); key Backspace; js D()",
+                r#"b.deleteContentBackward.null"ab":2-p:0 i.deleteContentBackward.null <p>abcd</p> @"abcd":2 b.deleteContentBackward.null"abcd":1-"abcd":2 i.deleteContentBackward.null <p>acd</p> @"acd":1"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p>",
+                "js A(h.firstChild.firstChild,2); key Delete; js D()",
+                r#"b.deleteContentForward.null"ab":2-p:0 i.deleteContentForward.null <p>abcd</p> @"abcd":2"#,
+            ),
+            (
+                "<p>a<b>b</b>c</p>",
+                r#"js A(document.querySelector("b").firstChild,1); key Backspace; js D(); type x; js D()"#,
+                r#"b.deleteContentBackward.null"b":0-"b":1 i.deleteContentBackward.null <p>ac</p> @"a":1 b.insertText.x"a":1-"a":1 i.insertText.x <p>a<b>x</b>c</p> @"x":1"#,
+            ),
+            (
+                "<p>a</p>",
+                "js A(h.firstChild.firstChild,1); key Backspace; js D(); key Backspace; js D(); type q; js D()",
+                r#"b.deleteContentBackward.null"a":0-"a":1 i.deleteContentBackward.null <p><br></p> @p:0 b.deleteContentBackward.nullp:0-p:0 i.deleteContentBackward.null  @h:0 b.insertText.qh:0-h:0 i.insertText.q q @"q":1"#,
+            ),
+            (
+                "<ul><li>ab</li><li>cd</li></ul>",
+                r#"js A(document.querySelectorAll("li")[1].firstChild,0); key Backspace; js D(); js A(document.querySelector("li").firstChild,0); key Backspace; js D()"#,
+                r#"b.deleteContentBackward.null"ab":2-li:0 i.deleteContentBackward.null <ul><li>abcd</li></ul> @"abcd":2 b.deleteContentBackward.null"abcd":0-"abcd":0 <ul><li>abcd</li></ul> @"abcd":0"#,
+            ),
+            (
+                "a<img id=q>b",
+                "js A(h.lastChild,0); key Backspace; js D()",
+                r#"b.deleteContentBackward.nullh:1-h:2 i.deleteContentBackward.null ab @"a":1"#,
+            ),
+            (
+                "<p>abcd</p><p>efgh</p>",
+                "js h.focus(); js getSelection().setBaseAndExtent(h.firstChild.firstChild,2,h.lastChild.firstChild,2); key Backspace; js D()",
+                r#"b.deleteContentBackward.null"abcd":2-"efgh":2 i.deleteContentBackward.null <p>abgh</p> @"abgh":2"#,
+            ),
+            (
+                "<p>ab<b>cd</b></p><p>efgh</p>",
+                r#"js h.focus(); js getSelection().setBaseAndExtent(document.querySelector("b").firstChild,1,h.lastChild.firstChild,2); type x; js D()"#,
+                r#"b.insertText.x"cd":1-"efgh":2 i.insertText.x <p>ab<b>cx</b>gh</p> @"cx":2"#,
+            ),
+            (
+                "<p>abcd</p>",
+                "js h.focus(); js getSelection().setBaseAndExtent(h.firstChild.firstChild,1,h.firstChild.firstChild,3); key Enter; js D()",
+                r#"b.insertParagraph.null"abcd":1-"abcd":3 i.insertParagraph.null <p>a</p><p>d</p> @"d":0"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p>",
+                "js h.focus(); js getSelection().selectAllChildren(h); key Backspace; js D(); type x; js D()",
+                r#"b.deleteContentBackward.null"ab":0-"cd":2 i.deleteContentBackward.null <p><br></p> @p:0 b.insertText.xp:0-p:0 i.insertText.x <p>x</p> @"x":1"#,
+            ),
+            (
+                "<p>ab</p>",
+                "focus h; js D(); type x; js D()",
+                r#"<p>ab</p> @"ab":0 b.insertText.x"ab":0-"ab":0 i.insertText.x <p>xab</p> @"xab":1"#,
+            ),
+            (
+                "<p>ab</p>",
+                "press 200,35; js D(); type x; js D()",
+                r#"<p>ab</p> @"ab":2 b.insertText.x"ab":2-"ab":2 i.insertText.x <p>abx</p> @"abx":3"#,
+            ),
+            (
+                "",
+                "press 200,35; js D(); js log(document.activeElement.id)",
+                " @h:0 h",
+            ),
+            (
+                "ab",
+                r#"js A(h.firstChild,2); type xy; js D(); js document.execCommand("undo"); js D(); js document.execCommand("redo"); js D()"#,
+                r#"b.insertText.x"ab":2-"ab":2 i.insertText.x b.insertText.y"abx":3-"abx":3 i.insertText.y abxy @"abxy":4 i.historyUndo.null ab @"ab":2 i.historyRedo.null abxy @"abxy":4"#,
+            ),
+            (
+                "abcd",
+                r#"js h.focus(); js getSelection().setBaseAndExtent(h.firstChild,1,h.firstChild,3); js log(document.execCommand("bold")); js D(); js log(document.queryCommandState("bold")); js document.execCommand("bold"); js D(); js document.execCommand("italic"); js D(); js document.execCommand("underline"); js D()"#,
+                r#"i.formatBold.null true a<b>bc</b>d @"bc":0-"bc":2 true i.formatBold.null abcd @"bc":0-"bc":2 i.formatItalic.null a<i>bc</i>d @"bc":0-"bc":2 i.formatUnderline.null a<i><u>bc</u></i>d @"bc":0-"bc":2"#,
+            ),
+            (
+                "ab",
+                r#"js A(h.firstChild,2); js document.execCommand("bold"); js D(); type x; js D()"#,
+                r#"ab @"ab":2 b.insertText.x"ab":2-"ab":2 i.insertText.x ab<b>x</b> @"x":1"#,
+            ),
+            (
+                "ab",
+                r#"js A(h.firstChild,1); js log(document.execCommand("insertText",false,"zz")); js D(); js document.execCommand("insertHTML",false,"<i>q</i>r"); js D(); js document.execCommand("insertParagraph"); js D(); js document.execCommand("insertLineBreak"); js D()"#,
+                r#"i.insertText.zz true azzb @"azzb":3 i..null azz<i>q</i>rb @"r":1 i.insertParagraph.null azz<i>q</i>r<div>b</div> @"b":0 i.insertLineBreak.null azz<i>q</i>r<div><br>b</div> @"b":0"#,
+            ),
+            (
+                "a<span contenteditable=false>bc</span>d",
+                "js A(h.lastChild,0); key Backspace; js D()",
+                r#"b.deleteContentBackward.nullh:1-h:2 i.deleteContentBackward.null ad @"a":1"#,
+            ),
+            (
+                "<p>ab<br></p>",
+                "js A(h.firstChild.firstChild,2); type c; js D()",
+                r#"b.insertText.c"ab":2-"ab":2 i.insertText.c <p>abc<br></p> @"abc":3"#,
+            ),
+            (
+                "",
+                r#"js h.contentEditable="plaintext-only"; js A(h,0); type a; key Enter; type b; js D(); key Enter; js D()"#,
+                r#"b.insertText.a i.insertText.a b.insertLineBreak.null i.insertLineBreak.null b.insertText.b i.insertText.b a
+b @"a
+b":3 b.insertLineBreak.null i.insertLineBreak.null a
+b
+
+ @"a
+b
+
+":4"#,
+            ),
+            (
+                "ab",
+                "js A(h.firstChild,2); js h.onbeforeinput=e=>e.preventDefault(); type c; key Enter; key Backspace; js D()",
+                r#"b.insertText.c"ab":2-"ab":2 b.insertParagraph.null"ab":2-"ab":2 b.deleteContentBackward.null"ab":1-"ab":2 ab @"ab":2"#,
+            ),
+            (
+                "<p>abcdef</p><p>gh</p><p>ijklmn</p>",
+                "js A(h.firstChild.firstChild,5); key ArrowDown; js D(); key ArrowDown; js D(); key ArrowDown; js D(); key ArrowDown; js D()",
+                r#"<p>abcdef</p><p>gh</p><p>ijklmn</p> @"gh":2 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"ijklmn":5 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"ijklmn":6 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"ijklmn":6"#,
+            ),
+            (
+                "<p>abcdef</p><p>gh</p><p>ijklmn</p>",
+                "js A(h.lastChild.firstChild,4); key ArrowUp; js D(); key ArrowUp; js D(); key ArrowUp; js D()",
+                r#"<p>abcdef</p><p>gh</p><p>ijklmn</p> @"gh":2 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"abcdef":4 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"abcdef":0"#,
+            ),
+            (
+                "<p>abcdef</p><p>gh</p><p>ijklmn</p>",
+                "js A(h.firstChild.firstChild,3); key End; js D(); key Home; js D(); key Home; js D()",
+                r#"<p>abcdef</p><p>gh</p><p>ijklmn</p> @"abcdef":6 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"abcdef":0 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"abcdef":0"#,
+            ),
+            (
+                "<p>abcdef</p><p>gh</p><p>ijklmn</p>",
+                "js A(h.children[1].firstChild,0); key ArrowLeft; js D(); key ArrowRight; js D(); key ArrowRight; key ArrowRight; js D(); key ArrowRight; js D()",
+                r#"<p>abcdef</p><p>gh</p><p>ijklmn</p> @"abcdef":6 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"gh":0 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"gh":2 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"ijklmn":0"#,
+            ),
+            (
+                "<p>a<b>b</b>c</p>",
+                "js A(h.firstChild.firstChild,0); key ArrowRight; js D(); key ArrowRight; js D(); key ArrowRight; js D(); key ArrowRight; js D(); key ArrowLeft; js D(); key ArrowLeft; js D()",
+                r#"<p>a<b>b</b>c</p> @"a":1 <p>a<b>b</b>c</p> @"b":1 <p>a<b>b</b>c</p> @"c":1 <p>a<b>b</b>c</p> @"c":1 <p>a<b>b</b>c</p> @"b":1 <p>a<b>b</b>c</p> @"a":1"#,
+            ),
+            (
+                "ab<br><br>cd",
+                "js A(h.firstChild,1); key ArrowDown; js D(); key ArrowDown; js D(); key ArrowUp; js D(); key Home; js D(); key End; js D(); key ArrowRight; js D()",
+                r#"ab<br><br>cd @h:2 ab<br><br>cd @"cd":1 ab<br><br>cd @h:2 ab<br><br>cd @h:2 ab<br><br>cd @h:2 ab<br><br>cd @"cd":0"#,
+            ),
+            (
+                "<p>ab</p><p><br></p><p>cd</p>",
+                "js A(h.firstChild.firstChild,2); key ArrowDown; js D(); type x; js D(); key ArrowDown; js D()",
+                r#"<p>ab</p><p><br></p><p>cd</p> @p:0 b.insertText.xp:0-p:0 i.insertText.x <p>ab</p><p>x</p><p>cd</p> @"x":1 <p>ab</p><p>x</p><p>cd</p> @"cd":1"#,
+            ),
+            (
+                "<p>abcdef</p><p>gh</p><p>ijklmn</p>",
+                "js h.focus(); js getSelection().setBaseAndExtent(h.firstChild.firstChild,1,h.firstChild.firstChild,4); key ArrowDown; js D(); js getSelection().setBaseAndExtent(h.lastChild.firstChild,4,h.lastChild.firstChild,1); key ArrowUp; js D()",
+                r#"<p>abcdef</p><p>gh</p><p>ijklmn</p> @"gh":2 <p>abcdef</p><p>gh</p><p>ijklmn</p> @"gh":1"#,
+            ),
+            (
+                "<p>abcdef</p><p>gh</p><p>ijklmn</p>",
+                r#"key Tab; js log(document.activeElement.id+" "+h.tabIndex+" "+S())"#,
+                r#"h -1 "abcdef":0"#,
+            ),
+        ] {
+            let steps = steps.split("; ").collect::<Vec<_>>();
+            let html = format!("<div id=h contenteditable>{html}</div>");
+            assert_eq!(edited(&html, &steps), expected, "{html} {steps:?}");
+        }
+    }
+
+    #[test]
+    fn an_editing_host_takes_modified_keys() {
+        for (html, steps, expected) in [
+            (
+                "one two three",
+                "js A(h.firstChild,7); key ctrl+Backspace; js D(); key ctrl+ArrowRight; js log(S())",
+                r#"b.deleteWordBackward.null"one two three":4-"one two three":7 i.deleteWordBackward.null one&nbsp; three @"one  three":4 "one  three":5"#,
+            ),
+            (
+                "abcd",
+                "js A(h.firstChild,2); key shift+Enter; type x; js D()",
+                r#"b.insertLineBreak.null"abcd":2-"abcd":2 i.insertLineBreak.null b.insertText.x"cd":0-"cd":0 i.insertText.x ab<br>xcd @"xcd":1"#,
+            ),
+            (
+                "<p>ab</p><p>cd</p>",
+                "js A(h.firstChild.firstChild,1); key shift+ArrowDown; js log(S()); key ctrl+End; js log(S()); key ctrl+Home; js log(S()); key ctrl+a; js log(S()); type x; js D()",
+                r#""ab":1-"cd":1 "cd":2 "ab":0 "ab":0-"cd":2 b.insertText.x"ab":0-"cd":2 i.insertText.x <p>x</p> @"x":1"#,
+            ),
+        ] {
+            let steps = steps.split("; ").collect::<Vec<_>>();
+            let html = format!("<div id=h contenteditable>{html}</div>");
+            assert_eq!(edited(&html, &steps), expected, "{html} {steps:?}");
+        }
+    }
+
+    #[test]
+    fn an_editing_host_is_read_write_and_a_tab_stop_with_its_own_wrapping() {
+        let mut host = prose_host(
+            "<div contenteditable=false><p id=a>a</p></div><div id=h contenteditable><p id=b>b</p></div><div id=p contenteditable=PLAINTEXT-only>c</div>",
+            300.0,
+            200.0,
+        )
+        .0;
+        let said = said(
+            &mut host,
+            "[...document.querySelectorAll('[id]')].map((e) => [e.id, e.matches(':read-write'), e.matches(':read-only'), getComputedStyle(e).whiteSpace, getComputedStyle(e).overflowWrap, e.tabIndex].join()).join(' ')",
+        );
+        assert_eq!(
+            said,
+            "a,false,true,normal,normal,-1 h,true,false,normal,break-word,-1 b,true,false,normal,break-word,-1 p,true,false,pre-wrap,break-word,-1"
+        );
+        keys(&mut host, "Tab");
+        assert_eq!(self::said(&mut host, "document.activeElement.id"), "h");
+    }
+
+    #[test]
+    fn the_caret_of_an_editing_host_is_drawn_and_places_the_input_method() {
+        let mut host = prose_host(
+            "<style>body { margin: 0 } #h { font: 16px/20px monospace; caret-color: rgb(255, 0, 0); outline: none }</style><div id=h contenteditable>ab<br><br></div>",
+            300.0,
+            200.0,
+        )
+        .0;
+        let red = |host: &mut EngineHost| {
+            let viewport = host.viewport();
+            let canvas = host
+                .browser_mut()
+                .paint(viewport)
+                .expect("page should paint");
+            (0..60)
+                .filter(|&y| {
+                    (0..300).any(|x| canvas.rgba_pixels()[(y * 300 + x) * 4..][..3] == [255, 0, 0])
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(red(&mut host).is_empty());
+        said(&mut host, "h.focus()");
+        let rows = red(&mut host);
+        assert!(!rows.is_empty() && rows.iter().all(|&y| y < 20), "{rows:?}");
+        keys(&mut host, "ArrowDown");
+        let rows = red(&mut host);
+        assert!(
+            !rows.is_empty() && rows.iter().all(|&y| (20..40).contains(&y)),
+            "{rows:?}"
+        );
+        let [x, y, ..] = host.ime_cursor_area().expect("a caret has a place");
+        assert!(x < 1.0 && (20.0..40.0).contains(&y), "{x} {y}");
+    }
+
     // a select at the top left whose events, each with what is selected, join up in `out`
     fn select_host(attributes: &str, options: &str) -> EngineHost {
         prose_host(

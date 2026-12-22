@@ -287,6 +287,16 @@ pub(super) fn define_members(
     build.method(list, "@@iterator", Native::ArrayValues, 0);
 }
 
+// what an input event tells of a pasted or dropped text
+pub(super) fn text_transfer(text: &str) -> Value {
+    let mut store = Store::default();
+    store.set_text("text/plain", text.to_string());
+    transfer_value(&Rc::new(Transfer::new(
+        Rc::new(RefCell::new(store)),
+        Access::Read,
+    )))
+}
+
 impl ScriptRuntime {
     // new DataTransfer(): empty, writable and with no drag to have effects
     pub(super) fn new_data_transfer(&self) -> Value {

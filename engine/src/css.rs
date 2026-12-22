@@ -18978,9 +18978,14 @@ impl PseudoClass {
                 let editable = ((text_input || element.name == "textarea")
                     && element.attr("readonly").is_none()
                     && !state.is_disabled(element, node))
-                    || element.attr("contenteditable").is_some_and(|value| {
-                        value.is_empty() || value.eq_ignore_ascii_case("true")
-                    });
+                    || std::iter::once(node)
+                        .chain(document.ancestors(node))
+                        .find_map(|node| {
+                            crate::script::content_editable_state(
+                                document.attribute(node, "contenteditable"),
+                            )
+                        })
+                        .is_some_and(|state| state != "false");
                 editable == matches!(self, Self::ReadWrite)
             }
             Self::Required | Self::Optional => {
@@ -27417,6 +27422,8 @@ sub { vertical-align: sub }
 sup { vertical-align: super }
 code, kbd, pre, samp, tt, listing, xmp, plaintext { font-family: monospace }
 pre, listing, xmp, plaintext { white-space: pre }
+[contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i] { overflow-wrap: break-word }
+[contenteditable="plaintext-only" i] { white-space: pre-wrap }
 [dir="rtl" i] { direction: rtl; unicode-bidi: isolate }
 [dir="ltr" i] { direction: ltr; unicode-bidi: isolate }
 address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, listing,

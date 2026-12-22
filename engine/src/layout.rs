@@ -5876,6 +5876,154 @@ impl LayoutDocument {
         Some((hit.node, hit.run.node_offset_at(index)))
     }
 
+    // where a press or a line move puts the caret in an editing host: the nearest place on the
+    // nearest line, with an empty line standing at its br or in its empty block
+    pub(crate) fn host_place_at(
+        &self,
+        document: &Document,
+        host: NodeId,
+        x: f32,
+        y: f32,
+    ) -> Option<crate::dom::Boundary> {
+        let lines = self.host_lines(document, host);
+        let nearest = lines.iter().min_by(|left, right| {
+            left.distance(x, y)
+                .partial_cmp(&right.distance(x, y))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+        let Some(run) = &nearest.run else {
+            return Some(nearest.place);
+        };
+        let index = run_offset_at_x(run, x, &self.active_fonts());
+        Some(crate::dom::Boundary {
+            node: nearest.place.node,
+            offset: run.node_offset_at(index),
+        })
+    }
+
+    // the caret's place a line above or below a caret drawn at a rectangle
+    pub(crate) fn host_place_beside_line(
+        &self,
+        document: &Document,
+        host: NodeId,
+        caret: Rect,
+        x: f32,
+        down: bool,
+    ) -> Option<crate::dom::Boundary> {
+        let middle = |rect: Rect| rect.y + rect.height * 0.5;
+        let lines = self.host_lines(document, host);
+        let next = lines
+            .iter()
+            .map(|piece| piece.rect)
+            .filter(|rect| match down {
+                true => middle(*rect) >= caret.bottom(),
+                false => middle(*rect) <= caret.y,
+            })
+            .min_by(|left, right| {
+                let away = |rect: &Rect| (middle(*rect) - middle(caret)).abs();
+                away(left).total_cmp(&away(right))
+            })?;
+        self.host_place_at(document, host, x, middle(next))
+    }
+
+    // the start or the end of the line of text the caret is drawn in
+    pub(crate) fn host_line_edge(
+        &self,
+        node: NodeId,
+        caret: Rect,
+        end: bool,
+    ) -> Option<crate::dom::Boundary> {
+        const FAR: f32 = 1.0e6;
+        let middle = caret.y + caret.height * 0.5;
+        let runs = self.text_runs();
+        let block = runs.iter().find(|run| run.node == node)?.box_node;
+        let line = runs.iter().filter(|run| {
+            run.box_node == block && run.run.y <= middle && middle <= run.run.y + run.line_height()
+        });
+        let edge = if end {
+            line.max_by(|left, right| left.run.x.total_cmp(&right.run.x))
+        } else {
+            line.min_by(|left, right| left.run.x.total_cmp(&right.run.x))
+        }?;
+        let x = if end { FAR } else { -FAR };
+        let index = run_offset_at_x(&edge.run, x, &self.active_fonts());
+        Some(crate::dom::Boundary {
+            node: edge.node,
+            offset: edge.run.node_offset_at(index),
+        })
+    }
+
+    // where the caret of an editing host is drawn
+    pub(crate) fn host_caret_rect(&self, node: NodeId, offset: usize) -> Option<Rect> {
+        if let Some(rect) = self.caret_rect_for_prose(node, offset) {
+            return Some(rect);
+        }
+        let found = self.find_node_boxes(node).into_iter().next()?;
+        let start = match found.inline {
+            true => (found.rect.x, found.rect.y),
+            false => (
+                found.rect.x + found.border.left,
+                found.rect.y + found.border.top,
+            ),
+        };
+        Some(Rect {
+            x: start.0,
+            y: start.1,
+            width: 1.0,
+            height: found.rect.height,
+        })
+    }
+
+    fn host_lines(&self, document: &Document, host: NodeId) -> Vec<HostPiece> {
+        let mut pieces = self
+            .text_runs()
+            .into_iter()
+            .filter(|run| document.is_inclusive_ancestor(host, run.node))
+            .map(|run| HostPiece {
+                rect: Rect {
+                    x: run.run.x,
+                    y: run.run.y,
+                    width: run.run.width,
+                    height: run.line_height(),
+                },
+                place: crate::dom::Boundary {
+                    node: run.node,
+                    offset: 0,
+                },
+                run: Some(run.run),
+            })
+            .collect::<Vec<_>>();
+        let filled = pieces
+            .iter()
+            .flat_map(|piece| document.ancestors(piece.place.node))
+            .collect::<std::collections::HashSet<_>>();
+        let inside = |node: NodeId| document.is_inclusive_ancestor(host, node);
+        walk_boxes(&self.root, self.place(), &inside, &mut |node, geometry| {
+            let is_break = document
+                .element(node)
+                .is_some_and(|element| element.name == "br");
+            let place = if is_break {
+                document
+                    .parent(node)
+                    .zip(document.index_in_parent(node))
+                    .map(|(node, offset)| crate::dom::Boundary { node, offset })
+            } else {
+                let empty = !geometry.inline
+                    && !filled.contains(&node)
+                    && document
+                        .descendants(node)
+                        .all(|inner| document.element(inner).is_none());
+                empty.then_some(crate::dom::Boundary { node, offset: 0 })
+            };
+            pieces.extend(place.map(|place| HostPiece {
+                rect: geometry.rect,
+                place,
+                run: None,
+            }));
+        });
+        pieces
+    }
+
     // every painted prose run in tree order, translated to the viewport
     pub(crate) fn prose_runs(&self) -> Vec<ProseRun> {
         let mut runs = Vec::new();
@@ -5891,6 +6039,23 @@ impl LayoutDocument {
     }
 }
 
+// a run of text or an empty line in an editing host
+struct HostPiece {
+    rect: Rect,
+    place: crate::dom::Boundary,
+    run: Option<TextRun>,
+}
+
+impl HostPiece {
+    fn distance(&self, x: f32, y: f32) -> (f32, f32) {
+        let outside = |at: f32, start: f32, end: f32| (start - at).max(at - end).max(0.0);
+        (
+            outside(y, self.rect.y, self.rect.bottom()),
+            outside(x, self.rect.x, self.rect.right()),
+        )
+    }
+}
+
 // a selected span of one text node; continued spans began in an earlier node,
 // so a run's leading space belongs to the selection
 #[derive(Clone, Debug, PartialEq)]
@@ -5901,6 +6066,8 @@ pub(crate) struct ProseSpan {
     pub(crate) continued: bool,
     // the custom highlight the span belongs to, none for the selection
     pub(crate) highlight: Option<(crate::css::ViewTransitionName, HighlightStyle)>,
+    // an empty span that shows the caret of the editing host it names, in its color
+    pub(crate) caret: Option<(NodeId, Color)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -5922,6 +6089,13 @@ pub(crate) fn styled_selections(
     let mut styled: Vec<_> = spans
         .iter()
         .filter_map(|span| {
+            if let Some((host, _)) = span.caret {
+                let color = caret_color(span.node, document, stylesheet, state)?;
+                return Some(ProseSpan {
+                    caret: Some((host, color)),
+                    ..span.clone()
+                });
+            }
             let Some((name, _)) = span.highlight else {
                 return Some(span.clone());
             };
@@ -5939,6 +6113,20 @@ pub(crate) fn styled_selections(
         .collect();
     styled.sort_by_key(|span| span.node);
     styled
+}
+
+fn caret_color(
+    node: NodeId,
+    document: &Document,
+    stylesheet: &Stylesheet,
+    state: &StyleState,
+) -> Option<Color> {
+    let element = match document.element(node) {
+        Some(_) => node,
+        None => document.parent(node)?,
+    };
+    let (style, _) = stylesheet.computed_style(document, element, state)?;
+    Some(style.caret_color.unwrap_or(style.color))
 }
 
 // a highlight pseudo-element inherits from the same one of its element's parent

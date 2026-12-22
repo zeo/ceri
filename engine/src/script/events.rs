@@ -201,7 +201,13 @@ static EVENT_INTERFACES: &[EventInterface] = &[
     EventInterface {
         name: "InputEvent",
         parent: "UIEvent",
-        members: &[("data", Any), ("inputType", Text), ("isComposing", Flag)],
+        members: &[
+            ("data", Any),
+            ("inputType", Text),
+            ("isComposing", Flag),
+            ("dataTransfer", Any),
+            ("getTargetRanges", Method(0)),
+        ],
     },
     EventInterface {
         name: "CompositionEvent",
@@ -849,6 +855,8 @@ pub(super) struct HostEventFields {
     pub(super) origin: Option<String>,
     pub(super) source: Option<Value>,
     pub(super) ports: Vec<Value>,
+    // what an InputEvent's getTargetRanges gives
+    pub(super) ranges: Vec<Value>,
 }
 
 impl ScriptRuntime {
@@ -1045,13 +1053,16 @@ impl ScriptRuntime {
             ] {
                 set(name, Value::Bool(on));
             }
+            if !fields.ranges.is_empty() {
+                set("targetRanges", Self::new_array(fields.ranges));
+            }
             // a rejection event carries its promise and reason where others carry data and error
             let rejection = interface == "PromiseRejectionEvent";
             if let Some(value) = fields.value {
                 let name = match interface {
                     "PromiseRejectionEvent" => "promise",
                     "ClipboardEvent" => "clipboardData",
-                    "DragEvent" => "dataTransfer",
+                    "DragEvent" | "InputEvent" => "dataTransfer",
                     _ => "data",
                 };
                 set(name, value);
@@ -2056,6 +2067,13 @@ impl ScriptRuntime {
                 };
                 Ok(Self::new_array(events))
             }
+            ("getTargetRanges", EventAccess::Call) => {
+                let ranges = match event.field("targetRanges") {
+                    Some(list) => self.iterate_to_vec(list)?,
+                    None => Vec::new(),
+                };
+                Ok(Self::new_array(ranges))
+            }
             ("getModifierState", EventAccess::Call) => {
                 let key = self.coerce_string(first)?;
                 let field = match key.as_str() {
@@ -2182,9 +2200,9 @@ impl ScriptRuntime {
                     }
                     _ if name == "dataTransfer" => {
                         if !matches!(value, Value::Null) && !transfer::is_data_transfer(&value) {
-                            return Err(self.type_error(
-                                "Failed to construct 'DragEvent': Failed to read the 'dataTransfer' property from 'DragEventInit': Failed to convert value to 'DataTransfer'.",
-                            ));
+                            return Err(self.type_error(format!(
+                                "Failed to construct '{current}': Failed to read the 'dataTransfer' property from '{current}Init': Failed to convert value to 'DataTransfer'.",
+                            )));
                         }
                         value
                     }

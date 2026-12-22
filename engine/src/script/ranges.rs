@@ -352,6 +352,19 @@ impl ScriptRuntime {
         ))))
     }
 
+    pub(super) fn static_range(&self, range: LiveRange) -> Value {
+        Value::Object(new_object(JsObject::with_prototype(
+            Some(self.intrinsics.ranges.static_range.clone()),
+            ObjectClass::StaticRange(Rc::new(StaticRange {
+                range,
+                containers: [
+                    self.node_value(range.start.node),
+                    self.node_value(range.end.node),
+                ],
+            })),
+        )))
+    }
+
     // doctypes and attributes are nodes that no boundary can be in
     fn is_boundless_node(&self, value: &Value) -> bool {
         let Value::Object(object) = value else {
@@ -404,6 +417,7 @@ impl ScriptRuntime {
                 end,
                 continued: index > 0,
                 highlight: None,
+                caret: None,
             })
             .collect()
     }
@@ -533,7 +547,7 @@ impl ScriptRuntime {
         range.set(live);
     }
 
-    fn is_collapsed(range: LiveRange) -> bool {
+    pub(super) fn is_collapsed(range: LiveRange) -> bool {
         range.start == range.end
     }
 
@@ -629,7 +643,7 @@ impl ScriptRuntime {
         self.document.borrow().character_data(node).is_some()
     }
 
-    fn delete_range_contents(&mut self, range: &RangeRecord) -> Result<(), ScriptError> {
+    pub(super) fn delete_range_contents(&mut self, range: &RangeRecord) -> Result<(), ScriptError> {
         let live = range.get();
         if Self::is_collapsed(live) {
             return Ok(());

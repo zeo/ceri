@@ -8512,7 +8512,14 @@ pub(crate) fn damage(
     let _profile = crate::profile::scope("paint: damage");
     let _extents = memoize_extents();
     let ((old, old_canvases), (new, new_canvases)) = (before, after);
-    if old.viewport != new.viewport || old.prose_selections != new.prose_selections {
+    let selected = |layout: &LayoutDocument| {
+        let mut spans = layout.prose_selections.clone();
+        spans.retain(|span| span.caret.is_none());
+        spans
+    };
+    if old.viewport != new.viewport
+        || (old.prose_selections != new.prose_selections && selected(old) != selected(new))
+    {
         return Damage::Everything;
     }
     let viewport_clip = Rect {
@@ -8540,6 +8547,10 @@ pub(crate) fn damage(
     let new_layers = new.images.iter().chain(new_canvases).collect::<Vec<_>>();
     let same = |a: &ImageLayer, b: &ImageLayer| a.node == b.node && a.background == b.background;
     let mut redrawn = Vec::new();
+    if old.prose_selections != new.prose_selections {
+        let carets = old.prose_selections.iter().chain(&new.prose_selections);
+        redrawn.extend(carets.filter_map(|span| span.caret).map(|(host, _)| host));
+    }
     for after in &new_layers {
         let shown = planes.iter().any(|plane| {
             plane.node == after.node && plane.size == (after.image.width, after.image.height)
@@ -13485,6 +13496,7 @@ fn paint_box_text(
         }
     }
     paint_control_caret(canvas, layout_box, clip, offset);
+    paint_prose_caret(canvas, layout_box, prose_selections, clip, offset);
 }
 
 // where a span covers a run, from its first selected character to its last
@@ -13738,6 +13750,10 @@ fn prose_selections_for_box(
         return Vec::new();
     }
     let mut nodes: Vec<_> = layout_box.text.iter().filter_map(|run| run.node).collect();
+    if prose_selections.iter().any(|span| span.caret.is_some()) {
+        nodes.push(layout_box.node);
+        nodes.extend(line_breaks(layout_box).map(|child| child.node));
+    }
     nodes.sort_unstable();
     nodes.dedup();
     nodes
@@ -13841,17 +13857,72 @@ fn paint_control_caret(
     );
 }
 
-fn control_text_position(layout_box: &LayoutBox, offset: usize) -> Option<(f32, &TextRun)> {
-    let runs = &layout_box.text;
-    let end = |run: &TextRun| run.node_offset + run.source_len;
-    let hit = runs
+fn line_breaks(layout_box: &LayoutBox) -> impl Iterator<Item = &LayoutBox> {
+    layout_box
+        .children
         .iter()
+        .map(|child| &**child)
+        .filter(|child| child.inline && child.tag == "br")
+}
+
+// the caret of an editing host, in its text, at the br of an empty line or in an empty block
+fn paint_prose_caret(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    spans: &[ProseSpan],
+    clip: Option<Rect>,
+    offset: (f32, f32),
+) {
+    let Some((span, color)) = spans
+        .iter()
+        .find_map(|span| span.caret.map(|(_, color)| (span, color)))
+    else {
+        return;
+    };
+    let height = |stack, size| {
+        crate::font::active_fonts()
+            .content_height(stack, size)
+            .max(1.0)
+    };
+    let of_node = || {
+        layout_box
+            .text
+            .iter()
+            .filter(|run| run.node == Some(span.node))
+    };
+    let (x, y, height) = if let Some((x, run)) = text_position(of_node, span.start) {
+        (x, run.y, height(run.font_stack, run.font_size))
+    } else if let Some(line_break) =
+        line_breaks(layout_box).find(|line_break| line_break.node == span.node)
+    {
+        let rect = line_break.rect;
+        (rect.x, rect.y, rect.height)
+    } else if layout_box.node == span.node && !layout_box.inline {
+        let widths = layout_box.border.widths;
+        (
+            layout_box.rect.x + widths.left,
+            layout_box.rect.y + widths.top,
+            height(crate::font::FontStack::default(), layout_box.font_size),
+        )
+    } else {
+        return;
+    };
+    fill_rect_optional(canvas, x + offset.0, y + offset.1, 1.0, height, color, clip);
+}
+
+fn control_text_position(layout_box: &LayoutBox, offset: usize) -> Option<(f32, &TextRun)> {
+    text_position(|| layout_box.text.iter(), offset)
+}
+
+fn text_position<'run, Runs: DoubleEndedIterator<Item = &'run TextRun>>(
+    runs: impl Fn() -> Runs,
+    offset: usize,
+) -> Option<(f32, &'run TextRun)> {
+    let end = |run: &TextRun| run.node_offset + run.source_len;
+    let hit = runs()
         .find(|run| offset >= run.node_offset && offset < end(run))
-        .or_else(|| {
-            runs.iter()
-                .find(|run| offset >= run.node_offset && offset <= end(run))
-        })
-        .or_else(|| runs.last())?;
+        .or_else(|| runs().find(|run| offset >= run.node_offset && offset <= end(run)))
+        .or_else(|| runs().next_back())?;
     let local = offset.saturating_sub(hit.node_offset).min(hit.source_len);
     let fonts = crate::font::active_fonts();
     Some((hit.x + crate::layout::run_caret_x(hit, local, &fonts), hit))
@@ -18255,6 +18326,7 @@ mod tests {
                 end: 2,
                 continued: false,
                 highlight: None,
+                caret: None,
             }],
             fonts: None,
             has_scroll_timeline: false,

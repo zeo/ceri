@@ -4234,6 +4234,13 @@ impl ScriptRuntime {
                 self.nonces.insert(node, (nonce, attribute));
                 Value::Undefined
             }
+            // the tab key stops at an editing host all the same
+            ("tabIndex", Access::Get)
+                if self.is_editing_host(node)
+                    && self.document.borrow().attribute(node, "tabindex").is_none() =>
+            {
+                Value::Number(-1.0)
+            }
             ("tabIndex", Access::Get) => Value::Number(f64::from(self.tab_index(node))),
             ("tabIndex", Access::Set) => {
                 let index = super::operations::to_int32_number(self.coerce_number(first.clone())?);
@@ -4709,15 +4716,26 @@ impl ScriptRuntime {
                     command.as_str(),
                     "copy" | "cut" | "selectall" | "inserttext" | "delete" | "forwarddelete"
                 );
+                let for_host = editable::is_host_command(&command);
                 let enabled = match command.as_str() {
                     "copy" | "cut" => self.transiently_active(),
-                    _ => self
-                        .focused_element
-                        .is_some_and(|node| self.is_text_control(node)),
+                    "undo" | "redo" => self.can_undo(command == "redo"),
+                    _ => {
+                        (known
+                            && self
+                                .focused_element
+                                .is_some_and(|node| self.is_text_control(node)))
+                            || self.selected_host().is_some()
+                    }
                 };
-                Value::Bool(known && (member.name() == "queryCommandSupported" || enabled))
+                Value::Bool(
+                    (known || for_host) && (member.name() == "queryCommandSupported" || enabled),
+                )
             }
-            ("queryCommandState", Access::Call) => Value::Bool(false),
+            ("queryCommandState", Access::Call) => {
+                let command = self.coerce_string(first.clone())?.to_ascii_lowercase();
+                Value::Bool(self.format_state(&command))
+            }
             ("queryCommandValue", Access::Call) => Value::String("".into()),
             ("activeViewTransition", Access::Get) => self.active_view_transition(),
             ("currentScript", Access::Get) if on_document => self.current_script_value(),
@@ -4865,7 +4883,7 @@ fn document_position(document: &Document, node: NodeId, other: NodeId) -> u16 {
 }
 
 // the keyword a contenteditable attribute value stands for, none when it is missing or invalid
-fn content_editable_state(value: Option<&str>) -> Option<&'static str> {
+pub(crate) fn content_editable_state(value: Option<&str>) -> Option<&'static str> {
     match value?.to_ascii_lowercase().as_str() {
         "" | "true" => Some("true"),
         "false" => Some("false"),

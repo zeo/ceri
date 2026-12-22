@@ -3332,7 +3332,12 @@ impl Browser {
                 self.fonts.clone(),
                 self.effective_dpr(self.viewport.device_pixel_ratio),
             );
-            layout.control_text_offset_at(x, y)
+            layout.control_text_offset_at(x, y).or_else(|| {
+                let page = self.page.as_ref()?;
+                let (host, _) = page.runtime.editing_host(hit?)?;
+                let place = layout.host_place_at(&page.document.borrow(), host, x, y)?;
+                Some((place.node, place.offset))
+            })
         };
         self.cursor = layout.cursor_at(x, y);
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
@@ -3585,7 +3590,12 @@ impl Browser {
                 .map_err(script_error);
         }
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        let Some((node, offset)) = layout.prose_text_offset_at(x, y, extend) else {
+        let found = layout.prose_text_offset_at(x, y, extend).or_else(|| {
+            let host = page.runtime.focused_host().filter(|_| !extend)?;
+            let place = layout.host_place_at(&page.document.borrow(), host, x, y)?;
+            Some((place.node, place.offset))
+        });
+        let Some((node, offset)) = found else {
             if !extend {
                 page.runtime
                     .clear_document_selection()
@@ -3718,7 +3728,9 @@ impl Browser {
             "c" | "C" if command && points.is_some_and(|(anchor, focus)| anchor != focus) => {
                 ProseKey::Copy
             }
-            _ if page.runtime.focused_list_box() => return Ok(None),
+            _ if page.runtime.focused_list_box() || page.runtime.focused_host().is_some() => {
+                return Ok(None);
+            }
             "a" | "A" if command => ProseKey::SelectAll,
             "ArrowLeft" | "ArrowRight" | "Home" | "End" if modifiers.shift && points.is_some() => {
                 ProseKey::Extend
@@ -4367,13 +4379,24 @@ impl Browser {
 
     // returns the viewport-clamped css bounding box of the focused text control for os ime popups
     pub fn focused_ime_cursor_rect(&mut self, viewport: Size) -> Option<[f32; 4]> {
-        if !self.page.as_ref()?.runtime.focused_text_control() {
+        let runtime = &self.page.as_ref()?.runtime;
+        let caret = runtime.host_caret();
+        if caret.is_none() && !runtime.focused_text_control() {
             return None;
         }
+        let _fonts = crate::font::use_fonts(
+            self.fonts.clone(),
+            self.effective_dpr(self.viewport.device_pixel_ratio),
+        );
         let tree = self.layout(viewport).ok()?;
-        let mut bounds = None;
-        Self::find_focused_control_rect(&tree.root, (0.0, 0.0), &mut bounds);
-        let rect = bounds?;
+        let rect = match caret {
+            Some((_, node, offset)) => tree.host_caret_rect(node, offset),
+            None => {
+                let mut bounds = None;
+                Self::find_focused_control_rect(&tree.root, (0.0, 0.0), &mut bounds);
+                bounds
+            }
+        }?;
         if !rect.x.is_finite()
             || !rect.y.is_finite()
             || !rect.width.is_finite()

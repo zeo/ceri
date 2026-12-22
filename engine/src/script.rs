@@ -65,6 +65,7 @@ mod displaynames;
 mod disposables;
 mod dragging;
 mod durationformat;
+mod editable;
 mod editing;
 mod filesystem;
 mod heap;
@@ -158,6 +159,7 @@ pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
 pub(crate) use geometry::LayoutInputs;
 pub(crate) use images::image_key;
 pub(crate) use inspector::{Answer, NodeArgument, NodeCall, encoded_body, frame_id, set_frame_id};
+pub(crate) use interfaces::content_editable_state;
 pub(crate) use websocket::accept_key;
 
 use crate::Color;
@@ -1608,6 +1610,7 @@ pub struct ScriptRuntime {
     // the value a field had before its user's edits, until a change event reports them
     uncommitted: HashMap<NodeId, String>,
     edit_history: HashMap<NodeId, editing::EditHistory>,
+    editables: editable::Editables,
     line_move: Option<editing::LineMove>,
     line_goal: Option<editing::LineGoal>,
     followed_caret: Option<editing::FollowedCaret>,
@@ -2954,6 +2957,7 @@ impl ScriptRuntime {
             html_dom: html_dom::HtmlDom::default(),
             uncommitted: HashMap::default(),
             edit_history: HashMap::default(),
+            editables: editable::Editables::default(),
             line_move: None,
             line_goal: None,
             followed_caret: None,
@@ -3514,6 +3518,7 @@ impl ScriptRuntime {
         self.html_dom.forget(gone);
         self.uncommitted.retain(|node, _| !gone(*node));
         self.edit_history.retain(|node, _| !gone(*node));
+        self.editables.retain(|node| !gone(node));
         self.resetting_forms.retain(|node| !gone(*node));
         self.custom_validity.retain(|node, _| !gone(*node));
         self.text_selections.retain(|node, _| !gone(*node));
@@ -4485,6 +4490,9 @@ impl ScriptRuntime {
         }
         self.space_press = None;
         let previous = self.focused_element.replace(node);
+        if self.is_editing_host(node) {
+            self.place_first_caret(node);
+        }
         if let Some(previous) = previous {
             self.fire_focus_change(previous, "blur", Some(node))?;
         }
@@ -4665,6 +4673,17 @@ impl ScriptRuntime {
         if let Some(range) = self.selection.range() {
             spans.extend(self.range_text_spans(range.get()));
         }
+        spans.extend(
+            self.host_caret()
+                .map(|(host, node, offset)| crate::layout::ProseSpan {
+                    node,
+                    start: offset,
+                    end: offset,
+                    continued: false,
+                    highlight: None,
+                    caret: Some((host, crate::css::Color::BLACK)),
+                }),
+        );
         spans
     }
 
@@ -5049,6 +5068,7 @@ impl ScriptRuntime {
         offset: usize,
         extend: bool,
     ) -> Result<bool, ScriptError> {
+        let _heap = heap::enter(self.heap_id);
         let offset = offset.min(self.document.borrow().node_length(text_node));
         let focus = Boundary {
             node: text_node,
@@ -7753,6 +7773,12 @@ impl ScriptRuntime {
         if element.attr("tabindex").is_some() {
             return true;
         }
+        // a link that is being edited is text to put the caret in
+        if let Some((host, _)) = self.editing_host(node)
+            && (host == node || element.name == "a")
+        {
+            return host == node;
+        }
         match element.name.as_str() {
             "button" | "select" | "textarea" => true,
             #[cfg(feature = "media")]
@@ -7808,6 +7834,7 @@ impl ScriptRuntime {
                 && matches!(element.name.as_str(), "audio" | "video")
                 && element.attr("controls").is_some())
                 || self.details_of_summary(node).is_some()
+                || self.is_editing_host(node)
             {
                 0
             } else {
@@ -18857,6 +18884,7 @@ impl ScriptRuntime {
             html_dom: _,
             uncommitted: _,
             edit_history: _,
+            editables: _,
             line_move: _,
             line_goal: _,
             followed_caret: _,

@@ -61,7 +61,7 @@ pub(super) struct MeasuredLayout {
     // elements whose motion only repaints them, so frame layout keeps repaint_motion active
     motion: Option<std::collections::BTreeSet<NodeId>>,
     boxes: RefCell<BoxCache>,
-    layout: Rc<LayoutDocument>,
+    pub(super) layout: Rc<LayoutDocument>,
 }
 
 impl MeasuredLayout {
@@ -2433,25 +2433,40 @@ impl ScriptRuntime {
         inline: &str,
         smooth: Option<bool>,
     ) -> Result<(), ScriptError> {
-        let Some(mut rect) = self.bounding_box(node) else {
+        let Some(rect) = self.bounding_box(node) else {
             return Ok(());
         };
-        let ancestors: Vec<NodeId> = self.document.borrow().ancestors(node).collect();
+        let ancestors = self.document.borrow().ancestors(node).collect();
+        let Some(margin) = self
+            .measure()
+            .map(|measured| measured.layout.scroll_margin(node))
+        else {
+            return Ok(());
+        };
+        let rect = Rect {
+            x: rect.x - margin.left,
+            y: rect.y - margin.top,
+            width: rect.width + margin.left + margin.right,
+            height: rect.height + margin.top + margin.bottom,
+        };
+        self.scroll_rect_into(rect, ancestors, (block, inline), smooth);
+        Ok(())
+    }
+
+    // scrolls the boxes a rectangle is in, innermost first, until it shows
+    pub(super) fn scroll_rect_into(
+        &mut self,
+        mut rect: Rect,
+        ancestors: Vec<NodeId>,
+        (block, inline): (&str, &str),
+        smooth: Option<bool>,
+    ) {
         let boxes: Vec<_> = match self.measure() {
-            Some(measured) => {
-                let margin = measured.layout.scroll_margin(node);
-                rect = Rect {
-                    x: rect.x - margin.left,
-                    y: rect.y - margin.top,
-                    width: rect.width + margin.left + margin.right,
-                    height: rect.height + margin.top + margin.bottom,
-                };
-                ancestors
-                    .into_iter()
-                    .filter_map(|ancestor| measured.layout.scroll_box(ancestor))
-                    .collect()
-            }
-            None => return Ok(()),
+            Some(measured) => ancestors
+                .into_iter()
+                .filter_map(|ancestor| measured.layout.scroll_box(ancestor))
+                .collect(),
+            None => return,
         };
         for (target, port) in boxes {
             let x = align_delta(rect.x, rect.width, port.x, port.width, inline);
@@ -2464,7 +2479,6 @@ impl ScriptRuntime {
             rect.y -= offset.1 - target.offset.1;
             self.scroll_element(target.node, offset, smooth);
         }
-        Ok(())
     }
 
     // a range's rects as cssom view lists them: the boxes of each element it selects whose
