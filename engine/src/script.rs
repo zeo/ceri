@@ -64,6 +64,7 @@ mod displaynames;
 mod disposables;
 mod durationformat;
 mod editing;
+mod filesystem;
 mod heap;
 mod highlights;
 mod html_dom;
@@ -1108,6 +1109,7 @@ enum CloneValue {
     },
     BoxedBool(bool),
     BoxedNumber(f64),
+    FileHandle(filesystem::Entry),
     BoxedString(String),
     BoxedBigInt(String),
     BigInt(String),
@@ -1782,6 +1784,7 @@ pub struct ScriptRuntime {
     selected_files: HashMap<NodeId, Vec<FileHandle>>,
     file_lists: RefCell<HashMap<NodeId, FileListHandle>>,
     file_picker: Option<Rc<dyn FilePicker>>,
+    files: filesystem::FileAccess,
     clipboard_provider: Option<Rc<dyn ClipboardProvider>>,
     script_dialogs: Option<Rc<dyn crate::navigation::ScriptDialogs>>,
     print_handler: Option<Rc<dyn Fn()>>,
@@ -2307,6 +2310,7 @@ pub(crate) struct StorageData {
     caches: BTreeMap<String, CacheHandle>,
     cache_order: Vec<String>,
     databases: indexeddb::Databases,
+    files: Arc<filesystem::OriginFiles>,
     persistence_path: Option<PathBuf>,
     // the bytes last read from or written to the file, so an unchanged store is not rewritten
     persisted: RefCell<Vec<u8>>,
@@ -2332,6 +2336,7 @@ impl StorageData {
             caches: BTreeMap::new(),
             cache_order: Vec::new(),
             databases: indexeddb::Databases::default(),
+            files: Arc::new(filesystem::OriginFiles::temporary()),
             persistence_path: None,
             persisted: RefCell::new(Vec::new()),
         }
@@ -2363,6 +2368,7 @@ impl StorageData {
             Self::new()
         };
         storage.databases.load(&directory)?;
+        storage.files = Arc::new(filesystem::OriginFiles::under(&directory));
         storage.persistence_path = Some(path);
         Ok(storage)
     }
@@ -3181,6 +3187,7 @@ impl ScriptRuntime {
             selected_files: HashMap::default(),
             file_lists: RefCell::new(HashMap::default()),
             file_picker: None,
+            files: filesystem::FileAccess::new(local_storage.borrow().files.clone()),
             clipboard_provider: None,
             script_dialogs: None,
             print_handler: None,
@@ -3301,7 +3308,10 @@ impl ScriptRuntime {
         {
             let mut global = global.borrow_mut();
             for (name, value) in intrinsic_globals {
-                global.hidden.insert(name.to_string());
+                // methods of the window, unlike the interfaces and the language's own functions
+                if name != "reportError" && !filesystem::is_picker(name) {
+                    global.hidden.insert(name.to_string());
+                }
                 global.values.insert(name.to_string(), value);
             }
         }
@@ -7676,6 +7686,7 @@ impl ScriptRuntime {
         let worker_termination_flag = termination_flag.clone();
         let worker_url = url.clone();
         let web_mode = self.web_mode;
+        let files = self.files.clone();
         let worker_resource_sender = if self.resource_provider.is_some() {
             match self.worker_resource_sender.clone() {
                 Some(sender) => Some(sender),
@@ -7714,6 +7725,7 @@ impl ScriptRuntime {
             runtime.worker_sender = Some(event_sender.clone());
             runtime.worker_script_type = Some(worker_type);
             runtime.set_web_mode(web_mode);
+            runtime.enter_worker_files(files);
             runtime.global.borrow_mut().values.remove("print");
             runtime
                 .global
@@ -8162,9 +8174,6 @@ impl ScriptRuntime {
             "queryLocalFonts",
             "requestResize",
             "scrollbars",
-            "showDirectoryPicker",
-            "showOpenFilePicker",
-            "showSaveFilePicker",
             "speechSynthesis",
             "statusbar",
             "styleMedia",
@@ -15285,6 +15294,10 @@ fn clone_object_class(
         }
         ObjectClass::Boolean(b) => CloneValue::BoxedBool(b),
         ObjectClass::Number(n) => CloneValue::BoxedNumber(n),
+        ObjectClass::FileSystem(object) => match object.entry() {
+            Some(entry) => CloneValue::FileHandle(entry),
+            None => return Err(data_clone_error("value is not cloneable")),
+        },
         ObjectClass::String(s) => {
             CloneValue::BoxedString(clone_text(&s, context, "String object")?)
         }
@@ -15564,6 +15577,7 @@ fn alloc_clone_shell(node: &CloneValue) -> Result<Value, ScriptError> {
         CloneValue::BoxedNumber(n) => {
             Value::Object(new_object(JsObject::with_class(ObjectClass::Number(*n))))
         }
+        CloneValue::FileHandle(entry) => filesystem::new_handle(entry.clone()),
         CloneValue::BoxedString(s) => Value::Object(new_object(JsObject::with_class(
             ObjectClass::String(s.clone().into()),
         ))),
@@ -15746,6 +15760,7 @@ fn into_leaf_clone_value(value: CloneValue, shells: &[Value]) -> Result<Value, S
         CloneValue::BoxedNumber(n) => {
             Value::Object(new_object(JsObject::with_class(ObjectClass::Number(n))))
         }
+        CloneValue::FileHandle(entry) => filesystem::new_handle(entry),
         CloneValue::BoxedString(s) => Value::Object(new_object(JsObject::with_class(
             ObjectClass::String(s.into()),
         ))),
@@ -16298,6 +16313,10 @@ fn write_clone_value(
             writer.write_u8(22);
             writer.write_u64(n.to_bits());
         }
+        CloneValue::FileHandle(entry) => {
+            writer.write_u8(29);
+            entry.write_clone(writer)?;
+        }
         CloneValue::BoxedString(s) => {
             writer.write_u8(23);
             writer.write_string(s, MAX_CLONE_STRING_BYTES, "structured clone String object")?;
@@ -16550,6 +16569,9 @@ fn read_clone_value(
         }
         21 => Ok(CloneValue::BoxedBool(reader.read_bool()?)),
         22 => Ok(CloneValue::BoxedNumber(f64::from_bits(reader.read_u64()?))),
+        29 => Ok(CloneValue::FileHandle(filesystem::Entry::read_clone(
+            reader,
+        )?)),
         23 => Ok(CloneValue::BoxedString(read_clone_string(
             reader,
             context,
@@ -19556,6 +19578,7 @@ impl ScriptRuntime {
             selected_files: _,
             file_lists: _,
             file_picker: _,
+            files: _,
             clipboard_provider: _,
             script_dialogs: _,
             print_handler: _,

@@ -506,7 +506,7 @@ pub(super) struct StreamInterfaces {
     controller: ObjectHandle,
     reader: ObjectHandle,
     iterator: ObjectHandle,
-    writable: ObjectHandle,
+    pub(super) writable: ObjectHandle,
     writable_controller: ObjectHandle,
     writer: ObjectHandle,
     transform: ObjectHandle,
@@ -2122,6 +2122,12 @@ pub(super) struct Writable {
     signal: AbortSignalHandle,
 }
 
+impl Writable {
+    pub(super) fn is_locked(&self) -> bool {
+        self.writer.is_some()
+    }
+}
+
 pub(super) struct Writer {
     stream: Option<Rc<RefCell<Writable>>>,
     ready: PromiseHandle,
@@ -2283,7 +2289,10 @@ fn decompress_zlib_exact(data: &[u8]) -> Option<Vec<u8>> {
 const MAX_INFLATED_BYTES: usize = 256 * 1024 * 1024;
 
 impl ScriptRuntime {
-    fn writable_of(&mut self, value: &Value) -> Result<Rc<RefCell<Writable>>, ScriptError> {
+    pub(super) fn writable_of(
+        &mut self,
+        value: &Value,
+    ) -> Result<Rc<RefCell<Writable>>, ScriptError> {
         match Self::handle_of(value) {
             Some(StreamHandle::Writable(stream)) => Ok(stream),
             _ => Err(self.type_error("Illegal invocation: not a WritableStream")),
@@ -2307,7 +2316,7 @@ impl ScriptRuntime {
         (Value::Object(object), stream)
     }
 
-    fn construct_writable(
+    pub(super) fn construct_writable(
         &mut self,
         sink: Value,
         strategy: Option<Value>,
@@ -2404,7 +2413,7 @@ impl ScriptRuntime {
         }
     }
 
-    fn write_chunk(
+    pub(super) fn write_chunk(
         &mut self,
         stream: &Rc<RefCell<Writable>>,
         chunk: Value,

@@ -353,6 +353,7 @@ pub(super) enum ObjectClass {
     Map(Rc<RefCell<super::collections::Collection>>),
     Set(Rc<RefCell<super::collections::Collection>>),
     Highlight(Rc<super::highlights::HighlightRecord>),
+    FileSystem(Rc<super::filesystem::FileSystemObject>),
     HighlightRegistry(Rc<RefCell<super::collections::Collection>>),
     StaticRange(Rc<super::ranges::StaticRange>),
     WeakMap(Rc<RefCell<super::collections::Collection>>),
@@ -3268,6 +3269,7 @@ impl JsObject {
         match &self.prototype {
             Some(prototype) => Some(prototype.clone()),
             None if self.orphan => Some(match &self.class {
+                ObjectClass::FileSystem(object) => object.prototype(&intrinsics.file_system),
                 ObjectClass::Map(_) => intrinsics.map_prototype.clone(),
                 ObjectClass::Set(_) => intrinsics.set_prototype.clone(),
                 ObjectClass::Date(_) => intrinsics.date_prototype.clone(),

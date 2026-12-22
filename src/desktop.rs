@@ -1,9 +1,11 @@
-use crate::dialog::{InputDialog, MessageButtons, MessageDialog};
+use crate::dialog::{
+    FileDialog, FileFilter, InputDialog, MessageButtons, MessageDialog, MessageLevel,
+};
 use ceri_engine::{
     ClipboardProvider, FilePicker, FilePickerRequest, FileSelection, LinkOpener, NavigationError,
-    ScriptDialogs, TimeZone, mime_type_for,
+    PathPickerKind, PathPickerRequest, ScriptDialogs, TimeZone, mime_type_for,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_PICKED_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -269,7 +271,7 @@ impl FilePicker for DesktopFilePicker {
         &self,
         request: &FilePickerRequest,
     ) -> Result<Option<Vec<FileSelection>>, NavigationError> {
-        let chosen = crate::dialog::FileDialog {
+        let chosen = FileDialog {
             filters: crate::dialog::accept_filters(request.accept()),
             multiple: request.multiple(),
             ..Default::default()
@@ -284,6 +286,62 @@ impl FilePicker for DesktopFilePicker {
             selections.push(read_selection(&path)?);
         }
         Ok(Some(selections))
+    }
+
+    fn pick_paths(
+        &self,
+        request: &PathPickerRequest,
+    ) -> Result<Option<Vec<PathBuf>>, NavigationError> {
+        let mut filters: Vec<FileFilter> = request
+            .types
+            .iter()
+            .map(|kind| FileFilter {
+                name: match kind.description.as_str() {
+                    "" => kind.extensions.join(", "),
+                    description => description.to_string(),
+                },
+                extensions: kind.extensions.clone(),
+            })
+            .collect();
+        if request.any_file && !filters.is_empty() {
+            filters.push(FileFilter {
+                name: "All files".to_string(),
+                extensions: vec!["*".to_string()],
+            });
+        }
+        let dialog = FileDialog {
+            default_path: request.suggested_name.as_ref().map(PathBuf::from),
+            filters,
+            multiple: request.multiple,
+            ..Default::default()
+        };
+        match request.kind {
+            PathPickerKind::Open => dialog.open_files(),
+            PathPickerKind::Save => dialog.save_file().map(|path| path.map(|path| vec![path])),
+            PathPickerKind::Directory => dialog.open_folders(),
+        }
+        .map_err(NavigationError::FilePicker)
+    }
+
+    fn confirm_access(&self, path: &Path, write: bool) -> bool {
+        let action = if write { "save changes to" } else { "read" };
+        MessageDialog {
+            title: "Allow file access?".to_string(),
+            text: format!(
+                "This page wants to {action} {}.",
+                path.display().to_string().trim_start_matches(r"\\?\")
+            ),
+            level: MessageLevel::Warning,
+            buttons: MessageButtons::OkCancel,
+            ok_label: Some("Allow".to_string()),
+            cancel_label: Some("Don't allow".to_string()),
+            ..Default::default()
+        }
+        .show()
+        .unwrap_or_else(|error| {
+            eprintln!("could not ask for file access: {error}");
+            false
+        })
     }
 }
 

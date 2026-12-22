@@ -2220,7 +2220,8 @@ impl Tracer {
             | ObjectClass::Matrix(_)
             | ObjectClass::Segmenter(_)
             | ObjectClass::TypedArray(_)
-            | ObjectClass::ImageBitmap(_) => {}
+            | ObjectClass::ImageBitmap(_)
+            | ObjectClass::FileSystem(_) => {}
             ObjectClass::Url(state) => self.mark_object(state.borrow().search_params.clone()),
             ObjectClass::Walk(state) => self.trace_value(&state.borrow().filter),
             ObjectClass::Arguments(Some(mapped)) => self.mark_scope(mapped.scope.clone()),

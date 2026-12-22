@@ -138,6 +138,8 @@ pub(super) fn create(
     method(&permissions, "query", NavFunction::PermissionsQuery, 1);
     let storage = plain(object_prototype, "StorageManager");
     method(&storage, "estimate", NavFunction::StorageEstimate, 0);
+    let root = Native::FileSystem(super::filesystem::FileMember::Root);
+    build.method(&storage, "getDirectory", root, 0);
     method(&storage, "persisted", NavFunction::StoragePersisted, 0);
     method(&storage, "persist", NavFunction::StoragePersisted, 0);
     let locks = plain(object_prototype, "LockManager");
@@ -475,11 +477,15 @@ impl ScriptRuntime {
                     Some(Value::Storage(storage)) => storage.borrow().byte_size(),
                     _ => 0,
                 };
+                let (file_bytes, file_quota) = self.files.usage();
                 let estimate = plain_object([
-                    ("usage".to_string(), Value::Number(usage as f64)),
+                    (
+                        "usage".to_string(),
+                        Value::Number(usage as f64 + file_bytes as f64),
+                    ),
                     (
                         "quota".to_string(),
-                        Value::Number(MAX_STORAGE_FILE_BYTES as f64),
+                        Value::Number(MAX_STORAGE_FILE_BYTES as f64 + file_quota as f64),
                     ),
                 ]);
                 Ok(Value::Promise(self.fulfilled_promise(estimate)))

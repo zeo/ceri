@@ -152,6 +152,7 @@ pub(super) enum Native {
     EventConstructor(&'static str),
     Range(super::ranges::RangeMember),
     Highlight(super::highlights::HighlightMember),
+    FileSystem(super::filesystem::FileMember),
     RangeConstructor(&'static str),
     Window(super::geometry::WindowMethod),
     Frame(super::frames::FrameMethod),
@@ -809,6 +810,7 @@ pub(super) struct Intrinsics {
     pub(super) ports: super::messaging::PortInterfaces,
     pub(super) traversal: super::traversal::TraversalInterfaces,
     pub(super) streams: super::streams::StreamInterfaces,
+    pub(super) file_system: super::filesystem::FileSystemInterfaces,
     pub(super) navigator_apis: super::navigator_apis::NavigatorInterfaces,
     // prototypes of interfaces whose objects only the engine makes, by name
     pub(super) hosts: HashMap<&'static str, ObjectHandle>,
@@ -1064,6 +1066,7 @@ impl Intrinsics {
         self.webgpu.collect_roots(out);
         self.webcodecs.collect_roots(out);
         out.extend(self.indexed_db.values().cloned());
+        self.file_system.collect_roots(out);
         self.media_recorder.collect_roots(out);
         #[cfg(feature = "media")]
         self.mse.collect_roots(out);
@@ -1167,6 +1170,14 @@ impl Builder {
             "constructor".to_string(),
             Property::hidden(Value::Object(constructor.clone())),
         );
+        // an interface object inherits its parent's statics, but nothing from Object
+        let parent = prototype.borrow().prototype.clone();
+        if let Some(parent) = parent
+            && parent.borrow().prototype.is_some()
+            && let Some(Value::Object(parent)) = parent.borrow().get("constructor")
+        {
+            constructor.borrow_mut().set_prototype(Some(parent.clone()));
+        }
         constructor
     }
 }
@@ -1294,6 +1305,7 @@ struct DomWebApiIntrinsics {
 struct PlatformWebApiIntrinsics {
     navigator_apis: super::navigator_apis::NavigatorInterfaces,
     streams: super::streams::StreamInterfaces,
+    file_system: super::filesystem::FileSystemInterfaces,
     animations: super::animations::AnimInterfaces,
     shapes: super::geometry_values::ShapeInterfaces,
     matrices: super::matrices::MatrixInterfaces,
@@ -1596,6 +1608,9 @@ fn init_errors_and_primitives(
         0,
         &dom_exception_prototype,
     );
+    dom_exception
+        .borrow_mut()
+        .set_prototype(Some(build.function_prototype.clone()));
     for (_, constant, code) in DOM_EXCEPTION_CODES {
         for target in [&dom_exception, &dom_exception_prototype] {
             target
@@ -3102,6 +3117,13 @@ fn init_platform_web_apis(
     }
     let streams =
         super::streams::create(build, object_prototype, async_iterator_prototype, globals);
+    let file_system = super::filesystem::create(
+        build,
+        object_prototype,
+        async_iterator_prototype,
+        &streams.writable,
+        globals,
+    );
     let animations =
         super::animations::create(build, object_prototype, event_target_prototype, globals);
     let clipboard_item = build.constructor(
@@ -3143,6 +3165,7 @@ fn init_platform_web_apis(
     Box::new(PlatformWebApiIntrinsics {
         navigator_apis,
         streams,
+        file_system,
         animations,
         shapes,
         matrices,
@@ -3371,6 +3394,7 @@ fn create_intrinsics_inner(
         ports: platform.ports,
         traversal: dom_web.traversal,
         streams: platform.streams,
+        file_system: platform.file_system,
         navigator_apis: platform.navigator_apis,
         paths: dom_web.paths,
         matrices: platform.matrices,
@@ -4826,6 +4850,7 @@ impl ScriptRuntime {
             Native::Codec(method) => self.call_codec(*method, this, arguments, None),
             Native::Intl(method) => self.call_intl((**method).clone(), this, arguments),
             Native::Range(member) => self.call_range_member(*member, this, arguments),
+            Native::FileSystem(member) => self.call_file_system(member.clone(), this, arguments),
             Native::Highlight(member) => self.call_highlight(*member, this, arguments),
             Native::Observer(method) => self.call_observer_method(*method, this, arguments),
             Native::Xhr(member) => self.call_xhr(*member, this, arguments),

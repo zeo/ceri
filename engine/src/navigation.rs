@@ -927,11 +927,48 @@ impl FileSelection {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathPickerKind {
+    Open,
+    Save,
+    Directory,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerFileType {
+    pub description: String,
+    // without the leading dot
+    pub extensions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathPickerRequest {
+    pub kind: PathPickerKind,
+    pub multiple: bool,
+    pub types: Vec<PickerFileType>,
+    // whether to offer every file besides the listed types
+    pub any_file: bool,
+    pub suggested_name: Option<String>,
+}
+
 pub trait FilePicker {
     fn pick_files(
         &self,
         request: &FilePickerRequest,
     ) -> Result<Option<Vec<FileSelection>>, NavigationError>;
+
+    // the paths a page may then read, and write once `confirm_access` agrees; none for a cancel
+    fn pick_paths(
+        &self,
+        _request: &PathPickerRequest,
+    ) -> Result<Option<Vec<PathBuf>>, NavigationError> {
+        Ok(None)
+    }
+
+    // asks the user whether the page may read, or write, a path they picked earlier
+    fn confirm_access(&self, _path: &Path, _write: bool) -> bool {
+        false
+    }
 }
 
 pub trait ClipboardProvider {
