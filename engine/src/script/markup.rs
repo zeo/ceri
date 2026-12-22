@@ -321,6 +321,23 @@ impl ScriptRuntime {
         })
     }
 
+    pub(super) fn attr_object(&self, name: &str, value: &str, owner: Value) -> Value {
+        let attr = self.object_from_entries(vec![
+            ("name".to_string(), Value::String(name.into())),
+            ("nodeName".to_string(), Value::String(name.into())),
+            ("localName".to_string(), Value::String(name.into())),
+            ("value".to_string(), Value::String(value.into())),
+            ("nodeValue".to_string(), Value::String(value.into())),
+            ("textContent".to_string(), Value::String(value.into())),
+            ("nodeType".to_string(), Value::Number(2.0)),
+            ("namespaceURI".to_string(), Value::Null),
+            ("prefix".to_string(), Value::Null),
+            ("specified".to_string(), Value::Bool(true)),
+            ("ownerElement".to_string(), owner),
+        ]);
+        self.host_object(attr, "Attr")
+    }
+
     pub(super) fn named_node_map_object(
         &self,
         attrs: Vec<(String, String)>,
@@ -332,20 +349,7 @@ impl ScriptRuntime {
             ObjectClass::Ordinary,
         );
         for (index, (name, value)) in attrs.into_iter().enumerate() {
-            let attr = self.object_from_entries(vec![
-                ("name".to_string(), Value::String(name.clone().into())),
-                ("nodeName".to_string(), Value::String(name.clone().into())),
-                ("localName".to_string(), Value::String(name.clone().into())),
-                ("value".to_string(), Value::String(value.clone().into())),
-                ("nodeValue".to_string(), Value::String(value.clone().into())),
-                ("textContent".to_string(), Value::String(value.into())),
-                ("nodeType".to_string(), Value::Number(2.0)),
-                ("namespaceURI".to_string(), Value::Null),
-                ("prefix".to_string(), Value::Null),
-                ("specified".to_string(), Value::Bool(true)),
-                ("ownerElement".to_string(), owner.clone()),
-            ]);
-            let attr = self.host_object(attr, "Attr");
+            let attr = self.attr_object(&name, &value, owner.clone());
             map.define(index.to_string(), Property::data(attr.clone()));
             if !matches!(
                 name.as_str(),

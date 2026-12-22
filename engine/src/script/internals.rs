@@ -215,7 +215,7 @@ impl ScriptRuntime {
 
     // the form a form-associated custom element, fieldset, object or output belongs to: the
     // one its form attribute names, or else the nearest form around it
-    fn listed_form_owner(&self, node: NodeId) -> Option<NodeId> {
+    pub(super) fn listed_form_owner(&self, node: NodeId) -> Option<NodeId> {
         let document = self.document.borrow();
         let element = document.element(node)?;
         if let Some(id) = element.attr("form") {

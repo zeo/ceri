@@ -58,6 +58,7 @@ mod disposables;
 mod durationformat;
 mod editing;
 mod heap;
+mod html_dom;
 #[cfg(all(
     target_arch = "x86_64",
     any(target_os = "windows", target_os = "linux")
@@ -643,6 +644,8 @@ enum LiveQuery {
     DocumentMember(NodeId, &'static str),
     // a form's controls with an id or name, as a radio group reads
     FormNamed(NodeId, String),
+    // a table's rows or bodies, a section's rows or a row's cells, by the member that asks
+    Table(NodeId, &'static str),
     // the elements a window names by an id, or by the name of an embed, form, img or object
     WindowNamed(String),
 }
@@ -728,6 +731,7 @@ impl LiveQuery {
                 element.attr("name") == Some(name.as_str())
             }),
             Self::FormControls(form) => controls_of(document, *form),
+            Self::Table(owner, member) => html_dom::table_collection(document, *owner, member),
             Self::FormNamed(form, name) => controls_of(document, *form)
                 .into_iter()
                 .filter(|&control| {
@@ -1159,7 +1163,12 @@ pub(super) enum TokenAttr {
     Rel,
     Part,
     Sandbox,
+    For,
+    Sizes,
 }
+
+// the elements whose rel is also a token list
+const REL_LISTED: &[&str] = &["a", "area", "form", "link"];
 
 impl TokenAttr {
     // where an element's wrapper keeps what scripts set on this token list of it, under the
@@ -1170,6 +1179,8 @@ impl TokenAttr {
             Self::Rel => "\u{10ffff}#relList",
             Self::Part => "\u{10ffff}#part",
             Self::Sandbox => "\u{10ffff}#sandbox",
+            Self::For => "\u{10ffff}#htmlFor",
+            Self::Sizes => "\u{10ffff}#sizes",
         }
     }
 
@@ -1179,6 +1190,8 @@ impl TokenAttr {
             Self::Rel => "rel",
             Self::Part => "part",
             Self::Sandbox => "sandbox",
+            Self::For => "for",
+            Self::Sizes => "sizes",
         }
     }
 
@@ -1631,6 +1644,7 @@ pub struct ScriptRuntime {
     dirty_options: BTreeSet<NodeId>,
     dirty_controls: BTreeSet<NodeId>,
     last_user_edit: BTreeSet<NodeId>,
+    html_dom: html_dom::HtmlDom,
     // the value a field had before its user's edits, until a change event reports them
     uncommitted: HashMap<NodeId, String>,
     edit_history: HashMap<NodeId, editing::EditHistory>,
@@ -3140,6 +3154,7 @@ impl ScriptRuntime {
             dirty_options: BTreeSet::new(),
             dirty_controls: BTreeSet::new(),
             last_user_edit: BTreeSet::new(),
+            html_dom: html_dom::HtmlDom::default(),
             uncommitted: HashMap::default(),
             edit_history: HashMap::default(),
             line_move: None,
@@ -3680,6 +3695,7 @@ impl ScriptRuntime {
         self.dirty_options.retain(|node| !gone(*node));
         self.dirty_controls.retain(|node| !gone(*node));
         self.last_user_edit.retain(|node| !gone(*node));
+        self.html_dom.forget(gone);
         self.uncommitted.retain(|node, _| !gone(*node));
         self.edit_history.retain(|node, _| !gone(*node));
         self.resetting_forms.retain(|node| !gone(*node));
@@ -5728,6 +5744,9 @@ impl ScriptRuntime {
         for control in controls {
             self.reset_form_control(control);
         }
+        for listed in self.form_listed(node, true).unwrap_or_default() {
+            self.reset_output(listed)?;
+        }
         if self.has_form_associated() {
             for control in self.form_listed(node, false).unwrap_or_default() {
                 if self.is_form_associated(control) {
@@ -6554,7 +6573,7 @@ impl ScriptRuntime {
             "dataset" => Value::Dataset(handle.clone()),
             "style" => Value::Style(handle),
             "classList" => Value::ClassList(handle),
-            "relList" if is_named("link") || is_named("a") || is_named("area") => {
+            "relList" if self.element_named_one_of(&handle, REL_LISTED) => {
                 Value::TokenList(Rc::new((handle, TokenAttr::Rel)))
             }
             "part" => Value::TokenList(Rc::new((handle, TokenAttr::Part))),
@@ -7491,7 +7510,7 @@ impl ScriptRuntime {
                 // the token lists forward an assignment to their value
                 "classList" => self.set_element_attribute(&handle, "class", value_string),
                 "part" => self.set_element_attribute(&handle, "part", value_string),
-                "relList" if self.element_named_one_of(&handle, &["a", "area", "link"]) => {
+                "relList" if self.element_named_one_of(&handle, REL_LISTED) => {
                     self.set_element_attribute(&handle, "rel", value_string)
                 }
                 "sandbox" if self.element_named_one_of(&handle, &["iframe"]) => {
@@ -9037,10 +9056,7 @@ impl ScriptRuntime {
     }
 
     fn element_form(&self, handle: &ElementHandle) -> Value {
-        let node = handle.id;
-        self.document
-            .borrow()
-            .form_owner(node)
+        self.form_of(handle.id)
             .map_or(Value::Null, |node| self.node_value(node))
     }
 
@@ -11196,6 +11212,7 @@ impl ScriptRuntime {
                     )));
                 }
                 let node = self.document.borrow_mut().create_element(&name);
+                self.note_created(node);
                 Ok(self.node_value(node))
             }
             // one document holds every node, so importing is a clone and adopting a removal
@@ -13610,7 +13627,10 @@ impl ScriptRuntime {
                     &token.to_ascii_lowercase().as_str(),
                 )))
             }
-            Builtin::TokenListSupports(_, TokenAttr::Class | TokenAttr::Part) => Err(self.type_error(
+            Builtin::TokenListSupports(
+                _,
+                TokenAttr::Class | TokenAttr::Part | TokenAttr::For | TokenAttr::Sizes,
+            ) => Err(self.type_error(
                 "Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.",
             )),
             Builtin::TokenListToString(handle, kind) => Ok(Value::String(
@@ -14726,6 +14746,7 @@ fn rel_list_supports(tag: &str, token: &str) -> bool {
                 | "search"
                 | "tag"
         ),
+        "form" => matches!(lower.as_str(), "noopener" | "noreferrer" | "opener"),
         _ => false,
     }
 }
@@ -21057,6 +21078,7 @@ impl ScriptRuntime {
             dirty_options: _,
             dirty_controls: _,
             last_user_edit: _,
+            html_dom: _,
             uncommitted: _,
             edit_history: _,
             line_move: _,

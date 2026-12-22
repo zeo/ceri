@@ -9453,7 +9453,7 @@ r.join('|')"#
         assert_eq!(
             read(
                 &mut browser,
-                "window.events = 0; window.ends = 0; addEventListener('scroll', () => events++); addEventListener('scrollend', () => ends++); scrollTo({top: 1000, behavior: 'smooth'}); scrollY"
+                "window.events = 0; window.ends = 0; window.handled = 0; onscrollend = () => handled++; addEventListener('scroll', () => events++); addEventListener('scrollend', () => ends++); scrollTo({top: 1000, behavior: 'smooth'}); scrollY"
             ),
             "0"
         );
@@ -9463,8 +9463,11 @@ r.join('|')"#
         assert_eq!(read(&mut browser, "ends"), "0");
         browser.advance_time(1000).expect("time should pass");
         assert_eq!(
-            read(&mut browser, "scrollY + ',' + (events > 5) + ',' + ends"),
-            "1000,true,1"
+            read(
+                &mut browser,
+                "scrollY + ',' + (events > 5) + ',' + ends + ',' + handled"
+            ),
+            "1000,true,1,1"
         );
         read(&mut browser, "scrollTo(0, 1000); scrollTo(0, 400)");
         browser.advance_time(100).expect("time should pass");
@@ -16944,7 +16947,7 @@ b</code></pre>
                     r.join("|")"#
                 )
                 .expect("the script should run"),
-            "undefined|object|undefined|object|undefined|undefined|object|undefined|object|undefined|object|undefined|undefined|object|string|undefined|function|mine|true|false|false|true|||false|true|true|false"
+            "undefined|object|undefined|object|undefined|undefined|object|undefined|object|undefined|object|undefined|undefined|object|string|undefined|function|mine|true|false|false|true|||false|true|true|true"
         );
     }
 

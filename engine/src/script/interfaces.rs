@@ -106,7 +106,7 @@ enum Reflect {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Kind {
+pub(super) enum Kind {
     ReadOnly,
     ReadWrite,
     Method(u32),
@@ -118,9 +118,59 @@ enum Kind {
     Nullable(&'static str),
     // an on* event handler property
     Handler,
+    // a member html_member answers, ahead of every member known only by its name
+    Own,
+    OwnSet,
+    OwnCall(u32),
+    // an attribute holding an unsigned number, with its default and the range it is held to
+    Count(&'static str, u32, u32, u32),
+    // an attribute holding a signed number, with its default
+    Integer(&'static str, i32),
+    // an attribute limited to known keywords, with what a missing and an unknown one read as
+    Enumerated(
+        &'static str,
+        &'static [&'static str],
+        &'static str,
+        &'static str,
+    ),
+    // an attribute naming an element by its id, or several
+    Reference(&'static str),
+    References(&'static str),
 }
 
-use Kind::{Flag, Handler, Method, Nullable, ReadOnly, ReadWrite, Reflect as Attr, Url};
+use Kind::{
+    Count, Enumerated, Flag, Handler, Integer, Method, Nullable, Own, OwnCall, OwnSet, ReadOnly,
+    ReadWrite, Reference, References, Reflect as Attr, Url,
+};
+
+const ANY: u32 = i32::MAX as u32;
+const PRIORITY: Kind = Enumerated("fetchpriority", &["high", "low", "auto"], "auto", "auto");
+const REFERRER: Kind = Enumerated(
+    "referrerpolicy",
+    &[
+        "no-referrer",
+        "no-referrer-when-downgrade",
+        "same-origin",
+        "origin",
+        "strict-origin",
+        "origin-when-cross-origin",
+        "strict-origin-when-cross-origin",
+        "unsafe-url",
+    ],
+    "",
+    "",
+);
+const FORM_METHOD: Kind = Enumerated("formmethod", &["get", "post", "dialog"], "", "get");
+const FORM_ENCTYPE: Kind = Enumerated(
+    "formenctype",
+    &[
+        "application/x-www-form-urlencoded",
+        "multipart/form-data",
+        "text/plain",
+    ],
+    "",
+    "application/x-www-form-urlencoded",
+);
 
 struct Interface {
     name: &'static str,
@@ -157,6 +207,7 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onclose", Handler),
     ("oncontextmenu", Handler),
     ("oncopy", Handler),
+    ("oncuechange", Handler),
     ("oncut", Handler),
     ("ondblclick", Handler),
     ("ondragstart", Handler),
@@ -167,6 +218,7 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onfocus", Handler),
     ("onfocusin", Handler),
     ("onfocusout", Handler),
+    ("onformdata", Handler),
     ("onfullscreenchange", Handler),
     ("ongotpointercapture", Handler),
     ("oninput", Handler),
@@ -203,6 +255,8 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onreset", Handler),
     ("onresize", Handler),
     ("onscroll", Handler),
+    ("onscrollend", Handler),
+    ("onsecuritypolicyviolation", Handler),
     ("onseeked", Handler),
     ("onseeking", Handler),
     ("onselect", Handler),
@@ -238,6 +292,7 @@ const WINDOW_HANDLERS: &[&str] = &[
     "onappinstalled",
     "onbeforeinstallprompt",
     "onbeforeprint",
+    "onbeforeunload",
     "ondevicemotion",
     "ondeviceorientation",
     "ondeviceorientationabsolute",
@@ -246,8 +301,16 @@ const WINDOW_HANDLERS: &[&str] = &[
     "onhashchange",
     "onlanguagechange",
     "onmessage",
+    "onmessageerror",
+    "onoffline",
+    "ononline",
+    "onpagehide",
+    "onpageshow",
     "onpopstate",
+    "onrejectionhandled",
+    "onstorage",
     "onunhandledrejection",
+    "onunload",
 ];
 
 pub(super) fn is_window_handler(name: &str) -> bool {
@@ -257,9 +320,20 @@ pub(super) fn is_window_handler(name: &str) -> bool {
                 && EVENT_HANDLERS.iter().any(|&(handler, _)| handler == name)))
 }
 
-// the ARIAMixin every element has, as WAI-ARIA 1.3 lists it, less the element references
+// the ARIAMixin every element has, as WAI-ARIA 1.3 lists it
 static ARIA: &[(&str, Kind)] = &[
     ("role", Nullable("role")),
+    (
+        "ariaActiveDescendantElement",
+        Reference("aria-activedescendant"),
+    ),
+    ("ariaControlsElements", References("aria-controls")),
+    ("ariaDescribedByElements", References("aria-describedby")),
+    ("ariaDetailsElements", References("aria-details")),
+    ("ariaErrorMessageElements", References("aria-errormessage")),
+    ("ariaFlowToElements", References("aria-flowto")),
+    ("ariaLabelledByElements", References("aria-labelledby")),
+    ("ariaOwnsElements", References("aria-owns")),
     ("ariaAtomic", Nullable("aria-atomic")),
     ("ariaAutoComplete", Nullable("aria-autocomplete")),
     ("ariaBrailleLabel", Nullable("aria-braillelabel")),
@@ -387,6 +461,13 @@ static INTERFACES: &[Interface] = &[
         name: "Element",
         parent: "Node",
         members: &[
+            ("prefix", Own),
+            ("getAttributeNode", OwnCall(1)),
+            ("setAttributeNode", OwnCall(1)),
+            ("setAttributeNodeNS", OwnCall(1)),
+            ("removeAttributeNode", OwnCall(1)),
+            ("getAttributeNodeNS", OwnCall(2)),
+            ("moveBefore", OwnCall(2)),
             ("requestFullscreen", Method(0)),
             ("tagName", ReadOnly),
             ("localName", ReadOnly),
@@ -419,7 +500,6 @@ static INTERFACES: &[Interface] = &[
             ("attachShadow", Method(1)),
             ("shadowRoot", ReadOnly),
             ("assignedSlot", ReadOnly),
-            ("slot", Attr("slot")),
             ("getBoundingClientRect", Method(0)),
             ("getClientRects", Method(0)),
             ("animate", Method(1)),
@@ -553,6 +633,7 @@ static INTERFACES: &[Interface] = &[
         name: "DocumentFragment",
         parent: "Node",
         members: &[
+            ("moveBefore", OwnCall(2)),
             ("children", ReadOnly),
             ("firstElementChild", ReadOnly),
             ("lastElementChild", ReadOnly),
@@ -583,6 +664,9 @@ static INTERFACES: &[Interface] = &[
         name: "Document",
         parent: "Node",
         members: &[
+            ("moveBefore", OwnCall(2)),
+            ("createAttributeNS", OwnCall(2)),
+            ("createAttribute", OwnCall(1)),
             ("open", Method(0)),
             ("write", Method(0)),
             ("writeln", Method(0)),
@@ -682,6 +766,9 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLElement",
         parent: "Element",
         members: &[
+            ("autocapitalize", OwnSet),
+            ("autocorrect", OwnSet),
+            ("writingSuggestions", OwnSet),
             ("style", ReadWrite),
             ("dataset", ReadOnly),
             ("innerText", ReadWrite),
@@ -904,6 +991,17 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLInputElement",
         parent: "HTMLElement",
         members: &[
+            ("formAction", OwnSet),
+            ("formEnctype", FORM_ENCTYPE),
+            ("formMethod", FORM_METHOD),
+            ("formNoValidate", Flag("formnovalidate")),
+            ("formTarget", Attr("formtarget")),
+            ("popoverTargetElement", Reference("popovertarget")),
+            ("list", Own),
+            ("width", Count("width", 0, 0, ANY)),
+            ("height", Count("height", 0, 0, ANY)),
+            ("useMap", Attr("usemap")),
+            ("align", Attr("align")),
             ("value", ReadWrite),
             ("valueAsNumber", ReadWrite),
             ("valueAsDate", ReadWrite),
@@ -942,6 +1040,7 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLTextAreaElement",
         parent: "HTMLElement",
         members: &[
+            ("autocomplete", Attr("autocomplete")),
             ("value", ReadWrite),
             ("defaultValue", ReadWrite),
             ("disabled", ReadWrite),
@@ -965,6 +1064,9 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLSelectElement",
         parent: "HTMLElement",
         members: &[
+            ("autocomplete", Attr("autocomplete")),
+            ("size", Count("size", 0, 0, ANY)),
+            ("namedItem", OwnCall(1)),
             ("value", ReadWrite),
             ("selectedIndex", ReadWrite),
             ("multiple", ReadWrite),
@@ -1015,6 +1117,12 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLButtonElement",
         parent: "HTMLElement",
         members: &[
+            ("formAction", OwnSet),
+            ("formEnctype", FORM_ENCTYPE),
+            ("formMethod", FORM_METHOD),
+            ("formNoValidate", Flag("formnovalidate")),
+            ("formTarget", Attr("formtarget")),
+            ("popoverTargetElement", Reference("popovertarget")),
             ("value", ReadWrite),
             ("disabled", ReadWrite),
             ("name", Attr("name")),
@@ -1028,6 +1136,13 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLFormElement",
         parent: "HTMLElement",
         members: &[
+            ("action", OwnSet),
+            (
+                "autocomplete",
+                Enumerated("autocomplete", &["on", "off"], "on", "on"),
+            ),
+            ("rel", Attr("rel")),
+            ("relList", ReadWrite),
             ("elements", ReadOnly),
             ("length", ReadOnly),
             ("requestSubmit", Method(0)),
@@ -1037,7 +1152,6 @@ static INTERFACES: &[Interface] = &[
             ("reset", Method(0)),
             ("checkValidity", Method(0)),
             ("reportValidity", Method(0)),
-            ("action", Attr("action")),
             ("method", ReadWrite),
             ("enctype", ReadWrite),
             ("encoding", ReadWrite),
@@ -1061,7 +1175,7 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLDetailsElement",
         parent: "HTMLElement",
-        members: &[("open", Flag("open"))],
+        members: &[("name", Attr("name")), ("open", Flag("open"))],
     },
     Interface {
         name: "HTMLDialogElement",
@@ -1090,6 +1204,18 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLIFrameElement",
         parent: "HTMLElement",
         members: &[
+            (
+                "loading",
+                Enumerated("loading", &["eager", "lazy"], "eager", "eager"),
+            ),
+            ("referrerPolicy", REFERRER),
+            ("allowFullscreen", Flag("allowfullscreen")),
+            ("longDesc", Url("longdesc")),
+            ("align", Attr("align")),
+            ("frameBorder", Attr("frameborder")),
+            ("scrolling", Attr("scrolling")),
+            ("marginHeight", Attr("marginheight")),
+            ("marginWidth", Attr("marginwidth")),
             ("src", Url("src")),
             ("name", Attr("name")),
             ("width", Attr("width")),
@@ -1105,6 +1231,11 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLAnchorElement",
         parent: "HTMLElement",
         members: &[
+            ("referrerPolicy", REFERRER),
+            ("rev", Attr("rev")),
+            ("charset", Attr("charset")),
+            ("coords", Attr("coords")),
+            ("shape", Attr("shape")),
             ("href", Url("href")),
             ("target", Attr("target")),
             ("rel", Attr("rel")),
@@ -1131,6 +1262,16 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLImageElement",
         parent: "HTMLElement",
         members: &[
+            ("x", Own),
+            ("y", Own),
+            ("referrerPolicy", REFERRER),
+            ("fetchPriority", PRIORITY),
+            ("longDesc", Url("longdesc")),
+            ("lowsrc", Url("lowsrc")),
+            ("hspace", Count("hspace", 0, 0, ANY)),
+            ("vspace", Count("vspace", 0, 0, ANY)),
+            ("align", Attr("align")),
+            ("border", Attr("border")),
             ("src", Url("src")),
             ("alt", Attr("alt")),
             ("width", ReadWrite),
@@ -1205,6 +1346,8 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLVideoElement",
         parent: "HTMLMediaElement",
         members: &[
+            ("width", Count("width", 0, 0, ANY)),
+            ("height", Count("height", 0, 0, ANY)),
             ("videoWidth", ReadOnly),
             ("videoHeight", ReadOnly),
             ("poster", Url("poster")),
@@ -1223,12 +1366,20 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLLabelElement",
         parent: "HTMLElement",
-        members: &[("htmlFor", Attr("for"))],
+        members: &[("control", Own), ("form", Own), ("htmlFor", Attr("for"))],
     },
     Interface {
         name: "HTMLScriptElement",
         parent: "HTMLElement",
         members: &[
+            ("async", OwnSet),
+            ("crossOrigin", ReadWrite),
+            ("integrity", Attr("integrity")),
+            ("referrerPolicy", REFERRER),
+            ("fetchPriority", PRIORITY),
+            ("htmlFor", Attr("for")),
+            ("charset", Attr("charset")),
+            ("event", Attr("event")),
             ("src", Url("src")),
             ("type", Attr("type")),
             ("text", ReadWrite),
@@ -1240,6 +1391,12 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLLinkElement",
         parent: "HTMLElement",
         members: &[
+            ("sizes", OwnSet),
+            ("fetchPriority", PRIORITY),
+            ("referrerPolicy", REFERRER),
+            ("target", Attr("target")),
+            ("charset", Attr("charset")),
+            ("rev", Attr("rev")),
             ("href", Url("href")),
             ("rel", Attr("rel")),
             ("relList", ReadWrite),
@@ -1251,7 +1408,6 @@ static INTERFACES: &[Interface] = &[
             ("type", Attr("type")),
             ("hreflang", Attr("hreflang")),
             ("integrity", Attr("integrity")),
-            ("referrerPolicy", Attr("referrerpolicy")),
             ("imageSrcset", Attr("imagesrcset")),
             ("imageSizes", Attr("imagesizes")),
         ],
@@ -1260,6 +1416,7 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLStyleElement",
         parent: "HTMLElement",
         members: &[
+            ("disabled", ReadWrite),
             ("sheet", ReadOnly),
             ("media", Attr("media")),
             ("type", Attr("type")),
@@ -1269,6 +1426,8 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLMetaElement",
         parent: "HTMLElement",
         members: &[
+            ("media", Attr("media")),
+            ("scheme", Attr("scheme")),
             ("name", Attr("name")),
             ("content", Attr("content")),
             ("httpEquiv", Attr("http-equiv")),
@@ -1277,7 +1436,7 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLDivElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("align", Attr("align"))],
     },
     Interface {
         name: "HTMLSpanElement",
@@ -1287,32 +1446,44 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLParagraphElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("align", Attr("align"))],
     },
     Interface {
         name: "HTMLHeadingElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("align", Attr("align"))],
     },
     Interface {
         name: "HTMLUListElement",
         parent: "HTMLElement",
-        members: &[("type", Attr("type"))],
+        members: &[("compact", Flag("compact")), ("type", Attr("type"))],
     },
     Interface {
         name: "HTMLOListElement",
         parent: "HTMLElement",
-        members: &[("type", Attr("type"))],
+        members: &[
+            ("start", Integer("start", 1)),
+            ("reversed", Flag("reversed")),
+            ("compact", Flag("compact")),
+            ("type", Attr("type")),
+        ],
     },
     Interface {
         name: "HTMLLIElement",
         parent: "HTMLElement",
-        members: &[("type", Attr("type"))],
+        members: &[("value", Integer("value", 0)), ("type", Attr("type"))],
     },
     Interface {
         name: "HTMLBodyElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("text", Attr("text")),
+            ("link", Attr("link")),
+            ("vLink", Attr("vlink")),
+            ("aLink", Attr("alink")),
+            ("bgColor", Attr("bgcolor")),
+            ("background", Attr("background")),
+        ],
     },
     Interface {
         name: "HTMLHeadElement",
@@ -1322,12 +1493,36 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLHtmlElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("version", Attr("version"))],
     },
     Interface {
         name: "HTMLTableElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("caption", OwnSet),
+            ("tHead", OwnSet),
+            ("tFoot", OwnSet),
+            ("rows", Own),
+            ("tBodies", Own),
+            ("createCaption", OwnCall(0)),
+            ("deleteCaption", OwnCall(0)),
+            ("createTHead", OwnCall(0)),
+            ("deleteTHead", OwnCall(0)),
+            ("createTFoot", OwnCall(0)),
+            ("deleteTFoot", OwnCall(0)),
+            ("createTBody", OwnCall(0)),
+            ("insertRow", OwnCall(0)),
+            ("deleteRow", OwnCall(1)),
+            ("align", Attr("align")),
+            ("bgColor", Attr("bgcolor")),
+            ("border", Attr("border")),
+            ("cellPadding", Attr("cellpadding")),
+            ("cellSpacing", Attr("cellspacing")),
+            ("frame", Attr("frame")),
+            ("rules", Attr("rules")),
+            ("summary", Attr("summary")),
+            ("width", Attr("width")),
+        ],
     },
     Interface {
         name: "HTMLSlotElement",
@@ -1341,17 +1536,47 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLPreElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("width", Integer("width", 0))],
     },
     Interface {
         name: "HTMLTableRowElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("rowIndex", Own),
+            ("sectionRowIndex", Own),
+            ("cells", Own),
+            ("insertCell", OwnCall(0)),
+            ("deleteCell", OwnCall(1)),
+            ("ch", Attr("char")),
+            ("chOff", Attr("charoff")),
+            ("vAlign", Attr("valign")),
+            ("align", Attr("align")),
+            ("bgColor", Attr("bgcolor")),
+        ],
     },
     Interface {
         name: "HTMLTableCellElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("cellIndex", Own),
+            ("colSpan", Count("colspan", 1, 1, 1000)),
+            ("rowSpan", Count("rowspan", 1, 0, 65534)),
+            (
+                "scope",
+                Enumerated("scope", &["row", "col", "rowgroup", "colgroup"], "", ""),
+            ),
+            ("noWrap", Flag("nowrap")),
+            ("ch", Attr("char")),
+            ("chOff", Attr("charoff")),
+            ("vAlign", Attr("valign")),
+            ("headers", Attr("headers")),
+            ("abbr", Attr("abbr")),
+            ("align", Attr("align")),
+            ("axis", Attr("axis")),
+            ("bgColor", Attr("bgcolor")),
+            ("height", Attr("height")),
+            ("width", Attr("width")),
+        ],
     },
     Interface {
         name: "HTMLPictureElement",
@@ -1362,6 +1587,8 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLSourceElement",
         parent: "HTMLElement",
         members: &[
+            ("width", Count("width", 0, 0, ANY)),
+            ("height", Count("height", 0, 0, ANY)),
             ("src", Url("src")),
             ("type", Attr("type")),
             ("srcset", Attr("srcset")),
@@ -1373,6 +1600,19 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLAreaElement",
         parent: "HTMLElement",
         members: &[
+            ("relList", ReadWrite),
+            ("noHref", Flag("nohref")),
+            ("referrerPolicy", REFERRER),
+            ("origin", ReadOnly),
+            ("protocol", ReadWrite),
+            ("username", ReadWrite),
+            ("password", ReadWrite),
+            ("host", ReadWrite),
+            ("hostname", ReadWrite),
+            ("port", ReadWrite),
+            ("pathname", ReadWrite),
+            ("search", ReadWrite),
+            ("hash", ReadWrite),
             ("alt", Attr("alt")),
             ("coords", Attr("coords")),
             ("shape", Attr("shape")),
@@ -1380,7 +1620,6 @@ static INTERFACES: &[Interface] = &[
             ("download", Attr("download")),
             ("ping", Attr("ping")),
             ("rel", Attr("rel")),
-            ("referrerPolicy", Attr("referrerpolicy")),
             ("href", Url("href")),
         ],
     },
@@ -1435,12 +1674,12 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLLegendElement",
         parent: "HTMLElement",
-        members: &[("align", Attr("align"))],
+        members: &[("form", Own), ("align", Attr("align"))],
     },
     Interface {
         name: "HTMLMapElement",
         parent: "HTMLElement",
-        members: &[("name", Attr("name"))],
+        members: &[("areas", Own), ("name", Attr("name"))],
     },
     Interface {
         name: "HTMLMenuElement",
@@ -1450,7 +1689,15 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLMeterElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("value", OwnSet),
+            ("min", OwnSet),
+            ("max", OwnSet),
+            ("low", OwnSet),
+            ("high", OwnSet),
+            ("optimum", OwnSet),
+            ("labels", ReadOnly),
+        ],
     },
     Interface {
         name: "HTMLModElement",
@@ -1461,6 +1708,16 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLObjectElement",
         parent: "HTMLElement",
         members: &[
+            ("declare", Flag("declare")),
+            ("hspace", Count("hspace", 0, 0, ANY)),
+            ("vspace", Count("vspace", 0, 0, ANY)),
+            ("codeBase", Url("codebase")),
+            ("align", Attr("align")),
+            ("archive", Attr("archive")),
+            ("border", Attr("border")),
+            ("code", Attr("code")),
+            ("codeType", Attr("codetype")),
+            ("standby", Attr("standby")),
             ("data", Url("data")),
             ("type", Attr("type")),
             ("name", Attr("name")),
@@ -1472,12 +1729,24 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLOutputElement",
         parent: "HTMLElement",
-        members: &[("name", Attr("name")), ("type", ReadOnly)],
+        members: &[
+            ("value", OwnSet),
+            ("defaultValue", OwnSet),
+            ("htmlFor", OwnSet),
+            ("labels", ReadOnly),
+            ("name", Attr("name")),
+            ("type", ReadOnly),
+        ],
     },
     Interface {
         name: "HTMLProgressElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[
+            ("value", OwnSet),
+            ("max", OwnSet),
+            ("position", Own),
+            ("labels", ReadOnly),
+        ],
     },
     Interface {
         name: "HTMLQuoteElement",
@@ -1492,12 +1761,27 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLTableColElement",
         parent: "HTMLElement",
-        members: &[("align", Attr("align")), ("width", Attr("width"))],
+        members: &[
+            ("span", Count("span", 1, 1, 1000)),
+            ("ch", Attr("char")),
+            ("chOff", Attr("charoff")),
+            ("vAlign", Attr("valign")),
+            ("align", Attr("align")),
+            ("width", Attr("width")),
+        ],
     },
     Interface {
         name: "HTMLTableSectionElement",
         parent: "HTMLElement",
-        members: &[("align", Attr("align"))],
+        members: &[
+            ("rows", Own),
+            ("insertRow", OwnCall(0)),
+            ("deleteRow", OwnCall(1)),
+            ("ch", Attr("char")),
+            ("chOff", Attr("charoff")),
+            ("vAlign", Attr("valign")),
+            ("align", Attr("align")),
+        ],
     },
     Interface {
         name: "HTMLTimeElement",
@@ -1522,6 +1806,9 @@ const VALIDATING: &[&str] = &[
     "HTMLTextAreaElement",
     "HTMLSelectElement",
     "HTMLButtonElement",
+    "HTMLFieldSetElement",
+    "HTMLObjectElement",
+    "HTMLOutputElement",
 ];
 const SELECTABLE: &[&str] = &["HTMLInputElement", "HTMLTextAreaElement"];
 
@@ -1544,6 +1831,24 @@ const NODE_CONSTANTS: &[(&str, f64)] = &[
     ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
 ];
 
+// presentational attributes that take null for the empty string
+const NULL_AS_EMPTY: &[&str] = &[
+    "aLink",
+    "bgColor",
+    "cellPadding",
+    "cellSpacing",
+    "link",
+    "marginHeight",
+    "marginWidth",
+    "text",
+    "vLink",
+];
+const TRACK_CONSTANTS: &[(&str, f64)] = &[
+    ("NONE", 0.0),
+    ("LOADING", 1.0),
+    ("LOADED", 2.0),
+    ("ERROR", 3.0),
+];
 const MEDIA_CONSTANTS: &[(&str, f64)] = &[
     ("NETWORK_EMPTY", 0.0),
     ("NETWORK_IDLE", 1.0),
@@ -1573,7 +1878,7 @@ fn define_member(build: &Builder, prototype: &ObjectHandle, entry: &'static (&'s
     let (name, kind) = *entry;
     let member = |access| DomMember { entry, access };
     let (getter, setter) = match kind {
-        Method(length) => {
+        Method(length) | OwnCall(length) => {
             let function = build.function(Native::Dom(member(Access::Call)), name, length);
             prototype.borrow_mut().define(
                 name.to_string(),
@@ -1584,8 +1889,8 @@ fn define_member(build: &Builder, prototype: &ObjectHandle, entry: &'static (&'s
             );
             return;
         }
-        ReadOnly => (true, false),
-        ReadWrite | Attr(_) | Flag(_) | Url(_) | Nullable(_) | Handler => (true, true),
+        ReadOnly | Own => (true, false),
+        _ => (true, true),
     };
     let get = getter.then(|| {
         Value::Object(build.function(Native::Dom(member(Access::Get)), &format!("get {name}"), 0))
@@ -1665,6 +1970,7 @@ pub(super) fn create(
         let constants = match interface.name {
             "Node" => NODE_CONSTANTS,
             "HTMLMediaElement" => MEDIA_CONSTANTS,
+            "HTMLTrackElement" => TRACK_CONSTANTS,
             _ => &[],
         };
         for &(name, value) in constants {
@@ -2059,6 +2365,7 @@ impl ScriptRuntime {
             }
             _ => return None,
         };
+        self.note_created(created);
         Some(self.node_value(created))
     }
 
@@ -2446,6 +2753,18 @@ impl ScriptRuntime {
         this: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
+        match member.entry.1 {
+            Own | OwnSet | OwnCall(_) => {
+                let handle = self.this_node(&this, member)?;
+                return self.html_member(member.name(), &handle, member.access, &arguments);
+            }
+            kind @ (Count(..) | Integer(..) | Enumerated(..) | Reference(_) | References(_)) => {
+                let handle = self.this_node(&this, member)?;
+                let first = arguments.into_iter().next().unwrap_or(Value::Undefined);
+                return self.reflected_member(kind, &handle, member.access, first);
+            }
+            _ => {}
+        }
         if let Some(result) = self.call_dom_hot(member, &this, &arguments)? {
             return Ok(result);
         }
@@ -2518,7 +2837,10 @@ impl ScriptRuntime {
                 ));
             }
             (Reflect::Text(attribute) | Reflect::Url(attribute), Access::Set) => {
-                let value = self.coerce_string(first)?;
+                let value = match first {
+                    Value::Null if NULL_AS_EMPTY.contains(&member.name()) => String::new(),
+                    first => self.coerce_string(first)?,
+                };
                 self.set_element_attribute(&handle, attribute, value);
                 return Ok(Value::Undefined);
             }
@@ -2643,23 +2965,10 @@ impl ScriptRuntime {
                     Some(target) => id.as_deref() == Some(target),
                     // a label without for names the first labelable control in it
                     None => {
-                        document.descendants(label).find(|&inside| {
-                            document.element(inside).is_some_and(|inner| {
-                                matches!(
-                                    inner.name.as_str(),
-                                    "input"
-                                        | "button"
-                                        | "select"
-                                        | "textarea"
-                                        | "meter"
-                                        | "output"
-                                        | "progress"
-                                ) && !(inner.name == "input"
-                                    && inner
-                                        .attr("type")
-                                        .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden")))
-                            }) || self.is_form_associated(inside)
-                        }) == Some(node)
+                        document
+                            .descendants(label)
+                            .find(|&inside| self.is_labelable(&document, inside))
+                            == Some(node)
                     }
                 }
             })
@@ -2684,7 +2993,7 @@ impl ScriptRuntime {
         ))
     }
 
-    fn optional_node(&self, node: Option<NodeId>) -> Value {
+    pub(super) fn optional_node(&self, node: Option<NodeId>) -> Value {
         node.map_or(Value::Null, |node| self.node_value(node))
     }
 
@@ -3453,6 +3762,7 @@ impl ScriptRuntime {
                         .create_element_ns(namespace, local),
                     None => self.document.borrow_mut().create_element(local),
                 };
+                self.note_created(created);
                 self.node_value(created)
             }
             ("createComment", Access::Call) => {
@@ -3761,7 +4071,7 @@ impl ScriptRuntime {
                 .document
                 .borrow()
                 .element(node)
-                .is_some_and(|element| element.name == "a") =>
+                .is_some_and(|element| matches!(element.name.as_str(), "a" | "area")) =>
             {
                 let href = self
                     .document
@@ -4254,7 +4564,7 @@ impl ScriptRuntime {
 }
 
 // the type an input has, where one it doesn't know or leaves out is a text field
-fn input_type(attribute: Option<&str>) -> &'static str {
+pub(super) fn input_type(attribute: Option<&str>) -> &'static str {
     const KNOWN: &[&str] = &[
         "button",
         "checkbox",

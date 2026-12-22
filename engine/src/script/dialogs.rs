@@ -405,9 +405,10 @@ impl ScriptRuntime {
             ),
             _ => false,
         };
-        let id = element.attr("popovertarget").filter(|_| invoker)?;
-        let target = document.find_element_by_id(id)?;
         drop(document);
+        let target = self
+            .referenced_element(node, "popovertarget")
+            .filter(|_| invoker)?;
         (self.popover_kind(target).is_some()
             && !(self.is_submit_button(node) && self.document.borrow().form_owner(node).is_some()))
         .then_some(target)
