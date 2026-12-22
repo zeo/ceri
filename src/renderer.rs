@@ -1085,6 +1085,7 @@ fn encode_resource_reply(id: u64, reply: &ResourceReply) -> Vec<u8> {
         ResourceReply::Ok { mime_type, body } => {
             out.push(RESOURCE_OK);
             let mime = mime_type.as_bytes();
+            out.reserve_exact(8 + mime.len() + body.len());
             out.extend_from_slice(&(mime.len() as u32).to_le_bytes());
             out.extend_from_slice(mime);
             out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -1100,14 +1101,16 @@ fn encode_resource_reply(id: u64, reply: &ResourceReply) -> Vec<u8> {
     out
 }
 
-fn decode_resource_reply(mut data: &[u8]) -> Result<(u64, ResourceReply), IpcError> {
+fn decode_resource_reply(mut payload: Vec<u8>) -> Result<(u64, ResourceReply), IpcError> {
+    let mut data = payload.as_slice();
     let id = u64::from_le_bytes(
         take_bytes(&mut data, 8, "resource reply")?
             .try_into()
             .unwrap(),
     );
     let status = take_bytes(&mut data, 1, "resource reply")?[0];
-    let reply = match status {
+    let mut body_start = 0;
+    let mut reply = match status {
         RESOURCE_NOT_FOUND => ResourceReply::NotFound,
         RESOURCE_OK => {
             let mime_len = u32::from_le_bytes(
@@ -1123,8 +1126,12 @@ fn decode_resource_reply(mut data: &[u8]) -> Result<(u64, ResourceReply), IpcErr
                     .try_into()
                     .unwrap(),
             ) as usize;
-            let body = take_bytes(&mut data, body_len, "resource reply")?.to_vec();
-            ResourceReply::Ok { mime_type, body }
+            body_start = payload.len() - data.len();
+            take_bytes(&mut data, body_len, "resource reply")?;
+            ResourceReply::Ok {
+                mime_type,
+                body: Vec::new(),
+            }
         }
         RESOURCE_ERROR => {
             let msg_len = u32::from_le_bytes(
@@ -1147,6 +1154,11 @@ fn decode_resource_reply(mut data: &[u8]) -> Result<(u64, ResourceReply), IpcErr
         return Err(IpcError::Protocol(
             "trailing bytes in resource reply".into(),
         ));
+    }
+    // the body is the end of the payload, so it keeps the payload's own allocation
+    if let ResourceReply::Ok { body, .. } = &mut reply {
+        payload.drain(..body_start);
+        *body = payload;
     }
     Ok((id, reply))
 }
@@ -1870,7 +1882,7 @@ impl ResourceProvider for IpcResourceProvider {
                 "expected resource reply frame, got tag {tag}"
             )));
         }
-        let (reply_id, reply) = decode_resource_reply(&payload)
+        let (reply_id, reply) = decode_resource_reply(payload)
             .map_err(|error| NavigationError::ResourceProvider(error.to_string()))?;
         if reply_id != id {
             return Err(NavigationError::ResourceProvider(format!(
@@ -6035,7 +6047,7 @@ mod tests {
 
         let (tag2, body2) = read_frame(&mut cursor).expect("read resource frame");
         assert_eq!(tag2, FRAME_RESOURCE);
-        let (res_id, decoded_res) = decode_resource_reply(&body2).expect("decode resource");
+        let (res_id, decoded_res) = decode_resource_reply(body2).expect("decode resource");
         assert_eq!(res_id, 42);
         assert_eq!(decoded_res, reply);
 
@@ -7619,7 +7631,7 @@ mod tests {
                 assert!(frame.blob.len() <= service_blob_limit(frame.kind, true).unwrap());
             }
             let _ = decode_command_invoke(&mutated);
-            let _ = decode_resource_reply(&mutated);
+            let _ = decode_resource_reply(mutated.clone());
         }
     }
 
@@ -8536,7 +8548,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 *b = (seed >> 56) as u8;
             }
             let _ = decode_rgba_frame(&payload);
-            let _ = decode_resource_reply(&payload);
+            let _ = decode_resource_reply(payload.clone());
             let _ = decode_service_frame(&payload, false);
             let _ = decode_service_frame(&payload, true);
             let _ = decode_command_invoke(&payload);
@@ -9399,7 +9411,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert!(decode_command_invoke(&trailing_cmd).is_err());
         let mut trailing_res = valid_res.clone();
         trailing_res.push(0x99);
-        assert!(decode_resource_reply(&trailing_res).is_err());
+        assert!(decode_resource_reply(trailing_res).is_err());
 
         let seeds: &[&[u8]] = &[
             &init_json,
@@ -9479,7 +9491,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let _ = decode_worker_message(tag, &mutated);
             let _ = decode_service_frame(&mutated, iter % 2 == 0);
             let _ = decode_command_invoke(&mutated);
-            let _ = decode_resource_reply(&mutated);
+            let _ = decode_resource_reply(mutated.clone());
             let _ = apply_rgba_delta_from_wire(&mut base, 1, &mutated);
             let mut slot = None;
             let _ = decode_rgba_frame_into(&mutated, Some(1), &mut slot);

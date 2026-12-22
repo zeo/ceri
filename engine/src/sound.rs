@@ -375,7 +375,7 @@ impl SoundState {
 }
 
 // eight lanes at a time, which the compiler can keep in vector registers
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut lanes = [0.0f32; 8];
     let ((whole, tail), (other, rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
     for (a, b) in whole.iter().zip(other) {

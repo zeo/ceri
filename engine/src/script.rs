@@ -14323,7 +14323,7 @@ impl ScriptRuntime {
             String::new(),
             response.response.mime_type().to_string(),
             headers_handle(response.response.headers().clone(), false),
-            response.response.body().to_vec(),
+            response.response.into_body(),
             ResponseMetadata {
                 redirected: response.redirected,
                 response_type: if cross_origin { "cors" } else { "basic" }.to_string(),
@@ -14381,7 +14381,7 @@ impl ScriptRuntime {
                 String::new(),
                 response.mime_type().to_string(),
                 headers_handle(response.headers().clone(), false),
-                response.body().to_vec(),
+                response.into_body(),
                 ResponseMetadata {
                     redirected: false,
                     response_type: "cors".to_string(),
@@ -14641,10 +14641,10 @@ impl ScriptRuntime {
         if body.consumed || body.disturbed || body.locked {
             return Err(runtime_error("response body is already used"));
         }
-        body.cursor = body.bytes.len();
+        body.cursor = 0;
         body.consumed = true;
         body.disturbed = true;
-        Ok(body.bytes.clone())
+        Ok(std::mem::take(&mut body.bytes))
     }
 
     fn consume_request_body(&self, request: &RequestHandle) -> Result<Vec<u8>, ScriptError> {
@@ -14652,10 +14652,10 @@ impl ScriptRuntime {
         if body.consumed || body.disturbed || body.locked {
             return Err(runtime_error("request body is already used"));
         }
-        body.cursor = body.bytes.len();
+        body.cursor = 0;
         body.consumed = true;
         body.disturbed = true;
-        Ok(body.bytes.clone())
+        Ok(std::mem::take(&mut body.bytes))
     }
 
     fn parse_json(&mut self, source: &str) -> Result<Value, ScriptError> {

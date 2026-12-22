@@ -465,6 +465,10 @@ impl ResourceResponse {
     pub fn body(&self) -> &[u8] {
         &self.body
     }
+
+    pub(crate) fn into_body(self) -> Vec<u8> {
+        self.body
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

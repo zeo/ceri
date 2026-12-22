@@ -309,19 +309,20 @@ pub(crate) fn decode(
         if count - first > limit - decoded[0].len() {
             return None;
         }
-        for frame in chunk.samples[first * channels..].chunks_exact(channels) {
-            for (channel, &sample) in decoded.iter_mut().zip(frame) {
-                channel.push(sample);
-            }
+        let samples = &chunk.samples[first * channels..];
+        for (index, channel) in decoded.iter_mut().enumerate() {
+            channel.extend(samples.chunks_exact(channels).map(|frame| frame[index]));
         }
     }
     if decoded[0].is_empty() {
         return None;
     }
     if info.rate != rate {
-        for channel in &mut decoded {
-            *channel = resample(channel, info.rate, rate);
-        }
+        std::thread::scope(|scope| {
+            for channel in &mut decoded {
+                scope.spawn(move || *channel = resample(channel, info.rate, rate));
+            }
+        });
     }
     Some(decoded)
 }
@@ -368,13 +369,12 @@ fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
             let kernel = &kernels[index % kernels.len()];
             let center = (index as u64 * from / to) as usize;
             let skip = side.saturating_sub(center);
-            input
+            let samples = input
                 .get((center + skip).saturating_sub(side)..)
-                .unwrap_or_default()
-                .iter()
-                .zip(&kernel[skip..])
-                .map(|(&sample, &weight)| f64::from(sample) * f64::from(weight))
-                .sum::<f64>() as f32
+                .unwrap_or_default();
+            let weights = &kernel[skip..];
+            let count = samples.len().min(weights.len());
+            crate::sound::dot(&samples[..count], &weights[..count])
         })
         .collect()
 }
@@ -3368,6 +3368,15 @@ mod tests {
         assert_eq!(channel.len(), 48_000);
         let expected = |n: usize| (n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
         assert!((1000..47_000).all(|n| (channel[n] - expected(n)).abs() < 0.002));
+        let stereo: Vec<u8> = one_second
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|sample| [*sample, [0; 4]].concat())
+            .collect();
+        let decoded = decode(wav(3, 32, 2, 44_100, &stereo), 48_000, None)
+            .expect("resampled stereo should decode");
+        assert_eq!(decoded, [channel.clone(), vec![0.0; 48_000]]);
         assert!(decode(b"RIFF\0\0\0\0WAVEdata\0\0\0\0".to_vec(), 48_000, None).is_none());
         assert!(decode(b"ID3\x04 not a wave file".to_vec(), 48_000, None).is_none());
     }
