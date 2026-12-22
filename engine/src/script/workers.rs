@@ -2,6 +2,7 @@
 // by a pair of channels and to the page's resource provider by calls the page's thread answers
 
 use super::debugger::Place;
+use super::messaging::Message;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, new_object};
 use super::realm::{Builder, Native};
 use super::*;
@@ -31,14 +32,14 @@ pub(super) enum WorkerScriptType {
 }
 
 enum WorkerCommand {
-    Message(CloneValue),
+    Message(Message),
     Terminate,
     // something the worker waits on is ready
     Wake,
 }
 
 pub(super) enum WorkerEvent {
-    Message(CloneValue),
+    Message(Message),
     Error { message: String, place: Place },
     // the script never ran
     Unavailable(String),
@@ -654,7 +655,8 @@ impl ScriptRuntime {
                         "Failed to execute 'postMessage' on 'Worker': 1 argument required, but only 0 present.",
                     ));
                 }
-                let message = self.worker_message(&arguments)?;
+                let message =
+                    self.outgoing_message(arguments.first(), arguments.get(1), false, None)?;
                 // a worker that ended hears nothing
                 if let Some(worker) = self.workers.get(&id) {
                     let _ = worker.commands.send(WorkerCommand::Message(message));
@@ -663,16 +665,6 @@ impl ScriptRuntime {
             WorkerMember::Terminate => self.forget_worker(id),
         }
         Ok(Value::Undefined)
-    }
-
-    fn worker_message(&mut self, arguments: &[Value]) -> Result<CloneValue, ScriptError> {
-        let transferred = self.transfer_buffers(arguments.get(1), false)?;
-        let message = clone_payload(
-            arguments.first().unwrap_or(&Value::Undefined),
-            MAX_CLONE_BYTES,
-        )?;
-        detach_buffers(transferred);
-        Ok(message)
     }
 
     fn forget_worker(&mut self, id: u32) {
@@ -686,7 +678,7 @@ impl ScriptRuntime {
                 "Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.",
             ));
         }
-        let message = self.worker_message(arguments)?;
+        let message = self.outgoing_message(arguments.first(), arguments.get(1), false, None)?;
         if let Some(parent) = &self.worker_sender {
             parent.send(WorkerEvent::Message(message));
         }
@@ -850,7 +842,7 @@ impl ScriptRuntime {
             match command {
                 Ok(WorkerCommand::Terminate) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(WorkerCommand::Message(message)) => {
-                    if let Err(error) = self.receive_message(message) {
+                    if let Err(error) = self.receive_parent_message(message) {
                         self.report_exception(error);
                     }
                     worked = true;
@@ -869,13 +861,9 @@ impl ScriptRuntime {
         }
     }
 
-    fn receive_message(&mut self, message: CloneValue) -> Result<(), ScriptError> {
+    fn receive_parent_message(&mut self, message: Message) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        let fields = HostEventFields {
-            value: Some(message.into_value()?),
-            ..HostEventFields::default()
-        };
-        self.fire(ListenerTarget::Window, "message", fields)?;
+        self.receive_message(ListenerTarget::Window, message, None, None)?;
         self.drain_microtasks()
     }
 
@@ -924,11 +912,7 @@ impl ScriptRuntime {
         let target = ListenerTarget::Object(id);
         match event {
             WorkerEvent::Message(message) => {
-                let fields = HostEventFields {
-                    value: Some(message.into_value()?),
-                    ..HostEventFields::default()
-                };
-                self.fire(target, "message", fields)?;
+                self.receive_message(target, message, None, None)?;
             }
             WorkerEvent::Error { message, place } => {
                 let fields = HostEventFields {
@@ -1178,6 +1162,73 @@ mod tests {
         assert!(ended.try_recv().is_err());
         stop.store(true, Ordering::Release);
         assert_eq!(ended.recv_timeout(Duration::from_secs(20)), Ok(true));
+    }
+
+    #[test]
+    fn a_channel_joins_a_page_and_its_workers() {
+        let page = r#"
+            const first = new Worker("/a.js"), second = new Worker("/b.js");
+            const own = new MessageChannel(), between = new MessageChannel();
+            own.port1.postMessage("early");
+            own.port1.onmessage = (event) => {
+                console.log("page", event.data);
+                if (event.data === "echo early") own.port1.postMessage("later");
+                if (event.data === "echo later") between.go();
+            };
+            between.go = () => {
+                second.onmessage = (event) => console.log("second", event.data);
+                second.postMessage({ port: between.port2 }, [between.port2]);
+                first.postMessage({ peer: between.port1 }, { transfer: [between.port1] });
+            };
+            first.postMessage({ port: own.port2 }, [own.port2]);
+        "#;
+        let first = r#"
+            onmessage = ({ data, ports }) => {
+                if (data.port) {
+                    data.port.onmessage = (event) => ports[0].postMessage("echo " + event.data);
+                } else {
+                    data.peer.postMessage("hello from the first");
+                }
+            };
+        "#;
+        let second = r#"
+            onmessage = ({ data }) => {
+                data.port.onmessage = (event) => postMessage("heard " + event.data);
+            };
+        "#;
+        let (_, logs) = run(page, &[("/a.js", first), ("/b.js", second)], 3);
+        assert_eq!(
+            logs,
+            [
+                "page echo early",
+                "page echo later",
+                "second heard hello from the first"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_port_a_worker_made_ends_with_the_worker() {
+        let page = r#"
+            const worker = new Worker("/w.js");
+            worker.onmessage = ({ ports: [port] }) => {
+                port.onmessage = (event) => {
+                    console.log(event.data);
+                    worker.terminate();
+                };
+                port.postMessage("ping");
+            };
+        "#;
+        let worker = r#"
+            const { port1, port2 } = new MessageChannel();
+            port1.onmessage = (event) => port1.postMessage("got " + event.data);
+            postMessage(null, [port2]);
+        "#;
+        let (mut runtime, logs) = run(page, &[("/w.js", worker)], 1);
+        assert_eq!(logs, ["got ping"]);
+        // the page's end was held for the worker's sake
+        step(&mut runtime, |runtime| runtime.held_targets.is_empty());
+        assert!(runtime.held_targets.is_empty());
     }
 
     #[test]

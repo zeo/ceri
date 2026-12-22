@@ -3350,12 +3350,6 @@ impl ScriptRuntime {
         Value::Promise(self.rejected_promise_value(dom_exception("InvalidStateError", message)))
     }
 
-    fn live_target(&self, id: u32) -> Option<ObjectHandle> {
-        self.event_targets
-            .get(&id)
-            .and_then(super::object::ObjectWeak::upgrade)
-    }
-
     // renders on a thread up to the next suspension or the end
     fn render_offline(&mut self, id: u32) {
         let context = self.audio.context(id);

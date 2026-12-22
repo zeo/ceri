@@ -1,8 +1,11 @@
 // a message is cloned when posted and arrives from a task as a message event
 
-use super::object::{JsObject, ObjectClass, ObjectHandle, Property};
+use super::object::{JsObject, ObjectClass, ObjectHandle, PRIVATE_PREFIX, Property};
 use super::realm::{Builder, Native};
 use super::*;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PortMember {
@@ -63,20 +66,285 @@ pub(super) fn create(
     PortInterfaces { prototype }
 }
 
-enum Destination {
-    Port(u32),
-    Window,
-    Frame(NodeId, u32),
+// a cloned value and the ports handed over with it
+pub(super) struct Message {
+    value: CloneValue,
+    ports: Vec<PortEnd>,
+}
+
+// the runtime and object a port lives in, and how to wake that runtime
+#[derive(Clone)]
+struct Home {
+    runtime: u64,
+    id: u32,
+    waker: Option<crate::bridge::Waker>,
+}
+
+impl Home {
+    fn wake(home: Option<Self>) {
+        if let Some(waker) = home.and_then(|home| home.waker) {
+            waker();
+        }
+    }
 }
 
 #[derive(Default)]
+struct Side {
+    queue: VecDeque<Message>,
+    // nothing while the port is on its way somewhere
+    home: Option<Home>,
+    closed: bool,
+}
+
+// one end of a channel, whose two ends may live on different threads
+pub(super) struct PortEnd {
+    sides: Arc<[Mutex<Side>; 2]>,
+    side: usize,
+}
+
+impl PortEnd {
+    fn pair() -> [Self; 2] {
+        let sides = Arc::new([Mutex::default(), Mutex::default()]);
+        [0, 1].map(|side| Self {
+            sides: sides.clone(),
+            side,
+        })
+    }
+
+    fn own(&self) -> MutexGuard<'_, Side> {
+        self.sides[self.side]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn peer(&self) -> MutexGuard<'_, Side> {
+        self.sides[1 - self.side]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for PortEnd {
+    fn drop(&mut self) {
+        let unheard = {
+            let mut own = self.own();
+            own.closed = true;
+            std::mem::take(&mut own.queue)
+        };
+        drop(unheard);
+        // the other end's owner may let go of it now
+        let home = self.peer().home.clone();
+        Home::wake(home);
+    }
+}
+
+struct Port {
+    // nothing once the port was closed or handed over
+    end: Option<PortEnd>,
+    started: bool,
+}
+
+enum Destination {
+    Port(u32),
+    Window(Message),
+    Frame(NodeId, u32, Message),
+}
+
 pub(super) struct Ports {
-    // each port's partner, while the pair is open
-    partners: HashMap<u32, Option<u32>>,
-    inbox: std::collections::VecDeque<(Destination, CloneValue)>,
+    // tells this runtime's ports from those of other threads
+    runtime: u64,
+    open: HashMap<u32, Port>,
+    inbox: VecDeque<Destination>,
+}
+
+impl Default for Ports {
+    fn default() -> Self {
+        static RUNTIMES: AtomicU64 = AtomicU64::new(0);
+        Self {
+            runtime: RUNTIMES.fetch_add(1, Ordering::Relaxed),
+            open: HashMap::default(),
+            inbox: VecDeque::new(),
+        }
+    }
+}
+
+impl Ports {
+    pub(super) fn prune(&mut self, live: impl Fn(&u32) -> bool) {
+        self.open.retain(|id, _| live(id));
+    }
+
+    pub(super) fn is_open(&self, id: u32) -> bool {
+        self.end(id).is_some()
+    }
+
+    fn end(&self, id: u32) -> Option<&PortEnd> {
+        self.open.get(&id)?.end.as_ref()
+    }
+
+    // the port at the other end, when it lives in this runtime too
+    fn local_peer(&self, end: &PortEnd) -> Option<u32> {
+        let peer = end.peer();
+        let home = peer.home.as_ref().filter(|_| !peer.closed)?;
+        (home.runtime == self.runtime).then_some(home.id)
+    }
 }
 
 impl ScriptRuntime {
+    // clones a message and takes what its transfer list hands over
+    pub(super) fn outgoing_message(
+        &mut self,
+        value: Option<&Value>,
+        transfer: Option<&Value>,
+        options_only: bool,
+        source: Option<u32>,
+    ) -> Result<Message, ScriptError> {
+        let items = self.transfer_buffers(transfer, options_only)?;
+        let ports: Vec<u32> = items
+            .iter()
+            .filter_map(|item| match item {
+                TransferItem::Port(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if ports.iter().any(|id| Some(*id) == source) {
+            return Err(data_clone_error(
+                "the transfer list contains the source port",
+            ));
+        }
+        let value = clone_in(
+            value.unwrap_or(&Value::Undefined),
+            CloneContext {
+                ports: ports.clone(),
+                ..CloneContext::new(MAX_CLONE_BYTES)
+            },
+        )?;
+        detach_buffers(items);
+        let ports = ports
+            .into_iter()
+            .filter_map(|id| self.release_port(id))
+            .collect();
+        Ok(Message { value, ports })
+    }
+
+    // the message's value here, and the ports that came with it
+    pub(super) fn incoming_message(
+        &mut self,
+        message: Message,
+    ) -> Result<(Value, Vec<Value>), ScriptError> {
+        let ports: Vec<Value> = message
+            .ports
+            .into_iter()
+            .map(|end| Value::Object(self.adopt_port(end)))
+            .collect();
+        let value = match message.value {
+            CloneValue::Graph { nodes, root } => into_graph_value(nodes, *root, &ports)?,
+            value => value.into_value()?,
+        };
+        Ok((value, ports))
+    }
+
+    pub(super) fn receive_message(
+        &mut self,
+        target: events::ListenerTarget,
+        message: Message,
+        origin: Option<String>,
+        source: Option<Value>,
+    ) -> Result<(), ScriptError> {
+        let (value, ports) = self.incoming_message(message)?;
+        let fields = events::HostEventFields {
+            value: Some(value),
+            ports,
+            origin,
+            source,
+            ..events::HostEventFields::default()
+        };
+        self.fire(target, "message", fields)?;
+        Ok(())
+    }
+
+    fn adopt_port(&mut self, end: PortEnd) -> ObjectHandle {
+        let object = self.new_event_target(self.intrinsics.ports.prototype.clone());
+        let ObjectClass::EventTarget(id) = object.borrow().class else {
+            unreachable!("new_event_target makes event targets")
+        };
+        end.own().home = Some(Home {
+            runtime: self.ports.runtime,
+            id,
+            waker: self.socket_waker(),
+        });
+        let peer = self.ports.local_peer(&end);
+        self.ports.open.insert(
+            id,
+            Port {
+                end: Some(end),
+                started: false,
+            },
+        );
+        // each port keeps the other alive, and both go once a page can reach neither
+        if let Some(peer) = peer
+            && let Some(other) = self.live_target(peer)
+        {
+            let key = format!("{PRIVATE_PREFIX}peer");
+            for (from, to) in [(&object, &other), (&other, &object)] {
+                from.borrow_mut()
+                    .define(key.clone(), Property::hidden(Value::Object(to.clone())));
+            }
+            self.hold_port(peer);
+        }
+        object
+    }
+
+    // takes a port's end from it, to close it or to hand it over
+    fn release_port(&mut self, id: u32) -> Option<PortEnd> {
+        let end = self.ports.open.get_mut(&id)?.end.take()?;
+        end.own().home = None;
+        self.held_targets.remove(&id);
+        if let Some(peer) = self.ports.local_peer(&end) {
+            self.hold_port(peer);
+        }
+        Some(end)
+    }
+
+    // a started port stays alive while a message waits in it or another thread may post to it
+    fn hold_port(&mut self, id: u32) {
+        let held = self
+            .ports
+            .open
+            .get(&id)
+            .filter(|port| port.started)
+            .and_then(|port| port.end.as_ref())
+            .is_some_and(|end| {
+                let waiting = !end.own().queue.is_empty();
+                let closed = end.peer().closed;
+                waiting || (!closed && self.ports.local_peer(end).is_none())
+            });
+        if !held {
+            self.held_targets.remove(&id);
+        } else if let Some(object) = self.live_target(id) {
+            self.held_targets.insert(id, object);
+        }
+    }
+
+    // messages wait in a port until it is started, by name or by setting onmessage
+    pub(super) fn start_port(&mut self, id: u32) {
+        let Some(port) = self.ports.open.get_mut(&id) else {
+            return;
+        };
+        if std::mem::replace(&mut port.started, true) {
+            return;
+        }
+        let waiting = port.end.as_ref().map_or(0, |end| end.own().queue.len());
+        for _ in 0..waiting {
+            self.queue_delivery(Destination::Port(id));
+        }
+        self.hold_port(id);
+    }
+
+    fn queue_delivery(&mut self, destination: Destination) {
+        self.ports.inbox.push_back(destination);
+        self.schedule_native_task(Native::PortDeliver);
+    }
+
     // a fresh channel holds two ports, each posting to the other
     pub(super) fn construct_message_channel(
         &mut self,
@@ -86,22 +354,12 @@ impl ScriptRuntime {
             Value::Object(_) => self.prototype_from_constructor(&new_target)?,
             _ => return Err(self.type_error("MessageChannel needs new")),
         };
-        let mut ports = Vec::new();
-        for _ in 0..2 {
-            let object = self.new_event_target(self.intrinsics.ports.prototype.clone());
-            let ObjectClass::EventTarget(id) = object.borrow().class else {
-                unreachable!("new_event_target makes event targets")
-            };
-            ports.push((id, object));
-        }
-        let (first, second) = (ports[0].0, ports[1].0);
-        self.ports.partners.insert(first, Some(second));
-        self.ports.partners.insert(second, Some(first));
+        let ports = PortEnd::pair().map(|end| self.adopt_port(end));
         let channel = new_object(JsObject::with_prototype(
             Some(channel_prototype),
             ObjectClass::Ordinary,
         ));
-        for (name, (_, port)) in ["port1", "port2"].into_iter().zip(ports) {
+        for (name, port) in ["port1", "port2"].into_iter().zip(ports) {
             channel.borrow_mut().define(
                 name.to_string(),
                 Property {
@@ -120,46 +378,122 @@ impl ScriptRuntime {
         this: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
-        let id = match &this {
-            Value::Object(object) => match object.borrow().class {
-                ObjectClass::EventTarget(id) if self.ports.partners.contains_key(&id) => Some(id),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some(id) = id else {
+        let Some(id) = self.port_id(&this) else {
             return Err(self.type_error("Illegal invocation"));
         };
         match member {
-            PortMember::Start => {}
-            // closing either end leaves both unable to send, and lets go of the pair
+            PortMember::Start => self.start_port(id),
+            // the other end still hears what was posted before
             PortMember::Close => {
-                if let Some(Some(other)) = self.ports.partners.insert(id, None) {
-                    self.ports.partners.insert(other, None);
-                    self.held_targets.remove(&other);
+                let end = self.release_port(id);
+                let peer = end.as_ref().and_then(|end| self.ports.local_peer(end));
+                drop(end);
+                if let Some(peer) = peer {
+                    self.hold_port(peer);
                 }
-                self.held_targets.remove(&id);
             }
             PortMember::PostMessage => {
-                let message = arguments.first().cloned().unwrap_or(Value::Undefined);
-                let message = clone_payload(&message, MAX_CLONE_BYTES)?;
-                if let Some(Some(other)) = self.ports.partners.get(&id).copied() {
-                    // a port with a message on its way stays alive to hear it
-                    if let Some(object) = self
-                        .event_targets
-                        .get(&other)
-                        .and_then(super::object::ObjectWeak::upgrade)
-                    {
-                        self.held_targets.insert(other, object);
-                    }
-                    self.ports
-                        .inbox
-                        .push_back((Destination::Port(other), message));
-                    self.schedule_native_task(Native::PortDeliver);
+                if arguments.is_empty() {
+                    return Err(self.type_error(
+                        "Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present.",
+                    ));
                 }
+                let message =
+                    self.outgoing_message(arguments.first(), arguments.get(1), false, Some(id))?;
+                self.post_to_peer(id, message);
             }
         }
         Ok(Value::Undefined)
+    }
+
+    pub(super) fn port_id(&self, value: &Value) -> Option<u32> {
+        let Value::Object(object) = value else {
+            return None;
+        };
+        match object.borrow().class {
+            ObjectClass::EventTarget(id) if self.ports.open.contains_key(&id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn post_to_peer(&mut self, id: u32, message: Message) {
+        let Some(end) = self.ports.end(id) else {
+            return;
+        };
+        // a port posted through its own channel has no one left to hear it
+        if message
+            .ports
+            .iter()
+            .any(|port| Arc::ptr_eq(&port.sides, &end.sides))
+        {
+            return;
+        }
+        let home = {
+            let mut peer = end.peer();
+            if peer.closed {
+                return;
+            }
+            peer.queue.push_back(message);
+            peer.home.clone()
+        };
+        match home {
+            Some(home) if home.runtime == self.ports.runtime => {
+                let peer = self.ports.open.get(&home.id);
+                if peer.is_some_and(|port| port.started) {
+                    self.queue_delivery(Destination::Port(home.id));
+                    self.hold_port(home.id);
+                }
+            }
+            home => Home::wake(home),
+        }
+    }
+
+    // fires the oldest message waiting in a started port
+    fn deliver_to_port(&mut self, id: u32) -> Result<(), ScriptError> {
+        let message = self
+            .ports
+            .open
+            .get(&id)
+            .filter(|port| port.started)
+            .and_then(|port| port.end.as_ref())
+            .and_then(|end| end.own().queue.pop_front());
+        let Some(message) = message else {
+            return Ok(());
+        };
+        let heard = self.receive_message(events::ListenerTarget::Object(id), message, None, None);
+        self.hold_port(id);
+        heard
+    }
+
+    // messages other threads posted; those from this one have tasks of their own
+    pub(super) fn pump_ports(&mut self) -> Result<usize, ScriptError> {
+        let mut waiting: Vec<(u32, usize)> = self
+            .ports
+            .open
+            .iter()
+            .filter(|(_, port)| port.started)
+            .filter_map(|(id, port)| {
+                let end = port.end.as_ref()?;
+                let count = end.own().queue.len();
+                let peer = end.peer();
+                let foreign = peer
+                    .home
+                    .as_ref()
+                    .is_none_or(|home| home.runtime != self.ports.runtime);
+                (foreign && (count > 0 || peer.closed)).then_some((*id, count))
+            })
+            .collect();
+        waiting.sort_unstable();
+        let mut heard = 0;
+        for (id, count) in waiting {
+            for _ in 0..count {
+                self.deliver_to_port(id)?;
+                self.drain_microtasks()?;
+                heard += 1;
+            }
+            self.hold_port(id);
+        }
+        Ok(heard)
     }
 
     pub(super) fn post_window_message(
@@ -167,73 +501,63 @@ impl ScriptRuntime {
         arguments: &[Value],
         frame: Option<(NodeId, u32)>,
     ) -> Result<Value, ScriptError> {
-        let message = arguments.first().cloned().unwrap_or(Value::Undefined);
-        let target = match arguments.get(1).map(Value::resolve) {
-            Some(Value::String(origin)) => Some(origin.to_string()),
-            Some(Value::Object(options)) => match options.borrow().get("targetOrigin") {
-                Some(Value::String(origin)) => Some(origin.to_string()),
-                _ => None,
-            },
-            _ => None,
+        let options = arguments.get(1).map(Value::resolve);
+        let (target, transfer) = match &options {
+            Some(Value::String(origin)) => (Some(origin.to_string()), arguments.get(2)),
+            Some(Value::Object(object)) => {
+                let origin = match object.borrow().get("targetOrigin") {
+                    Some(Value::String(origin)) => Some(origin.to_string()),
+                    _ => None,
+                };
+                (origin, options.as_ref())
+            }
+            _ => (None, arguments.get(2)),
         };
         let own = self.location.borrow().origin().to_owned();
-        match target.as_deref().map(str::trim) {
-            None | Some("*" | "/") => {}
-            Some(origin)
-                if crate::weburl::Url::parse(origin, None)
-                    .is_some_and(|url| url.origin() == own && own != "null") => {}
-            Some(origin) if crate::weburl::Url::parse(origin, None).is_none() => {
-                return Err(self.throw_value(dom_exception(
-                    "SyntaxError",
-                    &format!(
-                        "Failed to execute 'postMessage' on 'Window': Invalid target origin '{origin}' in a call to 'postMessage'."
-                    ),
-                )));
-            }
-            // a message for another origin is dropped, as a browser drops it
-            Some(_) => return Ok(Value::Undefined),
-        }
-        let message = clone_payload(&message, MAX_CLONE_BYTES)?;
-        let target = match frame {
-            Some((node, id)) => Destination::Frame(node, id),
-            None => Destination::Window,
+        let matches = match target.as_deref().map(str::trim) {
+            None | Some("*" | "/") => true,
+            Some(origin) => match crate::weburl::Url::parse(origin, None) {
+                Some(url) => url.origin() == own && own != "null",
+                None => {
+                    return Err(self.throw_value(dom_exception(
+                        "SyntaxError",
+                        &format!(
+                            "Failed to execute 'postMessage' on 'Window': Invalid target origin '{origin}' in a call to 'postMessage'."
+                        ),
+                    )));
+                }
+            },
         };
-        self.ports.inbox.push_back((target, message));
-        self.schedule_native_task(Native::PortDeliver);
+        let message = self.outgoing_message(arguments.first(), transfer, false, None)?;
+        // a message for another origin is dropped, as a browser drops it
+        if matches {
+            self.queue_delivery(match frame {
+                Some((node, id)) => Destination::Frame(node, id, message),
+                None => Destination::Window(message),
+            });
+        }
         Ok(Value::Undefined)
     }
 
     pub(super) fn deliver_port_messages(&mut self) -> Result<Value, ScriptError> {
-        if let Some((port, message)) = self.ports.inbox.pop_front() {
-            let (target, origin, source) = match port {
-                Destination::Port(id) => (
+        let origin = self.location.borrow().origin().to_string();
+        match self.ports.inbox.pop_front() {
+            Some(Destination::Port(id)) => self.deliver_to_port(id)?,
+            Some(Destination::Window(message)) => self.receive_message(
+                events::ListenerTarget::Window,
+                message,
+                Some(origin),
+                Some(Value::Window),
+            )?,
+            Some(Destination::Frame(owner, id, message)) if self.live_frame_target(owner, id) => {
+                self.receive_message(
                     events::ListenerTarget::Object(id),
-                    String::new(),
-                    Value::Null,
-                ),
-                Destination::Window => (
-                    events::ListenerTarget::Window,
-                    self.location.borrow().origin().to_string(),
-                    Value::Window,
-                ),
-                Destination::Frame(owner, id) => {
-                    if !self.live_frame_target(owner, id) {
-                        return Ok(Value::Undefined);
-                    }
-                    (
-                        events::ListenerTarget::Object(id),
-                        self.location.borrow().origin().to_string(),
-                        Value::Window,
-                    )
-                }
-            };
-            let fields = events::HostEventFields {
-                value: Some(message.into_value()?),
-                origin: Some(origin),
-                source: Some(source),
-                ..events::HostEventFields::default()
-            };
-            self.fire(target, "message", fields)?;
+                    message,
+                    Some(origin),
+                    Some(Value::Window),
+                )?;
+            }
+            _ => {}
         }
         self.drain_microtasks()?;
         Ok(Value::Undefined)
@@ -243,6 +567,147 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page() -> ScriptRuntime {
+        let document = crate::dom::Document::parse("<p></p>").expect("document");
+        ScriptRuntime::new(Rc::new(RefCell::new(document)))
+    }
+
+    #[test]
+    fn a_port_moves_with_the_messages_waiting_in_it() {
+        let mut runtime = page();
+        runtime
+            .execute(
+                r#"
+                const carrier = new MessageChannel(), cargo = new MessageChannel();
+                cargo.port1.postMessage("early");
+                carrier.port2.onmessage = (event) => {
+                    const [port] = event.ports;
+                    console.log(event.data.port === port, event.data.again === port,
+                        port instanceof MessagePort, port === cargo.port2,
+                        Object.isFrozen(event.ports), event.ports === event.ports);
+                    port.onmessage = (event) => {
+                        console.log("moved", event.data, event.ports.length);
+                        port.postMessage("reply");
+                    };
+                };
+                cargo.port1.onmessage = (event) => console.log("back", event.data);
+                carrier.port1.postMessage(
+                    { port: cargo.port2, again: cargo.port2 }, [cargo.port2]);
+                cargo.port2.onmessage = () => console.log("the old port heard it");
+                cargo.port1.postMessage("late");
+                const copy = structuredClone(carrier.port1, { transfer: [carrier.port1] });
+                console.log(copy instanceof MessagePort, copy !== carrier.port1);
+                "#,
+            )
+            .expect("script");
+        for _ in 0..8 {
+            runtime.advance_time(1).expect("tasks");
+        }
+        assert_eq!(
+            runtime.logs(),
+            [
+                "true true",
+                "true true true false true true",
+                "moved early 0",
+                "moved late 0",
+                "back reply",
+                "back reply"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_port_waits_until_it_is_started() {
+        let mut runtime = page();
+        runtime
+            .execute(
+                r#"
+                const { port1, port2 } = new MessageChannel();
+                port2.addEventListener("message", (event) => console.log(event.data));
+                port1.postMessage("one");
+                port1.postMessage("two");
+                port1.close();
+                "#,
+            )
+            .expect("script");
+        runtime.advance_time(5).expect("tasks");
+        assert!(runtime.logs().is_empty());
+        runtime.execute("port2.start()").expect("script");
+        for _ in 0..3 {
+            runtime.advance_time(1).expect("tasks");
+        }
+        assert_eq!(runtime.logs(), ["one", "two"]);
+    }
+
+    #[test]
+    fn a_port_that_cannot_move_is_refused() {
+        let mut runtime = page();
+        runtime
+            .execute(
+                r#"
+                const { port1, port2 } = new MessageChannel();
+                const attempt = (name, run) => {
+                    try { run(); console.log(name, "ran"); }
+                    catch (error) { console.log(name, error.name); }
+                };
+                attempt("untransferred", () => postMessage(port1, "*"));
+                attempt("source", () => port1.postMessage(1, [port1]));
+                attempt("twice", () => postMessage(1, "*", [port1, port1]));
+                attempt("target", () => port1.postMessage(1, [port2]));
+                attempt("gone", () => postMessage(1, "*", [port2]));
+                attempt("stored", () => history.pushState(port1, ""));
+                attempt("event", () => new MessageEvent("message", { ports: [1] }));
+                const event = new MessageEvent("message", { ports: [port1] });
+                console.log(event.ports[0] === port1, Object.isFrozen(event.ports),
+                    new MessageEvent("message").ports.length);
+                "#,
+            )
+            .expect("script");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "untransferred DataCloneError",
+                "source DataCloneError",
+                "twice DataCloneError",
+                "target ran",
+                "gone DataCloneError",
+                "stored DataCloneError",
+                "event TypeError",
+                "true true 0"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unreachable_port_pair_is_collected() {
+        let mut runtime = page();
+        runtime
+            .execute(
+                r#"
+                for (let i = 0; i < 20; i++) {
+                    const { port1, port2 } = new MessageChannel();
+                    port2.onmessage = () => port2;
+                    port1.postMessage(i);
+                }
+                const kept = (() => {
+                    const { port1, port2 } = new MessageChannel();
+                    port2.onmessage = (event) => console.log("kept", event.data);
+                    return port1;
+                })();
+                "#,
+            )
+            .expect("script");
+        for _ in 0..30 {
+            runtime.advance_time(1).expect("tasks");
+        }
+        runtime.collect_garbage();
+        runtime.prune_event_targets();
+        assert_eq!(runtime.ports.open.len(), 2);
+        runtime.execute("kept.postMessage(1)").expect("script");
+        runtime.advance_time(1).expect("tasks");
+        assert_eq!(runtime.logs(), ["kept 1"]);
+    }
 
     #[test]
     fn ports_post_to_each_other_and_a_page_to_itself() {

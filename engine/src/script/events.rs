@@ -239,6 +239,7 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("origin", Text),
             ("lastEventId", Text),
             ("source", Any),
+            ("ports", Any),
         ],
     },
     EventInterface {
@@ -846,6 +847,7 @@ pub(super) struct HostEventFields {
     // a MessageEvent's origin and source
     pub(super) origin: Option<String>,
     pub(super) source: Option<Value>,
+    pub(super) ports: Vec<Value>,
 }
 
 impl ScriptRuntime {
@@ -1075,6 +1077,9 @@ impl ScriptRuntime {
             if let Some(source) = fields.source {
                 set("source", source);
             }
+            if !fields.ports.is_empty() {
+                set("ports", Self::frozen_array(fields.ports));
+            }
             set("view", Value::Window);
         }
         event
@@ -1128,6 +1133,10 @@ impl ScriptRuntime {
         object
     }
 
+    pub(super) fn live_target(&self, id: u32) -> Option<ObjectHandle> {
+        self.event_targets.get(&id)?.upgrade()
+    }
+
     // forgets listeners of event target objects that script can no longer reach
     pub(super) fn prune_event_targets(&mut self) {
         if !super::heap::take_swept(self.heap_id) {
@@ -1150,6 +1159,7 @@ impl ScriptRuntime {
         self.notices.retain(|id| live.contains_key(id));
         self.animations.retain(|id| live.contains_key(&id));
         self.navigation.prune(|id| live.contains_key(id));
+        self.ports.prune(|id| live.contains_key(id));
         self.prune_audio();
         self.prune_media_recorder();
         #[cfg(feature = "media")]
@@ -1496,6 +1506,9 @@ impl ScriptRuntime {
     }
 
     pub(super) fn set_event_handler(&mut self, target: ListenerTarget, event: &str, value: Value) {
+        if let (ListenerTarget::Object(id), "message") = (target, event) {
+            self.start_port(id);
+        }
         let key = (target, event.to_string());
         let cleared = is_primitive(&value);
         let replaced = match target {
@@ -2054,6 +2067,11 @@ impl ScriptRuntime {
                     event.field(field).is_some_and(|value| value.truthy()),
                 ))
             }
+            ("ports", EventAccess::Get) => Ok(event.field(name).unwrap_or_else(|| {
+                let ports = Self::frozen_array(Vec::new());
+                event.set_field(name, ports.clone());
+                ports
+            })),
             (_, EventAccess::Get) => Ok(match field {
                 Core | CoreWritable => {
                     let meta = event.meta.borrow();
@@ -2151,6 +2169,15 @@ impl ScriptRuntime {
                     Number(_) => Value::Number(self.coerce_number(value)?),
                     Flag => Value::Bool(value.truthy()),
                     Text => Value::String(self.coerce_string(value)?.into()),
+                    _ if name == "ports" => {
+                        let ports = self.iterate_to_vec(value)?;
+                        if ports.iter().any(|port| self.port_id(port).is_none()) {
+                            return Err(self.type_error(
+                                "Failed to construct 'MessageEvent': Failed to read the 'ports' property from 'MessageEventInit': Failed to convert value to 'MessagePort'.",
+                            ));
+                        }
+                        Self::frozen_array(ports)
+                    }
                     _ => value,
                 };
                 event

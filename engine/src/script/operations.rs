@@ -3701,10 +3701,7 @@ impl ScriptRuntime {
             .map(|part| Value::String(part.to_string().into()))
             .collect();
         let strings = Self::new_array(cooked);
-        let raw = Self::new_array(raw);
-        if let Value::Array(raw_array) = &raw {
-            raw_array.borrow_mut().extra_mut().integrity = super::Integrity::Frozen;
-        }
+        let raw = Self::frozen_array(raw);
         if let Value::Array(array) = &strings {
             let mut borrowed = array.borrow_mut();
             let extra = borrowed.extra_mut();
@@ -4536,6 +4533,14 @@ impl ScriptRuntime {
             Some(Value::Object(object))
                 if matches!(object.borrow().class, ObjectClass::Native(ref native) if matches!(**native, Native::ArrayIteratorNext))
         ))
+    }
+
+    pub(super) fn frozen_array(values: Vec<Value>) -> Value {
+        let array = Self::new_array(values);
+        if let Value::Array(array) = &array {
+            array.borrow_mut().extra_mut().integrity = super::Integrity::Frozen;
+        }
+        array
     }
 
     pub(super) fn iterate_to_vec(&mut self, value: Value) -> Result<Vec<Value>, ScriptError> {

@@ -1107,6 +1107,8 @@ enum CloneValue {
     BoxedBool(bool),
     BoxedNumber(f64),
     FileHandle(filesystem::Entry),
+    // a port the message brings, by its place among them
+    Port(usize),
     BoxedString(String),
     BoxedBigInt(String),
     BigInt(String),
@@ -7402,6 +7404,7 @@ impl ScriptRuntime {
     pub fn pump(&mut self) -> Result<usize, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let processed = self.pump_workers()?
+            + self.pump_ports()?
             + self.settle_command_replies()?
             + self.pump_audio()?
             + self.pump_sockets()?
@@ -11586,12 +11589,9 @@ impl ScriptRuntime {
                 }
             }
             Builtin::StructuredClone => {
-                let transferred = self.transfer_buffers(arguments.get(1), true)?;
-                let value = arguments.first().unwrap_or(&Value::Undefined);
-                let copy =
-                    clone_payload(value, MAX_CLONE_BYTES).and_then(CloneValue::into_value)?;
-                detach_buffers(transferred);
-                Ok(copy)
+                let message =
+                    self.outgoing_message(arguments.first(), arguments.get(1), true, None)?;
+                Ok(self.incoming_message(message)?.0)
             }
             Builtin::ClipboardReadText => {
                 let Some(provider) = self.clipboard_provider.as_ref() else {
@@ -14258,6 +14258,8 @@ struct CloneContext {
     has_shared_or_cycle: bool,
     // a clone bound for storage outlives the memory a SharedArrayBuffer shares
     for_storage: bool,
+    // ports the transfer list hands over, the only ones a clone may hold
+    ports: Vec<u32>,
 }
 
 impl CloneContext {
@@ -14270,6 +14272,7 @@ impl CloneContext {
             table: Vec::new(),
             has_shared_or_cycle: false,
             for_storage: false,
+            ports: Vec::new(),
         }
     }
 
@@ -14385,6 +14388,7 @@ fn data_clone_error(message: impl Into<String>) -> ScriptError {
 enum TransferItem {
     Buffer(BytesHandle),
     ImageBitmap(canvas::ImageBitmapHandle),
+    Port(u32),
 }
 
 // a transfer hands a buffer's bytes or bitmap's pixels to the copy, leaving the original detached
@@ -14399,12 +14403,13 @@ fn detach_buffers(items: Vec<TransferItem>) {
             TransferItem::ImageBitmap(bitmap) => {
                 bitmap.pixels.borrow_mut().take();
             }
+            TransferItem::Port(_) => {}
         }
     }
 }
 
 impl ScriptRuntime {
-    // arraybuffers and imagebitmaps a postMessage transfer list or { transfer } bag hands over
+    // arraybuffers, imagebitmaps and ports a postMessage transfer list or { transfer } bag hands over
     // structuredClone takes only the options bag
     fn transfer_buffers(
         &mut self,
@@ -14425,7 +14430,25 @@ impl ScriptRuntime {
         };
         let mut items: Vec<TransferItem> = Vec::new();
         for (index, item) in self.iterate_to_vec(list)?.into_iter().enumerate() {
-            match item.resolve() {
+            let item = item.resolve();
+            if let Some(id) = self.port_id(&item) {
+                if !self.ports.is_open(id) {
+                    return Err(data_clone_error(format!(
+                        "Port at index {index} is already neutered"
+                    )));
+                }
+                if items
+                    .iter()
+                    .any(|seen| matches!(seen, TransferItem::Port(port) if *port == id))
+                {
+                    return Err(data_clone_error(format!(
+                        "Port at index {index} is a duplicate of an earlier port"
+                    )));
+                }
+                items.push(TransferItem::Port(id));
+                continue;
+            }
+            match item {
                 Value::Bytes(buffer) => {
                     if buffer.borrow().detached {
                         return Err(data_clone_error(format!(
@@ -14632,6 +14655,16 @@ fn clone_object_class(
         }
         ObjectClass::Boolean(b) => CloneValue::BoxedBool(b),
         ObjectClass::Number(n) => CloneValue::BoxedNumber(n),
+        ObjectClass::EventTarget(id) => {
+            let index = context
+                .ports
+                .iter()
+                .position(|port| *port == id)
+                .ok_or_else(|| data_clone_error("value is not cloneable"))?;
+            // only a graph can point at the ports made where it arrives
+            context.has_shared_or_cycle = true;
+            CloneValue::Port(index)
+        }
         ObjectClass::FileSystem(object) => match object.entry() {
             Some(entry) => CloneValue::FileHandle(entry),
             None => return Err(data_clone_error("value is not cloneable")),
@@ -15072,11 +15105,21 @@ fn populate_clone_containers(
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
-fn into_graph_value(nodes: Vec<CloneValue>, root: CloneValue) -> Result<Value, ScriptError> {
+fn into_graph_value(
+    nodes: Vec<CloneValue>,
+    root: CloneValue,
+    ports: &[Value],
+) -> Result<Value, ScriptError> {
     // pass 1: allocate shells for every referenced node so cycles and aliases share identity
     let mut graph_shells = Vec::with_capacity(nodes.len());
     for node in &nodes {
-        graph_shells.push(alloc_clone_shell(node)?);
+        graph_shells.push(match node {
+            CloneValue::Port(index) => ports
+                .get(*index)
+                .cloned()
+                .ok_or_else(|| data_clone_error("a message lost its port"))?,
+            node => alloc_clone_shell(node)?,
+        });
     }
     // pass 1b: construct buffer views once all Bytes shells exist
     populate_clone_views(&nodes, &mut graph_shells)?;
@@ -15217,7 +15260,7 @@ impl CloneValue {
                 .get(id)
                 .cloned()
                 .ok_or_else(|| data_clone_error("structured clone reference out of bounds"))?,
-            Self::Graph { nodes, root } => into_graph_value(nodes, *root)?,
+            Self::Graph { nodes, root } => into_graph_value(nodes, *root, &[])?,
             Self::Array(values) => Value::Array(heap::alloc_array(
                 values
                     .into_iter()
@@ -15478,6 +15521,7 @@ fn write_clone_value(
     }
     match value {
         CloneValue::Undefined => writer.write_u8(0),
+        CloneValue::Port(_) => return Err(storage_invalid("a port cannot be stored")),
         CloneValue::Null => writer.write_u8(1),
         CloneValue::Bool(false) => writer.write_u8(2),
         CloneValue::Bool(true) => writer.write_u8(3),
