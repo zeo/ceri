@@ -2700,6 +2700,49 @@ impl ScriptRuntime {
         self.svg_rect_value([left, top, right - left, bottom - top])
     }
 
+    // the computed transform or transform-origin of a part of a drawing, against the box that
+    // transform-box names
+    fn drawn_transform(&self, node: NodeId, property: &str, value: &str) -> Option<String> {
+        use crate::svg::{self, ReferenceBox};
+        if !crate::css::inside_drawing(&self.document.borrow(), node) {
+            return None;
+        }
+        let viewport = self.svg_viewport(node);
+        let scene = self.svg_scene(node).map(|(_, scene)| scene);
+        self.with_style(node, |style, font_size| {
+            let document = self.document.borrow();
+            let element = document.element(node)?;
+            let (width, height) = if style.svg.reference_box == ReferenceBox::View {
+                viewport
+            } else {
+                let mut held = scene
+                    .and_then(|scene| scene.bounding_box(&document, node))
+                    .unwrap_or_default();
+                if style.svg.reference_box == ReferenceBox::Stroke {
+                    held = svg::stroke_box(held, element, style, font_size, viewport);
+                }
+                (held[2] - held[0], held[3] - held[1])
+            };
+            if property == "transform-origin" {
+                let (x, y) = style.transform_origin;
+                let side = |length: crate::css::Length, whole| {
+                    px(length.resolve(whole, font_size).unwrap_or(0.0))
+                };
+                return Some(format!("{} {}", side(x, width), side(y, height)));
+            }
+            if value != "none" {
+                return transform_matrix(value, width, height, font_size);
+            }
+            let matrix = svg::attribute_transform(element, style)?.map(|part| part.to_string());
+            transform_matrix(
+                &format!("matrix({})", matrix.join(",")),
+                0.0,
+                0.0,
+                font_size,
+            )
+        })?
+    }
+
     // runs with an element's computed style and font size, and the units they resolve in
     pub(super) fn with_style<T>(
         &self,
@@ -3366,6 +3409,14 @@ impl ScriptRuntime {
                 }
             }
         }
+        if pseudo.is_none() {
+            for property in ["transform", "transform-origin"] {
+                let value = values.get(property).map_or("none", String::as_str);
+                if let Some(text) = self.drawn_transform(node, property, value) {
+                    values.insert(property.to_string(), text);
+                }
+            }
+        }
         if let Some(value) = values.get_mut("transform")
             && value != "none"
         {
@@ -3701,6 +3752,11 @@ impl ScriptRuntime {
                 })
         {
             value = text;
+        }
+        if matches!(property, "transform" | "transform-origin")
+            && let Some(text) = self.drawn_transform(node, property, &value)
+        {
+            return Some(text);
         }
         if property == "transform" && value != "none" {
             let geometry = self.node_boxes(node).first().map(|found| found.unzoomed());
@@ -5070,11 +5126,10 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             };
             match geometry {
                 Some(found) if !undisplayed => {
-                    let (width, height) = if style.display == crate::Display::Inline && !blockified
-                    {
-                        (0.0, 0.0)
-                    } else {
+                    let (width, height) = if sized {
                         (found.rect.width, found.rect.height)
+                    } else {
+                        (0.0, 0.0)
                     };
                     let depth = own
                         .get(property)

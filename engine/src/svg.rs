@@ -33,6 +33,7 @@ pub(crate) const PROPERTIES: &[&str] = &[
     "fill-opacity",
     "stroke-opacity",
     "vector-effect",
+    "transform-box",
     "mask-type",
     "stop-color",
     "stop-opacity",
@@ -96,6 +97,7 @@ pub(crate) fn presentation_attribute_name(name: &str) -> Option<&'static str> {
         "cursor" => Some("cursor"),
         "pointer-events" => Some("pointer-events"),
         "image-rendering" => Some("image-rendering"),
+        "transform-origin" => Some("transform-origin"),
         _ => None,
     }
 }
@@ -105,6 +107,14 @@ struct PaintServerRef {
     id: u32,
     fallback: Option<Color>,
     fallback_current: bool,
+}
+
+// transform-box, by the box it gives an element of a drawing
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ReferenceBox {
+    View,
+    Fill,
+    Stroke,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -431,6 +441,9 @@ pub(crate) struct Presentation {
     pub(crate) stroke_opacity: f32,
     // vector-effect: non-scaling-stroke, which is not inherited
     pub(crate) non_scaling_stroke: bool,
+    pub(crate) reference_box: ReferenceBox,
+    // transform: none, which leaves the transform attribute out
+    pub(crate) untransformed: bool,
     // false when no svg property has diverged from default, short-circuiting html style equality
     custom: bool,
     // interned handle for rare svg properties (0 means all defaults)
@@ -452,6 +465,8 @@ impl PartialEq for Presentation {
             && self.fill_opacity == other.fill_opacity
             && self.stroke_opacity == other.stroke_opacity
             && self.non_scaling_stroke == other.non_scaling_stroke
+            && self.reference_box == other.reference_box
+            && self.untransformed == other.untransformed
             && self.extras == other.extras
     }
 }
@@ -464,7 +479,9 @@ impl Presentation {
             | ((self.line_join as u64) << 2)
             | (u64::from(self.even_odd) << 4)
             | (u64::from(self.non_scaling_stroke) << 5)
-            | (u64::from(self.extras) << 8);
+            | ((self.reference_box as u64) << 6)
+            | (u64::from(self.untransformed) << 8)
+            | (u64::from(self.extras) << 9);
         (
             self.fill.fast_hash_bits(),
             self.stroke.fast_hash_bits(),
@@ -498,6 +515,8 @@ impl Default for Presentation {
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
             non_scaling_stroke: false,
+            reference_box: ReferenceBox::View,
+            untransformed: false,
             custom: false,
             extras: 0,
         }
@@ -606,6 +625,8 @@ impl Presentation {
         };
         Self {
             non_scaling_stroke: false,
+            reference_box: ReferenceBox::View,
+            untransformed: false,
             extras,
             ..self
         }
@@ -654,6 +675,14 @@ pub(crate) fn apply_property(
             }
         }
         "vector-effect" => presentation.non_scaling_stroke = keyword == "non-scaling-stroke",
+        "transform-box" => match keyword.as_str() {
+            "view-box" => presentation.reference_box = ReferenceBox::View,
+            "fill-box" | "content-box" => presentation.reference_box = ReferenceBox::Fill,
+            "stroke-box" | "border-box" => presentation.reference_box = ReferenceBox::Stroke,
+            _ => return,
+        },
+        // the caller has read the functions
+        "transform" => presentation.untransformed = keyword == "none",
         "stroke-linecap" => match keyword.as_str() {
             "butt" => presentation.line_cap = LineCap::Butt,
             "round" => presentation.line_cap = LineCap::Round,
@@ -786,6 +815,8 @@ pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentatio
         "fill-opacity" => presentation.fill_opacity = from.fill_opacity,
         "stroke-opacity" => presentation.stroke_opacity = from.stroke_opacity,
         "vector-effect" => presentation.non_scaling_stroke = from.non_scaling_stroke,
+        "transform-box" => presentation.reference_box = from.reference_box,
+        "transform" => presentation.untransformed = from.untransformed,
         "stroke-miterlimit"
         | "stroke-dasharray"
         | "stroke-dashoffset"
@@ -1051,41 +1082,135 @@ pub(crate) fn parse_transform(value: &str) -> Option<Affine> {
 }
 
 fn rotation(degrees: f32) -> Affine {
-    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (sin, cos) = crate::transform::turn(degrees.to_radians());
     [cos, sin, -sin, cos, 0.0, 0.0]
 }
 
-// a CSS transform on an svg child turns about its user space origin, as transform-box
-// view-box and the svg transform-origin of 0 0 do
-fn local_transform(element: &Element, style: &Style, font_size: f32) -> Affine {
-    if style.has_transform() {
-        let zero = crate::layout::Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 0.0,
-        };
-        if let Some(matrix) = crate::transform::compose_element_transform(
-            style,
-            zero,
-            crate::transform::MotionContainerBox::from_rect(zero),
-            font_size,
-        ) {
-            let m = matrix.0;
-            return [m[0], m[1], m[4], m[5], m[12], m[13]];
-        }
+// the transform attribute, which any CSS transform takes the place of
+pub(crate) fn attribute_transform(element: &Element, style: &Style) -> Option<Affine> {
+    let zero = (Length::px(0.0), Length::px(0.0));
+    if style.svg.untransformed || style.transform.is_some() || style.translate != zero {
+        return None;
+    }
+    element.attr("transform").and_then(parse_transform)
+}
+
+// how an element's own user space sits in the one around it
+fn local_transform(
+    walk: &mut Walk<'_>,
+    (node, element): (NodeId, &Element),
+    (style, font_size): (&Style, f32),
+    parent: (&Style, &SharedText, f32),
+    frame: Frame,
+) -> Affine {
+    if walk.measuring == Some(node) {
         return IDENTITY;
     }
-    // a transform of translations alone is kept apart from the others
-    let shift = |length: Length| length.resolve(0.0, font_size).unwrap_or(0.0);
-    let (x, y) = (shift(style.translate.0), shift(style.translate.1));
-    if (x, y) != (0.0, 0.0) {
-        return [1.0, 0.0, 0.0, 1.0, x, y];
+    let attribute = attribute_transform(element, style);
+    let zero = (Length::px(0.0), Length::px(0.0));
+    let turned = style.has_transform();
+    if !turned && style.translate == zero && (attribute.is_none() || style.transform_origin == zero)
+    {
+        return attribute.unwrap_or(IDENTITY);
     }
-    element
-        .attr("transform")
-        .and_then(parse_transform)
-        .unwrap_or(IDENTITY)
+    let [left, top, right, bottom] = match style.svg.reference_box {
+        ReferenceBox::View => [0.0, 0.0, frame.size.0, frame.size.1],
+        held => {
+            let fill = measured_box(walk, node, parent, frame).unwrap_or_default();
+            if held == ReferenceBox::Stroke {
+                stroke_box(fill, element, style, font_size, frame.size)
+            } else {
+                fill
+            }
+        }
+    };
+    let (width, height) = (right - left, bottom - top);
+    let around = |matrix: Affine, (x, y): Point| {
+        multiply(translation(x, y), multiply(matrix, translation(-x, -y)))
+    };
+    let resolve = |(x, y): (Length, Length)| {
+        (
+            x.resolve(width, font_size).unwrap_or(0.0),
+            y.resolve(height, font_size).unwrap_or(0.0),
+        )
+    };
+    let own = if turned {
+        let area = crate::layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        };
+        let container = crate::transform::MotionContainerBox::from_rect(area);
+        crate::transform::compose_element_transform(style, area, container, font_size)
+            .map_or(IDENTITY, |matrix| around(matrix.flat(), (left, top)))
+    } else {
+        let (x, y) = resolve(style.translate);
+        translation(x, y)
+    };
+    let Some(attribute) = attribute else {
+        return own;
+    };
+    let origin = resolve(style.transform_origin);
+    multiply(own, around(attribute, (left + origin.0, top + origin.1)))
+}
+
+// what an element draws in its own user space, found by drawing it aside
+fn measured_box(
+    walk: &mut Walk<'_>,
+    node: NodeId,
+    parent: (&Style, &SharedText, f32),
+    frame: Frame,
+) -> Option<Extent> {
+    if let Some(found) = walk.boxes.get(&node) {
+        return *found;
+    }
+    let lengths = (
+        walk.extents.len(),
+        walk.frames.len(),
+        walk.outlines.len(),
+        walk.characters.len(),
+        walk.foreign_objects.len(),
+    );
+    let budget = walk.budget;
+    let outer = walk.measuring.replace(node);
+    let aside = Frame {
+        transform: IDENTITY,
+        ..frame
+    };
+    let found = render(walk, node, parent, aside, &mut Vec::new());
+    walk.measuring = outer;
+    walk.budget = budget;
+    walk.extents.truncate(lengths.0);
+    walk.frames.truncate(lengths.1);
+    walk.outlines.truncate(lengths.2);
+    walk.characters.truncate(lengths.3);
+    walk.foreign_objects.truncate(lengths.4);
+    walk.boxes.insert(node, found);
+    found
+}
+
+// a box of what an element fills, grown by half its stroke; a group has none of its own
+pub(crate) fn stroke_box(
+    fill: Extent,
+    element: &Element,
+    style: &Style,
+    font_size: f32,
+    viewport: Point,
+) -> Extent {
+    if style.svg.stroke == Paint::None || matches!(element.name.as_str(), "g" | "a" | "svg" | "use")
+    {
+        return fill;
+    }
+    let diagonal = viewport.0.hypot(viewport.1) / std::f32::consts::SQRT_2;
+    let width = style.svg.stroke_width.resolve(diagonal, font_size);
+    let half = width.unwrap_or(0.0).max(0.0) / 2.0;
+    [
+        fill[0] - half,
+        fill[1] - half,
+        fill[2] + half,
+        fill[3] + half,
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2494,6 +2619,9 @@ struct Walk<'a> {
     foreign_objects: Vec<ForeignObjectItem>,
     // the use element whose copy is being drawn, which owns the copied outlines
     use_owner: Option<NodeId>,
+    // the element whose reference box is being found, which leaves its own transform out
+    measuring: Option<NodeId>,
+    boxes: crate::hashing::HashMap<NodeId, Option<Extent>>,
 }
 
 // the shapes an outer svg element draws into its content box
@@ -2578,6 +2706,8 @@ pub(crate) fn build_with_foreign(
             characters: Vec::new(),
             foreign_objects: Vec::new(),
             use_owner: None,
+            measuring: None,
+            boxes: Default::default(),
         };
         let frame = Frame {
             transform: multiply(translation(viewport.0, viewport.1), view),
@@ -2672,8 +2802,9 @@ fn render(
     if style.display == Display::None {
         return None;
     }
+    let local = local_transform(walk, (node, element), (&style, font_size), parent, frame);
     let frame = Frame {
-        transform: multiply(frame.transform, local_transform(element, &style, font_size)),
+        transform: multiply(frame.transform, local),
         depth: frame.depth + 1,
         ..frame
     };
@@ -3680,11 +3811,15 @@ fn render_use(
                     x + length_attribute(symbol, "x", frame.size.0, font_size).unwrap_or(0.0);
                 let sym_y =
                     y + length_attribute(symbol, "y", frame.size.1, font_size).unwrap_or(0.0);
+                let local = local_transform(
+                    walk,
+                    (target, symbol),
+                    (&symbol_style, font_size),
+                    style,
+                    frame,
+                );
                 let sym_frame = Frame {
-                    transform: multiply(
-                        frame.transform,
-                        local_transform(symbol, &symbol_style, font_size),
-                    ),
+                    transform: multiply(frame.transform, local),
                     ..frame
                 };
                 let (filter_url, clip_path_url, mask_url) = if symbol_style.svg.extras == 0 {
@@ -4344,8 +4479,15 @@ fn collect_clip_shapes(
         if style.display == Display::None || style.visibility != Visibility::Visible {
             continue;
         }
+        let local = local_transform(
+            walk,
+            (child, element),
+            (&style, font_size),
+            parent_style,
+            frame,
+        );
         let child_frame = Frame {
-            transform: multiply(frame.transform, local_transform(element, &style, font_size)),
+            transform: multiply(frame.transform, local),
             depth: frame.depth + 1,
             ..frame
         };
@@ -4376,11 +4518,15 @@ fn collect_clip_shapes(
                     let (t_style, t_font) = (walk.style_of)(target, &style, &use_text, font_size);
                     if t_style.display != Display::None && t_style.visibility == Visibility::Visible
                     {
+                        let local = local_transform(
+                            walk,
+                            (target, target_el),
+                            (&t_style, t_font),
+                            (&style, &use_text, font_size),
+                            use_frame,
+                        );
                         let t_frame = Frame {
-                            transform: multiply(
-                                use_frame.transform,
-                                local_transform(target_el, &t_style, t_font),
-                            ),
+                            transform: multiply(use_frame.transform, local),
                             depth: use_frame.depth + 1,
                             ..use_frame
                         };
@@ -4487,11 +4633,15 @@ fn build_clip_region(
     } else {
         frame.transform
     };
+    let local = local_transform(
+        walk,
+        (clip_node, clip_el),
+        (&clip_style, clip_font),
+        parent_style,
+        frame,
+    );
     let clip_frame = Frame {
-        transform: multiply(
-            base_transform,
-            local_transform(clip_el, &clip_style, clip_font),
-        ),
+        transform: multiply(base_transform, local),
         size: if object_bbox { (1.0, 1.0) } else { frame.size },
         depth: frame.depth + 1,
     };
@@ -4773,6 +4923,8 @@ pub(crate) fn build_html_mask(
         characters: Vec::new(),
         foreign_objects: Vec::new(),
         use_owner: None,
+        measuring: None,
+        boxes: Default::default(),
     };
     let mask_frame = Frame {
         transform: IDENTITY,
@@ -4965,7 +5117,7 @@ fn svg_saturate_matrix(s: f32) -> [f32; 20] {
 }
 
 fn svg_hue_rotate_matrix(degrees: f32) -> [f32; 20] {
-    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (sin, cos) = crate::transform::turn(degrees.to_radians());
     [
         0.213 + cos * 0.787 - sin * 0.213,
         0.715 - cos * 0.715 - sin * 0.715,

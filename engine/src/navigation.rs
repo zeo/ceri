@@ -7276,6 +7276,52 @@ mod tests {
     }
 
     #[test]
+    fn svg_children_transform_about_the_box_transform_box_names() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>body{margin:0}</style>
+            <svg width="200" height="100" viewBox="10 20 100 50">
+              <rect id="c" x="20" y="30" width="20" height="10" style="transform:rotate(90deg);transform-box:fill-box;transform-origin:center"/>
+              <rect id="f" x="20" y="30" width="20" height="10" style="transform:translate(50%,50%);transform-box:fill-box"/>
+              <rect id="g" x="20" y="30" width="20" height="10" stroke="red" stroke-width="4" style="transform:scale(2);transform-box:stroke-box;transform-origin:0 0"/>
+              <g id="h" style="transform:scale(2);transform-box:fill-box;transform-origin:100% 100%"><rect x="20" y="30" width="20" height="10"/><rect x="50" y="35" width="10" height="10" style="transform:rotate(45deg);transform-box:fill-box;transform-origin:center"/></g>
+              <rect id="j" x="20" y="30" width="20" height="10" transform="rotate(90)" transform-origin="30 35"/>
+              <rect id="k" x="20" y="30" width="20" height="10" transform="rotate(90)" style="transform:none"/>
+              <rect id="o" x="20" y="30" width="20" height="10" transform="translate(5 5)" style="translate:3px 4px"/>
+              <svg x="5" y="5" width="50" height="40"><rect id="q2" x="20" y="30" width="20" height="10" style="transform:rotate(90deg);transform-origin:center"/></svg>
+              <rect id="u" x="20" y="30" width="20" height="10" style="transform:rotate(90deg);transform-origin:initial"/>
+            </svg><p id='status'>idle</p><script>
+              const round = (value) => Math.round(value * 100) / 100;
+              document.getElementById('status').textContent = [...document.querySelectorAll('svg [id]')].map((element) => {
+                const style = getComputedStyle(element), box = element.getBoundingClientRect(), m = element.getCTM();
+                return [element.id, [m.a, m.b, m.c, m.d, m.e, m.f].map(round), [box.x, box.y, box.width, box.height].map(round),
+                  style.transformOrigin, style.transform].join('|');
+              }).concat(getComputedStyle(document.querySelector('svg')).transformOrigin).join(' ');
+            </script>"##,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/index.html")
+            .expect("packaged document should load");
+        let document = browser.document().expect("document should exist");
+        let status = document
+            .borrow()
+            .find_element_by_id("status")
+            .expect("status should exist");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some(
+                "c|0,2,-2,0,110,-30|30,10,20,40|10px 5px|matrix(0, 1, -1, 0, 0, 0) f|2,0,0,2,0,-30|40,30,40,20|0px 0px|matrix(1, 0, 0, 1, 10, 5) g|4,0,0,4,-56,-96|24,24,80,40|0px 0px|matrix(2, 0, 0, 2, 0, 0) h|4,0,0,4,-144.14,-134.14|-64.14,-14.14,168.28,68.28|42.0711px 17.0711px|matrix(2, 0, 0, 2, 0, 0) j|0,2,-2,0,110,-30|30,10,20,40|30px 35px|matrix(0, 1, -1, 0, 0, 0) k|2,0,0,2,-20,-40|20,20,40,20|0px 0px|none o|2,0,0,2,-4,-22|36,38,40,20|0px 0px|matrix(1, 0, 0, 1, 5, 5) q2|0,1,-1,0,50,0|0,0,20,40|25px 20px|matrix(0, 1, -1, 0, 0, 0) u|0,2,-2,0,130,-90|50,-50,20,40|50px 25px|matrix(0, 1, -1, 0, 0, 0) 100px 50px"
+            )
+        );
+    }
+
+    #[test]
     fn svg_attributes_are_read_and_written_through_their_dom_values() {
         let mut browser = Browser::new(bundle(
             r##"<style>body{margin:0}</style>

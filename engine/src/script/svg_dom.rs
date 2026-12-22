@@ -1278,7 +1278,7 @@ impl ScriptRuntime {
     }
 
     // the size percentages on an element are taken of
-    fn svg_viewport(&self, node: NodeId) -> (f32, f32) {
+    pub(super) fn svg_viewport(&self, node: NodeId) -> (f32, f32) {
         let Some(holder) = self.svg_ancestor(node) else {
             return self.svg_content_size(node);
         };

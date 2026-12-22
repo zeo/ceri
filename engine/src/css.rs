@@ -2583,6 +2583,20 @@ impl CascadeStyleKey {
     }
 }
 
+// whether an element is a part of a drawing, which the outer svg element is not
+pub(crate) fn inside_drawing(document: &Document, node: NodeId) -> bool {
+    let drawn = |node| {
+        document
+            .element(node)
+            .filter(|element| element.namespace == Namespace::Svg)
+    };
+    drawn(node).is_some()
+        && document
+            .parent(node)
+            .and_then(drawn)
+            .is_some_and(|parent| !parent.name.eq_ignore_ascii_case("foreignobject"))
+}
+
 fn default_tag_kind(name: &str) -> u8 {
     match name {
         "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => 1,
@@ -12812,7 +12826,11 @@ impl Stylesheet {
                 cascade: Rc::as_ptr(&cascaded),
                 custom_properties: custom_properties.map_or(std::ptr::null(), std::ptr::from_ref),
                 default_display: default_display(name),
-                default_tag: default_tag_kind(name),
+                default_tag: if own.is_some_and(|node| inside_drawing(context.document, node)) {
+                    9
+                } else {
+                    default_tag_kind(name)
+                },
                 hidden,
                 color_scheme: context.state.color_scheme,
                 reduced_motion: context.state.reduced_motion,
@@ -13085,6 +13103,9 @@ impl Stylesheet {
             parent_weight,
             parent_text_value,
         );
+        if pseudo.is_none() && inside_drawing(document, node) {
+            style.transform_origin = (Length::px(0.0), Length::px(0.0));
+        }
         // the user agent hides elements with the hidden attribute, below any author display
         if hidden {
             style.display = Display::None;
@@ -16842,6 +16863,8 @@ fn presentation_hints(element: &Element) -> impl Iterator<Item = (&'static str, 
         let name = match attr_name.as_str() {
             "width" if is_svg => "width",
             "height" if is_svg => "height",
+            // an outer svg is laid out as a box, whose transform is the css one
+            "transform" if is_svg => "transform",
             // the geometry properties, on the elements whose shape they set
             "x" if positioned => "x",
             "y" if positioned => "y",
@@ -16859,7 +16882,21 @@ fn presentation_hints(element: &Element) -> impl Iterator<Item = (&'static str, 
         ) && value.parse::<f32>().is_ok();
         Some((
             name,
-            if pixels {
+            if name == "transform" {
+                let matrix = crate::svg::parse_transform(value)?.map(|part| part.to_string());
+                Cow::Owned(format!("matrix({})", matrix.join(",")))
+            } else if name == "transform-origin" {
+                Cow::Owned(
+                    value
+                        .split_ascii_whitespace()
+                        .map(|word| match word.parse::<f32>() {
+                            Ok(_) => format!("{word}px"),
+                            Err(_) => word.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+            } else if pixels {
                 Cow::Owned(format!("{value}px"))
             } else {
                 Cow::Borrowed(value)
@@ -25432,6 +25469,7 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "transform" => {
             style.transform = from.transform;
             style.translate = from.translate;
+            crate::svg::reset_property(&mut style.svg, &from.svg, property);
         }
         "translate" => style.translate_property = from.translate_property,
         "rotate" => style.rotate_property = from.rotate_property,
@@ -25995,6 +26033,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     // the engine turns no touch into a pan or a zoom of its own
     "touch-action",
     "transform",
+    "transform-box",
     "transform-origin",
     "transform-style",
     "transition",
@@ -26586,6 +26625,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "text-transform" => (1, "capitalize lowercase none uppercase"),
         "user-select" => (1, "all auto none text"),
         "vector-effect" => (1, "non-scaling-stroke none"),
+        "transform-box" => (1, "border-box content-box fill-box stroke-box view-box"),
         "visibility" => (1, "collapse hidden visible"),
         "scrollbar-width" => (1, "auto none thin"),
         "cursor" => (
@@ -28696,6 +28736,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             if value.trim().eq_ignore_ascii_case("none") {
                 style.translate = (Length::px(0.0), Length::px(0.0));
                 style.transform = None;
+                crate::svg::apply_property(&mut style.svg, property, "none", style.color);
             } else if let Some(translate) = parse_translate(value)
                 .filter(|&translate| translate != (Length::px(0.0), Length::px(0.0)))
             {

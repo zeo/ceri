@@ -57,20 +57,20 @@ impl Matrix {
             return Self::IDENTITY;
         }
         let (x, y, z) = (axis.0 / length, axis.1 / length, axis.2 / length);
-        let (sine, cosine) = angle.sin_cos();
+        let (sine, cosine) = turn(angle);
         let inverse = 1.0 - cosine;
         Self([
-            cosine + x * x * inverse,
+            x * x + cosine * (1.0 - x * x),
             y * x * inverse + z * sine,
             z * x * inverse - y * sine,
             0.0,
             x * y * inverse - z * sine,
-            cosine + y * y * inverse,
+            y * y + cosine * (1.0 - y * y),
             z * y * inverse + x * sine,
             0.0,
             x * z * inverse + y * sine,
             y * z * inverse - x * sine,
-            cosine + z * z * inverse,
+            z * z + cosine * (1.0 - z * z),
             0.0,
             0.0,
             0.0,
@@ -289,6 +289,21 @@ impl TransformList {
         self.ops().iter().fold(Matrix::IDENTITY, |matrix, op| {
             matrix.multiply(&op.matrix(width, height, font_size))
         })
+    }
+}
+
+// the sine and cosine of an angle, exact at quarter turns as browsers report them
+pub(crate) fn turn(angle: f32) -> (f32, f32) {
+    let quarters = angle / std::f32::consts::FRAC_PI_2;
+    let whole = quarters.round();
+    if (quarters - whole).abs() > 2.0 * f32::EPSILON * whole.abs() {
+        return angle.sin_cos();
+    }
+    match whole.rem_euclid(4.0) {
+        1.0 => (1.0, 0.0),
+        2.0 => (0.0, -1.0),
+        3.0 => (-1.0, 0.0),
+        _ => (0.0, 1.0),
     }
 }
 
