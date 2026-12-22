@@ -59,6 +59,10 @@ impl ScriptRuntime {
 
     pub(super) fn forget_media(&mut self, _gone: impl Fn(NodeId) -> bool) {}
 
+    pub(super) fn plays_stream(&self, _node: NodeId) -> bool {
+        false
+    }
+
     pub(super) fn is_media_element(&self, _node: NodeId) -> bool {
         false
     }

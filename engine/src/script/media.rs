@@ -18,6 +18,7 @@ use crate::video::{
 };
 
 mod hls;
+mod live;
 pub(super) mod mse;
 mod vtt;
 
@@ -48,6 +49,8 @@ pub(super) struct MediaState {
     pub(super) codecs: BTreeMap<u32, ObjectHandle>,
     // set when a connected media element leaves the document so detached trees collect promptly
     reap_detached: bool,
+    // a stream gained, lost or ended a track, or was taken up, since the last look
+    pub(super) streams_changed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,6 +98,9 @@ impl MediaState {
         for element in self.elements.values() {
             if let Some(stream) = &element.stream {
                 stream.trace(tracer);
+            }
+            if let Some(live) = &element.live {
+                tracer.mark_object(live.stream.clone());
             }
             if let Some(capture) = &element.capture {
                 capture.trace(tracer);
@@ -363,6 +369,8 @@ struct MediaElement {
     source: Option<MediaSource>,
     stream: Option<Box<mse::Playback>>,
     hls: Option<Box<hls::Player>>,
+    // the MediaStream in srcObject, which wins over any src
+    live: Option<Box<live::Live>>,
     pictures: bool,
     // true when sound decoding was skipped for a muted video and should open if unmuted
     sound_deferred: bool,
@@ -418,6 +426,7 @@ impl MediaElement {
             source: None,
             stream: None,
             hls: None,
+            live: None,
             pictures: false,
             sound_deferred: false,
             dormant: false,
@@ -484,7 +493,11 @@ impl MediaElement {
     }
 
     fn should_run(&self) -> bool {
-        !self.paused && !self.seeking && !self.ended && self.ready >= HAVE_FUTURE_DATA
+        !self.paused
+            && !self.seeking
+            && !self.ended
+            && self.ready >= HAVE_FUTURE_DATA
+            && self.live.as_ref().is_none_or(|live| live.going)
     }
 
     // starts or stops the clock to match the state; every change to that state ends here
@@ -774,6 +787,12 @@ impl MediaElement {
         let time = self.current_time(now);
         let clock = self.anchor.map(|anchor| (self.position, anchor, self.rate));
         let gain = if muted { 0.0 } else { self.volume as f32 };
+        if let Some(live) = &mut self.live {
+            let capture = &self.capture;
+            live.follow(self.anchor.is_some(), gain, |rate, render| {
+                audio.open_media(capture.clone(), rate, render)
+            });
+        }
         if let Some(sound) = &mut self.sound {
             let capture = &self.capture;
             sound.follow(
@@ -922,6 +941,9 @@ impl ScriptRuntime {
         if let Some(sound) = &mut element.sound {
             sound.close_output();
         }
+        if let Some(live) = &mut element.live {
+            live.close_output();
+        }
     }
 
     pub(super) fn release_captures(&mut self, context: &AudioRender) {
@@ -952,6 +974,7 @@ impl ScriptRuntime {
                         .map(|at| at.saturating_sub(self.clock))
                 }
             })
+            .chain(self.media.streams_changed.then_some(0))
             .chain(self.recorder_wake(frame_interval))
             .chain(self.codec_wake())
             .min()
@@ -1429,6 +1452,7 @@ impl ScriptRuntime {
         let should_load = {
             let document = self.document.borrow();
             is_media(&document, node)
+                && !self.plays_stream(node)
                 && (document.attribute(node, "src").is_some()
                     || source_child(&document, node, 0).is_some())
         };
@@ -1442,10 +1466,16 @@ impl ScriptRuntime {
         if !self.is_media_element(node) {
             return;
         }
+        let live = self
+            .media
+            .elements
+            .get_mut(&node)
+            .and_then(|element| element.live.take())
+            .map(|live| Box::new(live::Live::new(live.stream)));
         let (direct, candidate, connected) = {
             let doc = self.document.borrow();
-            let direct = doc.attribute(node, "src").is_some();
-            let candidate = if direct {
+            let direct = live.is_none() && doc.attribute(node, "src").is_some();
+            let candidate = if direct || live.is_some() {
                 None
             } else {
                 source_child(&doc, node, 0)
@@ -1461,6 +1491,7 @@ impl ScriptRuntime {
             .or_insert_with(MediaElement::new);
         let network = element.network;
         let generation = element.generation + 1;
+        let idle = !direct && candidate.is_none() && live.is_none();
         let waiters = std::mem::take(&mut element.waiters);
         // what script chose survives a new source; the rest starts over
         *element = MediaElement {
@@ -1472,7 +1503,13 @@ impl ScriptRuntime {
             preserves_pitch: element.preserves_pitch,
             default_rate: element.default_rate,
             connected,
-            rate: element.default_rate,
+            // a stream runs at its own speed
+            rate: if live.is_some() {
+                1.0
+            } else {
+                element.default_rate
+            },
+            live,
             ..MediaElement::new()
         };
         for waiter in waiters {
@@ -1490,7 +1527,7 @@ impl ScriptRuntime {
         if network != NETWORK_EMPTY {
             cues.push(Cue::Event("emptied"));
         }
-        if !direct && candidate.is_none() {
+        if idle {
             self.queue_cues(node, cues);
             return;
         }
@@ -1514,6 +1551,16 @@ impl ScriptRuntime {
         else {
             return Ok(Value::Undefined);
         };
+        if element.live.is_some() {
+            let connected = self.document.borrow().is_connected(node);
+            let element = self.media.elements.get_mut(&node).expect("loading");
+            element.connected = connected;
+            if let Some(live) = &mut element.live {
+                live.delivered = true;
+            }
+            self.media.streams_changed = true;
+            return Ok(Value::Undefined);
+        }
         let url = if let Some((_, child)) = element.candidate {
             let url = self
                 .media_url(child)
@@ -1807,12 +1854,16 @@ impl ScriptRuntime {
     // takes up what the decoder threads did; the count is of frames that changed what shows
     pub(super) fn pump_media(&mut self) -> usize {
         let now = self.clock;
+        self.media.streams_changed = false;
         let nodes = self
             .media
             .elements
             .iter()
             .filter(|(_, element)| {
-                element.track.is_some() || element.sound.is_some() || element.dormant
+                element.track.is_some()
+                    || element.sound.is_some()
+                    || element.dormant
+                    || element.live.is_some()
             })
             .map(|(node, _)| *node)
             .collect::<Vec<_>>();
@@ -1839,8 +1890,13 @@ impl ScriptRuntime {
             if self.media.elements[&node].hls.is_some() {
                 self.pump_playlist(node, connected);
             }
+            let step = if self.plays_stream(node) {
+                self.advance_live(node, connected, autoplay)
+            } else {
+                let element = self.media.elements.get_mut(&node).expect("listed above");
+                element.advance(now, connected, autoplay, looped)
+            };
             let element = self.media.elements.get_mut(&node).expect("listed above");
-            let step = element.advance(now, connected, autoplay, looped);
             let muted = element.muted.unwrap_or(muted);
             let need_sound = step.open_sound
                 || (!muted
@@ -2027,6 +2083,28 @@ impl ScriptRuntime {
             self.sync_text_track_list(node);
             return Ok(Some(Value::Object(track)));
         }
+        if name == "srcObject" && access == Set {
+            let stream = match &first {
+                Value::Null | Value::Undefined => None,
+                other => Some(self.media_stream(other).ok_or_else(|| {
+                    self.type_error("Failed to set the 'srcObject' property on 'HTMLMediaElement': The provided value is not of type '(MediaSourceHandle or MediaStream)'.")
+                })?),
+            };
+            self.media
+                .elements
+                .entry(node)
+                .or_insert_with(MediaElement::new)
+                .live = stream.map(|stream| Box::new(live::Live::new(stream)));
+            self.load_media(node);
+            return Ok(Some(Value::Undefined));
+        }
+        if access == Set
+            && matches!(name, "currentTime" | "playbackRate" | "defaultPlaybackRate")
+            && self.plays_stream(node)
+        {
+            self.media_number(first, name)?;
+            return Ok(Some(Value::Undefined));
+        }
         let now = self.clock;
         let muted_attribute = self.document.borrow().attribute(node, "muted").is_some();
         let element = self
@@ -2035,6 +2113,10 @@ impl ScriptRuntime {
             .entry(node)
             .or_insert_with(MediaElement::new);
         let value = match (name, access) {
+            ("srcObject", Get) => element
+                .live
+                .as_ref()
+                .map_or(Value::Null, |live| Value::Object(live.stream.clone())),
             ("currentSrc", Get) => Value::String(element.url.clone().unwrap_or_default().into()),
             ("networkState", Get) => Value::Number(f64::from(element.network)),
             ("readyState", Get) => Value::Number(f64::from(element.ready)),

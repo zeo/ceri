@@ -105,6 +105,19 @@ enum TrackSource {
     Audio { heard: Heard, sample_rate: u32 },
 }
 
+// what a media element plays of a stream
+#[derive(Default)]
+pub(super) struct StreamSources {
+    pub(super) tracks: bool,
+    // it has a video track, live or not
+    pub(super) pictures: bool,
+    // some track is live
+    pub(super) going: bool,
+    // the first live video track's canvas and whether the track is enabled
+    pub(super) canvas: Option<(NodeId, bool)>,
+    pub(super) sounds: Vec<(Heard, u32)>,
+}
+
 struct MediaStreamTrackState {
     track_id: String,
     kind: &'static str,
@@ -934,6 +947,43 @@ impl ScriptRuntime {
         rec
     }
 
+    pub(super) fn media_stream(&self, value: &Value) -> Option<ObjectHandle> {
+        let id = target_id(value)?;
+        match value {
+            Value::Object(object) if self.media_recorder.streams.contains_key(&id) => {
+                Some(object.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn stream_sources(&self, stream: &ObjectHandle) -> StreamSources {
+        let mut sources = StreamSources::default();
+        let tracks = target_id(&Value::Object(stream.clone()))
+            .and_then(|id| self.media_recorder.streams.get(&id))
+            .map_or(&[][..], |stream| &stream.tracks);
+        for track in tracks
+            .iter()
+            .filter_map(|(id, _)| self.media_recorder.tracks.get(id))
+        {
+            sources.tracks = true;
+            sources.going |= !track.ended;
+            match &track.source {
+                TrackSource::Canvas(node) => {
+                    sources.pictures = true;
+                    if !track.ended {
+                        sources.canvas = sources.canvas.or(Some((*node, track.enabled)));
+                    }
+                }
+                TrackSource::Audio { heard, sample_rate } if track.enabled && !track.ended => {
+                    sources.sounds.push((heard.clone(), *sample_rate));
+                }
+                TrackSource::Audio { .. } => {}
+            }
+        }
+        sources
+    }
+
     fn track_is_live(&self, track: u32) -> bool {
         self.media_recorder
             .tracks
@@ -1540,6 +1590,7 @@ impl ScriptRuntime {
                 {
                     s.tracks.push((tid, obj));
                 }
+                self.media.streams_changed = true;
                 Ok(Value::Undefined)
             }
             MediaRecorderMember::MediaStreamRemoveTrack => {
@@ -1554,6 +1605,7 @@ impl ScriptRuntime {
                 if let Some(s) = self.media_recorder.streams.get_mut(&id) {
                     s.tracks.retain(|(existing, _)| *existing != tid);
                 }
+                self.media.streams_changed = true;
                 Ok(Value::Undefined)
             }
             MediaRecorderMember::MediaStreamClone => {
@@ -1640,6 +1692,7 @@ impl ScriptRuntime {
                 if let Some(t) = self.media_recorder.tracks.get_mut(&id) {
                     t.ended = true;
                 }
+                self.media.streams_changed = true;
                 Ok(Value::Undefined)
             }
             MediaRecorderMember::TrackClone => {

@@ -145,6 +145,14 @@ pub(crate) struct Picture {
 }
 
 impl Picture {
+    pub(crate) fn from_image(image: Arc<Image>) -> Self {
+        Self {
+            image,
+            surface: None,
+            read: OnceLock::new(),
+        }
+    }
+
     // the pixels at hand, none for a surface nothing has painted yet
     pub(crate) fn image(&self) -> Arc<Image> {
         self.read.get().unwrap_or(&self.image).clone()

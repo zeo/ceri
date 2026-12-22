@@ -1073,7 +1073,7 @@ impl Tape {
         self.end
     }
 
-    fn write(&mut self, samples: &[f32], most: usize) {
+    pub(crate) fn write(&mut self, samples: &[f32], most: usize) {
         self.samples.extend(samples);
         self.end += samples.len() as u64;
         let extra = self.samples.len().saturating_sub(most);

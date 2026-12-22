@@ -1540,6 +1540,7 @@ static INTERFACES: &[Interface] = &[
         members: &[
             ("src", Url("src")),
             ("currentSrc", ReadOnly),
+            ("srcObject", ReadWrite),
             ("crossOrigin", ReadWrite),
             ("networkState", ReadOnly),
             ("preload", Attr("preload")),

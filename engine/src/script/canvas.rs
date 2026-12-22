@@ -4232,12 +4232,16 @@ impl ScriptRuntime {
     // whether drawing the element leaves a canvas unreadable: a tainted canvas does, and so
     // does an image or a video of another origin that was not asked for with cors, which
     // only the app's own files answer
-    fn taints_canvas(&self, node: NodeId) -> bool {
+    pub(super) fn taints_canvas(&self, node: NodeId) -> bool {
         if let Some(context) = self.canvas_contexts.get(&node) {
             return context.borrow().tainted;
         }
         if self.canvas_links.is_tainted(node) || self.renderer_is_tainted(node) {
             return true;
+        }
+        // its pictures are black while the canvas behind them is unreadable
+        if self.plays_stream(node) {
+            return false;
         }
         let document = self.document.borrow();
         let chosen = self
