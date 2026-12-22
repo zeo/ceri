@@ -282,6 +282,7 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onseeking", Handler),
     ("onselect", Handler),
     ("onselectionchange", Handler),
+    ("onselectstart", Handler),
     ("onstalled", Handler),
     ("onsubmit", Handler),
     ("onsuspend", Handler),

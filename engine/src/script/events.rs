@@ -654,7 +654,7 @@ fn event_defaults(event_type: &str) -> (&'static str, bool, bool) {
             ("AnimationEvent", true, false)
         }
         "submit" => ("SubmitEvent", true, true),
-        "reset" => ("Event", true, true),
+        "reset" | "selectstart" => ("Event", true, true),
         "change" | "select" | "selectionchange" | "DOMContentLoaded" => ("Event", true, false),
         "invalid" => ("Event", false, true),
         "copy" | "cut" | "paste" => ("ClipboardEvent", true, true),

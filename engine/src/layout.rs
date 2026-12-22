@@ -6695,6 +6695,12 @@ impl LayoutDocument {
         Some(hit.layout.node)
     }
 
+    // whether user-select lets a press at the point begin a selection
+    pub(crate) fn selectable_at(&self, x: f32, y: f32) -> bool {
+        hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
+            .is_none_or(|hit| hit.layout.selectable)
+    }
+
     // the topmost node at the point that the test lets through, looking through those it does not
     pub fn hit_test_where(
         &self,

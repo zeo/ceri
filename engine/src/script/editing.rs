@@ -810,6 +810,7 @@ impl ScriptRuntime {
         if command && !modifiers.alt {
             match shortcut.as_str() {
                 "z" if modifiers.shift => return self.run_editing_shortcut(focused, "y"),
+                "a" if !self.starts_selection(focused)? => return Ok(true),
                 "a" | "c" | "x" | "v" | "y" | "z" => {
                     return self.run_editing_shortcut(focused, &shortcut);
                 }

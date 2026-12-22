@@ -2395,12 +2395,9 @@ impl EngineHost {
                 // a press on a scrollbar thumb or a slider drags it and leaves the selection alone
                 let selected = primary
                     && !grabbed
-                    && if count >= 2 {
-                        self.browser
-                            .select_unit_at(self.viewport, x, y, count.min(3))?
-                    } else {
-                        self.browser.select_at(self.viewport, x, y, false)?
-                    };
+                    && self
+                        .browser
+                        .press_selection(self.viewport, x, y, count.min(3))?;
                 self.selecting = selected;
                 InputResult {
                     handled: dispatched || grabbed || selected,
@@ -5934,6 +5931,99 @@ mod tests {
                 .iter()
                 .any(|row| (*row - end.1).abs() < 4.0)
         );
+    }
+
+    #[test]
+    fn selectstart_fires_before_a_selection_and_can_stop_it() {
+        let (mut host, _) = prose_host(
+            "<style>body { margin: 0; font: 16px/20px Arial } p { margin: 0 }</style><p id=a>first para</p><p id=b>second <b>line</b></p><p id=n style='user-select: none'>locked</p><button id=u>push</button><p><a href='#x'>link</a></p><input id=i value='field text'><script>
+                const out = [];
+                let stop = false;
+                document.onselectstart = (event) => {
+                    const at = event.target;
+                    out.push((at.data || at.id || at.nodeName) + '[' + getSelection() + ']');
+                    if (stop) event.preventDefault();
+                };
+                const said = () => out.splice(0).join(' ') + '|' + String(getSelection()).replaceAll('\\n', '/');
+            </script>",
+            320.0,
+            200.0,
+        );
+        let said = |host: &mut EngineHost, script: &str| {
+            host.browser_mut()
+                .evaluate_script(&format!("{script}; console.log(said())"))
+                .expect("script should run");
+            host.browser_mut()
+                .console_logs()
+                .last()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let shift = KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        };
+        let control = KeyModifiers {
+            control: true,
+            ..KeyModifiers::default()
+        };
+        let first = word_point(&host, "first", false);
+        let first = (first.0 + 0.5, first.1);
+        let line = word_point(&host, "line", true);
+
+        press(&mut host, first);
+        drag(&mut host, line);
+        release(&mut host, line);
+        assert_eq!(said(&mut host, ""), "first para[]|first para//second line");
+
+        for word in ["push", "link"] {
+            let point = word_point(&host, word, false);
+            let point = (point.0 + 2.0, point.1);
+            press(&mut host, point);
+            release(&mut host, point);
+            assert_eq!(said(&mut host, ""), "|first para//second line", "{word}");
+        }
+        press(&mut host, (4.0, 50.0));
+        release(&mut host, (4.0, 50.0));
+        assert_eq!(said(&mut host, ""), "|first para//second line");
+
+        // a prevented press leaves the selection and its drag selects nothing
+        let para = word_point(&host, "para", true);
+        said(&mut host, "stop = true; getSelection().removeAllRanges()");
+        press(&mut host, first);
+        drag(&mut host, line);
+        release(&mut host, line);
+        assert_eq!(said(&mut host, ""), "first para[]|");
+        chord(&mut host, "a", control);
+        assert_eq!(said(&mut host, "stop = false"), "BODY[]|");
+
+        // shift extends from the caret, by a press or by a key
+        host.input(InputEvent::AdvanceTime(1000))
+            .expect("time should pass");
+        press(&mut host, first);
+        release(&mut host, first);
+        assert_eq!(said(&mut host, ""), "first para[]|");
+        chord(&mut host, "ArrowRight", shift);
+        chord(&mut host, "ArrowRight", shift);
+        assert_eq!(said(&mut host, ""), "first para[]|fi");
+        host.input(InputEvent::ModifiersChanged(shift))
+            .expect("modifiers should be accepted");
+        press(&mut host, para);
+        release(&mut host, para);
+        assert_eq!(said(&mut host, ""), "first para[fi]|first para");
+        host.input(InputEvent::ModifiersChanged(KeyModifiers::default()))
+            .expect("modifiers should be accepted");
+
+        // a field keeps presses to itself and tells of select all
+        said(
+            &mut host,
+            "getSelection().removeAllRanges(); i.focus(); i.setSelectionRange(2, 2); stop = true; out.length = 0",
+        );
+        chord(&mut host, "a", control);
+        assert_eq!(said(&mut host, "out.push(i.selectionEnd)"), "i[] 2|");
+        said(&mut host, "stop = false");
+        chord(&mut host, "a", control);
+        assert_eq!(said(&mut host, "out.push(i.selectionEnd)"), "i[] 10|");
     }
 
     #[test]

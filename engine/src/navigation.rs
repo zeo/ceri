@@ -3492,6 +3492,71 @@ impl Browser {
         Ok(())
     }
 
+    // a press selects as its click count asks, or with shift extends the selection to the
+    // point. Links, pictures, buttons and text that can't be selected leave it as it was, and
+    // so does a page that prevents selectstart
+    pub(crate) fn press_selection(
+        &mut self,
+        viewport: Size,
+        x: f32,
+        y: f32,
+        clicks: u32,
+    ) -> Result<bool, NavigationError> {
+        let extend = clicks < 2 && self.pointer_modifiers.shift;
+        let point = self.unzoom_point(x, y);
+        let (hit, layout) = {
+            let _fonts = crate::font::use_fonts(
+                self.fonts.clone(),
+                self.effective_dpr(self.viewport.device_pixel_ratio),
+            );
+            (
+                self.input_hit(viewport, point.0, point.1)?,
+                self.layout(viewport)?,
+            )
+        };
+        let in_control = layout.control_text_offset_at(point.0, point.1).is_some();
+        let mut extend_from = in_control;
+        if let Some(hit) = hit.filter(|_| !in_control) {
+            if clicks < 2 && self.drag_source_at(viewport, x, y).is_some()
+                || !layout.selectable_at(point.0, point.1)
+            {
+                return Ok(false);
+            }
+            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+            let target = {
+                let document = page.document.borrow();
+                let on_button = std::iter::once(hit)
+                    .chain(document.ancestors(hit))
+                    .filter_map(|node| document.element(node))
+                    .any(|element| matches!(element.name.as_str(), "button" | "input" | "select"));
+                if on_button {
+                    return Ok(false);
+                }
+                layout
+                    .prose_text_offset_at(point.0, point.1, false)
+                    .map(|(text, _)| text)
+                    .filter(|&text| document.is_inclusive_ancestor(hit, text))
+                    .unwrap_or(hit)
+            };
+            if !page
+                .runtime
+                .starts_selection(target)
+                .map_err(script_error)?
+            {
+                self.process_pending_navigation()?;
+                return Ok(false);
+            }
+            extend_from = page.runtime.document_selection_points().is_some();
+        }
+        let selected = if clicks >= 2 {
+            self.select_unit_at(viewport, x, y, clicks)?
+        } else {
+            self.select_at(viewport, x, y, extend && extend_from)?
+        };
+        self.process_pending_navigation()?;
+        Ok(selected)
+    }
+
     // a pointer press or drag over a text control or prose moves or extends its selection;
     // a press that lands on neither clears the document selection
     pub fn select_at(
@@ -3708,6 +3773,19 @@ impl Browser {
         let Some((anchor, focus)) = selection else {
             return Ok(Some(dispatch.handled));
         };
+        let begins_at = match (action, points) {
+            (ProseKey::SelectAll, _) => page.document.borrow().body(),
+            (_, Some((from, to))) if from == to && focus != to => {
+                let document = page.document.borrow();
+                document.text_point(from).map(|(node, _)| node)
+            }
+            _ => None,
+        };
+        if let Some(node) = begins_at
+            && !page.runtime.starts_selection(node).map_err(script_error)?
+        {
+            return Ok(Some(true));
+        }
         self.selection_unit = None;
         page.runtime
             .select_document_points(anchor, focus, action == ProseKey::SelectAll)

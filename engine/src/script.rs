@@ -5010,6 +5010,15 @@ impl ScriptRuntime {
         self.scroll_offsets.get(&node).copied().unwrap_or_default()
     }
 
+    // selectstart as the user begins to select at the node; false when a handler prevented it
+    // or took the node out of the page
+    pub(crate) fn starts_selection(&mut self, node: NodeId) -> Result<bool, ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let started = self.dispatch_event(node, "selectstart")?;
+        self.drain_microtasks()?;
+        Ok(!started.default_prevented && self.document.borrow().is_connected(node))
+    }
+
     // a pointer press or drag inside a text control moves or extends its selection
     pub(crate) fn select_control_offset(
         &mut self,
