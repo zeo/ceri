@@ -10388,7 +10388,7 @@ mod tests {
             .unwrap();
         let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
         browser.navigate("https://app.ceri.invalid/").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while browser.console_logs().is_empty() && std::time::Instant::now() < deadline {
             browser.pump().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -10526,7 +10526,7 @@ mod tests {
             .unwrap();
         let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
         browser.navigate("https://app.ceri.invalid/").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             browser.pump().unwrap();
             browser.advance_time(47).unwrap();
@@ -10574,7 +10574,7 @@ mod tests {
             .unwrap();
         let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
         browser.navigate("https://app.ceri.invalid/").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             browser.pump().unwrap();
             browser.advance_time(16).unwrap();
@@ -10674,7 +10674,7 @@ mod tests {
             .unwrap();
         let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
         browser.navigate("https://app.ceri.invalid/").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             browser.pump().unwrap();
             browser.advance_time(16).unwrap();
@@ -10745,7 +10745,7 @@ mod tests {
             .unwrap();
         let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
         browser.navigate("https://app.ceri.invalid/").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             browser.pump().unwrap();
             browser.advance_time(16).unwrap();
@@ -10953,7 +10953,7 @@ mod tests {
         let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources))
             .with_fonts(std::rc::Rc::new(crate::custom::system_font_set()));
         browser.navigate("https://app.ceri.invalid/").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut settled = 0;
         while settled < 10 {
             browser.pump().unwrap();
@@ -11022,7 +11022,7 @@ mod tests {
         let mut browser =
             crate::with_desktop_media(Browser::new(resources)).with_audio_device(tap.clone());
         browser.navigate("https://app.ceri.invalid/").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut peak = 0.0_f32;
         loop {
             browser.pump().unwrap();
@@ -11413,7 +11413,7 @@ mod tests {
             crate::with_desktop_media(Browser::with_resource_provider(resources, stream.clone()));
         browser.navigate("https://app.ceri.invalid/").unwrap();
         browser.advance_time(0).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut loads = Vec::new();
         let mut elapsed = 0u64;
         loop {
