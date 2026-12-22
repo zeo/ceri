@@ -187,6 +187,7 @@ impl ScriptRuntime {
             resources: &resources,
             provider: provider.as_deref(),
             policies: &policies,
+            page: self.cors_page(),
         };
         let outcome = match source {
             ScriptSource::External(reference) => {

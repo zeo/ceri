@@ -489,6 +489,7 @@ pub struct ResourceRequest {
     body: Vec<u8>,
     cache_mode: ResourceCacheMode,
     top_level: bool,
+    credentials: bool,
 }
 
 impl ResourceRequest {
@@ -514,6 +515,7 @@ impl ResourceRequest {
             body,
             cache_mode: ResourceCacheMode::Default,
             top_level: false,
+            credentials: true,
         })
     }
 
@@ -525,6 +527,7 @@ impl ResourceRequest {
             body: Vec::new(),
             cache_mode: ResourceCacheMode::Default,
             top_level: false,
+            credentials: true,
         }
     }
 
@@ -536,6 +539,16 @@ impl ResourceRequest {
     pub fn with_top_level(mut self, top_level: bool) -> Self {
         self.top_level = top_level;
         self
+    }
+
+    // whether the host may send its cookies and logins with this and keep the ones it answers with
+    pub fn with_credentials(mut self, credentials: bool) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    pub fn sends_credentials(&self) -> bool {
+        self.credentials
     }
 
     pub fn is_top_level(&self) -> bool {
@@ -586,6 +599,7 @@ pub struct ExternalRequest {
     method: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
+    credentials: bool,
 }
 
 impl ExternalRequest {
@@ -609,7 +623,18 @@ impl ExternalRequest {
             method,
             headers: normalize_headers(headers)?,
             body,
+            credentials: true,
         })
+    }
+
+    // whether the host may send its cookies and logins with this and keep the ones it answers with
+    pub fn with_credentials(mut self, credentials: bool) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    pub fn sends_credentials(&self) -> bool {
+        self.credentials
     }
 
     pub fn url(&self) -> &str {
@@ -6610,7 +6635,7 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn is_http_token_byte(byte: u8) -> bool {
+pub(crate) fn is_http_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,

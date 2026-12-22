@@ -154,6 +154,12 @@ impl ScriptRuntime {
         Ok(Value::Object(object))
     }
 
+    // the page's origin when it is on the open web and the address belongs to another
+    fn foreign_page(&self, url: &str) -> Option<String> {
+        let origin = crate::weburl::Url::parse(url, None)?.origin();
+        self.cors_page().filter(|page| *page != origin)
+    }
+
     // starts the request; a source the host gives no off-thread request fails at the next turn
     fn connect_source(&mut self, id: u32) {
         let Some(source) = self.event_sources.get(&id) else {
@@ -166,6 +172,12 @@ impl ScriptRuntime {
         if !source.last_event_id.is_empty() {
             headers.insert("Last-Event-ID".to_string(), source.last_event_id.clone());
         }
+        let with_credentials = source.with_credentials;
+        let foreign = self.foreign_page(&url);
+        if let Some(page) = &foreign {
+            headers.insert("Origin".to_string(), page.clone());
+        }
+        let credentials = with_credentials || foreign.is_none();
         let check = self.content_security_policy().url(
             crate::csp::Directive::Connect,
             &url,
@@ -186,7 +198,7 @@ impl ScriptRuntime {
                             waker();
                         }
                     });
-                    provider.spawn_external(&request, report)
+                    provider.spawn_external(&request.with_credentials(credentials), report)
                 }
                 _ => false,
             };
@@ -284,8 +296,21 @@ impl ScriptRuntime {
                 processed += 1;
                 match event {
                     ExternalEvent::Head {
-                        status, mime_type, ..
+                        status,
+                        mime_type,
+                        headers,
                     } => {
+                        let refused = self.event_sources.get(&id).and_then(|source| {
+                            let page = self.foreign_page(&source.url)?;
+                            super::cors::refusal(&headers, &page, source.with_credentials)
+                        });
+                        if let Some(reason) = refused {
+                            self.report(format!(
+                                "EventSource connection has been blocked by CORS policy: {reason}"
+                            ));
+                            self.fail_source(id)?;
+                            break;
+                        }
                         if status != 200 || !mime_type.eq_ignore_ascii_case("text/event-stream") {
                             self.fail_source(id)?;
                             break;

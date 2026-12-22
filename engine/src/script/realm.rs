@@ -430,7 +430,21 @@ const NAVIGATOR_GETTERS: &[&str] = &[
 
 // properties pages reach through a descriptor of the prototype of the interface they are on
 const HOST_GETTERS: &[(&str, &[&str])] = &[
-    ("Request", &["url"]),
+    (
+        "Request",
+        &[
+            "url",
+            "destination",
+            "referrer",
+            "referrerPolicy",
+            "mode",
+            "credentials",
+            "integrity",
+            "keepalive",
+            "isHistoryNavigation",
+            "duplex",
+        ],
+    ),
     (
         "ValidityState",
         &[

@@ -392,7 +392,11 @@ impl ScriptRuntime {
             M::CreateObjectUrl => {
                 let mut random = [0_u8; 16];
                 fill_random(&mut random).map_err(|error| runtime_error(error.to_string()))?;
-                let url = format!("blob:{}/{}", crate::navigation::APP_ORIGIN, uuid_v4(random));
+                let origin = self
+                    .base_url
+                    .as_ref()
+                    .map_or(crate::navigation::APP_ORIGIN, |url| url.origin());
+                let url = format!("blob:{origin}/{}", uuid_v4(random));
                 #[cfg(feature = "media")]
                 if self.register_media_url(&url, arguments.first()) {
                     return Ok(Value::String(url.into()));

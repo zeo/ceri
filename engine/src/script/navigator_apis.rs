@@ -598,6 +598,18 @@ impl ScriptRuntime {
                 let mut init = vec![
                     ("method".to_string(), Value::String("POST".into())),
                     ("keepalive".to_string(), Value::Bool(true)),
+                    ("credentials".to_string(), Value::String("include".into())),
+                    // only a blob can have a type that needs the server's leave
+                    (
+                        "mode".to_string(),
+                        Value::String(
+                            match arguments.get(1) {
+                                Some(Value::Blob(_)) => "cors",
+                                _ => "no-cors",
+                            }
+                            .into(),
+                        ),
+                    ),
                 ];
                 if let Some(body) = arguments
                     .get(1)

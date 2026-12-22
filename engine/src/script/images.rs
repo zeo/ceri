@@ -351,23 +351,13 @@ impl ScriptRuntime {
     // whether a cors response's headers let this origin read it; with credentials the server
     // must name the origin and allow credentials
     pub(super) fn cors_allows(&self, response: &super::ResponseData, credentials: bool) -> bool {
-        let origin = self.location.borrow().origin().to_string();
-        let headers = response.headers.borrow();
-        let header = |wanted: &str| {
-            headers
-                .values
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-                .map(|(_, value)| value.trim().to_string())
-        };
-        match header("access-control-allow-origin") {
-            Some(allowed) if credentials => {
-                allowed == origin
-                    && header("access-control-allow-credentials").as_deref() == Some("true")
-            }
-            Some(allowed) => allowed == "*" || allowed == origin,
-            None => false,
-        }
+        let location = self.location.borrow();
+        super::cors::refusal(
+            &response.headers.borrow().values,
+            location.origin(),
+            credentials,
+        )
+        .is_none()
     }
 
     // whether the image an element shows came from a cors load its server let this origin read

@@ -269,6 +269,17 @@ impl ScriptRuntime {
                 Value::String(xhr.method.clone().into()),
             ),
             ("headers".to_string(), headers),
+            (
+                "credentials".to_string(),
+                Value::String(
+                    if xhr.with_credentials {
+                        "include"
+                    } else {
+                        "same-origin"
+                    }
+                    .into(),
+                ),
+            ),
         ];
         if !matches!(body, Value::Undefined | Value::Null)
             && !matches!(xhr.method.as_str(), "GET" | "HEAD")

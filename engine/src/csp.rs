@@ -133,7 +133,7 @@ fn is_scheme(text: &str) -> bool {
 }
 
 // both base64 and base64url spellings compare equal
-fn normalize_base64(value: &str) -> String {
+pub(crate) fn normalize_base64(value: &str) -> String {
     value
         .trim_end_matches('=')
         .replace('-', "+")
@@ -631,15 +631,8 @@ impl Policies {
                         48 => 1,
                         _ => 2,
                     };
-                    let digest = digests[slot].get_or_insert_with(|| {
-                        let bytes = text.as_bytes();
-                        let digest = match length {
-                            32 => sha256(bytes).to_vec(),
-                            48 => sha512(bytes, true)[..48].to_vec(),
-                            _ => sha512(bytes, false).to_vec(),
-                        };
-                        normalize_base64(&base64(&digest))
-                    });
+                    let digest =
+                        digests[slot].get_or_insert_with(|| digest(text.as_bytes(), *length));
                     digest == value
                 }
                 _ => false,
@@ -686,6 +679,16 @@ fn hash_source(text: &str) -> String {
         digest.push('=');
     }
     format!("'sha256-{digest}'")
+}
+
+// the unpadded base64 of the sha-2 hash that is this many bytes long
+pub(crate) fn digest(bytes: &[u8], length: usize) -> String {
+    let hash = match length {
+        32 => sha256(bytes).to_vec(),
+        48 => sha512(bytes, true)[..48].to_vec(),
+        _ => sha512(bytes, false).to_vec(),
+    };
+    normalize_base64(&base64(&hash))
 }
 
 fn base64(bytes: &[u8]) -> String {

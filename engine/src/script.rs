@@ -19,6 +19,7 @@ mod close_watchers;
 mod collections;
 mod compiler;
 mod console;
+mod cors;
 mod cssom;
 mod curve25519;
 mod custom;
@@ -1620,6 +1621,7 @@ pub struct ScriptRuntime {
     resource_provider: Option<Rc<dyn ResourceProvider>>,
     base_url: Option<AppUrl>,
     web_mode: bool,
+    preflights: cors::Preflights,
     global: GlobalEnv,
     intrinsics: Box<Intrinsics>,
     active_realm: u16,
@@ -1977,6 +1979,8 @@ struct RuntimeModuleLoader<'a> {
     resources: &'a ResourceBundle,
     provider: Option<&'a dyn ResourceProvider>,
     policies: &'a Policies,
+    // the origin of a page on the open web, whose modules load as cors requests
+    page: Option<String>,
 }
 
 // a module the document's policy refuses fails to load, and the refusal is logged
@@ -2054,12 +2058,38 @@ impl ResourceProvider for WorkerResourceProvider {
     }
 }
 
+fn resolve_module_resource(
+    resources: &ResourceBundle,
+    provider: Option<&dyn ResourceProvider>,
+    url: &AppUrl,
+    page: Option<&str>,
+    mode: &'static str,
+) -> Result<Option<Resource>, ScriptError> {
+    let mut web = page.map(|page| {
+        cors::WebFetch::new(
+            page.to_string(),
+            &cors::RequestPolicy {
+                mode,
+                ..Default::default()
+            },
+            cors::Preflights::default(),
+        )
+    });
+    let request = ResourceRequest::get(url.clone());
+    resolve_runtime_request(resources, provider, &request, web.as_mut())
+}
+
 fn resolve_runtime_resource(
     resources: &ResourceBundle,
     provider: Option<&dyn ResourceProvider>,
     url: &AppUrl,
 ) -> Result<Option<Resource>, ScriptError> {
-    resolve_runtime_request(resources, provider, &ResourceRequest::get(url.clone()))
+    resolve_runtime_request(
+        resources,
+        provider,
+        &ResourceRequest::get(url.clone()),
+        None,
+    )
 }
 
 // a script waiting on the network in place, which is no work of its own
@@ -2069,6 +2099,7 @@ fn resolve_runtime_request(
     resources: &ResourceBundle,
     provider: Option<&dyn ResourceProvider>,
     request: &ResourceRequest,
+    web: Option<&mut cors::WebFetch>,
 ) -> Result<Option<Resource>, ScriptError> {
     if request.url().is_custom_origin() {
         let sent = crate::netlog::send();
@@ -2077,6 +2108,7 @@ fn resolve_runtime_request(
             provider,
             request,
             FetchRedirectMode::Follow,
+            web,
         );
         crate::netlog::record(sent, request, None, || match &resolved {
             Ok(Some(resolved)) => Ok(crate::netlog::Reply::resource(
@@ -2124,11 +2156,15 @@ fn resolve_runtime_response_with_redirects(
     provider: Option<&dyn ResourceProvider>,
     request: &ResourceRequest,
     redirect_mode: FetchRedirectMode,
+    mut web: Option<&mut cors::WebFetch>,
 ) -> Result<Option<ResolvedRuntimeResponse>, ScriptError> {
     let _profile = crate::profile::scope(FETCH_IN_PLACE);
     let mut request = request.clone();
     let mut redirected = false;
     for _ in 0..=MAX_FETCH_REDIRECTS {
+        if let Some(web) = web.as_deref_mut() {
+            request = web.prepare(request, provider)?;
+        }
         let response = if request.method() == "GET"
             && let Some(resource) = resources.resource_at(request.url()).cloned()
         {
@@ -2140,6 +2176,9 @@ fn resolve_runtime_response_with_redirects(
                 .map(|response| response.flatten())
                 .map_err(|error| runtime_error(error.to_string()))?
         };
+        if let Some(web) = web.as_deref() {
+            web.check(request.url(), response.as_ref())?;
+        }
         let Some(response) = response else {
             return Ok(None);
         };
@@ -2174,7 +2213,11 @@ fn resolve_runtime_response_with_redirects(
             .url()
             .resolve(location)
             .map_err(|error| runtime_error(error.to_string()))?;
+        let from = request.url().clone();
         request = redirect_request(&request, target, response.status())?;
+        if let Some(web) = web.as_deref_mut() {
+            request = web.redirect(&from, request)?;
+        }
         redirected = true;
     }
     Err(runtime_error("fetch redirect limit exceeded"))
@@ -2224,8 +2267,14 @@ impl ModuleSourceLoader for RuntimeModuleLoader<'_> {
             .resolve(reference)
             .map_err(|error| runtime_error(error.to_string()))?;
         permit_module(self.policies, &url)?;
-        let resource = resolve_runtime_resource(self.resources, self.provider, &url)?
-            .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
+        let resource = resolve_module_resource(
+            self.resources,
+            self.provider,
+            &url,
+            self.page.as_deref(),
+            "cors",
+        )?
+        .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
         if !is_javascript(&resource) {
             return Err(runtime_error(format!(
                 "module {} has unsupported MIME type {}",
@@ -2252,8 +2301,14 @@ impl ModuleSourceLoader for RuntimeModuleLoader<'_> {
             .resolve(reference)
             .map_err(|error| runtime_error(error.to_string()))?;
         permit_module(self.policies, &url)?;
-        let resource = resolve_runtime_resource(self.resources, self.provider, &url)?
-            .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
+        let resource = resolve_module_resource(
+            self.resources,
+            self.provider,
+            &url,
+            self.page.as_deref(),
+            "cors",
+        )?
+        .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
         match kind {
             ast::ImportKind::Script if !is_javascript(&resource) => {
                 return Err(runtime_error(format!(
@@ -2840,8 +2895,7 @@ struct RequestData {
     headers: HeadersHandle,
     body: ResponseBodyHandle,
     stream: ReadableStreamHandle,
-    cache_mode: ResourceCacheMode,
-    redirect: FetchRedirectMode,
+    policy: cors::RequestPolicy,
     signal: Option<AbortSignalHandle>,
 }
 
@@ -3173,6 +3227,7 @@ impl ScriptRuntime {
             resource_provider,
             base_url,
             web_mode: false,
+            preflights: cors::Preflights::default(),
             global,
             intrinsics,
             active_realm: 0,
@@ -4020,6 +4075,7 @@ impl ScriptRuntime {
             resources: &resources,
             provider: provider.as_deref(),
             policies: &policies,
+            page: self.cors_page(),
         };
         let outcome = self.execute_module_graph(source, url, None, &mut loader);
         self.clear_script_origin();
@@ -4352,6 +4408,12 @@ impl ScriptRuntime {
         self.interrupted = false;
     }
 
+    // the origin cors checks run for, which pages of an app have none of
+    fn cors_page(&self) -> Option<String> {
+        self.web_mode
+            .then(|| self.location.borrow().origin().to_string())
+    }
+
     pub(crate) fn set_web_mode(&mut self, enabled: bool) {
         self.web_mode = enabled;
     }
@@ -4524,6 +4586,7 @@ impl ScriptRuntime {
                 resources: &resources,
                 provider: provider.as_deref(),
                 policies: &policies,
+                page: self.cors_page(),
             };
             let result = self.load_and_start_module_graph(
                 &source,
@@ -4570,8 +4633,14 @@ impl ScriptRuntime {
         }
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
-        let resource = resolve_runtime_resource(&resources, provider.as_deref(), &url)?
-            .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
+        let resource = resolve_module_resource(
+            &resources,
+            provider.as_deref(),
+            &url,
+            self.cors_page().as_deref(),
+            "cors",
+        )?
+        .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
         match import_type {
             None => {
                 if !is_javascript(&resource) {
@@ -4587,6 +4656,7 @@ impl ScriptRuntime {
                     resources: &resources,
                     provider: provider.as_deref(),
                     policies: &policies,
+                    page: self.cors_page(),
                 };
                 let result =
                     self.load_and_start_module_graph(&source, url, None, &mut loader, defer_phase);
@@ -7318,16 +7388,31 @@ impl ScriptRuntime {
                 }
             }
             Value::Request(request) => match property {
-                "url" => Ok(Value::String(request.url.to_string().into())),
+                "url" => Ok(Value::String(
+                    match &request.policy.held {
+                        Some(held) => held.clone(),
+                        None => request.url.to_string(),
+                    }
+                    .into(),
+                )),
                 "method" => Ok(Value::String(request.method.clone().into())),
                 "headers" => Ok(Value::Headers(request.headers.clone())),
                 "body" => Ok(self.body_stream(&request.stream)),
                 "cache" => Ok(Value::String(
-                    fetch_cache_mode_name(&request.cache_mode).into(),
+                    fetch_cache_mode_name(&request.policy.cache).into(),
                 )),
                 "redirect" => Ok(Value::String(
-                    fetch_redirect_mode_name(request.redirect).into(),
+                    fetch_redirect_mode_name(request.policy.redirect).into(),
                 )),
+                "mode" => Ok(Value::String(request.policy.mode.into())),
+                "credentials" => Ok(Value::String(request.policy.credentials.into())),
+                "referrer" => Ok(Value::String(request.policy.referrer.clone().into())),
+                "referrerPolicy" => Ok(Value::String(request.policy.referrer_policy.into())),
+                "integrity" => Ok(Value::String(request.policy.integrity.clone().into())),
+                "keepalive" => Ok(Value::Bool(request.policy.keepalive)),
+                "destination" => Ok(Value::String("".into())),
+                "isHistoryNavigation" => Ok(Value::Bool(false)),
+                "duplex" => Ok(Value::String("half".into())),
                 "bodyUsed" => Ok(Value::Bool(response_body_used(&request.body))),
                 "signal" => Ok(request
                     .signal
@@ -7945,6 +8030,13 @@ impl ScriptRuntime {
                 "SecurityError: a worker script must come from the app origin, not {url}"
             )));
         }
+        // with another origin's address the worker would read that origin as its own
+        if let Some(page) = self.cors_page().filter(|page| url.origin() != *page) {
+            return Err(runtime_error(format!(
+                "SecurityError: Failed to construct 'Worker': Script at '{url}' cannot be \
+                 accessed from origin '{page}'."
+            )));
+        }
         let check =
             self.content_security_policy()
                 .url(Directive::Worker, &address, Initiator::default());
@@ -7961,7 +8053,7 @@ impl ScriptRuntime {
                 Value::Undefined | Value::Null => {}
                 Value::Object(options) => {
                     for property in options.borrow().keys() {
-                        if !matches!(property.as_str(), "name" | "type") {
+                        if !matches!(property.as_str(), "name" | "type" | "credentials") {
                             return Err(runtime_error(format!(
                                 "Worker option {property} is not supported"
                             )));
@@ -7993,10 +8085,14 @@ impl ScriptRuntime {
                 .1
         } else {
             let provider = self.resource_provider.clone();
-            let resource = resolve_runtime_resource(&resources, provider.as_deref(), &url)?
-                .ok_or_else(|| {
-                    runtime_error(format!("worker script {} was not found", url.path()))
-                })?;
+            let resource = resolve_module_resource(
+                &resources,
+                provider.as_deref(),
+                &url,
+                self.cors_page().as_deref(),
+                "same-origin",
+            )?
+            .ok_or_else(|| runtime_error(format!("worker script {} was not found", url.path())))?;
             if !is_javascript(&resource) {
                 return Err(runtime_error(format!(
                     "worker script {} has unsupported MIME type {}",
@@ -8018,6 +8114,7 @@ impl ScriptRuntime {
         let termination_flag = Arc::new(AtomicBool::new(false));
         let worker_termination_flag = termination_flag.clone();
         let worker_url = url.clone();
+        let web_mode = self.web_mode;
         let worker_resource_sender = if self.resource_provider.is_some() {
             match self.worker_resource_sender.clone() {
                 Some(sender) => Some(sender),
@@ -8055,6 +8152,7 @@ impl ScriptRuntime {
             );
             runtime.worker_sender = Some(event_sender.clone());
             runtime.worker_script_type = Some(worker_type);
+            runtime.set_web_mode(web_mode);
             runtime.global.borrow_mut().values.remove("print");
             runtime
                 .global
@@ -8086,6 +8184,7 @@ impl ScriptRuntime {
                         resources: &loader_resources,
                         provider: loader_provider.as_deref(),
                         policies: &Policies::default(),
+                        page: runtime.cors_page(),
                     };
                     runtime
                         .execute_module(&source, worker_url.clone(), &mut loader)
@@ -10499,7 +10598,9 @@ impl ScriptRuntime {
             Value::BlobConstructor => self.construct_blob(arguments),
             Value::FileConstructor => self.construct_file(arguments),
             Value::HeadersConstructor => self.construct_headers(arguments),
-            Value::RequestConstructor => self.construct_request(arguments),
+            Value::RequestConstructor => self.construct_request(arguments).map_err(|error| {
+                runtime_error(format!("Failed to construct 'Request': {}", error.message))
+            }),
             Value::ResponseConstructor => self.construct_response(arguments),
             Value::AbortControllerConstructor => Ok(self.construct_abort_controller()),
             Value::WorkerConstructor => self.construct_worker(arguments),
@@ -10758,48 +10859,46 @@ impl ScriptRuntime {
             .cloned()
             .unwrap_or(Value::Undefined)
             .resolve();
-        let (
-            url,
-            mut method,
-            mut headers,
-            mut set_cookies,
-            mut body,
-            mut cache_mode,
-            mut redirect,
-            mut signal,
-        ) = match input {
-            Value::Request(request) => {
-                let h = request.headers.borrow();
-                (
-                    request.url.clone(),
-                    request.method.clone(),
-                    h.values.clone(),
-                    h.set_cookies.clone(),
-                    request_body_snapshot(&request.body)?,
-                    request.cache_mode.clone(),
-                    request.redirect,
-                    request.signal.clone(),
-                )
-            }
-            input => {
-                let base_url = self.base_url.as_ref().ok_or_else(|| {
-                    runtime_error("Request is unavailable without a document URL")
-                })?;
-                let url = base_url
-                    .resolve(&input.string_value())
-                    .map_err(|error| runtime_error(error.to_string()))?;
-                (
-                    url,
-                    "GET".to_string(),
-                    BTreeMap::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    ResourceCacheMode::Default,
-                    FetchRedirectMode::Follow,
-                    None,
-                )
-            }
-        };
+        let (url, mut method, mut headers, mut set_cookies, mut body, mut policy, mut signal) =
+            match input {
+                Value::Request(request) => {
+                    let h = request.headers.borrow();
+                    (
+                        request.url.clone(),
+                        request.method.clone(),
+                        h.values.clone(),
+                        h.set_cookies.clone(),
+                        request_body_snapshot(&request.body)?,
+                        request.policy.clone(),
+                        request.signal.clone(),
+                    )
+                }
+                input => {
+                    let base_url = self.base_url.as_ref().ok_or_else(|| {
+                        runtime_error("Request is unavailable without a document URL")
+                    })?;
+                    let reference = input.string_value();
+                    let held = held_address(&reference);
+                    let url = match held {
+                        Some(_) => base_url.clone(),
+                        None => base_url
+                            .resolve(&reference)
+                            .map_err(|error| runtime_error(error.to_string()))?,
+                    };
+                    (
+                        url,
+                        "GET".to_string(),
+                        BTreeMap::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        cors::RequestPolicy {
+                            held,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                }
+            };
         let init = arguments
             .get(1)
             .cloned()
@@ -10847,19 +10946,24 @@ impl ScriptRuntime {
                     }
                 };
             }
-            cache_mode = parse_cache_mode(init.get("cache"), cache_mode)?;
-            redirect = parse_redirect_mode(init.get("redirect"), redirect)?;
+            policy = policy.read(|name| init.get(name).cloned(), self.base_url.as_ref())?;
             signal = parse_signal(init.get("signal"), signal)?;
         }
-        let normalized = ResourceRequest::new(url.clone(), method, headers, body)
+        let method = cors::request_method(&method)?;
+        if matches!(method.as_str(), "GET" | "HEAD") && !body.is_empty() {
+            return Err(runtime_error(
+                "Request with GET/HEAD method cannot have body.",
+            ));
+        }
+        policy.settle(&method, &mut headers)?;
+        let normalized = ResourceRequest::new(url.clone(), method.as_str(), headers, body)
             .map_err(|error| runtime_error(error.to_string()))?;
         let built = request_handle(
             url,
-            normalized.method().to_string(),
+            method,
             normalized.headers().clone(),
             normalized.body().to_vec(),
-            cache_mode,
-            redirect,
+            policy,
             signal,
         );
         built.headers.borrow_mut().set_cookies = set_cookies;
@@ -13127,13 +13231,17 @@ impl ScriptRuntime {
             Builtin::ResponseBlob(response) if Self::script_body(&response.stream).is_some() => {
                 let stream = Self::script_body(&response.stream).expect("checked above");
                 response.body.borrow_mut().disturbed = true;
-                self.collect_body(&stream, streams::BodyKind::Blob, response.mime_type.clone())
+                self.collect_body(
+                    &stream,
+                    streams::BodyKind::Blob,
+                    normalize_blob_type(&response.mime_type),
+                )
             }
             Builtin::ResponseBlob(response) => match self.consume_response_body(&response) {
                 Ok(body) => Ok(Value::Promise(self.fulfilled_promise(Value::Blob(
                     Rc::new(BlobData {
                         bytes: body,
-                        mime_type: response.mime_type.clone(),
+                        mime_type: normalize_blob_type(&response.mime_type),
                     }),
                 )))),
                 Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
@@ -14209,15 +14317,26 @@ impl ScriptRuntime {
             .unwrap_or(Value::Undefined)
             .resolve();
         let mut external = None;
+        let mut held = None;
         let (url, request_input) = match input {
-            Value::Request(request) => (request.url.clone(), Some(request)),
+            Value::Request(request) => {
+                held.clone_from(&request.policy.held);
+                (request.url.clone(), Some(request))
+            }
             input => {
                 let reference = input.string_value();
                 let Some(base_url) = &self.base_url else {
                     return self.rejected_promise("fetch is unavailable without a document URL");
                 };
+                held = held_address(&reference);
                 match base_url.resolve(&reference) {
+                    _ if held.is_some() => (base_url.clone(), None),
                     Ok(url) => (url, None),
+                    // every origin of the open web resolves, so what does not is no address
+                    Err(_) if self.web_mode => {
+                        return self
+                            .rejected_promise(format!("Failed to parse URL from {reference}"));
+                    }
                     Err(_) => match crate::navigation::external_url(&reference) {
                         Ok(target) => {
                             external = Some(target);
@@ -14231,14 +14350,21 @@ impl ScriptRuntime {
                 }
             }
         };
-        let target = external.clone().unwrap_or_else(|| url.to_string());
+        let target = held
+            .clone()
+            .or_else(|| external.clone())
+            .unwrap_or_else(|| url.to_string());
         let check = self
             .content_security_policy()
             .url(destination, &target, Initiator::default());
         if !self.permits(check) {
             return self.rejected_promise("Failed to fetch");
         }
-        let options = match parse_fetch_options(arguments.get(1), request_input.as_ref()) {
+        let options = match parse_fetch_options(
+            arguments.get(1),
+            request_input.as_ref(),
+            self.base_url.as_ref(),
+        ) {
             Ok(options) => options,
             Err(error) => return self.rejected_promise(error.message),
         };
@@ -14258,6 +14384,9 @@ impl ScriptRuntime {
                 return self.rejected_promise(error.message);
             }
         }
+        if let Some(held) = held {
+            return self.fetch_held(held, &options.method, &options.policy.integrity);
+        }
         // a page opened from disk loads the files it refers to and reads none of them
         if url.is_local() && destination == Directive::Connect {
             return self.rejected_promise("Failed to fetch");
@@ -14269,7 +14398,7 @@ impl ScriptRuntime {
         }
         let request = match ResourceRequest::new(url.clone(), options.method, headers, options.body)
         {
-            Ok(request) => request.with_cache_mode(options.cache_mode),
+            Ok(request) => request.with_cache_mode(options.policy.cache.clone()),
             Err(error) => return self.rejected_promise(error.to_string()),
         };
         if let Some(target) = external {
@@ -14278,13 +14407,18 @@ impl ScriptRuntime {
         if self.resources.is_none() && self.resource_provider.is_none() {
             return self.rejected_promise("fetch is unavailable without a resource bundle");
         }
+        let mut web = self
+            .cors_page()
+            .filter(|_| destination == Directive::Connect)
+            .map(|page| cors::WebFetch::new(page, &options.policy, self.preflights.clone()));
         let resources = self.resources.clone().unwrap_or_default();
         let sent = crate::netlog::send();
         let resolved = resolve_runtime_response_with_redirects(
             &resources,
             self.resource_provider.as_deref(),
             &request,
-            options.redirect,
+            options.policy.redirect,
+            web.as_mut(),
         );
         crate::netlog::record(sent, &request, Some(kind), || match &resolved {
             Ok(Some(resolved)) => Ok(crate::netlog::Reply::response(
@@ -14310,8 +14444,27 @@ impl ScriptRuntime {
                     },
                 ))));
             }
+            // the page learns only that it failed, and the console says why
+            Err(error) if web.is_some() => {
+                self.report(error.message);
+                return self.rejected_promise("Failed to fetch");
+            }
             Err(error) => return self.rejected_promise(error.message),
         };
+        if !options.policy.integrity.is_empty()
+            && !cors::integrity_holds(&options.policy.integrity, response.response.body())
+        {
+            self.report(format!(
+                "Failed to find a valid digest in the 'integrity' attribute for resource '{}'. \
+                 The resource has been blocked.",
+                response.url
+            ));
+            return self.rejected_promise("Failed to fetch");
+        }
+        if let Some(web) = &web {
+            let manual = matches!(options.policy.redirect, FetchRedirectMode::Manual);
+            return self.fulfilled_promise(Value::Response(Rc::new(web.filter(response, manual))));
+        }
         let cross_origin = self.web_mode
             && self
                 .base_url
@@ -14327,6 +14480,36 @@ impl ScriptRuntime {
             ResponseMetadata {
                 redirected: response.redirected,
                 response_type: if cross_origin { "cors" } else { "basic" }.to_string(),
+            },
+        ))))
+    }
+
+    // answers a blob: or data: address from what the page already holds
+    fn fetch_held(&self, address: String, method: &str, integrity: &str) -> PromiseHandle {
+        let mut headers = BTreeMap::new();
+        let answer = if let Some((mime, bytes)) = self.object_url(&address) {
+            headers.insert("content-length".to_string(), bytes.len().to_string());
+            (method == "GET").then_some((mime, bytes))
+        } else {
+            crate::image::decode_data_url(&address)
+                .map(|(_, bytes)| (data_url_type(&address), bytes))
+        };
+        let Some((mime, bytes)) = answer
+            .filter(|(_, bytes)| integrity.is_empty() || cors::integrity_holds(integrity, bytes))
+        else {
+            return self.rejected_promise("Failed to fetch");
+        };
+        headers.insert("content-type".to_string(), mime.clone());
+        self.fulfilled_promise(Value::Response(Rc::new(response_data(
+            address,
+            200,
+            "OK".to_string(),
+            mime,
+            headers_handle(headers, false),
+            if method == "HEAD" { Vec::new() } else { bytes },
+            ResponseMetadata {
+                redirected: false,
+                response_type: "basic".to_string(),
             },
         ))))
     }
@@ -14582,8 +14765,7 @@ impl ScriptRuntime {
                     entry.request_method.clone(),
                     entry.request_headers.clone(),
                     Vec::new(),
-                    ResourceCacheMode::Default,
-                    FetchRedirectMode::Follow,
+                    cors::RequestPolicy::default(),
                     None,
                 )))
             })
@@ -14606,6 +14788,9 @@ impl ScriptRuntime {
             .ok_or_else(|| runtime_error("Cache request is required"))?
             .resolve();
         match value {
+            Value::Request(request) if request.policy.held.is_some() => {
+                Err(runtime_error("Request scheme is unsupported by a cache"))
+            }
             Value::Request(request) => Ok((
                 request.url.clone(),
                 request.method.clone(),
@@ -18861,12 +19046,38 @@ fn clone_request(request: &RequestHandle) -> Result<RequestHandle, ScriptError> 
         request.method.clone(),
         headers_ref.values.clone(),
         request_body_snapshot(&request.body)?,
-        request.cache_mode.clone(),
-        request.redirect,
+        request.policy.clone(),
         request.signal.clone(),
     );
     cloned.headers.borrow_mut().set_cookies = headers_ref.set_cookies.clone();
     Ok(cloned)
+}
+
+// a blob: or data: address without its fragment
+fn held_address(reference: &str) -> Option<String> {
+    let address = reference.trim().split('#').next().unwrap_or_default();
+    ["blob:", "data:"]
+        .iter()
+        .any(|scheme| {
+            address
+                .get(..5)
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        })
+        .then(|| address.to_string())
+}
+
+// the type a data: URL names, with its parameters
+fn data_url_type(address: &str) -> String {
+    let header = address[5..].split(',').next().unwrap_or_default();
+    let named = match header.len().checked_sub(7).and_then(|at| header.get(at..)) {
+        Some(end) if end.eq_ignore_ascii_case(";base64") => &header[..header.len() - 7],
+        _ => header,
+    };
+    match named {
+        "" => "text/plain;charset=US-ASCII".to_string(),
+        named if named.starts_with(';') => format!("text/plain{named}"),
+        named => named.to_string(),
+    }
 }
 
 fn request_handle(
@@ -18874,8 +19085,7 @@ fn request_handle(
     method: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
-    cache_mode: ResourceCacheMode,
-    redirect: FetchRedirectMode,
+    policy: cors::RequestPolicy,
     signal: Option<AbortSignalHandle>,
 ) -> RequestHandle {
     let body = response_body(body);
@@ -18889,8 +19099,7 @@ fn request_handle(
         headers: headers_handle(headers, true),
         body,
         stream,
-        cache_mode,
-        redirect,
+        policy,
         signal,
     })
 }
@@ -21096,45 +21305,6 @@ fn headers_parts_from_init(
     Ok((normalized, set_cookies))
 }
 
-fn parse_cache_mode(
-    value: Option<&Value>,
-    default: ResourceCacheMode,
-) -> Result<ResourceCacheMode, ScriptError> {
-    match value.map(Value::resolve) {
-        None | Some(Value::Undefined) => Ok(default),
-        Some(Value::String(mode)) => match &*mode {
-            "default" => Ok(ResourceCacheMode::Default),
-            "no-store" => Ok(ResourceCacheMode::NoStore),
-            "reload" => Ok(ResourceCacheMode::Reload),
-            "no-cache" => Ok(ResourceCacheMode::NoCache),
-            "force-cache" => Ok(ResourceCacheMode::ForceCache),
-            "only-if-cached" => Ok(ResourceCacheMode::OnlyIfCached),
-            _ => Err(runtime_error(format!(
-                "unsupported fetch cache mode {mode}"
-            ))),
-        },
-        Some(_) => Err(runtime_error("fetch cache mode must be a string")),
-    }
-}
-
-fn parse_redirect_mode(
-    value: Option<&Value>,
-    default: FetchRedirectMode,
-) -> Result<FetchRedirectMode, ScriptError> {
-    match value.map(Value::resolve) {
-        None | Some(Value::Undefined) => Ok(default),
-        Some(Value::String(mode)) => match &*mode {
-            "follow" => Ok(FetchRedirectMode::Follow),
-            "error" => Ok(FetchRedirectMode::Error),
-            "manual" => Ok(FetchRedirectMode::Manual),
-            _ => Err(runtime_error(format!(
-                "unsupported fetch redirect mode {mode}"
-            ))),
-        },
-        Some(_) => Err(runtime_error("fetch redirect mode must be a string")),
-    }
-}
-
 fn parse_signal(
     value: Option<&Value>,
     default: Option<AbortSignalHandle>,
@@ -21176,8 +21346,7 @@ struct FetchOptions {
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
     body_from_request: bool,
-    cache_mode: ResourceCacheMode,
-    redirect: FetchRedirectMode,
+    policy: cors::RequestPolicy,
     signal: Option<AbortSignalHandle>,
 }
 
@@ -21198,6 +21367,7 @@ enum FetchRedirectMode {
 fn parse_fetch_options(
     options: Option<&Value>,
     request_input: Option<&RequestHandle>,
+    base: Option<&AppUrl>,
 ) -> Result<FetchOptions, ScriptError> {
     let default_method = request_input
         .map(|request| request.method.clone())
@@ -21205,27 +21375,11 @@ fn parse_fetch_options(
     let default_headers = request_input
         .map(|request| request.headers.borrow().values.clone())
         .unwrap_or_default();
-    let default_cache = request_input
-        .map(|request| request.cache_mode.clone())
-        .unwrap_or(ResourceCacheMode::Default);
-    let default_redirect = request_input
-        .map(|request| request.redirect)
-        .unwrap_or(FetchRedirectMode::Follow);
+    let policy = request_input
+        .map(|request| request.policy.clone())
+        .unwrap_or_default();
     let default_signal = request_input.and_then(|request| request.signal.clone());
-    let Some(options) = options.map(Value::resolve) else {
-        return Ok(FetchOptions {
-            method: default_method,
-            headers: default_headers,
-            body: request_input
-                .map(|request| request_body_snapshot(&request.body))
-                .transpose()?
-                .unwrap_or_default(),
-            body_from_request: request_input.is_some(),
-            cache_mode: default_cache,
-            redirect: default_redirect,
-            signal: default_signal,
-        });
-    };
+    let options = options.map(Value::resolve).unwrap_or(Value::Undefined);
     if matches!(options, Value::Undefined | Value::Null) {
         return Ok(FetchOptions {
             method: default_method,
@@ -21235,15 +21389,13 @@ fn parse_fetch_options(
                 .transpose()?
                 .unwrap_or_default(),
             body_from_request: request_input.is_some(),
-            cache_mode: default_cache,
-            redirect: default_redirect,
+            policy,
             signal: default_signal,
         });
     }
     let Value::Object(options) = options else {
         return Err(runtime_error("fetch options must be an object"));
     };
-    // members this does not act on, such as mode, credentials and priority, are passed over
     let options = options.borrow();
     let method = match options.get("method").map(Value::resolve) {
         None | Some(Value::Undefined) => default_method,
@@ -21276,16 +21428,16 @@ fn parse_fetch_options(
             options.get("body").map(Value::resolve),
             None | Some(Value::Undefined)
         );
-    let cache_mode = parse_cache_mode(options.get("cache"), default_cache)?;
-    let redirect = parse_redirect_mode(options.get("redirect"), default_redirect)?;
+    let policy = policy.read(|name| options.get(name).cloned(), base)?;
+    cors::request_method(&method)?;
+    policy.settle(&method.to_ascii_uppercase(), &mut headers)?;
     let signal = parse_signal(options.get("signal"), default_signal)?;
     Ok(FetchOptions {
         method,
         headers,
         body,
         body_from_request,
-        cache_mode,
-        redirect,
+        policy,
         signal,
     })
 }
@@ -21307,6 +21459,7 @@ impl ScriptRuntime {
             resource_provider: _,
             base_url: _,
             web_mode: _,
+            preflights: _,
             global: _,
             intrinsics: _,
             active_realm: _,

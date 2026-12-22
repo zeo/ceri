@@ -1,0 +1,980 @@
+// what a page on the open web may send to and read from other origins with fetch and
+// XMLHttpRequest, as the fetch standard has it
+
+use super::*;
+use std::time::{Duration, Instant};
+
+const PREFLIGHT_SECONDS: u64 = 5;
+const MAX_PREFLIGHT_SECONDS: u64 = 7200;
+const MAX_PREFLIGHTS: usize = 256;
+
+const REFERRER_POLICIES: &[&str] = &[
+    "",
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "same-origin",
+    "origin",
+    "strict-origin",
+    "origin-when-cross-origin",
+    "strict-origin-when-cross-origin",
+    "unsafe-url",
+];
+
+// the members of a request that say how it may cross origins, and those only reported back
+#[derive(Clone)]
+pub(super) struct RequestPolicy {
+    // a blob: or data: address, which stands in for the request's url
+    pub(super) held: Option<String>,
+    pub(super) mode: &'static str,
+    pub(super) credentials: &'static str,
+    pub(super) referrer: String,
+    pub(super) referrer_policy: &'static str,
+    pub(super) integrity: String,
+    pub(super) keepalive: bool,
+    pub(super) cache: ResourceCacheMode,
+    pub(super) redirect: FetchRedirectMode,
+}
+
+impl Default for RequestPolicy {
+    fn default() -> Self {
+        Self {
+            held: None,
+            mode: "cors",
+            credentials: "same-origin",
+            referrer: "about:client".to_string(),
+            referrer_policy: "",
+            integrity: String::new(),
+            keepalive: false,
+            cache: ResourceCacheMode::Default,
+            redirect: FetchRedirectMode::Follow,
+        }
+    }
+}
+
+// an init member that names one of a fixed set of values
+fn enum_member(
+    value: Option<Value>,
+    member: &str,
+    kind: &str,
+    allowed: &[&'static str],
+) -> Result<Option<&'static str>, ScriptError> {
+    let value = match value.map(|value| value.resolve()) {
+        None | Some(Value::Undefined) => return Ok(None),
+        Some(value) => value.string_value(),
+    };
+    allowed
+        .iter()
+        .find(|name| **name == value)
+        .map(|name| Some(*name))
+        .ok_or_else(|| {
+            runtime_error(format!(
+                "Failed to read the '{member}' property from 'RequestInit': The provided value \
+                 '{value}' is not a valid enum value of type {kind}."
+            ))
+        })
+}
+
+impl RequestPolicy {
+    // lays an init object's members over what the request already had
+    pub(super) fn read(
+        mut self,
+        get: impl Fn(&str) -> Option<Value>,
+        base: Option<&AppUrl>,
+    ) -> Result<Self, ScriptError> {
+        let text = |name: &str| match get(name).map(|value| value.resolve()) {
+            None | Some(Value::Undefined) => None,
+            Some(value) => Some(value.string_value()),
+        };
+        if let Some(mode) = enum_member(
+            get("mode"),
+            "mode",
+            "RequestMode",
+            &["cors", "no-cors", "same-origin", "navigate"],
+        )? {
+            if mode == "navigate" {
+                return Err(runtime_error(
+                    "Cannot construct a Request with a RequestInit whose mode member is set as \
+                     'navigate'.",
+                ));
+            }
+            self.mode = mode;
+        }
+        if let Some(credentials) = enum_member(
+            get("credentials"),
+            "credentials",
+            "RequestCredentials",
+            &["omit", "same-origin", "include"],
+        )? {
+            self.credentials = credentials;
+        }
+        // an init object replaces what a copied request said about its referrer
+        self.referrer = "about:client".to_string();
+        self.referrer_policy = "";
+        if let Some(policy) = enum_member(
+            get("referrerPolicy"),
+            "referrerPolicy",
+            "ReferrerPolicy",
+            REFERRER_POLICIES,
+        )? {
+            self.referrer_policy = policy;
+        }
+        match enum_member(
+            get("cache"),
+            "cache",
+            "RequestCache",
+            &[
+                "default",
+                "no-store",
+                "reload",
+                "no-cache",
+                "force-cache",
+                "only-if-cached",
+            ],
+        )? {
+            None => {}
+            Some("no-store") => self.cache = ResourceCacheMode::NoStore,
+            Some("reload") => self.cache = ResourceCacheMode::Reload,
+            Some("no-cache") => self.cache = ResourceCacheMode::NoCache,
+            Some("force-cache") => self.cache = ResourceCacheMode::ForceCache,
+            Some("only-if-cached") => self.cache = ResourceCacheMode::OnlyIfCached,
+            Some(_) => self.cache = ResourceCacheMode::Default,
+        }
+        match enum_member(
+            get("redirect"),
+            "redirect",
+            "RequestRedirect",
+            &["follow", "error", "manual"],
+        )? {
+            None => {}
+            Some("error") => self.redirect = FetchRedirectMode::Error,
+            Some("manual") => self.redirect = FetchRedirectMode::Manual,
+            Some(_) => self.redirect = FetchRedirectMode::Follow,
+        }
+        enum_member(get("duplex"), "duplex", "RequestDuplex", &["half"])?;
+        enum_member(
+            get("priority"),
+            "priority",
+            "FetchPriority",
+            &["high", "low", "auto"],
+        )?;
+        if let Some(referrer) = text("referrer") {
+            self.referrer = match (referrer.as_str(), base) {
+                ("" | "about:client", _) | (_, None) => referrer,
+                (_, Some(base)) => match base.resolve(&referrer) {
+                    Ok(url) if url.origin() == base.origin() => url.to_string(),
+                    Ok(_) => "about:client".to_string(),
+                    Err(_) => {
+                        return Err(runtime_error(format!(
+                            "Referrer '{referrer}' is not a valid URL."
+                        )));
+                    }
+                },
+            };
+        }
+        if let Some(integrity) = text("integrity") {
+            self.integrity = integrity;
+        }
+        if let Some(keepalive) = get("keepalive").map(|value| value.resolve())
+            && !matches!(keepalive, Value::Undefined)
+        {
+            self.keepalive = keepalive.truthy();
+        }
+        Ok(self)
+    }
+
+    // the rules that hold between the members once all are known; a no-cors request keeps
+    // only the headers any page may send
+    pub(super) fn settle(
+        &self,
+        method: &str,
+        headers: &mut BTreeMap<String, String>,
+    ) -> Result<(), ScriptError> {
+        if self.cache == ResourceCacheMode::OnlyIfCached && self.mode != "same-origin" {
+            return Err(runtime_error(
+                "'only-if-cached' can be set only with 'same-origin' mode",
+            ));
+        }
+        if self.mode == "no-cors" {
+            if !is_simple_method(method) {
+                return Err(runtime_error(format!(
+                    "'{method}' is unsupported in no-cors mode."
+                )));
+            }
+            headers.retain(|name, value| name != "range" && is_simple_header(name, value));
+        }
+        Ok(())
+    }
+}
+
+// the method as a request reports it, refused when no page may use it
+pub(super) fn request_method(method: &str) -> Result<String, ScriptError> {
+    if method.is_empty() || !method.bytes().all(crate::navigation::is_http_token_byte) {
+        return Err(runtime_error(format!(
+            "'{method}' is not a valid HTTP method."
+        )));
+    }
+    let upper = method.to_ascii_uppercase();
+    Ok(match upper.as_str() {
+        "CONNECT" | "TRACE" | "TRACK" => {
+            return Err(runtime_error(format!(
+                "'{method}' HTTP method is unsupported."
+            )));
+        }
+        "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" => upper,
+        _ => method.to_string(),
+    })
+}
+
+fn is_simple_method(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD" | "POST")
+}
+
+fn is_simple_header(name: &str, value: &str) -> bool {
+    let plain = |value: &str| {
+        !value.bytes().any(|byte| {
+            (byte < 0x20 && byte != b'\t') || byte == 0x7f || b"\"():<>?@[\\]{}".contains(&byte)
+        })
+    };
+    value.len() <= 128
+        && match name {
+            "accept" => plain(value),
+            "accept-language" | "content-language" => value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b" *,-.;=".contains(&byte)),
+            "content-type" => {
+                let essence = value.split(';').next().unwrap_or_default().trim();
+                plain(value)
+                    && [
+                        "application/x-www-form-urlencoded",
+                        "multipart/form-data",
+                        "text/plain",
+                    ]
+                    .iter()
+                    .any(|simple| essence.eq_ignore_ascii_case(simple))
+            }
+            "range" => value
+                .strip_prefix("bytes=")
+                .and_then(|range| range.split_once('-'))
+                .is_some_and(|(start, end)| {
+                    !start.is_empty()
+                        && start.bytes().chain(end.bytes()).all(|b| b.is_ascii_digit())
+                }),
+            _ => false,
+        }
+}
+
+// the names a preflight has to ask about, sorted as the map holds them
+fn unsafe_headers(headers: &BTreeMap<String, String>) -> Vec<&str> {
+    headers
+        .iter()
+        .filter(|(name, value)| *name != "origin" && !is_simple_header(name, value))
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+// headers the browser alone sets
+fn is_forbidden_header(name: &str) -> bool {
+    matches!(
+        name,
+        "accept-charset"
+            | "accept-encoding"
+            | "access-control-request-headers"
+            | "access-control-request-method"
+            | "connection"
+            | "content-length"
+            | "cookie"
+            | "cookie2"
+            | "date"
+            | "dnt"
+            | "expect"
+            | "host"
+            | "keep-alive"
+            | "origin"
+            | "referer"
+            | "set-cookie"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "via"
+    ) || name.starts_with("proxy-")
+        || name.starts_with("sec-")
+}
+
+fn header<'a>(headers: &'a BTreeMap<String, String>, wanted: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+        .map(|(_, value)| value.trim())
+}
+
+fn lists(value: Option<&str>, matches: impl Fn(&str) -> bool) -> bool {
+    value.is_some_and(|value| value.split(',').any(|item| matches(item.trim())))
+}
+
+// why a response's headers keep this origin from reading it; with credentials the server must
+// name the origin and allow credentials
+pub(super) fn refusal(
+    headers: &BTreeMap<String, String>,
+    origin: &str,
+    credentials: bool,
+) -> Option<String> {
+    let Some(allowed) = header(headers, "access-control-allow-origin") else {
+        return Some(
+            "No 'Access-Control-Allow-Origin' header is present on the requested resource."
+                .to_string(),
+        );
+    };
+    if allowed == "*" && !credentials {
+        return None;
+    }
+    if allowed == "*" {
+        return Some(
+            "The value of the 'Access-Control-Allow-Origin' header in the response must not be \
+             the wildcard '*' when the request's credentials mode is 'include'."
+                .to_string(),
+        );
+    }
+    if allowed != origin {
+        return Some(format!(
+            "The 'Access-Control-Allow-Origin' header has a value '{allowed}' that is not equal \
+             to the supplied origin."
+        ));
+    }
+    (credentials && header(headers, "access-control-allow-credentials") != Some("true")).then(
+        || {
+            "The value of the 'Access-Control-Allow-Credentials' header in the response must be \
+             'true' when the request's credentials mode is 'include'."
+                .to_string()
+        },
+    )
+}
+
+// the hashes integrity metadata lists, of which only the strongest kind counts
+pub(super) fn integrity_holds(metadata: &str, bytes: &[u8]) -> bool {
+    let hashes: Vec<(usize, &str)> = metadata
+        .split_ascii_whitespace()
+        .filter_map(|item| {
+            let (kind, digest) = item.split_once('-')?;
+            let length = match kind.to_ascii_lowercase().as_str() {
+                "sha256" => 32,
+                "sha384" => 48,
+                "sha512" => 64,
+                _ => return None,
+            };
+            Some((length, digest.split('?').next().unwrap_or_default()))
+        })
+        .collect();
+    let Some(strongest) = hashes.iter().map(|(length, _)| *length).max() else {
+        return true;
+    };
+    let digest = crate::csp::digest(bytes, strongest);
+    hashes.iter().any(|(length, expected)| {
+        *length == strongest && crate::csp::normalize_base64(expected) == digest
+    })
+}
+
+pub(super) type Preflights = Rc<RefCell<HashMap<String, Instant>>>;
+
+// one fetch from a page on the open web, followed over its redirects
+pub(super) struct WebFetch {
+    page: String,
+    // what the origin header says, which turns to null once a redirect crosses two origins
+    origin: String,
+    mode: &'static str,
+    credentials: &'static str,
+    crossed: bool,
+    preflights: Preflights,
+}
+
+impl WebFetch {
+    pub(super) fn new(page: String, policy: &RequestPolicy, preflights: Preflights) -> Self {
+        Self {
+            origin: page.clone(),
+            page,
+            mode: policy.mode,
+            credentials: policy.credentials,
+            crossed: false,
+            preflights,
+        }
+    }
+
+    fn blocked(&self, url: &AppUrl, reason: &str) -> ScriptError {
+        runtime_error(format!(
+            "Access to '{url}' from origin '{}' has been blocked by CORS policy: {reason}",
+            self.page
+        ))
+    }
+
+    fn with_credentials(&self) -> bool {
+        self.credentials == "include"
+    }
+
+    // readies one hop: what it may carry, and the preflight that asks for the rest
+    pub(super) fn prepare(
+        &mut self,
+        request: ResourceRequest,
+        provider: Option<&dyn ResourceProvider>,
+    ) -> Result<ResourceRequest, ScriptError> {
+        let url = request.url().clone();
+        self.crossed |= url.origin() != self.page;
+        if self.crossed && self.mode == "same-origin" {
+            return Err(runtime_error(format!(
+                "Fetch API cannot load {url}. Request mode is \"same-origin\" but the URL's \
+                 origin is not same as the request origin {}.",
+                self.page
+            )));
+        }
+        let mut headers = request.headers().clone();
+        headers.retain(|name, _| !is_forbidden_header(name));
+        if self.crossed && self.mode == "cors" {
+            self.preflight(&request, &headers, provider)?;
+        }
+        if (self.crossed && self.mode == "cors") || !matches!(request.method(), "GET" | "HEAD") {
+            headers.insert("origin".to_string(), self.origin.clone());
+        }
+        let credentials = match self.credentials {
+            "include" => true,
+            "omit" => false,
+            _ => !self.crossed,
+        };
+        ResourceRequest::new(url, request.method(), headers, request.body().to_vec())
+            .map(|sent| {
+                sent.with_cache_mode(request.cache_mode().clone())
+                    .with_credentials(credentials)
+            })
+            .map_err(|error| runtime_error(error.to_string()))
+    }
+
+    fn preflight(
+        &self,
+        request: &ResourceRequest,
+        headers: &BTreeMap<String, String>,
+        provider: Option<&dyn ResourceProvider>,
+    ) -> Result<(), ScriptError> {
+        let names = unsafe_headers(headers);
+        let method = request.method();
+        if names.is_empty() && is_simple_method(method) {
+            return Ok(());
+        }
+        let url = request.url();
+        let key = format!(
+            "{} {method} {url} {} {}",
+            self.origin,
+            self.with_credentials(),
+            names.join(",")
+        );
+        let now = Instant::now();
+        if self
+            .preflights
+            .borrow()
+            .get(&key)
+            .is_some_and(|end| *end > now)
+        {
+            return Ok(());
+        }
+        let mut asked = BTreeMap::from([
+            ("accept".to_string(), "*/*".to_string()),
+            ("origin".to_string(), self.origin.clone()),
+            (
+                "access-control-request-method".to_string(),
+                method.to_string(),
+            ),
+        ]);
+        if !names.is_empty() {
+            asked.insert(
+                "access-control-request-headers".to_string(),
+                names.join(","),
+            );
+        }
+        let asked = ResourceRequest::new(url.clone(), "OPTIONS", asked, Vec::new())
+            .map_err(|error| runtime_error(error.to_string()))?
+            .with_credentials(false);
+        let sent = crate::netlog::send();
+        let answer = provider
+            .map(|provider| provider.provide_response(&asked))
+            .transpose()
+            .map(Option::flatten);
+        crate::netlog::record(sent, &asked, Some("Preflight"), || match &answer {
+            Ok(Some(answer)) => Ok(crate::netlog::Reply::response(url, answer)),
+            Ok(None) => Ok(crate::netlog::Reply::status(url, 404)),
+            Err(error) => Err(error.to_string()),
+        });
+        let refused = |reason: &str| {
+            self.blocked(
+                url,
+                &format!(
+                    "Response to preflight request doesn't pass access control check: {reason}"
+                ),
+            )
+        };
+        let answer = answer
+            .map_err(|error| runtime_error(error.to_string()))?
+            .ok_or_else(|| refused("the host does not serve it."))?;
+        let answered = answer.headers();
+        if let Some(reason) = refusal(answered, &self.origin, self.with_credentials()) {
+            return Err(refused(&reason));
+        }
+        if !(200..300).contains(&answer.status()) {
+            return Err(refused("It does not have HTTP ok status."));
+        }
+        let wild = |item: &str| item == "*" && !self.with_credentials();
+        if !is_simple_method(method)
+            && !lists(header(answered, "access-control-allow-methods"), |item| {
+                wild(item) || item == method
+            })
+        {
+            return Err(self.blocked(
+                url,
+                &format!(
+                    "Method {method} is not allowed by Access-Control-Allow-Methods in preflight \
+                     response."
+                ),
+            ));
+        }
+        let allowed = header(answered, "access-control-allow-headers");
+        for name in names {
+            // the wildcard leaves out the header that carries a login
+            if !lists(allowed, |item| {
+                (wild(item) && name != "authorization") || item.eq_ignore_ascii_case(name)
+            }) {
+                return Err(self.blocked(
+                    url,
+                    &format!(
+                        "Request header field {name} is not allowed by \
+                         Access-Control-Allow-Headers in preflight response."
+                    ),
+                ));
+            }
+        }
+        let seconds = header(answered, "access-control-max-age")
+            .and_then(|age| age.parse::<u64>().ok())
+            .unwrap_or(PREFLIGHT_SECONDS)
+            .min(MAX_PREFLIGHT_SECONDS);
+        let mut preflights = self.preflights.borrow_mut();
+        if preflights.len() >= MAX_PREFLIGHTS {
+            preflights.retain(|_, end| *end > now);
+        }
+        if preflights.len() < MAX_PREFLIGHTS {
+            preflights.insert(key, now + Duration::from_secs(seconds));
+        }
+        Ok(())
+    }
+
+    // whether the answer to a hop, a redirect included, may be used at all
+    pub(super) fn check(
+        &self,
+        url: &AppUrl,
+        response: Option<&ResourceResponse>,
+    ) -> Result<(), ScriptError> {
+        if !self.crossed {
+            return Ok(());
+        }
+        let Some(response) = response else {
+            return Err(runtime_error(format!("nothing answers at {url}")));
+        };
+        if self.mode == "cors"
+            && let Some(reason) = refusal(response.headers(), &self.origin, self.with_credentials())
+        {
+            return Err(self.blocked(url, &reason));
+        }
+        Ok(())
+    }
+
+    // a login meant for one origin does not follow a redirect to another
+    pub(super) fn redirect(
+        &mut self,
+        from: &AppUrl,
+        request: ResourceRequest,
+    ) -> Result<ResourceRequest, ScriptError> {
+        if from.origin() == request.url().origin() {
+            return Ok(request);
+        }
+        if from.origin() != self.page {
+            self.origin = "null".to_string();
+        }
+        let mut headers = request.headers().clone();
+        headers.remove("authorization");
+        ResourceRequest::new(
+            request.url().clone(),
+            request.method(),
+            headers,
+            request.body().to_vec(),
+        )
+        .map(|next| next.with_cache_mode(request.cache_mode().clone()))
+        .map_err(|error| runtime_error(error.to_string()))
+    }
+
+    // what the page sees of the final response
+    pub(super) fn filter(&self, resolved: ResolvedRuntimeResponse, manual: bool) -> ResponseData {
+        let response = &resolved.response;
+        let redirect = manual && crate::navigation::is_http_redirect(response.status());
+        let opaque = redirect || (self.crossed && self.mode == "no-cors");
+        if opaque {
+            return response_data(
+                match redirect {
+                    true => resolved.url.to_string(),
+                    false => String::new(),
+                },
+                0,
+                String::new(),
+                String::new(),
+                headers_handle(BTreeMap::new(), false),
+                Vec::new(),
+                ResponseMetadata {
+                    redirected: false,
+                    response_type: match redirect {
+                        true => "opaqueredirect",
+                        false => "opaque",
+                    }
+                    .to_string(),
+                },
+            );
+        }
+        let exposed = header(response.headers(), "access-control-expose-headers");
+        let mut headers = response.headers().clone();
+        headers.retain(|name, _| {
+            let name = name.to_ascii_lowercase();
+            !matches!(name.as_str(), "set-cookie" | "set-cookie2")
+                && (!self.crossed
+                    || matches!(
+                        name.as_str(),
+                        "cache-control"
+                            | "content-language"
+                            | "content-length"
+                            | "content-type"
+                            | "expires"
+                            | "last-modified"
+                            | "pragma"
+                    )
+                    || lists(exposed, |item| {
+                        (item == "*" && !self.with_credentials())
+                            || item.eq_ignore_ascii_case(&name)
+                    }))
+        });
+        response_data(
+            resolved.url.to_string(),
+            response.status(),
+            String::new(),
+            response.mime_type().to_string(),
+            headers_handle(headers, false),
+            response.body().to_vec(),
+            ResponseMetadata {
+                redirected: resolved.redirected,
+                response_type: if self.crossed { "cors" } else { "basic" }.to_string(),
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Origins(Rc<RefCell<Vec<ResourceRequest>>>);
+
+    impl ResourceProvider for Origins {
+        fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            self.0.borrow_mut().push(request.clone());
+            let mut headers = BTreeMap::from([
+                ("Content-Type".to_string(), "text/plain".to_string()),
+                ("X-Seen".to_string(), "1".to_string()),
+                ("X-Kept".to_string(), "2".to_string()),
+                ("Set-Cookie".to_string(), "a=b".to_string()),
+            ]);
+            let mut allow = |origin: &str| {
+                headers.insert(
+                    "Access-Control-Allow-Origin".to_string(),
+                    origin.to_string(),
+                );
+            };
+            let mut status = 200;
+            match request.url().path() {
+                "/open" => allow("*"),
+                "/named" => allow("https://page.example"),
+                "/login" => {
+                    allow("https://page.example");
+                    headers.insert(
+                        "Access-Control-Allow-Credentials".to_string(),
+                        "true".to_string(),
+                    );
+                }
+                "/asks" => {
+                    allow("*");
+                    for (name, value) in [
+                        ("Access-Control-Allow-Methods", "PUT"),
+                        ("Access-Control-Allow-Headers", "x-a"),
+                        ("Access-Control-Expose-Headers", "x-seen"),
+                    ] {
+                        headers.insert(name.to_string(), value.to_string());
+                    }
+                }
+                "/away" => {
+                    status = 302;
+                    headers.insert(
+                        "Location".to_string(),
+                        "https://other.example/secret".to_string(),
+                    );
+                }
+                "/moved.js" => {
+                    status = 302;
+                    headers.insert(
+                        "Location".to_string(),
+                        "https://other.example/w.js".to_string(),
+                    );
+                }
+                "/hop" => {
+                    status = 302;
+                    allow("*");
+                    headers.insert(
+                        "Location".to_string(),
+                        "https://third.example/open".to_string(),
+                    );
+                }
+                _ => {}
+            }
+            ResourceResponse::new(status, "text/plain", headers, b"body".to_vec()).map(Some)
+        }
+    }
+
+    fn page() -> (ScriptRuntime, Rc<RefCell<Vec<ResourceRequest>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ScriptRuntime::with_context(
+            Rc::new(RefCell::new(Document::parse("<p>x</p>").expect("document"))),
+            Some(ResourceBundle::default()),
+            Some(Rc::new(Origins(sent.clone()))),
+            Some(AppUrl::parse_web("https://page.example/").expect("page url")),
+            None,
+            None,
+            None,
+        );
+        runtime.set_web_mode(true);
+        runtime
+            .execute(
+                r#"
+                const show = (name, asked) => asked.then(
+                    (r) => r.text().then((body) => console.log(
+                        name, r.type, r.status, body, r.headers.get("x-seen"), r.headers.get("x-kept"), r.headers.get("set-cookie"))),
+                    (e) => console.log(name, e.name, e.message));
+                "#,
+            )
+            .expect("helpers");
+        (runtime, sent)
+    }
+
+    fn shown(source: &str) -> (Vec<String>, Vec<ResourceRequest>) {
+        let (mut runtime, sent) = page();
+        runtime.execute(source).expect("script");
+        for _ in 0..4 {
+            runtime.advance_time(20).expect("time");
+        }
+        let mut lines: Vec<_> = runtime
+            .logs()
+            .iter()
+            .filter(|line| !line.contains("CORS policy") && !line.contains("Fetch API"))
+            .cloned()
+            .collect();
+        // a refusal settles a tick before a body does, so order says nothing
+        lines.sort_unstable();
+        let sent = sent.borrow().clone();
+        (lines, sent)
+    }
+
+    #[test]
+    fn a_page_reads_another_origin_only_with_its_leave() {
+        let (lines, _) = shown(
+            r#"
+            const other = "https://other.example";
+            show("own", fetch("/secret"));
+            show("secret", fetch(other + "/secret"));
+            show("open", fetch(other + "/open"));
+            show("named", fetch(other + "/named"));
+            show("wildlogin", fetch(other + "/open", { credentials: "include" }));
+            show("halflogin", fetch(other + "/named", { credentials: "include" }));
+            show("login", fetch(other + "/login", { credentials: "include" }));
+            show("nocors", fetch(other + "/secret", { mode: "no-cors" }));
+            show("same", fetch(other + "/open", { mode: "same-origin" }));
+            show("away", fetch("/away"));
+            "#,
+        );
+        assert_eq!(
+            lines,
+            [
+                "away TypeError Failed to fetch",
+                "halflogin TypeError Failed to fetch",
+                "login cors 200 body null null null",
+                "named cors 200 body null null null",
+                "nocors opaque 0  null null null",
+                "open cors 200 body null null null",
+                "own basic 200 body 1 2 null",
+                "same TypeError Failed to fetch",
+                "secret TypeError Failed to fetch",
+                "wildlogin TypeError Failed to fetch",
+            ]
+            .map(String::from)
+        );
+    }
+
+    #[test]
+    fn unusual_requests_ask_first_and_are_not_sent_when_refused() {
+        let (lines, sent) = shown(
+            r#"
+            const other = "https://other.example";
+            show("put", fetch(other + "/asks", { method: "PUT", headers: { "X-A": "1" } }));
+            show("delete", fetch(other + "/asks", { method: "DELETE" }));
+            show("header", fetch(other + "/asks", { headers: { "X-B": "1" } }));
+            show("json", fetch(other + "/open", { method: "POST", body: "{}", headers: { "Content-Type": "application/json" } }));
+            "#,
+        );
+        assert_eq!(
+            lines,
+            [
+                "delete TypeError Failed to fetch",
+                "header TypeError Failed to fetch",
+                "json TypeError Failed to fetch",
+                "put cors 200 body 1 null null",
+            ]
+            .map(String::from)
+        );
+        assert_eq!(
+            sent.iter().map(|r| r.method()).collect::<Vec<_>>(),
+            ["OPTIONS", "PUT", "OPTIONS", "OPTIONS", "OPTIONS"]
+        );
+        assert!(!sent[0].sends_credentials());
+        assert_eq!(
+            sent[0]
+                .headers()
+                .get("access-control-request-headers")
+                .map(String::as_str),
+            Some("x-a")
+        );
+    }
+
+    #[test]
+    fn each_hop_says_whose_request_it_is_and_whether_it_carries_logins() {
+        let (_, sent) = shown(
+            r#"
+            const other = "https://other.example";
+            fetch("/a", { headers: { Origin: "https://forged.example", Cookie: "x=y" } });
+            fetch("/b", { credentials: "omit" });
+            fetch(other + "/open");
+            fetch(other + "/login", { credentials: "include" });
+            fetch(other + "/hop").catch(() => {});
+            const xhr = new XMLHttpRequest();
+            xhr.withCredentials = true;
+            xhr.open("GET", other + "/login");
+            xhr.send();
+            "#,
+        );
+        let seen: Vec<_> = sent
+            .iter()
+            .map(|request| {
+                assert!(!request.headers().contains_key("cookie"));
+                (
+                    request.url().to_string(),
+                    request.headers().get("origin").cloned().unwrap_or_default(),
+                    request.sends_credentials(),
+                )
+            })
+            .collect();
+        let page = "https://page.example";
+        let expected = [
+            ("https://page.example/a", "", true),
+            ("https://page.example/b", "", false),
+            ("https://other.example/open", page, false),
+            ("https://other.example/login", page, true),
+            ("https://other.example/hop", page, false),
+            ("https://third.example/open", "null", false),
+            ("https://other.example/login", page, true),
+        ]
+        .map(|(url, origin, credentials)| (url.to_string(), origin.to_string(), credentials));
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn integrity_and_foreign_workers_and_modules_are_refused() {
+        let (lines, _) = shown(
+            r#"
+            const digest = "sha256-Iw2DWNyOiJC0xY3utikS7i8gNXrpKlzIYbmOaP4xrLU=";
+            show("whole", fetch("/x", { integrity: digest }));
+            show("changed", fetch("/x", { integrity: digest.replace("Iw2", "Iw3") }));
+            try { new Worker("https://other.example/w.js"); console.log("worker ran"); }
+            catch (e) { console.log("worker", e.message.includes("cannot be accessed")); }
+            try { new Worker("/moved.js", { credentials: "omit" }); console.log("moved ran"); }
+            catch (e) { console.log("moved", e.message.includes("same-origin")); }
+            const blob = URL.createObjectURL(new Blob(["b"], { type: "text/plain" }));
+            const gone = URL.createObjectURL(new Blob(["g"]));
+            URL.revokeObjectURL(gone);
+            show("gone", fetch(gone));
+            show("posted", fetch(blob, { method: "POST", body: "p" }));
+            show("blob", fetch(blob));
+            show("data", fetch(new Request("data:text/plain;charset=x,d#f")));
+            fetch("data:;charset=x;base64,ZA==").then((r) => console.log("type", r.headers.get("content-type"), r.url));
+            console.log("made at " + new URL(blob).origin);
+            fetch("data:Text/HTML,h").then((r) => r.blob()).then((b) => console.log("kind", b.type));
+            import("https://other.example/data.json", { with: { type: "json" } })
+                .then(() => console.log("module ran"), () => console.log("module refused"));
+            "#,
+        );
+        let lines: Vec<_> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| !line.contains("integrity"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "blob basic 200 b null null null",
+                "changed TypeError Failed to fetch",
+                "data basic 200 d null null null",
+                "gone TypeError Failed to fetch",
+                "kind text/html",
+                "made at https://page.example",
+                "module refused",
+                "moved true",
+                "posted TypeError Failed to fetch",
+                "type text/plain;charset=x data:;charset=x;base64,ZA==",
+                "whole basic 200 body 1 2 null",
+                "worker true",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_request_reports_its_policy_and_refuses_what_no_page_may_ask() {
+        let (lines, _) = shown(
+            r#"
+            const show2 = (r) => console.log(r.method, r.mode, r.credentials, r.referrer, r.redirect, r.cache, r.keepalive, r.duplex);
+            show2(new Request("/a"));
+            show2(new Request(new Request("/a", { mode: "no-cors", credentials: "omit", cache: "reload" })));
+            show2(new Request("/a", { method: "patch", referrer: "/r", keepalive: 1 }));
+            for (const init of [{ mode: "navigate" }, { mode: "bad" }, { method: "TRACE" },
+                { method: "PUT", mode: "no-cors" }, { cache: "only-if-cached" }, { body: "x" }]) {
+                try { new Request("/a", init); console.log("made"); } catch (e) { console.log(e.message.slice(30)); }
+            }
+            "#,
+        );
+        assert_eq!(
+            lines,
+            [
+                " 'PUT' is unsupported in no-cors mode.",
+                " 'TRACE' HTTP method is unsupported.",
+                " 'only-if-cached' can be set only with 'same-origin' mode",
+                " Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.",
+                " Failed to read the 'mode' property from 'RequestInit': The provided value 'bad' is not a valid enum value of type RequestMode.",
+                " Request with GET/HEAD method cannot have body.",
+                "GET cors same-origin about:client follow default false half",
+                "GET no-cors omit about:client follow reload false half",
+                "patch cors same-origin https://page.example/r follow default true half",
+            ]
+            .map(String::from)
+        );
+    }
+}
