@@ -1169,6 +1169,10 @@ setTimeout(function later() {
 
     #[test]
     fn a_session_attached_after_the_scripts_ran_still_places_an_exception() {
+        // origins are only kept while the protocol is served, which another test may have begun
+        if !crate::devtools_serving() {
+            let _ = crate::serve_devtools(0);
+        }
         let mut resources = ResourceBundle::default();
         resources
             .insert(
