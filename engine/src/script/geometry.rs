@@ -4097,7 +4097,7 @@ impl ScriptRuntime {
                     let mut prototype = prototype.borrow_mut();
                     prototype.define(
                         "addListener".to_string(),
-                        Property::hidden(self.native_function(
+                        Property::data(self.native_function(
                             Native::Window(WindowMethod::MediaAddListener),
                             "addListener",
                             1,
@@ -4105,7 +4105,7 @@ impl ScriptRuntime {
                     );
                     prototype.define(
                         "removeListener".to_string(),
-                        Property::hidden(self.native_function(
+                        Property::data(self.native_function(
                             Native::Window(WindowMethod::MediaRemoveListener),
                             "removeListener",
                             1,

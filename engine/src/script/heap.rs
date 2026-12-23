@@ -2703,6 +2703,48 @@ mod tests {
     }
 
     #[test]
+    fn lists_windows_and_locations_list_what_they_hold() {
+        let document = Document::parse("<p id=a></p><p></p>").expect("document");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .execute(
+                r##"
+            const list = document.querySelectorAll("p");
+            const own = (object, key) => Object.getOwnPropertyDescriptor(object, key);
+            console.log(Object.keys(list).join(), list.hasOwnProperty(1), list.hasOwnProperty(2), JSON.stringify(Object.keys(document.getElementsByTagName("p"))));
+            const named = own(document.getElementsByTagName("p"), "a");
+            console.log(named.value.id, named.enumerable, own(document.getElementsByTagName("p"), "item"));
+            var mine = 1;
+            const keys = Object.keys(window);
+            console.log(["name", "onload", "onmessage", "innerWidth", "alert", "mine"].map((key) => keys.filter((other) => other === key).length).join());
+            console.log(Object.keys(location).length, own(location, "href").get.call(location) === location.href, JSON.parse(JSON.stringify(location)).href === location.href);
+            const error = new DOMException("no", "AbortError");
+            const read = (name) => own(DOMException.prototype, name).get.call(error);
+            console.log(read("name"), read("message"), read("code"), String(error));
+            class Mine extends DOMException {}
+            const own_error = new Mine("yes", "DataError");
+            console.log(own_error.name, own_error.message, own_error.code, own_error instanceof Mine, own_error instanceof DOMException, new Mine("", "AbortError").code);
+            document.body.className = "x y";
+            console.log(own(DOMTokenList.prototype, "value").get.call(document.body.classList), String(document.body.classList), "clipboard" in Navigator.prototype, own(History.prototype, "length").get.call(history));
+        "##,
+            )
+            .expect("script");
+        let output = runtime.logs();
+        assert_eq!(
+            output,
+            [
+                "0,1 true false [\"0\",\"1\"]",
+                "a false undefined",
+                "1,1,1,1,1,1",
+                "13 true true",
+                "AbortError no 20 AbortError: no",
+                "DataError yes 0 true true 20",
+                "x y x y true 0",
+            ]
+        );
+    }
+
+    #[test]
     fn web_interfaces_list_their_members_and_language_ones_do_not() {
         let document = Document::parse("<body></body>").expect("document");
         let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));

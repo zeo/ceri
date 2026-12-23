@@ -446,6 +446,15 @@ const NAVIGATOR_GETTERS: &[&str] = &[
     "pdfViewerEnabled",
     "maxTouchPoints",
     "hardwareConcurrency",
+    "clipboard",
+    #[cfg(feature = "webgpu")]
+    "gpu",
+    "locks",
+    "mediaDevices",
+    "permissions",
+    "serviceWorker",
+    "storage",
+    "userActivation",
 ];
 
 // properties pages reach through a descriptor of the prototype of the interface they are on
@@ -504,6 +513,11 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("Attr", &["name", "value", "ownerElement"]),
+    ("NodeList", &["length"]),
+    ("NamedNodeMap", &["length"]),
+    ("DOMTokenList", &["length", "value"]),
+    ("DOMException", &["code", "name", "message"]),
+    ("History", &["length", "scrollRestoration", "state"]),
     ("Blob", &["size", "type"]),
     ("File", &["name", "lastModified", "webkitRelativePath"]),
     ("AbortController", &["signal"]),
@@ -759,6 +773,98 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
         ],
     ),
     ("Navigator", &[("sendBeacon", 1)]),
+    ("DOMTokenList", &[("toString", 0)]),
+];
+
+// a location's own members, which no page can take away from it
+const LOCATION_MEMBERS: &[&str] = &[
+    "href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash",
+    "assign", "reload", "replace", "toString",
+];
+
+// what a window answers without storing it, bar its event handlers
+const WINDOW_MEMBERS: &[&str] = &[
+    "window",
+    "self",
+    "document",
+    "name",
+    "location",
+    "customElements",
+    "history",
+    "navigation",
+    "status",
+    "closed",
+    "frames",
+    "length",
+    "top",
+    "opener",
+    "parent",
+    "frameElement",
+    "navigator",
+    "origin",
+    "screen",
+    "innerWidth",
+    "innerHeight",
+    "scrollX",
+    "pageXOffset",
+    "scrollY",
+    "pageYOffset",
+    "visualViewport",
+    "screenX",
+    "screenY",
+    "outerWidth",
+    "outerHeight",
+    "devicePixelRatio",
+    "event",
+    "clientInformation",
+    "screenLeft",
+    "screenTop",
+    "isSecureContext",
+    "crossOriginIsolated",
+    "originAgentCluster",
+    "performance",
+    "crypto",
+    "indexedDB",
+    "caches",
+    "alert",
+    "atob",
+    "blur",
+    "btoa",
+    "cancelAnimationFrame",
+    "cancelIdleCallback",
+    "captureEvents",
+    "clearInterval",
+    "clearTimeout",
+    "close",
+    "confirm",
+    "createImageBitmap",
+    "fetch",
+    "focus",
+    "getComputedStyle",
+    "getSelection",
+    "matchMedia",
+    "moveBy",
+    "moveTo",
+    "open",
+    "postMessage",
+    "print",
+    "prompt",
+    "queueMicrotask",
+    "releaseEvents",
+    "requestAnimationFrame",
+    "requestIdleCallback",
+    "scheduler",
+    "resizeBy",
+    "resizeTo",
+    "scroll",
+    "scrollBy",
+    "scrollTo",
+    "setInterval",
+    "setTimeout",
+    "stop",
+    "structuredClone",
+    "webkitCancelAnimationFrame",
+    "webkitRequestAnimationFrame",
 ];
 
 // interfaces whose objects the engine hands out, so instanceof and their toString tags answer
@@ -1776,6 +1882,7 @@ fn init_errors_and_primitives(
     build.method(&css, "registerProperty", Native::CssRegisterProperty, 1);
     let typed_om = super::typed_om::create(build, object_prototype, &css, globals);
     let highlights = super::highlights::create(build, object_prototype, &css, globals);
+    css.borrow_mut().expose_members(&[]);
     let webgl = super::webgl::create(build, object_prototype, globals);
     globals.push(("CSS", Value::Object(css)));
     globals.push((
@@ -2774,6 +2881,7 @@ fn init_intl_and_hosts(
     build: &Builder,
     object_prototype: &ObjectHandle,
     iterator_prototype: &ObjectHandle,
+    dom_exception_prototype: &ObjectHandle,
     globals: &mut Vec<(&'static str, Value)>,
 ) -> Box<IntlHostIntrinsics> {
     use super::intl::IntlMethod as I;
@@ -3040,6 +3148,7 @@ fn init_intl_and_hosts(
     form_data
         .borrow_mut()
         .define("@@iterator".to_string(), Property::hidden(entries));
+    hosts.insert("DOMException", dom_exception_prototype.clone());
     for (interface, names) in HOST_GETTERS {
         for name in *names {
             build.getter(
@@ -3351,6 +3460,7 @@ fn create_intrinsics_inner(
         &build,
         &object_prototype,
         &iter_arr.iterator_prototype,
+        &prim.dom_exception_prototype,
         &mut globals,
     );
     let dom_web = init_dom_web_apis(
@@ -4136,6 +4246,53 @@ impl ScriptRuntime {
                 .into_iter()
                 .find(|(item_key, _)| item_key == key)
                 .map(|(_, item)| Property::data(Value::String(item.into()))),
+            Value::NodeList(list) => {
+                let indexed = match array_index(key) {
+                    Some(index) => self
+                        .list_nodes(list)
+                        .get(index as usize)
+                        .cloned()
+                        .map(Value::Element),
+                    None => None,
+                };
+                let enumerable = indexed.is_some();
+                indexed
+                    .or_else(|| {
+                        (list.is_collection() && !self.inherits(value, key))
+                            .then(|| self.named_item(list, key))
+                            .flatten()
+                    })
+                    .map(|item| Property {
+                        enumerable,
+                        writable: false,
+                        ..Property::data(item)
+                    })
+            }
+            Value::Location(_)
+                if self.worker_scope.is_none() && LOCATION_MEMBERS.contains(&key) =>
+            {
+                let member = self.get_property(value, key)?;
+                let slot = if is_callable(&member) {
+                    Slot::Data(member)
+                } else {
+                    let name = LOCATION_MEMBERS
+                        .iter()
+                        .find(|name| **name == key)
+                        .expect("checked above");
+                    let getter = self.native_function(
+                        Native::HostGetter("Location", name),
+                        &format!("get {key}"),
+                        0,
+                    );
+                    Slot::accessor(Some(getter), None)
+                };
+                Some(Property {
+                    slot,
+                    enumerable: true,
+                    writable: false,
+                    configurable: false,
+                })
+            }
             _ => None,
         })
     }
@@ -4302,14 +4459,35 @@ impl ScriptRuntime {
                 .collect(),
             Value::Window if !symbols => {
                 let global = self.global.borrow();
-                global
-                    .values
-                    .keys()
-                    .filter(|key| !key.starts_with(super::operations::GLOBAL_LEXICAL_PREFIX))
-                    .chain(global.accessors.keys())
-                    .cloned()
+                let stored = |key: &str| {
+                    global.values.contains_key(key) || global.accessors.contains_key(key)
+                };
+                let answered = WINDOW_MEMBERS
+                    .iter()
+                    .copied()
+                    .chain(super::interfaces::window_handlers())
+                    .filter(|key| self.worker_sender.is_none() && !stored(key));
+                answered
+                    .map(str::to_string)
+                    .chain(
+                        global
+                            .values
+                            .keys()
+                            .filter(|key| {
+                                !key.starts_with(super::operations::GLOBAL_LEXICAL_PREFIX)
+                            })
+                            .chain(global.accessors.keys())
+                            .cloned(),
+                    )
                     .collect()
             }
+            Value::NodeList(list) if !symbols => (0..self.list_nodes(list).len())
+                .map(|index| index.to_string())
+                .collect(),
+            Value::Location(_) if !symbols && self.worker_scope.is_none() => LOCATION_MEMBERS
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
             other if !symbols => enumerable_object_properties(other.clone())
                 .map(|entries| entries.into_iter().map(|(key, _)| key).collect())
                 .unwrap_or_default(),
@@ -7400,7 +7578,24 @@ impl ScriptRuntime {
                     Value::Undefined => "Error".to_string(),
                     value => self.coerce_string(value)?,
                 };
-                Ok(super::dom_exception(&name, &message))
+                if !subclass {
+                    return Ok(super::dom_exception(&name, &message));
+                }
+                let prototype =
+                    prototype_for(self, self.intrinsics.dom_exception_prototype.clone())?;
+                let code = DOM_EXCEPTION_CODES
+                    .iter()
+                    .find(|(known, ..)| *known == name)
+                    .map_or(0, |(.., code)| *code);
+                let mut object = JsObject::with_prototype(Some(prototype), ObjectClass::Error);
+                for (key, value) in [
+                    ("name", Value::String(name.into())),
+                    ("message", Value::String(message.into())),
+                    ("code", Value::Number(f64::from(code))),
+                ] {
+                    object.define(key.to_string(), Property::hidden(value));
+                }
+                Ok(self.with_stack(object))
             }
             Native::Helper(_) => self.construct_iterator(new_target),
             Native::Markup(_) => self.construct_markup(new_target),

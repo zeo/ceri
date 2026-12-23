@@ -21348,8 +21348,9 @@ mod tests {
                     languages.get.call(navigator)[0] === navigator.language,
                     read("userAgent").get.call(navigator) === navigator.userAgent,
                     read("hardwareConcurrency").get.call(navigator) === navigator.hardwareConcurrency,
-                    refused, read("serviceWorker"), Object.keys(navigator).length,
+                    refused, read("madeUp"), Object.keys(navigator).length,
                     navigator instanceof Navigator,
+                    read("serviceWorker").get.call(navigator) === navigator.serviceWorker,
                 ].join("|");
                 "#,
             )
@@ -21357,7 +21358,7 @@ mod tests {
         let out = document.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("function||true|true|true|true|true||0|true")
+            Some("function||true|true|true|true|true||0|true|true")
         );
     }
 

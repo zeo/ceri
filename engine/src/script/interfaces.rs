@@ -336,6 +336,14 @@ const WINDOW_HANDLERS: &[&str] = &[
     "onunload",
 ];
 
+pub(super) fn window_handlers() -> impl Iterator<Item = &'static str> {
+    let shared = EVENT_HANDLERS
+        .iter()
+        .map(|&(handler, _)| handler)
+        .filter(|handler| !ELEMENT_HANDLERS.contains(handler));
+    WINDOW_HANDLERS.iter().copied().chain(shared)
+}
+
 pub(super) fn is_window_handler(name: &str) -> bool {
     name.starts_with("on")
         && (WINDOW_HANDLERS.contains(&name)
@@ -2061,11 +2069,14 @@ const NODE_CONSTANTS: &[(&str, f64)] = &[
     ("ATTRIBUTE_NODE", 2.0),
     ("TEXT_NODE", 3.0),
     ("CDATA_SECTION_NODE", 4.0),
+    ("ENTITY_REFERENCE_NODE", 5.0),
+    ("ENTITY_NODE", 6.0),
     ("PROCESSING_INSTRUCTION_NODE", 7.0),
     ("COMMENT_NODE", 8.0),
     ("DOCUMENT_NODE", 9.0),
     ("DOCUMENT_TYPE_NODE", 10.0),
     ("DOCUMENT_FRAGMENT_NODE", 11.0),
+    ("NOTATION_NODE", 12.0),
     ("DOCUMENT_POSITION_DISCONNECTED", 1.0),
     ("DOCUMENT_POSITION_PRECEDING", 2.0),
     ("DOCUMENT_POSITION_FOLLOWING", 4.0),

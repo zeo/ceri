@@ -3202,7 +3202,7 @@ impl ScriptRuntime {
                 }
                 Ok(entries)
             }
-            Value::Window => {
+            Value::Window | Value::NodeList(_) | Value::Location(_) => {
                 let keys = if include_symbols {
                     self.all_own_property_keys(source)?
                 } else {
@@ -3217,7 +3217,7 @@ impl ScriptRuntime {
                         continue;
                     }
                     let value = if with_values {
-                        self.window_get(&key)?
+                        self.get_property(source, &key)?
                     } else {
                         Value::Undefined
                     };
