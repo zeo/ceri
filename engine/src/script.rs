@@ -80,6 +80,7 @@ mod jit;
 mod jsstr;
 mod svg_dom;
 pub(crate) use jsstr::JsStr;
+mod gamepad;
 mod lexer;
 mod locale;
 mod locale_data;
@@ -1867,6 +1868,7 @@ pub struct ScriptRuntime {
     fullscreen_element: Option<NodeId>,
     pointer_lock: pointer_lock::PointerLock,
     wake_locks: wake_lock::WakeLocks,
+    gamepads: gamepad::PageGamepads,
     // document.fonts and the faces it holds
     font_set: RefCell<Option<object::ObjectHandle>>,
     font_set_faces: RefCell<Vec<object::ObjectHandle>>,
@@ -3131,6 +3133,7 @@ impl ScriptRuntime {
             fullscreen_element: None,
             pointer_lock: pointer_lock::PointerLock::default(),
             wake_locks: wake_lock::WakeLocks::default(),
+            gamepads: gamepad::PageGamepads::default(),
             font_set: RefCell::new(None),
             font_set_faces: RefCell::new(Vec::new()),
             font_sheet_faces: RefCell::new(Vec::new()),
@@ -5720,6 +5723,7 @@ impl ScriptRuntime {
             self.leave_fullscreen()?;
             self.leave_pointer_lock(false)?;
             self.release_wake_locks()?;
+            self.stop_gamepad_effects();
         }
         self.fire(
             ListenerTarget::Node(self.document_node()),
@@ -6159,6 +6163,7 @@ impl ScriptRuntime {
         self.clock = target;
         self.page_time.reached = target;
         self.pump_view_transition()?;
+        self.pump_gamepads()?;
         {
             let _profile = crate::profile::scope("script: cycles");
             self.collect_if_due();
@@ -6394,6 +6399,13 @@ impl ScriptRuntime {
             "userActivation" => {
                 Value::Object(self.intrinsics.navigator_apis.user_activation.clone())
             }
+            "getGamepads" => self.native_function(
+                Native::Nav(Rc::new(navigator_apis::NavFunction::Gamepad(
+                    gamepad::GamepadMember::List,
+                ))),
+                "getGamepads",
+                0,
+            ),
             "sendBeacon" => self.native_function(
                 Native::Nav(Rc::new(navigator_apis::NavFunction::SendBeacon)),
                 "sendBeacon",
@@ -19040,6 +19052,7 @@ impl ScriptRuntime {
             fullscreen_element: _,
             pointer_lock: _,
             wake_locks: _,
+            gamepads: _,
             font_set: _,
             font_set_faces: _,
             font_sheet_faces: _,
@@ -19320,6 +19333,7 @@ impl ScriptRuntime {
             }
         }
         self.wake_locks.trace(tracer);
+        self.gamepads.trace(tracer);
         for req in self.lock_queue.borrow().iter() {
             req.trace(tracer);
         }

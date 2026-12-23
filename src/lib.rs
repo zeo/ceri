@@ -28,6 +28,7 @@ mod dialog;
 pub mod dirs;
 mod files;
 mod fonts;
+mod gamepads;
 mod http;
 mod instance;
 mod menu;

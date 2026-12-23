@@ -205,7 +205,7 @@ pub(super) fn is_worker_handler(name: &str) -> bool {
 
 // the interfaces only a window has, along with all of HTML* and SVG*
 const WINDOW_INTERFACES: &str = "\
-    WakeLock WakeLockSentinel \
+    Gamepad GamepadButton GamepadEvent GamepadHapticActuator WakeLock WakeLockSentinel \
     AbstractRange AnalyserNode Animation AnimationEffect AnimationEvent AnimationPlaybackEvent \
     AnimationTimeline Attr Audio AudioBuffer AudioBufferSourceNode AudioContext \
     AudioDestinationNode AudioListener AudioNode AudioParam AudioParamMap \

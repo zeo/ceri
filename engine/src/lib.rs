@@ -422,11 +422,11 @@ pub use layout::{LayoutDocument, Rect, Size, ThumbDrag, layout};
 pub use native_http::{NativeHttpProvider, request_external};
 pub use navigation::{
     APP_ORIGIN, AppUrl, Browser, ClipboardProvider, ExternalEvent, ExternalReport, ExternalRequest,
-    FILES_ORIGIN, FilePicker, FilePickerRequest, FileSelection, LinkOpener, NavigationError,
-    NavigationFailure, NavigationStatus, PathPickerKind, PathPickerRequest, PickerFileType,
-    Resource, ResourceBundle, ResourceCacheMode, ResourceProvider, ResourceRequest,
-    ResourceResponse, ScreenWake, ScriptDialogs, SocketConnector, SocketStream, UserPreferences,
-    external_url, mime_type_for,
+    FILES_ORIGIN, FilePicker, FilePickerRequest, FileSelection, GamepadReading, Gamepads,
+    LinkOpener, NavigationError, NavigationFailure, NavigationStatus, PathPickerKind,
+    PathPickerRequest, PickerFileType, Resource, ResourceBundle, ResourceCacheMode,
+    ResourceProvider, ResourceRequest, ResourceResponse, ScreenWake, ScriptDialogs,
+    SocketConnector, SocketStream, UserPreferences, external_url, mime_type_for,
 };
 pub use paint::Canvas;
 #[cfg(all(feature = "windowed", target_os = "windows"))]

@@ -314,6 +314,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         members: &[("navigationType", Any), ("from", Any)],
     },
     EventInterface {
+        name: "GamepadEvent",
+        parent: "Event",
+        members: &[("gamepad", Any)],
+    },
+    EventInterface {
         name: "HashChangeEvent",
         parent: "Event",
         members: &[("oldURL", Text), ("newURL", Text)],
@@ -669,6 +674,7 @@ fn event_defaults(event_type: &str) -> (&'static str, bool, bool) {
         "beforetoggle" => ("ToggleEvent", false, true),
         "toggle" => ("ToggleEvent", false, false),
         "hashchange" => ("HashChangeEvent", false, false),
+        "gamepadconnected" | "gamepaddisconnected" => ("GamepadEvent", false, true),
         "message" | "messageerror" => ("MessageEvent", false, false),
         "error" => ("ErrorEvent", false, true),
         "unhandledrejection" | "rejectionhandled" => ("PromiseRejectionEvent", false, true),
@@ -1071,6 +1077,7 @@ impl ScriptRuntime {
                 let name = match interface {
                     "PromiseRejectionEvent" => "promise",
                     "ClipboardEvent" => "clipboardData",
+                    "GamepadEvent" => "gamepad",
                     "DragEvent" | "InputEvent" => "dataTransfer",
                     _ => "data",
                 };
@@ -2244,6 +2251,14 @@ impl ScriptRuntime {
                             ));
                         }
                         Self::frozen_array(ports)
+                    }
+                    _ if name == "gamepad" => {
+                        if !matches!(value, Value::Null) && !gamepad::is_gamepad(&value) {
+                            return Err(self.type_error(
+                                "Failed to construct 'GamepadEvent': Failed to read the 'gamepad' property from 'GamepadEventInit': Failed to convert value to 'Gamepad'.",
+                            ));
+                        }
+                        value
                     }
                     _ if name == "dataTransfer" => {
                         if !matches!(value, Value::Null) && !transfer::is_data_transfer(&value) {

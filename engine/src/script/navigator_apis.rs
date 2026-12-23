@@ -2,6 +2,7 @@
 // navigator.permissions, navigator.storage, navigator.locks, navigator.userActivation,
 // navigator.sendBeacon, and the scheduler with postTask and yield
 
+use super::gamepad::GamepadMember;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::operations::{is_callable, is_primitive, plain_object};
 use super::realm::{Builder, Native};
@@ -41,6 +42,7 @@ pub(super) enum NavFunction {
     // the yield promise settles in a task of its own
     Resume(PromiseHandle),
     WakeLock(WakeLockMember),
+    Gamepad(GamepadMember),
     // the signal a posted task or lock request was given aborted
     Aborted(Rc<PostedTask>),
 }
@@ -104,6 +106,9 @@ pub(super) struct NavigatorInterfaces {
     pub(super) service_workers: ObjectHandle,
     pub(super) wake_lock: ObjectHandle,
     pub(super) wake_lock_sentinel: ObjectHandle,
+    pub(super) gamepad: ObjectHandle,
+    pub(super) gamepad_button: ObjectHandle,
+    pub(super) gamepad_haptics: ObjectHandle,
 }
 
 use std::cell::Cell;
@@ -225,7 +230,40 @@ pub(super) fn create(
         NavFunction::WakeLock(WakeLockMember::Release),
         0,
     );
+    let gamepad = plain(object_prototype, "Gamepad");
+    let gamepad_button = plain(object_prototype, "GamepadButton");
+    let gamepad_haptics = plain(object_prototype, "GamepadHapticActuator");
+    for (prototype, name, member) in [
+        (&gamepad, "id", GamepadMember::Id),
+        (&gamepad, "index", GamepadMember::Index),
+        (&gamepad, "connected", GamepadMember::Connected),
+        (&gamepad, "timestamp", GamepadMember::Timestamp),
+        (&gamepad, "mapping", GamepadMember::Mapping),
+        (&gamepad, "axes", GamepadMember::Axes),
+        (&gamepad, "buttons", GamepadMember::Buttons),
+        (
+            &gamepad,
+            "vibrationActuator",
+            GamepadMember::VibrationActuator,
+        ),
+        (&gamepad_button, "pressed", GamepadMember::Pressed),
+        (&gamepad_button, "touched", GamepadMember::Touched),
+        (&gamepad_button, "value", GamepadMember::Value),
+        (&gamepad_haptics, "effects", GamepadMember::Effects),
+        (&gamepad_haptics, "type", GamepadMember::Type),
+    ] {
+        build.getter(prototype, name, native(NavFunction::Gamepad(member)), None);
+    }
+    for (name, member, length) in [
+        ("playEffect", GamepadMember::PlayEffect, 1),
+        ("reset", GamepadMember::Reset, 0),
+    ] {
+        method(&gamepad_haptics, name, NavFunction::Gamepad(member), length);
+    }
     for (prototype, name) in [
+        (&gamepad, "Gamepad"),
+        (&gamepad_button, "GamepadButton"),
+        (&gamepad_haptics, "GamepadHapticActuator"),
         (&wake_lock, "WakeLock"),
         (&wake_lock_sentinel, "WakeLockSentinel"),
         (&media_devices, "MediaDevices"),
@@ -245,6 +283,9 @@ pub(super) fn create(
         service_workers,
         wake_lock: super::wake_lock::instance(&wake_lock),
         wake_lock_sentinel,
+        gamepad,
+        gamepad_button,
+        gamepad_haptics,
     }
 }
 
@@ -750,6 +791,7 @@ impl ScriptRuntime {
                 Ok(Value::Promise(promise))
             }
             NavFunction::WakeLock(member) => self.call_wake_lock(member, &this, &first),
+            NavFunction::Gamepad(member) => self.call_gamepad(member, &this, &arguments),
             NavFunction::Resume(promise) => {
                 self.settle_promise(&promise, PromiseOutcome::Fulfilled(Value::Undefined));
                 Ok(Value::Undefined)

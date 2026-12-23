@@ -1004,13 +1004,35 @@ pub trait LinkOpener {
     }
 }
 
-// the modal alert, confirm and prompt a page asks for, titled with the page's title; without
-// one a page goes on as headless Chrome does, with no answer from anyone
+// keeps the screen on for a page's wake locks; without one they are refused
 pub trait ScreenWake {
     // the screen stays on until what this returns is dropped
     fn keep_awake(&self) -> Result<Box<dyn std::any::Any>, String>;
 }
 
+// the gamepads a page sees; without one it sees none
+pub trait Gamepads {
+    // what is plugged in, by the place each gamepad keeps until it is unplugged
+    fn read(&self) -> Vec<Option<GamepadReading>>;
+
+    // runs the strong and weak motors, from 0 to 1, until the next call
+    fn vibrate(&self, place: usize, strong: f64, weak: f64);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GamepadReading {
+    pub id: String,
+    // the axes and buttons are in the order of the web's standard gamepad
+    pub standard: bool,
+    // from -1 at the left and top to 1
+    pub axes: Vec<f64>,
+    // from 0 to 1
+    pub buttons: Vec<f64>,
+    pub vibrates: bool,
+}
+
+// the modal alert, confirm and prompt a page asks for, titled with the page's title; without
+// one a page goes on as headless Chrome does, with no answer from anyone
 pub trait ScriptDialogs {
     fn alert(&self, title: &str, message: &str);
 
@@ -1410,6 +1432,7 @@ pub struct Browser {
     clipboard_provider: Option<Rc<dyn ClipboardProvider>>,
     script_dialogs: Option<Rc<dyn ScriptDialogs>>,
     screen_wake: Option<Rc<dyn ScreenWake>>,
+    gamepads: Option<Rc<dyn Gamepads>>,
     link_opener: Option<Rc<dyn LinkOpener>>,
     audio_device: Option<Rc<dyn crate::AudioDevice>>,
     media_decoder: Option<Arc<dyn crate::MediaDecoder>>,
@@ -1708,6 +1731,7 @@ impl Browser {
         runtime.set_host_muted(self.muted);
         runtime.allow_pointer_lock(self.pointer_lock);
         runtime.set_screen_wake(self.screen_wake.clone());
+        runtime.set_gamepads(self.gamepads.clone());
         runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
         runtime.set_media_encoder(self.media_encoder.clone());
         runtime.set_socket_waker(self.waker.clone());
@@ -1784,6 +1808,7 @@ impl Browser {
             clipboard_provider: None,
             script_dialogs: None,
             screen_wake: None,
+            gamepads: None,
             link_opener: None,
             audio_device: None,
             media_decoder: None,
@@ -1899,6 +1924,11 @@ impl Browser {
         self
     }
 
+    pub fn with_gamepads(mut self, gamepads: Rc<dyn Gamepads>) -> Self {
+        self.gamepads = Some(gamepads);
+        self
+    }
+
     pub fn with_screen_wake(mut self, screen: Rc<dyn ScreenWake>) -> Self {
         self.screen_wake = Some(screen);
         self
@@ -2004,6 +2034,7 @@ impl Browser {
             .into_iter()
             .chain(animation)
             .chain(page.runtime.media_wake(self.frame_interval))
+            .chain(page.runtime.gamepad_wake(self.frame_interval))
             .chain(task)
             .chain(images)
             .min()

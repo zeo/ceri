@@ -772,7 +772,7 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
             ("item", 1),
         ],
     ),
-    ("Navigator", &[("sendBeacon", 1)]),
+    ("Navigator", &[("getGamepads", 0), ("sendBeacon", 1)]),
     ("DOMTokenList", &[("toString", 0)]),
 ];
 
