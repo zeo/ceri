@@ -9,8 +9,8 @@ use crate::layout::{
 use crate::paint::Canvas;
 use crate::script::cors::ElementLoad;
 use crate::script::{
-    EntryRecord, FrameNodes, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers, LayoutInputs,
-    ModuleSourceLoader, NavigationRequest, ScriptRuntime, StorageData, StorageHandle,
+    Arrival, EntryRecord, FrameNodes, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers,
+    LayoutInputs, ModuleSourceLoader, NavigationRequest, ScriptRuntime, StorageData, StorageHandle,
     ViewportMetrics, runtime_error,
 };
 use std::cell::{Cell, RefCell};
@@ -1307,6 +1307,8 @@ struct DocumentResponse {
     frame_options: Option<String>,
     last_modified: Option<String>,
     referrer_policy: Option<String>,
+    redirects: usize,
+    crossed_origins: bool,
 }
 
 impl Default for DocumentResponse {
@@ -1317,6 +1319,8 @@ impl Default for DocumentResponse {
             frame_options: None,
             last_modified: None,
             referrer_policy: None,
+            redirects: 0,
+            crossed_origins: false,
         }
     }
 }
@@ -1432,7 +1436,7 @@ fn load_provider_document_at(
     provider: &dyn ResourceProvider,
     request: &ResourceRequest,
     redirect_depth: usize,
-    served: Option<&mut DocumentResponse>,
+    mut served: Option<&mut DocumentResponse>,
 ) -> Result<Option<(AppUrl, Resource)>, NavigationError> {
     let Some(response) = provider.provide_response(request)? else {
         return Ok(None);
@@ -1448,6 +1452,10 @@ fn load_provider_document_at(
             });
         };
         let target = request.url().resolve(location)?;
+        if let Some(served) = served.as_deref_mut() {
+            served.redirects += 1;
+            served.crossed_origins |= target.origin() != request.url().origin();
+        }
         let request = redirect_navigation_request(request, target, response.status())?;
         return load_provider_document_at(provider, &request, redirect_depth + 1, served);
     }
@@ -2702,6 +2710,7 @@ impl Browser {
             return Ok(NavigationStatus::ErrorPage { status: 415 });
         }
 
+        let size = resource.body.len();
         let source = match String::from_utf8(resource.body) {
             Ok(source) => source,
             Err(error) => {
@@ -2784,6 +2793,23 @@ impl Browser {
             commit.state_mut().referrer(),
             response.referrer_policy.as_deref(),
         );
+        runtime.set_arrival(Arrival {
+            kind: match commit {
+                HistoryCommit::Traverse { index, .. } if self.history_index == Some(index) => {
+                    "reload"
+                }
+                HistoryCommit::Traverse { .. } => "back_forward",
+                _ => "navigate",
+            },
+            // a page may not learn of the redirects another origin made
+            redirects: if response.crossed_origins {
+                0
+            } else {
+                response.redirects
+            },
+            size,
+            status: response.status,
+        });
         for failure in failed_sheets {
             runtime.report(failure);
         }
@@ -17617,14 +17643,41 @@ b</code></pre>
     }
 
     #[test]
+    fn navigation_timing_counts_redirects_unless_one_left_the_origin() {
+        for (location, expected) in [
+            ("/login", "1,1,200,24,24,324"),
+            ("https://other.example/login", "0,0,200,24,24,324"),
+        ] {
+            let provider = RedirectProvider {
+                location: location.to_string(),
+                paths: Rc::default(),
+            };
+            let mut browser =
+                Browser::with_resource_provider(ResourceBundle::default(), Rc::new(provider))
+                    .with_web_mode(true);
+            browser.navigate("https://page.example/").unwrap();
+            assert_eq!(
+                browser
+                    .evaluate_script(
+                        "const [e] = performance.getEntriesByType('navigation');
+                        [e.redirectCount, performance.navigation.redirectCount, e.responseStatus,
+                            e.decodedBodySize, e.encodedBodySize, e.transferSize].join()"
+                    )
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn a_document_has_a_navigation_timing_entry_filled_in_as_it_loads() {
         let mut browser = Browser::new(bundle(
             r#"<p id="out"></p><script>
             const r = [];
             const [n] = performance.getEntriesByType('navigation');
-            r.push(String(n), n instanceof PerformanceNavigationTiming, n.entryType, n.name === location.href, n.type, n.startTime, n.domContentLoadedEventEnd, n.loadEventEnd, performance.getEntriesByName(location.href).length, PerformanceObserver.supportedEntryTypes.includes('navigation'), typeof n.toJSON, n.toJSON().entryType, JSON.parse(JSON.stringify(n)).type, Object.keys(n).includes('toJSON'));
+            r.push(String(n), n instanceof PerformanceNavigationTiming, n.entryType, n.name === location.href, n.type + performance.timing.domInteractive, n.startTime, n.domContentLoadedEventEnd, n.loadEventEnd, performance.getEntriesByName(location.href).length, PerformanceObserver.supportedEntryTypes.includes('navigation'), typeof n.toJSON, n.toJSON().entryType, JSON.parse(JSON.stringify(n)).type, Object.keys(n).includes('toJSON'));
             new PerformanceObserver((l) => { const e = l.getEntries()[0]; r.push('obs:' + e.entryType + ':' + (e.loadEventEnd > 0) + ':' + (e.duration === e.loadEventEnd)); }).observe({ type: 'navigation', buffered: true });
-            addEventListener('load', () => setTimeout(() => { const [m] = performance.getEntriesByType('navigation'); r.push(m.domContentLoadedEventEnd > 0, m.loadEventEnd > 0, m.loadEventEnd >= m.domContentLoadedEventEnd); document.getElementById('out').textContent = r.join(' | '); }, 50));
+            addEventListener('load', () => setTimeout(() => { const [m] = performance.getEntriesByType('navigation'); r.push(m.domContentLoadedEventEnd > 0, m.loadEventEnd > 0, m.loadEventEnd >= m.domContentLoadedEventEnd, performance.timing.loadEventEnd - performance.timing.navigationStart === m.loadEventEnd); document.getElementById('out').textContent = r.join(' | '); }, 50));
             </script>"#,
         ));
         browser
@@ -17635,9 +17688,16 @@ b</code></pre>
             browser
                 .evaluate_script("document.getElementById('out').textContent")
                 .expect("output should read"),
-            "[object PerformanceNavigationTiming] | true | navigation | true | navigate | 0 | 0 | 0 | 1 | true \
+            "[object PerformanceNavigationTiming] | true | navigation | true | navigate0 | 0 | 0 | 0 | 1 | true \
              | function | navigation | navigate | false \
-             | obs:navigation:true:true | true | true | true"
+             | obs:navigation:true:true | true | true | true | true"
+        );
+        browser.reload().expect("the page reloads");
+        assert_eq!(
+            browser
+                .evaluate_script("performance.getEntries()[0].type + performance.navigation.type")
+                .expect("the kind reads"),
+            "reload1"
         );
     }
 

@@ -1823,10 +1823,8 @@ pub struct ScriptRuntime {
     host_objects: RefCell<HostObjectMap>,
     // document.readyState; a page that navigation loads starts at loading
     ready_state: Cell<&'static str>,
-    // the clock when the document turned interactive and when its load event fired, which
-    // the navigation timing entry reports
-    interactive_at: f64,
-    loaded_at: f64,
+    load_times: geometry::LoadTimes,
+    arrival: Arrival,
     inline_modules: u64,
     option_lists: RefCell<Vec<(std::rc::Weak<NodeListData>, NodeId)>>,
     child_lists: RefCell<HashMap<(NodeId, bool), std::rc::Weak<NodeListData>>>,
@@ -2589,6 +2587,25 @@ impl Default for HistoryState {
     }
 }
 
+// how a page was reached, as its navigation timing entry tells
+pub(crate) struct Arrival {
+    pub(crate) kind: &'static str,
+    pub(crate) redirects: usize,
+    pub(crate) size: usize,
+    pub(crate) status: u16,
+}
+
+impl Default for Arrival {
+    fn default() -> Self {
+        Self {
+            kind: "navigate",
+            redirects: 0,
+            size: 0,
+            status: 200,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NavigationRequest {
     Navigate {
@@ -3155,8 +3172,8 @@ impl ScriptRuntime {
             builtins_only: Cell::new(false),
             host_objects: RefCell::default(),
             ready_state: Cell::new("complete"),
-            interactive_at: 0.0,
-            loaded_at: 0.0,
+            load_times: geometry::LoadTimes::default(),
+            arrival: Arrival::default(),
             inline_modules: 0,
             option_lists: RefCell::default(),
             child_lists: RefCell::default(),
@@ -19386,8 +19403,8 @@ impl ScriptRuntime {
             // marked with the values they stand for
             host_objects: _,
             ready_state: _,
-            interactive_at: _,
-            loaded_at: _,
+            load_times: _,
+            arrival: _,
             inline_modules: _,
             option_lists: _,
             child_lists: _,

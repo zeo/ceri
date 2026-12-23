@@ -3101,7 +3101,7 @@ impl ScriptRuntime {
     }
 
     // keys alone are read without calling getters, as Object.keys does
-    fn enumerable_own_properties(
+    pub(super) fn enumerable_own_properties(
         &mut self,
         source: &Value,
         with_values: bool,

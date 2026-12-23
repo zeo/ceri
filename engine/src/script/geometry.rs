@@ -149,6 +149,7 @@ pub(crate) enum WindowMethod {
     OrientationLock,
     OrientationUnlock,
     PerformanceToJson,
+    PerformancePartToJson,
     PerformanceMark,
     PerformanceMeasure,
     PerformanceEntries,
@@ -1825,6 +1826,31 @@ fn is_navigation_timing_mark(name: &str) -> bool {
             | "loadEventStart"
             | "loadEventEnd"
     )
+}
+
+// when a page's document reached each part of its loading, zero until it does
+#[derive(Default)]
+pub(super) struct LoadTimes {
+    pub(super) interactive: f64,
+    pub(super) content_start: f64,
+    pub(super) content_end: f64,
+    pub(super) complete: f64,
+    pub(super) load_start: f64,
+    pub(super) load_end: f64,
+}
+
+impl LoadTimes {
+    fn named(&self) -> impl Iterator<Item = (&'static str, f64)> + use<> {
+        [
+            ("domInteractive", self.interactive),
+            ("domContentLoadedEventStart", self.content_start),
+            ("domContentLoadedEventEnd", self.content_end),
+            ("domComplete", self.complete),
+            ("loadEventStart", self.load_start),
+            ("loadEventEnd", self.load_end),
+        ]
+        .into_iter()
+    }
 }
 
 impl ScriptRuntime {
@@ -4365,7 +4391,7 @@ impl ScriptRuntime {
             name: self.location.borrow().to_string(),
             kind: "navigation",
             start: 0.0,
-            duration: self.loaded_at,
+            duration: self.load_times.load_end,
             detail: Value::Null,
         })
     }
@@ -4387,10 +4413,10 @@ impl ScriptRuntime {
     }
 
     fn navigation_timing_json(&self) -> Value {
-        let (interactive, loaded) = (self.interactive_at, self.loaded_at);
+        let size = self.arrival.size as f64;
         let numbers = [
             ("startTime", 0.0),
-            ("duration", loaded),
+            ("duration", self.load_times.load_end),
             ("unloadEventStart", 0.0),
             ("unloadEventEnd", 0.0),
             ("redirectStart", 0.0),
@@ -4405,25 +4431,22 @@ impl ScriptRuntime {
             ("requestStart", 0.0),
             ("responseStart", 1.0),
             ("responseEnd", 2.0),
-            ("domInteractive", interactive),
-            ("domContentLoadedEventStart", interactive),
-            ("domContentLoadedEventEnd", interactive),
-            ("domComplete", loaded),
-            ("loadEventStart", loaded),
-            ("loadEventEnd", loaded),
-            ("redirectCount", 0.0),
-            ("transferSize", 0.0),
-            ("encodedBodySize", 0.0),
-            ("decodedBodySize", 0.0),
+            ("redirectCount", self.arrival.redirects as f64),
+            // browsers count 300 bytes for the headers of any response
+            ("transferSize", size + 300.0),
+            ("encodedBodySize", size),
+            ("decodedBodySize", size),
+            ("responseStatus", f64::from(self.arrival.status)),
         ]
         .into_iter()
+        .chain(self.load_times.named())
         .map(|(name, ms)| (name.to_string(), Value::Number(ms)));
         let words = [
             ("name", self.location.borrow().to_string()),
             ("entryType", "navigation".to_string()),
             ("initiatorType", "navigation".to_string()),
             ("nextHopProtocol", String::new()),
-            ("type", "navigate".to_string()),
+            ("type", self.arrival.kind.to_string()),
         ]
         .into_iter()
         .map(|(name, word)| (name.to_string(), Value::String(word.into())));
@@ -4474,6 +4497,44 @@ impl ScriptRuntime {
         }
     }
 
+    pub(crate) fn set_arrival(&mut self, arrival: Arrival) {
+        let kind = match arrival.kind {
+            "reload" => 1.0,
+            "back_forward" => 2.0,
+            _ => 0.0,
+        };
+        let redirects = arrival.redirects as f64;
+        self.arrival = arrival;
+        self.set_performance_numbers(
+            "navigation",
+            [("type", kind), ("redirectCount", redirects)].into_iter(),
+        );
+    }
+
+    // brings performance.timing up to the milestones the document has reached
+    pub(super) fn note_load_times(&self) {
+        let origin = self.time_origin.round();
+        let reached = self.load_times.named().filter(|(_, ms)| *ms > 0.0);
+        self.set_performance_numbers("timing", reached.map(|(name, ms)| (name, origin + ms)));
+    }
+
+    fn set_performance_numbers(
+        &self,
+        part: &str,
+        numbers: impl Iterator<Item = (&'static str, f64)>,
+    ) {
+        let Value::Object(performance) = &self.performance else {
+            return;
+        };
+        let Some(Value::Object(part)) = performance.borrow().get(part).cloned() else {
+            return;
+        };
+        for (name, number) in numbers {
+            part.borrow_mut()
+                .define(name.to_string(), Property::data(Value::Number(number)));
+        }
+    }
+
     pub(super) fn performance_object(&mut self) -> Value {
         let t0 = self.time_origin.round();
         let timing = plain_object(
@@ -4493,14 +4554,9 @@ impl ScriptRuntime {
                 ("responseStart", t0 + 1.0),
                 ("responseEnd", t0 + 2.0),
                 ("domLoading", t0 + 2.0),
-                ("domInteractive", t0 + 3.0),
-                ("domContentLoadedEventStart", t0 + 3.0),
-                ("domContentLoadedEventEnd", t0 + 3.0),
-                ("domComplete", t0 + 4.0),
-                ("loadEventStart", t0 + 4.0),
-                ("loadEventEnd", t0 + 4.0),
             ]
             .into_iter()
+            .chain(self.load_times.named())
             .map(|(name, ms)| (name.to_string(), Value::Number(ms))),
         );
         let timing = self.host_object(timing, "PerformanceTiming");
@@ -4517,6 +4573,15 @@ impl ScriptRuntime {
             .map(|(name, n)| (name.to_string(), Value::Number(n))),
         );
         let navigation = self.host_object(navigation, "PerformanceNavigation");
+        for part in [&timing, &navigation] {
+            if let Value::Object(part) = part {
+                let method = Native::Window(WindowMethod::PerformancePartToJson);
+                part.borrow_mut().define(
+                    "toJSON".to_string(),
+                    Property::hidden(self.native_function(method, "toJSON", 0)),
+                );
+            }
+        }
         let methods = [
             ("now", WindowMethod::PerformanceNow),
             ("mark", WindowMethod::PerformanceMark),
@@ -4668,6 +4733,11 @@ impl ScriptRuntime {
                 self.call_computed_style_trap(trap, node, pseudo, first, &arguments)?
             }
             WindowMethod::PerformanceNow => Value::Number(self.page_time.now()),
+            WindowMethod::PerformancePartToJson => {
+                let mut entries = self.enumerable_own_properties(&this, true, false)?;
+                entries.retain(|(name, _)| !name.starts_with("TYPE_"));
+                self.object_from_entries(entries)
+            }
             WindowMethod::PerformanceToJson => {
                 let mut entries = Vec::new();
                 for name in ["timeOrigin", "timing", "navigation"] {

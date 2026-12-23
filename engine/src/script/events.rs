@@ -1454,8 +1454,12 @@ impl ScriptRuntime {
         let _heap = super::heap::enter(self.heap_id);
         let document = self.document_node();
         self.become_interactive()?;
+        self.load_times.content_start = self.load_times.interactive.max(self.clock as f64);
+        self.note_load_times();
         self.dispatch_event(document, "DOMContentLoaded")?;
         self.drain_microtasks()?;
+        self.load_times.content_end = self.load_times.content_start.max(self.clock as f64);
+        self.note_load_times();
         // with nothing due there is nothing for the end of loading to come after
         if !self.tasks.iter().any(|task| task.due <= self.clock) {
             self.finish_loading()?;
@@ -1475,7 +1479,8 @@ impl ScriptRuntime {
         let document = self.document_node();
         self.ready_state.set("interactive");
         // never before the response that performance.timing places at 2 ms
-        self.interactive_at = (self.clock as f64).max(3.0);
+        self.load_times.interactive = (self.clock as f64).max(3.0);
+        self.note_load_times();
         self.dispatch_event(document, "readystatechange")?;
         self.drain_microtasks()
     }
@@ -1507,9 +1512,15 @@ impl ScriptRuntime {
         }
         let document = self.document_node();
         self.ready_state.set("complete");
-        self.loaded_at = (self.clock as f64).max(self.interactive_at + 1.0);
+        let complete = (self.clock as f64).max(self.load_times.content_end + 1.0);
+        self.load_times.complete = complete;
+        self.note_load_times();
         self.dispatch_event(document, "readystatechange")?;
+        self.load_times.load_start = complete;
+        self.note_load_times();
         self.fire(ListenerTarget::Window, "load", HostEventFields::default())?;
+        self.load_times.load_end = complete.max(self.clock as f64);
+        self.note_load_times();
         if let Some(entry) = self.navigation_entry() {
             self.notify_perf_observers(&entry);
         }
