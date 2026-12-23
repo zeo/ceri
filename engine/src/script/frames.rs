@@ -56,6 +56,8 @@ pub(super) struct FrameWindow {
     realm: Option<u16>,
     scripts: bool,
     load_pending: bool,
+    // its document was told that it is being left
+    pub(super) left: bool,
     // the scripts it was loaded with, until the load runs them
     markup_scripts: Vec<NodeId>,
     // how many scripts of what document.write has written so far have run
@@ -446,6 +448,7 @@ impl ScriptRuntime {
         page: Option<FramePage>,
         load_pending: bool,
     ) -> Result<(), ScriptError> {
+        self.leave_frame(owner);
         let retained = self.document.borrow_mut().frame_hosts.remove(&owner);
         let previous = self
             .frame_windows
@@ -575,6 +578,7 @@ impl ScriptRuntime {
                 realm: None,
                 scripts: source.scripts,
                 load_pending,
+                left: false,
                 markup_scripts,
                 written_scripts: 0,
                 view: RefCell::default(),
@@ -1296,6 +1300,13 @@ impl ScriptRuntime {
             }
             let load = self.new_event("Event", "load".to_string(), false, false, false, true);
             self.dispatch(&load, ListenerTarget::Object(id))?;
+            if self.frame_is_loading(root, id) {
+                self.fire(
+                    ListenerTarget::Object(id),
+                    "pageshow",
+                    HostEventFields::default(),
+                )?;
+            }
             if !self.frame_is_loading(root, id) {
                 return Ok(());
             }

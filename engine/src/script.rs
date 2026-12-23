@@ -50,6 +50,7 @@ mod internals;
 mod intl;
 mod iterator_helpers;
 mod json;
+mod leaving;
 mod markup;
 mod matrices;
 mod messaging;
@@ -1902,6 +1903,8 @@ pub struct ScriptRuntime {
     event_sources: HashMap<u32, eventsource::SourceState>,
     // when the user last pressed or typed into the page, for navigator.userActivation
     activated_at: Option<u64>,
+    // the page was told that it is being left
+    left: bool,
     // the element the page asked to show fullscreen, which the window follows
     fullscreen_element: Option<NodeId>,
     pointer_lock: pointer_lock::PointerLock,
@@ -3232,6 +3235,7 @@ impl ScriptRuntime {
             fetches: RefCell::new(Vec::new()),
             event_sources: HashMap::default(),
             activated_at: None,
+            left: false,
             fullscreen_element: None,
             pointer_lock: pointer_lock::PointerLock::default(),
             wake_locks: wake_lock::WakeLocks::default(),
@@ -3710,6 +3714,7 @@ impl ScriptRuntime {
         {
             self.blur_focused()?;
         }
+        self.leave_frames_in(node);
         if self.document.borrow_mut().remove(node).is_none() {
             return Ok(());
         }
@@ -6017,11 +6022,7 @@ impl ScriptRuntime {
             self.release_wake_locks()?;
             self.stop_gamepad_effects();
         }
-        self.fire(
-            ListenerTarget::Node(self.document_node()),
-            "visibilitychange",
-            HostEventFields::default(),
-        )?;
+        self.announce_visibility();
         self.drain_microtasks()
     }
 
@@ -10027,6 +10028,14 @@ impl ScriptRuntime {
             let blurred = self.blur_focused();
             self.gc_inhibit -= 1;
             blurred?;
+        }
+        if !self.frame_windows.is_empty() {
+            self.gc_inhibit += 1;
+            let children = self.document.borrow().children(parent).to_vec();
+            for child in children {
+                self.leave_frames_in(child);
+            }
+            self.gc_inhibit -= 1;
         }
         let mut document = self.document.borrow_mut();
         for child in document.children(parent).to_vec() {
@@ -19473,6 +19482,7 @@ impl ScriptRuntime {
             fetches: _,
             event_sources: _,
             activated_at: _,
+            left: _,
             fullscreen_element: _,
             pointer_lock: _,
             wake_locks: _,

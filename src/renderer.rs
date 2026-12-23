@@ -3057,6 +3057,11 @@ fn worker_loop_with_initial(
                 worker_handle_service(&mut host, worker_epoch, &mut encode_buf, &channel, *frame)?;
             }
             HostMessage::Shutdown => {
+                if let Some(Err(error)) =
+                    (host.as_mut()).map(|host| host.browser_mut().close_page())
+                {
+                    eprintln!("ceri: the page's storage was not saved: {error}");
+                }
                 let _ = channel.send_json(&WorkerMessage::ShutdownAck);
                 return Ok(());
             }
@@ -4317,7 +4322,8 @@ impl SandboxedRenderer {
         {
             let mut reaped = false;
             if graceful {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                // the page hears that it is closed and saves its storage meanwhile
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
                 while std::time::Instant::now() < deadline {
                     if matches!(child.try_wait(), Ok(Some(_))) {
                         reaped = true;

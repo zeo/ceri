@@ -2651,6 +2651,9 @@ impl Browser {
         if requested_url.is_files() {
             return Err(NavigationError::WrongOrigin);
         }
+        if !self.confirm_leaving() {
+            return Ok(NavigationStatus::Loaded);
+        }
         let sent = crate::netlog::send();
         let mut response = DocumentResponse::default();
         let loaded = load_document(
@@ -2874,6 +2877,8 @@ impl Browser {
             self.announce_document(&url, &mut runtime);
         }
         let script_started = std::time::Instant::now();
+        // what the page before saves as it is left is there for this one
+        self.leave_page();
         runtime.begin_loading();
         self.execute_scripts(
             &url,
@@ -6388,7 +6393,28 @@ impl Browser {
             .map_err(|error| NavigationError::Script(error.to_string()))
     }
 
+    // whether the page lets itself be left, which it or the reader may refuse
+    pub fn confirm_leaving(&mut self) -> bool {
+        self.page
+            .as_mut()
+            .is_none_or(|page| page.runtime.confirm_leaving())
+    }
+
+    fn leave_page(&mut self) {
+        if let Some(page) = &mut self.page {
+            page.runtime.leave_page();
+        }
+    }
+
+    // tells the page that it is going, then saves its storage; for a host about to drop the
+    // browser
+    pub fn close_page(&mut self) -> Result<(), NavigationError> {
+        self.leave_page();
+        self.persist_storage()
+    }
+
     fn install_error_page(&mut self, url: &AppUrl, status: u16, detail: &str) {
+        self.leave_page();
         self.last_navigation_failure = Some(NavigationFailure {
             url: url.clone(),
             status,
@@ -9687,6 +9713,146 @@ mod tests {
             document.borrow().element_text_content(status).as_deref(),
             Some("about")
         );
+    }
+
+    // answers every question with the flag and counts them
+    struct Leaving(std::cell::Cell<bool>, std::cell::Cell<usize>);
+
+    impl ScriptDialogs for Leaving {
+        fn alert(&self, _: &str, _: &str) {}
+        fn confirm(&self, _: &str, _: &str) -> bool {
+            self.1.set(self.1.get() + 1);
+            self.0.get()
+        }
+        fn prompt(&self, _: &str, _: &str, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn two_pages(home: &str) -> ResourceBundle {
+        let mut resources = bundle(home);
+        resources
+            .insert(
+                "/next.html",
+                "text/html",
+                br#"<p>next</p><script>console.log(localStorage.getItem("seen"));</script>"#
+                    .to_vec(),
+            )
+            .expect("next page should be accepted");
+        resources
+    }
+
+    #[test]
+    fn a_page_hears_that_it_is_left_before_the_next_one_runs() {
+        let mut browser = Browser::new(two_pages(
+            r#"<iframe srcdoc="<p>in</p>"></iframe><script>
+                const seen = [];
+                const note = (name, target) => target.addEventListener(name, event => {
+                    seen.push([name, event.constructor.name, event.target === document,
+                        event.bubbles, event.cancelable, event.persisted, document.visibilityState].join());
+                    localStorage.setItem("seen", seen.join(" "));
+                });
+                for (const name of ["load", "pageshow", "beforeunload", "pagehide", "visibilitychange", "unload"]) note(name, window);
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("home should load");
+        browser
+            .advance_time(100)
+            .expect("the page finishes loading");
+        browser
+            .navigate("https://app.ceri.invalid/next.html")
+            .expect("next should load");
+        assert_eq!(
+            logs(&browser),
+            [[
+                "load,Event,true,false,false,,visible",
+                "pageshow,PageTransitionEvent,true,true,true,false,visible",
+                "beforeunload,BeforeUnloadEvent,true,false,true,,visible",
+                "pagehide,PageTransitionEvent,true,true,true,false,visible",
+                "visibilitychange,Event,true,true,false,,hidden",
+                "unload,Event,true,false,false,,hidden",
+            ]
+            .join(" ")]
+        );
+    }
+
+    #[test]
+    fn a_used_page_that_objects_is_left_only_when_the_reader_agrees() {
+        for objection in [
+            "onbeforeunload = () => 'unsaved';",
+            "onbeforeunload = () => false;",
+            "addEventListener('beforeunload', event => event.preventDefault());",
+            "addEventListener('beforeunload', event => { event.returnValue = 'x'; });",
+        ] {
+            let answers = Rc::new(Leaving(false.into(), 0.into()));
+            let mut browser = Browser::new(two_pages(&format!("<script>{objection}</script>")))
+                .with_script_dialogs(answers.clone());
+            let home = "https://app.ceri.invalid/";
+            let next = "https://app.ceri.invalid/next.html";
+            let at = |browser: &Browser| browser.current_url().map(ToString::to_string);
+            browser.navigate(home).expect("home should load");
+            browser.navigate(next).expect("next should load");
+            assert_eq!(answers.1.get(), 0, "an unused page is not asked about");
+            browser.navigate(home).expect("home should load again");
+            let page = browser.page.as_mut().expect("a page");
+            page.runtime.note_activation();
+            browser.navigate(next).expect("the refusal is no failure");
+            assert_eq!(at(&browser).as_deref(), Some(home), "{objection}");
+            answers.0.set(true);
+            browser.navigate(next).expect("next should load");
+            assert_eq!(at(&browser).as_deref(), Some(next), "{objection}");
+            assert_eq!(answers.1.get(), 2);
+        }
+    }
+
+    #[test]
+    fn an_iframe_hears_that_it_is_taken_out_once() {
+        for removal in [
+            "frame.remove()",
+            "document.getElementById('box').innerHTML = ''",
+            "document.getElementById('box').remove()",
+        ] {
+            let seen = logged(
+                r#"<div id="box"><iframe></iframe></div>"#,
+                &format!(
+                    r#"const frame = document.querySelector("iframe"), inner = frame.contentWindow;
+                    const seen = [];
+                    for (const name of ["pagehide", "visibilitychange", "unload"])
+                        inner.addEventListener(name, () => seen.push(name));
+                    {removal};
+                    console.log(seen.join() + "|" + document.visibilityState);"#
+                ),
+            );
+            assert_eq!(
+                seen,
+                ["pagehide,visibilitychange,unload|visible"],
+                "{removal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_page_saves_what_it_stores_as_it_goes() {
+        let directory = std::env::temp_dir().join(format!("ceri-close-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("a directory");
+        let open = |html: &str| {
+            let mut browser = Browser::new(bundle(html))
+                .with_storage_directory(&directory)
+                .expect("the storage opens");
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("the page loads");
+            browser
+        };
+        open("<script>onpagehide = () => localStorage.setItem('draft', 'kept');</script>")
+            .close_page()
+            .expect("the storage is saved");
+        let next = open("<script>console.log(localStorage.getItem('draft'));</script>");
+        assert_eq!(logs(&next), ["kept"]);
+        drop(next);
+        fs::remove_dir_all(&directory).expect("the directory goes");
     }
 
     #[test]

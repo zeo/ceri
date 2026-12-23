@@ -23,6 +23,8 @@ enum Field {
     Number(f64),
     Flag,
     Text,
+    // a text member that scripts may also write
+    TextWritable,
     // any value, null until set
     Any,
     Method(u32),
@@ -41,7 +43,10 @@ struct EventInterface {
     members: &'static [(&'static str, Field)],
 }
 
-use Field::{Any, Core, CoreWritable, Flag, Method, Number, Text};
+use Field::{Any, Core, CoreWritable, Flag, Method, Number, Text, TextWritable};
+
+// events a window hears whose target is its document
+const ABOUT_THE_DOCUMENT: &[&str] = &["beforeunload", "load", "pagehide", "pageshow", "unload"];
 
 // the events whose handler attribute on body sets the window's handler
 const BODY_SETS_ON_WINDOW: [&str; 22] = [
@@ -340,6 +345,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         ],
     },
     EventInterface {
+        name: "BeforeUnloadEvent",
+        parent: "Event",
+        members: &[("returnValue", TextWritable)],
+    },
+    EventInterface {
         name: "PageTransitionEvent",
         parent: "Event",
         members: &[("persisted", Flag)],
@@ -464,7 +474,7 @@ pub(super) fn create(
             }
             let get =
                 Value::Object(build.function(member(EventAccess::Get), &format!("get {name}"), 0));
-            let set = matches!(field, CoreWritable).then(|| {
+            let set = matches!(field, CoreWritable | TextWritable).then(|| {
                 Value::Object(build.function(member(EventAccess::Set), &format!("set {name}"), 1))
             });
             prototype.borrow_mut().define(
@@ -484,12 +494,11 @@ pub(super) fn create(
                 ..Property::hidden(Value::String(interface.name.into()))
             },
         );
-        let constructor = build.constructor(
-            Native::EventConstructor(interface.name),
-            interface.name,
-            1,
-            &prototype,
-        );
+        let (construct, length) = match interface.name {
+            "BeforeUnloadEvent" => (Native::IllegalConstructor, 0),
+            name => (Native::EventConstructor(name), 1),
+        };
+        let constructor = build.constructor(construct, interface.name, length, &prototype);
         if let Some(parent) = constructors.get(interface.parent) {
             constructor.borrow_mut().set_prototype(Some(parent.clone()));
         }
@@ -677,6 +686,9 @@ fn event_defaults(event_type: &str) -> (&'static str, bool, bool) {
         "invalid" => ("Event", false, true),
         "copy" | "cut" | "paste" => ("ClipboardEvent", true, true),
         "popstate" => ("PopStateEvent", false, false),
+        "beforeunload" => ("BeforeUnloadEvent", false, true),
+        "pagehide" | "pageshow" => ("PageTransitionEvent", true, true),
+        "visibilitychange" => ("Event", true, false),
         "beforetoggle" => ("ToggleEvent", false, true),
         "toggle" => ("ToggleEvent", false, false),
         "hashchange" => ("HashChangeEvent", false, false),
@@ -1152,6 +1164,18 @@ impl ScriptRuntime {
         }
     }
 
+    // the document a page's or an iframe's window shows
+    fn shown_document(&self, target: ListenerTarget) -> Option<NodeId> {
+        match target {
+            ListenerTarget::Node(_) => None,
+            ListenerTarget::Window => Some(self.document_node()),
+            ListenerTarget::Object(id) => {
+                let document = self.frame_by_target(id)?.document.as_ref()?;
+                Some(document.id)
+            }
+        }
+    }
+
     fn target_value(&self, target: ListenerTarget) -> Value {
         match target {
             ListenerTarget::Node(node) => self.node_value(node),
@@ -1521,6 +1545,11 @@ impl ScriptRuntime {
         self.fire(ListenerTarget::Window, "load", HostEventFields::default())?;
         self.load_times.load_end = complete.max(self.clock as f64);
         self.note_load_times();
+        self.fire(
+            ListenerTarget::Window,
+            "pageshow",
+            HostEventFields::default(),
+        )?;
         if let Some(entry) = self.navigation_entry() {
             self.notify_perf_observers(&entry);
         }
@@ -1777,7 +1806,12 @@ impl ScriptRuntime {
                 }
                 _ => None,
             };
-            state.target = Some(self.target_value(target));
+            state.target = Some(match self.shown_document(target) {
+                Some(root) if event.trusted && ABOUT_THE_DOCUMENT.contains(&&*event_type) => {
+                    self.node_value(root)
+                }
+                _ => self.target_value(target),
+            });
             state.path = path.iter().map(|&item| self.target_value(item)).collect();
         }
         let inhibit_gc = event.interface == "MediaQueryListEvent";
@@ -1990,6 +2024,24 @@ impl ScriptRuntime {
         };
         self.gc_safepoint_allowed = prev_gc;
         match outcome {
+            // an onbeforeunload handler objects by returning anything
+            Ok(value)
+                if kind == CallbackKind::Handler && event.interface == "BeforeUnloadEvent" =>
+            {
+                if !matches!(value, Value::Undefined | Value::Null) {
+                    self.cancel_event(event);
+                    let unset = !matches!(event.field("returnValue"),
+                        Some(Value::String(text)) if !text.is_empty());
+                    if unset {
+                        match self.coerce_string(value) {
+                            Ok(reason) => {
+                                event.set_field("returnValue", Value::String(reason.into()));
+                            }
+                            Err(error) => self.report_exception(error),
+                        }
+                    }
+                }
+            }
             // window.onerror cancels by returning true, other handlers by returning false
             Ok(Value::Bool(true)) if kind == CallbackKind::ErrorHandler => self.cancel_event(event),
             Ok(Value::Bool(false)) if kind == CallbackKind::Handler => self.cancel_event(event),
@@ -2094,6 +2146,11 @@ impl ScriptRuntime {
                 let mut state = event.state.borrow_mut();
                 state.stop = true;
                 state.stop_immediate = true;
+                Ok(Value::Undefined)
+            }
+            (_, EventAccess::Set) if matches!(field, TextWritable) => {
+                let text = self.coerce_string(first)?;
+                event.set_field(name, Value::String(text.into()));
                 Ok(Value::Undefined)
             }
             ("returnValue", EventAccess::Set) => {
@@ -2273,7 +2330,7 @@ impl ScriptRuntime {
                 }
                 Number(default) => event.field(name).unwrap_or(Value::Number(default)),
                 Flag => event.field(name).unwrap_or(Value::Bool(false)),
-                Text => event.field(name).unwrap_or_else(|| {
+                Text | TextWritable => event.field(name).unwrap_or_else(|| {
                     // the one text member whose default is not the empty string
                     let unset = if name == "disposition" { "enforce" } else { "" };
                     Value::String(unset.into())
@@ -2462,6 +2519,7 @@ impl ScriptRuntime {
             "keyboardevent" => "KeyboardEvent",
             "focusevent" => "FocusEvent",
             "messageevent" => "MessageEvent",
+            "beforeunloadevent" => "BeforeUnloadEvent",
             _ => {
                 return Err(self.throw_value(dom_exception(
                     "NotSupportedError",

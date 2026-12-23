@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
@@ -1474,6 +1475,7 @@ where
         control,
         startup: Some(windows),
         windows: HashMap::default(),
+        leaving: Vec::new(),
         lifecycle,
         #[cfg(target_os = "windows")]
         had_window: false,
@@ -1512,6 +1514,8 @@ struct App<F> {
     // the windows to open once the loop starts
     startup: Option<Vec<WindowConfig>>,
     windows: HashMap<WindowId, AppWindow>,
+    // the engines of closed windows, each true until it has ended
+    leaving: Vec<Arc<AtomicBool>>,
     lifecycle: Lifecycle,
     #[cfg(target_os = "windows")]
     had_window: bool,
@@ -1613,9 +1617,10 @@ struct AppWindow {
     published: Arc<Mutex<Published>>,
     closing: bool,
     intercept_close: bool,
+    // whether the page has answered the last question if it may be closed
+    close_answered: Option<Arc<AtomicBool>>,
     #[cfg(target_os = "windows")]
     click_through: bool,
-    #[cfg(target_os = "windows")]
     proxy: EventLoopProxy<Request>,
     #[cfg(target_os = "windows")]
     composing: bool,
@@ -1733,9 +1738,9 @@ where
             published: self.control.published.clone(),
             closing: false,
             intercept_close: false,
+            close_answered: None,
             #[cfg(target_os = "windows")]
             click_through,
-            #[cfg(target_os = "windows")]
             proxy: self.control.proxy.clone(),
             #[cfg(target_os = "windows")]
             composing: false,
@@ -1793,8 +1798,7 @@ where
             if window.intercept_close {
                 window.deliver("window:close-requested", "{}");
             } else {
-                window.remember_geometry();
-                window.closing = true;
+                window.ask_to_close();
             }
         }
     }
@@ -1818,7 +1822,8 @@ where
             .collect::<Vec<_>>();
         for id in closed {
             if let Some(window) = self.windows.remove(&id) {
-                window.worker.shutdown();
+                self.leaving.retain(|alive| alive.load(Ordering::Acquire));
+                self.leaving.push(window.worker.shutdown());
                 self.control
                     .published()
                     .windows
@@ -3118,6 +3123,31 @@ impl AppWindow {
         }
     }
 
+    // closes the window once its page agrees; asked again while the page has not answered, as
+    // when a script hangs, it closes at once
+    fn ask_to_close(&mut self) {
+        let waiting = (self.close_answered.as_ref())
+            .is_some_and(|answered| !answered.load(Ordering::Acquire));
+        let answered = Arc::new(AtomicBool::new(false));
+        let (proxy, label) = (self.proxy.clone(), self.config.label.clone());
+        let heard = answered.clone();
+        let asked = !waiting
+            && self
+                .worker
+                .confirm_close(move |agreed| {
+                    heard.store(true, Ordering::Release);
+                    if agreed {
+                        let _ = proxy.send_event(Request::Act(label, WindowAction::Destroy));
+                    }
+                })
+                .is_ok();
+        self.close_answered = Some(answered);
+        if !asked {
+            self.remember_geometry();
+            self.closing = true;
+        }
+    }
+
     fn remember_geometry(&mut self) {
         if self.config.geometry_path.is_none() {
             return;
@@ -3415,7 +3445,17 @@ where
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         for (_, window) in self.windows.drain() {
-            window.worker.shutdown();
+            self.leaving.push(window.worker.shutdown());
+        }
+        // the process would end before the pages have heard and saved their storage
+        let until = std::time::Instant::now() + LEAVE_LIMIT;
+        while self
+            .leaving
+            .iter()
+            .any(|alive| alive.load(Ordering::Acquire))
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if let Some(exiting) = self.lifecycle.exiting.take() {
             exiting();
@@ -4831,6 +4871,8 @@ fn clamp_ime_cursor_area(
 }
 
 // ignores empty paths, normalizes file uris, and deduplicates repeated entries within one drop burst
+// how long the last pages get to hear that they are closed
+const LEAVE_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 // how often the place of files held over a window is looked at
 const HELD_FILES_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
 

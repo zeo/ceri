@@ -209,7 +209,8 @@ const WINDOW_INTERFACES: &str = "\
     AbstractRange AnalyserNode Animation AnimationEffect AnimationEvent AnimationPlaybackEvent \
     AnimationTimeline Attr Audio AudioBuffer AudioBufferSourceNode AudioContext \
     AudioDestinationNode AudioListener AudioNode AudioParam AudioParamMap \
-    AudioScheduledSourceNode AudioWorklet AudioWorkletNode BaseAudioContext BiquadFilterNode \
+    AudioScheduledSourceNode AudioWorklet AudioWorkletNode BaseAudioContext \
+    BeforeUnloadEvent BiquadFilterNode \
     BlobEvent CDATASection CSS CSSCharsetRule CSSConditionRule CSSContainerRule \
     CSSFontFaceRule CSSGroupingRule CSSImageValue CSSImportRule CSSKeyframeRule \
     CSSKeyframesRule CSSNestedDeclarations CSSRuleList MediaList \

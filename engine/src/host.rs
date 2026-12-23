@@ -867,6 +867,7 @@ pub(crate) enum EngineWorkerCommand {
         payload: String,
     },
     Inspector(crate::devtools::Inbound),
+    ConfirmClose(Box<dyn FnOnce(bool) + Send>),
     Shutdown,
 }
 
@@ -934,12 +935,9 @@ impl EngineWorker {
                         }
                     };
                     let _ = ready.send(Ok(()));
-                    run_engine_worker(
-                        EngineHost::new(browser, viewport),
-                        command_receiver,
-                        events,
-                        worker_a11y,
-                    );
+                    let mut host = EngineHost::new(browser, viewport);
+                    run_engine_worker(&mut host, command_receiver, events, worker_a11y);
+                    close_page(&mut host);
                 })) {
                     let _ = panic_events.send(EngineWorkerEvent::Failed(NavigationError::Script(
                         worker_panic_message(payload),
@@ -1021,14 +1019,16 @@ impl EngineWorker {
                         let _ = wake.try_send(EngineWorkerCommand::Wake);
                     }));
                     let _ = ready.send(Ok(()));
+                    let mut host = EngineHost::new(browser, viewport);
                     run_live_engine_worker(
-                        EngineHost::new(browser, viewport),
+                        &mut host,
                         command_receiver,
                         events,
                         notify,
                         page,
                         worker_a11y,
                     );
+                    close_page(&mut host);
                 })) {
                     let _ = panic_events.send(EngineWorkerEvent::Failed(NavigationError::Script(
                         worker_panic_message(payload),
@@ -1227,8 +1227,15 @@ impl EngineWorker {
             .map_err(|_| "engine worker stopped".to_string())
     }
 
-    pub fn shutdown(self) {
+    // ends the worker once the page has heard that it is closed; the flag clears when it has
+    pub fn shutdown(self) -> Arc<AtomicBool> {
         let _ = self.commands.try_send(EngineWorkerCommand::Shutdown);
+        self.alive
+    }
+
+    // asks the page whether it may be closed; the answer comes on the worker's thread
+    pub fn confirm_close(&self, answer: impl FnOnce(bool) + Send + 'static) -> Result<(), String> {
+        self.queue(EngineWorkerCommand::ConfirmClose(Box::new(answer)))
     }
 
     fn queue(&self, command: EngineWorkerCommand) -> Result<(), String> {
@@ -1291,13 +1298,20 @@ impl NavTracker {
     }
 }
 
+// the window is gone, so a page whose storage cannot be saved has nobody left to tell
+fn close_page(host: &mut EngineHost) {
+    if let Err(error) = host.browser.close_page() {
+        eprintln!("ceri: the page's storage was not saved: {error}");
+    }
+}
+
 fn run_engine_worker(
-    mut host: EngineHost,
+    host: &mut EngineHost,
     commands: Receiver<EngineWorkerCommand>,
     events: Sender<EngineWorkerEvent>,
     accessibility: Arc<a11y::SharedAccessibility>,
 ) {
-    let mut nav = NavTracker::capture(&host);
+    let mut nav = NavTracker::capture(host);
     while let Ok(command) = commands.recv() {
         if matches!(command, EngineWorkerCommand::Shutdown) {
             break;
@@ -1309,14 +1323,14 @@ fn run_engine_worker(
                 | EngineWorkerCommand::Reload { .. }
         ) || (host.browser.is_web_mode()
             && matches!(command, EngineWorkerCommand::Navigate { .. }));
-        let event = answer(&mut host, command, &accessibility);
+        let event = answer(host, command, &accessibility);
         if let Some(event) = event
             && events.send(event).is_err()
         {
             break;
         }
         if (host.browser.is_web_mode() || is_nav_cmd)
-            && let Some(nav_event) = nav.changed(&host, is_nav_cmd)
+            && let Some(nav_event) = nav.changed(host, is_nav_cmd)
             && events.send(nav_event).is_err()
         {
             break;
@@ -1337,7 +1351,7 @@ fn run_engine_worker(
 // a worker that keeps its page's clock in real time and sleeps until the page, a command or
 // a waker has work for it
 fn run_live_engine_worker(
-    mut host: EngineHost,
+    host: &mut EngineHost,
     commands: Receiver<EngineWorkerCommand>,
     events: Sender<EngineWorkerEvent>,
     notify: Waker,
@@ -1373,7 +1387,7 @@ fn run_live_engine_worker(
     let mut fine_timer = false;
     // whether a frame has been made since the page last rested
     let mut reserved = false;
-    let mut nav = NavTracker::capture(&host);
+    let mut nav = NavTracker::capture(host);
     // longer than the second a live readout or a clock waits between its frames
     const REST_AFTER: Duration = Duration::from_secs(5);
     // a render that failed leaves the page stale, and asking again at once would fail the
@@ -1542,7 +1556,7 @@ fn run_live_engine_worker(
         );
         let event = match command {
             Some(EngineWorkerCommand::Shutdown) => break,
-            Some(command) => answer(&mut host, command, &accessibility),
+            Some(command) => answer(host, command, &accessibility),
             None => None,
         };
         if is_nav_cmd || is_explicit_advance {
@@ -1593,7 +1607,7 @@ fn run_live_engine_worker(
                 break;
             }
         }
-        if let Some(nav_event) = nav.changed(&host, is_nav_cmd)
+        if let Some(nav_event) = nav.changed(host, is_nav_cmd)
             && !send(nav_event)
         {
             break;
@@ -1996,6 +2010,10 @@ fn answer(
                     }
                 }
             }
+            return None;
+        }
+        EngineWorkerCommand::ConfirmClose(answer) => {
+            answer(host.browser.confirm_leaving());
             return None;
         }
         EngineWorkerCommand::Shutdown => return None,
