@@ -14,6 +14,7 @@ mod date_patterns;
 mod date_patterns_data;
 mod locale_texts;
 mod number_format;
+mod zone_names;
 
 pub(super) use locale_texts::Texts;
 use locale_texts::speaks;
@@ -265,7 +266,7 @@ pub(super) fn supported_zones() -> Vec<String> {
 impl ScriptRuntime {
     // the embedder's zone as an identifier a page can hand back as a timeZone option: its
     // name where that is a zone's, and its offset from UTC now where it is a display name
-    fn host_zone_identifier(&self) -> String {
+    pub(super) fn host_zone_identifier(&self) -> String {
         let now = self.now_milliseconds();
         let named = self.time_zone.name(now);
         let named = named.and_then(|name| canonical_zone(&name));
@@ -279,6 +280,15 @@ impl ScriptRuntime {
             ),
         })
     }
+}
+
+// what a date's own text calls the embedder's zone: its english name where the embedder names it
+// by identifier, and otherwise the embedder's name
+pub(super) fn date_zone_name(name: String, time: f64) -> String {
+    let seconds = (time / 1000.0).floor() as i64;
+    canonical_zone(&name)
+        .and_then(|zone| zone_names::zone_name("en-US", &zone, seconds, true, false))
+        .unwrap_or(name)
 }
 
 // a canonical zone's offset from UTC, in seconds, at a time value
@@ -1415,7 +1425,7 @@ impl ScriptRuntime {
         let offset = ((local - time) / 1000.0).round() as i64;
         let zone = match &options.zone {
             Some(zone) => Some(zone.clone()),
-            None => self.time_zone.name(time),
+            None => Some(self.host_zone_identifier()),
         };
         (local, offset, zone)
     }
@@ -2242,6 +2252,70 @@ mod tests {
             accounting: false,
             currency_display: "symbol",
         }
+    }
+
+    #[test]
+    fn time_zone_names_follow_the_zones_history() {
+        struct Paris;
+        impl crate::script::dates::TimeZone for Paris {
+            fn offset_minutes(&self, _: f64) -> i32 {
+                60
+            }
+            fn name(&self, _: f64) -> Option<String> {
+                Some("Europe/Paris".to_string())
+            }
+        }
+        let document = crate::dom::Document::parse_markup("").unwrap();
+        let mut runtime =
+            crate::script::ScriptRuntime::new(std::rc::Rc::new(std::cell::RefCell::new(document)));
+        runtime.set_time_zone(std::rc::Rc::new(Paris));
+        let names = runtime
+            .evaluate_script(
+                r#"
+                const names = (locale, timeZone, ...date) => ["long", "short", "longGeneric", "shortGeneric"]
+                    .map((timeZoneName) => new Intl.DateTimeFormat(locale, { timeZone, timeZoneName })
+                        .formatToParts(Date.UTC(...date)).find((part) => part.type === "timeZoneName").value)
+                    .join("|");
+                [
+                    names("en-GB", "Asia/Tehran", 2020, 6),
+                    names("en-GB", "Europe/Moscow", 2012, 6),
+                    names("en-GB", "Europe/Istanbul", 2010, 6),
+                    names("en-GB", "America/Sao_Paulo", 2018, 0),
+                    names("en-GB", "Africa/Casablanca", 2026, 1, 25),
+                    names("en-GB", "Europe/Dublin", 2026, 6),
+                    names("en-GB", "Africa/Algiers", 2026, 6),
+                    names("en-GB", "Asia/Kolkata", 1900, 6),
+                    names("en-GB", "Etc/GMT+5", 2026, 0),
+                    names("de", "America/New_York", 2026, 0),
+                    names("ja", "UTC", 2026, 0),
+                    names("da", "Asia/Kolkata", 2026, 0),
+                    names("he", "Asia/Dubai", 2026, 0),
+                    new Intl.DateTimeFormat("de", { timeStyle: "full", timeZone: "UTC" }).format(0),
+                    new Date(0).toString(),
+                ].join("\n")
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            names.lines().collect::<Vec<_>>(),
+            [
+                "Iran Daylight Time|GMT+4:30|Iran Time|Iran Time",
+                "Moscow Standard Time|GMT+4|Moscow Standard Time|Moscow Time",
+                "Eastern European Summer Time|EEST|Eastern European Time|EET",
+                "Brasilia Summer Time|GMT-2|Brasilia Time|São Paulo Time",
+                "GMT+00:00|GMT+0|Morocco Time|Morocco Time",
+                "Irish Standard Time|GMT+1|Ireland Time|Ireland Time",
+                "Central European Standard Time|CET|Central European Standard Time|CET (Algiers)",
+                "GMT+05:21:10|GMT+5:21:10|India Time|India Time",
+                "GMT-05:00|GMT-5|GMT-05:00|GMT-5",
+                "Nordamerikanische Ostküsten-Normalzeit|GMT-5|Nordamerikanische Ostküstenzeit|New York (Ortszeit)",
+                "協定世界時|UTC|GMT+00:00|GMT+0",
+                "Indisk normaltid|GMT+5.30|Indisk normaltid|Indien-tid",
+                "שעון מדינות המפרץ|GMT\u{200e}+4\u{200e}|שעון מדינות המפרץ|שעון איחוד האמירויות הערביות",
+                "00:00:00 Koordinierte Weltzeit",
+                "Thu Jan 01 1970 01:00:00 GMT+0100 (Central European Standard Time)",
+            ]
+        );
     }
 
     #[test]

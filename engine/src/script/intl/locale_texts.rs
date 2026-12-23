@@ -1,11 +1,16 @@
 // the texts each locale writes numbers, units, lists, relative times and names with, read from
-// the table tools/locale_texts.mjs makes
+// the table tools/locale_texts.mjs makes, and time zones, from the one tools/zone_texts.mjs makes
 
 use super::super::*;
 use crate::inflate::zlib_decompress;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-static TABLE: &[u8] = include_bytes!("locale_texts.bin");
+static TEXTS: &[u8] = include_bytes!("locale_texts.bin");
+static ZONES: &[u8] = include_bytes!("zone_texts.bin");
+
+const FORMATS: usize = 0;
+const NAMES: usize = 1;
+const ZONE_NAMES: usize = 2;
 
 const SEPARATOR: char = '\u{1f}';
 pub(super) const COUNTS: [&str; 6] = ["zero", "one", "two", "few", "many", "other"];
@@ -14,32 +19,34 @@ type Rows = HashMap<&'static str, &'static str>;
 // the tags a set of rows serves, the language's own first
 type Sections = Vec<(Vec<&'static str>, Rows)>;
 
-// where a language's two streams lie in the table, formats before names
-// a language with its two packed streams, the formats and the names
-type Packed = (&'static str, [&'static [u8]; 2]);
+// a language with the packed streams a table has for it: its formats and its names, or its zones
+type Packed = (&'static str, Vec<&'static [u8]>);
 
 pub(super) fn speaks(language: &str) -> bool {
-    INDEX.iter().any(|(known, _)| *known == language)
+    INDEX[0].iter().any(|(known, _)| *known == language)
 }
 
-static INDEX: LazyLock<Vec<Packed>> = LazyLock::new(|| {
-    let end = TABLE.iter().position(|&byte| byte == b'\n').unwrap_or(0);
-    let streams = &TABLE[end + 1..];
-    let index = std::str::from_utf8(&TABLE[..end]).unwrap_or_default();
-    index
+static INDEX: LazyLock<[Vec<Packed>; 2]> = LazyLock::new(|| [index(TEXTS), index(ZONES)]);
+
+fn index(table: &'static [u8]) -> Vec<Packed> {
+    let end = table.iter().position(|&byte| byte == b'\n').unwrap_or(0);
+    let streams = &table[end + 1..];
+    std::str::from_utf8(&table[..end])
+        .unwrap_or_default()
         .split(';')
         .filter_map(|entry| {
-            let mut fields = entry.split(' ');
-            let language = fields.next()?;
-            let mut stream = || {
-                let start: usize = fields.next()?.parse().ok()?;
-                let length: usize = fields.next()?.parse().ok()?;
-                streams.get(start..start + length)
-            };
-            Some((language, [stream()?, stream()?]))
+            let (language, places) = entry.split_once(' ')?;
+            let places: Vec<usize> = places.split(' ').flat_map(str::parse).collect();
+            let streams = places
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter_map(|place| streams.get(place[0]..place[0] + place[1]))
+                .collect();
+            Some((language, streams))
         })
         .collect()
-});
+}
 
 // each stream is unpacked once and kept for the life of the process
 static UNPACKED: Mutex<Vec<(&'static str, usize, &'static Sections)>> = Mutex::new(Vec::new());
@@ -68,8 +75,13 @@ fn sections(language: &str, kind: usize) -> Option<&'static Sections> {
     {
         return Some(held);
     }
-    let (name, streams) = INDEX.iter().find(|(name, _)| *name == language)?;
-    let held: &'static Sections = Box::leak(Box::new(unpack(streams[kind])));
+    let (table, stream) = if kind == ZONE_NAMES {
+        (1, 0)
+    } else {
+        (0, kind)
+    };
+    let (name, streams) = INDEX[table].iter().find(|(name, _)| *name == language)?;
+    let held: &'static Sections = Box::leak(Box::new(unpack(streams.get(stream)?)));
     unpacked.push((name, kind, held));
     Some(held)
 }
@@ -83,11 +95,20 @@ pub(in crate::script) struct Texts {
 
 impl Texts {
     pub(in crate::script) fn formats(locale: &str) -> Texts {
-        Texts::of(locale, 0)
+        Texts::of(locale, FORMATS)
     }
 
     pub(in crate::script) fn names(locale: &str) -> Texts {
-        Texts::of(locale, 1)
+        Texts::of(locale, NAMES)
+    }
+
+    pub(super) fn zones(locale: &str) -> Texts {
+        Texts::of(locale, ZONE_NAMES)
+    }
+
+    // what no language changes about time zones
+    pub(super) fn zone_places() -> Texts {
+        Texts::of("zones", ZONE_NAMES)
     }
 
     fn of(locale: &str, kind: usize) -> Texts {

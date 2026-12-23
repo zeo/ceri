@@ -16,7 +16,8 @@ const MONTHS: [&str; 12] = [
 pub trait TimeZone {
     // minutes to add to UTC for local time at the given instant
     fn offset_minutes(&self, utc_milliseconds: f64) -> i32;
-    // the zone's display name at the given instant, such as "Central European Standard Time"
+    // the zone's identifier, such as "Europe/Berlin", or where only that is known its display
+    // name at the given instant, such as "Central European Standard Time"
     fn name(&self, _utc_milliseconds: f64) -> Option<String> {
         None
     }
@@ -702,8 +703,13 @@ impl ScriptRuntime {
         format!(
             "{} {}",
             date_text(local),
-            time_text(local, offset, self.time_zone.name(time))
+            time_text(local, offset, self.zone_text(time))
         )
+    }
+
+    fn zone_text(&self, time: f64) -> Option<String> {
+        let name = self.time_zone.name(time)?;
+        Some(super::intl::date_zone_name(name, time))
     }
 
     fn numbers(&mut self, arguments: &[Value], count: usize) -> Result<Vec<f64>, ScriptError> {
@@ -970,7 +976,7 @@ impl ScriptRuntime {
                     M::ToTimeString => time_text(
                         self.local(time),
                         self.time_zone.offset_minutes(time),
-                        self.time_zone.name(time),
+                        self.zone_text(time),
                     ),
                     M::ToUtcString => utc_string(time),
                     _ => {

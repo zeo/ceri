@@ -3,9 +3,7 @@
 // the pattern formats a wall clock time into typed parts
 
 use super::DateOptions;
-use super::date_patterns_data::{
-    DATE_LOCALES, DATE_SKELETONS, PATTERN_ZONES, STRINGS, TIME_SKELETONS,
-};
+use super::date_patterns_data::{DATE_LOCALES, DATE_SKELETONS, STRINGS, TIME_SKELETONS};
 use super::number_format::digits_in;
 
 const WEEKDAY_STYLES: [&str; 4] = ["", "narrow", "short", "long"];
@@ -34,7 +32,8 @@ const PERIODS: usize = WEEKDAYS + 8 * 7;
 const ERAS: usize = PERIODS + 2;
 const DIGITS: usize = ERAS + 4;
 const GMT: usize = DIGITS + 1;
-const ZONES: usize = GMT + 10;
+
+use super::zone_names::zone_name;
 
 pub(super) struct Part {
     pub(super) kind: &'static str,
@@ -285,71 +284,30 @@ fn padded(value: i64, width: usize) -> String {
     format!("{value:0width$}")
 }
 
-// a zone's name in a style, or its offset in the locale's GMT format
-fn zone_name(
-    locale: &Locale,
-    digits: &str,
-    letter: char,
-    count: usize,
-    zone: Option<&str>,
-    offset_seconds: i64,
-) -> String {
-    let long = count >= 4;
-    let named = match letter {
-        'z' => Some(if long { 1 } else { 0 }),
-        'v' => Some(if long { 3 } else { 2 }),
-        _ => None,
-    };
-    if let (Some(style), Some(zone)) = (named, zone) {
-        let primary = super::super::tz::primary(zone).unwrap_or(zone);
-        let primary = if matches!(primary, "Etc/UTC" | "Etc/GMT") {
-            "UTC"
-        } else {
-            primary
-        };
-        if let Some(index) = PATTERN_ZONES.iter().position(|found| *found == primary)
-            && let Some((_, found)) = super::super::tz::lookup(primary)
-        {
-            let january = i64::from(found.offset(1_704_110_400));
-            let july = i64::from(found.offset(1_720_094_400));
-            let season = if offset_seconds == january {
-                Some(0)
-            } else if offset_seconds == july {
-                Some(1)
-            } else {
-                None
-            };
-            if let Some(season) = season {
-                let name = locale.text(ZONES + (index * 4 + style) * 2 + season);
-                if !name.is_empty() {
-                    return name.to_string();
-                }
-            }
-        }
-    }
+// an offset in the locale's GMT format
+fn offset_text(locale: &Locale, digits: &str, long: bool, offset_seconds: i64) -> String {
     let base = GMT + if long { 5 } else { 0 };
     if offset_seconds == 0 {
         return locale.text(base).to_string();
     }
-    let sign = if offset_seconds < 0 {
-        locale.text(base + 3)
-    } else {
-        locale.text(base + 4)
-    };
-    let minutes = offset_seconds.abs() / 60;
-    let (hours, rest) = (minutes / 60, minutes % 60);
-    let number = if long {
-        format!("{hours:02}:{rest:02}")
-    } else if rest == 0 {
+    let prefix = locale.text(base + if offset_seconds < 0 { 1 } else { 2 });
+    let separator = locale.text(base + 4);
+    let (minutes, seconds) = (offset_seconds.abs() / 60, offset_seconds.abs() % 60);
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    let mut number = if long {
+        format!("{hours:02}{separator}{minutes:02}")
+    } else if minutes == 0 && seconds == 0 {
         hours.to_string()
     } else {
-        format!("{hours}:{rest:02}")
+        format!("{hours}{separator}{minutes:02}")
     };
+    if seconds != 0 {
+        number.push_str(&format!("{separator}{seconds:02}"));
+    }
     format!(
-        "{}{sign}{}{}",
-        locale.text(base + 1),
+        "{prefix}{}{}",
         digits_in(&number, digits),
-        locale.text(base + 2)
+        locale.text(base + 3)
     )
 }
 
@@ -494,9 +452,14 @@ pub(super) fn format_parts(
                 push("fractionalSecond", digits_in(&text, digits));
             }
             'z' | 'v' | 'V' | 'O' | 'Z' | 'X' | 'x' => {
+                let long = count >= 4;
+                let name = zone.filter(|_| matches!(c, 'z' | 'v')).and_then(|zone| {
+                    let instant = (local / 1000.0).floor() as i64 - offset_seconds;
+                    zone_name(&options.locale, zone, instant, long, c == 'v')
+                });
                 push(
                     "timeZoneName",
-                    zone_name(&locale, digits, c, count, zone, offset_seconds),
+                    name.unwrap_or_else(|| offset_text(&locale, digits, long, offset_seconds)),
                 );
             }
             _ => push("literal", c.to_string().repeat(count)),

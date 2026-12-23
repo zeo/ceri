@@ -5,7 +5,7 @@
 #
 # date_patterns.html runs in a headless Edge: for every option set V8 can be given it formats
 # sample times to parts and turns the parts back into the CLDR pattern behind them, and it
-# reads month, weekday, era, day period and zone names the same way; strings shared between
+# reads month, weekday, era and day period names the same way; strings shared between
 # locales are stored once
 
 import html
@@ -27,23 +27,11 @@ LOCALES = [
     "zh-HK", "lt-LT", "lv-LV", "et-EE", "ca-ES", "fil-PH", "ur-PK", "ta-IN", "kk-KZ",
 ]
 
-ZONES = [
-    "America/New_York", "America/Chicago", "America/Denver", "America/Phoenix",
-    "America/Los_Angeles", "America/Anchorage", "Pacific/Honolulu", "America/Toronto",
-    "America/Vancouver", "America/Mexico_City", "America/Sao_Paulo", "America/Halifax",
-    "America/St_Johns", "Europe/London", "Europe/Dublin", "Europe/Lisbon", "Europe/Paris",
-    "Europe/Berlin", "Europe/Madrid", "Europe/Rome", "Europe/Amsterdam", "Europe/Warsaw",
-    "Europe/Kyiv", "Europe/Athens", "Europe/Istanbul", "Europe/Moscow", "Asia/Dubai",
-    "Asia/Kolkata", "Asia/Shanghai", "Asia/Hong_Kong", "Asia/Tokyo", "Asia/Seoul",
-    "Asia/Singapore", "Asia/Jakarta", "Australia/Sydney", "Australia/Perth",
-    "Australia/Adelaide", "Pacific/Auckland", "Africa/Johannesburg", "Africa/Cairo", "UTC",
-]
-
 DATE_SKELETONS = 4 * 3 * 6 * 3
 TIME_SKELETONS = 5 * 3 * 3 * 7
 # dates, times, glue, the default hour, date and time styles, months, weekdays, day periods,
-# eras, digits, the GMT format and the zone names, as the runtime reads them
-ROW = DATE_SKELETONS + TIME_SKELETONS + 4 + 1 + 4 + 4 + 72 + 56 + 2 + 4 + 1 + 10 + len(ZONES) * 8
+# eras, digits and the GMT format, as the runtime reads them
+ROW = DATE_SKELETONS + TIME_SKELETONS + 4 + 1 + 4 + 4 + 72 + 56 + 2 + 4 + 1 + 10
 
 
 def edge_path(given):
@@ -102,7 +90,6 @@ def main(output, edge=None):
         "",
         f"pub(super) const DATE_SKELETONS: usize = {DATE_SKELETONS};",
         f"pub(super) const TIME_SKELETONS: usize = {TIME_SKELETONS};",
-        f"pub(super) const PATTERN_ZONES: &[&str] = &[{', '.join(rust_string(zone) for zone in ZONES)}];",
         "",
     ]
     entries = []

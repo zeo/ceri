@@ -397,6 +397,8 @@ fn read_selection(path: &Path) -> Result<FileSelection, NavigationError> {
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::cell::RefCell;
+    use windows::Globalization::Calendar;
     use windows::Win32::Foundation::{FILETIME, GlobalFree, HANDLE, HGLOBAL, SYSTEMTIME};
     use windows::Win32::Globalization::GetUserDefaultLocaleName;
     use windows::Win32::System::DataExchange::{
@@ -408,8 +410,9 @@ mod platform {
     };
     use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
     use windows::Win32::System::Time::{
-        FileTimeToSystemTime, GetTimeZoneInformation, SystemTimeToFileTime,
-        SystemTimeToTzSpecificLocalTime, TIME_ZONE_INFORMATION,
+        DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
+        GetTimeZoneInformation, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+        TIME_ZONE_INFORMATION,
     };
     // 100-nanosecond intervals between 1601-01-01 and the Unix epoch
     const EPOCH_IN_FILE_TIME: i64 = 116_444_736_000_000_000;
@@ -466,7 +469,36 @@ mod platform {
         (length > 1).then(|| String::from_utf16_lossy(&name[..length as usize - 1]))
     }
 
+    // the zone's identifier, and its Windows name where the system gives none
     pub(super) fn zone_name(utc_milliseconds: f64) -> Option<String> {
+        zone_identifier().or_else(|| zone_display_name(utc_milliseconds))
+    }
+
+    fn zone_identifier() -> Option<String> {
+        type Known = ([u16; 128], Option<String>);
+        thread_local! {
+            static KNOWN: RefCell<Option<Known>> = const { RefCell::new(None) };
+        }
+        let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        // SAFETY: the structure is DYNAMIC_TIME_ZONE_INFORMATION and lives across the call
+        unsafe { GetDynamicTimeZoneInformation(&mut zone) };
+        KNOWN.with_borrow_mut(|known| {
+            if let Some((key, identifier)) = known
+                && *key == zone.TimeZoneKeyName
+            {
+                return identifier.clone();
+            }
+            let identifier = Calendar::new()
+                .and_then(|calendar| calendar.GetTimeZone())
+                .ok()
+                .map(|identifier| identifier.to_string())
+                .filter(|identifier| !identifier.is_empty());
+            *known = Some((zone.TimeZoneKeyName, identifier.clone()));
+            identifier
+        })
+    }
+
+    fn zone_display_name(utc_milliseconds: f64) -> Option<String> {
         let zone = zone_information();
         let standard = -(zone.Bias + zone.StandardBias);
         let name = if local_offset_minutes(utc_milliseconds) == standard {
@@ -733,7 +765,24 @@ mod platform {
         }
 
         pub(in super::super) fn zone_name(utc_milliseconds: f64) -> Option<String> {
-            local(utc_milliseconds).and_then(|(_, zone)| zone)
+            zone_identifier().or_else(|| local(utc_milliseconds).and_then(|(_, zone)| zone))
+        }
+
+        // what localtime itself goes by: TZ, else the zone file /etc/localtime links to
+        fn zone_identifier() -> Option<String> {
+            let zone = match std::env::var("TZ") {
+                Ok(zone) => zone.trim_start_matches(':').to_string(),
+                Err(_) => std::fs::read_link("/etc/localtime")
+                    .ok()?
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+            let name = zone
+                .rsplit_once("zoneinfo/")
+                .map_or(zone.as_str(), |(_, name)| name);
+            // a rule such as CET-1CEST names no zone
+            let named = name.contains('/') || !name.contains(|c: char| c.is_ascii_digit());
+            (named && !name.is_empty() && !name.starts_with('/')).then(|| name.to_string())
         }
     }
 
@@ -827,8 +876,16 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopClipboard, DesktopFilePicker, posix_locale_tag, user_locale};
-    use ceri_engine::{ClipboardProvider, FilePickerRequest};
+    use super::{
+        DesktopClipboard, DesktopFilePicker, DesktopTimeZone, posix_locale_tag, user_locale,
+    };
+    use ceri_engine::{ClipboardProvider, FilePickerRequest, TimeZone};
+
+    #[test]
+    fn desktop_time_zone_is_named_by_identifier() {
+        let name = DesktopTimeZone.name(0.0).unwrap();
+        assert!(name.contains('/') || name == "UTC", "{name}");
+    }
 
     #[test]
     fn a_clipboard_bitmap_reads_bottom_up_as_rgba() {

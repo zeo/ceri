@@ -373,6 +373,51 @@ impl Zone {
         self.types[usize::from(self.indices[after - 1])].0
     }
 
+    // whether an instant is in daylight time. where the winter's time is the one the data marks,
+    // as in Ireland, the summer's is daylight time all the same
+    pub(super) fn is_daylight(&self, seconds: i64) -> bool {
+        let after = self.times.partition_point(|&time| time <= seconds);
+        if after == 0 {
+            return false;
+        }
+        let turned = self.rule.as_ref().is_some_and(|rule| {
+            rule.daylight
+                .is_some_and(|(daylight, ..)| daylight < rule.standard)
+        });
+        if after == self.times.len()
+            && let Some(rule) = &self.rule
+        {
+            return (rule.offset(seconds) != rule.standard) != turned;
+        }
+        let segment = |index: usize| {
+            let kind = self.indices.get(index)?;
+            self.types.get(usize::from(*kind)).copied()
+        };
+        let winter = |index: usize| {
+            let Some((offset, true)) = segment(index) else {
+                return false;
+            };
+            [index.checked_sub(1), Some(index + 1)]
+                .into_iter()
+                .flatten()
+                .filter_map(segment)
+                .all(|(beside, marked)| !marked && beside > offset)
+        };
+        let index = after - 1;
+        match segment(index) {
+            Some((_, true)) => !winter(index),
+            _ => {
+                index > 0
+                    && winter(index - 1)
+                    && if index + 1 < self.indices.len() {
+                        winter(index + 1)
+                    } else {
+                        turned
+                    }
+            }
+        }
+    }
+
     // the instants whose wall clock reads a local time: one, two in a fold, none in a gap
     pub(super) fn possible(&self, local: i64) -> Vec<i64> {
         let mut found: Vec<i64> = [self.offset(local - DAY), self.offset(local + DAY)]

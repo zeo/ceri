@@ -33,7 +33,7 @@ pub(super) enum LocaleMember {
 pub(super) struct LocaleTag {
     pub(super) language: String,
     script: Option<String>,
-    region: Option<String>,
+    pub(super) region: Option<String>,
     variants: Vec<String>,
     attributes: Vec<String>,
     keywords: Vec<(String, String)>,

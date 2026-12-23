@@ -1,22 +1,11 @@
 <!doctype html>
 <meta charset="utf-8">
 <!-- read by tools/date_patterns.py in a headless Edge: for each locale it formats sample times
-     to parts and writes back the CLDR pattern, names and zone names that produced them, so
+     to parts and writes back the CLDR pattern and names that produced them, so
      ceri's tables match the CLDR the browser carries -->
 <pre id="out"></pre>
 <script>
 const LOCALES = JSON.parse(decodeURIComponent(location.hash.slice(1)));
-const ZONES = [
-  "America/New_York", "America/Chicago", "America/Denver", "America/Phoenix",
-  "America/Los_Angeles", "America/Anchorage", "Pacific/Honolulu", "America/Toronto",
-  "America/Vancouver", "America/Mexico_City", "America/Sao_Paulo", "America/Halifax",
-  "America/St_Johns", "Europe/London", "Europe/Dublin", "Europe/Lisbon", "Europe/Paris",
-  "Europe/Berlin", "Europe/Madrid", "Europe/Rome", "Europe/Amsterdam", "Europe/Warsaw",
-  "Europe/Kyiv", "Europe/Athens", "Europe/Istanbul", "Europe/Moscow", "Asia/Dubai",
-  "Asia/Kolkata", "Asia/Shanghai", "Asia/Hong_Kong", "Asia/Tokyo", "Asia/Seoul",
-  "Asia/Singapore", "Asia/Jakarta", "Australia/Sydney", "Australia/Perth",
-  "Australia/Adelaide", "Pacific/Auckland", "Africa/Johannesburg", "Africa/Cairo", "UTC",
-];
 const WEEKDAYS = ["", "narrow", "short", "long"];
 const YEARS = ["", "2-digit", "numeric"];
 const MONTHS = ["", "2-digit", "numeric", "narrow", "short", "long"];
@@ -100,7 +89,7 @@ function pattern(locale, options, table) {
       case "minute": out += fromNative(value).length === 2 ? "mm" : "m"; break;
       case "second": out += fromNative(value).length === 2 ? "ss" : "s"; break;
       case "fractionalSecond": out += "S".repeat(value.length); break;
-      case "timeZoneName": out += ZONE_LETTERS[options.timeZoneName] || "z"; break;
+      case "timeZoneName": out += ZONE_LETTERS[options.timeZoneName] || (options.timeStyle === "full" ? "zzzz" : "z"); break;
       case "era": out += "G"; break;
       default: out += quote(value);
     }
@@ -117,25 +106,13 @@ function zoneParts(locale, table) {
     const plus = name("Asia/Kolkata");
     const zero = name("UTC");
     const isDigit = (c) => /\d/.test(c) || table.digits.includes(c);
-    const first = [...minus].findIndex(isDigit);
-    let end = minus.length;
-    while (end > first && !isDigit(minus[end - 1])) end -= 1;
-    const prefix = minus.slice(0, first - 1);
-    parts.push(zero, prefix, minus.slice(end), minus[first - 1], plus[prefix.length]);
+    const before = (text) => text.slice(0, [...text].findIndex(isDigit));
+    let end = plus.length;
+    while (!isDigit(plus[end - 1])) end -= 1;
+    const separator = [...plus.slice(before(plus).length)].find((c) => !isDigit(c));
+    parts.push(zero, before(minus), before(plus), plus.slice(end), separator);
   }
   return parts;
-}
-
-function zoneNames(locale) {
-  const values = [];
-  for (const zone of ZONES) {
-    for (const style of ["short", "long", "shortGeneric", "longGeneric"]) {
-      for (const time of [Date.UTC(2024, 0, 1, 12), Date.UTC(2024, 6, 4, 12)]) {
-        values.push(new Intl.DateTimeFormat(locale, { timeZoneName: style, timeZone: zone }).formatToParts(time).find((part) => part.type === "timeZoneName").value);
-      }
-    }
-  }
-  return values;
 }
 
 const result = {};
@@ -170,7 +147,7 @@ for (const locale of LOCALES) {
   for (const style of ["full", "long", "medium", "short"]) values.push(pattern(locale, { timeStyle: style }, table));
   for (const list of table.months) values.push(...list);
   for (const list of table.weekdays) values.push(...list);
-  values.push(...table.periods, ...table.eras, table.digits, ...zoneParts(locale, table), ...zoneNames(locale));
+  values.push(...table.periods, ...table.eras, table.digits, ...zoneParts(locale, table));
   result[locale] = values;
 }
 document.getElementById("out").textContent = JSON.stringify(result);
