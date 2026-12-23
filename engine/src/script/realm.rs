@@ -7445,6 +7445,17 @@ impl ScriptRuntime {
         }
     }
 
+    fn illegal_constructor(&mut self, callee: Option<&ObjectHandle>) -> ScriptError {
+        let name = callee.and_then(|callee| match callee.borrow().get("name") {
+            Some(Value::String(name)) => Some(name.to_string()),
+            _ => None,
+        });
+        self.type_error(match name {
+            Some(name) => format!("Failed to construct '{name}': Illegal constructor"),
+            None => "Illegal constructor".into(),
+        })
+    }
+
     pub(super) fn construct_native(
         &mut self,
         native: Native,
@@ -7688,13 +7699,16 @@ impl ScriptRuntime {
             Native::Cssom(super::cssom::CssomMember::SheetConstructor) => {
                 self.construct_sheet(arguments, new_target)
             }
-            Native::Cssom(_) => Err(self.type_error("Illegal constructor")),
+            Native::Cssom(_) => Err(self.illegal_constructor(active)),
             Native::Font(super::fontfaces::FontMember::FaceConstructor) => {
                 self.construct_font_face(arguments, new_target)
             }
-            Native::Font(_) => Err(self.type_error("Illegal constructor")),
+            Native::Font(_) => Err(self.illegal_constructor(active)),
             Native::MatrixConstructor(read_only) => {
                 self.construct_matrix(read_only, arguments, new_target)
+            }
+            Native::Stream(function) if function.is_illegal() => {
+                Err(self.illegal_constructor(active))
             }
             Native::Stream(function) => self.construct_stream(&function, arguments, new_target),
             Native::Promise(function)
@@ -7729,7 +7743,7 @@ impl ScriptRuntime {
                 self.construct_perf_observer(member, arguments, new_target)
             }
             Native::PortConstructor | Native::IllegalConstructor => {
-                Err(self.type_error("Illegal constructor"))
+                Err(self.illegal_constructor(active))
             }
             Native::UrlConstructor => self.construct_url(arguments, new_target),
             Native::UrlSearchParamsConstructor => {

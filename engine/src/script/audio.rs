@@ -3105,7 +3105,10 @@ impl ScriptRuntime {
                 }
                 Ok(node)
             }
-            _ => Err(self.type_error("Illegal constructor")),
+            _ => Err(self.type_error(format!(
+                "Failed to construct '{}': Illegal constructor",
+                class_name(class)
+            ))),
         }
     }
 

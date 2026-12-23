@@ -294,10 +294,13 @@ impl ScriptRuntime {
     // or a new element named by the definition
     pub(super) fn construct_custom_element(
         &mut self,
+        interface: &str,
         new_target: &Value,
     ) -> Result<Value, ScriptError> {
         let Some(index) = self.definition_for_constructor(new_target) else {
-            return Err(self.type_error("Illegal constructor"));
+            return Err(self.type_error(format!(
+                "Failed to construct '{interface}': Illegal constructor"
+            )));
         };
         let prototype = self.prototype_from_constructor(new_target)?;
         let node = match self.custom_definitions[index]

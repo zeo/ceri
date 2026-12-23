@@ -1340,7 +1340,9 @@ impl ScriptRuntime {
                     .insert(id, MediaStreamState { stream_id, tracks });
                 Ok(Value::Object(obj))
             }
-            MediaRecorderMember::TrackCtor => Err(self.type_error("Illegal constructor")),
+            MediaRecorderMember::TrackCtor => {
+                Err(self.type_error("Failed to construct 'MediaStreamTrack': Illegal constructor"))
+            }
             MediaRecorderMember::BlobEventCtor => {
                 let event_type = self.coerce_string(arg(0))?;
                 let init = arg(1);

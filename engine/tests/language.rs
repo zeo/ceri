@@ -8296,6 +8296,7 @@ fn highlights_hold_ranges_and_check_what_they_are_given() {
             console.log(said(() => Highlight()));
             console.log(said(() => new HighlightRegistry()));
             console.log(said(() => new AbstractRange()));
+            console.log(said(() => new Node()), said(() => new AudioNode()), said(() => new AbortSignal()));
             console.log(said(() => new StaticRange()));
             console.log(said(() => new StaticRange({startOffset: 1, endContainer: text, endOffset: 2})));
             console.log(said(() => { const a = document.createAttribute("q"); return new StaticRange({startContainer: a, startOffset: 0, endContainer: a, endOffset: 0}); }));
@@ -8314,8 +8315,9 @@ fn highlights_hold_ranges_and_check_what_they_are_given() {
             "TypeError: Failed to execute 'set' on 'HighlightRegistry': parameter 2 is not of type 'Highlight'.",
             "TypeError: Failed to construct 'Highlight': parameter 2 is not of type 'AbstractRange'.",
             "TypeError: Failed to construct 'Highlight': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
-            "TypeError: Illegal constructor",
+            "TypeError: Failed to construct 'HighlightRegistry': Illegal constructor",
             "TypeError: Failed to construct 'AbstractRange': Illegal constructor",
+            "TypeError: Failed to construct 'Node': Illegal constructor TypeError: Failed to construct 'AudioNode': Illegal constructor TypeError: Failed to construct 'AbortSignal': Illegal constructor",
             "TypeError: Failed to construct 'StaticRange': 1 argument required, but only 0 present.",
             "TypeError: Failed to construct 'StaticRange': Failed to read the 'startContainer' property from 'StaticRangeInit': Required member is undefined.",
             "InvalidNodeTypeError: Failed to construct 'StaticRange': Neither startContainer nor endContainer can be a DocumentType or Attribute node.",

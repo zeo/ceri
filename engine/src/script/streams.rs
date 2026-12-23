@@ -407,6 +407,19 @@ impl StreamFunction {
 }
 
 impl StreamFunction {
+    // the constructors of what only a stream makes
+    pub(super) fn is_illegal(&self) -> bool {
+        matches!(
+            self,
+            Self::ControllerConstructor
+                | Self::ByteControllerConstructor
+                | Self::ByobRequestConstructor
+                | Self::WritableControllerConstructor
+                | Self::TransformControllerConstructor
+                | Self::ReaderConstructor
+        )
+    }
+
     pub(super) fn is_constructor(&self) -> bool {
         matches!(
             self,
@@ -1085,12 +1098,6 @@ impl ScriptRuntime {
                 ),
                 _ => Err(self.type_error("Failed to construct 'ReadableStreamBYOBReader': parameter 1 is not of type 'ReadableStream'.")),
             },
-            StreamFunction::ControllerConstructor
-            | StreamFunction::ByteControllerConstructor
-            | StreamFunction::ByobRequestConstructor
-            | StreamFunction::WritableControllerConstructor
-            | StreamFunction::TransformControllerConstructor
-            | StreamFunction::ReaderConstructor => Err(self.type_error("Illegal constructor")),
             other => self.construct_writable_side(other, arguments, new_target),
         }
     }

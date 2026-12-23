@@ -4939,7 +4939,7 @@ impl ScriptRuntime {
         if interface.starts_with("HTML") && matches!(new_target, Value::Object(_)) {
             let own = self.get_property(&Value::Window, interface)?;
             if !values_equal(&own, &new_target) {
-                return self.construct_custom_element(&new_target);
+                return self.construct_custom_element(interface, &new_target);
             }
         }
         if interface == "Image" {
@@ -4955,7 +4955,9 @@ impl ScriptRuntime {
             return self.construct_image_data(&arguments);
         }
         if interface == "AbortSignal" {
-            return Err(self.type_error("Illegal constructor"));
+            return Err(self.type_error(format!(
+                "Failed to construct '{interface}': Illegal constructor"
+            )));
         }
         if interface == "EventTarget" {
             let prototype = match new_target {
@@ -4979,7 +4981,11 @@ impl ScriptRuntime {
                 self.document.borrow_mut().create_comment(text)
             }
             "DocumentFragment" => self.document.borrow_mut().create_fragment(),
-            _ => return Err(self.type_error("Illegal constructor")),
+            _ => {
+                return Err(self.type_error(format!(
+                    "Failed to construct '{interface}': Illegal constructor"
+                )));
+            }
         };
         Ok(self.node_value(node))
     }
