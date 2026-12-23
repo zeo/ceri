@@ -81,6 +81,10 @@ impl ScriptRuntime {
         Vec::new()
     }
 
+    pub(super) fn video_layer(&self, _node: NodeId) -> Option<ImageLayer> {
+        None
+    }
+
     pub(crate) fn video_size(&self, _node: NodeId) -> (u32, u32) {
         (0, 0)
     }

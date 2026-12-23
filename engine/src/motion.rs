@@ -199,6 +199,35 @@ impl Motion {
         std::mem::take(&mut self.events)
     }
 
+    // goes on over a new copy of the same document, whose nodes have other ids
+    pub(crate) fn carry_over(&mut self, renamed: impl Fn(NodeId) -> Option<NodeId>) {
+        let moved = |(node, property): Moved| Some((renamed(node)?, property));
+        self.transitions = Shared::from_value(
+            (self.transitions.iter())
+                .filter_map(|(&key, active)| Some((moved(key)?, active.clone())))
+                .collect(),
+        );
+        self.phases = (self.phases.iter())
+            .filter_map(|(&key, &phase)| Some((moved(key)?, phase)))
+            .collect();
+        self.animations = std::mem::take(&mut self.animations)
+            .into_iter()
+            .filter_map(|(node, runs)| Some((renamed(node)?, runs)))
+            .collect();
+        self.nodes = std::mem::take(&mut self.nodes)
+            .into_iter()
+            .filter_map(|(node, last)| Some((renamed(node)?, last)))
+            .collect();
+        self.custom = Shared::from_value(
+            (self.custom.iter())
+                .filter_map(|(&node, custom)| Some((renamed(node)?, custom.clone())))
+                .collect(),
+        );
+        self.events
+            .retain_mut(|event| renamed(event.node).map(|node| event.node = node).is_some());
+        self.share_clocks();
+    }
+
     // the next look reads every element again
     pub(crate) fn forget_read(&mut self) {
         self.read = None;
@@ -259,10 +288,11 @@ impl Motion {
         };
         // an element that could not move until now was last styled by the cascade kept for it,
         // which the first one worked out below replaces
+        let same_document = (earlier.as_ref()).is_some_and(|read| read.0 == document.identity());
         let last_sheet = earlier.as_ref().map_or(stylesheet, |read| read.3.sheet());
         let kept: HashMap<NodeId, Rc<crate::css::Cascade>> = candidates
             .iter()
-            .filter(|node| !self.nodes.contains_key(*node))
+            .filter(|node| same_document && !self.nodes.contains_key(*node))
             .filter_map(|&node| Some((node, last_sheet.kept_cascade(node)?)))
             .collect();
         // custom properties cost a pass over the document, so only a page with elements that

@@ -1178,17 +1178,19 @@ impl ScriptRuntime {
         let document = self.document.borrow();
         self.media
             .elements
-            .iter()
-            .filter(|(node, _)| document.is_connected(**node))
-            .filter_map(|(node, element)| {
-                Some(ImageLayer {
-                    node: *node,
-                    image: element.frame.as_ref()?.image(),
-                    background: None,
-                    captions: self.captions(*node),
-                })
-            })
+            .keys()
+            .filter(|node| document.is_connected(**node))
+            .filter_map(|&node| self.video_layer(node))
             .collect()
+    }
+
+    pub(super) fn video_layer(&self, node: NodeId) -> Option<ImageLayer> {
+        Some(ImageLayer {
+            node,
+            image: self.media.elements.get(&node)?.frame.as_ref()?.image(),
+            background: None,
+            captions: self.captions(node),
+        })
     }
 
     // the lines of the active cues of showing subtitles and captions, the first cue lowest

@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod frames;
 mod inspector;
 mod menu;
 
@@ -1515,10 +1516,19 @@ struct Page {
     animated: RefCell<Vec<crate::animated::Animation>>,
     // the open menu of a closed select
     menu: Option<menu::Menu>,
-    // decoded once per document and shared by every frame; failures are remembered too
+    // when the animations inside iframes next change what they show, on the page clock
+    frame_wake: Cell<Option<u64>>,
+    frame_pictures: RefCell<BTreeMap<NodeId, frames::FramePicture>>,
 }
 
 impl Page {
+    fn wake(&self) -> Option<u64> {
+        [self.animation_wake.get(), self.frame_wake.get()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
     fn populate_custom_properties(&self, document: &Document, state: &mut StyleState) {
         self.layout_inputs
             .borrow()
@@ -2130,8 +2140,7 @@ impl Browser {
             .then_some(self.frame_interval);
         // a stepped animation sleeps until its next step; a continuous one needs every frame
         let animation = page
-            .animation_wake
-            .get()
+            .wake()
             .filter(|_| self.visible && !self.preferences.reduced_motion)
             .map(|at| match at.saturating_sub(page.runtime.now()) {
                 0 => self.frame_interval,
@@ -2798,6 +2807,8 @@ impl Browser {
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
             menu: None,
+            frame_wake: Cell::new(None),
+            frame_pictures: RefCell::default(),
         });
         let answered = match served {
             200..300 => NavigationStatus::Loaded,
@@ -2978,10 +2989,7 @@ impl Browser {
         if self.preferences.reduced_motion {
             return images;
         }
-        let animating = self
-            .page
-            .as_ref()
-            .is_some_and(|page| page.animation_wake.get().is_some());
+        let animating = self.page.as_ref().is_some_and(|page| page.wake().is_some());
         images || animating || self.in_transition()
     }
 
@@ -3001,7 +3009,7 @@ impl Browser {
         if self.preferences.reduced_motion {
             return images;
         }
-        let stepped = page.animation_wake.get().is_some_and(|at| at <= now);
+        let stepped = page.wake().is_some_and(|at| at <= now);
         images || stepped || self.in_transition()
     }
 
@@ -3026,8 +3034,14 @@ impl Browser {
             extras.hovered_part = self.hovered_part();
             extras.container_sizes = self.container_sizes.borrow().clone();
         }
-        let changed = page.runtime.settle_motion(viewport);
-        let events = page.layout_inputs.borrow_mut().motion.take_events();
+        let mut changed = page.runtime.settle_motion(viewport);
+        let mut events = page.layout_inputs.borrow_mut().motion.take_events();
+        let framed = page.document.borrow().has_iframes;
+        if let Some(page) = self.page.as_mut().filter(|_| framed) {
+            let (moved, called) = page.runtime.settle_frame_motion();
+            changed |= moved;
+            events.extend(called);
+        }
         if events.is_empty() {
             return Ok(changed);
         }
@@ -5091,6 +5105,7 @@ impl Browser {
                 let mut layers = page.runtime.canvas_layers();
                 layers.extend(page.runtime.video_layers());
                 layers.extend(animated_layers(page, &layout));
+                layers.extend(self.frame_layers(page, &layout, device_pixel_ratio));
                 layers
             })
             .unwrap_or_default();
@@ -5301,6 +5316,7 @@ impl Browser {
         let mut canvases = page.runtime.canvas_layers();
         canvases.extend(page.runtime.video_layers());
         canvases.extend(animated_layers(page, &rc));
+        canvases.extend(self.frame_layers(page, &rc, render_scale));
         let _fonts = crate::font::use_fonts(self.fonts.clone(), render_scale);
         Ok(crate::paint::paint_frame(
             &rc,
@@ -5327,20 +5343,8 @@ impl Browser {
             return;
         }
         let mut images = Vec::with_capacity(sources.len());
-        let mut frame_pixels = crate::image::MAX_RASTER_PIXELS;
         for (element, background) in sources {
             let node = element.node;
-            if background.is_none() && element.tag == "iframe" {
-                if let Some(image) = self.frame_image(page, document, element, &mut frame_pixels) {
-                    images.push(ImageLayer {
-                        node,
-                        image: Arc::new(image),
-                        background,
-                        captions: None,
-                    });
-                }
-                continue;
-            }
             let reference = match background {
                 Some(source) => crate::image::image_source_url(source).map(|url| url.to_string()),
                 None if page.runtime.image_deferred(node) => None,
@@ -5368,90 +5372,26 @@ impl Browser {
         }
     }
 
-    fn frame_image(
-        &self,
-        page: &Page,
-        parent: &Document,
-        element: &crate::layout::LayoutBox,
-        remaining: &mut usize,
-    ) -> Option<Image> {
-        let border = element.border.widths;
-        let viewport = Size {
-            width: element.rect.width - border.left - border.right,
-            height: element.rect.height - border.top - border.bottom,
-        };
-        if !element.visible || viewport.width <= 0.0 || viewport.height <= 0.0 {
-            return None;
-        }
-        let scale = crate::font::device_scale();
-        let width = (viewport.width.max(1.0) * scale).ceil() as u32;
-        let height = (viewport.height.max(1.0) * scale).ceil() as u32;
-        crate::image::check_dimensions(width, height).ok()?;
-        let available = remaining.checked_sub(width as usize * height as usize)?;
-        let mut document = match page.runtime.frame_paint_root(element.node) {
-            Some(root) => parent.snapshot_document(root),
-            // a sandboxed srcdoc has no document accessible to the parent
-            None => Document::parse(parent.attribute(element.node, "srcdoc")?).ok()?,
-        };
-        let mut policies = parent.content_security_policy().clone();
-        let served = page.runtime.frame_policy(element.node).map(String::from);
-        for policy in served.into_iter().chain(document.meta_policies()) {
-            Rc::make_mut(&mut policies).add(&policy);
-        }
-        document.set_content_security_policy(policies.clone());
-        let mut sheets = Vec::new();
-        for source in sheet_sources(&document) {
-            let text = match &source.1 {
-                StylesheetSource::Cssom(text) => text,
-                StylesheetSource::Inline(text) => {
-                    let element = Initiator {
-                        nonce: source.0.as_deref(),
-                        parser_inserted: true,
-                    };
-                    if !policies.permits(policies.inline(Directive::StyleElem, text, element)) {
-                        continue;
-                    }
-                    text
-                }
-                StylesheetSource::External(_) => continue,
-            };
-            let text = sealed_sheet(text.clone());
-            sheets.push((source, text));
-        }
-        let css = join_with_user_css(&joined_sheets(&sheets), self.user_stylesheet.as_deref());
-        let (stylesheet, _) = page_sheet(&css, &sheets);
-        let mut state = StyleState {
-            viewport_width: viewport.width,
-            viewport_height: viewport.height,
-            color_scheme: self.preferences.color_scheme,
-            reduced_motion: self.preferences.reduced_motion,
-            forced_colors: self.preferences.forced_colors,
-            ..StyleState::default()
-        };
-        let mut layout = build_layout(&document, &stylesheet, viewport, &state);
-        // a frame's picture paints from data urls alone
-        let load = |url: &str| {
-            let image = crate::image::decode_data_url(url)
-                .and_then(|(mime_type, bytes)| crate::image::decode_image(&bytes, &mime_type).ok());
-            Some(image.map(|image| image.natural(1.0)))
-        };
-        if size_markers(&layout, &mut state, load) {
-            layout = build_layout(&document, &stylesheet, viewport, &state);
-        }
-        *remaining = available;
-        Some(crate::paint::paint_frame_image(&layout, scale))
-    }
-
     // decodes an image reference once per document, from data: URLs or app-origin resources
     fn image_for(&self, page: &Page, base: &AppUrl, reference: &str) -> Option<Arc<Image>> {
-        let reference = reference.trim();
         let base = &page.runtime.document_base().unwrap_or_else(|| base.clone());
+        let policies = page.document.borrow().content_security_policy().clone();
+        self.image_under(page, base, &policies, reference)
+    }
+
+    fn image_under(
+        &self,
+        page: &Page,
+        base: &AppUrl,
+        policies: &Policies,
+        reference: &str,
+    ) -> Option<Arc<Image>> {
+        let reference = reference.trim();
         let key = crate::script::image_key(base, reference)?;
         if let Some(cached) = page.runtime.image_cache().borrow().get(&key) {
             return cached.clone();
         }
         let _profile = crate::profile::scope("image: fetch and decode");
-        let policies = page.document.borrow().content_security_policy().clone();
         let permitted =
             |url: &str| policies.permits(policies.url(Directive::Img, url, Initiator::default()));
         let held = crate::image::decode_data_url(&key).or_else(|| page.runtime.object_url(&key));
@@ -6057,6 +5997,8 @@ impl Browser {
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
             menu: None,
+            frame_wake: Cell::new(None),
+            frame_pictures: RefCell::default(),
         });
     }
 }
@@ -6733,17 +6675,20 @@ pub(crate) fn is_json(resource: &Resource) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
 }
 
-// image elements and boxes with background or mask images, in tree order
 // the current frame of each animated image the layout shows, in place of its first frame
 fn animated_layers(page: &Page, layout: &LayoutDocument) -> Vec<ImageLayer> {
+    for animation in page.animated.borrow().iter() {
+        animation.shown.set(false);
+    }
+    animation_layers(page, layout)
+}
+
+fn animation_layers(page: &Page, layout: &LayoutDocument) -> Vec<ImageLayer> {
     let mut animated = page.animated.borrow_mut();
     if animated.is_empty() {
         return Vec::new();
     }
     let now = page.runtime.now();
-    for animation in animated.iter() {
-        animation.shown.set(false);
-    }
     let mut layers = Vec::new();
     for layer in &layout.images {
         if let Some(animation) = animated
@@ -6800,6 +6745,7 @@ pub(crate) fn size_markers(
     sized
 }
 
+// image elements and boxes with background or mask images, in tree order
 fn collect_image_sources<'a>(
     layout: &'a crate::layout::LayoutBox,
     sources: &mut Vec<(
@@ -6812,7 +6758,7 @@ fn collect_image_sources<'a>(
             sources.push((layout, Some(source)));
         }
     }
-    if matches!(layout.tag.as_str(), "img" | "iframe")
+    if layout.tag == "img"
         && !layout
             .backgrounds
             .first()
@@ -18077,6 +18023,8 @@ b</code></pre>
             }
             let kind = if path.ends_with(".css") {
                 "text/css"
+            } else if path.ends_with(".svg") {
+                "image/svg+xml"
             } else {
                 "text/html"
             };
@@ -18099,6 +18047,125 @@ b</code></pre>
             browser.advance_time(10).expect("time passes");
         }
         logs(&browser)
+    }
+
+    #[test]
+    fn a_frame_shows_its_sheets_pictures_canvases_form_state_and_animations() {
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const LIME: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let mut browser = Browser::with_resource_provider(
+            ResourceBundle::default(),
+            Rc::new(FramedSite(vec![
+                (
+                    "/",
+                    "",
+                    "",
+                    "<style>body{margin:0} iframe{display:block;width:60px;height:80px;border:0;padding:10px;zoom:2}</style>
+                     <iframe id=f src=/in/page.html></iframe>",
+                ),
+                (
+                    "/in/page.html",
+                    "",
+                    "",
+                    "<link rel=stylesheet href=a.css><div id=a></div><img src=p.svg><canvas id=c width=10 height=10></canvas>
+                     <input id=i type=checkbox><p></p><b></b>",
+                ),
+                (
+                    "/in/a.css",
+                    "",
+                    "",
+                    "body{margin:0} div,img,canvas,p,b{display:block;width:10px;height:10px;margin:0}
+                     #a{background:#f00} input{display:none} p{background:#f00} input:checked + p{background:#0f0}
+                     b{animation:k 1s steps(1) forwards;background:#f00} @keyframes k{50%{background:#0f0} to{background:#00f}}",
+                ),
+                (
+                    "/in/p.svg",
+                    "",
+                    "",
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='#00f'/></svg>",
+                ),
+            ])),
+        )
+        .with_web_mode(true);
+        let size = Size {
+            width: 300.0,
+            height: 300.0,
+        };
+        browser.set_viewport(size, 1.0);
+        browser
+            .navigate("https://media.example/")
+            .expect("the page loads");
+        browser.advance_time(10).expect("the frame loads");
+        // the rows are 20 pixels high under the zoom, from the padding's edge
+        let rows = |browser: &Browser| {
+            let canvas = browser.paint(size).expect("the page paints");
+            [0, 1, 2, 3, 4].map(|row| pixel_at(&canvas, 30, 30 + row * 20))
+        };
+        let shown = rows(&browser);
+        assert_eq!(shown[..2], [RED, BLUE]);
+        assert_eq!(shown[3..], [RED, RED]);
+        browser.sample_transitions(size).expect("motion");
+        let layers = |browser: &Browser| {
+            let layout = browser.layout(size).expect("the page lays out");
+            let page = browser.page.as_ref().expect("a page");
+            browser.frame_layers(page, &layout, 1.0)
+        };
+        let (first, second) = (layers(&browser), layers(&browser));
+        assert!(Arc::ptr_eq(&first[0].image, &second[0].image));
+        assert!(browser.next_wake().is_some());
+        browser
+            .evaluate_script(
+                "const d = f.contentDocument, x = d.getElementById('c').getContext('2d');
+                 x.fillStyle = '#0f0'; x.fillRect(0, 0, 10, 10);
+                 d.querySelector('b').addEventListener('animationend', e => console.log(e.animationName, e.elapsedTime));
+                 d.getElementById('i').checked = true; d.getElementById('a').style.background = '#00f'",
+            )
+            .expect("the script runs");
+        assert_eq!(rows(&browser), [BLUE, BLUE, LIME, LIME, RED]);
+        browser.advance_time(600).expect("time passes");
+        assert_eq!(rows(&browser)[4], LIME);
+        browser.advance_time(600).expect("time passes");
+        browser.sample_transitions(size).expect("motion");
+        assert_eq!(rows(&browser)[4], BLUE);
+        assert_eq!(logs(&browser), ["k 1"]);
+        let canvas = browser.paint(size).expect("the page paints");
+        assert_eq!(pixel_at(&canvas, 10, 30), [255; 4]);
+    }
+
+    #[test]
+    fn a_sandboxed_srcdoc_shows_its_own_text_and_fetches_nothing() {
+        let mut browser = Browser::with_resource_provider(
+            ResourceBundle::default(),
+            Rc::new(FramedSite(vec![
+                (
+                    "/",
+                    "",
+                    "",
+                    "<style>body{margin:0} iframe{display:block;border:0;width:40px;height:40px}</style>
+                     <iframe sandbox srcdoc=\"<style>body{margin:0;background:#0f0}</style>
+                     <img style='display:block;width:20px;height:20px' src='/p.svg'>\"></iframe>",
+                ),
+                (
+                    "/p.svg",
+                    "",
+                    "",
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><rect width='20' height='20' fill='#00f'/></svg>",
+                ),
+            ])),
+        )
+        .with_web_mode(true);
+        let size = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        browser.set_viewport(size, 1.0);
+        browser
+            .navigate("https://media.example/")
+            .expect("the page loads");
+        let canvas = browser.paint(size).expect("the page paints");
+        assert_eq!(pixel_at(&canvas, 10, 10), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&canvas, 30, 30), [0, 255, 0, 255]);
     }
 
     #[test]

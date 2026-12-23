@@ -35,7 +35,7 @@ pub(crate) struct LayoutInputs {
 
 impl LayoutInputs {
     // a frame starts with no sheet of its own and the page's fonts
-    pub(super) fn for_frame(page: &Self) -> Self {
+    pub(crate) fn for_frame(page: &Self) -> Self {
         let fonts = page
             .fonts
             .source()
@@ -1837,7 +1837,11 @@ impl ScriptRuntime {
     // starts, replaces and cancels what the styles call for as they stand now, as a frame and
     // a script that reads a style or a box both do first
     pub(crate) fn settle_motion(&self, viewport: Size) -> bool {
-        let Some(inputs) = self.layout_inputs.as_ref().filter(|_| !self.in_frame_view) else {
+        let Some(inputs) = self
+            .layout_inputs
+            .as_ref()
+            .filter(|_| !self.frame_unrendered)
+        else {
             return false;
         };
         let state = StyleState {
@@ -1854,7 +1858,7 @@ impl ScriptRuntime {
         changed
     }
 
-    fn settle_motion_for_read(&self) -> bool {
+    pub(super) fn settle_motion_for_read(&self) -> bool {
         let _profile = crate::profile::scope("script: motion settled for a read");
         self.settle_motion(Size {
             width: self.viewport.width,
@@ -1865,9 +1869,9 @@ impl ScriptRuntime {
     // what selectors and conditions match against, with nothing in motion
     fn selected_state(&self, inputs: &LayoutInputs) -> StyleState {
         let extras = &inputs.extras;
-        // what is hovered, focused or scrolled is known by the page's own nodes
+        // a frame's inputs hold what its elements' state is by the nodes of its copy
         let mut state = if self.in_frame_view {
-            StyleState::default()
+            extras.clone()
         } else {
             self.style_state(extras.hovered)
         };
@@ -1877,7 +1881,9 @@ impl ScriptRuntime {
         state.color_scheme = extras.color_scheme;
         state.reduced_motion = extras.reduced_motion;
         state.forced_colors = extras.forced_colors;
-        state.clock = self.clock;
+        if !self.in_frame_view {
+            state.clock = self.clock;
+        }
         // the last measurement knows container sizes the page's own layout may not yet
         state.container_sizes = self.measured.borrow().as_ref().map_or_else(
             || extras.container_sizes.clone(),

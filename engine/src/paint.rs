@@ -8182,8 +8182,12 @@ pub(crate) fn paint_subtree_image(
     canvas_image(&canvas)
 }
 
-pub(crate) fn paint_frame_image(layout: &LayoutDocument, scale: f32) -> Image {
-    let canvas = paint_frame(layout, &[], scale, false, Color::transparent());
+pub(crate) fn paint_frame_image(
+    layout: &LayoutDocument,
+    layers: &[ImageLayer],
+    scale: f32,
+) -> Image {
+    let canvas = paint_frame(layout, layers, scale, false, Color::transparent());
     canvas_image(&canvas)
 }
 

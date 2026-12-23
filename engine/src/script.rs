@@ -163,6 +163,7 @@ pub(crate) use canvas::{base64, canvas_size};
 pub(crate) use custom::valid_custom_element_name;
 pub use dates::TimeZone;
 pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
+pub(crate) use frame_views::FramePaint;
 pub(crate) use geometry::LayoutInputs;
 pub(crate) use images::image_key;
 pub(crate) use inspector::{Answer, NodeArgument, NodeCall, encoded_body, frame_id, set_frame_id};
@@ -2793,6 +2794,28 @@ impl HostRuntimeInfo {
     }
 }
 
+// the options, form controls, canvases, videos, images and frames, in that order
+fn list_elements(document: &Document) -> [Vec<NodeId>; 6] {
+    let mut lists: [Vec<NodeId>; 6] = Default::default();
+    for (node, element) in document.connected_elements() {
+        match element.name.as_str() {
+            "option" => {
+                lists[0].push(node);
+                lists[1].push(node);
+            }
+            "button" | "input" | "select" | "textarea" | "optgroup" | "fieldset" => {
+                lists[1].push(node);
+            }
+            "canvas" => lists[2].push(node),
+            "video" => lists[3].push(node),
+            "img" => lists[4].push(node),
+            "iframe" if element.namespace == crate::dom::Namespace::Html => lists[5].push(node),
+            _ => {}
+        }
+    }
+    lists
+}
+
 impl ScriptRuntime {
     pub fn new(document: Rc<RefCell<Document>>) -> Self {
         Self::with_context(document, None, None, None, None, None, None)
@@ -4974,7 +4997,6 @@ impl ScriptRuntime {
         Ok(dispatch)
     }
 
-    // the options, form controls, canvases, videos and images, in that order
     pub(crate) fn document_base(&self) -> Option<AppUrl> {
         let page = self.base_url.as_ref()?;
         let document = self.document.borrow();
@@ -4998,26 +5020,7 @@ impl ScriptRuntime {
         match controls.as_ref() {
             Some((found_at, lists)) if *found_at == version => lists.clone(),
             _ => {
-                let mut lists: [Vec<NodeId>; 6] = Default::default();
-                for (node, element) in document.connected_elements() {
-                    match element.name.as_str() {
-                        "option" => {
-                            lists[0].push(node);
-                            lists[1].push(node);
-                        }
-                        "button" | "input" | "select" | "textarea" | "optgroup" | "fieldset" => {
-                            lists[1].push(node);
-                        }
-                        "canvas" => lists[2].push(node),
-                        "video" => lists[3].push(node),
-                        "img" => lists[4].push(node),
-                        "iframe" if element.namespace == crate::dom::Namespace::Html => {
-                            lists[5].push(node)
-                        }
-                        _ => {}
-                    }
-                }
-                let lists = Rc::new(lists);
+                let lists = Rc::new(list_elements(&document));
                 *controls = Some((version, lists.clone()));
                 lists
             }
@@ -5093,7 +5096,6 @@ impl ScriptRuntime {
         }
     }
 
-    // what selectors match against, without the scroll and animation state only styling reads
     // an element's own queries take it as :scope, while a document or fragment leaves :scope
     // to its root element
     fn select_scoped(
@@ -5111,6 +5113,7 @@ impl ScriptRuntime {
         }
     }
 
+    // what selectors match against, without the scroll and animation state only styling reads
     pub(crate) fn selector_state(&self, hovered_path: Option<NodeId>) -> StyleState {
         let mut state = StyleState {
             hovered: hovered_path,

@@ -56,7 +56,9 @@ pub(super) struct FrameWindow {
     // how many scripts of what document.write has written so far have run
     written_scripts: usize,
     // its styles and layout, once something has asked for them
-    pub(super) view: Option<Box<super::frame_views::FrameView>>,
+    pub(super) view: RefCell<Option<Box<super::frame_views::FrameView>>>,
+    // the page clock when the document came, from which its animations play
+    pub(super) opened: u64,
 }
 
 impl FrameWindow {
@@ -532,7 +534,8 @@ impl ScriptRuntime {
                 load_pending,
                 markup_scripts,
                 written_scripts: 0,
-                view: None,
+                view: RefCell::default(),
+                opened: self.clock,
             },
         );
         Ok(())
@@ -736,7 +739,7 @@ impl ScriptRuntime {
         })
     }
 
-    fn frame_base(&self, owner: NodeId) -> Option<AppUrl> {
+    pub(super) fn frame_base(&self, owner: NodeId) -> Option<AppUrl> {
         let frame = &self.frame_windows[&owner];
         let page = match frame.page_location() {
             Some(page) => page.borrow().clone(),

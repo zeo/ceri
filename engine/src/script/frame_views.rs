@@ -1,6 +1,8 @@
 use super::geometry::{KeptComputed, LayoutInputs, MeasuredLayout};
 use super::*;
-use crate::layout::Size;
+use crate::css::Shared;
+use crate::layout::{ImageLayer, Size};
+use crate::motion::MotionEvent;
 
 // a frame's document as styles and layout read it: a copy of its own, whose nodes have other
 // ids, kept while nothing in the frame is written
@@ -13,6 +15,16 @@ pub(super) struct FrameView {
     nodes: FrameNodes,
     change_stamp: u64,
     rules_version: u64,
+}
+
+// what painting a frame's document takes besides its layout, by the nodes of the copy
+pub(crate) struct FramePaint {
+    pub(crate) document: Rc<RefCell<Document>>,
+    pub(crate) inputs: Rc<RefCell<LayoutInputs>>,
+    pub(crate) base: AppUrl,
+    // the source of each img, none while it waits to come near the viewport
+    pub(crate) pictures: BTreeMap<NodeId, Option<String>>,
+    pub(crate) layers: Vec<ImageLayer>,
 }
 
 pub(super) struct FrameNodes {
@@ -53,8 +65,25 @@ impl FrameNodes {
         })
     }
 
+    fn set(&self, nodes: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
+        nodes.iter().filter_map(|&node| self.copy(node)).collect()
+    }
+
+    fn map<V: Clone>(&self, values: &BTreeMap<NodeId, V>) -> BTreeMap<NodeId, V> {
+        values
+            .iter()
+            .filter_map(|(&node, value)| Some((self.copy(node)?, value.clone())))
+            .collect()
+    }
+
     pub(super) fn original(&self, copy: NodeId) -> Option<NodeId> {
         self.originals.get(&copy).copied()
+    }
+}
+
+impl FrameView {
+    fn lists(&self) -> Rc<[Vec<NodeId>; 6]> {
+        (self.controls.as_ref()).map_or_else(Rc::default, |(_, lists)| lists.clone())
     }
 }
 
@@ -149,19 +178,167 @@ impl ScriptRuntime {
         self.frame_windows = frames;
         let notes = std::mem::take(&mut view.inputs.borrow_mut().notes);
         page_inputs.borrow_mut().notes.extend(notes);
-        if let Some(frame) = self.frame_windows.get_mut(&owner) {
-            frame.view = Some(view);
+        if let Some(frame) = self.frame_windows.get(&owner) {
+            frame.view.replace(Some(view));
         }
         Some(answer)
     }
 
+    // settles what the styles of the frames set in motion, and answers whether anything
+    // changed, with the events that calls for by the nodes of the page
+    pub(crate) fn settle_frame_motion(&mut self) -> (bool, Vec<MotionEvent>) {
+        let _heap = heap::enter(self.heap_id);
+        let mut roots: Vec<_> = (self.frame_windows.values())
+            .filter_map(|frame| Some(frame.document.as_ref()?.id))
+            .collect();
+        roots.sort_unstable();
+        let mut changed = false;
+        let mut events = Vec::new();
+        for root in roots {
+            self.read_frame(root, |runtime, nodes| {
+                runtime.refresh_stylesheet();
+                changed |= runtime.settle_motion_for_read();
+                let Some(inputs) = &runtime.layout_inputs else {
+                    return;
+                };
+                let called = inputs.borrow_mut().motion.take_events();
+                events.extend(called.into_iter().filter_map(|event| {
+                    let node = nodes.original(event.node)?;
+                    Some(MotionEvent { node, ..event })
+                }));
+            });
+        }
+        (changed, events)
+    }
+
+    // none for a frame whose document is closed to the page or was never written
+    pub(crate) fn frame_paint(&self, owner: NodeId) -> Option<FramePaint> {
+        self.frame_paint_root(owner)?;
+        let base = self.frame_base(owner)?;
+        let page_inputs = self.layout_inputs.clone()?;
+        let view = self.frame_view(owner, &page_inputs)?;
+        let lists = view.lists();
+        let originals = |list: usize| {
+            let nodes = &view.nodes;
+            (lists[list].iter()).filter_map(|&copy| Some((copy, nodes.original(copy)?)))
+        };
+        let document = self.document.borrow();
+        let pictures = originals(4)
+            .map(|(copy, node)| {
+                let source = self
+                    .chosen_image_source(node)
+                    .map(|(source, _)| source)
+                    .or_else(|| document.attribute(node, "src"))
+                    .filter(|_| !self.image_deferred(node));
+                (copy, source.map(str::to_string))
+            })
+            .collect();
+        let canvases = originals(2).filter_map(|(copy, node)| {
+            let image = self
+                .present_canvas(node)
+                .or_else(|| self.canvas_links.picture(node))?;
+            Some(ImageLayer {
+                node: copy,
+                image,
+                background: None,
+                captions: None,
+            })
+        });
+        let videos = originals(3).filter_map(|(copy, node)| {
+            Some(ImageLayer {
+                node: copy,
+                ..self.video_layer(node)?
+            })
+        });
+        let paint = FramePaint {
+            document: view.document.clone(),
+            inputs: view.inputs.clone(),
+            base,
+            pictures,
+            layers: canvases.chain(videos).collect(),
+        };
+        self.frame_windows[&owner].view.replace(Some(view));
+        Some(paint)
+    }
+
+    // the page's state of a frame's elements, by the nodes of the copy
+    fn frame_state(&self, view: &FrameView, opened: u64) -> StyleState {
+        let nodes = &view.nodes;
+        let lists = view.lists();
+        let page = self.style_state(None);
+        let one = |node: Option<NodeId>| node.and_then(|node| nodes.copy(node));
+        let mut checked = nodes.set(&page.checked);
+        let mut unchecked = nodes.set(&page.unchecked);
+        for (option, original) in
+            (lists[0].iter()).filter_map(|&option| Some((option, nodes.original(option)?)))
+        {
+            if self.is_option_selected(original) {
+                checked.insert(option);
+            } else {
+                unchecked.insert(option);
+            }
+        }
+        let disabled = (lists[1].iter().copied())
+            .filter(|&control| {
+                nodes
+                    .original(control)
+                    .is_some_and(|node| self.is_disabled(node))
+            })
+            .collect::<BTreeSet<_>>();
+        let mut animations = nodes.map(&page.script_animations);
+        for effect in animations.values_mut().flatten() {
+            effect.clock.start -= opened as f64;
+        }
+        let mut image_sizes = self.image_sizes_in(nodes);
+        let document = self.document.borrow();
+        for &copy in &lists[2] {
+            if let Some(node) = nodes.original(copy) {
+                let size = super::canvas_size(&document, node);
+                image_sizes.insert(copy, crate::image::Natural::of(size));
+            }
+        }
+        for &copy in &lists[3] {
+            if let Some(node) = nodes.original(copy) {
+                image_sizes.insert(copy, crate::image::Natural::of(self.video_size(node)));
+            }
+        }
+        StyleState {
+            focused: one(page.focused),
+            focus_visible: page.focus_visible,
+            fullscreen: one(page.fullscreen),
+            active: one(page.active),
+            checked: Shared::from_value(checked),
+            unchecked: Shared::from_value(unchecked),
+            disabled: Shared::from_value(disabled),
+            indeterminate: Shared::from_value(nodes.set(&page.indeterminate)),
+            custom_states: Shared::from_value(nodes.map(&page.custom_states)),
+            custom_elements: Shared::from_value(nodes.set(&page.custom_elements)),
+            custom_validity: Shared::from_value(nodes.map(&page.custom_validity)),
+            popovers: Shared::from_value(nodes.set(&page.popovers)),
+            top_layer: Shared::from_value(
+                (page.top_layer.iter())
+                    .filter_map(|&node| nodes.copy(node))
+                    .collect::<Vec<_>>(),
+            ),
+            scroll_offsets: Shared::from_value(nodes.map(&page.scroll_offsets)),
+            control_values: Shared::from_value(nodes.map(&page.control_values)),
+            text_selections: Shared::from_value(nodes.map(&page.text_selections)),
+            user_interacted: Shared::from_value(nodes.set(&page.user_interacted)),
+            script_animations: Shared::from_value(animations),
+            image_sizes: Shared::from_value(image_sizes),
+            clock: self.clock.saturating_sub(opened),
+            ..StyleState::default()
+        }
+    }
+
     fn frame_view(
-        &mut self,
+        &self,
         owner: NodeId,
         page_inputs: &RefCell<LayoutInputs>,
     ) -> Option<Box<FrameView>> {
-        let held = self.frame_windows.get_mut(&owner)?.view.take();
-        let root = self.frame_windows[&owner].document.as_ref()?.id;
+        let frame = self.frame_windows.get(&owner)?;
+        let root = frame.document.as_ref()?.id;
+        let held = frame.view.take();
         let document = self.document.borrow();
         let view = match held {
             Some(view)
@@ -185,17 +362,26 @@ impl ScriptRuntime {
                     }
                 }
                 // the sheets read so far stand for as long as the copy names the same ones
-                let inputs = held.map_or_else(
-                    || Rc::new(RefCell::new(LayoutInputs::for_frame(&page_inputs.borrow()))),
-                    |view| view.inputs,
+                let (inputs, earlier) = held.map_or_else(
+                    || {
+                        let inputs = LayoutInputs::for_frame(&page_inputs.borrow());
+                        (Rc::new(RefCell::new(inputs)), None)
+                    },
+                    |view| (view.inputs, Some(view.nodes)),
                 );
                 inputs.borrow_mut().sheets_version = u64::MAX;
+                if let Some(earlier) = &earlier {
+                    (inputs.borrow_mut().motion)
+                        .carry_over(|node| nodes.copy(earlier.original(node)?));
+                }
+                let lists = Rc::new(super::list_elements(&copy));
+                let controls = Some((copy.selector_version(), lists));
                 Box::new(FrameView {
                     document: Rc::new(RefCell::new(copy)),
                     inputs,
                     measured: None,
                     computed: None,
-                    controls: None,
+                    controls,
                     nodes,
                     change_stamp: document.change_stamp(),
                     rules_version: document.rules_version(),
@@ -203,14 +389,18 @@ impl ScriptRuntime {
             }
         };
         drop(document);
-        let sizes = self.image_sizes_in(&view.nodes);
+        let state = self.frame_state(&view, frame.opened);
         let page = page_inputs.borrow();
         let mut inputs = view.inputs.borrow_mut();
-        let extras = &mut inputs.extras;
-        extras.color_scheme = page.extras.color_scheme;
-        extras.reduced_motion = page.extras.reduced_motion;
-        extras.forced_colors = page.extras.forced_colors;
-        extras.image_sizes = crate::css::Shared::from_value(sizes);
+        inputs.extras = StyleState {
+            color_scheme: page.extras.color_scheme,
+            reduced_motion: page.extras.reduced_motion,
+            forced_colors: page.extras.forced_colors,
+            marker_images: inputs.extras.marker_images.clone(),
+            transitions: inputs.motion.transitions().clone(),
+            animation_clocks: inputs.motion.clocks().clone(),
+            ..state
+        };
         drop(inputs);
         Some(view)
     }
