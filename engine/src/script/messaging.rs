@@ -147,8 +147,9 @@ struct Port {
 
 enum Destination {
     Port(u32),
-    Window(Message),
-    Frame(NodeId, u32, Message),
+    // the last field of each is the frame that sent it, or none for the page
+    Window(Message, Option<(NodeId, u32)>),
+    Frame(NodeId, u32, Message, Option<(NodeId, u32)>),
 }
 
 pub(super) struct Ports {
@@ -552,9 +553,10 @@ impl ScriptRuntime {
         let message = self.outgoing_message(arguments.first(), transfer, false, None)?;
         // a message for another origin is dropped, as a browser drops it
         if matches {
+            let sender = self.frame_of_realm(self.active_realm);
             self.queue_delivery(match frame {
-                Some((node, id)) => Destination::Frame(node, id, message),
-                None => Destination::Window(message),
+                Some((node, id)) => Destination::Frame(node, id, message, sender),
+                None => Destination::Window(message, sender),
             });
         }
         Ok(Value::Undefined)
@@ -564,18 +566,24 @@ impl ScriptRuntime {
         let origin = self.location.borrow().origin().to_string();
         match self.ports.inbox.pop_front() {
             Some(Destination::Port(id)) => self.deliver_to_port(id)?,
-            Some(Destination::Window(message)) => self.receive_message(
-                events::ListenerTarget::Window,
-                message,
-                Some(origin),
-                Some(Value::Window),
-            )?,
-            Some(Destination::Frame(owner, id, message)) if self.live_frame_target(owner, id) => {
+            Some(Destination::Window(message, sender)) => {
+                let source = self.sender_window(sender);
+                self.receive_message(
+                    events::ListenerTarget::Window,
+                    message,
+                    Some(origin),
+                    Some(source),
+                )?;
+            }
+            Some(Destination::Frame(owner, id, message, sender))
+                if self.live_frame_target(owner, id) =>
+            {
+                let source = self.sender_window(sender);
                 self.receive_message(
                     events::ListenerTarget::Object(id),
                     message,
                     Some(origin),
-                    Some(Value::Window),
+                    Some(source),
                 )?;
             }
             _ => {}

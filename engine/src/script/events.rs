@@ -1226,6 +1226,10 @@ impl ScriptRuntime {
         }
         if current == document.root() && event_type != "load" {
             path.push(ListenerTarget::Window);
+        } else if event_type != "load"
+            && let Some(id) = self.frame_target_of_root(current)
+        {
+            path.push(ListenerTarget::Object(id));
         }
         path
     }
@@ -1497,7 +1501,7 @@ impl ScriptRuntime {
         let node = match target {
             ListenerTarget::Window => {
                 let set = self
-                    .global
+                    .page_global()
                     .borrow()
                     .get(&format!("on{event}"))
                     .filter(|value| !is_primitive(value));
@@ -1529,11 +1533,20 @@ impl ScriptRuntime {
                     .and_then(super::object::ObjectWeak::upgrade)
                     .and_then(|object| object.borrow().get(&key).cloned())
                     .unwrap_or(Value::Null);
-                return if is_primitive(&handler) {
-                    Value::Null
-                } else {
-                    handler
+                if !is_primitive(&handler) {
+                    return handler;
+                }
+                // these four are heard at the body itself in a frame
+                if !frame
+                    || !BODY_SETS_ON_WINDOW.contains(&event)
+                    || matches!(event, "blur" | "error" | "focus" | "scroll")
+                {
+                    return Value::Null;
+                }
+                let Some(body) = self.frame_body(id) else {
+                    return Value::Null;
                 };
+                return self.event_handler(ListenerTarget::Node(body), event);
             }
         };
         if let Some(handler) = self.event_handlers.get(&(target, event.to_string())) {
@@ -1621,7 +1634,8 @@ impl ScriptRuntime {
         {
             return (!matches!(handler, Value::Undefined)).then(|| handler.clone());
         }
-        let check = self.content_security_policy().inline(
+        let realm = self.node_realm(node)?;
+        let check = self.script_policies(node).inline(
             crate::csp::Directive::ScriptAttr,
             &source,
             crate::csp::Initiator::default(),
@@ -1632,7 +1646,9 @@ impl ScriptRuntime {
                 .insert(key, (source, Value::Undefined));
             return None;
         }
-        let compiled = self.compile_function_text("event", &source);
+        let compiled = self.with_realm(realm, |runtime| {
+            runtime.compile_function_text("event", &source)
+        });
         match compiled {
             Ok(handler) => {
                 self.attribute_handlers
@@ -2386,7 +2402,10 @@ impl ScriptRuntime {
             place: Some(place),
             ..HostEventFields::default()
         };
-        let dispatch = self.fire(ListenerTarget::Window, "error", fields);
+        let target = self
+            .frame_of_realm(self.active_realm)
+            .map_or(ListenerTarget::Window, |(_, id)| ListenerTarget::Object(id));
+        let dispatch = self.fire(target, "error", fields);
         self.reporting_error = false;
         dispatch.is_ok_and(|dispatch| dispatch.default_prevented)
     }

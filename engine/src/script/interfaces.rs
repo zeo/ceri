@@ -3219,8 +3219,9 @@ impl ScriptRuntime {
             return Ok(None);
         }
         // called bare, as addEventListener(...) in a script, the target is the window
+        let window = self.global_this_value();
         let this = match this {
-            Value::Undefined | Value::Null => &Value::Window,
+            Value::Undefined | Value::Null => &window,
             this => this,
         };
         let Some(target) = self.listener_target(this) else {
@@ -4783,7 +4784,7 @@ impl ScriptRuntime {
                 Value::String(self.command_value(&command)?.into())
             }
             ("activeViewTransition", Access::Get) => self.active_view_transition(),
-            ("currentScript", Access::Get) if on_document => self.current_script_value(),
+            ("currentScript", Access::Get) if on_document => self.current_script_value(node),
             ("attributeStyleMap", Access::Get) => self.style_property_map(node, false),
             ("computedStyleMap", Access::Call) => self.style_property_map(node, true),
             ("createEvent", Access::Call) => {

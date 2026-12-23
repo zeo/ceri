@@ -1296,7 +1296,7 @@ impl ScriptRuntime {
                 let inner = cell.borrow().clone();
                 self.get_property(&inner, key)
             }
-            Value::Window => self.window_get(key),
+            Value::Window => self.with_realm(0, |page| page.window_get(key)),
             Value::String(text) => {
                 if key == "length" {
                     return Ok(Value::Number(text.utf16_len() as f64));
@@ -1414,7 +1414,7 @@ impl ScriptRuntime {
     fn global_prototype(&self) -> ObjectHandle {
         match &self.worker_scope {
             Some(scope) => scope.global.clone(),
-            None => self.intrinsics.dom.prototype("Window"),
+            None => self.intrinsics_of(0).dom.prototype("Window"),
         }
     }
 
@@ -1774,7 +1774,7 @@ impl ScriptRuntime {
                 let inner = cell.borrow().clone();
                 self.set_property(&inner, key, value, strict)
             }
-            Value::Window => self.window_set(key, value, strict),
+            Value::Window => self.with_realm(0, |page| page.window_set(key, value, strict)),
             Value::Bool(_)
             | Value::Number(_)
             | Value::String(_)
@@ -2718,7 +2718,7 @@ impl ScriptRuntime {
                 if key.starts_with(GLOBAL_LEXICAL_PREFIX) {
                     return Ok(true);
                 }
-                let mut global = self.global.borrow_mut();
+                let mut global = self.page_global().borrow_mut();
                 if global
                     .accessors
                     .get(key)
@@ -2857,7 +2857,7 @@ impl ScriptRuntime {
                     return Ok(false);
                 }
                 let own = {
-                    let global = self.global.borrow();
+                    let global = self.page_global().borrow();
                     global.values.contains_key(key) || global.accessors.contains_key(key)
                 };
                 if own {

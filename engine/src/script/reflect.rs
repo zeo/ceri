@@ -186,7 +186,7 @@ impl ScriptRuntime {
                 .object
                 .as_ref()
                 .is_none_or(|object| object.borrow().extensible)),
-            Value::Window => Ok(self.global.borrow().extensible),
+            Value::Window => Ok(self.page_global().borrow().extensible),
             other => Ok(!is_primitive(other)),
         }
     }
@@ -231,7 +231,7 @@ impl ScriptRuntime {
                 Ok(true)
             }
             Value::Window => {
-                self.global.borrow_mut().extensible = false;
+                self.page_global().borrow_mut().extensible = false;
                 Ok(true)
             }
             _ => Ok(true),

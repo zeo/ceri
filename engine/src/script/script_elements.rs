@@ -18,9 +18,9 @@ impl ScriptRuntime {
         self.current_script = node;
     }
 
-    pub(super) fn current_script_value(&self) -> Value {
+    pub(super) fn current_script_value(&self, root: NodeId) -> Value {
         self.current_script
-            .filter(|&node| self.document.borrow().contains(node))
+            .filter(|&node| self.document.borrow().tree_root(node) == root)
             .map_or(Value::Null, |node| self.node_value(node))
     }
 
@@ -33,7 +33,7 @@ impl ScriptRuntime {
             let document = self.document.borrow();
             inserted
                 .iter()
-                .filter(|&&node| document.is_connected(node))
+                .filter(|&&node| document.is_connected(node) || self.scripted_frame(node).is_some())
                 .flat_map(|&node| document.subtree(node))
                 .filter(|&node| {
                     document
@@ -51,7 +51,8 @@ impl ScriptRuntime {
     fn prepare_script(&mut self, node: NodeId) -> Result<(), ScriptError> {
         let source = {
             let document = self.document.borrow();
-            if !document.is_connected(node) || document.script_started(node) {
+            let runs = document.is_connected(node) || self.scripted_frame(node).is_some();
+            if !runs || document.script_started(node) {
                 return Ok(());
             }
             document.script_source(node)
@@ -66,29 +67,29 @@ impl ScriptRuntime {
             return Ok(());
         }
         self.document.borrow_mut().mark_script_started(node);
+        self.start_script(node, source);
+        Ok(())
+    }
+
+    pub(super) fn start_script(&mut self, node: NodeId, source: ScriptSource) {
         // a classic script marked nomodule is for browsers without modules
         if matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_))
             && self.document.borrow().attribute(node, "nomodule").is_some()
         {
-            return Ok(());
+            return;
         }
         match source {
             ScriptSource::Inline(text) => {
                 if self.permits_script(node, Some(&text), None) {
                     self.run_classic_inline(node, &text);
                 }
-                Ok(())
             }
             ScriptSource::ImportMap(text) => {
                 if let Some(base) = self.base_url.clone() {
                     self.add_import_map(&text, &base);
                 }
-                Ok(())
             }
-            _ => {
-                self.schedule_native_task(Native::ScriptElement(node));
-                Ok(())
-            }
+            _ => self.schedule_native_task(Native::ScriptElement(node)),
         }
     }
 
@@ -103,13 +104,18 @@ impl ScriptRuntime {
         }
     }
 
-    fn permits_script(&mut self, node: NodeId, inline: Option<&str>, url: Option<&str>) -> bool {
+    pub(super) fn permits_script(
+        &mut self,
+        node: NodeId,
+        inline: Option<&str>,
+        url: Option<&str>,
+    ) -> bool {
         let nonce = self.element_nonce(node);
         let initiator = crate::csp::Initiator {
             nonce: nonce.as_deref(),
-            parser_inserted: false,
+            parser_inserted: self.is_frame_markup_script(node),
         };
-        let policies = self.content_security_policy();
+        let policies = self.script_policies(node);
         let check = match (inline, url) {
             (Some(text), _) => policies.inline(crate::csp::Directive::ScriptElem, text, initiator),
             (None, Some(url)) => policies.url(crate::csp::Directive::ScriptElem, url, initiator),
@@ -119,18 +125,23 @@ impl ScriptRuntime {
     }
 
     // runs inside the call that inserted it, so the microtasks wait for that script to end
-    fn run_classic_inline(&mut self, node: NodeId, text: &str) {
-        let outer = self.current_script.replace(node);
-        let outcome = parser::parse_script(text)
-            .and_then(|script| compiler::Compiler::new(text).compile_script(&script))
-            .and_then(|code| {
-                self.register_script(&code, "", false);
-                self.run_script_code(code)
-            });
-        self.current_script = outer;
-        if let Err(error) = outcome {
-            self.report_exception(error);
-        }
+    pub(super) fn run_classic_inline(&mut self, node: NodeId, text: &str) {
+        let Some(realm) = self.node_realm(node) else {
+            return;
+        };
+        self.with_realm(realm, |runtime| {
+            let outer = runtime.current_script.replace(node);
+            let outcome = parser::parse_script(text)
+                .and_then(|script| compiler::Compiler::new(text).compile_script(&script))
+                .and_then(|code| {
+                    runtime.register_script(&code, "", false);
+                    runtime.run_script_code(code)
+                });
+            runtime.current_script = outer;
+            if let Err(error) = outcome {
+                runtime.report_exception(error);
+            }
+        });
     }
 
     // the task that loads and runs a script with src, or a module, then reports how it went
@@ -143,7 +154,10 @@ impl ScriptRuntime {
             source,
             ScriptSource::External(_) | ScriptSource::ExternalModule(_)
         );
-        let ran = self.load_and_run(node, source);
+        let Some(realm) = self.node_realm(node) else {
+            return Ok(Value::Undefined);
+        };
+        let ran = self.with_realm(realm, |runtime| runtime.load_and_run(node, source));
         if external {
             let event_type = if ran { "load" } else { "error" };
             let event = self.new_event("Event", event_type.to_string(), false, false, false, true);
@@ -160,7 +174,7 @@ impl ScriptRuntime {
         };
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
-        let policies = self.content_security_policy();
+        let policies = self.script_policies(node);
         let page = self.cors_page();
         let asks = cors::ElementLoad::of(&self.document.borrow(), node);
         let load = |reference: &str,

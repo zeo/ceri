@@ -2414,6 +2414,11 @@ impl Tracer {
         }
     }
 
+    pub(super) fn mark_reachable(&mut self) {
+        self.drain();
+        self.ephemeron_fixpoint();
+    }
+
     fn ephemeron_fixpoint(&mut self) {
         if self.weak_maps.is_empty() {
             return;
@@ -2505,13 +2510,14 @@ impl ScriptRuntime {
                 buffer_flags.retain(|_, (weak, _)| weak.strong_count() > 0);
             }
         }
-        tracer.drain();
-        tracer.ephemeron_fixpoint();
+        tracer.mark_reachable();
+        let released = self.unreached_realms(&mut tracer);
         let weak_maps = std::mem::take(&mut tracer.weak_maps);
         let mut host_objects = std::mem::take(&mut tracer.host_objects);
         host_objects.retain(|_, (_, object)| tracer.is_object_marked(object.downgrade()));
         self.host_objects.replace(host_objects);
         drop(tracer);
+        self.release_realms(&released);
 
         // invalidate JIT GetGlobal inline caches before sweeping any handles
         self.global.bump_version();

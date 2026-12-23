@@ -783,7 +783,7 @@ const LOCATION_MEMBERS: &[&str] = &[
 ];
 
 // what a window answers without storing it, bar its event handlers
-const WINDOW_MEMBERS: &[&str] = &[
+pub(super) const WINDOW_MEMBERS: &[&str] = &[
     "window",
     "self",
     "document",
@@ -3789,7 +3789,7 @@ impl ScriptRuntime {
         if let Some(name) = lexical {
             return Err(self.redeclaration(&name));
         }
-        let global_target = self.global_this_value();
+        let global_target = self.global_target();
         let extensible = self.is_extensible_value(&global_target)?;
         for name in &eval.functions {
             let declarable = match self.own_property_of(&global_target, name)? {
@@ -4173,7 +4173,7 @@ impl ScriptRuntime {
                     return Ok(None);
                 }
                 let stored = {
-                    let global = self.global.borrow();
+                    let global = self.page_global().borrow();
                     global.accessors.get(key).cloned().or_else(|| {
                         global.values.get(key).map(|value| Property {
                             enumerable: !global.hidden.contains(key),
@@ -4458,7 +4458,7 @@ impl ScriptRuntime {
                 .map(|(key, _)| key)
                 .collect(),
             Value::Window if !symbols => {
-                let global = self.global.borrow();
+                let global = self.page_global().borrow();
                 let stored = |key: &str| {
                     global.values.contains_key(key) || global.accessors.contains_key(key)
                 };
@@ -4687,7 +4687,7 @@ impl ScriptRuntime {
             }
             Value::Window => {
                 let existing = self.own_property_of(&Value::Window, &key)?;
-                if existing.is_none() && !self.global.borrow().extensible {
+                if existing.is_none() && !self.page_global().borrow().extensible {
                     return Err(self.type_error(format!(
                         "Cannot define property {key}, object is not extensible"
                     )));
@@ -4745,7 +4745,7 @@ impl ScriptRuntime {
                         _ => {}
                     }
                 }
-                let mut global = self.global.borrow_mut();
+                let mut global = self.page_global().borrow_mut();
                 match property.slot {
                     Slot::Data(value)
                         if property.writable && property.enumerable && property.configurable =>
@@ -5651,7 +5651,7 @@ impl ScriptRuntime {
                         None
                     }
                     Value::Window => {
-                        self.global.borrow_mut().extensible = false;
+                        self.page_global().borrow_mut().extensible = false;
                         None
                     }
                     _ => None,

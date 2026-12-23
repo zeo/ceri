@@ -233,8 +233,25 @@ impl ScriptRuntime {
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
         if name == "close" {
-            self.document_writes.remove(&root);
+            if self.document_writes.remove(&root).is_some() {
+                self.frame_document_closed(root);
+            }
             return Ok(Value::Undefined);
+        }
+        let mut text = String::new();
+        if name != "open" {
+            for argument in arguments {
+                text.push_str(&self.coerce_string(argument.clone())?);
+            }
+            if name == "writeln" {
+                text.push('\n');
+            }
+        }
+        if self.hold_written(root, &text) {
+            return Ok(match name {
+                "open" => self.node_value(root),
+                _ => Value::Undefined,
+            });
         }
         // the page's own document is left as it is: nothing here can put markup where its
         // parser stands or build the page anew, and a script that goes on is worth more
@@ -249,18 +266,12 @@ impl ScriptRuntime {
                 _ => Value::Undefined,
             });
         }
-        let mut source = match name {
-            "open" => String::new(),
-            _ => self.document_writes.remove(&root).unwrap_or_default(),
-        };
-        if name != "open" {
-            for argument in arguments {
-                source.push_str(&self.coerce_string(argument.clone())?);
-            }
-            if name == "writeln" {
-                source.push('\n');
-            }
+        let written = self.document_writes.remove(&root);
+        if name == "open" || written.is_none() {
+            self.frame_document_opened(root);
         }
+        let mut source = written.filter(|_| name != "open").unwrap_or_default();
+        source.push_str(&text);
         let parsed = {
             let mut document = self.document.borrow_mut();
             for child in document.children(root).to_vec() {
@@ -277,7 +288,14 @@ impl ScriptRuntime {
             }
         };
         parsed.map_err(|error| self.type_error(error.message))?;
+        let ended = source
+            .to_ascii_lowercase()
+            .rsplit_once("<script")
+            .is_none_or(|(_, rest)| rest.contains("</script"));
         self.document_writes.insert(root, source);
+        if name != "open" {
+            self.run_written_scripts(root, ended)?;
+        }
         Ok(match name {
             "open" => self.node_value(root),
             _ => Value::Undefined,

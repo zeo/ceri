@@ -9041,7 +9041,7 @@ impl ScriptRuntime {
                 let deleted = if self.global.borrow().lexicals.contains(&*name) {
                     false
                 } else {
-                    let target = self.global_this_value();
+                    let target = self.global_target();
                     self.delete_property(&target, &name, false)?
                 };
                 self.vm_stack.push(Value::Bool(deleted));
@@ -9241,7 +9241,7 @@ impl ScriptRuntime {
                         if self.global.borrow().lexicals.contains(&*key) {
                             false
                         } else {
-                            let target = self.global_this_value();
+                            let target = self.global_target();
                             self.delete_property(&target, &key, false)?
                         }
                     }
@@ -11300,7 +11300,7 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn declare_global_lexical(&mut self, top: usize, name: u32) -> Result<(), ScriptError> {
         let name = self.frames[top].code.names[name as usize].to_string();
-        let target = self.global_this_value();
+        let target = self.global_target();
         let restricted = self
             .own_property_of(&target, &name)?
             .is_some_and(|property| !property.configurable);

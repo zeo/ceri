@@ -1519,7 +1519,11 @@ type RealmSlot = Option<(Box<Intrinsics>, GlobalEnv)>;
 
 struct ExtraRealm {
     global_object: ObjectHandle,
+    // what `this` is at the top level: a frame's window stands before its global object
+    this_value: Value,
     roots: Vec<ObjectHandle>,
+    // the frame it was made for is gone, so it stays only while something still reaches it
+    retired: bool,
 }
 
 impl Environment {
@@ -1581,7 +1585,7 @@ pub struct ScriptRuntime {
     intrinsics: Box<Intrinsics>,
     active_realm: u16,
     realm_slots: Vec<RealmSlot>,
-    extra_realms: Vec<ExtraRealm>,
+    extra_realms: Vec<Option<ExtraRealm>>,
     realm_of_object: RefCell<HashMap<ObjectHandle, u16>>,
     has_proxies: bool,
     location: LocationHandle,
@@ -1813,6 +1817,7 @@ pub struct ScriptRuntime {
     cors_images: HashMap<String, bool>,
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
+    frame_script: Option<frames::FrameScript>,
     scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
     // scrolled by script since the last frame, to be told of it once
     scrolled: Vec<NodeId>,
@@ -3093,6 +3098,7 @@ impl ScriptRuntime {
             nonces: HashMap::default(),
             cors_images: HashMap::default(),
             document_writes: HashMap::default(),
+            frame_script: None,
             bridge: None,
             scroll_offsets: BTreeMap::new(),
             scrolled: Vec::new(),
@@ -3710,7 +3716,8 @@ impl ScriptRuntime {
                 // scan inserted nodes without allocating a full subtree vec on leaf inserts
                 let (has_select, parent_in_select, has_script, has_link) = {
                     let document = self.document.borrow();
-                    let connected = document.is_connected(parent);
+                    let connected =
+                        document.is_connected(parent) || self.scripted_frame(parent).is_some();
                     let mut found_select = false;
                     let mut found_script = false;
                     let mut found_link = false;
@@ -3839,27 +3846,33 @@ impl ScriptRuntime {
     }
 
     fn global_this_value(&self) -> Value {
-        if self.active_realm == 0 {
-            Value::Window
-        } else {
-            Value::Object(
-                self.extra_realms[(self.active_realm - 1) as usize]
-                    .global_object
-                    .clone(),
-            )
+        self.active_extra_realm()
+            .map_or(Value::Window, |realm| realm.this_value.clone())
+    }
+
+    // what global declarations are made on: in a frame, not the window its code sees
+    fn global_target(&self) -> Value {
+        self.active_global_object()
+            .map_or(Value::Window, Value::Object)
+    }
+
+    // the page's own globals, whichever realm is running
+    #[inline]
+    fn page_global(&self) -> &GlobalEnv {
+        match &self.realm_slots.first() {
+            Some(Some((_, global))) => global,
+            _ => &self.global,
         }
     }
 
     fn active_global_object(&self) -> Option<ObjectHandle> {
-        if self.active_realm == 0 {
-            None
-        } else {
-            Some(
-                self.extra_realms[(self.active_realm - 1) as usize]
-                    .global_object
-                    .clone(),
-            )
-        }
+        self.active_extra_realm()
+            .map(|realm| realm.global_object.clone())
+    }
+
+    fn active_extra_realm(&self) -> Option<&ExtraRealm> {
+        let index = self.active_realm.checked_sub(1)?;
+        self.extra_realms[index as usize].as_ref()
     }
 
     fn object_realm(&self, object: &ObjectHandle) -> u16 {
@@ -4000,26 +4013,46 @@ impl ScriptRuntime {
     }
 
     fn create_host_realm_object(&mut self) -> Value {
+        let global_object = object::new_object(JsObject::with_prototype(
+            None,
+            object::ObjectClass::Ordinary,
+        ));
+        let global_value = Value::Object(global_object.clone());
+        let Some(realm_id) = self.create_realm(&global_object, global_value.clone()) else {
+            return Value::Undefined;
+        };
+        global_object
+            .borrow_mut()
+            .set_prototype(Some(self.intrinsics_of(realm_id).object_prototype.clone()));
+        self.build_host_realm_object(realm_id, global_value)
+    }
+
+    // a set of intrinsics of its own whose globals go on `global_object`, next to what it
+    // already has; none is made past what a realm id can name
+    fn create_realm(&mut self, global_object: &ObjectHandle, this_value: Value) -> Option<u16> {
         if self.realm_slots.is_empty() {
             self.realm_slots.push(None);
         }
-        let realm_id = self.realm_slots.len() as u16;
+        let index = self
+            .extra_realms
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.extra_realms.len());
+        let realm_id = u16::try_from(index + 1).ok()?;
         let buffer_objects = self.intrinsics.buffer_objects.clone();
         let buffer_flags = self.intrinsics.buffer_flags.clone();
         let (intrinsics, intrinsic_globals, mut tracked) =
             realm::create_intrinsics_for_realm(buffer_objects, buffer_flags);
-        let global_object = object::new_object(JsObject::with_prototype(
-            Some(intrinsics.object_prototype.clone()),
-            object::ObjectClass::Ordinary,
-        ));
         {
             let mut global_mut = global_object.borrow_mut();
             for (name, value) in intrinsic_globals {
-                global_mut.define(name.to_string(), object::Property::hidden(value));
+                if global_mut.property(name).is_none() {
+                    global_mut.define(name.to_string(), object::Property::hidden(value));
+                }
             }
             global_mut.define(
                 "globalThis".to_string(),
-                object::Property::hidden(Value::Object(global_object.clone())),
+                object::Property::hidden(this_value.clone()),
             );
             for (name, value) in [
                 ("NaN", Value::Number(f64::NAN)),
@@ -4044,17 +4077,108 @@ impl ScriptRuntime {
             }
         }
         intrinsics.collect_roots(&mut tracked);
-        self.realm_slots
-            .push(Some((Box::new(intrinsics), GlobalEnv::new())));
-        self.extra_realms.push(ExtraRealm {
+        let slot = Some((Box::new(intrinsics), GlobalEnv::new()));
+        let realm = Some(ExtraRealm {
             global_object: global_object.clone(),
+            this_value,
             roots: tracked,
+            retired: false,
         });
-        self.build_host_realm_object(realm_id, Value::Object(global_object))
+        if index == self.extra_realms.len() {
+            self.realm_slots.push(slot);
+            self.extra_realms.push(realm);
+        } else {
+            self.realm_slots[index + 1] = slot;
+            self.extra_realms[index] = realm;
+        }
+        Some(realm_id)
+    }
+
+    // whether a collection may leave the realms of frames that are gone unmarked: code of
+    // one that is still running is known to the native stack alone
+    fn may_release_realms(&self) -> bool {
+        self.nested_runs == 0 && self.active_realm == 0
+    }
+
+    fn trace_realm(&self, realm: u16, tracer: &mut heap::Tracer) {
+        if let Some((_, env)) = &self.realm_slots[realm as usize] {
+            let env = env.borrow();
+            for value in env.values.values() {
+                tracer.trace_value(value);
+            }
+            for property in env.accessors.values() {
+                tracer.trace_slot(&property.slot);
+            }
+        }
+        if let Some(extra) = realm
+            .checked_sub(1)
+            .and_then(|index| self.extra_realms[index as usize].as_ref())
+        {
+            tracer.mark_object(extra.global_object.clone());
+            tracer.trace_value(&extra.this_value);
+            for root in &extra.roots {
+                tracer.mark_object(root.clone());
+            }
+        }
+    }
+
+    // marks each retired realm that something marked belongs to, and returns the rest
+    fn unreached_realms(&self, tracer: &mut heap::Tracer) -> Vec<u16> {
+        if !self.may_release_realms() {
+            return Vec::new();
+        }
+        let mut waiting: Vec<u16> = (1..)
+            .zip(&self.extra_realms)
+            .filter(|(_, realm)| realm.as_ref().is_some_and(|realm| realm.retired))
+            .map(|(id, _)| id)
+            .collect();
+        while !waiting.is_empty() {
+            let mut reached: std::collections::HashSet<u16> = self
+                .realm_of_object
+                .borrow()
+                .iter()
+                .filter(|(object, realm)| {
+                    waiting.contains(realm) && tracer.is_object_marked(object.downgrade())
+                })
+                .map(|(_, &realm)| realm)
+                .collect();
+            for &id in &waiting {
+                let realm = self.extra_realms[id as usize - 1].as_ref();
+                if realm.is_some_and(|realm| {
+                    realm
+                        .roots
+                        .iter()
+                        .chain([&realm.global_object])
+                        .any(|root| tracer.is_object_marked(root.downgrade()))
+                }) {
+                    reached.insert(id);
+                }
+            }
+            if reached.is_empty() {
+                break;
+            }
+            for &realm in &reached {
+                self.trace_realm(realm, tracer);
+            }
+            tracer.mark_reachable();
+            waiting.retain(|realm| !reached.contains(realm));
+        }
+        waiting
+    }
+
+    fn release_realms(&mut self, realms: &[u16]) {
+        for &realm in realms {
+            self.realm_slots[realm as usize] = None;
+            self.extra_realms[realm as usize - 1] = None;
+        }
+        while matches!(self.extra_realms.last(), Some(None)) {
+            self.extra_realms.pop();
+            self.realm_slots.pop();
+        }
     }
 
     fn validate_global_declarations(&mut self, script: &ast::Script) -> Result<(), ScriptError> {
-        let global_target = self.global_this_value();
+        let global_target = self.global_target();
         let lexicals = compiler::lexical_declarations(&script.body);
         for (name, _) in &lexicals {
             if self.global.borrow().lexicals.contains(&**name) {
@@ -19012,6 +19136,7 @@ impl ScriptRuntime {
             nonces: _,
             cors_images: _,
             document_writes: _,
+            frame_script: _,
             scroll_offsets: _,
             scrolled: _,
             smooth_scrolls: _,
@@ -19120,19 +19245,14 @@ impl ScriptRuntime {
                 tracer.trace_slot(&property.slot);
             }
         }
-        for (_, env) in self.realm_slots.iter().flatten() {
-            let env = env.borrow();
-            for value in env.values.values() {
-                tracer.trace_value(value);
-            }
-            for property in env.accessors.values() {
-                tracer.trace_slot(&property.slot);
-            }
-        }
-        for extra in &self.extra_realms {
-            tracer.mark_object(extra.global_object.clone());
-            for root in &extra.roots {
-                tracer.mark_object(root.clone());
+        let releasing = self.may_release_realms();
+        for realm in 0..self.realm_slots.len() {
+            let retired = realm > 0
+                && self.extra_realms[realm - 1]
+                    .as_ref()
+                    .is_some_and(|extra| extra.retired);
+            if !(retired && releasing) {
+                self.trace_realm(realm as u16, tracer);
             }
         }
         tracer.trace_value(&self.history.borrow().state);
