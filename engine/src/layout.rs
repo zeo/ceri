@@ -210,7 +210,8 @@ pub struct LayoutBox {
     pub(crate) zoom: f32,
     // a picture it draws, scaled, takes the nearest texel
     pub(crate) pixelated: bool,
-    pub(crate) object_position: Option<Box<(crate::css::Length, crate::css::Length)>>,
+    // boxed as few boxes set either
+    pub(crate) replaced: Option<Box<Replaced>>,
     // in the top layer, as a modal dialog and its backdrop are
     pub(crate) top_layer: bool,
     // the CSS transform about its origin, in coordinates relative to the border box corner
@@ -311,6 +312,22 @@ pub(crate) struct Placement {
     legend: Option<(f32, f32, f32)>,
 }
 
+// where the picture of a replaced element goes in its box
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Replaced {
+    pub(crate) position: Option<(crate::css::Length, crate::css::Length)>,
+    pub(crate) padding: ResolvedEdges,
+}
+
+impl Replaced {
+    fn of(style: &Style, padding: Option<ResolvedEdges>) -> Option<Box<Self>> {
+        let position = style.object_position;
+        let padding = padding.unwrap_or_default();
+        (position.is_some() || padding != ResolvedEdges::default())
+            .then(|| Box::new(Self { position, padding }))
+    }
+}
+
 impl Placement {
     fn of(style: &Style) -> Option<Box<Self>> {
         (style.position == Position::Sticky).then(|| {
@@ -323,6 +340,23 @@ impl Placement {
 }
 
 impl LayoutBox {
+    // the content box of a replaced element whose border box is at rect
+    pub(crate) fn replaced_content(&self, rect: Rect) -> Rect {
+        let padding = (self.replaced.as_deref()).map_or(ResolvedEdges::default(), |it| it.padding);
+        [self.border.widths, padding]
+            .into_iter()
+            .fold(rect, |rect, edges| Rect {
+                x: rect.x + edges.left,
+                y: rect.y + edges.top,
+                width: (rect.width - edges.left - edges.right).max(0.0),
+                height: (rect.height - edges.top - edges.bottom).max(0.0),
+            })
+    }
+
+    pub(crate) fn object_position(&self) -> Option<(crate::css::Length, crate::css::Length)> {
+        self.replaced.as_deref()?.position
+    }
+
     fn translated(&self) -> (f32, f32) {
         self.placement
             .as_ref()
@@ -365,7 +399,7 @@ impl Clone for LayoutBox {
             object_fit: self.object_fit,
             zoom: self.zoom,
             pixelated: self.pixelated,
-            object_position: self.object_position.clone(),
+            replaced: self.replaced.clone(),
             top_layer: self.top_layer,
             transform: self.transform.clone(),
             backface_hidden: self.backface_hidden,
@@ -2601,7 +2635,7 @@ pub fn layout_with_state(
         object_fit: crate::css::ObjectFit::Fill,
         zoom: 1.0,
         pixelated: false,
-        object_position: None,
+        replaced: None,
         top_layer: false,
         transform: None,
         backface_hidden: false,
@@ -5268,7 +5302,7 @@ fn make_vt_box(
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
-        object_position: style.object_position.map(Box::new),
+        replaced: Replaced::of(style, None),
         radii,
         opacity,
         mix_blend_mode: style.mix_blend_mode,
@@ -7228,15 +7262,8 @@ impl LayoutDocument {
         let ControlPaint::Media(display) = layout.control? else {
             return None;
         };
-        let bounds = translate_rect(layout.rect, hit.offset);
-        let border = layout.border.widths;
-        let inner = Rect {
-            x: bounds.x + border.left,
-            y: bounds.y + border.top,
-            width: bounds.width - border.left - border.right,
-            height: bounds.height - border.top - border.bottom,
-        };
-        let bar = crate::media_controls::Bar::new(inner, display.kind);
+        let content = layout.replaced_content(translate_rect(layout.rect, hit.offset));
+        let bar = crate::media_controls::Bar::new(content, display.kind);
         Some((
             bar.hit(hit.point.0, hit.point.1, layout.tag == "video"),
             hit.point.0,
@@ -12403,7 +12430,7 @@ fn layout_skipped_element_box(
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
-        object_position: style.object_position.map(Box::new),
+        replaced: Replaced::of(style, None),
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
@@ -12779,7 +12806,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
-        object_position: style.object_position.map(Box::new),
+        replaced: Replaced::of(style, node.replaced(style).then_some(padding)),
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
@@ -13031,7 +13058,7 @@ fn anonymous_box(
         object_fit: crate::css::ObjectFit::Fill,
         zoom: 1.0,
         pixelated: false,
-        object_position: None,
+        replaced: None,
         top_layer: false,
         transform: None,
         backface_hidden: false,
@@ -14770,7 +14797,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
-        object_position: style.object_position.map(Box::new),
+        replaced: Replaced::of(style, None),
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
@@ -15941,7 +15968,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
-        object_position: style.object_position.map(Box::new),
+        replaced: Replaced::of(style, None),
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
@@ -17210,7 +17237,7 @@ fn layout_vertical_block_element(
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
-        object_position: style.object_position.map(Box::new),
+        replaced: Replaced::of(style, None),
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
@@ -18294,7 +18321,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
-        object_position: style.object_position.map(Box::new),
+        replaced: Replaced::of(style, None),
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
@@ -20241,7 +20268,7 @@ fn layout_multicol_element(
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
-        object_position: style.object_position.map(Box::new),
+        replaced: Replaced::of(style, None),
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
@@ -21149,7 +21176,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
-        object_position: style.object_position.map(Box::new),
+        replaced: Replaced::of(style, None),
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
@@ -23006,7 +23033,7 @@ fn finalize_subgrid(
         object_fit: sub.style.object_fit,
         zoom: sub.style.zoom,
         pixelated: sub.style.pixelated,
-        object_position: sub.style.object_position.map(Box::new),
+        replaced: Replaced::of(&sub.style, None),
         top_layer: false,
         transform: None,
         backface_hidden: sub.style.backface_hidden,
@@ -25889,7 +25916,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
-        object_position: style.object_position.map(Box::new),
+        replaced: Replaced::of(style, None),
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
@@ -34356,7 +34383,7 @@ impl LayoutBox {
             background_clip_text,
             object_fit,
             pixelated,
-            object_position,
+            replaced,
             top_layer,
             transform,
             backface_hidden,
@@ -34428,7 +34455,7 @@ impl LayoutBox {
             && anchoring.under_cells() == other.anchoring.under_cells()
             && *object_fit == other.object_fit
             && *pixelated == other.pixelated
-            && *object_position == other.object_position
+            && *replaced == other.replaced
             && *top_layer == other.top_layer
             && *transform == other.transform
             && *backface_hidden == other.backface_hidden

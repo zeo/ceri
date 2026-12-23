@@ -11895,13 +11895,7 @@ fn paint_box_surface_with_runs(
         .find(|layer| layer.background.is_none() && layer.node == layout_box.node)
     {
         // the object fits the unsnapped box, as layout places it, before its rect snaps
-        let padding_box = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
-        let content = Rect {
-            x: padding_box.x,
-            y: padding_box.y,
-            width: padding_box.width,
-            height: padding_box.height,
-        };
+        let content = layout_box.replaced_content(rect);
         let fitted = replaced_placement(layout_box, content, &layer.image, canvas.scale);
         paint_image(
             canvas,
@@ -11924,8 +11918,8 @@ fn paint_box_surface_with_runs(
     }
     #[cfg(feature = "media")]
     if let Some(control @ ControlPaint::Media(_)) = layout_box.control {
-        let inner = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
-        paint_control(canvas, control, shape_rect(inner), opacity, content_clip);
+        let content = layout_box.replaced_content(rect);
+        paint_control(canvas, control, content, opacity, content_clip);
     }
     if let Some(scene) = &layout_box.svg {
         // blink translates an svg root to its pixel-snapped border box before it paints
@@ -11946,7 +11940,7 @@ fn paint_box_surface_with_runs(
             content_clip,
             opacity,
             layout_box.object_fit,
-            layout_box.object_position.as_deref().copied(),
+            layout_box.object_position(),
             layout_box.font_size,
         );
     }
@@ -12510,13 +12504,7 @@ fn paint_box_surface_multi(
         .iter()
         .find(|layer| layer.background.is_none() && layer.node == layout_box.node)
     {
-        let padding_box = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
-        let content = Rect {
-            x: padding_box.x,
-            y: padding_box.y,
-            width: padding_box.width,
-            height: padding_box.height,
-        };
+        let content = layout_box.replaced_content(rect);
         let fitted = replaced_placement(layout_box, content, &layer.image, canvas.scale);
         let placement = canvas.snap_rect(fitted);
         for &clip in content_clips.as_slice() {
@@ -12541,9 +12529,9 @@ fn paint_box_surface_multi(
     }
     #[cfg(feature = "media")]
     if let Some(control @ ControlPaint::Media(_)) = layout_box.control {
-        let inner = Shape::from_rect(rect, layout_box.radii).inset(layout_box.border.widths);
+        let content = layout_box.replaced_content(rect);
         for &clip in content_clips.as_slice() {
-            paint_control(canvas, control, shape_rect(inner), opacity, Some(clip));
+            paint_control(canvas, control, content, opacity, Some(clip));
         }
     }
     if let Some(scene) = &layout_box.svg {
@@ -12561,7 +12549,7 @@ fn paint_box_surface_multi(
                 Some(clip),
                 opacity,
                 layout_box.object_fit,
-                layout_box.object_position.as_deref().copied(),
+                layout_box.object_position(),
                 layout_box.font_size,
             );
         }
@@ -14917,7 +14905,7 @@ fn replaced_placement(layout: &LayoutBox, content: Rect, image: &Image, scale: f
         content,
         image,
         layout.object_fit,
-        layout.object_position.as_deref().copied(),
+        layout.object_position(),
         layout.font_size,
     );
     if layout.tag == "video" {
@@ -18235,7 +18223,7 @@ mod tests {
                 object_fit: crate::css::ObjectFit::Fill,
                 zoom: 1.0,
                 pixelated: false,
-                object_position: None,
+                replaced: None,
                 top_layer: false,
                 transform: None,
                 backface_hidden: false,
@@ -19203,7 +19191,7 @@ mod tests {
                 object_fit: crate::css::ObjectFit::Fill,
                 zoom: 1.0,
                 pixelated: false,
-                object_position: None,
+                replaced: None,
                 top_layer: false,
                 transform: None,
                 backface_hidden: false,
@@ -19389,7 +19377,7 @@ mod tests {
                 object_fit: crate::css::ObjectFit::Fill,
                 zoom: 1.0,
                 pixelated: false,
-                object_position: None,
+                replaced: None,
                 top_layer: false,
                 transform: None,
                 backface_hidden: false,

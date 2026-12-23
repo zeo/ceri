@@ -23468,6 +23468,20 @@ c</pre>
     }
 
     #[test]
+    fn a_picture_leaves_the_padding_of_its_element_to_the_background() {
+        let (_, _, canvas) = image_page(
+            "<style>body { margin: 0; } img { display: block; width: 13px; height: 7px; padding: 5px 10px; background: #0f0; }</style><img src=\"/rgb8.png\">",
+            100.0,
+            40.0,
+        );
+        let green = [0, 255, 0, 255];
+        assert_eq!(pixel_at(&canvas, 5, 8), green);
+        assert_eq!(pixel_at(&canvas, 15, 2), green);
+        assert_eq!(pixel_at(&canvas, 10 + 4, 5 + 5), fixture_color(4, 5));
+        assert_eq!(pixel_at(&canvas, 10 + 13, 5 + 7), green);
+    }
+
+    #[test]
     fn data_urls_decode_without_reaching_the_resource_bundle() {
         let (_, layout, canvas) = image_page(
             "<style>body { margin: 0; }</style><img style=\"display: block\" src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAA0AAAAHCAIAAABcElBNAAAAJHRFWHRDb21tZW50AGFuY2lsbGFyeSBjaHVua3MgYXJlIHNraXBwZWQXJBj8AAAAQElEQVR42mNgYNAQZjVW47Kz5Pf0EQmJl4wvkstqVS6dodGwWrd7n9G0i+YLn9isYWSXNxVm5SaImNjleYlBzHx2erxCwNKhtwAAAEFJREFUPAQRC0g5KzdBxKA8O9NsQYnn0vqYVV3566c2bVkwdefqFfu27T588NyJMw/PXv9y6RH79beMWrvKiPEHAPIZMLzOFGjtAAAAAElFTkSuQmCC\">",
