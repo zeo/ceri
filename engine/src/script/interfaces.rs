@@ -2837,6 +2837,7 @@ impl ScriptRuntime {
                     && let (Some(Value::String(attr_s)), Some(val_arg)) =
                         (arguments.first(), arguments.get(1))
                     && !attr_s.as_bytes().iter().any(u8::is_ascii_uppercase)
+                    && !attr_s.starts_with("on")
                     && !matches!(
                         attr_s.as_str(),
                         "src"

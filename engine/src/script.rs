@@ -1548,6 +1548,33 @@ impl Environment {
     fn get(&self, name: &str) -> Option<Value> {
         self.values.get(name).map(Value::resolve)
     }
+
+    // the callable an on* member holds, however script declared it
+    fn handler(&self, name: &str) -> Option<Value> {
+        let value = match self.accessors.get(name).map(|property| &property.slot) {
+            Some(object::Slot::Data(value)) => Some(value.resolve()),
+            Some(object::Slot::Accessor(_)) => None,
+            None => self.get(name),
+        };
+        value.filter(|value| !operations::is_primitive(value))
+    }
+
+    fn clear_handler(&mut self, name: &str) {
+        let value = match self
+            .accessors
+            .get_mut(name)
+            .map(|property| &mut property.slot)
+        {
+            Some(object::Slot::Data(value)) => Some(value),
+            Some(object::Slot::Accessor(_)) => None,
+            None => self.values.get_mut(name),
+        };
+        match value {
+            Some(Value::Binding(cell)) => *cell.borrow_mut() = Value::Null,
+            Some(value) => *value = Value::Null,
+            None => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6603,8 +6630,7 @@ impl ScriptRuntime {
                 Ok(self
                     .global
                     .borrow()
-                    .get(property)
-                    .filter(|value| !operations::is_primitive(value))
+                    .handler(property)
                     .unwrap_or(Value::Null))
             }
             "self" | "window" | "frames" => Ok(Value::Window),
@@ -9786,7 +9812,12 @@ impl ScriptRuntime {
             && self.is_details(node)
             && self.document.borrow().attribute(node, "open").is_none();
         let retyped = self.value_before_retyping(node, name);
-        let changed = self.document.borrow_mut().set_attribute(node, name, value);
+        let changed = self.with_handler_attribute(node, name, true, |runtime| {
+            runtime
+                .document
+                .borrow_mut()
+                .set_attribute(node, name, value)
+        });
         if let Some((mode, value)) = retyped {
             self.input_type_changed(handle, mode, value);
         }
@@ -10136,7 +10167,9 @@ impl ScriptRuntime {
         let node = handle.id;
         let retyped = self.value_before_retyping(node, name);
         self.release_attribute(node, name);
-        let changed = self.document.borrow_mut().remove_attribute(node, name);
+        let changed = self.with_handler_attribute(node, name, false, |runtime| {
+            runtime.document.borrow_mut().remove_attribute(node, name)
+        });
         if let Some((mode, value)) = retyped {
             self.input_type_changed(handle, mode, value);
         }
@@ -23789,7 +23822,7 @@ mod tests {
         assert_eq!(
             status_text(&document).as_deref(),
             Some(
-                "onerror:loud:string,ErrorEvent:Uncaught Error: loud:loud,onerror:quiet:string,ErrorEvent:Uncaught Error: quiet:quiet,onerror:hushed:string,ErrorEvent:Uncaught Error: hushed:hushed"
+                "ErrorEvent:Uncaught Error: loud:loud,onerror:loud:string,ErrorEvent:Uncaught Error: quiet:quiet,onerror:quiet:string,ErrorEvent:Uncaught Error: hushed:hushed,onerror:hushed:string"
             )
         );
         assert_eq!(runtime.logs(), &["Uncaught Error: loud"]);

@@ -1610,12 +1610,13 @@ impl ScriptRuntime {
     pub(super) fn event_handler(&mut self, target: ListenerTarget, event: &str) -> Value {
         let node = match target {
             ListenerTarget::Window => {
-                let set = self
-                    .page_global()
-                    .borrow()
-                    .get(&format!("on{event}"))
-                    .filter(|value| !is_primitive(value));
-                if set.is_some() || !BODY_SETS_ON_WINDOW.contains(&event) {
+                let set = self.page_global().borrow().handler(&format!("on{event}"));
+                if set.is_some()
+                    || !BODY_SETS_ON_WINDOW.contains(&event)
+                    || self
+                        .event_handlers
+                        .contains_key(&(target, event.to_string()))
+                {
                     return set.unwrap_or(Value::Null);
                 }
                 let body = self.document.borrow().body();
@@ -1671,9 +1672,9 @@ impl ScriptRuntime {
         if let (ListenerTarget::Object(id), "message") = (target, event) {
             self.start_port(id);
         }
-        let key = (target, event.to_string());
         let cleared = is_primitive(&value);
-        let replaced = match target {
+        let value = if cleared { Value::Null } else { value };
+        let had = match target {
             // kept on the object, so a handler that closes over its target can be collected
             ListenerTarget::Object(id) => {
                 let Some(object) = self
@@ -1685,15 +1686,48 @@ impl ScriptRuntime {
                 };
                 let key = handlers::handler_key(event);
                 let mut object = object.borrow_mut();
-                let replaced = object.get(&key).is_some_and(|value| !is_primitive(value));
-                let value = if cleared { Value::Null } else { value };
+                let had = object.get(&key).is_some_and(|value| !is_primitive(value));
                 object.define(key, Property::hidden(value));
-                replaced
+                had
             }
-            _ if cleared => self.event_handlers.remove(&key).is_some(),
-            _ => self.event_handlers.insert(key, value).is_some(),
+            _ => {
+                let had = self.has_handler(target, event);
+                self.event_handlers
+                    .insert((target, event.to_string()), value);
+                had
+            }
         };
-        if cleared {
+        self.place_handler(target, event, had, !cleared);
+    }
+
+    // whether a node or the window has a handler, set by script or by an attribute; a null
+    // that script set stands in the attribute's way
+    fn has_handler(&self, target: ListenerTarget, event: &str) -> bool {
+        if target == ListenerTarget::Window
+            && self
+                .page_global()
+                .borrow()
+                .handler(&format!("on{event}"))
+                .is_some()
+        {
+            return true;
+        }
+        if let Some(handler) = self.event_handlers.get(&(target, event.to_string())) {
+            return !is_primitive(handler);
+        }
+        let document = self.document.borrow();
+        let node = match target {
+            ListenerTarget::Node(node) => Some(node),
+            _ => document
+                .body()
+                .filter(|_| BODY_SETS_ON_WINDOW.contains(&event)),
+        };
+        node.is_some_and(|node| document.attribute(node, &format!("on{event}")).is_some())
+    }
+
+    // a handler runs where it was first set among the listeners, and loses its place once cleared
+    fn place_handler(&mut self, target: ListenerTarget, event: &str, had: bool, has: bool) {
+        if !has {
             if let Some(listeners) = self.event_listeners.get_mut(&target) {
                 listeners.retain(|listener| {
                     let slot = listener.callback.is_none() && listener.event == event;
@@ -1708,8 +1742,7 @@ impl ScriptRuntime {
         if event == "slotchange" {
             self.follow_slots();
         }
-        // the handler keeps the listener position of its first assignment
-        if !replaced {
+        if !had {
             self.event_listeners
                 .entry(target)
                 .or_default()
@@ -1723,6 +1756,56 @@ impl ScriptRuntime {
                     removed: Rc::new(Cell::new(false)),
                 });
         }
+    }
+
+    // script is about to give the page's window an on* member
+    pub(super) fn window_handler_set(&mut self, event: &str, value: &Value) {
+        let target = ListenerTarget::Window;
+        let had = self.has_handler(target, event);
+        let has = !is_primitive(value);
+        if has {
+            self.event_handlers.remove(&(target, event.to_string()));
+        } else {
+            self.event_handlers
+                .insert((target, event.to_string()), Value::Null);
+        }
+        self.place_handler(target, event, had, has);
+    }
+
+    // an on* attribute that is set or taken out replaces the handler script gave
+    pub(super) fn with_handler_attribute(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        has: bool,
+        change: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        let event = name
+            .get(..2)
+            .filter(|on| on.eq_ignore_ascii_case("on"))
+            .map(|_| name[2..].to_ascii_lowercase());
+        let Some(event) = event else {
+            return change(self);
+        };
+        let target = match self.body_window(ListenerTarget::Node(node), &event) {
+            None => ListenerTarget::Node(node),
+            Some(ListenerTarget::Window) if self.document.borrow().body() == Some(node) => {
+                ListenerTarget::Window
+            }
+            Some(_) => return change(self),
+        };
+        let had = self.has_handler(target, &event);
+        let changed = change(self);
+        if has || changed {
+            self.event_handlers.remove(&(target, event.clone()));
+            if target == ListenerTarget::Window {
+                self.page_global()
+                    .borrow_mut()
+                    .clear_handler(&format!("on{event}"));
+            }
+            self.place_handler(target, &event, had, has);
+        }
+        changed
     }
 
     // a handler from an inline on* attribute, compiled once per source text
@@ -1905,27 +1988,32 @@ impl ScriptRuntime {
             }
         }
         let mut invoked = false;
-        // a window handler or an inline attribute handler that script never replaced runs
-        // ahead of the listeners
-        let implicit = !capture
+        let handler_kind = if event.interface == "ErrorEvent"
             && match target {
                 ListenerTarget::Window => true,
-                ListenerTarget::Node(_) => !self
-                    .event_handlers
-                    .contains_key(&(target, event_type.to_string())),
+                ListenerTarget::Node(_) => false,
                 ListenerTarget::Object(id) => self.frame_by_target(id).is_some(),
+            } {
+            CallbackKind::ErrorHandler
+        } else {
+            CallbackKind::Handler
+        };
+        // a handler from markup, or a frame window's, has no place among the listeners and runs
+        // ahead of them
+        let implicit = !capture
+            && match target {
+                ListenerTarget::Object(id) => self.frame_by_target(id).is_some(),
+                _ => !self.event_listeners.get(&target).is_some_and(|listeners| {
+                    listeners
+                        .iter()
+                        .any(|listener| listener.callback.is_none() && listener.event == event_type)
+                }),
             };
         if implicit {
             let handler = self.event_handler(target, event_type);
             if !matches!(handler, Value::Null) {
                 invoked = true;
-                let window = !matches!(target, ListenerTarget::Node(_));
-                let kind = if window && event.interface == "ErrorEvent" {
-                    CallbackKind::ErrorHandler
-                } else {
-                    CallbackKind::Handler
-                };
-                self.call_listener(event, &handler, &current, kind)?;
+                self.call_listener(event, &handler, &current, handler_kind)?;
             }
         }
         let snapshot = self
@@ -1971,7 +2059,7 @@ impl ScriptRuntime {
             invoked = true;
             event.state.borrow_mut().passive = passive;
             let kind = if handler {
-                CallbackKind::Handler
+                handler_kind
             } else {
                 CallbackKind::Listener
             };
@@ -3096,5 +3184,107 @@ impl ScriptRuntime {
             false
         };
         Ok(dispatch.handled || clicked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heard(html: &str, source: &str) -> String {
+        let document = Document::parse(html).expect("a page");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime.execute(source).expect("the script runs");
+        runtime.logs().join(" ")
+    }
+
+    #[test]
+    fn a_handler_runs_where_it_was_first_set_among_the_listeners() {
+        let on_window = |source: &str| {
+            heard(
+                "<body><p>x</p></body>",
+                &format!(
+                    "const log = console.log, L = name => addEventListener('hashchange', () => log(name)), b = document.body; {source}; dispatchEvent(new Event('hashchange'));"
+                ),
+            )
+        };
+        for (source, expected) in [
+            ("L('1'); onhashchange = () => log('H'); L('2')", "1 H 2"),
+            (
+                "onhashchange = () => log('A'); L('1'); window.onhashchange = () => log('B')",
+                "B 1",
+            ),
+            (
+                "onhashchange = () => log('A'); L('1'); onhashchange = 5; onhashchange = () => log('B')",
+                "1 B",
+            ),
+            (
+                "L('1'); b.setAttribute('onhashchange', 'console.log(\"B\")'); L('2')",
+                "1 B 2",
+            ),
+            (
+                "onhashchange = () => log('W'); L('1'); b.setAttribute('onhashchange', 'console.log(\"B\")')",
+                "B 1",
+            ),
+            (
+                "b.setAttribute('onhashchange', 'console.log(\"B\")'); L('1'); onhashchange = () => log('W')",
+                "W 1",
+            ),
+            (
+                "onhashchange = () => log('W'); b.setAttribute('onhashchange', ''); b.removeAttribute('onhashchange'); log(window.onhashchange)",
+                "null",
+            ),
+            (
+                "b.setAttribute('onhashchange', 'console.log(\"B\")'); window.onhashchange = null",
+                "",
+            ),
+        ] {
+            assert_eq!(on_window(source), expected, "{source}");
+        }
+        let on_node = |attribute: &str, source: &str| {
+            heard(
+                &format!("<body><div id=d {attribute}>x</div></body>"),
+                &format!(
+                    "const log = console.log, d = document.getElementById('d'), L = name => d.addEventListener('click', () => log(name)); {source}; d.click();"
+                ),
+            )
+        };
+        let inline = "onclick='console.log(\"A\")'";
+        for (attribute, source, expected) in [
+            (
+                "",
+                "L('1'); d.setAttribute('onclick', 'console.log(\"H\")'); L('2')",
+                "1 H 2",
+            ),
+            (
+                "",
+                "d.onclick = () => log('P'); L('1'); d.setAttribute('onclick', 'console.log(\"H\")')",
+                "H 1",
+            ),
+            (inline, "L('1'); d.onclick = () => log('P')", "P 1"),
+            (
+                inline,
+                "d.onclick = () => log('P'); L('1'); d.removeAttribute('onclick'); log(d.onclick)",
+                "null 1",
+            ),
+            (
+                inline,
+                "L('1'); d.removeAttribute('onclick'); d.setAttribute('onclick', 'console.log(\"H\")')",
+                "1 H",
+            ),
+            (inline, "d.onclick = null; log(d.onclick)", "null"),
+            (
+                inline,
+                "d.onclick = null; d.setAttribute('onclick', d.getAttribute('onclick'))",
+                "A",
+            ),
+            (
+                inline,
+                "d.onclick = () => log('P'); d.attributes.onclick.value = 'console.log(\"V\")'",
+                "V",
+            ),
+        ] {
+            assert_eq!(on_node(attribute, source), expected, "{source}");
+        }
     }
 }

@@ -4092,10 +4092,15 @@ impl ScriptRuntime {
         }
         // an event handler holds a callable object or nothing
         let value = if self.worker_sender.is_none()
-            && is_primitive(&value)
+            && let Some(event) = name.strip_prefix("on")
             && super::interfaces::is_window_handler(name)
         {
-            Value::Null
+            self.window_handler_set(event, &value);
+            if is_primitive(&value) {
+                Value::Null
+            } else {
+                value
+            }
         } else {
             value
         };
