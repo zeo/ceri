@@ -1,12 +1,15 @@
 // what keys and presses do to a select: step a closed one, choose in a list box, or ask for
 // the menu the browser draws over the page
 
+use super::object::array_index;
 use super::*;
 use crate::css::{ColorScheme, Display, SystemColors};
 use crate::layout::{list_rows, option_label};
 
 const PAGE_STEPS: usize = 3;
 const TYPING_PAUSE_MILLISECONDS: u64 = 1000;
+// the html standard's limit on the options a script can ask for by a count or an index
+const MOST_OPTIONS: usize = 100_000;
 
 #[derive(Default)]
 pub(super) struct SelectInput {
@@ -122,7 +125,7 @@ impl ScriptRuntime {
             .is_some_and(|focused| self.list_box_rows(focused).is_some())
     }
 
-    fn selected_options(&self, options: &[NodeId]) -> Vec<NodeId> {
+    pub(super) fn selected_options(&self, options: &[NodeId]) -> Vec<NodeId> {
         let mut selected = options.to_vec();
         selected.retain(|&option| self.is_option_selected(option));
         selected
@@ -470,6 +473,106 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    // the members of a list a page can set: a select's options, or a radio group's value
+    pub(super) fn set_list_member(
+        &mut self,
+        list: &NodeListHandle,
+        key: &str,
+        value: Value,
+    ) -> Result<(), ScriptError> {
+        match (list.select(), key) {
+            (Some(select), "length") => {
+                let count = self.coerce_uint32(value)?;
+                self.set_option_count(select, count)
+            }
+            (Some(select), "selectedIndex") => {
+                let index = self.coerce_uint32(value)? as i32;
+                self.set_select_selected_index(select, index);
+                Ok(())
+            }
+            (Some(select), key) if let Some(index) = array_index(key) => {
+                self.set_option_at(select, index, value)
+            }
+            (None, "value") if list.is_radio_list() => {
+                let value = self.coerce_string(value)?;
+                let chosen = self
+                    .list_nodes(list)
+                    .iter()
+                    .find(|handle| {
+                        self.document
+                            .borrow()
+                            .attribute(handle.id, "type")
+                            .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
+                            && self.submitted_value(handle.id).as_deref() == Some(value.as_str())
+                    })
+                    .cloned();
+                if let Some(chosen) = chosen {
+                    self.set_element_checked(&chosen, true);
+                }
+                Ok(())
+            }
+            _ => self.assign_member(Value::NodeList(list.clone()), key, value),
+        }
+    }
+
+    // drops the options past a count, or adds empty ones up to it
+    pub(super) fn set_option_count(
+        &mut self,
+        select: NodeId,
+        count: u32,
+    ) -> Result<(), ScriptError> {
+        let options = self.options_of(select);
+        let count = count as usize;
+        for option in options.iter().skip(count).rev() {
+            self.remove_node(*option)?;
+        }
+        if count <= MOST_OPTIONS {
+            for _ in options.len()..count {
+                let option = self.document.borrow_mut().create_element("option");
+                self.insert_node(select, option, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    // puts an option in a place, past the end after empty ones, or with null takes out the one
+    // that is there
+    pub(super) fn set_option_at(
+        &mut self,
+        select: NodeId,
+        index: u32,
+        value: Value,
+    ) -> Result<(), ScriptError> {
+        let there = self.options_of(select).get(index as usize).copied();
+        let option = match value.resolve() {
+            Value::Null | Value::Undefined => {
+                return match there {
+                    Some(option) => self.remove_node(option),
+                    None => Ok(()),
+                };
+            }
+            Value::Element(option) if self.element_named_one_of(&option, &["option"]) => option.id,
+            _ => {
+                return Err(self.type_error(format!(
+                    "Failed to set an indexed property [{index}] on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'."
+                )));
+            }
+        };
+        match there {
+            Some(there) if there == option => Ok(()),
+            Some(there) => {
+                let parent = self.document.borrow().parent(there).unwrap_or(select);
+                self.insert_node(parent, option, Some(there))?;
+                self.remove_node(there)
+            }
+            None if index as usize >= MOST_OPTIONS => Ok(()),
+            None => {
+                self.set_option_count(select, index)?;
+                self.insert_node(select, option, None).map(drop)
+            }
+        }
+    }
+
     // what the menu of a select shows, none for one that has no menu to open
     pub(crate) fn choices(&mut self, select: NodeId) -> Option<Choices> {
         let closed = self.is_select(select)
@@ -569,5 +672,108 @@ impl ScriptRuntime {
             });
         }
         Some(Choices { style, rows })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::Document;
+
+    fn answer(html: &str, source: &str) -> String {
+        let document = Document::parse(html).expect("the page parses");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime.evaluate_script(source).expect("the script runs")
+    }
+
+    const SELECT: &str = "<select id=s><option id=o1 value=x>X<option name=o2 value=y>Y</select>";
+
+    #[test]
+    fn options_are_one_live_list_that_scripts_can_change() {
+        let seen = answer(
+            SELECT,
+            r#"
+            const s = document.getElementById("s"), o = s.options, chosen = s.selectedOptions;
+            const values = () => [...o].map((option) => option.value || "-").join("");
+            const seen = [o === s.options, chosen === s.selectedOptions, chosen[0].value,
+                Object.getOwnPropertyNames(o).join(), o instanceof HTMLOptionsCollection,
+                Object.prototype.toString.call(o), Object.prototype.toString.call(chosen)];
+            o.add(new Option("Z", "z"));
+            o.add(new Option("Q", "q"), 0);
+            seen.push(values());
+            o.remove(0); o.remove(-1); o.remove(99);
+            seen.push(values());
+            o.selectedIndex = 1;
+            seen.push(s.selectedIndex, o.selectedIndex, chosen[0].value);
+            o.length = 2;
+            seen.push(values());
+            s.length = 4;
+            seen.push(values());
+            o[5] = new Option("N", "n");
+            o[0] = null;
+            s[0] = new Option("K", "k");
+            seen.push(values());
+            try { o[0] = "text"; } catch (error) { seen.push(error.name); }
+            o.length = 0;
+            seen.push(s.children.length, s.length);
+            seen.join("|")
+            "#,
+        );
+        assert_eq!(
+            seen,
+            "true|true|x|0,1,o1,o2|true|[object HTMLOptionsCollection]|[object HTMLCollection]|qxyz|xyz|1|1|y|xy|xy--|k---n|TypeError|0|0"
+        );
+    }
+
+    #[test]
+    fn a_forms_controls_are_one_list_and_a_radio_group_takes_a_value() {
+        let seen = answer(
+            "<form id=f><input id=ia name=a><input type=radio name=r value=1><input type=radio name=r value=2 checked><input type=image name=pic></form><fieldset id=set><input></fieldset>",
+            r#"
+            const f = document.getElementById("f"), list = f.elements;
+            const seen = [list === f.elements, list instanceof HTMLFormControlsCollection,
+                Object.prototype.toString.call(document.getElementById("set").elements),
+                Object.getOwnPropertyNames(list).join(), f.length, list.r.value];
+            list.r.value = "1";
+            seen.push(list.r.value, list.r[0].checked);
+            list.r.value = "none";
+            seen.push(list.r.value);
+            seen.join("|")
+            "#,
+        );
+        assert_eq!(
+            seen,
+            "true|true|[object HTMLCollection]|0,1,2,ia,a,r|3|2|1|true|1"
+        );
+    }
+
+    #[test]
+    fn a_page_can_patch_the_registry_and_clipboard_classes() {
+        let seen = answer(
+            "<p></p>",
+            r#"
+            const seen = [customElements instanceof CustomElementRegistry,
+                Object.getOwnPropertyNames(customElements).length,
+                navigator.clipboard instanceof Clipboard, navigator.clipboard instanceof EventTarget,
+                navigator.clipboard === navigator.clipboard, String(navigator.clipboard)];
+            const define = CustomElementRegistry.prototype.define;
+            CustomElementRegistry.prototype.define = function (name, made) {
+                seen.push(name);
+                return define.call(this, name, made);
+            };
+            customElements.define("x-one", class extends HTMLElement {});
+            seen.push(typeof customElements.get("x-one"));
+            for (const run of [() => customElements.get.call({}, "x-one"), () => new Clipboard(),
+                () => MediaError.prototype.code]) {
+                try { run(); seen.push("ran"); } catch (error) { seen.push(error.name); }
+            }
+            seen.push(MediaError.MEDIA_ERR_DECODE, MediaError.prototype.MEDIA_ERR_SRC_NOT_SUPPORTED);
+            seen.join("|")
+            "#,
+        );
+        assert_eq!(
+            seen,
+            "true|0|true|true|true|[object Clipboard]|x-one|function|TypeError|TypeError|TypeError|3|4"
+        );
     }
 }

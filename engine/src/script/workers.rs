@@ -218,13 +218,13 @@ const WINDOW_INTERFACES: &str = "\
     CSSStartingStyleRule CSSStyleDeclaration CSSStyleRule CSSStyleSheet CSSSupportsRule \
     CSSTransformComponent CSSTransformValue CSSTranslate CSSVariableReferenceValue \
     CanvasRenderingContext2D CaretPosition ChannelMergerNode ChannelSplitterNode CharacterData \
-    ClipboardEvent ClipboardItem CloseWatcher CommandEvent Comment CompositionEvent \
-    ConstantSourceNode ConvolverNode CustomStateSet DOMImplementation DOMParser DOMRectList \
+    Clipboard ClipboardEvent ClipboardItem CloseWatcher CommandEvent Comment CompositionEvent \
+    ConstantSourceNode ConvolverNode CustomElementRegistry CustomStateSet DOMImplementation DOMParser DOMRectList \
     DOMStringMap DOMTokenList DataTransfer DataTransferItem DataTransferItemList DelayNode Document DocumentFragment \
     DocumentTimeline DocumentType DragEvent DynamicsCompressorNode Element ElementInternals \
     FocusEvent FormDataEvent GainNode HashChangeEvent Highlight HighlightRegistry History \
     IIRFilterNode IdleDeadline Image InputEvent IntersectionObserver IntersectionObserverEntry \
-    KeyboardEvent KeyframeEffect Location MediaDevices MediaElementAudioSourceNode \
+    KeyboardEvent KeyframeEffect Location MediaDevices MediaElementAudioSourceNode MediaError \
     MediaQueryList MediaQueryListEvent MediaRecorder MediaStream MimeTypeArray PluginArray \
     MediaStreamAudioDestinationNode MediaStreamTrack MouseEvent MutationObserver \
     MutationRecord NamedNodeMap NavigateEvent Navigation NavigationActivation \

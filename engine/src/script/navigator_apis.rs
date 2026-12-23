@@ -2,10 +2,13 @@
 // navigator.permissions, navigator.storage, navigator.locks, navigator.userActivation,
 // navigator.sendBeacon, and the scheduler with postTask and yield
 
+use super::custom::RegistryMethod;
 use super::gamepad::GamepadMember;
-use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
+use super::object::{
+    JsObject, ObjectClass, ObjectHandle, PRIVATE_PREFIX, Property, Slot, new_object,
+};
 use super::operations::{is_callable, is_primitive, plain_object};
-use super::realm::{Builder, Native};
+use super::realm::{Builder, Native, fixed};
 use super::wake_lock::WakeLockMember;
 use super::*;
 
@@ -23,6 +26,7 @@ pub(super) enum NavFunction {
     IsActive,
     SendBeacon,
     JavaEnabled,
+    MediaError(&'static str),
     // a member of navigator.plugins or navigator.mimeTypes, which are empty as ceri has none
     NoPlugins(&'static str),
     PostTask,
@@ -111,6 +115,10 @@ pub(super) struct NavigatorInterfaces {
     pub(super) service_workers: ObjectHandle,
     pub(super) wake_lock: ObjectHandle,
     pub(super) wake_lock_sentinel: ObjectHandle,
+    pub(super) clipboard: ObjectHandle,
+    pub(super) custom_elements: ObjectHandle,
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
+    media_error: ObjectHandle,
     pub(super) gamepad: ObjectHandle,
     pub(super) gamepad_button: ObjectHandle,
     pub(super) gamepad_haptics: ObjectHandle,
@@ -281,7 +289,41 @@ pub(super) fn create(
     ] {
         method(&gamepad_haptics, name, NavFunction::Gamepad(member), length);
     }
+    let clipboard = plain(event_target, "Clipboard");
+    for (name, builtin) in [
+        ("read", Builtin::ClipboardRead),
+        ("readText", Builtin::ClipboardReadText),
+        ("write", Builtin::ClipboardWrite),
+        ("writeText", Builtin::ClipboardWriteText),
+    ] {
+        clipboard
+            .borrow_mut()
+            .define(name.to_string(), Property::hidden(Value::builtin(builtin)));
+    }
+    let custom_elements = plain(object_prototype, "CustomElementRegistry");
+    for (name, member, length) in [
+        ("define", RegistryMethod::Define, 2),
+        ("get", RegistryMethod::Get, 1),
+        ("getName", RegistryMethod::GetName, 1),
+        ("whenDefined", RegistryMethod::WhenDefined, 1),
+        ("upgrade", RegistryMethod::Upgrade, 1),
+    ] {
+        build.method(
+            &custom_elements,
+            name,
+            Native::CustomElements(member),
+            length,
+        );
+    }
+    let media_error = plain(object_prototype, "MediaError");
+    for name in ["code", "message"] {
+        let get = native(NavFunction::MediaError(name));
+        build.getter(&media_error, name, get, None);
+    }
     for (prototype, name) in [
+        (&clipboard, "Clipboard"),
+        (&custom_elements, "CustomElementRegistry"),
+        (&media_error, "MediaError"),
         (&gamepad, "Gamepad"),
         (&gamepad_button, "GamepadButton"),
         (&gamepad_haptics, "GamepadHapticActuator"),
@@ -294,6 +336,24 @@ pub(super) fn create(
         (&mime_types, "MimeTypeArray"),
     ] {
         let constructor = build.constructor(Native::IllegalConstructor, name, 0, prototype);
+        if name == "MediaError" {
+            for (code, constant) in (1..).zip([
+                "MEDIA_ERR_ABORTED",
+                "MEDIA_ERR_NETWORK",
+                "MEDIA_ERR_DECODE",
+                "MEDIA_ERR_SRC_NOT_SUPPORTED",
+            ]) {
+                for object in [&constructor, prototype] {
+                    object.borrow_mut().define(
+                        constant.to_string(),
+                        Property {
+                            enumerable: true,
+                            ..fixed(Value::Number(f64::from(code)))
+                        },
+                    );
+                }
+            }
+        }
         globals.push((name, Value::Object(constructor)));
     }
     NavigatorInterfaces {
@@ -308,10 +368,17 @@ pub(super) fn create(
         service_workers,
         wake_lock: super::wake_lock::instance(&wake_lock),
         wake_lock_sentinel,
+        clipboard,
+        custom_elements,
+        media_error,
         gamepad,
         gamepad_button,
         gamepad_haptics,
     }
+}
+
+fn media_error_slot(name: &str) -> String {
+    format!("{PRIVATE_PREFIX}{name}")
 }
 
 // what a permission name answers in ceri: what it grants, and what it has no way to give
@@ -543,6 +610,23 @@ impl ScriptRuntime {
         self.grant_locks();
     }
 
+    #[cfg(feature = "media")]
+    pub(super) fn media_error(&self, code: u16) -> ObjectHandle {
+        let error = super::wake_lock::instance(&self.intrinsics.navigator_apis.media_error);
+        for (name, value) in [
+            ("code", Value::Number(f64::from(code))),
+            (
+                "message",
+                Value::String("MEDIA_ELEMENT_ERROR: Format error".into()),
+            ),
+        ] {
+            error
+                .borrow_mut()
+                .define(media_error_slot(name), Property::hidden(value));
+        }
+        error
+    }
+
     pub(super) fn call_nav(
         &mut self,
         function: NavFunction,
@@ -551,6 +635,20 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         match function {
+            NavFunction::MediaError(name) => {
+                let slot = media_error_slot(name);
+                let held = match &this {
+                    Value::Object(error) => error
+                        .borrow()
+                        .property(&slot)
+                        .map(|property| property.slot.clone()),
+                    _ => None,
+                };
+                match held {
+                    Some(Slot::Data(value)) => Ok(value),
+                    _ => Err(self.type_error("Illegal invocation")),
+                }
+            }
             NavFunction::PermissionsQuery => {
                 if is_primitive(&first) {
                     return Ok(Value::Promise(self.rejected_promise("Failed to execute 'query' on 'Permissions': parameter 1 is not of type 'object'.")));

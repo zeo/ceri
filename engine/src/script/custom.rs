@@ -2,7 +2,6 @@
 // connected, disconnected and attribute-changed reactions run after each DOM call
 
 use super::operations::{is_callable, is_primitive};
-use super::realm::Native;
 use super::*;
 use crate::dom::Mutation;
 
@@ -62,22 +61,6 @@ pub(crate) fn valid_custom_element_name(name: &str) -> bool {
 }
 
 impl ScriptRuntime {
-    pub(super) fn custom_element_registry(&self) -> Value {
-        let methods = [
-            ("define", RegistryMethod::Define, 2),
-            ("get", RegistryMethod::Get, 1),
-            ("getName", RegistryMethod::GetName, 1),
-            ("whenDefined", RegistryMethod::WhenDefined, 1),
-            ("upgrade", RegistryMethod::Upgrade, 1),
-        ];
-        super::operations::plain_object(methods.into_iter().map(|(name, method, length)| {
-            (
-                name.to_string(),
-                self.native_function(Native::CustomElements(method), name, length),
-            )
-        }))
-    }
-
     // the definition of a custom element that is being constructed or has been
     pub(super) fn custom_definition_of(&self, node: NodeId) -> Option<usize> {
         self.custom_states.get(&node).copied()
@@ -127,8 +110,12 @@ impl ScriptRuntime {
     pub(super) fn call_registry(
         &mut self,
         method: RegistryMethod,
+        this: &Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
+        if !values_equal(this, &self.custom_registry) {
+            return Err(self.type_error("Illegal invocation"));
+        }
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         match method {
             RegistryMethod::Define => {

@@ -1240,7 +1240,7 @@ impl ScriptRuntime {
             Value::Storage(_) => intrinsics.hosts["Storage"].clone(),
             Value::ClassList(_) | Value::TokenList(..) => intrinsics.hosts["DOMTokenList"].clone(),
             Value::NodeList(list) if list.is_collection() => {
-                intrinsics.hosts["HTMLCollection"].clone()
+                intrinsics.hosts[self.collection_interface(list)].clone()
             }
             Value::NodeList(list) if list.is_radio_list() => {
                 intrinsics.hosts["RadioNodeList"].clone()
@@ -1746,6 +1746,14 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         match target {
             Value::Object(object) => self.ordinary_set(object.clone(), key, value, target, strict),
+            Value::Element(handle) if array_index(key).is_some() && self.is_select(handle.id) => {
+                let index = array_index(key).expect("checked above");
+                self.set_option_at(handle.id, index, value)
+            }
+            Value::NodeList(list) => {
+                let list = list.clone();
+                self.set_list_member(&list, key, value)
+            }
             Value::Element(_)
             | Value::Document
             | Value::Event(_)

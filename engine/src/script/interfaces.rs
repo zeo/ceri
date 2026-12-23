@@ -1325,7 +1325,7 @@ static INTERFACES: &[Interface] = &[
             ("selectedIndex", ReadWrite),
             ("multiple", ReadWrite),
             ("options", ReadOnly),
-            ("length", ReadOnly),
+            ("length", ReadWrite),
             ("add", Method(1)),
             ("item", Method(1)),
             ("selectedOptions", ReadOnly),
@@ -3528,6 +3528,11 @@ impl ScriptRuntime {
             ("textContent", Access::Get) if on_document => Value::Null,
             ("nodeValue", Access::Get) if self.document.borrow().character_data(node).is_none() => {
                 Value::Null
+            }
+            ("length", Access::Set) => {
+                let count = self.coerce_uint32(first.clone())?;
+                self.set_option_count(node, count)?;
+                Value::Undefined
             }
             ("length", Access::Get) if self.document.borrow().options(node).is_some() => {
                 Value::Number(

@@ -240,6 +240,7 @@ pub(super) enum Native {
     // reads one property of an object of the named host interface, for the accessor that
     // interface's prototype has for it
     HostGetter(&'static str, &'static str),
+    HostSetter(&'static str, &'static str),
     // read and write one on* handler attribute of the named interface
     HandlerGetter(&'static str, &'static str),
     HandlerSetter(&'static str, &'static str),
@@ -738,6 +739,8 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
         ],
     ),
     ("HTMLCollection", &[("item", 1), ("namedItem", 1)]),
+    ("HTMLFormControlsCollection", &[("namedItem", 1)]),
+    ("HTMLOptionsCollection", &[("add", 1), ("remove", 1)]),
     (
         "Storage",
         &[
@@ -877,6 +880,8 @@ const HOST_INTERFACES: &[&str] = &[
     "NodeList",
     "RadioNodeList",
     "HTMLCollection",
+    "HTMLFormControlsCollection",
+    "HTMLOptionsCollection",
     "DOMRectList",
     "DOMStringMap",
     "SVGAnimatedString",
@@ -1047,7 +1052,7 @@ fn plain(prototype: &ObjectHandle) -> ObjectHandle {
     ))
 }
 
-fn fixed(value: Value) -> Property {
+pub(super) fn fixed(value: Value) -> Property {
     Property {
         slot: Slot::Data(value),
         enumerable: false,
@@ -3007,6 +3012,9 @@ fn init_intl_and_hosts(
     for name in HOST_INTERFACES.iter().chain(super::svg_dom::INTERFACES) {
         let prototype = match *name {
             "RadioNodeList" => plain(&hosts["NodeList"]),
+            "HTMLFormControlsCollection" | "HTMLOptionsCollection" => {
+                plain(&hosts["HTMLCollection"])
+            }
             _ => plain(object_prototype),
         };
         build.value(&prototype, "@@toStringTag", Value::String((*name).into()));
@@ -3048,6 +3056,18 @@ fn init_intl_and_hosts(
         Native::HtmlCollectionLength,
         None,
     );
+    for (interface, name) in [
+        ("HTMLOptionsCollection", "length"),
+        ("HTMLOptionsCollection", "selectedIndex"),
+        ("RadioNodeList", "value"),
+    ] {
+        build.getter(
+            &hosts[interface],
+            name,
+            Native::HostGetter(interface, name),
+            Some(Native::HostSetter(interface, name)),
+        );
+    }
     for name in NAVIGATOR_GETTERS {
         build.getter(
             &hosts["Navigator"],
@@ -4034,14 +4054,7 @@ impl ScriptRuntime {
             .map(|(_, object)| object.clone())
     }
 
-    // what an object of a host interface answers for a name itself, for the accessor or
-    // method its prototype has under that name
-    fn host_member(
-        &mut self,
-        value: &Value,
-        interface: &str,
-        name: &str,
-    ) -> Result<Value, ScriptError> {
+    fn belongs_to(&self, value: &Value, interface: &str) -> bool {
         let wanted = &self.intrinsics.hosts[interface];
         // an element collection is the same kind of value as a node list
         let mut belongs = interface == "HTMLCollection" && matches!(value, Value::NodeList(_));
@@ -4050,8 +4063,19 @@ impl ScriptRuntime {
             belongs = ObjectHandle::ptr_eq(&current, wanted);
             prototype = current.borrow().prototype.clone();
         }
+        belongs
+    }
+
+    // what an object of a host interface answers for a name itself, for the accessor or
+    // method its prototype has under that name
+    fn host_member(
+        &mut self,
+        value: &Value,
+        interface: &str,
+        name: &str,
+    ) -> Result<Value, ScriptError> {
         match value {
-            _ if !belongs => Err(self.type_error("Illegal invocation")),
+            _ if !self.belongs_to(value, interface) => Err(self.type_error("Illegal invocation")),
             // an object keeps these as its own values, and reading it any other way would
             // come back to its prototype
             Value::Object(_) => Ok(match self.own_property_of(value, name)? {
@@ -4282,7 +4306,7 @@ impl ScriptRuntime {
                     })
                     .map(|item| Property {
                         enumerable,
-                        writable: false,
+                        writable: enumerable && list.select().is_some(),
                         ..Property::data(item)
                     })
             }
@@ -4512,9 +4536,26 @@ impl ScriptRuntime {
                     )
                     .collect()
             }
-            Value::NodeList(list) if !symbols => (0..self.list_nodes(list).len())
-                .map(|index| index.to_string())
-                .collect(),
+            Value::NodeList(list) if !symbols => {
+                let nodes = self.list_nodes(list);
+                let mut keys: Vec<String> =
+                    (0..nodes.len()).map(|index| index.to_string()).collect();
+                if list.is_collection() {
+                    let document = self.document.borrow();
+                    let mut seen = HashSet::default();
+                    keys.extend(
+                        nodes
+                            .iter()
+                            .flat_map(|handle| {
+                                ["id", "name"].map(|name| document.attribute(handle.id, name))
+                            })
+                            .flatten()
+                            .filter(|name| !name.is_empty() && seen.insert(name.to_string()))
+                            .map(|name| name.to_string()),
+                    );
+                }
+                keys
+            }
             Value::Location(_) if !symbols && self.worker_scope.is_none() => LOCATION_MEMBERS
                 .iter()
                 .map(|name| name.to_string())
@@ -5109,6 +5150,14 @@ impl ScriptRuntime {
                 _ => Err(self.type_error("Illegal invocation")),
             },
             Native::HostGetter(interface, name) => self.host_member(&this, interface, name),
+            Native::HostSetter(interface, name) => {
+                if !self.belongs_to(&this, interface) {
+                    return Err(self.type_error("Illegal invocation"));
+                }
+                let value = arguments.into_iter().next().unwrap_or(Value::Undefined);
+                self.set_property(&this, name, value, true)?;
+                Ok(Value::Undefined)
+            }
             Native::HandlerGetter(interface, name) => {
                 self.handler_attribute(&this, interface, name)
             }
@@ -5277,7 +5326,7 @@ impl ScriptRuntime {
             Native::UrlSearchParams(member) => {
                 self.call_url_search_params(*member, this, arguments)
             }
-            Native::CustomElements(method) => self.call_registry(*method, arguments),
+            Native::CustomElements(method) => self.call_registry(*method, &this, arguments),
             Native::XhrDeliver(id, generation) => self.deliver_xhr(*id, *generation),
             Native::ImageDeliver(node, generation) => self.deliver_image(*node, *generation),
             Native::PageLoad => self.finish_loading(),

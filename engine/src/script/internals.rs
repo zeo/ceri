@@ -238,14 +238,26 @@ impl ScriptRuntime {
     }
 
     // a form's submittable controls with the form-associated custom elements it owns, in tree
-    // order; `listed` adds its fieldsets, objects and outputs, as form.elements lists them
+    // order; `listed` adds its fieldsets, objects and outputs, as form.elements lists them,
+    // and leaves out its image buttons
     pub(super) fn form_listed(&self, form: NodeId, listed: bool) -> Option<Vec<NodeId>> {
         let controls = self.document.borrow().form_controls(form)?;
         if !listed && !self.has_form_associated() {
             return Some(controls);
         }
-        let controls = controls.into_iter().collect::<HashSet<_>>();
         let document = self.document.borrow();
+        let image_button = |node: NodeId| {
+            document.element(node).is_some_and(|element| {
+                element.name == "input"
+                    && element
+                        .attr("type")
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
+            })
+        };
+        let controls = controls
+            .into_iter()
+            .filter(|&node| !listed || !image_button(node))
+            .collect::<HashSet<_>>();
         let extra = |node: NodeId| {
             (self.is_form_associated(node)
                 || listed

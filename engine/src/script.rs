@@ -663,6 +663,9 @@ enum LiveQuery {
     Name(NodeId, String),
     // a form's controls
     FormControls(NodeId),
+    // a select's options, or only the selected ones
+    Options(NodeId),
+    SelectedOptions(NodeId),
     // the forms, images, links and the like under a document, by the member that asks
     DocumentMember(NodeId, &'static str),
     // a form's controls with an id or name, as a radio group reads
@@ -754,6 +757,9 @@ impl LiveQuery {
                 element.attr("name") == Some(name.as_str())
             }),
             Self::FormControls(form) => controls_of(document, *form),
+            Self::Options(select) | Self::SelectedOptions(select) => {
+                document.options(*select).unwrap_or_default()
+            }
             Self::Table(owner, member) => html_dom::table_collection(document, *owner, member),
             Self::FormNamed(form, name) => controls_of(document, *form)
                 .into_iter()
@@ -817,6 +823,14 @@ impl NodeListData {
 
     fn is_radio_list(&self) -> bool {
         matches!(self.live, Some(LiveQuery::FormNamed(..)))
+    }
+
+    // the select whose options these are, which the list's own members change
+    fn select(&self) -> Option<NodeId> {
+        match self.live {
+            Some(LiveQuery::Options(select)) => Some(select),
+            _ => None,
+        }
     }
 
     fn current(&self) -> std::cell::Ref<'_, Vec<ElementHandle>> {
@@ -1031,7 +1045,6 @@ enum Value {
     Window,
     Location(LocationHandle),
     Navigator,
-    Clipboard,
     Crypto,
     SubtleCrypto,
     History(HistoryHandle),
@@ -1724,7 +1737,8 @@ pub struct ScriptRuntime {
     performance: Value,
     // window.visualViewport, which hears resize with the window
     visual_viewport: Option<ObjectHandle>,
-    // navigator.mediaDevices and navigator.serviceWorker, which hold listeners
+    // navigator.clipboard, mediaDevices and serviceWorker, which hold listeners
+    clipboard: Option<ObjectHandle>,
     media_devices: Option<ObjectHandle>,
     service_workers: Option<ObjectHandle>,
     // the view transition under way and the object script holds for it
@@ -1826,8 +1840,7 @@ pub struct ScriptRuntime {
     load_times: geometry::LoadTimes,
     arrival: Arrival,
     inline_modules: u64,
-    option_lists: RefCell<Vec<(std::rc::Weak<NodeListData>, NodeId)>>,
-    child_lists: RefCell<HashMap<(NodeId, bool), std::rc::Weak<NodeListData>>>,
+    kept_lists: RefCell<HashMap<(NodeId, u8), std::rc::Weak<NodeListData>>>,
     // the roots of the documents whose designMode is on
     design_documents: HashSet<NodeId>,
     // nonces a script set through the property, each with the attribute it then had, since
@@ -3102,6 +3115,7 @@ impl ScriptRuntime {
             media_list_prototype: None,
             performance: Value::Undefined,
             visual_viewport: None,
+            clipboard: None,
             media_devices: None,
             service_workers: None,
             view_transition: None,
@@ -3175,8 +3189,7 @@ impl ScriptRuntime {
             load_times: geometry::LoadTimes::default(),
             arrival: Arrival::default(),
             inline_modules: 0,
-            option_lists: RefCell::default(),
-            child_lists: RefCell::default(),
+            kept_lists: RefCell::default(),
             design_documents: HashSet::default(),
             nonces: HashMap::default(),
             cors_images: HashMap::default(),
@@ -3338,6 +3351,8 @@ impl ScriptRuntime {
         });
         self.screen_objects = Some((screen, orientation));
         self.create_navigation();
+        let prototype = self.intrinsics.navigator_apis.clipboard.clone();
+        self.clipboard = Some(self.new_event_target(prototype));
         let prototype = self.intrinsics.navigator_apis.media_devices.clone();
         self.media_devices = Some(self.new_event_target(prototype));
         let prototype = self.intrinsics.navigator_apis.service_workers.clone();
@@ -3352,7 +3367,9 @@ impl ScriptRuntime {
             object::Property::data(Value::Promise(Self::pending_promise())),
         );
         self.service_workers = Some(service_workers);
-        self.custom_registry = self.custom_element_registry();
+        self.custom_registry = Value::Object(wake_lock::instance(
+            &self.intrinsics.navigator_apis.custom_elements,
+        ));
         heap::pin_current(heap_id);
     }
 
@@ -6676,7 +6693,7 @@ impl ScriptRuntime {
             return None;
         }
         Some(match property {
-            "clipboard" => Value::Clipboard,
+            "clipboard" => Value::Object(self.clipboard.clone()?),
             "language" => Value::String(self.locale.as_str().into()),
             "languages" => Self::new_array(vec![Value::String(self.locale.as_str().into())]),
             "userAgent" => Value::String(crate::devtools::user_agent().into()),
@@ -7037,15 +7054,6 @@ impl ScriptRuntime {
             Value::Navigator => self
                 .member_navigator(property)
                 .ok_or_else(|| runtime_error(format!("navigator has no property {property}"))),
-            Value::Clipboard => match property {
-                "readText" => Ok(Value::builtin(Builtin::ClipboardReadText)),
-                "writeText" => Ok(Value::builtin(Builtin::ClipboardWriteText)),
-                "read" => Ok(Value::builtin(Builtin::ClipboardRead)),
-                "write" => Ok(Value::builtin(Builtin::ClipboardWrite)),
-                _ => Err(runtime_error(format!(
-                    "clipboard has no property {property}"
-                ))),
-            },
             Value::Crypto => match property {
                 "subtle" => Ok(Value::SubtleCrypto),
                 "getRandomValues" => Ok(Value::builtin(Builtin::CryptoGetRandomValues)),
@@ -7341,13 +7349,12 @@ impl ScriptRuntime {
             Value::NodeList(nodes) => match property {
                 "length" => Ok(Value::Number(self.list_nodes(&nodes).len() as f64)),
                 "item" => Ok(Value::builtin(Builtin::NodeListItem(nodes))),
-                "add" | "remove" if self.select_of_options(&nodes).is_some() => {
-                    let select = self.select_of_options(&nodes).expect("checked above");
-                    let select = self.node_handle(select);
-                    Ok(Value::builtin(match property {
-                        "add" => Builtin::SelectAdd(select),
-                        _ => Builtin::SelectRemove(select),
-                    }))
+                "add" | "remove" | "selectedIndex" if let Some(select) = nodes.select() => {
+                    Ok(match property {
+                        "add" => Value::builtin(Builtin::SelectAdd(self.node_handle(select))),
+                        "remove" => Value::builtin(Builtin::SelectRemove(self.node_handle(select))),
+                        _ => Value::Number(self.select_selected_index(select) as f64),
+                    })
                 }
                 // the checked radio's value
                 "value" if nodes.is_radio_list() => Ok(Value::String(
@@ -7904,28 +7911,49 @@ impl ScriptRuntime {
     }
 
     fn element_child_nodes(&self, handle: &ElementHandle) -> Value {
-        Value::NodeList(self.child_list(handle.id, false))
+        Value::NodeList(self.kept_list(LiveQuery::Children(handle.id, false)))
     }
 
     fn element_children(&self, handle: &ElementHandle) -> Value {
-        Value::NodeList(self.child_list(handle.id, true))
+        Value::NodeList(self.kept_list(LiveQuery::Children(handle.id, true)))
     }
 
-    // a node gives the same live list each time its children are asked for
-    fn child_list(&self, parent: NodeId, elements: bool) -> NodeListHandle {
-        let mut lists = self.child_lists.borrow_mut();
-        if let Some(list) = lists
-            .get(&(parent, elements))
-            .and_then(std::rc::Weak::upgrade)
-        {
+    // a node gives the same live list each time its children, options or controls are asked for
+    fn kept_list(&self, query: LiveQuery) -> NodeListHandle {
+        let key = match query {
+            LiveQuery::Children(node, false) => (node, 0),
+            LiveQuery::Children(node, true) => (node, 1),
+            LiveQuery::FormControls(node) => (node, 2),
+            LiveQuery::Options(node) => (node, 3),
+            LiveQuery::SelectedOptions(node) => (node, 4),
+            _ => return NodeListData::live(query),
+        };
+        let mut lists = self.kept_lists.borrow_mut();
+        if let Some(list) = lists.get(&key).and_then(std::rc::Weak::upgrade) {
             return list;
         }
-        let list = NodeListData::live(LiveQuery::Children(parent, elements));
+        let list = NodeListData::live(query);
         if lists.len() >= 64 {
             lists.retain(|_, list| list.strong_count() > 0);
         }
-        lists.insert((parent, elements), Rc::downgrade(&list));
+        lists.insert(key, Rc::downgrade(&list));
         list
+    }
+
+    fn collection_interface(&self, list: &NodeListData) -> &'static str {
+        match list.live {
+            Some(LiveQuery::Options(_)) => "HTMLOptionsCollection",
+            Some(LiveQuery::FormControls(owner))
+                if self
+                    .document
+                    .borrow()
+                    .element(owner)
+                    .is_some_and(|element| element.name == "form") =>
+            {
+                "HTMLFormControlsCollection"
+            }
+            _ => "HTMLCollection",
+        }
     }
 
     // the first element of a collection whose id, or name attribute, is the name
@@ -7959,6 +7987,9 @@ impl ScriptRuntime {
     // that shares it
     // a form's controls take in the form-associated custom elements it owns
     fn query_nodes(&self, query: &LiveQuery) -> Vec<NodeId> {
+        if let LiveQuery::SelectedOptions(select) = query {
+            return self.selected_options(&self.options_of(*select));
+        }
         if let LiveQuery::FormControls(form) | LiveQuery::FormNamed(form, _) = query
             && let Some(all) = self.form_listed(*form, true)
         {
@@ -8079,7 +8110,21 @@ impl ScriptRuntime {
     fn list_nodes<'a>(&self, list: &'a NodeListData) -> std::cell::Ref<'a, Vec<ElementHandle>> {
         if let Some(query) = &list.live {
             let version = self.document.borrow().version();
-            if list.version.get() != version {
+            // choosing an option changes what is selected and not the document
+            let chosen = matches!(query, LiveQuery::SelectedOptions(_));
+            if chosen {
+                let found = self.query_nodes(query);
+                if !found
+                    .iter()
+                    .copied()
+                    .eq(list.nodes.borrow().iter().map(|handle| handle.id))
+                {
+                    *list.nodes.borrow_mut() = found
+                        .into_iter()
+                        .map(|node| self.node_handle(node))
+                        .collect();
+                }
+            } else if list.version.get() != version {
                 let found = self.query_nodes(query);
                 *list.nodes.borrow_mut() = found
                     .into_iter()
@@ -8690,30 +8735,12 @@ impl ScriptRuntime {
             .is_some_and(|element| element.name == "option" && element.attr("selected").is_some())
     }
 
-    // the select whose options a list was read from, which the list's add and remove change
-    fn select_of_options(&self, nodes: &NodeListHandle) -> Option<NodeId> {
-        self.option_lists
-            .borrow()
-            .iter()
-            .find(|(list, _)| std::ptr::eq(list.as_ptr(), Rc::as_ptr(nodes)))
-            .map(|(_, select)| *select)
-    }
-
     fn element_options(&self, handle: &ElementHandle, selected: bool) -> Value {
-        let node = handle.id;
-        let nodes = self
-            .options_of(node)
-            .into_iter()
-            .filter(|option| !selected || self.is_option_selected(*option))
-            .map(|option| self.node_handle(option))
-            .collect();
-        let nodes = NodeListData::fixed(nodes);
-        if !selected {
-            let mut lists = self.option_lists.borrow_mut();
-            lists.retain(|(list, _)| list.strong_count() > 0);
-            lists.push((Rc::downgrade(&nodes), node));
-        }
-        Value::NodeList(nodes)
+        Value::NodeList(self.kept_list(if selected {
+            LiveQuery::SelectedOptions(handle.id)
+        } else {
+            LiveQuery::Options(handle.id)
+        }))
     }
 
     fn element_form(&self, handle: &ElementHandle) -> Value {
@@ -8722,7 +8749,7 @@ impl ScriptRuntime {
     }
 
     fn element_form_elements(&self, handle: &ElementHandle) -> Value {
-        Value::NodeList(NodeListData::live(LiveQuery::FormControls(handle.id)))
+        Value::NodeList(self.kept_list(LiveQuery::FormControls(handle.id)))
     }
 
     fn set_option_selected_state(&mut self, node: NodeId, selected: bool, dirty: bool) {
@@ -14513,7 +14540,6 @@ impl Value {
             Self::Window => Self::Window,
             Self::Location(location) => Self::Location(location.clone()),
             Self::Navigator => Self::Navigator,
-            Self::Clipboard => Self::Clipboard,
             Self::Crypto => Self::Crypto,
             Self::SubtleCrypto => Self::SubtleCrypto,
             Self::History(history) => Self::History(history.clone()),
@@ -14647,7 +14673,6 @@ impl Value {
             Self::Document => "[document]".to_string(),
             Self::Window => "[window]".to_string(),
             Self::Navigator => "[object Navigator]".to_string(),
-            Self::Clipboard => "[object Clipboard]".to_string(),
             Self::Crypto => "[object Crypto]".to_string(),
             Self::SubtleCrypto => "[object SubtleCrypto]".to_string(),
             Self::Location(value) => value.borrow().to_string(),
@@ -18298,7 +18323,6 @@ fn value_typeof(value: &Value) -> &'static str {
         | Value::Document
         | Value::Window
         | Value::Navigator
-        | Value::Clipboard
         | Value::Crypto
         | Value::SubtleCrypto
         | Value::Location(_)
@@ -18950,7 +18974,6 @@ fn values_equal_slow(left: &Value, right: &Value) -> bool {
         | (Value::Document, Value::Document)
         | (Value::Window, Value::Window)
         | (Value::WebAssemblyNamespace, Value::WebAssemblyNamespace)
-        | (Value::Clipboard, Value::Clipboard)
         | (Value::Crypto, Value::Crypto)
         | (Value::SubtleCrypto, Value::SubtleCrypto) => true,
         (Value::Location(left), Value::Location(right)) => Rc::ptr_eq(left, right),
@@ -19334,6 +19357,7 @@ impl ScriptRuntime {
             media_list_prototype: _,
             performance: _,
             visual_viewport: _,
+            clipboard: _,
             media_devices: _,
             service_workers: _,
             view_transition: _,
@@ -19406,8 +19430,7 @@ impl ScriptRuntime {
             load_times: _,
             arrival: _,
             inline_modules: _,
-            option_lists: _,
-            child_lists: _,
+            kept_lists: _,
             design_documents: _,
             nonces: _,
             cors_images: _,
@@ -19637,6 +19660,9 @@ impl ScriptRuntime {
         }
         tracer.trace_value(&self.performance);
         if let Some(obj) = &self.visual_viewport {
+            tracer.mark_object(obj.clone());
+        }
+        if let Some(obj) = &self.clipboard {
             tracer.mark_object(obj.clone());
         }
         if let Some(obj) = &self.media_devices {

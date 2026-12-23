@@ -99,6 +99,9 @@ impl MediaState {
             if let Some(stream) = &element.stream {
                 stream.trace(tracer);
             }
+            if let Some(error) = &element.error {
+                tracer.mark_object(error.clone());
+            }
             if let Some(live) = &element.live {
                 tracer.mark_object(live.stream.clone());
             }
@@ -384,7 +387,7 @@ struct MediaElement {
     network: u8,
     ready: u8,
     loaded_data: bool,
-    error: Option<u16>,
+    error: Option<ObjectHandle>,
     paused: bool,
     ended: bool,
     seeking: bool,
@@ -1728,10 +1731,11 @@ impl ScriptRuntime {
     }
 
     fn fail_stream(&mut self, node: NodeId, code: u16) {
+        let error = self.media_error(code);
         let el = self.media.elements.get_mut(&node).unwrap();
         el.track = None;
         el.sound = None;
-        el.error = Some(code);
+        el.error = Some(error);
         el.network = NETWORK_IDLE;
         el.paused = true;
         el.settle_clock(self.clock);
@@ -1742,6 +1746,7 @@ impl ScriptRuntime {
     }
 
     fn fail_media(&mut self, node: NodeId) {
+        let error = self.media_error(MEDIA_ERR_SRC_NOT_SUPPORTED);
         let Some(element) = self.media.elements.get_mut(&node) else {
             return;
         };
@@ -1755,7 +1760,7 @@ impl ScriptRuntime {
             self.queue_cues(node, vec![Cue::SourceError]);
             return;
         }
-        element.error = Some(MEDIA_ERR_SRC_NOT_SUPPORTED);
+        element.error = Some(error);
         element.network = NETWORK_NO_SOURCE;
         self.reject_waiters(node, unsupported);
         self.queue_cues(node, vec![Cue::Event("error")]);
@@ -2141,16 +2146,7 @@ impl ScriptRuntime {
             ("videoHeight", Get) => {
                 Value::Number(f64::from(element.info.map_or(0, |info| info.height)))
             }
-            ("error", Get) => match element.error {
-                Some(code) => self.object_from_entries(vec![
-                    ("code".into(), Value::Number(f64::from(code))),
-                    (
-                        "message".into(),
-                        Value::String("MEDIA_ELEMENT_ERROR: Format error".into()),
-                    ),
-                ]),
-                None => Value::Null,
-            },
+            ("error", Get) => element.error.clone().map_or(Value::Null, Value::Object),
             ("currentTime", Set) => {
                 let time = self.media_number(first, "currentTime")?;
                 let ready = self
@@ -3620,7 +3616,7 @@ mod tests {
             rt.evaluate_script("!!v.error").as_deref() == Ok("true")
         });
         assert_eq!(
-            rt.evaluate_script("ms.readyState + '|' + v.error.code")
+            rt.evaluate_script("v.error === v.error && v.error instanceof MediaError && ms.readyState + '|' + v.error.code")
                 .as_deref(),
             Ok("closed|4")
         );

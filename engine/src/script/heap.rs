@@ -1766,7 +1766,6 @@ impl Tracer {
             | Value::Window
             | Value::Location(_)
             | Value::Navigator
-            | Value::Clipboard
             | Value::Crypto
             | Value::SubtleCrypto
             | Value::Storage(_)
