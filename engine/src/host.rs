@@ -5779,14 +5779,16 @@ mod tests {
                 "key" => {
                     let (held, key) = rest.rsplit_once('+').unwrap_or(("", rest));
                     let key = if key == "Space" { " " } else { key };
+                    let modifiers = KeyModifiers {
+                        control: held.contains("ctrl"),
+                        shift: held.contains("shift"),
+                        meta: held.contains("cmd"),
+                        ..KeyModifiers::default()
+                    };
                     chord(
                         &mut host,
                         key,
-                        KeyModifiers {
-                            control: held.contains("ctrl"),
-                            shift: held.contains("shift"),
-                            ..KeyModifiers::default()
-                        },
+                        crate::script::native_control(modifiers, key),
                     );
                     if key == " " {
                         host.input(InputEvent::TextInput { text: key.into() })
@@ -6885,6 +6887,26 @@ b
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn command_arrows_take_an_editing_host_to_its_edges() {
+        let steps = [
+            "js A(h.firstChild.firstChild,1)",
+            "key cmd+ArrowRight",
+            "js log(S())",
+            "key cmd+ArrowDown",
+            "js log(S())",
+            "key cmd+ArrowLeft",
+            "js log(S())",
+            "key cmd+ArrowUp",
+            "js log(S())",
+        ];
+        assert_eq!(
+            edited("<div id=h contenteditable><p>ab</p><p>cd</p></div>", &steps),
+            r#""ab":2 "cd":2 "cd":0 "ab":0"#
+        );
+    }
+
     #[test]
     fn an_editing_host_is_read_write_and_a_tab_stop_with_its_own_wrapping() {
         let mut host = prose_host(
@@ -7639,11 +7661,23 @@ b
         assert_eq!(press_key(&mut host, "Home", plain)[0], (0.0, 0.0));
         press_key(&mut host, "End", plain);
         press(&mut host, (5.0, 25.0));
-        let control = KeyModifiers {
-            control: true,
-            ..plain
+        let (key, held) = match cfg!(target_os = "macos") {
+            true => (
+                "ArrowDown",
+                KeyModifiers {
+                    meta: true,
+                    ..plain
+                },
+            ),
+            false => (
+                "End",
+                KeyModifiers {
+                    control: true,
+                    ..plain
+                },
+            ),
         };
-        let moved = press_key(&mut host, "End", control);
+        let moved = press_key(&mut host, key, held);
         assert_eq!(moved, [(0.0, 0.0), (0.0, 38.0)]);
     }
 

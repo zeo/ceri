@@ -10,6 +10,7 @@ use super::sign::{
 use super::{MAX_BUNDLE_FILES, MAX_BUNDLE_TOTAL_BYTES, app_files, read_regular_file_bounded};
 use ceri_engine::zlib_decompress;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
@@ -246,17 +247,21 @@ fn verify_deep_payload_hashes(
     entries: &BTreeMap<String, Vec<u8>>,
     verified: &VerifiedManifest,
 ) -> Result<String, String> {
-    let mut actual_payload: BTreeMap<&str, (&[u8], String, String)> = BTreeMap::new();
+    let mut actual_payload: BTreeMap<&str, (u64, String, String)> = BTreeMap::new();
     for (path, bytes) in entries {
         if sign::is_signature_metadata_file(path) {
             continue;
         }
+        let bytes = match *path == verified.manifest.executable {
+            true => sign::signed_content(bytes),
+            false => Cow::Borrowed(bytes.as_slice()),
+        };
         actual_payload.insert(
             path.as_str(),
             (
-                bytes.as_slice(),
-                sign::hex_encode(&sign::sha256(bytes)),
-                sign::hex_encode(&sign::sha512(bytes)),
+                bytes.len() as u64,
+                sign::hex_encode(&sign::sha256(&bytes)),
+                sign::hex_encode(&sign::sha512(&bytes)),
             ),
         );
     }
@@ -266,15 +271,13 @@ fn verify_deep_payload_hashes(
         if !manifest_paths.insert(mf.path.as_str()) {
             return Err(format!("duplicate manifest payload entry {:?}", mf.path));
         }
-        let Some((bytes, sha256, sha512)) = actual_payload.get(mf.path.as_str()) else {
+        let Some((size, sha256, sha512)) = actual_payload.get(mf.path.as_str()) else {
             return Err(format!("deep verify missing payload file {:?}", mf.path));
         };
-        if bytes.len() as u64 != mf.size {
+        if *size != mf.size {
             return Err(format!(
                 "deep verify size mismatch for {:?}: actual {} != manifest {}",
-                mf.path,
-                bytes.len(),
-                mf.size
+                mf.path, size, mf.size
             ));
         }
         if mf.sha512 != *sha512 {
@@ -291,7 +294,7 @@ fn verify_deep_payload_hashes(
             return Err(format!("deep verify found untracked payload file {path:?}"));
         }
     }
-    let Some(&(exe_bytes, ref exe_sha256, ref exe_sha512)) =
+    let Some(&(exe_size, ref exe_sha256, ref exe_sha512)) =
         actual_payload.get(verified.manifest.executable.as_str())
     else {
         return Err(format!(
@@ -317,7 +320,7 @@ fn verify_deep_payload_hashes(
     {
         return Err("deep verify sbom component metadata disagrees with manifest".to_string());
     }
-    if sbom.component.size != exe_bytes.len() as u64
+    if sbom.component.size != exe_size
         || sbom.component.sha256 != *exe_sha256
         || sbom.component.sha512 != *exe_sha512
     {
@@ -332,13 +335,13 @@ fn verify_deep_payload_hashes(
         if !sbom_paths.insert(sf.path.as_str()) {
             return Err(format!("duplicate sbom file entry {:?}", sf.path));
         }
-        let Some(&(bytes, ref sha256, ref sha512)) = actual_payload.get(sf.path.as_str()) else {
+        let Some(&(size, ref sha256, ref sha512)) = actual_payload.get(sf.path.as_str()) else {
             return Err(format!(
                 "deep verify sbom references missing file {:?}",
                 sf.path
             ));
         };
-        if bytes.len() as u64 != sf.size || sf.sha256 != *sha256 || sf.sha512 != *sha512 {
+        if size != sf.size || sf.sha256 != *sha256 || sf.sha512 != *sha512 {
             return Err(format!(
                 "deep verify sbom digest/size mismatch for {:?}",
                 sf.path
@@ -455,17 +458,12 @@ fn verify_macos_app_dir(
     if !raw_entries.contains_key("Contents/Info.plist") {
         return Err("macos .app bundle is missing Contents/Info.plist".to_string());
     }
-    let embedded_sig_bytes = raw_entries.get(MACOS_EMBEDDED_SIG_PATH);
-    let embedded_pk = embedded_sig_bytes
-        .map(|s| sign::extract_detached_public_key(s))
-        .transpose()?;
     let manifest_entries = extract_macos_manifest_entries(&raw_entries, "")?;
     let manifest_pk = manifest_entries
         .get(SIGNATURE_FILENAME)
         .map(|s| sign::extract_manifest_public_key(s))
         .transpose()?;
-    let key = resolve_key(trusted_key, embedded_pk.as_ref().or(manifest_pk.as_ref()))?;
-    ensure_key_consistency(&key, "macos embedded", embedded_pk)?;
+    let key = resolve_key(trusted_key, manifest_pk.as_ref())?;
     ensure_key_consistency(&key, "macos manifest", manifest_pk)?;
     let verified = sign::verify_manifest_signature_entries(&manifest_entries, &key)?;
     let payload_sha256 = verify_deep_payload_hashes(&manifest_entries, &verified)?;
@@ -526,6 +524,10 @@ fn extract_macos_manifest_entries(
         return Err(format!("macos bundle missing executable {bin_path}"));
     };
     for path in bundle_entries.keys() {
+        // an archive carries its signature beside the app
+        if !bundle_prefix.is_empty() && path == MACOS_EMBEDDED_SIG_PATH {
+            continue;
+        }
         let Some(sub) = path.strip_prefix(&contents_prefix) else {
             return Err(format!(
                 "macos bundle contains unexpected entry outside Contents: {path:?}"
@@ -635,11 +637,7 @@ fn verify_macos_archive_entries(
     detached_sig: Option<&[u8]>,
     trusted_key: Option<&[u8; 32]>,
 ) -> Result<VerifyReport, String> {
-    let sig_suffix = format!("/{MACOS_EMBEDDED_SIG_PATH}");
-    let embedded_sig_bytes = tar_entries
-        .iter()
-        .find(|(k, _)| k.ends_with(&sig_suffix))
-        .map(|(_, v)| v.as_slice());
+    let embedded_sig_bytes = tar_entries.get(MACOS_EMBEDDED_SIG_PATH).map(Vec::as_slice);
 
     let detached_pk = detached_sig
         .map(sign::extract_detached_public_key)
@@ -2014,6 +2012,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: Vec::new(),
+            url_schemes: Vec::new(),
             categories: Vec::new(),
             cargo_features: Vec::new(),
         };
@@ -2506,6 +2505,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: Vec::new(),
+            url_schemes: Vec::new(),
             categories: Vec::new(),
             cargo_features: Vec::new(),
         };

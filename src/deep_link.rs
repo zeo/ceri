@@ -1,5 +1,6 @@
-// custom url schemes that start the app: the current user's url protocol keys on Windows, an
-// x-scheme-handler desktop entry and the user's mimeapps.list default elsewhere
+// custom url schemes that start the app: the current user's url protocol keys on Windows, the
+// app bundle's launch services entry on macOS, an x-scheme-handler desktop entry and the user's
+// mimeapps.list default elsewhere
 
 use std::ffi::OsString;
 
@@ -161,7 +162,13 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "deep_link/macos.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+pub(crate) use platform::listen;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     use std::fs;
     use std::io::ErrorKind;
@@ -313,6 +320,7 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "macos"))]
     use std::path::Path;
 
     #[test]
@@ -379,7 +387,7 @@ mod tests {
         assert_eq!(platform::read(&key, PCWSTR::null()).unwrap(), None);
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn the_handler_entry_takes_one_link_and_names_each_scheme() {
         let schemes = vec!["clip".to_string(), "x-clip".to_string()];
@@ -393,7 +401,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn defaults_are_set_in_place_and_the_rest_of_the_list_kept() {
         let schemes = vec!["clip".to_string(), "x-clip".to_string()];
@@ -421,7 +429,7 @@ mod tests {
         assert_eq!(platform::set_defaults(&set, id, &schemes), set);
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn linux_deep_link_register_in_writes_desktop_and_preserves_symlinked_mimeapps() {
         use std::os::unix::fs::symlink;

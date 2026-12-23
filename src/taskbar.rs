@@ -1,5 +1,5 @@
 // a window's progress on its taskbar button and a count over the app's icon: ITaskbarList3 on
-// windows, where the count is drawn as chromium draws a web app's badge, and elsewhere the unity
+// windows, where the count is drawn as chromium draws a web app's badge, the dock's tile on macos, and elsewhere the unity
 // launcher entry that plasma, dash to dock, plank and budgie read
 
 use ceri_engine::WindowControl;
@@ -26,7 +26,7 @@ fn fraction(done: f64) -> f64 {
 }
 
 // a count past two digits reads as 99+, as chromium's badges do
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 fn badge_text(count: u64) -> String {
     match count {
         0..=99 => count.to_string(),
@@ -325,7 +325,11 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "taskbar/macos.rs"]
+mod platform;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     use super::{Progress, WindowControl, fraction, window_missing};
     use crate::dbus::{Bus, Message, Value};
@@ -458,7 +462,7 @@ mod tests {
     }
 
     // needs a session bus, which the linux run starts with dbus-run-session
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn a_dock_on_the_session_bus_receives_the_count() {
         use crate::dbus::{Bus, Message, Value};
@@ -515,7 +519,7 @@ mod tests {
         assert_eq!(err_body[1].get("urgent"), Some(&Value::Bool(true)));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn the_launcher_hears_of_the_app_by_its_desktop_entry() {
         use crate::dbus::Value;
@@ -539,7 +543,7 @@ mod tests {
         assert_eq!(message.body[1].get("count"), Some(&Value::Int64(3)));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn progress_properties_report_error_urgency_and_clear_on_reset() {
         use crate::dbus::Value;

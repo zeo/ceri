@@ -4652,7 +4652,8 @@ impl Browser {
     ) -> Result<bool, NavigationError> {
         const LINE: f32 = 40.0;
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        if !page.runtime.take_unclaimed_key() || modifiers.alt || modifiers.meta {
+        let to_edge = modifiers.meta && cfg!(target_os = "macos");
+        if !page.runtime.take_unclaimed_key() || modifiers.alt || (modifiers.meta && !to_edge) {
             return Ok(false);
         }
         let viewport = Size {
@@ -4669,7 +4670,10 @@ impl Browser {
         let (delta_x, delta_y) = match key {
             "Home" => (0.0, f32::MIN),
             "End" => (0.0, f32::MAX),
-            _ if modifiers.control => return Ok(false),
+            // cmd with an arrow goes to the edge on macos
+            "ArrowUp" if to_edge => (0.0, f32::MIN),
+            "ArrowDown" if to_edge => (0.0, f32::MAX),
+            _ if modifiers.control || to_edge => return Ok(false),
             "ArrowUp" => (0.0, -LINE),
             "ArrowDown" => (0.0, LINE),
             "ArrowLeft" => (-LINE, 0.0),

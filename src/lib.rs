@@ -19,7 +19,7 @@ mod chromium;
 mod commands;
 pub mod crash;
 mod custom;
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod dbus;
 mod deep_link;
 mod desktop;
@@ -33,6 +33,8 @@ mod http;
 mod instance;
 mod menu;
 mod notification;
+#[cfg(target_os = "macos")]
+mod objc;
 pub mod opener;
 pub mod print;
 pub mod renderer;

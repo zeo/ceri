@@ -32,7 +32,43 @@ pub(super) fn write(
     sign_seed: Option<&[u8; 32]>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let mtime = resolve_mtime(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
-    write_with_mtime_and_seed(project, app, output, mtime, sign_seed)
+    let mut entries = collect_bundle_entries(project, app)?;
+    let bundle_root = format!("{}.app", project.name);
+    let app_dir = write_app_dir(&entries, output, &bundle_root)?;
+    seal(project, &app_dir)?;
+    for (relative, path) in app_files(&app_dir)? {
+        let bytes = std::fs::read(path)?;
+        entries
+            .entry(format!("{bundle_root}/{relative}"))
+            .and_modify(|entry| entry.bytes.clone_from(&bytes))
+            .or_insert(BundleEntry {
+                bytes,
+                executable: false,
+            });
+    }
+    write_entries(project, entries, output, mtime, sign_seed)
+}
+
+// the notification center refuses a bundle whose signature leaves out its info.plist, as the
+// linker's does, so one without an identity to sign with is sealed ad hoc
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn seal(project: &Project, app_dir: &Path) -> Result<(), Box<dyn Error>> {
+    if !project.sign_command.is_empty() {
+        return project.sign(app_dir);
+    }
+    let sealed = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(app_dir)
+        .output()?;
+    match sealed.status.success() {
+        true => Ok(()),
+        false => Err(format!(
+            "codesign failed on {}: {}",
+            app_dir.display(),
+            String::from_utf8_lossy(&sealed.stderr).trim()
+        )
+        .into()),
+    }
 }
 
 #[cfg(test)]
@@ -45,7 +81,7 @@ fn write_with_mtime(
     write_with_mtime_and_seed(project, app, output, mtime, None)
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 #[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn write_with_mtime_and_seed(
     project: &Project,
@@ -54,9 +90,21 @@ pub(super) fn write_with_mtime_and_seed(
     mtime: u64,
     sign_seed: Option<&[u8; 32]>,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let mut entries = collect_bundle_entries(project, app)?;
+    let entries = collect_bundle_entries(project, app)?;
+    write_entries(project, entries, output, mtime, sign_seed)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn write_entries(
+    project: &Project,
+    mut entries: BTreeMap<String, BundleEntry>,
+    output: &Path,
+    mtime: u64,
+    sign_seed: Option<&[u8; 32]>,
+) -> Result<PathBuf, Box<dyn Error>> {
     let bundle_root = format!("{}.app", project.name);
     let archive = archive_path(project, output);
+    let app_dir = write_app_dir(&entries, output, &bundle_root)?;
     if let Some(seed) = sign_seed {
         let core_tar = build_reproducible_tar(&entries, mtime)?;
         let archive_name = format!("{}-{}.app.tar.gz", project.binary, project.version);
@@ -71,14 +119,13 @@ pub(super) fn write_with_mtime_and_seed(
             seed,
         )?;
         entries.insert(
-            format!("{bundle_root}/{}", super::sign::MACOS_EMBEDDED_SIG_PATH),
+            super::sign::MACOS_EMBEDDED_SIG_PATH.to_string(),
             BundleEntry {
                 bytes: sig_bytes,
                 executable: false,
             },
         );
     }
-    let app_dir = write_app_dir(&entries, output, &bundle_root)?;
     let archive_bytes = build_reproducible_tar_gz(&entries, mtime)?;
     std::fs::write(&archive, archive_bytes)?;
     Ok(app_dir)
@@ -197,6 +244,19 @@ fn info_plist(project: &Project, icon_file: Option<&str>) -> Result<String, Stri
         plist.push_str("            <key>CFBundleTypeMIMETypes</key>\n            <array>\n");
         for mime in &project.mime_types {
             let escaped = xml_escape(mime)?;
+            plist.push_str(&format!("                <string>{escaped}</string>\n"));
+        }
+        plist.push_str("            </array>\n        </dict>\n    </array>\n");
+    }
+
+    if !project.url_schemes.is_empty() {
+        plist.push_str(&format!(
+            "    <key>CFBundleURLTypes</key>\n    <array>\n        <dict>\n\
+             \x20           <key>CFBundleURLName</key>\n            <string>{identifier}</string>\n\
+             \x20           <key>CFBundleURLSchemes</key>\n            <array>\n"
+        ));
+        for scheme in &project.url_schemes {
+            let escaped = xml_escape(scheme)?;
             plist.push_str(&format!("                <string>{escaped}</string>\n"));
         }
         plist.push_str("            </array>\n        </dict>\n    </array>\n");
@@ -568,7 +628,6 @@ pub(super) fn verify_embedded_tar_signature(
     if tar_bytes.len() < 1024 || !tar_bytes.len().is_multiple_of(512) {
         return Err("macos bundle tar length is not a valid 512-byte multiple".to_string());
     }
-    let sig_suffix = format!("/{}", super::sign::MACOS_EMBEDDED_SIG_PATH);
     let mut core_entries: BTreeMap<String, BundleEntry> = BTreeMap::new();
     let mut sig_bytes: Option<Vec<u8>> = None;
     let mut uniform_mtime: Option<u64> = None;
@@ -631,7 +690,7 @@ pub(super) fn verify_embedded_tar_signature(
         let data = tar_bytes[off..data_end].to_vec();
         off += size.next_multiple_of(512);
         if kind == b'0' {
-            if path.ends_with(&sig_suffix) {
+            if path == super::sign::MACOS_EMBEDDED_SIG_PATH {
                 if sig_bytes.is_some() {
                     return Err("duplicate embedded macos bundle signature".to_string());
                 }
@@ -762,6 +821,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: vec!["text/plain".into(), "application/vnd.ceri+json".into()],
+            url_schemes: vec!["clip".into(), "x-clip".into()],
             categories: Vec::new(),
             cargo_features: Vec::new(),
         };
@@ -774,6 +834,9 @@ mod tests {
         assert!(plist.contains("<key>CFBundleIconFile</key>\n    <string>AppIcon.icns</string>"));
         assert!(plist.contains("<key>NSHumanReadableCopyright</key>\n    <string>Alice &amp; Bob&apos;s &lt;Lab&gt;</string>"));
         assert!(plist.contains("<string>application/vnd.ceri+json</string>"));
+        assert!(plist.contains(
+            "<key>CFBundleURLSchemes</key>\n            <array>\n                <string>clip</string>\n                <string>x-clip</string>\n"
+        ));
         assert!(plist.contains("<key>NSHighResolutionCapable</key>\n    <true/>"));
 
         // icns validator catches corrupt headers, length mismatch, empty containers, bad tags
@@ -820,6 +883,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: vec!["text/plain".into()],
+            url_schemes: Vec::new(),
             categories: Vec::new(),
             cargo_features: Vec::new(),
         };
@@ -954,6 +1018,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: Vec::new(),
+            url_schemes: Vec::new(),
             categories: Vec::new(),
             cargo_features: Vec::new(),
         };
@@ -1015,6 +1080,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: Vec::new(),
+            url_schemes: Vec::new(),
             categories: Vec::new(),
             cargo_features: Vec::new(),
         };
@@ -1058,6 +1124,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sealed_bundle_verifies_for_codesign_and_for_its_manifest() {
+        let root = std::env::temp_dir().join(format!("ceri-macos-seal-{}", std::process::id()));
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), app.join("sealed")).unwrap();
+        let project = Project {
+            manifest: root.join("Cargo.toml"),
+            target_directory: root.join("target"),
+            identifier: "dev.ceri.sealed".into(),
+            name: "Sealed".into(),
+            version: "1.0.0".into(),
+            description: None,
+            authors: Vec::new(),
+            publisher: None,
+            binary: "sealed".into(),
+            icons: Vec::new(),
+            resources: Vec::new(),
+            sign_command: Vec::new(),
+            mime_types: Vec::new(),
+            url_schemes: Vec::new(),
+            categories: Vec::new(),
+            cargo_features: Vec::new(),
+        };
+        let seed = [0x31u8; 32];
+        crate::sign::sign_app_manifest(&app, "dev.ceri.sealed", "1.0.0", "sealed", &seed).unwrap();
+        let bundle = write(&project, &app, &root.join("out"), Some(&seed)).unwrap();
+        let codesign = |arguments: &[&str]| {
+            std::process::Command::new("/usr/bin/codesign")
+                .args(arguments)
+                .arg(&bundle)
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(codesign(&["--verify", "--strict"]));
+
+        let binary = bundle.join("Contents/MacOS/sealed");
+        let sealed = std::fs::read(&binary).unwrap();
+        let staged = std::fs::read(app.join("sealed")).unwrap();
+        assert_ne!(sealed, staged);
+        let content = crate::sign::signed_content(&sealed).into_owned();
+        assert_eq!(content, *crate::sign::signed_content(&staged));
+        let mut tampered = sealed.clone();
+        tampered[sealed.len() / 2] ^= 1;
+        assert_ne!(content, *crate::sign::signed_content(&tampered));
+        // a file that was never signed has the same content
+        assert!(codesign(&["--remove-signature"]));
+        let bare = std::fs::read(&binary).unwrap();
+        assert_eq!(content, *crate::sign::signed_content(&bare));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn assert_macos_signature_tamper_rejection(
         entries: &BTreeMap<String, BundleEntry>,
@@ -1091,7 +1211,7 @@ mod tests {
 
         // tampering with embedded ceri-bundle.sig metadata fails verification
         let mut bad_sig = entries.clone();
-        let sig_key = format!("SignedMac.app/{}", crate::sign::MACOS_EMBEDDED_SIG_PATH);
+        let sig_key = crate::sign::MACOS_EMBEDDED_SIG_PATH.to_string();
         let orig = String::from_utf8(bad_sig.get(&sig_key).unwrap().bytes.clone()).unwrap();
         bad_sig.get_mut(&sig_key).unwrap().bytes = orig.replace("2.2.0", "2.2.1").into_bytes();
         let bad_sig_tar = build_reproducible_tar(&bad_sig, mtime).unwrap();
@@ -1136,6 +1256,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: vec!["text/plain".into()],
+            url_schemes: Vec::new(),
             categories: Vec::new(),
             cargo_features: Vec::new(),
         };
@@ -1157,7 +1278,7 @@ mod tests {
 
         let app_dir1 = write_with_mtime_and_seed(&project, &app, &out1, mtime, Some(&seed))
             .expect("write signed macos 1");
-        let app_dir2 = write_with_mtime_and_seed(&project, &app, &out2, mtime, Some(&seed))
+        write_with_mtime_and_seed(&project, &app, &out2, mtime, Some(&seed))
             .expect("write signed macos 2");
         let archive1 = archive_path(&project, &out1);
         let archive2 = archive_path(&project, &out2);
@@ -1168,14 +1289,21 @@ mod tests {
             "signed .app.tar.gz must be bit-exact reproducible"
         );
 
-        let embedded_sig_path1 = app_dir1.join(crate::sign::MACOS_EMBEDDED_SIG_PATH);
-        let embedded_sig_path2 = app_dir2.join(crate::sign::MACOS_EMBEDDED_SIG_PATH);
-        let embedded_sig1 = std::fs::read(&embedded_sig_path1).unwrap();
-        assert_eq!(
-            embedded_sig1,
-            std::fs::read(&embedded_sig_path2).unwrap(),
-            "embedded .app signature must be deterministic"
-        );
+        assert!(!app_dir1.join(crate::sign::MACOS_EMBEDDED_SIG_PATH).exists());
+        let core_tar =
+            build_reproducible_tar(&collect_bundle_entries(&project, &app).unwrap(), mtime)
+                .unwrap();
+        let (_, embedded_sig1) = super::super::sign::sign_artifact_bytes_with_meta(
+            "signed_mac-2.2.0.app.tar.gz",
+            &core_tar,
+            &project.identifier,
+            &project.version,
+            "macos",
+            std::env::consts::ARCH,
+            Some(mtime),
+            &seed,
+        )
+        .unwrap();
 
         let (sig1_path, env1) = super::super::sign::sign_artifact_detached(
             &archive1,
@@ -1206,7 +1334,7 @@ mod tests {
         // reconstruct signed tar directly and verify embedded bundle signature
         let mut entries = collect_bundle_entries(&project, &app).unwrap();
         entries.insert(
-            format!("SignedMac.app/{}", crate::sign::MACOS_EMBEDDED_SIG_PATH),
+            crate::sign::MACOS_EMBEDDED_SIG_PATH.to_string(),
             BundleEntry {
                 bytes: embedded_sig1,
                 executable: false,

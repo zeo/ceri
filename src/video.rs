@@ -1,5 +1,5 @@
-// the media decoders the desktop already has: media foundation on windows, ffmpeg or gstreamer on
-// linux; the engine runs each reader on a media element's own decode or sound thread
+// the media decoders the desktop already has: media foundation on windows, avfoundation and
+// videotoolbox on macos, ffmpeg or gstreamer on linux; the engine runs each reader on a media element's own decode or sound thread
 
 use ceri_engine::{
     AudioChunk, AudioDecoderConfig, AudioEncoderConfig, AudioInfo, AudioPacketDecoder,
@@ -24,7 +24,7 @@ impl MediaDecoder for DesktopVideo {
     }
 
     fn open_audio(&self, source: &MediaSource) -> Result<Box<dyn AudioReader>, String> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(reader) = source.open_ogg_opus(self)? {
             return Ok(reader);
         }
@@ -312,6 +312,7 @@ mod audio_config {
 }
 
 // studio-range bt.601 bgra -> nv12 / yuv420p packers for hardware and software video encoders
+#[cfg(not(target_os = "macos"))]
 mod yuv_encode {
     #[inline]
     fn rgb_to_y(r: i32, g: i32, b: i32) -> u8 {
@@ -364,7 +365,10 @@ mod yuv_encode {
         out
     }
 
-    #[cfg(all(not(target_os = "windows"), target_pointer_width = "64"))]
+    #[cfg(all(
+        not(any(target_os = "windows", target_os = "macos")),
+        target_pointer_width = "64"
+    ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bgra_to_yuv420p_planes(
         bgra: &[u8],
@@ -412,6 +416,7 @@ mod yuv_encode {
     }
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 mod nv12 {
     #[derive(Clone, Copy)]
     pub(super) struct Area {
@@ -576,6 +581,7 @@ mod nv12 {
     }
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 mod hdr {
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(super) const DEFAULT_PEAK_NITS: f32 = 1000.0;
@@ -927,6 +933,7 @@ mod hdr {
     }
 
     // unpacks 8-bit semi-planar nv12 tagged with pq/hlg transfer to sdr bgra
+    #[cfg(not(target_os = "macos"))]
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn unpack_nv12_hdr(
@@ -1002,6 +1009,7 @@ mod hdr {
         Ok(bgra)
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(super) fn scale_bgra_bilinear(
         src: &[u8],
@@ -5536,7 +5544,11 @@ mod mp4 {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "video/macos.rs"]
+mod platform;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     use super::annexb;
     use super::audio_config;
@@ -10239,7 +10251,7 @@ mod tests {
     }
 
     fn fixture(stem: &str) -> PathBuf {
-        let extension = if cfg!(target_os = "windows") {
+        let extension = if cfg!(any(target_os = "windows", target_os = "macos")) {
             "mp4"
         } else {
             "webm"
@@ -10450,7 +10462,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
     fn webm_preserves_the_unpadded_audio_samples_with_or_without_duration() {
         let vorbis = include_bytes!("../tests/fixtures/vp8-vorbis.webm").to_vec();
@@ -10458,7 +10470,11 @@ mod tests {
         // replace duration with a void of the same size
         untimed[235..238].copy_from_slice(&[0xec, 0x40, 8]);
         let opus = include_bytes!("../tests/fixtures/stream-audio.webm").to_vec();
-        for bytes in [opus, vorbis, untimed] {
+        let has_vorbis = DesktopVideo.codec_capabilities().vorbis;
+        for bytes in [opus, vorbis, untimed]
+            .into_iter()
+            .take(if has_vorbis { 3 } else { 1 })
+        {
             let source = MediaSource::Bytes {
                 body: bytes.into(),
                 mime_type: "video/webm".into(),
@@ -10473,25 +10489,28 @@ mod tests {
         }
     }
 
+    // apple's vp9 decoder takes no picture under 64 pixels on a side, so macos reads the same
+    // clips at twice the size
+    #[cfg(target_os = "macos")]
+    const STREAM_VIDEO: &[u8] = include_bytes!("../tests/fixtures/stream-video-128.webm");
+    #[cfg(target_os = "macos")]
+    const STREAM_AV: &[u8] = include_bytes!("../tests/fixtures/stream-av-128.webm");
+    #[cfg(not(target_os = "macos"))]
+    const STREAM_VIDEO: &[u8] = include_bytes!("../tests/fixtures/stream-video.webm");
+    #[cfg(not(target_os = "macos"))]
+    const STREAM_AV: &[u8] = include_bytes!("../tests/fixtures/stream-av.webm");
+
     #[test]
     fn webm_without_duration_ends_at_the_decoded_track_boundary() {
         let mut resources = ceri_engine::ResourceBundle::default();
         for (path, mime, bytes) in [
-            (
-                "/picture",
-                "video/webm",
-                &include_bytes!("../tests/fixtures/stream-video.webm")[..],
-            ),
+            ("/picture", "video/webm", STREAM_VIDEO),
             (
                 "/sound",
                 "audio/webm",
                 &include_bytes!("../tests/fixtures/stream-audio.webm")[..],
             ),
-            (
-                "/both",
-                "video/webm",
-                &include_bytes!("../tests/fixtures/stream-av.webm")[..],
-            ),
+            ("/both", "video/webm", STREAM_AV),
         ] {
             resources.insert(path, mime, bytes.to_vec()).unwrap();
         }
@@ -10981,10 +11000,11 @@ mod tests {
         };
         // edge's bands: rows 648 to 669 under the 360px video and 273 to 289 under the 270px one
         let band = |columns: std::ops::Range<usize>, rows: std::ops::Range<usize>| {
-            let hit = rows
-                .filter(|&y| columns.clone().any(|x| dark(x, y)))
-                .collect::<Vec<_>>();
-            (hit[0], hit[hit.len() - 1])
+            // the clip itself has dark pixels above, so only the lowest run counts
+            let hit = |y: &usize| columns.clone().any(|x| dark(x, *y));
+            let bottom = rows.clone().rev().find(hit).unwrap();
+            let top = (rows.start..=bottom).rev().take_while(hit).last().unwrap();
+            (top, bottom)
         };
         assert_eq!(band(446..555, 600..672), (648, 669));
         assert_eq!(band(222..300, 240..292), (273, 289));
@@ -11103,8 +11123,12 @@ mod tests {
             );
             return;
         }
-        let (logs, peak) = play_tracks(
-            r#"
+        // inside the first cluster's id, then where the second starts
+        let (width, first, second) = match cfg!(target_os = "macos") {
+            true => (128, 365, 2874),
+            false => (64, 556, 1993),
+        };
+        let script = r#"
             const a = ms.addSourceBuffer('audio/webm; codecs="opus"');
             const b = ms.addSourceBuffer('video/webm; codecs="vp9"');
             a.onerror = () => console.log('failed:opus');
@@ -11112,11 +11136,11 @@ mod tests {
             const ctx = document.createElement('canvas').getContext('2d');
             const red = () => {
                 ctx.drawImage(v, 0, 0);
-                return ctx.getImageData(12, 41, 1, 1).data[0];
+                return ctx.getImageData(RED_X, RED_Y, 1, 1).data[0];
             };
             let part = 0;
             b.onupdateend = () => {
-                if (++part === 1) b.appendBuffer(video.subarray(556, 1993));
+                if (++part === 1) b.appendBuffer(video.subarray(FIRST, SECOND));
                 else if (part === 3) ms.endOfStream();
             };
             v.onloadeddata = () => {
@@ -11126,22 +11150,28 @@ mod tests {
             v.onwaiting = () => {
                 if (part !== 2 || v.currentTime < 0.39) return;
                 console.log('gap:' + [v.currentTime, v.ended, v.paused]);
-                b.appendBuffer(video.subarray(1993));
+                b.appendBuffer(video.subarray(SECOND));
             };
             v.onended = () => console.log('end:' + [
                 ms.activeSourceBuffers.length, b.buffered.end(0), Math.abs(a.buffered.end(0) - 1) < 0.002,
                 red() < 55, v.currentTime === ms.duration
             ]);
             a.appendBuffer(audio);
-            b.appendBuffer(video.subarray(0, 556));
-        "#,
-            include_bytes!("../tests/fixtures/stream-video.webm"),
+            b.appendBuffer(video.subarray(0, FIRST));
+        "#
+        .replace("RED_X", &(width * 12 / 64).to_string())
+        .replace("RED_Y", &(width * 41 / 64).to_string())
+        .replace("FIRST", &first.to_string())
+        .replace("SECOND", &second.to_string());
+        let (logs, peak) = play_tracks(
+            &script,
+            STREAM_VIDEO,
             include_bytes!("../tests/fixtures/stream-audio.webm"),
         );
         assert_eq!(
             logs,
             [
-                "first:64,0.4,true",
+                &format!("first:{width},0.4,true"),
                 "gap:0.4,false,false",
                 "end:2,1,true,true,true"
             ]

@@ -1,13 +1,16 @@
 // shortcuts that reach the app while another app has the keyboard: RegisterHotKey on a thread
-// of its own on Windows, the desktop portal on wayland and passive key grabs on the X11 root
-// window elsewhere
+// of its own on Windows, carbon hot keys on macOS, the desktop portal on wayland and passive key
+// grabs on the X11 root window elsewhere
 
 use serde::Serialize;
 use std::fmt;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "shortcut/macos.rs"]
+mod platform;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod portal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -128,6 +131,11 @@ const CONTROL: u8 = 2;
 const SHIFT: u8 = 4;
 const SUPER: u8 = 8;
 const ALT_GR: u8 = 16;
+const COMMAND_OR_CONTROL: u8 = if cfg!(target_os = "macos") {
+    SUPER
+} else {
+    CONTROL
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shortcut {
@@ -306,8 +314,10 @@ impl Shortcut {
                 shortcut.modifiers |= match modifier.trim().to_ascii_uppercase().as_str() {
                     "ALT" | "OPTION" => ALT,
                     "ALTGR" => ALT_GR,
-                    "CONTROL" | "CTRL" | "COMMANDORCONTROL" | "COMMANDORCTRL" | "CMDORCTRL"
-                    | "CMDORCONTROL" => CONTROL,
+                    "CONTROL" | "CTRL" => CONTROL,
+                    "COMMANDORCONTROL" | "COMMANDORCTRL" | "CMDORCTRL" | "CMDORCONTROL" => {
+                        COMMAND_OR_CONTROL
+                    }
                     "SHIFT" => SHIFT,
                     "SUPER" | "META" | "COMMAND" | "CMD" => SUPER,
                     _ => return Err(invalid()),
@@ -367,7 +377,7 @@ impl Shortcut {
         }
     }
 
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
     fn keysym(self) -> u32 {
         match self.key {
             Key::Letter(letter) => letter.to_ascii_lowercase().into(),
@@ -588,7 +598,7 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     use super::{ALT, ALT_GR, CONTROL, Events, SHIFT, SUPER, Shortcut, ShortcutState};
     use std::sync::{Arc, Mutex, PoisonError};
@@ -811,14 +821,19 @@ mod tests {
 
     #[test]
     fn electron_and_tauri_accelerators_read_the_same() {
+        let command_or_control = if cfg!(target_os = "macos") {
+            "Shift+Super+KeyK"
+        } else {
+            "Control+Shift+KeyK"
+        };
         for (accelerator, expected) in [
-            ("CommandOrControl+Shift+K", "Control+Shift+KeyK"),
+            ("CommandOrControl+Shift+K", command_or_control),
             ("ctrl+shift+keyk", "Control+Shift+KeyK"),
             ("Alt+F9", "Alt+F9"),
             ("F24", "F24"),
             ("Super+Space", "Super+Space"),
             ("Shift+Alt+Ctrl+Digit1", "Control+Alt+Shift+Digit1"),
-            ("CmdOrCtrl+!", "Control+Shift+Digit1"),
+            ("Ctrl+!", "Control+Shift+Digit1"),
             ("Ctrl++", "Control+Shift+Equal"),
             ("Ctrl+Plus", "Control+Shift+Equal"),
             ("+", "Shift+Equal"),
@@ -870,7 +885,9 @@ mod tests {
 
     #[test]
     fn a_held_shortcut_is_refused_to_a_second_registrar() {
-        if cfg!(not(target_os = "windows")) && std::env::var_os("DISPLAY").is_none() {
+        if cfg!(not(any(target_os = "windows", target_os = "macos")))
+            && std::env::var_os("DISPLAY").is_none()
+        {
             return;
         }
         let accelerator = "Control+Alt+Shift+Super+F12";

@@ -1,5 +1,5 @@
 // starting the app when the user logs in: a value under the current user's Run key on Windows,
-// an xdg autostart desktop entry elsewhere
+// a launch agent on macOS, an xdg autostart desktop entry elsewhere
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -7,8 +7,8 @@ use std::path::PathBuf;
 #[derive(Clone)]
 pub struct Autostart {
     identifier: String,
-    // the windows entry goes by the identifier alone
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    // the windows and macos entries go by the identifier alone
+    #[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
     name: String,
     arguments: Vec<OsString>,
 }
@@ -167,7 +167,11 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "autostart/macos.rs"]
+mod platform;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     use super::Autostart;
     use std::path::{Path, PathBuf};
@@ -276,7 +280,7 @@ mod platform {
 
 // the desktop entry spec's Exec quoting, then its string escape, which doubles every
 // backslash again; % starts a field code, so a literal one is doubled
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) fn exec_argument(argument: &str) -> String {
     let reserved = argument.is_empty()
         || argument
@@ -305,6 +309,7 @@ pub(crate) fn exec_argument(argument: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "macos"))]
     use super::*;
 
     #[cfg(target_os = "windows")]
@@ -342,7 +347,7 @@ mod tests {
         assert_eq!(split, expected);
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn the_desktop_entry_quotes_and_escapes_its_exec_line() {
         let autostart = Autostart::new("dev.ceri.app", "Ceri\nApp").arguments([
@@ -362,7 +367,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn desktop_autostart_roundtrip_and_hidden_disable_flags() {
         let dir = std::env::temp_dir().join(format!("ceri-autostart-{}", std::process::id()));

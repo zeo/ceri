@@ -1814,7 +1814,15 @@ fn apply_worker_sandbox(_enable_seccomp: bool) -> Result<bool, String> {
         .unwrap_or(false))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+fn apply_worker_sandbox(enter: bool) -> Result<bool, String> {
+    if enter {
+        crate::sandbox::enter_renderer_sandbox().map_err(|error| error.to_string())?;
+    }
+    Ok(enter)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn apply_worker_sandbox(_enable_seccomp: bool) -> Result<bool, String> {
     Ok(false)
 }
@@ -4398,6 +4406,14 @@ impl SandboxedRenderer {
                     max_processes: None,
                 });
         }
+        // the kernel holds no process to an address space limit, so there is none to set
+        #[cfg(target_os = "macos")]
+        cmd.resource_limits(crate::sandbox::ResourceLimits {
+            core_bytes: Some(0),
+            max_open_files: Some(256),
+            address_space_bytes: None,
+            max_processes: None,
+        });
         cmd
     }
 
@@ -9020,6 +9036,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         {
             std::fs::read_dir("/proc/self/fd").ok().map(|it| it.count())
         }
+        #[cfg(target_os = "macos")]
+        {
+            std::fs::read_dir("/dev/fd").ok().map(|it| it.count())
+        }
         #[cfg(target_os = "windows")]
         {
             use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
@@ -9028,7 +9048,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count).ok()? };
             Some(count as usize)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             None
         }
@@ -9212,10 +9232,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if let (Some(before), Some(during)) =
             (baseline_handles, current_process_handle_or_fd_count())
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             assert!(
                 during <= before + 4,
-                "linux fd leak across 50 swaps + 10 crashes: before={before} during={during}"
+                "fd leak across 50 swaps + 10 crashes: before={before} during={during}"
             );
             #[cfg(target_os = "windows")]
             assert!(
@@ -9230,10 +9250,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if let (Some(before), Some(after)) =
             (baseline_handles, current_process_handle_or_fd_count())
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             assert!(
                 after <= before + 4,
-                "linux fd leak after shutdown: before={before} after={after}"
+                "fd leak after shutdown: before={before} after={after}"
             );
             #[cfg(target_os = "windows")]
             assert!(
@@ -9708,10 +9728,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if let (Some(before), Some(after)) =
             (baseline_handles, current_process_handle_or_fd_count())
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             assert!(
                 after <= before + 4,
-                "linux fd leak after multi-window backpressure recovery: before={before} after={after}"
+                "fd leak after multi-window backpressure recovery: before={before} after={after}"
             );
             #[cfg(target_os = "windows")]
             assert!(

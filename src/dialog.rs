@@ -1,5 +1,5 @@
-// native file and message dialogs: the shell's own on Windows; elsewhere the desktop portal's file
-// chooser, with zenity or kdialog standing in where there is no portal and for messages
+// native file and message dialogs: the shell's own on Windows and AppKit's on macOS; elsewhere the
+// desktop portal's file chooser, with zenity or kdialog standing in where there is no portal and for messages
 
 use ceri_engine::NativeHandle;
 use serde::Deserialize;
@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 #[path = "dialog/windows.rs"]
 mod platform;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "dialog/macos.rs"]
+mod platform;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 #[path = "dialog/linux.rs"]
 mod platform;
 

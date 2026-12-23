@@ -1,5 +1,5 @@
-// the notification area icon with its native menu: the shell's on Windows, a
-// StatusNotifierItem with a dbusmenu elsewhere
+// the notification area icon with its native menu: the shell's on Windows,
+// a status item in the menu bar on macOS and a StatusNotifierItem with a dbusmenu elsewhere
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -7,7 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 #[path = "tray/windows.rs"]
 mod platform;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "tray/macos.rs"]
+mod platform;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 #[path = "tray/linux.rs"]
 mod platform;
 
@@ -86,10 +90,11 @@ pub struct TrayConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
-    // the icon was clicked, or chosen from the keyboard
+    // the icon was clicked, or chosen from the keyboard; on macOS a click opens the menu
+    // instead, for a tray that has one
     Click,
     // the icon was double clicked with the left button, after the Click its first press made;
-    // windows only, as the linux tray protocol reports no double click
+    // windows only, as the other trays report no double click
     DoubleClick,
     // a menu item was chosen, by its id
     Menu(String),
@@ -285,6 +290,7 @@ impl Tray {
 }
 
 // square RGBA pixels of the icon at a size; none leaves the platform's generic app icon
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn pixels(image: Option<&[u8]>, size: u32) -> Option<Vec<u8>> {
     image
         .and_then(|bytes| ceri_engine::rasterize_icon(bytes, size))

@@ -718,6 +718,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: vec!["text/plain".into(), "application/vnd.ceri+json".into()],
+            url_schemes: Vec::new(),
             categories: vec!["Utility".into(), "Development".into()],
             cargo_features: Vec::new(),
         };
@@ -923,6 +924,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: Vec::new(),
+            url_schemes: Vec::new(),
             categories: Vec::new(),
             cargo_features: Vec::new(),
         };
@@ -985,6 +987,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: Vec::new(),
+            url_schemes: Vec::new(),
             categories: Vec::new(),
             cargo_features: Vec::new(),
         };
@@ -1147,6 +1150,7 @@ mod tests {
             resources: Vec::new(),
             sign_command: Vec::new(),
             mime_types: vec!["text/plain".into()],
+            url_schemes: Vec::new(),
             categories: vec!["Utility".into()],
             cargo_features: Vec::new(),
         };

@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 const RETRY: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(10);
 // ceiling on how far an unpaced virtual sink may outrun the wall clock
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
 const MAX_STREAM_AHEAD: Duration = Duration::from_millis(120);
 
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
 fn stream_ahead_wait(rendered_frames: u64, rate: u32, elapsed: Duration) -> Option<Duration> {
     if rate == 0 {
         return None;
@@ -347,7 +347,11 @@ mod speakers {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "audio/macos.rs"]
+mod speakers;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod speakers {
     use super::{
         AtomicBool, AudioRender, Duration, Instant, Ordering, RETRY, Sender, TICK, pace,

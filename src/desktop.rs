@@ -26,7 +26,7 @@ impl ClipboardProvider for DesktopClipboard {
         platform::write_clipboard_text(self, text).map_err(NavigationError::Clipboard)
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn read_image(&self) -> Result<Option<(String, Vec<u8>)>, NavigationError> {
         platform::read_clipboard_image().map_err(NavigationError::Clipboard)
     }
@@ -38,6 +38,15 @@ impl ClipboardProvider for DesktopClipboard {
         })?;
         let png = ceri_engine::png_from_rgba(width, height, &rgba);
         platform::write_clipboard_image(&png, &dib_from_rgba(width, height, &rgba))
+            .map_err(NavigationError::Clipboard)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_image(&self, _mime_type: &str, bytes: &[u8]) -> Result<(), NavigationError> {
+        let (width, height, rgba) = ceri_engine::decode_rgba(bytes).ok_or_else(|| {
+            NavigationError::Clipboard("the picture could not be decoded".to_string())
+        })?;
+        platform::write_clipboard_image(&ceri_engine::png_from_rgba(width, height, &rgba))
             .map_err(NavigationError::Clipboard)
     }
 }
@@ -799,6 +808,19 @@ mod platform {
         None
     }
 
+    // an app started from the finder has no locale in its environment
+    #[cfg(target_os = "macos")]
+    pub(super) fn user_locale() -> Option<String> {
+        use crate::objc::{Id, class, msg, pool, text};
+        // SAFETY: the current locale and its identifier live in the pool
+        pool(|| unsafe {
+            let locale = msg!(class(c"NSLocale"), c"currentLocale"; Id);
+            text(msg!(locale, c"localeIdentifier"; Id))
+        })
+        .and_then(|identifier| super::posix_locale_tag(&identifier))
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn user_locale() -> Option<String> {
         ["LC_ALL", "LC_TIME", "LANG"]
             .into_iter()
@@ -858,19 +880,115 @@ mod platform {
         with_connection(clipboard, |connection| connection.set_text(text))
     }
 
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
-    pub(super) fn read_clipboard_text(
-        _clipboard: &super::DesktopClipboard,
-    ) -> Result<String, String> {
-        Err("the desktop clipboard adapter covers Windows and Linux only".to_string())
-    }
+    #[cfg(target_os = "macos")]
+    pub(super) use pasteboard::{
+        read_clipboard_image, read_clipboard_text, write_clipboard_image, write_clipboard_text,
+    };
 
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
-    pub(super) fn write_clipboard_text(
-        _clipboard: &super::DesktopClipboard,
-        _text: &str,
-    ) -> Result<(), String> {
-        Err("the desktop clipboard adapter covers Windows and Linux only".to_string())
+    #[cfg(target_os = "macos")]
+    mod pasteboard {
+        use crate::desktop::DesktopClipboard;
+        use crate::objc::{Id, class, msg, pool, string, text};
+        use std::ffi::c_void;
+
+        const TEXT: &str = "public.utf8-plain-text";
+        const PNG: &str = "public.png";
+        const TIFF: &str = "public.tiff";
+        const PNG_FILE: usize = 4;
+
+        fn general() -> Id {
+            // SAFETY: the class method takes no arguments
+            unsafe { msg!(class(c"NSPasteboard"), c"generalPasteboard"; Id) }
+        }
+
+        pub(in crate::desktop) fn read_clipboard_text(
+            _clipboard: &DesktopClipboard,
+        ) -> Result<String, String> {
+            // SAFETY: the pasteboard answers with nil or an NSString
+            Ok(
+                pool(|| unsafe {
+                    text(msg!(general(), c"stringForType:", string(TEXT) => Id; Id))
+                })
+                .unwrap_or_default(),
+            )
+        }
+
+        pub(in crate::desktop) fn write_clipboard_text(
+            _clipboard: &DesktopClipboard,
+            value: &str,
+        ) -> Result<(), String> {
+            // SAFETY: the bytes are copied into the string during the call
+            pool(|| unsafe {
+                let text = msg!(class(c"NSString"), c"alloc"; Id);
+                let text = msg!(
+                    text,
+                    c"initWithBytes:length:encoding:",
+                    value.as_ptr().cast() => *const c_void,
+                    value.len() => usize,
+                    4 => usize;
+                    Id
+                );
+                let text = msg!(text, c"autorelease"; Id);
+                msg!(general(), c"clearContents"; isize);
+                accepted(
+                    msg!(general(), c"setString:forType:", text => Id, string(TEXT) => Id; i8),
+                    "text",
+                )
+            })
+        }
+
+        fn accepted(answer: i8, what: &str) -> Result<(), String> {
+            match answer != 0 {
+                true => Ok(()),
+                false => Err(format!("the clipboard rejected the {what}")),
+            }
+        }
+
+        // a picture as a PNG file: the one an app put there, or its TIFF encoded again
+        pub(in crate::desktop) fn read_clipboard_image() -> Result<Option<(String, Vec<u8>)>, String>
+        {
+            // SAFETY: each call gets nil or a live object, and the bytes are copied out in the pool
+            Ok(pool(|| unsafe {
+                let held = |kind| msg!(general(), c"dataForType:", string(kind) => Id; Id);
+                let mut png = held(PNG);
+                if png.is_null() {
+                    let tiff = held(TIFF);
+                    let bitmap =
+                        msg!(class(c"NSBitmapImageRep"), c"imageRepWithData:", tiff => Id; Id);
+                    let options = msg!(class(c"NSDictionary"), c"dictionary"; Id);
+                    png = msg!(
+                        bitmap,
+                        c"representationUsingType:properties:",
+                        PNG_FILE => usize,
+                        options => Id;
+                        Id
+                    );
+                }
+                let bytes = msg!(png, c"bytes"; *const u8);
+                let length = msg!(png, c"length"; usize);
+                (!bytes.is_null())
+                    .then(|| std::slice::from_raw_parts(bytes, length).to_vec())
+                    .map(|file| ("image/png".to_string(), file))
+            }))
+        }
+
+        pub(in crate::desktop) fn write_clipboard_image(png: &[u8]) -> Result<(), String> {
+            // SAFETY: the bytes are copied into the data during the call
+            pool(|| unsafe {
+                let data = msg!(
+                    class(c"NSData"),
+                    c"dataWithBytes:length:",
+                    png.as_ptr().cast() => *const c_void,
+                    png.len() => usize;
+                    Id
+                );
+                msg!(general(), c"clearContents"; isize);
+                accepted(
+                    msg!(general(), c"setData:forType:", data => Id, string(PNG) => Id; i8),
+                    "picture",
+                )
+            })
+        }
     }
 }
 

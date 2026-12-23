@@ -5,7 +5,7 @@ use crate::host::{EngineHost, InputEvent, PointerButton};
 use crate::layout::Size;
 use crate::navigation::{Browser, ResourceBundle};
 
-use crate::script::KeyModifiers;
+use crate::script::{KeyModifiers, native_control};
 
 const HEAD: &str = "<!doctype html><style>body{margin:0;font:16px Arial}\
     body>div,body>form,body>details{height:30px}</style>\
@@ -19,11 +19,13 @@ fn press(host: &mut EngineHost, name: &str) {
             "ctrl" => modifiers.control = true,
             "shift" => modifiers.shift = true,
             "alt" => modifiers.alt = true,
+            "cmd" => modifiers.meta = true,
             _ => panic!("no modifier {held}"),
         }
         name = rest;
     }
     let key = if name == "Space" { " " } else { name };
+    let mut modifiers = native_control(modifiers, key);
     let character = key.chars().next().filter(|_| key.chars().count() == 1);
     modifiers.shift |= character.is_some_and(|key| key.is_ascii_uppercase() || key == '!');
     let code = match character {
@@ -197,6 +199,28 @@ ghij</textarea></div>
 #[test]
 fn keys_and_clicks_do_what_they_do_in_a_browser() {
     for (name, html, steps, log) in CASES {
-        assert_eq!(replay(html, steps), *log, "{name}");
+        let mut log = log.to_string();
+        if cfg!(target_os = "macos") {
+            // option with a letter types a character there
+            log = log.replace(
+                "d:b:KeyB:66:0:66 d:ArrowUp",
+                "d:b:KeyB:66:0:66 p:b:KeyB:98:98:98 d:ArrowUp",
+            );
+        }
+        assert_eq!(replay(html, steps), log, "{name}");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn command_arrows_scroll_a_page_to_its_ends() {
+    let html = r#"<div style="height:3000px"></div><script>addEventListener("scroll", () => log(Math.round(scrollY)));</script>"#;
+    let steps = "key ArrowDown; note; key cmd+ArrowDown; note; key cmd+ArrowUp; note";
+    let log = replay(html, steps);
+    let stops = log.split('|').map(str::trim).collect::<Vec<_>>();
+    assert_eq!((stops[0], stops[2]), ("40", "0"), "{log}");
+    assert!(
+        stops[1].parse::<f32>().is_ok_and(|end| end > 2000.0),
+        "{log}"
+    );
 }

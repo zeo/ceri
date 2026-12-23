@@ -1,14 +1,14 @@
-// a window's menu bar and the menu that opens at the pointer, both native on Windows
+// a window's menu bar and the menu that opens at the pointer, both native on Windows and macOS
 
 use crate::tray::MenuItem;
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 use ceri_engine::WindowControl;
 use std::sync::Arc;
 
 pub(crate) type Chosen = Arc<dyn Fn(&str) + Send + Sync>;
 
 // the id of the enabled item at a row, rows counting from 1 in the order the menu reads
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 fn chosen_id(items: &[MenuItem], row: usize) -> Option<&str> {
     match crate::tray::rows(items).get(row.checked_sub(1)?)?.1 {
         MenuItem::Item {
@@ -21,24 +21,30 @@ fn chosen_id(items: &[MenuItem], row: usize) -> Option<&str> {
 #[cfg(target_os = "windows")]
 pub(crate) use platform::{bar, build, popup};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "menu/macos.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+pub(crate) use platform::{Target, bar, build, popup};
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) fn popup(
     _control: &WindowControl,
     _window: &str,
     _items: Vec<MenuItem>,
     _chosen: Chosen,
 ) -> Result<(), String> {
-    Err("native menus are only on Windows so far".to_string())
+    Err("native menus are only on Windows and macOS so far".to_string())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) fn bar(
     _control: &WindowControl,
     _window: &str,
     _items: Vec<MenuItem>,
     _chosen: Chosen,
 ) -> Result<(), String> {
-    Err("native menus are only on Windows so far".to_string())
+    Err("native menus are only on Windows and macOS so far".to_string())
 }
 
 #[cfg(target_os = "windows")]

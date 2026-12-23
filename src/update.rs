@@ -152,10 +152,11 @@ impl Update {
     // a package is installed by the system's package manager, which asks for the right to
     #[cfg(not(target_os = "windows"))]
     pub fn install(&self) -> Result<(), String> {
-        Err(format!(
-            "install {} with the system's package manager",
-            self.path.display()
-        ))
+        let path = self.path.display();
+        Err(match cfg!(target_os = "macos") {
+            true => format!("unpack {path} over the installed app"),
+            false => format!("install {path} with the system's package manager"),
+        })
     }
 }
 

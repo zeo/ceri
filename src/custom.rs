@@ -35,6 +35,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+type OpenLinks = Arc<dyn Fn(&AppHandle, &[OsString]) + Send + Sync>;
+
 const SCREENSHOT_SWITCH: &str = "ceri-screenshot";
 const PRINT_PDF_SWITCH: &str = "ceri-print-pdf";
 const PRINT_LANDSCAPE_SWITCH: &str = "--ceri-print-landscape";
@@ -133,7 +135,8 @@ impl AppHandle {
         }
     }
 
-    // a window's progress on its taskbar button; the linux launcher shows one for the whole app
+    // a window's progress on its taskbar button; the linux launcher and the dock show one for the
+    // whole app
     pub fn set_progress(&self, window: &str, progress: Progress) -> Result<(), String> {
         let (control, taskbar) = self.taskbar()?;
         taskbar.set_progress(control, window, progress)
@@ -182,7 +185,7 @@ pub struct App {
     lifecycle: Lifecycle,
     handle: AppHandle,
     tray: Option<TrayRequest>,
-    single_instance: Option<LaunchRequest>,
+    single_instance: Option<Box<LaunchHook>>,
     global_shortcut: Option<ShortcutHook>,
     deep_link_schemes: Vec<String>,
     open_url: Option<OpenUrlHook>,
@@ -200,7 +203,7 @@ type Protocols = BTreeMap<String, Arc<ProtocolHandler>>;
 
 type ProtocolHandler = dyn Fn(&ExternalRequest) -> Result<ResourceResponse, String> + Send + Sync;
 
-type LaunchRequest = Box<dyn Fn(&AppHandle, Vec<OsString>, PathBuf) + Send + Sync>;
+type LaunchHook = dyn Fn(&AppHandle, Vec<OsString>, PathBuf) + Send + Sync;
 
 type ShortcutHook = Box<dyn Fn(&AppHandle, &str, ShortcutState) + Send + Sync>;
 
@@ -301,7 +304,8 @@ impl App {
     }
 
     // a later launch hands its arguments and working directory to this copy and exits; they
-    // arrive on their own thread, perhaps before the windows open
+    // arrive on their own thread, perhaps before the windows open; macOS keeps one copy itself, and
+    // a click on the dock icon or a file opened with the app counts as a launch there
     pub fn single_instance(
         mut self,
         on_launch: impl Fn(&AppHandle, Vec<OsString>, PathBuf) + Send + Sync + 'static,
@@ -320,7 +324,7 @@ impl App {
     }
 
     // a url scheme such as clip that starts the app, pointed at this executable when the app
-    // runs; with single_instance a link reaches the running copy instead of a new one
+    // runs, which macOS takes only from an app bundle whose ceri.json lists it in urlSchemes; with single_instance a link reaches the running copy instead of a new one
     pub fn deep_link_scheme(mut self, scheme: impl Into<String>) -> Self {
         self.deep_link_schemes.push(scheme.into());
         self
@@ -521,27 +525,60 @@ impl App {
             .expect("opened urls poisoned")
             .clone_from(&launched);
         let on_open_url = self.open_url.take();
-        self.single_instance = self.single_instance.take().map(|on_launch| {
+        let open_links: OpenLinks = {
             let schemes = schemes.clone();
             let on_open_url = on_open_url.clone();
-            Box::new(
+            Arc::new(move |handle, arguments| {
+                let urls = deep_link::urls(&schemes, arguments);
+                if urls.is_empty() {
+                    return;
+                }
+                handle
+                    .opened_urls
+                    .lock()
+                    .expect("opened urls poisoned")
+                    .clone_from(&urls);
+                if let Some(hook) = &on_open_url {
+                    hook(handle, &urls);
+                }
+                handle.emit("deep-link", serde_json::json!({ "urls": urls }));
+            })
+        };
+        let on_launch: Option<Arc<LaunchHook>> = self.single_instance.take().map(|on_launch| {
+            let open_links = open_links.clone();
+            Arc::new(
                 move |handle: &AppHandle, arguments: Vec<OsString>, directory| {
-                    let urls = deep_link::urls(&schemes, &arguments);
-                    if !urls.is_empty() {
-                        handle
-                            .opened_urls
-                            .lock()
-                            .expect("opened urls poisoned")
-                            .clone_from(&urls);
-                        if let Some(hook) = &on_open_url {
-                            hook(handle, &urls);
-                        }
-                        handle.emit("deep-link", serde_json::json!({ "urls": urls }));
-                    }
+                    open_links(handle, &arguments);
                     on_launch(handle, arguments, directory);
                 },
-            ) as LaunchRequest
+            ) as Arc<LaunchHook>
         });
+        #[cfg(target_os = "macos")]
+        if on_launch.is_some() || !schemes.is_empty() {
+            let handle = self.handle.clone();
+            let on_launch = on_launch.clone();
+            deep_link::listen(
+                on_launch.is_some(),
+                Box::new(move |opened| {
+                    let (handle, on_launch) = (handle.clone(), on_launch.clone());
+                    let open_links = open_links.clone();
+                    // the link that starts the app comes before its windows, so it waits for them
+                    std::thread::spawn(move || {
+                        handle.control.wait();
+                        match on_launch {
+                            Some(on_launch) => {
+                                on_launch(
+                                    &handle,
+                                    opened,
+                                    std::env::current_dir().unwrap_or_default(),
+                                );
+                            }
+                            None => open_links(&handle, &opened),
+                        }
+                    });
+                }),
+            )?;
+        }
         let handle = self.handle.clone();
         let started = self.lifecycle.started.take();
         let (registrant, display_name) = (identifier.clone(), name.clone());
@@ -587,7 +624,7 @@ impl App {
             self.lifecycle,
             self.handle,
             self.tray,
-            self.single_instance,
+            on_launch,
         )
     }
 }
@@ -677,7 +714,7 @@ fn run_app(
     mut lifecycle: Lifecycle,
     handle: AppHandle,
     tray: Option<TrayRequest>,
-    single_instance: Option<LaunchRequest>,
+    single_instance: Option<Arc<LaunchHook>>,
 ) -> Result<(), String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let launch = launch::resolve(
@@ -864,7 +901,7 @@ fn run_app(
         let atspi_name = bridge.name.clone();
         let atspi_adapter: Arc<OnceLock<Option<Arc<crate::atspi::AtSpiAdapter>>>> =
             Arc::new(OnceLock::new());
-        lifecycle.accessibility = Some(Box::new(move |label, title, shared| {
+        lifecycle.accessibility = Some(Box::new(move |label, title, _handle, shared| {
             let adapter = atspi_adapter
                 .get_or_init(|| crate::atspi::AtSpiAdapter::connect_if_enabled(atspi_name.clone()))
                 .as_ref()?;
@@ -873,8 +910,10 @@ fn run_app(
     }
     #[cfg(target_os = "macos")]
     {
-        lifecycle.accessibility = Some(Box::new(move |label, title, shared| {
-            Some(crate::nsaccessibility::attach_window(label, title, shared))
+        lifecycle.accessibility = Some(Box::new(|label, title, handle, shared| {
+            Some(crate::nsaccessibility::attach_window(
+                label, title, handle, shared,
+            ))
         }));
     }
     let tray = handle.tray.clone();

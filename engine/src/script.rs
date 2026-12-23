@@ -17047,6 +17047,28 @@ pub(crate) fn word_modifier(modifiers: KeyModifiers) -> bool {
     }
 }
 
+// what ctrl with a key means in a test that runs on every platform
+#[cfg(test)]
+pub(crate) fn native_control(modifiers: KeyModifiers, key: &str) -> KeyModifiers {
+    if !cfg!(target_os = "macos") || !modifiers.control {
+        return modifiers;
+    }
+    let control = false;
+    match key {
+        "ArrowLeft" | "ArrowRight" | "Backspace" | "Delete" => KeyModifiers {
+            control,
+            alt: true,
+            ..modifiers
+        },
+        "Home" | "End" => KeyModifiers {
+            control,
+            meta: true,
+            ..modifiers
+        },
+        _ => modifiers,
+    }
+}
+
 // whether a node sits inside the first legend child of a fieldset
 fn inside_first_legend(document: &Document, fieldset: NodeId, node: NodeId) -> bool {
     document
@@ -23875,7 +23897,10 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("1:4:backward|hio:2:2:forward|hi:0:2|null|2:2")
+            Some(match cfg!(target_os = "macos") {
+                true => "1:4:backward|hio:2:2:none|hi:0:2|null|2:2",
+                false => "1:4:backward|hio:2:2:forward|hi:0:2|null|2:2",
+            })
         );
 
         let input_path = document
@@ -24017,7 +24042,11 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("1|3|backward|true:true:false:true")
+            // cmd with an arrow goes to the edge on macos
+            Some(match cfg!(target_os = "macos") {
+                true => "0|3|backward|true:true:false:true",
+                false => "1|3|backward|true:true:false:true",
+            })
         );
         assert!(
             runtime
@@ -24038,7 +24067,10 @@ mod tests {
         );
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("3|3|forward")
+            Some(match cfg!(target_os = "macos") {
+                true => "1|3|backward",
+                false => "3|3|forward",
+            })
         );
     }
 

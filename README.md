@@ -39,7 +39,7 @@ cargo test --all-targets
 cargo run --release --bin ceri_bundle -- --output dist\windows-x64
 ```
 
-The bundler reads the app's `ceri.json` and writes the app folder plus a per-user Windows installer, or a `.deb` on Linux. [docs/guide.md](docs/guide.md) covers packaging, embedding assets and icons.
+The bundler reads the app's `ceri.json` and writes the app folder plus a per-user Windows installer, a `.deb` on Linux, or a signed `.app` and its archive on macOS. [docs/guide.md](docs/guide.md) covers packaging, embedding assets and icons.
 
 ## Writing an app
 
@@ -65,7 +65,7 @@ await appWindow.onCloseRequested((event) => {
 });
 ```
 
-Apps also get frameless and transparent windows, a tray, native dialogs, notifications, global shortcuts, deep links, start at login, a single instance, signed updates, crash reports, protocols answered in Rust and, on Windows, menu bars and context menus. Capabilities deny by default. The [guide](docs/guide.md) has the full command, window and capability reference, and [docs/architecture.md](docs/architecture.md) the process model and security boundaries.
+Apps also get frameless and transparent windows, a tray, native dialogs, notifications, global shortcuts, deep links, start at login, a single instance, signed updates, crash reports, protocols answered in Rust and, on Windows and macOS, menu bars and context menus. Capabilities deny by default. The [guide](docs/guide.md) has the full command, window and capability reference, and [docs/architecture.md](docs/architecture.md) the process model and security boundaries.
 
 ## The engine
 

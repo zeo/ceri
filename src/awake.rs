@@ -1,6 +1,7 @@
 use ceri_engine::ScreenWake;
 use std::any::Any;
 
+#[cfg(not(target_os = "macos"))]
 const REASON: &str = "the app keeps the screen on";
 
 pub struct DesktopScreen;

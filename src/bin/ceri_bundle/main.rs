@@ -85,6 +85,9 @@ struct Config {
     sign_command: Vec<String>,
     #[serde(default)]
     mime_types: Vec<String>,
+    // the schemes the app takes with deep_link_scheme, which macos reads from its bundle
+    #[serde(default)]
+    url_schemes: Vec<String>,
     #[serde(default)]
     categories: Vec<String>,
     // parts of the engine the app is built with or without: webgpu, media, webcodecs and
@@ -144,6 +147,8 @@ struct Project {
         allow(dead_code)
     )]
     mime_types: Vec<String>,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    url_schemes: Vec<String>,
     #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     categories: Vec<String>,
     // what cargo is told beyond the binary to build
@@ -521,6 +526,9 @@ impl Project {
         for mime in &config.mime_types {
             check_mime_type(mime)?;
         }
+        for scheme in &config.url_schemes {
+            check_url_scheme(scheme)?;
+        }
         for category in &config.categories {
             check_category(category)?;
         }
@@ -560,6 +568,7 @@ impl Project {
             resources,
             sign_command: config.sign_command,
             mime_types: config.mime_types,
+            url_schemes: config.url_schemes,
             categories: config.categories,
             cargo_features,
         })
@@ -677,6 +686,20 @@ fn check_mime_type(mime: &str) -> Result<(), String> {
         true => Ok(()),
         false => Err(format!(
             "invalid mime type {mime:?}; expected type/subtype token"
+        )),
+    }
+}
+
+fn check_url_scheme(scheme: &str) -> Result<(), String> {
+    let usable = scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_lowercase())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'));
+    match usable {
+        true => Ok(()),
+        false => Err(format!(
+            "the url scheme {scheme:?} must be a lowercase letter, then lowercase letters, digits, +, - and ."
         )),
     }
 }

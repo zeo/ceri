@@ -1025,7 +1025,11 @@ impl SandboxedCommand {
         {
             linux::spawn_sandboxed(self)
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            macos::spawn_sandboxed(self)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             let mut cmd = std::process::Command::new(&self.program);
             cmd.args(&self.args);
@@ -1189,6 +1193,12 @@ impl SandboxedChild {
             .map_err(|error| SandboxError::new("kill", error.to_string()))
     }
 }
+
+#[cfg(target_os = "macos")]
+#[path = "sandbox/macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::enter_renderer_sandbox;
 
 #[cfg(target_os = "windows")]
 mod win {

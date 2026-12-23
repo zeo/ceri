@@ -2114,8 +2114,18 @@ impl ScriptRuntime {
                 return self.edit_host(Edit::Toggle(format), format.input_type, "", true);
             }
         }
+        let to_edge = modifiers.meta && cfg!(target_os = "macos");
         match key {
-            "ArrowLeft" | "ArrowRight" if !modifiers.alt => {
+            // cmd with an arrow goes to the edge on macos
+            "ArrowLeft" | "ArrowRight" if to_edge && !modifiers.alt => {
+                let key = if key == "ArrowLeft" { "Home" } else { "End" };
+                let line = KeyModifiers {
+                    meta: false,
+                    ..modifiers
+                };
+                self.move_host_caret(host, key, line)
+            }
+            "ArrowLeft" | "ArrowRight" if !modifiers.alt || word_modifier(modifiers) => {
                 self.step_host_caret(host, key == "ArrowRight", modifiers)
             }
             "ArrowUp" | "ArrowDown" | "Home" | "End" if !modifiers.alt => {
@@ -2196,8 +2206,9 @@ impl ScriptRuntime {
         }
         self.editables.typing = None;
         let down = matches!(key, "ArrowDown" | "End");
-        let by_line = key.starts_with("Arrow");
-        let at_edge = !by_line && modifiers.control;
+        let to_edge = modifiers.meta && cfg!(target_os = "macos");
+        let by_line = key.starts_with("Arrow") && !to_edge;
+        let at_edge = to_edge || (!by_line && modifiers.control);
         let mut x = None;
         let to = if by_line {
             let kept = self.kept_x(focus);

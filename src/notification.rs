@@ -1,12 +1,14 @@
 // desktop notifications under the app's own name: a toast on Windows, registered for the app id
-// in the current user's classes, and the freedesktop notification service elsewhere
+// in the current user's classes, the notification center on macOS, and the freedesktop notification service elsewhere
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) struct Notifier {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     identifier: String,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     name: String,
     icon_source: Mutex<Option<Arc<[u8]>>>,
     profile: PathBuf,
@@ -68,6 +70,7 @@ impl Notifier {
 }
 
 // the five characters xml and the notification servers' markup give meaning to
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -156,7 +159,11 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+#[path = "notification/macos.rs"]
+mod platform;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     use super::{Notifier, escape};
     use crate::dbus::{Bus, Message, Value};
@@ -286,7 +293,7 @@ mod tests {
         assert_eq!(icon_uri, icon.to_string_lossy());
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn live_dbus_notifications_handle_markup_hints_and_missing_capabilities() {
         use crate::dbus::{Bus, METHOD_CALL, Message, Value};

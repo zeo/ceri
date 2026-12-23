@@ -10,6 +10,7 @@ pub(super) use ceri::signature::{
     validate_ed25519_key_metadata, verify_artifact_signature_bytes, verify_detached_envelope,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -17,7 +18,7 @@ pub(super) const MANIFEST_FILENAME: &str = "ceri-manifest.json";
 pub(super) const SIGNATURE_FILENAME: &str = "ceri-manifest.sig";
 pub(super) const SBOM_FILENAME: &str = "ceri-sbom.json";
 pub(super) const DEB_EMBEDDED_SIG_MEMBER: &str = "_ceri.sig";
-pub(super) const MACOS_EMBEDDED_SIG_PATH: &str = "Contents/_CodeSignature/ceri-bundle.sig";
+pub(super) const MACOS_EMBEDDED_SIG_PATH: &str = "ceri-bundle.sig";
 const MAX_KEY_FILE_BYTES: u64 = 4096;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_ARTIFACT_BYTES: u64 = super::MAX_BUNDLE_TOTAL_BYTES + 64 * 1024 * 1024;
@@ -117,6 +118,65 @@ pub(super) fn is_signature_metadata_file(relative: &str) -> bool {
         || relative.eq_ignore_ascii_case(SBOM_FILENAME)
 }
 
+// codesign rewrites the main mach-o after the manifest is sealed into the bundle, so the manifest
+// covers that file as it is without its code signature
+pub(super) fn signed_content(bytes: &[u8]) -> Cow<'_, [u8]> {
+    unsigned_macho(bytes).map_or(Cow::Borrowed(bytes), Cow::Owned)
+}
+
+fn unsigned_macho(bytes: &[u8]) -> Option<Vec<u8>> {
+    const HEADER: usize = 32;
+    const SEGMENT_64: u32 = 0x19;
+    const CODE_SIGNATURE: u32 = 0x1d;
+    let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let long = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
+    if word(0)? != 0xfeed_facf {
+        return None;
+    }
+    let (count, commands_size) = (word(16)?, word(20)?);
+    let mut at = HEADER;
+    let mut linkedit = None;
+    let mut signature = None;
+    for index in 0..count {
+        let (command, size) = (word(at)?, word(at + 4)? as usize);
+        if size < 8 {
+            return None;
+        }
+        if command == SEGMENT_64 && bytes.get(at + 8..at + 24)? == b"__LINKEDIT\0\0\0\0\0\0" {
+            linkedit = Some(at);
+        }
+        if command == CODE_SIGNATURE {
+            let (start, length) = (word(at + 8)? as usize, word(at + 12)? as usize);
+            // only a signature that closes both the commands and the file is left out
+            if index + 1 != count || size != 16 || start.checked_add(length)? != bytes.len() {
+                return None;
+            }
+            signature = Some((at, start));
+        }
+        at = at.checked_add(size)?;
+    }
+    let linkedit = linkedit?;
+    let mut content = match signature {
+        Some((command, start)) => {
+            let mut content = bytes.get(..start)?.to_vec();
+            content.get_mut(command..command + 16)?.fill(0);
+            content[16..20].copy_from_slice(&(count - 1).to_le_bytes());
+            content[20..24].copy_from_slice(&commands_size.checked_sub(16)?.to_le_bytes());
+            content
+        }
+        // codesign pads the file before it appends
+        None => {
+            let mut content = bytes.to_vec();
+            content.resize(bytes.len().next_multiple_of(16), 0);
+            content
+        }
+    };
+    let size = (content.len() as u64).checked_sub(long(linkedit + 40)?)?;
+    content[linkedit + 32..linkedit + 40].fill(0);
+    content[linkedit + 48..linkedit + 56].copy_from_slice(&size.to_le_bytes());
+    Some(content)
+}
+
 // signs all regular payload files in the staged app folder and writes manifest, sbom, and signature
 #[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn sign_app_manifest(
@@ -134,6 +194,10 @@ pub(super) fn sign_app_manifest(
         }
         let bytes =
             read_regular_file_bounded(&full_path, super::MAX_BUNDLE_TOTAL_BYTES, "bundle file")?;
+        let bytes = match relative == executable {
+            true => signed_content(&bytes),
+            false => Cow::Borrowed(bytes.as_slice()),
+        };
         let digest256 = hex_encode(&sha256(&bytes));
         let digest512 = hex_encode(&sha512(&bytes));
         let size = bytes.len() as u64;
@@ -279,6 +343,10 @@ pub(super) fn verify_manifest_signature_entries(
         let Some(bytes) = actual_payload.remove(file.path.as_str()) else {
             return Err(format!("signed bundle missing file {}", file.path));
         };
+        let bytes = match file.path == manifest.executable {
+            true => signed_content(bytes),
+            false => Cow::Borrowed(bytes),
+        };
         if bytes.len() as u64 != file.size {
             return Err(format!(
                 "signed file {} size {} does not match manifest {}",
@@ -287,11 +355,11 @@ pub(super) fn verify_manifest_signature_entries(
                 file.size
             ));
         }
-        let actual_512 = hex_encode(&sha512(bytes));
+        let actual_512 = hex_encode(&sha512(&bytes));
         if actual_512 != file.sha512 {
             return Err(format!("signed file {} sha-512 hash mismatch", file.path));
         }
-        let actual_256 = hex_encode(&sha256(bytes));
+        let actual_256 = hex_encode(&sha256(&bytes));
         if let Some(expected_256) = file.sha256.as_deref()
             && actual_256 != expected_256
         {

@@ -1019,9 +1019,10 @@ impl WindowAccessibility for MacAccessibilityBridge {
 pub fn attach_window(
     label: &str,
     title: &str,
+    handle: Option<ceri_engine::NativeHandle>,
     shared: Arc<SharedAccessibility>,
 ) -> Box<dyn WindowAccessibility> {
-    platform::attach_window(label, title, shared)
+    platform::attach_window(label, title, handle, shared)
 }
 
 #[cfg(target_os = "macos")]
@@ -1030,7 +1031,8 @@ mod platform {
         AX_ANNOUNCEMENT_KEY, AX_PRIORITY_KEY, AX_PRIORITY_MEDIUM, AX_UI_ELEMENT_DESTROYED,
         AxAction, AxNotification, AxNotifier, AxPoint, AxValue, MacAccessibilityBridge,
     };
-    use ceri_engine::{SharedAccessibility, WindowAccessibility};
+    use crate::objc::{Point, msg};
+    use ceri_engine::{NativeHandle, SharedAccessibility, WindowAccessibility};
     use std::collections::HashMap;
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1111,6 +1113,8 @@ mod platform {
         entries: HashMap<u64, ElementEntry>,
         // keyed by (bridge pointer address, raw_id) to reuse live element tokens for notifications
         by_node: HashMap<(usize, u64), (u64, usize)>,
+        // the view each page is drawn in, which is where appkit looks for its elements
+        by_view: HashMap<usize, Weak<MacAccessibilityBridge>>,
     }
 
     static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1122,6 +1126,7 @@ mod platform {
             Mutex::new(Registry {
                 entries: HashMap::new(),
                 by_node: HashMap::new(),
+                by_view: HashMap::new(),
             })
         })
     }
@@ -1348,7 +1353,7 @@ mod platform {
             let keys: Vec<((usize, u64), (u64, usize))> = guard
                 .by_node
                 .iter()
-                .filter(|(&(addr, _), _)| addr == bridge_addr)
+                .filter(|((addr, _), _)| *addr == bridge_addr)
                 .map(|(&k, &v)| (k, v))
                 .collect();
             let mut ptrs = Vec::with_capacity(keys.len());
@@ -1529,7 +1534,118 @@ mod platform {
         let parent = bridge
             .snapshot_tree()
             .and_then(|tree| tree.element(raw_id).and_then(|e| e.parent_id));
-        parent.map_or(std::ptr::null_mut(), |pid| element_for(&bridge, pid))
+        match parent {
+            Some(parent) => element_for(&bridge, parent),
+            None => view_of(&bridge),
+        }
+    }
+
+    fn view_of(bridge: &Arc<MacAccessibilityBridge>) -> Id {
+        let guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .by_view
+            .iter()
+            .find(|(_, held)| std::ptr::eq(held.as_ptr(), Arc::as_ptr(bridge)))
+            .map_or(std::ptr::null_mut(), |(&view, _)| {
+                // safety: a view leaves the map before its window drops
+                unsafe { retain_autoreleased(view as Id) }
+            })
+    }
+
+    fn bridge_in(view: Id) -> Option<Arc<MacAccessibilityBridge>> {
+        let guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.by_view.get(&(view as usize))?.upgrade()
+    }
+
+    unsafe extern "C" fn view_is_element(_this: Id, _cmd: Sel) -> Bool {
+        0
+    }
+
+    unsafe extern "C" fn view_children(this: Id, _cmd: Sel) -> Id {
+        let root = bridge_in(this).and_then(|bridge| {
+            let root = bridge.snapshot_tree()?.root_id?;
+            Some(element_for(&bridge, root))
+        });
+        ns_array(root.as_slice())
+    }
+
+    unsafe extern "C" fn view_focused(this: Id, _cmd: Sel) -> Id {
+        bridge_in(this)
+            .and_then(|bridge| {
+                let tree = bridge.snapshot_tree()?;
+                let focused = tree.focused().map(|element| element.raw_id);
+                Some(element_for(&bridge, focused.or(tree.root_id)?))
+            })
+            .unwrap_or(this)
+    }
+
+    unsafe extern "C" fn view_hit_test(this: Id, _cmd: Sel, point: NSPoint) -> Id {
+        bridge_in(this)
+            .and_then(|bridge| {
+                let hit = bridge.hit_test(AxPoint {
+                    x: point.x,
+                    y: point.y,
+                })?;
+                Some(element_for(&bridge, hit.raw_id))
+            })
+            .unwrap_or(this)
+    }
+
+    // the window library's view says nothing of the page drawn in it
+    fn expose_in(view: Id, bridge: &Arc<MacAccessibilityBridge>) {
+        // safety: the view is live, and its class takes these methods once, over what it inherits
+        unsafe {
+            let class = object_getClass(view);
+            for (name, method, types) in [
+                (
+                    c"isAccessibilityElement",
+                    view_is_element as Imp,
+                    c"B@:".as_ptr(),
+                ),
+                (
+                    c"accessibilityChildren",
+                    view_children as Imp,
+                    c"@@:".as_ptr(),
+                ),
+                (
+                    c"accessibilityFocusedUIElement",
+                    view_focused as Imp,
+                    c"@@:".as_ptr(),
+                ),
+                (
+                    c"accessibilityHitTest:",
+                    view_hit_test as Imp,
+                    c"@@:{CGPoint=dd}".as_ptr(),
+                ),
+            ] {
+                let _ = class_addMethod(class, sel(name), method, types);
+            }
+        }
+        let mut guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.by_view.insert(view as usize, Arc::downgrade(bridge));
+    }
+
+    // the page starts under the title bar, and the window's own position is that of its frame
+    fn page_origin(view: Id, scale: f64) -> Option<(i32, i32)> {
+        // safety: the view is live, and both conversions return a pair of doubles in registers
+        let corner = unsafe {
+            let window = msg!(view, c"window"; Id);
+            if window.is_null() {
+                return None;
+            }
+            let corner = msg!(
+                view,
+                c"convertPoint:toView:",
+                Point { x: 0.0, y: 0.0 } => Point,
+                std::ptr::null_mut() => Id;
+                Point
+            );
+            msg!(window, c"convertPointToScreen:", corner => Point; Point)
+        };
+        Some((
+            (corner.x * scale).round() as i32,
+            ((primary_screen_height() - corner.y) * scale).round() as i32,
+        ))
     }
 
     unsafe extern "C" fn imp_children(this: Id, _cmd: Sel) -> Id {
@@ -1791,40 +1907,52 @@ mod platform {
         }
     }
 
-    struct OwnedMacBridge(Arc<MacAccessibilityBridge>);
+    struct OwnedMacBridge {
+        bridge: Arc<MacAccessibilityBridge>,
+        view: Option<usize>,
+    }
 
     impl Drop for OwnedMacBridge {
         fn drop(&mut self) {
-            self.0.close();
-            purge_bridge_elements(Arc::as_ptr(&self.0) as usize);
+            self.close();
+            purge_bridge_elements(Arc::as_ptr(&self.bridge) as usize);
         }
     }
 
     impl WindowAccessibility for OwnedMacBridge {
         fn rebind(&self, shared: Arc<SharedAccessibility>) {
-            self.0.rebind(shared);
+            self.bridge.rebind(shared);
         }
 
         fn sync_focus(&self) {
-            self.0.sync_focus();
+            self.bridge.sync_focus();
         }
 
         fn update_bounds(&self, position: (i32, i32), size: (u32, u32), scale: f64) {
-            self.0.update_bounds(position, size, scale);
+            let position = self
+                .view
+                .and_then(|view| page_origin(view as Id, scale))
+                .unwrap_or(position);
+            self.bridge.update_bounds(position, size, scale);
         }
 
         fn update_title(&self, title: &str) {
-            self.0.update_title(title);
+            self.bridge.update_title(title);
         }
 
         fn close(&self) {
-            self.0.close();
+            self.bridge.close();
+            if let Some(view) = self.view {
+                let mut guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+                guard.by_view.remove(&view);
+            }
         }
     }
 
     pub(super) fn attach_window(
         label: &str,
         title: &str,
+        handle: Option<NativeHandle>,
         shared: Arc<SharedAccessibility>,
     ) -> Box<dyn WindowAccessibility> {
         let notifier = Arc::new(MacOsNotifier {
@@ -1838,7 +1966,14 @@ mod platform {
             notifier.clone(),
         ));
         let _ = notifier.bridge.set(Arc::downgrade(&bridge));
-        Box::new(OwnedMacBridge(bridge))
+        let view = match handle {
+            Some(NativeHandle::AppKit { view }) => Some(view),
+            _ => None,
+        };
+        if let Some(view) = view {
+            expose_in(view as Id, &bridge);
+        }
+        Box::new(OwnedMacBridge { bridge, view })
     }
 }
 

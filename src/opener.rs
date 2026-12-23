@@ -1,9 +1,9 @@
 // opens links, files and folders the way the desktop does: the shell's own handlers on Windows,
-// xdg-open and the file manager's FileManager1 service elsewhere
+// NSWorkspace on macOS, xdg-open and the file manager's FileManager1 service elsewhere
 
 use std::path::{Path, PathBuf};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) use platform::file_uri;
 
 // any URL the system has a handler for, mailto: and custom schemes included
@@ -137,7 +137,57 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use crate::objc::{Id, array, class, msg, pool, string};
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    fn file_url(path: &Path) -> Id {
+        let path = string(&path.to_string_lossy());
+        // SAFETY: the path is a live NSString
+        unsafe { msg!(class(c"NSURL"), c"fileURLWithPath:", path => Id; Id) }
+    }
+
+    pub(super) fn open(target: &OsStr) -> Result<(), String> {
+        let path = Path::new(target);
+        pool(|| {
+            let url = if path.is_absolute() {
+                file_url(path)
+            } else {
+                let link = string(&target.to_string_lossy());
+                // SAFETY: the link is a live NSString
+                unsafe { msg!(class(c"NSURL"), c"URLWithString:", link => Id; Id) }
+            };
+            if url.is_null() {
+                return Err(format!("{} is not a URL", target.display()));
+            }
+            // SAFETY: the shared workspace takes a live NSURL from any thread
+            let opened = unsafe {
+                let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
+                msg!(workspace, c"openURL:", url => Id; i8)
+            };
+            match opened != 0 {
+                true => Ok(()),
+                false => Err(format!("no app could open {}", target.display())),
+            }
+        })
+    }
+
+    pub(super) fn reveal(path: &Path) -> Result<(), String> {
+        pool(|| {
+            let urls = array(&[file_url(path)]);
+            // SAFETY: the shared workspace takes a live array of NSURLs from any thread
+            unsafe {
+                let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
+                msg!(workspace, c"activateFileViewerSelectingURLs:", urls => Id; ());
+            }
+        });
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     use crate::dbus::{Bus, Message, Value};
     use std::ffi::OsStr;
@@ -253,7 +303,7 @@ mod tests {
         assert!(open_url("https://example.com\0").is_err());
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn file_uris_escape_everything_but_the_unreserved_bytes() {
         assert_eq!(
@@ -269,7 +319,7 @@ mod tests {
         assert!(open_path(&missing).unwrap_err().contains("does not exist"));
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn live_dbus_reveal_calls_file_manager1_show_items() {
         use crate::dbus::{Bus, METHOD_CALL, Message, Value};

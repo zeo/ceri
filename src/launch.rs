@@ -104,10 +104,16 @@ pub fn detect_entry(assets: &AssetOrigin) -> &'static str {
 }
 
 pub fn default_asset_root() -> PathBuf {
-    let beside_executable = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|parent| parent.join("assets")));
-    if let Some(path) = beside_executable.filter(|path| path.is_dir()) {
+    let executable = std::env::current_exe().ok();
+    let folder = executable.as_deref().and_then(std::path::Path::parent);
+    // a macos bundle keeps its files in Contents/Resources, across from Contents/MacOS
+    let packaged = folder.and_then(|folder| {
+        ["assets", "../Resources/assets"]
+            .map(|assets| folder.join(assets))
+            .into_iter()
+            .find(|assets| assets.is_dir())
+    });
+    if let Some(path) = packaged {
         return path;
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -1218,6 +1218,8 @@ pub enum NativeHandle {
     Xlib { window: u64 },
     Xcb { window: u32 },
     Wayland { surface: usize },
+    // the NSView the page is drawn in
+    AppKit { view: usize },
 }
 
 // what an open window looks like right now; position and size are physical pixels
@@ -1412,6 +1414,7 @@ pub type AccessibilityHook = Box<
     dyn Fn(
         &str,
         &str,
+        Option<NativeHandle>,
         Arc<crate::host::SharedAccessibility>,
     ) -> Option<Box<dyn WindowAccessibility>>,
 >;
@@ -1756,6 +1759,7 @@ where
             && let Some(bridge) = hook(
                 &this.config.label,
                 &this.config.title,
+                this.handle,
                 this.worker.accessibility(),
             )
         {
@@ -3585,6 +3589,9 @@ fn native_handle(window: &Window) -> Option<NativeHandle> {
         }),
         RawWindowHandle::Wayland(handle) => Some(NativeHandle::Wayland {
             surface: handle.surface.as_ptr() as usize,
+        }),
+        RawWindowHandle::AppKit(handle) => Some(NativeHandle::AppKit {
+            view: handle.ns_view.as_ptr() as usize,
         }),
         _ => None,
     }

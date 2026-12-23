@@ -9043,10 +9043,17 @@ fn decode_webm_cluster_into(
                         data: MediaBytes::from(b.payload.to_vec()),
                     });
                 } else if Some(b.track) == audio_track_num {
+                    let duration_us = match u64::try_from(b.padding_us) {
+                        Ok(padding) if padding > 0 => opus_duration_us(b.payload)
+                            .ok()
+                            .and_then(|duration| duration.checked_sub(padding))
+                            .or(b.duration_us),
+                        _ => b.duration_us,
+                    };
                     audio_out.push_back(EncodedAudioChunk {
                         kind: EncodedChunkKind::Key,
                         timestamp_us: b.timestamp_us,
-                        duration_us: b.duration_us,
+                        duration_us,
                         data: MediaBytes::from(b.payload.to_vec()),
                     });
                 }
