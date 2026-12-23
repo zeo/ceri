@@ -32,6 +32,8 @@ pub(super) enum StringMethod {
     Substr,
     Substring,
     ToLowerCase,
+    ToLocaleLowerCase,
+    ToLocaleUpperCase,
     ToUpperCase,
     ToWellFormed,
     Trim,
@@ -69,9 +71,9 @@ pub(super) const STRING_METHODS: &[(&str, StringMethod, u32)] = &[
     ("substr", StringMethod::Substr, 2),
     ("substring", StringMethod::Substring, 2),
     ("toLowerCase", StringMethod::ToLowerCase, 0),
-    ("toLocaleLowerCase", StringMethod::ToLowerCase, 0),
+    ("toLocaleLowerCase", StringMethod::ToLocaleLowerCase, 0),
     ("toUpperCase", StringMethod::ToUpperCase, 0),
-    ("toLocaleUpperCase", StringMethod::ToUpperCase, 0),
+    ("toLocaleUpperCase", StringMethod::ToLocaleUpperCase, 0),
     ("toWellFormed", StringMethod::ToWellFormed, 0),
     ("trim", StringMethod::Trim, 0),
     ("trimEnd", StringMethod::TrimEnd, 0),
@@ -1111,6 +1113,19 @@ impl ScriptRuntime {
                 self.call_function(protocol, regexp, vec![Value::String(text)])?
             }
             M::Split => self.call_string_split(text, arguments)?,
+            M::ToLocaleLowerCase | M::ToLocaleUpperCase => {
+                let locales = arguments.first().unwrap_or(&Value::Undefined);
+                let first = self.canonical_locales(locales)?.into_iter().next();
+                let language = match &first {
+                    Some(tag) => &tag.language,
+                    None => self.locale.split('-').next().unwrap_or_default(),
+                };
+                let text = match method {
+                    M::ToLocaleLowerCase => super::casing::lower(&text, language),
+                    _ => super::casing::upper(&text, language),
+                };
+                Value::String(text.into())
+            }
             M::ToLowerCase => {
                 if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
                     Value::String(text)

@@ -3,8 +3,10 @@
 use super::locale::LocaleTag;
 use super::numbers::{round_digits, shortest_digits};
 use super::object::{JsObject, ObjectClass, new_object};
-use super::operations::is_primitive;
+use super::operations::{Hint, is_primitive};
+use super::strings::is_js_whitespace;
 use super::*;
+use std::cmp::Ordering;
 
 mod collation;
 mod collation_data;
@@ -14,13 +16,14 @@ mod locale_texts;
 mod number_format;
 
 pub(super) use locale_texts::Texts;
+use locale_texts::speaks;
 use number_format::{
     currency_digits, format_number_parts, format_number_range_parts, numbering_system,
     plural_category, plural_range,
 };
 
 pub(super) use collation::{CaseFirst, Collation, Comparison, Sensitivity, decimal_digit};
-pub(super) use number_format::{default_numbering, numbering_systems};
+pub(super) use number_format::{Amount, default_numbering, numbering_systems};
 
 // the decimal separator a locale writes with the digits it uses by itself
 pub(super) fn decimal_separator(locale: &str) -> &'static str {
@@ -112,6 +115,7 @@ pub(super) struct NumberOptions {
     exponent_step: Option<i32>,
     sign: &'static str,
     rounding: &'static str,
+    increment: u32,
     // trailingZeroDisplay: stripIfInteger
     strip_integer_zeros: bool,
     // currencySign: accounting, negatives in parentheses where the locale writes them so
@@ -145,6 +149,7 @@ pub(super) fn duration_number(
         exponent_step: None,
         sign: if signed { "auto" } else { "never" },
         rounding: "trunc",
+        increment: 1,
         strip_integer_zeros: false,
         accounting: false,
         currency_display: "symbol",
@@ -447,7 +452,7 @@ pub(super) enum IntlMethod {
     FormatDateRange,
     FormatDateRangeToParts,
     GetCanonicalLocales,
-    SupportedLocalesOf,
+    SupportedLocalesOf(&'static str),
     // getters that hand back a bound format or compare function
     FormatGetter,
     CompareGetter,
@@ -470,6 +475,83 @@ pub(super) enum IntlState {
     List(Rc<ListOptions>),
 }
 
+// whether what is dropped lifts the number, half saying how it compares with half a step
+fn rounds_up((mode, negative): (&str, bool), inexact: bool, half: Ordering, odd: bool) -> bool {
+    let tie = half == Ordering::Equal;
+    match mode {
+        "ceil" => inexact && !negative,
+        "floor" => inexact && negative,
+        "expand" => inexact,
+        "trunc" => false,
+        "halfCeil" => half.is_gt() || (tie && !negative),
+        "halfFloor" => half.is_gt() || (tie && negative),
+        "halfTrunc" => half.is_gt(),
+        "halfEven" => half.is_gt() || (tie && odd),
+        _ => half.is_ge(),
+    }
+}
+
+// the digits rounded to a multiple of increment * 10^position, and their exponent
+fn round_to_increment(
+    digits: &[u8],
+    exponent: i32,
+    position: i32,
+    increment: u32,
+    how: (&str, bool),
+) -> (Vec<u8>, i32) {
+    let count = exponent - position + 1;
+    let digit = |index: i32| {
+        let index = usize::try_from(index).ok();
+        u32::from(
+            index
+                .and_then(|index| digits.get(index))
+                .copied()
+                .unwrap_or(0),
+        )
+    };
+    let mut left = 0;
+    let mut steps: Vec<u32> = (0..count.max(0))
+        .map(|index| {
+            left = left * 10 + digit(index);
+            let step = left / increment;
+            left %= increment;
+            step
+        })
+        .collect();
+    let dropped = digits.get(count.max(0) as usize..).unwrap_or_default();
+    let tail = dropped.iter().any(|&digit| digit != 0);
+    let next = digit(count);
+    let later = dropped.iter().skip(1).any(|&digit| digit != 0);
+    let beyond = later || !matches!(next, 0 | 5);
+    let half = (left * 2 + next / 5)
+        .cmp(&increment)
+        .then(beyond.cmp(&false));
+    let odd = steps.last().is_some_and(|step| step % 2 == 1);
+    let mut carry = 0;
+    if rounds_up(how, left != 0 || tail, half, odd) {
+        match steps.last_mut() {
+            Some(step) => *step += 1,
+            None => steps.push(1),
+        }
+    }
+    let mut out = Vec::with_capacity(steps.len() + 4);
+    for step in steps.iter().rev() {
+        carry += step * increment;
+        out.push((carry % 10) as u8);
+        carry /= 10;
+    }
+    while carry > 0 {
+        out.push((carry % 10) as u8);
+        carry /= 10;
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out.reverse();
+    let exponent = position + out.len() as i32 - 1;
+    (out, exponent)
+}
+
 // the first count digits, the rest rounded off by an ECMA-402 rounding mode for a number of
 // that sign
 fn round_digits_by(
@@ -483,23 +565,12 @@ fn round_digits_by(
     let first = dropped.first().copied().unwrap_or(0);
     let rest = dropped.iter().skip(1).any(|&digit| digit != 0);
     let inexact = first != 0 || rest;
-    let above_half = first > 5 || (first == 5 && rest);
-    let half = first == 5 && !rest;
+    let half = first.cmp(&5).then(rest.cmp(&false));
     let last_odd = count
         .checked_sub(1)
         .and_then(|index| digits.get(index))
         .is_some_and(|digit| digit % 2 == 1);
-    let up = match mode {
-        "ceil" => inexact && !negative,
-        "floor" => inexact && negative,
-        "expand" => inexact,
-        "trunc" => false,
-        "halfCeil" => above_half || (half && !negative),
-        "halfFloor" => above_half || (half && negative),
-        "halfTrunc" => above_half,
-        "halfEven" => above_half || (half && last_odd),
-        _ => first >= 5,
-    };
+    let up = rounds_up((mode, negative), inexact, half, last_odd);
     // round_digits rounds up from a dropped five, so the decision is handed to it as a digit
     let mut decided: Vec<u8> = digits.iter().copied().take(count).collect();
     decided.resize(count, 0);
@@ -515,8 +586,12 @@ fn decimal_at(
     position: i32,
     keep: usize,
     (mode, negative): (&str, bool),
+    increment: u32,
 ) -> (String, String) {
     let (digits, exponent) = match usize::try_from(exponent - position + 1) {
+        _ if increment != 1 => {
+            round_to_increment(digits, exponent, position, increment, (mode, negative))
+        }
         Ok(count) => round_digits_by(digits, exponent, count, mode, negative),
         // the whole number lies below the rounding position, so only a directed mode lifts it
         Err(_)
@@ -569,6 +644,7 @@ fn rounded(
             fixed_position,
             options.minimum_fraction,
             how,
+            options.increment,
         )
     };
     let Some((minimum, maximum)) = options.significant else {
@@ -577,7 +653,7 @@ fn rounded(
     let (digits, exponent) = round_digits_by(digits, exponent, maximum, options.rounding, negative);
     let position = exponent - maximum as i32 + 1;
     let keep = usize::try_from(minimum as i32 - 1 - exponent).unwrap_or(0);
-    let significant = || decimal_at(&digits, exponent, position, keep, how);
+    let significant = || decimal_at(&digits, exponent, position, keep, how, 1);
     match options.priority {
         "morePrecision" if position > fixed_position => fixed(),
         "lessPrecision" if position <= fixed_position => fixed(),
@@ -585,7 +661,7 @@ fn rounded(
     }
 }
 
-pub(super) fn format_number(options: &NumberOptions, value: f64) -> String {
+pub(super) fn format_number(options: &NumberOptions, value: impl Into<Amount>) -> String {
     let mut text = String::new();
     for (_, part) in format_number_parts(options, value) {
         text.push_str(&part);
@@ -650,22 +726,58 @@ fn argument(arguments: &[Value], index: usize) -> Value {
 
 impl ScriptRuntime {
     pub(super) fn locale_argument(&mut self, value: &Value) -> Result<String, ScriptError> {
-        let text = match value {
-            Value::Undefined => return Ok(self.locale.clone()),
-            Value::String(text) => text.to_string(),
-            Value::Number(_) | Value::Bool(_) => return Ok(self.locale.clone()),
-            Value::Array(list) => {
-                let Some(first) = list.borrow().first().cloned() else {
-                    return Ok(self.locale.clone());
-                };
-                self.coerce_string(first)?.to_string()
+        let locales = self.canonical_locales(value)?;
+        let known = locales.iter().find(|tag| speaks(&tag.language));
+        Ok(known.map_or_else(|| self.locale.clone(), LocaleTag::tag))
+    }
+
+    pub(super) fn canonical_locales(
+        &mut self,
+        value: &Value,
+    ) -> Result<Vec<LocaleTag>, ScriptError> {
+        let mut locales = Vec::new();
+        match value {
+            Value::Undefined => {}
+            Value::Null => {
+                return Err(self.type_error("Cannot convert undefined or null to object"));
             }
-            other => self.coerce_string(other.clone())?,
-        };
-        match LocaleTag::parse(&text) {
-            Some(tag) => Ok(tag.tag()),
-            None => Err(self.invalid_locale()),
+            Value::String(text) => locales.push(self.parse_locale(text)?),
+            value if is_primitive(value) => {}
+            value => {
+                if let Some(tag) = Self::locale_tag(value) {
+                    return Ok(vec![(*tag).clone()]);
+                }
+                let length = self.get_property(value, "length")?;
+                let length = self.coerce_number(length)?;
+                let mut index = 0;
+                while f64::from(index) < length {
+                    let key = index.to_string();
+                    index += 1;
+                    if !self.has_property(value, &key)? {
+                        continue;
+                    }
+                    let element = self.get_property(value, &key)?;
+                    let tag = match Self::locale_tag(&element) {
+                        Some(tag) => (*tag).clone(),
+                        None if is_primitive(&element) && !matches!(element, Value::String(_)) => {
+                            return Err(self.type_error("Language ID should be string or object."));
+                        }
+                        None => {
+                            let text = self.coerce_string(element)?;
+                            self.parse_locale(&text)?
+                        }
+                    };
+                    if !locales.contains(&tag) {
+                        locales.push(tag);
+                    }
+                }
+            }
         }
+        Ok(locales)
+    }
+
+    fn parse_locale(&mut self, text: &str) -> Result<LocaleTag, ScriptError> {
+        LocaleTag::parse(text).ok_or_else(|| self.invalid_locale())
     }
 
     pub(super) fn collation(&self) -> &Collation {
@@ -865,6 +977,7 @@ impl ScriptRuntime {
             "maximumFractionDigits",
             "minimumSignificantDigits",
             "maximumSignificantDigits",
+            "roundingIncrement",
             "roundingMode",
             "roundingPriority",
             "trailingZeroDisplay",
@@ -965,6 +1078,15 @@ impl ScriptRuntime {
             self.option_number(options, "minimumSignificantDigits", (1.0, 21.0))?;
         let maximum_significant =
             self.option_number(options, "maximumSignificantDigits", (1.0, 21.0))?;
+        let increment = self
+            .option_number(options, "roundingIncrement", (1.0, 5000.0))?
+            .unwrap_or(1);
+        if !matches!(
+            increment,
+            1 | 2 | 5 | 10 | 20 | 25 | 50 | 100 | 200 | 250 | 500 | 1000 | 2000 | 2500 | 5000
+        ) {
+            return Err(self.range_error("roundingIncrement value is out of range."));
+        }
         let priority = match self.option_text(options, "roundingPriority")?.as_deref() {
             None | Some("auto") => "auto",
             Some("morePrecision") => "morePrecision",
@@ -1004,6 +1126,14 @@ impl ScriptRuntime {
             maximum_fraction_value =
                 maximum_fraction.unwrap_or(default_maximum.max(minimum_fraction_value));
             if minimum_fraction_value > maximum_fraction_value {
+                return Err(self.range_error("maximumFractionDigits value is out of range."));
+            }
+        }
+        if increment != 1 {
+            if need_significant || !need_fraction {
+                return Err(self.type_error("RoundingType is not fractionDigits"));
+            }
+            if minimum_fraction_value != maximum_fraction_value {
                 return Err(self.range_error("maximumFractionDigits value is out of range."));
             }
         }
@@ -1081,6 +1211,7 @@ impl ScriptRuntime {
                     "halfEven",
                 ],
             )?,
+            increment: increment as u32,
             strip_integer_zeros: self.number_choice(
                 options,
                 "trailingZeroDisplay",
@@ -1454,11 +1585,24 @@ impl ScriptRuntime {
     }
 
     // a number to format, where a bigint reads as its digits
-    fn intl_number(&mut self, value: Value) -> Result<f64, ScriptError> {
-        match value {
-            Value::BigInt(big) => Ok(big.to_string_radix(10).parse().unwrap_or(f64::NAN)),
-            other => self.coerce_number(other),
-        }
+    // a BigInt or a decimal string keeps the digits a double would lose
+    pub(super) fn intl_number(&mut self, value: Value) -> Result<Amount, ScriptError> {
+        Ok(match self.coerce_primitive(value, Hint::Number)? {
+            Value::BigInt(big) => Amount::exact(&big.to_string_radix(10)),
+            Value::String(text) => {
+                let number = self.coerce_number(Value::String(text.clone()))?;
+                let text = text.trim_matches(is_js_whitespace);
+                let decimal = text
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E'));
+                if decimal && number.is_finite() {
+                    Amount::exact(text)
+                } else {
+                    number.into()
+                }
+            }
+            other => self.coerce_number(other)?.into(),
+        })
     }
 
     pub(super) fn call_intl(
@@ -1574,17 +1718,28 @@ impl ScriptRuntime {
                     .collect();
                 Ok(Self::new_array(objects))
             }
-            M::GetCanonicalLocales | M::SupportedLocalesOf => {
-                let list = match &first {
-                    Value::Undefined => Vec::new(),
-                    Value::Array(list) => list.borrow().to_vec(),
-                    other => vec![other.clone()],
-                };
-                let mut locales = Vec::new();
-                for value in list {
-                    locales.push(Value::String(self.coerce_string(value)?.into()));
+            M::GetCanonicalLocales => {
+                let locales = self.canonical_locales(&first)?;
+                let tags = locales.iter().map(|tag| Value::String(tag.tag().into()));
+                Ok(Self::new_array(tags.collect()))
+            }
+            M::SupportedLocalesOf(class) => {
+                let locales = self.canonical_locales(&first)?;
+                if matches!(second, Value::Null) {
+                    return Err(self.type_error(format!(
+                        "Intl.{class}.supportedLocalesOf called on null or undefined"
+                    )));
                 }
-                Ok(Self::new_array(locales))
+                if let Some(matcher) = self.option_text(&second, "localeMatcher")?
+                    && !matches!(matcher.as_str(), "lookup" | "best fit")
+                {
+                    return Err(self.range_error(format!(
+                        "Value {matcher} out of range for Intl.{class}.supportedLocalesOf options property localeMatcher"
+                    )));
+                }
+                let known = locales.iter().filter(|tag| speaks(&tag.language));
+                let tags = known.map(|tag| Value::String(tag.tag().into()));
+                Ok(Self::new_array(tags.collect()))
             }
             M::FormatGetter => {
                 let state = self.intl_state(&this)?;
@@ -1608,15 +1763,20 @@ impl ScriptRuntime {
                     return Err(self.type_error("formatRange is not available on this object"));
                 };
                 let options = options.clone();
-                if matches!(first, Value::Undefined) || matches!(second, Value::Undefined) {
-                    return Err(self.type_error("start and end are required"));
+                for (name, value) in [("start", &first), ("end", &second)] {
+                    if matches!(value, Value::Undefined) {
+                        return Err(self.type_error(format!("Invalid {name} : undefined")));
+                    }
                 }
-                let start = self.intl_number(first)?;
-                let end = self.intl_number(second)?;
-                if start.is_nan() || end.is_nan() {
-                    return Err(self.range_error("Invalid range"));
+                let start = self.intl_number(first.clone())?;
+                let end = self.intl_number(second.clone())?;
+                for (name, value, amount) in [("start", first, &start), ("end", second, &end)] {
+                    if amount.value.is_nan() {
+                        let shown = self.coerce_string(value)?;
+                        return Err(self.range_error(format!("Invalid {name} : {shown}")));
+                    }
                 }
-                let parts = format_number_range_parts(&options, start, end);
+                let parts = format_number_range_parts(&options, &start, &end);
                 if matches!(method, M::FormatNumberRange) {
                     return Ok(Value::String(
                         parts
@@ -1865,7 +2025,10 @@ impl ScriptRuntime {
                     entries.push(("compactDisplay".to_string(), Value::String(display.into())));
                 }
                 entries.push(text("signDisplay", options.sign));
-                entries.push(("roundingIncrement".to_string(), Value::Number(1.0)));
+                entries.push((
+                    "roundingIncrement".to_string(),
+                    Value::Number(options.increment.into()),
+                ));
                 entries.push(text("roundingMode", options.rounding));
                 entries.push((
                     "roundingPriority".to_string(),
@@ -2036,7 +2199,7 @@ impl ScriptRuntime {
                         "pluralCategories".to_string(),
                         Self::new_array(categories.collect()),
                     ),
-                    number("roundingIncrement", 1),
+                    number("roundingIncrement", digits.increment as usize),
                     text("roundingMode", digits.rounding),
                     text("roundingPriority", digits.priority),
                     text(
@@ -2074,6 +2237,7 @@ mod tests {
             exponent_step: None,
             sign: "auto",
             rounding: "halfExpand",
+            increment: 1,
             strip_integer_zeros: false,
             accounting: false,
             currency_display: "symbol",
@@ -2169,6 +2333,49 @@ mod tests {
                 ("currency", "€".to_string()),
             ]
         );
+    }
+
+    // expected values are those of ICU 78
+    #[test]
+    fn numbers_past_a_double_keep_their_digits_and_round_to_an_increment() {
+        let document = Document::parse_markup("<p>x</p>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        for (source, expected) in [
+            (
+                "12345678901234567890123n.toLocaleString('de')",
+                "12.345.678.901.234.567.890.123",
+            ),
+            (
+                "(-12345678901234567890123n).toLocaleString('en', {style: 'percent'})",
+                "-1,234,567,890,123,456,789,012,300%",
+            ),
+            (
+                "new Intl.NumberFormat('en').format('12345678901234567890.123456789')",
+                "12,345,678,901,234,567,890.123",
+            ),
+            ("(10n ** 400n).toLocaleString('en').length", "534"),
+            ("new Intl.NumberFormat('en').format('1e400')", "\u{221e}"),
+            ("new Intl.NumberFormat('en').format('0x10')", "16"),
+            ("new Intl.NumberFormat('en').format('1_0')", "NaN"),
+            (
+                "['12.525', '25.4', '-0.024'].map(value => new Intl.NumberFormat('en', {roundingIncrement: 5, minimumFractionDigits: 2, maximumFractionDigits: 2}).format(value)).join()",
+                "12.55,25.40,-0.00",
+            ),
+            (
+                "['25', '25.4', '-125'].map(value => new Intl.NumberFormat('en', {roundingIncrement: 50, roundingMode: 'halfEven', maximumFractionDigits: 0}).format(value)).join()",
+                "0,50,-100",
+            ),
+            (
+                "(() => { try { new Intl.NumberFormat('en', {roundingIncrement: 3}) } catch (error) { return String(error) } })()",
+                "RangeError: roundingIncrement value is out of range.",
+            ),
+        ] {
+            assert_eq!(
+                runtime.evaluate_script(source).unwrap(),
+                expected,
+                "{source}"
+            );
+        }
     }
 
     #[test]

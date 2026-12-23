@@ -147,6 +147,7 @@ pub(super) enum Native {
     BigIntCall,
     BigIntAsN(bool),
     BigIntToString,
+    BigIntToLocaleString,
     BigIntValueOf,
     Intl(Rc<super::intl::IntlMethod>),
     Dom(super::interfaces::DomMember),
@@ -2805,7 +2806,7 @@ fn init_typed_buffers_and_codecs(
     build.method(
         &bigint_prototype,
         "toLocaleString",
-        Native::BigIntToString,
+        Native::BigIntToLocaleString,
         0,
     );
     build.method(&bigint_prototype, "valueOf", Native::BigIntValueOf, 0);
@@ -3019,7 +3020,7 @@ fn init_intl_and_hosts(
         build.method(
             &function,
             "supportedLocalesOf",
-            Native::Intl(Rc::new(I::SupportedLocalesOf)),
+            Native::Intl(Rc::new(I::SupportedLocalesOf(name))),
             1,
         );
         intl.borrow_mut()
@@ -7392,7 +7393,7 @@ impl ScriptRuntime {
                     value.as_bits(bits.min(1_048_576.0) as usize, *signed),
                 )))
             }
-            Native::BigIntToString | Native::BigIntValueOf => {
+            Native::BigIntToString | Native::BigIntToLocaleString | Native::BigIntValueOf => {
                 let value = match &this {
                     Value::BigInt(value) => Some(value.clone()),
                     Value::Object(object) => match &object.borrow().class {
@@ -7402,12 +7403,24 @@ impl ScriptRuntime {
                     _ => None,
                 };
                 let Some(value) = value else {
-                    return Err(
-                        self.type_error("BigInt.prototype method requires that 'this' be a BigInt")
-                    );
+                    let name = match native {
+                        Native::BigIntToString => "toString",
+                        Native::BigIntToLocaleString => "toLocaleString",
+                        _ => "valueOf",
+                    };
+                    return Err(self.type_error(format!(
+                        "BigInt.prototype.{name} requires that 'this' be a BigInt"
+                    )));
                 };
                 if matches!(native, Native::BigIntValueOf) {
                     return Ok(Value::BigInt(value));
+                }
+                if matches!(native, Native::BigIntToLocaleString) {
+                    let options = self.number_options(&first, &argument(&arguments, 1))?;
+                    let number = self.intl_number(Value::BigInt(value))?;
+                    return Ok(Value::String(
+                        super::intl::format_number(&options, number).into(),
+                    ));
                 }
                 let radix = match first {
                     Value::Undefined => 10.0,

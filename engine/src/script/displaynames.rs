@@ -142,7 +142,9 @@ pub(super) fn create(
         &prototype,
     );
     let supported = build.function(
-        Native::Intl(Rc::new(super::intl::IntlMethod::SupportedLocalesOf)),
+        Native::Intl(Rc::new(super::intl::IntlMethod::SupportedLocalesOf(
+            "DisplayNames",
+        ))),
         "supportedLocalesOf",
         1,
     );

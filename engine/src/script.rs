@@ -16,6 +16,7 @@ mod bridge;
 mod broadcast;
 mod caches;
 mod canvas;
+mod casing;
 mod clipboard;
 mod close_watchers;
 mod collections;
@@ -86,6 +87,7 @@ pub(crate) use jsstr::JsStr;
 mod gamepad;
 mod lexer;
 mod locale;
+mod locale_aliases;
 mod locale_data;
 #[cfg(feature = "media")]
 mod media;

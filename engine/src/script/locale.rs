@@ -2,6 +2,7 @@
 // locale_data.rs, and Intl.supportedValuesOf answering what ceri's Intl formats
 
 use super::intl::{UNITS, default_numbering, numbering_systems, supported_zones};
+use super::locale_aliases::*;
 use super::locale_data::*;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::operations::{is_primitive, plain_object};
@@ -30,7 +31,7 @@ pub(super) enum LocaleMember {
 // other extensions and private use kept as written
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LocaleTag {
-    language: String,
+    pub(super) language: String,
     script: Option<String>,
     region: Option<String>,
     variants: Vec<String>,
@@ -104,6 +105,56 @@ fn title(text: &str) -> String {
     lower
 }
 
+fn alias(table: &[(&str, &'static str)], code: &str) -> Option<&'static str> {
+    let found = table.binary_search_by(|(held, _)| (*held).cmp(code)).ok()?;
+    Some(table[found].1)
+}
+
+// a keyword whose value is true says so by being there
+fn replaced_value(key: &str, value: &str) -> Option<&'static str> {
+    match (key, value) {
+        (_, "true") | ("kb" | "kc" | "kh" | "kk" | "kn", "yes") => Some(""),
+        ("ca", "islamicc") => Some("islamic-civil"),
+        ("ca", "ethiopic-amete-alem") => Some("ethioaa"),
+        ("ks", "primary") => Some("level1"),
+        ("ks", "tertiary") => Some("level3"),
+        ("ms", "imperial") => Some("uksystem"),
+        _ => None,
+    }
+}
+
+// the t extension: the tag a text was transformed from, then fields such as m0-ungegn
+fn transform(body: &[String]) -> Option<String> {
+    let is_key = |part: &String| matches!(part.as_bytes(), [first, second] if first.is_ascii_alphabetic() && second.is_ascii_digit());
+    let source = body.iter().position(is_key).unwrap_or(body.len());
+    let (source, rest) = body.split_at(source);
+    let mut parts = Vec::new();
+    if !source.is_empty() {
+        let source = LocaleTag::parse(&source.join("-"))?;
+        parts.push(source.base_name().to_ascii_lowercase());
+    }
+    let mut fields: Vec<(&str, Vec<&str>)> = Vec::new();
+    for part in rest {
+        match fields.last_mut() {
+            Some((_, value)) if !is_key(part) => value.push(part),
+            _ => fields.push((part, Vec::new())),
+        }
+    }
+    fields.sort_by_key(|(key, _)| *key);
+    for (key, value) in fields {
+        let value = value.join("-");
+        if !is_type(&value) {
+            return None;
+        }
+        let value = match (key, value.as_str()) {
+            ("m0", "names") => "prprname",
+            (_, value) => value,
+        };
+        parts.push(format!("{key}-{value}"));
+    }
+    Some(parts.join("-"))
+}
+
 impl LocaleTag {
     pub(super) fn parse(tag: &str) -> Option<LocaleTag> {
         let lower = tag.to_ascii_lowercase();
@@ -131,7 +182,6 @@ impl LocaleTag {
             }
             locale.variants.push(part.to_string());
         }
-        locale.variants.sort();
         let mut seen = Vec::new();
         while let Some(singleton) = parts.next() {
             if singleton.len() != 1 {
@@ -182,19 +232,98 @@ impl LocaleTag {
                         locale.keywords.push((key, value.join("-")));
                     }
                 }
+            } else if singleton == 't' {
+                locale.others.push((singleton, transform(&body)?));
             } else {
                 locale.others.push((singleton, body.join("-")));
             }
         }
-        // a keyword whose value is true says so by being there
-        for (_, value) in &mut locale.keywords {
-            if value == "true" {
-                value.clear();
+        locale.attributes.sort();
+        locale.attributes.dedup();
+        for (key, value) in &mut locale.keywords {
+            if let Some(now) = replaced_value(key, value) {
+                *value = now.to_string();
             }
         }
         locale.keywords.sort();
         locale.others.sort();
+        locale.replace_aliases();
         Some(locale)
+    }
+
+    // the codes CLDR uses now for the ones it has retired
+    pub(super) fn replace_aliases(&mut self) {
+        if let Some(region) = self.region.take() {
+            self.region = Some(match alias(REGION_ALIASES, &region) {
+                Some(now) if now.contains(' ') => {
+                    let mut likely = self.clone();
+                    likely.replace_language();
+                    likely
+                        .maximized()
+                        .region
+                        .filter(|region| now.split(' ').any(|held| held == region))
+                        .or_else(|| now.split(' ').next().map(str::to_string))
+                        .unwrap_or(region)
+                }
+                Some(now) => now.to_string(),
+                None => region,
+            });
+        }
+        if self.language == "sgn"
+            && let Some(language) = self
+                .region
+                .as_deref()
+                .and_then(|region| alias(SIGN_LANGUAGES, region))
+        {
+            self.language = language.to_string();
+            self.region = None;
+        }
+        self.replace_language();
+        for variant in &mut self.variants {
+            match variant.as_str() {
+                "heploc" => *variant = "alalc97".to_string(),
+                "polytoni" => *variant = "polyton".to_string(),
+                _ => {}
+            }
+        }
+        if self.variants.iter().any(|variant| variant == "alalc97") {
+            self.variants.retain(|variant| variant != "hepburn");
+        }
+        self.variants.sort();
+        self.variants.dedup();
+    }
+
+    fn replace_language(&mut self) {
+        let language = &mut self.language;
+        self.variants.retain(|variant| {
+            let now = match (language.as_str(), variant.as_str()) {
+                ("aa", "saaho") => "ssy",
+                ("art", "lojban") => "jbo",
+                ("cel", "gaulish") => "xtg",
+                ("hy", "arevmda") => "hyw",
+                ("no", "bokmal") => "nb",
+                ("no", "nynorsk") => "nn",
+                ("zh", "guoyu") => "zh",
+                ("zh", "hakka") => "hak",
+                ("zh", "xiang") => "hsn",
+                (_, "arevela" | "arevmda") => return false,
+                _ => return true,
+            };
+            *language = now.to_string();
+            false
+        });
+        let Some(now) = alias(LANGUAGE_ALIASES, language) else {
+            return;
+        };
+        let mut parts = now.split('-');
+        *language = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            if is_script(part) {
+                self.script.get_or_insert_with(|| part.to_string());
+            } else {
+                self.region.get_or_insert_with(|| part.to_string());
+            }
+        }
     }
 
     pub(super) fn base_name(&self) -> String {
@@ -219,11 +348,7 @@ impl LocaleTag {
     }
 
     fn set_keyword(&mut self, key: &str, value: String) {
-        let value = if value == "true" {
-            String::new()
-        } else {
-            value
-        };
+        let value = replaced_value(key, &value).map_or(value, str::to_string);
         self.keywords.retain(|(held, _)| held != key);
         self.keywords.push((key.to_string(), value));
         self.keywords.sort();
@@ -413,7 +538,7 @@ pub(super) fn create(
 }
 
 impl ScriptRuntime {
-    fn locale_tag(value: &Value) -> Option<Rc<LocaleTag>> {
+    pub(super) fn locale_tag(value: &Value) -> Option<Rc<LocaleTag>> {
         match value {
             Value::Object(object) => match &object.borrow().class {
                 ObjectClass::Locale(tag) => Some(tag.clone()),
@@ -477,6 +602,7 @@ impl ScriptRuntime {
             }
             tag.region = Some(region.to_ascii_uppercase());
         }
+        tag.replace_aliases();
         for (option, key) in KEYWORDS {
             let value = if option == "numeric" {
                 if is_primitive(&options) {
@@ -671,6 +797,88 @@ mod tests {
         assert_eq!(tag("en-Latn-US").minimized().tag(), "en");
         assert_eq!(tag("zh-Hant-TW").minimized().tag(), "zh-TW");
         assert_eq!(tag("en-GB").minimized().tag(), "en-GB");
+    }
+
+    // expected values are those of ICU 78
+    #[test]
+    fn requested_locales_are_canonical_and_choose_the_case_rules() {
+        let document = Document::parse_markup("<p>x</p>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        for (source, expected) in [
+            (
+                "Intl.getCanonicalLocales(['iw', 'EN-us', 'he', 'sh', 'en-840', 'zh-hakka-hepburn', 'sgn-US']).join()",
+                "he,en-US,sr-Latn,hak-hepburn,ase",
+            ),
+            (
+                "Intl.getCanonicalLocales(['az-Cyrl-SU', 'en-u-attr-aaa-attr', 'en-t-iw', 'en-u-kn-yes']).join()",
+                "az-Cyrl-AZ,en-u-aaa-attr,en-t-he,en-u-kn",
+            ),
+            (
+                "Intl.getCanonicalLocales({length: 2, 1: new Intl.Locale('DE')}).join()",
+                "de",
+            ),
+            ("Intl.getCanonicalLocales(5).length", "0"),
+            (
+                "new Intl.Locale('en', {language: 'iw', region: 'UK'}).toString()",
+                "he-GB",
+            ),
+            (
+                "Intl.NumberFormat.supportedLocalesOf(['EN-us', 'xx', 'iw', 'tlh', 'de-u-co-phonebk']).join()",
+                "en-US,he,de-u-co-phonebk",
+            ),
+            (
+                "new Intl.NumberFormat(['xx', 'de']).resolvedOptions().locale",
+                "de",
+            ),
+            (
+                "'I\\u0323\\u0307 \u{130}I'.toLocaleLowerCase('tr')",
+                "i\u{323} i\u{131}",
+            ),
+            ("'i\u{131}'.toLocaleUpperCase(['tr', 'en'])", "\u{130}I"),
+            ("'i\u{131}'.toLocaleUpperCase(['de', 'tr'])", "II"),
+            (
+                "'I\\u0300\u{cd}'.toLocaleLowerCase('lt')",
+                "i\u{307}\u{300}i\u{307}\u{301}",
+            ),
+            ("'i\\u0307\\u0307'.toLocaleUpperCase('lt')", "I\u{307}"),
+            (
+                "'\u{3ac}\u{3c5}\u{3bb}\u{3bf}\u{3c2} \u{3ae} \u{3b8}\u{3ae} \u{1fb3}'.toLocaleUpperCase('el')",
+                "\u{391}\u{3ab}\u{39b}\u{39f}\u{3a3} \u{389} \u{398}\u{397} \u{391}\u{399}",
+            ),
+        ] {
+            assert_eq!(
+                runtime.evaluate_script(source).unwrap(),
+                expected,
+                "{source}"
+            );
+        }
+        for (source, expected) in [
+            (
+                "Intl.getCanonicalLocales(null)",
+                "TypeError: Cannot convert undefined or null to object",
+            ),
+            (
+                "Intl.getCanonicalLocales([5])",
+                "TypeError: Language ID should be string or object.",
+            ),
+            (
+                "Intl.Collator.supportedLocalesOf('en', {localeMatcher: 'x'})",
+                "RangeError: Value x out of range for Intl.Collator.supportedLocalesOf options property localeMatcher",
+            ),
+            (
+                "'i'.toLocaleUpperCase('x_y')",
+                "RangeError: Incorrect locale information provided",
+            ),
+        ] {
+            let source = format!(
+                "(() => {{ try {{ {source} }} catch (error) {{ return String(error) }} }})()"
+            );
+            assert_eq!(
+                runtime.evaluate_script(&source).unwrap(),
+                expected,
+                "{source}"
+            );
+        }
     }
 
     #[test]

@@ -18,6 +18,10 @@ type Sections = Vec<(Vec<&'static str>, Rows)>;
 // a language with its two packed streams, the formats and the names
 type Packed = (&'static str, [&'static [u8]; 2]);
 
+pub(super) fn speaks(language: &str) -> bool {
+    INDEX.iter().any(|(known, _)| *known == language)
+}
+
 static INDEX: LazyLock<Vec<Packed>> = LazyLock::new(|| {
     let end = TABLE.iter().position(|&byte| byte == b'\n').unwrap_or(0);
     let streams = &TABLE[end + 1..];

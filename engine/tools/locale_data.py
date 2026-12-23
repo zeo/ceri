@@ -196,7 +196,9 @@ def main(output):
             lines.append(f'    ("{region}", "{" ".join(listed)}"),')
     error = ctypes.c_int(0)
     # common and not deprecated
-    currencies = sorted(enumeration(icu.ucurr_openISOCurrencies(1 | 8, ctypes.byref(error))))
+    currencies = set(enumeration(icu.ucurr_openISOCurrencies(1 | 8, ctypes.byref(error))))
+    # CLDR 48 has these where the icu of windows is behind
+    currencies = sorted(currencies - {"VEF"} | {"SVC", "XCG", "XDR", "XSU", "ZWG", "ZWL"})
     lines += ["];", "", "// the ISO 4217 currencies in common use",
               f'pub(super) const CURRENCIES: &str = "{" ".join(currencies)}";', ""]
     with open(output, "w", encoding="utf-8", newline="\n") as file:

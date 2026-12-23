@@ -313,7 +313,58 @@ struct Written {
     zero: bool,
 }
 
-fn written(options: &NumberOptions, texts: &NumberTexts, scaled: f64) -> Written {
+// a number to format, its value for the sign and the digits it is written from
+#[derive(Clone)]
+pub(in crate::script) struct Amount {
+    pub(super) value: f64,
+    digits: Vec<u8>,
+    exponent: i32,
+}
+
+impl From<f64> for Amount {
+    fn from(value: f64) -> Self {
+        let (digits, exponent) = if value.is_finite() && value != 0.0 {
+            shortest_digits(value.abs())
+        } else {
+            (vec![0], 0)
+        };
+        Self {
+            value,
+            digits,
+            exponent,
+        }
+    }
+}
+
+impl Amount {
+    // a decimal number as text, which may hold more digits than a double or be past its range
+    pub(super) fn exact(text: &str) -> Self {
+        let (mantissa, power) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+        let unsigned = mantissa.trim_start_matches(['+', '-']);
+        let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let all = integer.bytes().chain(fraction.bytes());
+        let zeros = all.clone().take_while(|&digit| digit == b'0').count();
+        let digits: Vec<u8> = all.skip(zeros).map(|digit| digit - b'0').collect();
+        if digits.is_empty() {
+            return Self::from(if text.starts_with('-') { -0.0 } else { 0.0 });
+        }
+        let power: i32 = power.parse().unwrap_or(0);
+        Self {
+            value: if text.starts_with('-') { -1.0 } else { 1.0 },
+            exponent: integer.len() as i32 - 1 - zeros as i32 + power,
+            digits,
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.value.to_bits() == other.value.to_bits()
+            && self.exponent == other.exponent
+            && self.digits == other.digits
+    }
+}
+
+fn written(options: &NumberOptions, texts: &NumberTexts, amount: &Amount) -> Written {
+    let scaled = amount.value;
     if !scaled.is_finite() {
         let (kind, symbol) = if scaled.is_nan() {
             ("nan", NAN)
@@ -327,13 +378,9 @@ fn written(options: &NumberOptions, texts: &NumberTexts, scaled: f64) -> Written
             zero: scaled.is_nan(),
         };
     }
-    let (digits, exponent) = if scaled == 0.0 {
-        (vec![0], 0)
-    } else {
-        shortest_digits(scaled.abs())
-    };
+    let (digits, exponent) = (&amount.digits, amount.exponent);
     let below_zero = scaled.is_sign_negative();
-    let (mut integer, mut fraction) = rounded(options, &digits, exponent, below_zero);
+    let (mut integer, mut fraction) = rounded(options, digits, exponent, below_zero);
     let mut exponent_shown = None;
     let mut moved = 0;
     if let Some(step) = options.exponent_step {
@@ -342,11 +389,11 @@ fn written(options: &NumberOptions, texts: &NumberTexts, scaled: f64) -> Written
         } else {
             exponent - exponent.rem_euclid(step)
         };
-        (integer, fraction) = rounded(options, &digits, exponent - power, below_zero);
+        (integer, fraction) = rounded(options, digits, exponent - power, below_zero);
         // a carry such as 9.9999 to 10 moves the exponent on
         if scaled != 0.0 && integer.len() as i32 > exponent - power + 1 {
             power = exponent + 1 - (exponent + 1).rem_euclid(step);
-            (integer, fraction) = rounded(options, &digits, exponent - power, below_zero);
+            (integer, fraction) = rounded(options, digits, exponent - power, below_zero);
         }
         exponent_shown = Some(power);
         moved = power;
@@ -363,7 +410,7 @@ fn written(options: &NumberOptions, texts: &NumberTexts, scaled: f64) -> Written
             let width = row.first().and_then(|width| width.parse::<i32>().ok());
             let width = width.filter(|width| *width > 0);
             let shift = width.map_or(0, |width| magnitude.min(14) + 1 - width);
-            (integer, fraction) = rounded(options, &digits, exponent - shift, below_zero);
+            (integer, fraction) = rounded(options, digits, exponent - shift, below_zero);
             // rounding can carry into the next size up, 999,999 becoming 1M and not 1000K
             let rounded_magnitude = integer.len() as i32 - 1 + shift;
             if !carried && integer != "0" && rounded_magnitude > magnitude {
@@ -473,25 +520,32 @@ impl Pieces {
     }
 }
 
-pub(super) fn format_number_parts(options: &NumberOptions, value: f64) -> Parts {
-    number_pieces(options, value, value, value, false).joined()
+pub(super) fn format_number_parts(options: &NumberOptions, value: impl Into<Amount>) -> Parts {
+    let value = value.into();
+    number_pieces(options, &value, &value, &value, false).joined()
 }
 
 // a number whose name takes the plural of the range it is an end of, and with the sign for about
 // when both ends are written the same
-fn number_pieces(options: &NumberOptions, value: f64, start: f64, end: f64, about: bool) -> Pieces {
+fn number_pieces(
+    options: &NumberOptions,
+    value: &Amount,
+    start: &Amount,
+    end: &Amount,
+    about: bool,
+) -> Pieces {
     let texts = NumberTexts::new(&options.locale, options.numbering);
-    let scaled = if matches!(options.style, NumberStyle::Percent) {
-        value * 100.0
-    } else {
-        value
-    };
+    let mut amount = value.clone();
+    if matches!(options.style, NumberStyle::Percent) && value.value != 0.0 {
+        amount.exponent += 2;
+    }
+    let scaled = value.value;
     let Written {
         parts: number,
         compact,
         operands,
         zero,
-    } = written(options, &texts, scaled);
+    } = written(options, &texts, &amount);
     let negative = scaled.is_sign_negative() && !scaled.is_nan();
     let sign = match options.sign {
         "never" => None,
@@ -599,7 +653,7 @@ fn number_pieces(options: &NumberOptions, value: f64, start: f64, end: f64, abou
         }
     }
     let count = || {
-        if start.to_bits() == end.to_bits() {
+        if start.same(end) {
             return plural_index(&texts, &operands);
         }
         let [start, end] =
@@ -656,7 +710,7 @@ fn plural_index(texts: &NumberTexts, operands: &Option<Operands>) -> usize {
 // the plural a number takes as it is written
 pub(super) fn plural_category(options: &NumberOptions, ordinal: bool, value: f64) -> &'static str {
     let texts = NumberTexts::new(&options.locale, options.numbering);
-    let count = written(options, &texts, value)
+    let count = written(options, &texts, &value.into())
         .operands
         .map_or(COUNTS.len() - 1, |operands| {
             texts.texts.count(ordinal, &operands)
@@ -673,7 +727,7 @@ pub(super) fn plural_range(
 ) -> &'static str {
     let texts = NumberTexts::new(&options.locale, options.numbering);
     let [start, end] = [start, end].map(|value| {
-        let operands = written(options, &texts, value).operands;
+        let operands = written(options, &texts, &value.into()).operands;
         operands.map_or(COUNTS.len() - 1, |operands| {
             texts.texts.count(ordinal, &operands)
         })
@@ -708,8 +762,8 @@ fn unit_pattern(texts: &Texts, unit: &str, display: &str, count: usize) -> Strin
 // about the separator when some of it repeats
 pub(super) fn format_number_range_parts(
     options: &NumberOptions,
-    start: f64,
-    end: f64,
+    start: &Amount,
+    end: &Amount,
 ) -> Vec<(&'static str, String, &'static str)> {
     let texts = NumberTexts::new(&options.locale, options.numbering);
     let [first, last] = [start, end].map(|value| number_pieces(options, value, start, end, false));

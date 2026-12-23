@@ -114,7 +114,9 @@ pub(super) fn create(
         &segmenter,
     );
     let supported = build.function(
-        Native::Intl(Rc::new(super::intl::IntlMethod::SupportedLocalesOf)),
+        Native::Intl(Rc::new(super::intl::IntlMethod::SupportedLocalesOf(
+            "Segmenter",
+        ))),
         "supportedLocalesOf",
         1,
     );
