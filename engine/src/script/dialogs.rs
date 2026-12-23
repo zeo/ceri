@@ -586,12 +586,18 @@ impl ScriptRuntime {
         let closing = self.popovers[floor..]
             .iter()
             .copied()
-            .find(|&open| self.light_dismissable(open));
+            .find(|&open| self.light_dismissable(open) && self.share_document(open, target));
         if let Some(lowest) = closing {
             self.hide_popover(lowest, None)?;
             self.drain_microtasks()?;
         }
         Ok(())
+    }
+
+    // a press in an iframe is outside nothing in the page around it
+    fn share_document(&self, a: NodeId, b: NodeId) -> bool {
+        let document = self.document.borrow();
+        document.shadow_including_root(a) == document.shadow_including_root(b)
     }
 
     // a press and a release outside the newest dialog ask one with closedby=any to close
@@ -623,6 +629,7 @@ impl ScriptRuntime {
         }
         if let Some(dialog) = self.topmost_dialog()
             && holder != Some(dialog)
+            && self.share_document(dialog, target)
             && self.closed_by(dialog) == "any"
         {
             self.request_close(Closable::Element(dialog), None, None, false)?;

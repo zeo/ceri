@@ -1551,6 +1551,25 @@ pub(crate) struct PrintInputs {
     pub(crate) sheet_texts: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+struct FramePress {
+    owner: NodeId,
+    released: bool,
+}
+
+// the node of an iframe's document under a point, and the point in that document
+struct FrameHit {
+    owner: NodeId,
+    node: NodeId,
+    point: (f32, f32),
+    cursor: crate::css::Cursor,
+}
+
+fn place_pointer(page: &mut Page, inner: Option<&FrameHit>, x: f32, y: f32) {
+    let (frame, point) = inner.map_or((None, (x, y)), |inner| (Some(inner.owner), inner.point));
+    page.runtime.place_pointer(frame, point, (x, y));
+}
+
 pub struct Browser {
     resources: ResourceBundle,
     resource_provider: Option<Rc<dyn ResourceProvider>>,
@@ -1600,6 +1619,10 @@ pub struct Browser {
     web_local_storages: RefCell<BTreeMap<String, StorageHandle>>,
     web_session_storages: RefCell<BTreeMap<String, StorageHandle>>,
     hovered_node: Option<NodeId>,
+    // the iframe under the pointer and the node of its document there
+    hovered_in_frame: Option<(NodeId, NodeId)>,
+    // the iframe a button went down in, which hears the pointer until the click after the release
+    frame_press: Option<FramePress>,
     #[cfg(feature = "media")]
     media_press: Option<crate::media_controls::Press>,
     // where the pointer last pressed, which is what the scrolling keys scroll
@@ -1972,6 +1995,8 @@ impl Browser {
             web_local_storages: RefCell::new(BTreeMap::new()),
             web_session_storages: RefCell::new(BTreeMap::new()),
             hovered_node: None,
+            hovered_in_frame: None,
+            frame_press: None,
             #[cfg(feature = "media")]
             media_press: None,
             pressed_at: None,
@@ -2820,6 +2845,8 @@ impl Browser {
             detail: format!("the site answered HTTP {served} with a page of its own"),
         });
         self.hovered_node = None;
+        self.hovered_in_frame = None;
+        self.frame_press = None;
         #[cfg(feature = "media")]
         {
             self.media_press = None;
@@ -3237,16 +3264,19 @@ impl Browser {
                 return Ok(true);
             }
         }
+        let inner = self.frame_hit(viewport, hit, x, y)?;
+        self.frame_press = None;
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        let hit = inner.as_ref().map(|inner| inner.node).or(hit);
         let Some(node) = page.runtime.click_target(hit) else {
             return Ok(false);
         };
-        page.runtime.set_pointer_position(x, y);
+        place_pointer(page, inner.as_ref(), x, y);
         page.runtime.set_click_detail(count);
         let clicked = self.activate_node(node);
         let double = match self.page.as_mut() {
             Some(page)
-                if count == 2 && clicked.is_ok() && page.document.borrow().is_connected(node) =>
+                if count == 2 && clicked.is_ok() && page.runtime.connected_to_document(node) =>
             {
                 page.runtime
                     .dispatch_node_event(node, "dblclick")
@@ -3273,9 +3303,11 @@ impl Browser {
         let delta_x = if delta_x.is_finite() { delta_x } else { 0.0 };
         let delta_y = if delta_y.is_finite() { delta_y } else { 0.0 };
         let hit = self.input_hit(viewport, x, y)?;
+        let inner = self.frame_hit(viewport, hit, x, y)?;
         let (handled, prevented) = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-            page.runtime.set_pointer_position(x, y);
+            place_pointer(page, inner.as_ref(), x, y);
+            let hit = inner.map(|inner| inner.node).or(hit);
             let target = hit.or_else(|| page.document.borrow().document_element());
             let Some(node) = target else {
                 return Ok((false, false));
@@ -3312,6 +3344,22 @@ impl Browser {
         delta_y: f32,
     ) -> Result<Option<(NodeId, f32, f32)>, NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
+        let hit = self.input_hit(viewport, x, y)?;
+        if let Some(inner) = self.frame_hit(viewport, hit, x, y)?
+            && let Some(page) = &mut self.page
+            && let Some(Some(target)) =
+                page.runtime
+                    .read_frame_layout(inner.owner, |layout, _, nodes| {
+                        let (target, (delta_x, delta_y)) = layout.scroll_target(
+                            inner.point.0,
+                            inner.point.1,
+                            (delta_x, delta_y),
+                        )?;
+                        Some((nodes.original(target.node)?, delta_x, delta_y))
+                    })
+        {
+            return Ok(Some(target));
+        }
         Ok(self
             .layout(viewport)?
             .scroll_target(x, y, (delta_x, delta_y))
@@ -3325,7 +3373,16 @@ impl Browser {
         delta_x: f32,
         delta_y: f32,
     ) -> Result<bool, NavigationError> {
-        let Some((target, _)) = self.layout(viewport)?.scroll_box(node) else {
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        let target = match page.runtime.frame_of_node(node) {
+            Some(owner) => (page.runtime)
+                .read_frame_layout(owner, |layout, _, nodes| {
+                    layout.scroll_box(nodes.copy(node)?)
+                })
+                .flatten(),
+            None => self.layout(viewport)?.scroll_box(node),
+        };
+        let Some((target, _)) = target else {
             return Ok(false);
         };
         let delta_x = if delta_x.is_finite() { delta_x } else { 0.0 };
@@ -3339,10 +3396,10 @@ impl Browser {
         }
         let changed = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-            let changed = page.runtime.set_scroll_offset(target.node, offset);
+            let changed = page.runtime.set_scroll_offset(node, offset);
             if changed {
                 page.runtime
-                    .dispatch_scroll(target.node)
+                    .dispatch_scroll(node)
                     .map_err(|error| NavigationError::Script(error.to_string()))?;
             }
             changed
@@ -4158,7 +4215,31 @@ impl Browser {
         let (x, y) = self.unzoom_point(x, y);
         let layout = self.layout(viewport)?;
         let node = self.input_hit(viewport, x, y)?;
-        let moved_cursor = (event == "pointermove").then(|| layout.cursor_at(x, y));
+        let ended = self.frame_press.is_some_and(|press| press.released);
+        if event == "pointerdown" && self.frame_press.is_none_or(|press| press.released)
+            || event == "pointermove" && ended
+        {
+            self.frame_press = None;
+        }
+        let inner = self.frame_hit(viewport, node, x, y)?;
+        match event {
+            "pointerdown" => {
+                self.frame_press = inner.as_ref().map(|inner| FramePress {
+                    owner: inner.owner,
+                    released: false,
+                });
+            }
+            "pointerup" => {
+                if let Some(press) = &mut self.frame_press {
+                    press.released = true;
+                }
+            }
+            _ => {}
+        }
+        let moved_cursor = (event == "pointermove").then(|| match &inner {
+            Some(inner) => inner.cursor,
+            None => layout.cursor_at(x, y),
+        });
         let thumb_changed = event == "pointermove" && {
             let thumb = layout
                 .thumb_drag_at(x, y)
@@ -4168,12 +4249,12 @@ impl Browser {
         };
         let on_grip = event == "pointerdown" && layout.resize_grip_at(x, y).is_some();
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        page.runtime.set_pointer_position(x, y);
+        place_pointer(page, inner.as_ref(), x, y);
         page.runtime.set_press_on_grip(on_grip);
-        let hit = node;
+        let hit = inner.as_ref().map(|inner| inner.node).or(node);
         let node = page
             .runtime
-            .pointer_event_target(node, event)
+            .pointer_event_target(hit, event)
             .map_err(script_error)?;
         // a press that reaches no element is dropped, so the profile says why, for a lost click
         if event == "pointerdown" {
@@ -4184,19 +4265,16 @@ impl Browser {
                 _ => "input: press reached an element",
             });
         }
-        let hover_changed = if event == "pointermove" && self.hovered_node != node {
-            let previous = std::mem::replace(&mut self.hovered_node, node);
-            page.runtime
-                .dispatch_hover_change(previous, node)
-                .map_err(|error| NavigationError::Script(error.to_string()))?;
-            true
-        } else {
-            thumb_changed
-        };
+        let owner = inner.as_ref().map(|inner| inner.owner);
+        let hover_changed =
+            event == "pointermove" && self.hover(&layout, owner, node, (x, y))? || thumb_changed;
         if let Some(cursor) = moved_cursor {
             // hover rules can change the cursor, so a hover change reads it from the new styles
             self.cursor = if hover_changed {
-                self.layout(viewport)?.cursor_at(x, y)
+                match self.frame_hit(viewport, owner, x, y)? {
+                    Some(inner) => inner.cursor,
+                    None => self.layout(viewport)?.cursor_at(x, y),
+                }
             } else {
                 cursor
             };
@@ -4720,6 +4798,85 @@ impl Browser {
     }
 
     // the node a pointer at the point lands on, looking through inert content
+    // moves the hover to a node of the page, or of the document an iframe shows
+    fn hover(
+        &mut self,
+        layout: &LayoutDocument,
+        owner: Option<NodeId>,
+        node: Option<NodeId>,
+        point: (f32, f32),
+    ) -> Result<bool, NavigationError> {
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        let mut change = |owner: Option<NodeId>, previous, next| {
+            let inside = owner.and_then(|owner| layout.frame_point(owner, point.0, point.1));
+            let at = inside.map_or(point, |(x, y, _)| (x, y));
+            page.runtime
+                .dispatch_hover_change_at(owner, at, previous, next)
+                .map_err(script_error)
+        };
+        let inner = owner.zip(node);
+        let left = std::mem::replace(&mut self.hovered_in_frame, inner);
+        let outer = owner.or(node);
+        let previous = std::mem::replace(&mut self.hovered_node, outer);
+        let stays = left.map(|(owner, _)| owner) == owner;
+        if let Some((frame, node)) = left
+            && !stays
+        {
+            change(Some(frame), Some(node), None)?;
+        }
+        if previous != outer {
+            change(None, previous, outer)?;
+        }
+        if owner.is_some() && inner != left {
+            let previous = left.filter(|_| stays).map(|(_, node)| node);
+            change(owner, previous, node)?;
+        }
+        Ok(previous != outer || inner != left)
+    }
+
+    // where a point of the page falls in the iframe that was hit, holds the pointer or was
+    // pressed, when its document takes input
+    fn frame_hit(
+        &mut self,
+        viewport: Size,
+        hit: Option<NodeId>,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<FrameHit>, NavigationError> {
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
+        let holder = match page.runtime.pointer_captor() {
+            Some(captor) => Some(page.runtime.frame_of_node(captor)),
+            None => self.frame_press.map(|press| Some(press.owner)),
+        };
+        let Some(owner) = holder.unwrap_or(hit) else {
+            return Ok(None);
+        };
+        if page.runtime.frame_paint_root(owner).is_none() {
+            return Ok(None);
+        }
+        let Some((x, y, inside)) = self.layout(viewport)?.frame_point(owner, x, y) else {
+            return Ok(None);
+        };
+        if !inside && holder.is_none() {
+            return Ok(None);
+        }
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        let hit = page
+            .runtime
+            .read_frame_layout(owner, |layout, document, nodes| {
+                let node = layout
+                    .hit_test_where(x, y, |node| crate::layout::is_inert(document, node))
+                    .or_else(|| document.document_element())?;
+                Some(FrameHit {
+                    owner,
+                    node: nodes.original(node)?,
+                    point: (x, y),
+                    cursor: layout.cursor_at(x, y),
+                })
+            });
+        Ok(hit.flatten())
+    }
+
     fn input_hit(&self, viewport: Size, x: f32, y: f32) -> Result<Option<NodeId>, NavigationError> {
         let layout = self.layout(viewport)?;
         Ok(match &self.page {
@@ -18131,6 +18288,157 @@ b</code></pre>
         assert_eq!(logs(&browser), ["k 1"]);
         let canvas = browser.paint(size).expect("the page paints");
         assert_eq!(pixel_at(&canvas, 10, 30), [255; 4]);
+    }
+
+    #[test]
+    fn an_iframe_hears_the_pointer_in_its_own_document_and_scrolls_under_the_wheel() {
+        let page = r#"<style>html{height:300px}body{margin:0}</style><input id=o style="position:absolute;left:0;top:0;width:80px;height:20px;box-sizing:border-box"><iframe id=f style="position:absolute;left:100px;top:50px;width:200px;height:200px;border:0" srcdoc="<style>body{margin:0;height:600px}div{position:absolute;left:10px;top:10px;width:80px;height:30px;border:2px solid;cursor:pointer}div:hover{background:rgb(0,200,0)}</style><div id=i></div><a id=a href='&num;x' style='position:absolute;left:100px;top:60px'>link</a>"></iframe>"#;
+        let mut browser = Browser::new(bundle(page));
+        let size = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        browser.set_viewport(size, 1.0);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(10).unwrap();
+        browser
+            .evaluate_script(
+                r#"
+                var log = [];
+                var name = node => node ? node.id || node.nodeName || 'window' : null;
+                for (const [side, target] of [['P', window], ['F', f.contentWindow]])
+                    for (const type of ['mouseover', 'mouseout', 'mousemove', 'mousedown', 'mouseup', 'click', 'dblclick', 'wheel'])
+                        target.addEventListener(type, e => log.push(`${side} ${type} ${name(e.target)} ${name(e.relatedTarget)} ${e.clientX},${e.clientY} ${e.pageY} ${e.offsetX},${e.offsetY} ${e.movementX},${e.movementY}`));
+                for (const [side, target] of [['P', window], ['F', f.contentWindow]])
+                    target.addEventListener('scroll', e => log.push(`${side} scroll ${name(e.target)} ${target.scrollY}`));
+                var take = () => { console.log(log.join('|')); log = []; };
+                "#,
+            )
+            .unwrap();
+        let heard = |browser: &mut Browser, x: f32, y: f32, event: &str| {
+            match event {
+                "click" => browser.click_at_with_count(size, x, y, 2).unwrap(),
+                "wheel" => {
+                    browser.wheel_at(size, x, y, 0.0, 50.0).unwrap();
+                    browser.scroll_at(size, x, y, 0.0, 50.0).unwrap()
+                }
+                _ => browser.dispatch_at(size, x, y, event).unwrap(),
+            };
+            browser.advance_time(20).unwrap();
+            browser.evaluate_script("take()").unwrap();
+            logs(browser).last().cloned().unwrap()
+        };
+        heard(&mut browser, 10.0, 10.0, "pointermove");
+        assert_eq!(
+            heard(&mut browser, 120.0, 70.0, "pointermove"),
+            "P mouseout o f 120,70 70 118,68 0,0|P mouseover f o 120,70 70 20,20 0,0|\
+             F mouseover i null 20,20 20 8,8 0,0|F mousemove i null 20,20 20 8,8 0,0"
+        );
+        assert_eq!(browser.cursor, crate::css::Cursor::Pointer);
+        let green = pixel_at(&browser.paint(size).unwrap(), 130, 75);
+        assert_eq!(green, [0, 200, 0, 255]);
+        assert_eq!(
+            heard(&mut browser, 125.0, 72.0, "pointermove"),
+            "F mousemove i null 25,22 22 13,10 5,2"
+        );
+        assert_eq!(
+            heard(&mut browser, 125.0, 72.0, "wheel"),
+            "F wheel i null 25,22 22 13,10 0,0|F scroll #document 50"
+        );
+        assert_eq!(
+            heard(&mut browser, 125.0, 72.0, "pointerdown"),
+            "F mousedown BODY null 25,22 72 25,72 0,0"
+        );
+        // the frame a button went down in keeps the pointer until the click
+        assert_eq!(
+            heard(&mut browser, 20.0, 30.0, "pointerup"),
+            "F mouseup HTML null -80,-20 30 -80,30 0,0"
+        );
+        assert_eq!(
+            heard(&mut browser, 20.0, 30.0, "click"),
+            "F click HTML null -80,-20 30 -80,30 0,0|F dblclick HTML null -80,-20 30 -80,30 0,0"
+        );
+        let left = heard(&mut browser, 20.0, 30.0, "pointermove");
+        assert!(left.starts_with("F mouseout i null -80,-20"), "{left}");
+        assert!(left.contains("P mouseout f HTML 20,30"), "{left}");
+        assert!(
+            left.ends_with("P mousemove HTML null 20,30 30 20,30 10,20"),
+            "{left}"
+        );
+        let clear = pixel_at(&browser.paint(size).unwrap(), 130, 75);
+        assert_ne!(clear, green);
+    }
+
+    #[test]
+    fn a_link_in_a_frame_scrolls_that_frame_to_its_target() {
+        let frame = "<style>body{margin:0;height:900px}</style><a href='#x' style='position:absolute;left:0;top:200px'>link</a><p id=x style='position:absolute;top:300px;margin:0'>x</p><p id=y style='position:absolute;top:200px;margin:0'></p>";
+        let page = "<style>body{margin:0}</style><iframe id=f src=/f#y style='position:absolute;left:0;top:20px;width:200px;height:100px;border:0'></iframe>";
+        let mut browser = Browser::with_resource_provider(
+            ResourceBundle::default(),
+            Rc::new(FramedSite(vec![("/", "", "", page), ("/f", "", "", frame)])),
+        )
+        .with_web_mode(true);
+        let size = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        browser.set_viewport(size, 1.0);
+        browser.navigate("https://media.example/").unwrap();
+        for _ in 0..8 {
+            browser.advance_time(10).unwrap();
+        }
+        let at = |browser: &mut Browser| {
+            browser
+                .evaluate_script("console.log(f.contentWindow.scrollY, f.contentWindow.location.hash, location.hash === '')")
+                .unwrap();
+            logs(browser).last().cloned().unwrap()
+        };
+        assert_eq!(at(&mut browser), "200 #y true");
+        browser.click_at(size, 5.0, 28.0).unwrap();
+        browser.advance_time(10).unwrap();
+        assert_eq!(at(&mut browser), "300 #x true");
+    }
+
+    #[test]
+    fn a_frame_scrolls_its_own_document_and_what_its_iframe_is_in() {
+        let page = r#"<style>body{margin:0;height:2000px}</style><iframe id=f style="position:absolute;left:0;top:1000px;width:200px;height:100px;border:5px solid" srcdoc="<style>body{margin:0;height:600px}</style><div id=s style='width:50px;height:40px;overflow:auto'><p id=t style='margin:200px 0;height:10px'></p></div><p id=q style='position:absolute;top:300px;height:10px;margin:0'></p>"></iframe>"#;
+        let mut browser = Browser::new(bundle(page));
+        let size = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        browser.set_viewport(size, 1.0);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(10).unwrap();
+        browser
+            .evaluate_script(
+                r#"
+                const w = f.contentWindow, d = f.contentDocument, root = d.documentElement;
+                const at = () => console.log(w.scrollY, w.pageYOffset, root.scrollTop, d.getElementById('s').scrollTop, scrollY);
+                w.scrollTo(0, 120); at();
+                w.scrollBy({top: 30}); at();
+                w.scrollTo(0, 9999); at();
+                root.scrollTop = 7; at();
+                d.getElementById('s').scrollTop = 25; at();
+                d.getElementById('t').scrollIntoView(); at();
+                d.getElementById('q').scrollIntoView({block: 'end'}); at();
+                w.scrollTo(0, 0); w.scrollX = 3; at();
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            logs(&browser),
+            [
+                "120 120 120 0 0",
+                "150 150 150 0 0",
+                "500 500 500 0 0",
+                "7 7 7 0 0",
+                "7 7 7 25 0",
+                "0 0 0 200 1005",
+                "210 210 210 200 805",
+                "0 0 0 200 805"
+            ]
+        );
     }
 
     #[test]

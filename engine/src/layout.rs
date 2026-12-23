@@ -7119,6 +7119,24 @@ impl LayoutDocument {
         }
     }
 
+    // a point of the page in the document an iframe shows, and whether the frame shows it
+    pub(crate) fn frame_point(&self, owner: NodeId, x: f32, y: f32) -> Option<(f32, f32, bool)> {
+        let mut path = Vec::new();
+        box_path(&self.root, find_node_box(&self.root, owner)?, &mut path);
+        let (mut point, mut offset) = ((x, y), (0.0, 0.0));
+        for layout in &path {
+            point = local_point(layout, offset, point.0, point.1)?;
+            offset = visual_offset_for(layout, offset);
+        }
+        let frame = path.last()?;
+        let content = frame.replaced_content(translate_rect(frame.rect, offset));
+        Some((
+            (point.0 - content.x) / frame.zoom,
+            (point.1 - content.y) / frame.zoom,
+            contains_point(content, point.0, point.1),
+        ))
+    }
+
     // what scrolling at a point moves: the innermost scroller with somewhere left to go that
     // way, as far out as overscroll-behavior lets it chain, and what of the scroll gets there
     pub(crate) fn scroll_target(

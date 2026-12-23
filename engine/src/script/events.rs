@@ -725,6 +725,11 @@ pub(super) struct PointerState {
     pub(super) y: f32,
     // whether the host has reported a position yet
     placed: bool,
+    // the iframe whose document x and y are in, none in the page
+    frame: Option<NodeId>,
+    // the same place in the page, and where the pointer last was over the page itself
+    page: (f32, f32),
+    page_seen: (f32, f32),
     // how far the last move went
     movement: (f32, f32),
     #[cfg(feature = "media")]
@@ -996,11 +1001,18 @@ impl ScriptRuntime {
                 "CompositionEvent" => set("data", Value::String(fields.data.clone().into())),
                 "PointerEvent" | "MouseEvent" | "WheelEvent" | "DragEvent" => {
                     let pointer = self.pointer;
-                    let scroll = self.document_scroll_offset();
-                    for name in ["clientX", "x", "screenX", "offsetX"] {
+                    let scroll = (pointer.frame)
+                        .and_then(|owner| self.frame_paint_root(owner))
+                        .map_or_else(
+                            || self.document_scroll_offset(),
+                            |root| self.scroll_offset(root),
+                        );
+                    set("screenX", Value::Number(f64::from(pointer.page.0)));
+                    set("screenY", Value::Number(f64::from(pointer.page.1)));
+                    for name in ["clientX", "x", "offsetX"] {
                         set(name, Value::Number(f64::from(pointer.x)));
                     }
-                    for name in ["clientY", "y", "screenY", "offsetY"] {
+                    for name in ["clientY", "y", "offsetY"] {
                         set(name, Value::Number(f64::from(pointer.y)));
                     }
                     set("pageX", Value::Number(f64::from(pointer.x + scroll.0)));
@@ -1975,7 +1987,12 @@ impl ScriptRuntime {
             {
                 node = parent;
             }
-            if let Some(geometry) = self.node_boxes(node).first().copied() {
+            let geometry = self
+                .in_frame(node, |runtime, node| {
+                    runtime.node_boxes(node).first().copied()
+                })
+                .unwrap_or_else(|| self.node_boxes(node).first().copied());
+            if let Some(geometry) = geometry {
                 let (client, start, scale, border) = if name == "offsetX" {
                     let scale = geometry.rect.width / geometry.client.width;
                     ("clientX", geometry.client.x, scale, geometry.border.left)
@@ -2488,15 +2505,37 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn set_pointer_position(&mut self, x: f32, y: f32) {
+        self.place_pointer(None, (x, y), (x, y));
+    }
+
+    // the element that has captured the pointer or is about to
+    pub(crate) fn pointer_captor(&self) -> Option<NodeId> {
+        self.pointer.pending_capture.or(self.pointer.capture)
+    }
+
+    // puts the pointer at a point of the document an iframe shows, or of the page
+    pub(crate) fn place_pointer(
+        &mut self,
+        frame: Option<NodeId>,
+        (x, y): (f32, f32),
+        page: (f32, f32),
+    ) {
         #[cfg(feature = "media")]
         {
             self.pointer.moved_at = self.clock;
         }
-        self.pointer.movement = match self.pointer.placed {
-            true => (x - self.pointer.x, y - self.pointer.y),
-            false => (0.0, 0.0),
+        let last = if frame.is_none() {
+            self.pointer.placed.then_some(self.pointer.page_seen)
+        } else {
+            (self.pointer.frame == frame).then_some((self.pointer.x, self.pointer.y))
         };
-        self.pointer.placed = true;
+        self.pointer.movement = last.map_or((0.0, 0.0), |last| (x - last.0, y - last.1));
+        if frame.is_none() {
+            self.pointer.placed = true;
+            self.pointer.page_seen = page;
+        }
+        self.pointer.frame = frame;
+        self.pointer.page = page;
         self.pointer.x = x;
         self.pointer.y = y;
     }
@@ -2587,7 +2626,7 @@ impl ScriptRuntime {
             && self.web_mode
             && !pointer.default_prevented
             && !self.is_leaving()
-            && self.document.borrow().is_connected(node)
+            && self.connected_to_document(node)
         {
             let href = self.document.borrow().link_reference(node);
             if let Some(url) = href.and_then(|href| self.resolve_document_url(&href)) {
@@ -2601,7 +2640,7 @@ impl ScriptRuntime {
         let mut prevented = false;
         if let Some(mouse) = mouse
             && !self.pointer.suppress_mouse
-            && self.document.borrow().is_connected(node)
+            && self.connected_to_document(node)
         {
             let mouse = self.fire(target, mouse, HostEventFields::default())?;
             handled |= mouse.handled;
@@ -2680,12 +2719,11 @@ impl ScriptRuntime {
         if event == "auxclick" {
             let down = self.pointer.middle_down.take();
             let up = self.pointer.middle_up.take();
-            let document = self.document.borrow();
             return Ok(down.zip(up).and_then(|(down, up)| {
                 self.pointer
                     .released_capture
-                    .or_else(|| document.common_ancestor(down, up))
-                    .filter(|&node| document.is_connected(node))
+                    .or_else(|| self.document.borrow().common_ancestor(down, up))
+                    .filter(|&node| self.connected_to_document(node))
             }));
         }
         let target = self.pointer_target(hit)?;
@@ -2699,10 +2737,9 @@ impl ScriptRuntime {
 
     // a click after a captured release goes to the element that had the capture
     pub(crate) fn click_target(&self, hit: Option<NodeId>) -> Option<NodeId> {
-        let document = self.document.borrow();
         self.pointer
             .released_capture
-            .filter(|&node| document.is_connected(node))
+            .filter(|&node| self.connected_to_document(node))
             .or(hit)
     }
 
@@ -2713,11 +2750,10 @@ impl ScriptRuntime {
     }
 
     fn process_pointer_capture(&mut self) -> Result<(), ScriptError> {
-        let connected = |runtime: &Self, node: NodeId| runtime.document.borrow().is_connected(node);
         if self
             .pointer
             .pending_capture
-            .is_some_and(|node| !connected(self, node))
+            .is_some_and(|node| !self.connected_to_document(node))
         {
             self.pointer.pending_capture = None;
         }
@@ -2727,7 +2763,7 @@ impl ScriptRuntime {
         let lost = std::mem::replace(&mut self.pointer.capture, self.pointer.pending_capture);
         if let Some(lost) = lost {
             // an element that left the document hands its lost event to the document
-            let node = if connected(self, lost) {
+            let node = if self.connected_to_document(lost) {
                 lost
             } else {
                 self.document_node()
@@ -2765,7 +2801,7 @@ impl ScriptRuntime {
         match name {
             "hasPointerCapture" => return Ok(Value::Bool(held)),
             "releasePointerCapture" if held => self.pointer.pending_capture = None,
-            "setPointerCapture" if !self.document.borrow().is_connected(node) => {
+            "setPointerCapture" if !self.connected_to_document(node) => {
                 return Err(self.throw_value(dom_exception(
                     "InvalidStateError",
                     "The element is not in a document.",
@@ -2793,16 +2829,36 @@ impl ScriptRuntime {
         self.drain_microtasks()
     }
 
+    // the same for a pointer at a point of the page or of the document an iframe shows, which
+    // then goes back to where it was
+    pub(crate) fn dispatch_hover_change_at(
+        &mut self,
+        frame: Option<NodeId>,
+        point: (f32, f32),
+        previous: Option<NodeId>,
+        next: Option<NodeId>,
+    ) -> Result<bool, ScriptError> {
+        let held = (self.pointer.frame, self.pointer.x, self.pointer.y);
+        (self.pointer.frame, self.pointer.x, self.pointer.y) = (frame, point.0, point.1);
+        let handled = self.dispatch_hover_change(previous, next);
+        (self.pointer.frame, self.pointer.x, self.pointer.y) = held;
+        handled
+    }
+
     // out, leave, over and enter events as the pointer moves from one node to another
-    pub(crate) fn dispatch_hover_change(
+    pub(super) fn dispatch_hover_change(
         &mut self,
         previous: Option<NodeId>,
         next: Option<NodeId>,
     ) -> Result<bool, ScriptError> {
-        self.hovered_node = next;
+        if self.pointer.frame.is_some() {
+            self.frame_hovered = next;
+        } else {
+            self.hovered_node = next;
+        }
         let (previous, next, left, entered) = {
             let document = self.document.borrow();
-            let live = |node: Option<NodeId>| node.filter(|&node| document.is_connected(node));
+            let live = |node: Option<NodeId>| node.filter(|&node| self.connected_to_document(node));
             let chain = |node: Option<NodeId>| -> Vec<NodeId> {
                 node.map(|node| {
                     std::iter::once(node)

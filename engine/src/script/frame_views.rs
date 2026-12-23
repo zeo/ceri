@@ -1,7 +1,7 @@
 use super::geometry::{KeptComputed, LayoutInputs, MeasuredLayout};
 use super::*;
 use crate::css::Shared;
-use crate::layout::{ImageLayer, Size};
+use crate::layout::{ImageLayer, LayoutDocument, Size};
 use crate::motion::MotionEvent;
 
 // a frame's document as styles and layout read it: a copy of its own, whose nodes have other
@@ -27,7 +27,7 @@ pub(crate) struct FramePaint {
     pub(crate) layers: Vec<ImageLayer>,
 }
 
-pub(super) struct FrameNodes {
+pub(crate) struct FrameNodes {
     copies: HashMap<NodeId, NodeId>,
     originals: HashMap<NodeId, NodeId>,
 }
@@ -48,7 +48,7 @@ impl FrameNodes {
         Self { copies, originals }
     }
 
-    pub(super) fn copy(&self, node: NodeId) -> Option<NodeId> {
+    pub(crate) fn copy(&self, node: NodeId) -> Option<NodeId> {
         self.copies.get(&node).copied()
     }
 
@@ -76,7 +76,7 @@ impl FrameNodes {
             .collect()
     }
 
-    pub(super) fn original(&self, copy: NodeId) -> Option<NodeId> {
+    pub(crate) fn original(&self, copy: NodeId) -> Option<NodeId> {
         self.originals.get(&copy).copied()
     }
 }
@@ -154,6 +154,8 @@ impl ScriptRuntime {
         let disabled = self.disabled_controls.take();
         let checked = self.checked_controls.take();
         let pinned = self.measure_pinned.replace(false);
+        let hovered = self.frame_hovered.and_then(|node| view.nodes.copy(node));
+        let hovered = std::mem::replace(&mut self.hovered_node, hovered);
         self.layout_inputs = Some(view.inputs.clone());
         self.in_frame_view = true;
         self.frame_unrendered = unrendered;
@@ -162,6 +164,7 @@ impl ScriptRuntime {
         let answer = read(self, &view.nodes);
 
         self.gc_inhibit -= 1;
+        self.hovered_node = hovered;
         self.in_frame_view = false;
         self.frame_unrendered = false;
         self.layout_inputs = Some(page_inputs.clone());
@@ -182,6 +185,22 @@ impl ScriptRuntime {
             frame.view.replace(Some(view));
         }
         Some(answer)
+    }
+
+    // reads the layout an iframe shows its document in, which names the nodes of the copy
+    pub(crate) fn read_frame_layout<T>(
+        &mut self,
+        owner: NodeId,
+        read: impl FnOnce(&LayoutDocument, &Document, &FrameNodes) -> T,
+    ) -> Option<T> {
+        let _heap = heap::enter(self.heap_id);
+        let root = self.frame_paint_root(owner)?;
+        self.read_frame(root, |runtime, nodes| {
+            let fonts = runtime.layout_inputs.as_ref()?.borrow().fonts.clone();
+            let _fonts = crate::font::use_fonts(fonts, runtime.viewport.device_pixel_ratio);
+            let measured = runtime.measure()?;
+            Some(read(&measured.layout, &runtime.document.borrow(), nodes))
+        })?
     }
 
     // settles what the styles of the frames set in motion, and answers whether anything
@@ -303,6 +322,7 @@ impl ScriptRuntime {
             }
         }
         StyleState {
+            hovered: one(self.frame_hovered),
             focused: one(page.focused),
             focus_visible: page.focus_visible,
             fullscreen: one(page.fullscreen),

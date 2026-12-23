@@ -1770,6 +1770,8 @@ pub struct ScriptRuntime {
     pressed_dialog: Option<NodeId>,
     // the element under the pointer, for :hover in script's selector matching
     hovered_node: Option<NodeId>,
+    // the node under the pointer in the document of the iframe it is over
+    frame_hovered: Option<NodeId>,
     // a press since the last cancel script was allowed to refuse
     history_activation: bool,
     observing_mutations: bool,
@@ -2816,6 +2818,15 @@ fn list_elements(document: &Document) -> [Vec<NodeId>; 6] {
     lists
 }
 
+// how far a scroller goes, and how far it is
+type ScrollRange = ((f32, f32), (f32, f32));
+
+fn settled_scroll(asked: (f32, f32), range: Option<Option<ScrollRange>>) -> (f32, f32) {
+    range.map_or(asked, |range| {
+        range.map_or((0.0, 0.0), |(_, offset)| offset)
+    })
+}
+
 impl ScriptRuntime {
     pub fn new(document: Rc<RefCell<Document>>) -> Self {
         Self::with_context(document, None, None, None, None, None, None)
@@ -3091,6 +3102,7 @@ impl ScriptRuntime {
             indexed_db: indexeddb::IndexedDb::default(),
             pressed_dialog: None,
             hovered_node: None,
+            frame_hovered: None,
             history_activation: false,
             observing_mutations: false,
             slots: slots::Slots::default(),
@@ -5207,7 +5219,7 @@ impl ScriptRuntime {
         let _heap = heap::enter(self.heap_id);
         let started = self.dispatch_event(node, "selectstart")?;
         self.drain_microtasks()?;
-        Ok(!started.default_prevented && self.document.borrow().is_connected(node))
+        Ok(!started.default_prevented && self.connected_to_document(node))
     }
 
     // a pointer press or drag inside a text control moves or extends its selection
@@ -5365,30 +5377,42 @@ impl ScriptRuntime {
         self.set_scroll_offset(root, offset)
     }
 
-    // what moves when an element is scrolled: the page itself for the root element
+    // what moves when an element is scrolled: the document itself for its root element
     fn scroller_of(&self, node: NodeId) -> NodeId {
         let document = self.document.borrow();
-        let is_page = document.document_element() == Some(node)
-            && (document.element(node)).is_some_and(|element| element.name == "html");
-        if is_page { document.root() } else { node }
+        if !(document.element(node)).is_some_and(|element| element.name == "html") {
+            return node;
+        }
+        (document.parent(node))
+            .filter(|&parent| matches!(document.kind(parent), Some(NodeKind::Document)))
+            .unwrap_or(node)
+    }
+
+    // how far a scroller goes and how far it is, none inside for one that does not scroll and
+    // none at all while nothing is laid out
+    fn scroll_range(&mut self, node: NodeId) -> Option<Option<ScrollRange>> {
+        let range = |runtime: &mut Self, node| Some(runtime.measure_layout()?.scroll_range(node));
+        if self.frame_of_node(node).is_some() {
+            return self.in_frame(node, |runtime, copy| range(runtime, copy).flatten());
+        }
+        range(self, node)
     }
 
     // how far an element is scrolled, which its content may have kept short of what was asked
-    pub(super) fn scroll_position(&self, node: NodeId) -> (f32, f32) {
+    pub(super) fn scroll_position(&mut self, node: NodeId) -> (f32, f32) {
         let node = self.scroller_of(node);
         let asked = self.scroll_offset(node);
         if asked == (0.0, 0.0) {
             return asked;
         }
-        self.measure_layout().map_or(asked, |layout| {
-            layout
-                .scroll_range(node)
-                .map_or((0.0, 0.0), |(_, offset)| offset)
-        })
+        settled_scroll(asked, self.scroll_range(node))
     }
 
     // script scrolls an element in its own pixels, and the page in the viewport's
-    pub(super) fn scroll_zoom(&self, node: NodeId) -> f32 {
+    pub(super) fn scroll_zoom(&mut self, node: NodeId) -> f32 {
+        if let Some(found) = self.in_frame(node, Self::scroll_zoom) {
+            return found;
+        }
         if self.scroller_of(node) != node {
             return 1.0;
         }
@@ -5397,7 +5421,7 @@ impl ScriptRuntime {
             .map_or(1.0, |found| found.zoom)
     }
 
-    pub(super) fn unzoomed_scroll_position(&self, node: NodeId) -> (f32, f32) {
+    pub(super) fn unzoomed_scroll_position(&mut self, node: NodeId) -> (f32, f32) {
         let (left, top) = self.scroll_position(node);
         if (left, top) == (0.0, 0.0) {
             return (left, top);
@@ -5415,12 +5439,10 @@ impl ScriptRuntime {
         smooth: Option<bool>,
     ) {
         let node = self.scroller_of(node);
-        let offset = match self.measure_layout() {
+        let offset = match self.scroll_range(node) {
             None => offset,
-            Some(layout) => {
-                let Some((max, _)) = layout.scroll_range(node) else {
-                    return;
-                };
+            Some(None) => return,
+            Some(Some((max, _))) => {
                 let scale = self.viewport.device_pixel_ratio;
                 let settle = |to: f32, max: f32| {
                     let to = if to.is_nan() { 0.0 } else { to.clamp(0.0, max) };
@@ -5444,6 +5466,9 @@ impl ScriptRuntime {
     // the page's scroll-behavior is its root element's; most pages never set it, and asking
     // for a computed style after each scroll would cost those pages a style pass
     fn scrolls_smoothly(&mut self, scroller: NodeId) -> bool {
+        if let Some(found) = self.in_frame(scroller, Self::scrolls_smoothly) {
+            return found;
+        }
         let Some(inputs) = self.layout_inputs.clone() else {
             return false;
         };
@@ -5582,8 +5607,11 @@ impl ScriptRuntime {
 
     fn dispatch_scroll_event(&mut self, node: NodeId, kind: &str) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        // the page's own scrolling goes on from the document to the window
-        let bubbles = node == self.document.borrow().root();
+        // a document's own scrolling goes on from it to its window
+        let bubbles = matches!(
+            self.document.borrow().kind(node),
+            Some(crate::dom::NodeKind::Document)
+        );
         let event = self.new_event("Event", kind.to_string(), bubbles, false, false, true);
         self.dispatch(&event, ListenerTarget::Node(node))?;
         self.drain_microtasks()
@@ -5591,9 +5619,10 @@ impl ScriptRuntime {
 
     fn set_scroll_offset_property(&mut self, node: NodeId, axis: usize, value: f64) {
         let mut offset = self.scroll_position(node);
+        let along = value as f32 * self.scroll_zoom(node);
         match axis {
-            0 => offset.0 = value as f32 * self.scroll_zoom(node),
-            _ => offset.1 = value as f32 * self.scroll_zoom(node),
+            0 => offset.0 = along,
+            _ => offset.1 = along,
         }
         self.scroll_element(node, offset, None);
     }
@@ -6134,39 +6163,58 @@ impl ScriptRuntime {
     // percent-decoded; an empty fragment or top names the top of the document
     pub(crate) fn scroll_to_fragment(&mut self) -> Result<(), ScriptError> {
         let fragment = self.location.borrow().fragment().to_string();
-        let decoded = String::from_utf8(crate::weburl::percent_decode(&fragment)).ok();
-        let target = {
-            let document = self.document.borrow();
-            let find = |name: &str| {
-                if name.is_empty() {
-                    return None;
-                }
-                document.find_element_by_id(name).or_else(|| {
-                    document.descendants(document.root()).find(|&node| {
-                        document.element(node).is_some_and(|element| {
-                            element.name == "a" && element.attr("name") == Some(name)
-                        })
-                    })
-                })
-            };
-            find(&fragment).or_else(|| decoded.as_deref().and_then(find))
-        };
+        let root = self.document.borrow().root();
+        let target = self.scroll_to_named(root, &fragment)?;
         self.target_element = target;
         if let Some(node) = target {
-            self.scroll_into_view(node, &Value::Undefined)?;
             // focus follows to the target, or leaves what had it
             if self.is_focusable(node) {
                 self.focus_node(node)?;
             } else {
                 self.blur_focused()?;
             }
-            return Ok(());
-        }
-        if fragment.is_empty() || decoded.is_some_and(|name| name.eq_ignore_ascii_case("top")) {
-            let root = self.document.borrow().root();
-            self.scroll_element(root, (0.0, 0.0), None);
         }
         Ok(())
+    }
+
+    // scrolls a document, the page's or a frame's, to what a fragment names there
+    fn scroll_to_named(
+        &mut self,
+        root: NodeId,
+        fragment: &str,
+    ) -> Result<Option<NodeId>, ScriptError> {
+        let decoded = String::from_utf8(crate::weburl::percent_decode(fragment)).ok();
+        let target = {
+            let document = self.document.borrow();
+            let named = |name: &str, attribute: &str| {
+                document.descendants(root).find(|&node| {
+                    document.element(node).is_some_and(|element| {
+                        (attribute == "id" || element.name == "a")
+                            && element.attr(attribute) == Some(name)
+                    })
+                })
+            };
+            let find = |name: &str| {
+                if name.is_empty() {
+                    return None;
+                }
+                let by_id = if root == document.root() {
+                    document.find_element_by_id(name)
+                } else {
+                    named(name, "id")
+                };
+                by_id.or_else(|| named(name, "name"))
+            };
+            find(fragment).or_else(|| decoded.as_deref().and_then(find))
+        };
+        if let Some(node) = target {
+            self.scroll_into_view(node, &Value::Undefined)?;
+        } else if fragment.is_empty()
+            || decoded.is_some_and(|name| name.eq_ignore_ascii_case("top"))
+        {
+            self.scroll_element(root, (0.0, 0.0), None);
+        }
+        Ok(target)
     }
 
     fn deliver_hashchange(&mut self, change: &(String, String)) -> Result<Value, ScriptError> {
@@ -6367,7 +6415,13 @@ impl ScriptRuntime {
             "devicePixelRatio" => Ok(Value::Number(self.viewport.device_pixel_ratio as f64)),
             "scrollX" | "pageXOffset" | "scrollY" | "pageYOffset" => {
                 let root = self.document.borrow().root();
-                let (x, y) = self.scroll_position(root);
+                let asked = self.scroll_offset(root);
+                let (x, y) = if asked == (0.0, 0.0) {
+                    asked
+                } else {
+                    let layout = self.measure_layout();
+                    settled_scroll(asked, layout.map(|layout| layout.scroll_range(root)))
+                };
                 let along = if matches!(property, "scrollX" | "pageXOffset") {
                     x
                 } else {
@@ -6685,8 +6739,6 @@ impl ScriptRuntime {
             "defaultChecked" => Value::Bool(self.element_default_checked(&handle)),
             "disabled" => Value::Bool(self.element_attribute(&handle, "disabled").is_some()),
             "readOnly" => Value::Bool(self.element_attribute(&handle, "readonly").is_some()),
-            "scrollLeft" => Value::Number(self.unzoomed_scroll_position(node).0 as f64),
-            "scrollTop" => Value::Number(self.unzoomed_scroll_position(node).1 as f64),
             "dataset" => Value::Dataset(handle.clone()),
             "style" => Value::Style(handle),
             "classList" => Value::ClassList(handle),
@@ -10509,10 +10561,10 @@ impl ScriptRuntime {
 
     fn set_window_scroll(
         &mut self,
+        root: NodeId,
         arguments: &[Value],
         relative: bool,
     ) -> Result<(), ScriptError> {
-        let root = self.document.borrow().root();
         let (offset, smooth) =
             Self::scroll_target(self.scroll_position(root), arguments, relative)?;
         self.scroll_element(root, offset, smooth);
@@ -10977,11 +11029,13 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Builtin::WindowScrollTo => {
-                self.set_window_scroll(&arguments, false)?;
+                let root = self.document.borrow().root();
+                self.set_window_scroll(root, &arguments, false)?;
                 Ok(Value::Undefined)
             }
             Builtin::WindowScrollBy => {
-                self.set_window_scroll(&arguments, true)?;
+                let root = self.document.borrow().root();
+                self.set_window_scroll(root, &arguments, true)?;
                 Ok(Value::Undefined)
             }
             // the opened window is never handed back, as with noopener
@@ -19139,6 +19193,7 @@ impl ScriptRuntime {
             indexed_db: _,
             pressed_dialog: _,
             hovered_node: _,
+            frame_hovered: _,
             history_activation: _,
             observing_mutations: _,
             slots: _,

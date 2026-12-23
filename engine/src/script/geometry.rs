@@ -12,8 +12,8 @@ use crate::css::{
 };
 use crate::font::FontSet;
 use crate::layout::{
-    BoxGeometry, LayoutDocument, Rect, Size, layout_with_state, resolve_edges, resolve_margins,
-    used_border,
+    BoxGeometry, LayoutDocument, Rect, ScrollTarget, Size, layout_with_state, resolve_edges,
+    resolve_margins, used_border,
 };
 
 // what the embedder adds to a layout beyond the document and the runtime's own state
@@ -2482,16 +2482,18 @@ impl ScriptRuntime {
         inline: &str,
         smooth: Option<bool>,
     ) -> Result<(), ScriptError> {
-        let Some(rect) = self.bounding_box(node) else {
+        let place = |runtime: &mut Self, node| {
+            let rect = runtime.bounding_box(node)?;
+            Some((rect, runtime.measure()?.layout.scroll_margin(node)))
+        };
+        let placed = match self.in_frame(node, place) {
+            Some(placed) => placed,
+            None => place(self, node),
+        };
+        let Some((rect, margin)) = placed else {
             return Ok(());
         };
         let ancestors = self.document.borrow().ancestors(node).collect();
-        let Some(margin) = self
-            .measure()
-            .map(|measured| measured.layout.scroll_margin(node))
-        else {
-            return Ok(());
-        };
         let rect = Rect {
             x: rect.x - margin.left,
             y: rect.y - margin.top,
@@ -2502,7 +2504,8 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    // scrolls the boxes a rectangle is in, innermost first, until it shows
+    // scrolls the boxes a rectangle is in, innermost first, until it shows, and then what the
+    // iframe is in when they are in one
     pub(super) fn scroll_rect_into(
         &mut self,
         mut rect: Rect,
@@ -2510,12 +2513,27 @@ impl ScriptRuntime {
         (block, inline): (&str, &str),
         smooth: Option<bool>,
     ) {
-        let boxes: Vec<_> = match self.measure() {
-            Some(measured) => ancestors
-                .into_iter()
-                .filter_map(|ancestor| measured.layout.scroll_box(ancestor))
-                .collect(),
-            None => return,
+        let owner = (ancestors.first()).and_then(|&holder| self.frame_of_node(holder));
+        let boxes: Vec<_> = match owner {
+            Some(_) => self
+                .read_frame(ancestors[0], |runtime, nodes| {
+                    let layout = runtime.measure_layout()?;
+                    let scroller = |&ancestor: &NodeId| {
+                        let (target, port) = layout.scroll_box(nodes.copy(ancestor)?)?;
+                        let node = nodes.original(target.node)?;
+                        Some((ScrollTarget { node, ..target }, port))
+                    };
+                    Some(ancestors.iter().filter_map(scroller).collect())
+                })
+                .flatten()
+                .unwrap_or_default(),
+            None => match self.measure() {
+                Some(measured) => ancestors
+                    .into_iter()
+                    .filter_map(|ancestor| measured.layout.scroll_box(ancestor))
+                    .collect(),
+                None => return,
+            },
         };
         for (target, port) in boxes {
             let x = align_delta(rect.x, rect.width, port.x, port.width, inline);
@@ -2527,6 +2545,15 @@ impl ScriptRuntime {
             rect.x -= offset.0 - target.offset.0;
             rect.y -= offset.1 - target.offset.1;
             self.scroll_element(target.node, offset, smooth);
+        }
+        if let Some(owner) = owner
+            && let Some(frame) = self.node_boxes(owner).first().copied()
+            && let Some((_, padding)) = self.box_sizes(owner)
+        {
+            rect.x += frame.client.x + frame.border.left + padding.x * frame.zoom;
+            rect.y += frame.client.y + frame.border.top + padding.y * frame.zoom;
+            let ancestors = self.document.borrow().ancestors(owner).collect();
+            self.scroll_rect_into(rect, ancestors, (block, inline), smooth);
         }
     }
 
@@ -4631,7 +4658,8 @@ impl ScriptRuntime {
             }
             WindowMethod::PerformanceNow => Value::Number(self.page_time.now()),
             WindowMethod::VisualViewport(name) => {
-                let (left, top) = self.scroll_position(self.document.borrow().root());
+                let root = self.document.borrow().root();
+                let (left, top) = self.scroll_position(root);
                 Value::Number(f64::from(match name {
                     "width" => self.viewport.width,
                     "height" => self.viewport.height,

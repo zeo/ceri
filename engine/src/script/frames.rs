@@ -90,6 +90,10 @@ pub(super) enum FrameMethod {
     Width(NodeId),
     Height(NodeId),
     MatchMedia(NodeId),
+    ScrollX(NodeId),
+    ScrollY(NodeId),
+    ScrollTo(NodeId),
+    ScrollBy(NodeId),
     Post(NodeId, u32),
     Load(NodeId, u32),
     Loaded(NodeId, u32),
@@ -692,6 +696,11 @@ impl ScriptRuntime {
             if reference.contains('#') && whole(&url) == whole(&old) {
                 if url.fragment() != old.fragment() {
                     page.replace(url.clone());
+                }
+                if let Some(root) = self.frame_paint_root(owner) {
+                    self.scroll_to_named(root, url.fragment())?;
+                }
+                if url.fragment() != old.fragment() {
                     self.schedule_callback(
                         Value::builtin(Builtin::native(Native::Frame(FrameMethod::HashChange(
                             owner, id,
@@ -835,7 +844,7 @@ impl ScriptRuntime {
         })
     }
 
-    pub(super) fn frame_of_node(&self, node: NodeId) -> Option<NodeId> {
+    pub(crate) fn frame_of_node(&self, node: NodeId) -> Option<NodeId> {
         if self.frame_windows.is_empty() {
             return None;
         }
@@ -982,14 +991,16 @@ impl ScriptRuntime {
                         .unwrap_or_default()
                         .into(),
                 ),
-                "length" | "scrollX" | "scrollY" | "pageXOffset" | "pageYOffset" => {
-                    Value::Number(0.0)
-                }
-                "innerWidth" | "innerHeight" => {
-                    let (method, title) = if name == "innerWidth" {
-                        (FrameMethod::Width(owner), "get innerWidth")
-                    } else {
-                        (FrameMethod::Height(owner), "get innerHeight")
+                "length" => Value::Number(0.0),
+                "innerWidth" | "innerHeight" | "scrollX" | "scrollY" | "pageXOffset"
+                | "pageYOffset" => {
+                    let (method, title) = match name {
+                        "innerWidth" => (FrameMethod::Width(owner), "get innerWidth"),
+                        "innerHeight" => (FrameMethod::Height(owner), "get innerHeight"),
+                        "scrollX" => (FrameMethod::ScrollX(owner), "get scrollX"),
+                        "scrollY" => (FrameMethod::ScrollY(owner), "get scrollY"),
+                        "pageXOffset" => (FrameMethod::ScrollX(owner), "get pageXOffset"),
+                        _ => (FrameMethod::ScrollY(owner), "get pageYOffset"),
                     };
                     let getter = self.native_function(Native::Frame(method), title, 0);
                     members.push((name, Slot::accessor(Some(getter), None)));
@@ -999,9 +1010,13 @@ impl ScriptRuntime {
                     self.native_function(Native::Frame(FrameMethod::MatchMedia(owner)), name, 1)
                 }
                 "status" => Value::String("".into()),
-                // these would move the page instead of the frame
-                "scroll" | "scrollTo" | "scrollBy" => Value::builtin(Builtin::WindowNoop),
-                // and these would rewrite its address
+                "scroll" | "scrollTo" => {
+                    self.native_function(Native::Frame(FrameMethod::ScrollTo(owner)), name, 0)
+                }
+                "scrollBy" => {
+                    self.native_function(Native::Frame(FrameMethod::ScrollBy(owner)), name, 0)
+                }
+                // these would rewrite the page's address
                 "history" | "navigation" | "event" => continue,
                 _ => match self.member_window(name) {
                     Ok(value) => value,
@@ -1199,6 +1214,12 @@ impl ScriptRuntime {
                 self.schedule_native_task(Native::Frame(FrameMethod::Loaded(owner, id)));
                 return Ok(());
             }
+            let fragment = (self.frame_windows[&owner].page_location())
+                .map(|page| page.borrow().fragment().to_string())
+                .filter(|fragment| !fragment.is_empty());
+            if let Some(fragment) = fragment {
+                self.scroll_to_named(root, &fragment)?;
+            }
             let load = self.new_event("Event", "load".to_string(), false, false, false, true);
             self.dispatch(&load, ListenerTarget::Object(id))?;
             if !self.frame_is_loading(root, id) {
@@ -1289,7 +1310,7 @@ impl ScriptRuntime {
         Value::String(url.into())
     }
 
-    pub(super) fn connected_to_document(&self, node: NodeId) -> bool {
+    pub(crate) fn connected_to_document(&self, node: NodeId) -> bool {
         let doc = self.document.borrow();
         matches!(
             doc.kind(doc.shadow_including_root(node)),
@@ -1382,6 +1403,23 @@ impl ScriptRuntime {
                     size.height
                 };
                 return Ok(Value::Number(f64::from(side.round())));
+            }
+            FrameMethod::ScrollX(owner) | FrameMethod::ScrollY(owner) => {
+                let (x, y) = (self.frame_paint_root(owner))
+                    .map_or((0.0, 0.0), |root| self.scroll_position(root));
+                let along = if matches!(method, FrameMethod::ScrollX(_)) {
+                    x
+                } else {
+                    y
+                };
+                return Ok(Value::Number(f64::from(along)));
+            }
+            FrameMethod::ScrollTo(owner) | FrameMethod::ScrollBy(owner) => {
+                if let Some(root) = self.frame_paint_root(owner) {
+                    let relative = matches!(method, FrameMethod::ScrollBy(_));
+                    self.set_window_scroll(root, &arguments, relative)?;
+                }
+                return Ok(Value::Undefined);
             }
             FrameMethod::MatchMedia(owner) => {
                 let query =

@@ -4549,6 +4549,12 @@ impl ScriptRuntime {
                 self.set_element_value_as_number(handle, next);
                 Value::Undefined
             }
+            ("scrollLeft", Access::Get) => {
+                Value::Number(f64::from(self.unzoomed_scroll_position(node).0))
+            }
+            ("scrollTop", Access::Get) => {
+                Value::Number(f64::from(self.unzoomed_scroll_position(node).1))
+            }
             ("scrollIntoView", Access::Call) => {
                 self.scroll_into_view(node, first)?;
                 Value::Undefined
