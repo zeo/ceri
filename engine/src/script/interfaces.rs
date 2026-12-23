@@ -785,6 +785,13 @@ static INTERFACES: &[Interface] = &[
             ("designMode", ReadWrite),
             ("implementation", ReadOnly),
             ("referrer", ReadOnly),
+            ("lastModified", ReadOnly),
+            ("prerendering", ReadOnly),
+            ("wasDiscarded", ReadOnly),
+            ("xmlEncoding", ReadOnly),
+            ("xmlVersion", ReadOnly),
+            ("xmlStandalone", ReadOnly),
+            ("rootElement", ReadOnly),
             ("dir", ReadWrite),
             ("cookie", ReadWrite),
             ("location", ReadOnly),
@@ -4225,6 +4232,26 @@ impl ScriptRuntime {
             ("compatMode", Access::Get) => Value::String("CSS1Compat".into()),
             ("implementation", Access::Get) => self.dom_implementation_object(),
             ("referrer", Access::Get) => Value::String("".into()),
+            ("lastModified", Access::Get) => {
+                Value::String(self.last_modified_text(node == self.document_node()).into())
+            }
+            ("prerendering" | "wasDiscarded" | "xmlStandalone", Access::Get) => Value::Bool(false),
+            ("xmlEncoding" | "xmlVersion", Access::Get) => Value::Null,
+            ("rootElement", Access::Get) => {
+                let root = self
+                    .document
+                    .borrow()
+                    .children(node)
+                    .iter()
+                    .copied()
+                    .find(|&child| {
+                        self.document
+                            .borrow()
+                            .element(child)
+                            .is_some_and(|element| element.name == "svg")
+                    });
+                self.optional_node(root)
+            }
             ("location", Access::Get) if on_document && node != self.document_node() => {
                 let view = self.document_view(node);
                 if matches!(view, Value::Null) {

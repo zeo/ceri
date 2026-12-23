@@ -1805,7 +1805,12 @@ pub struct ScriptRuntime {
     print_requests: u32,
     printing: bool,
     display: Option<Display>,
-    screen_object: RefCell<Option<Value>>,
+    // when the server says the page last changed
+    last_modified: Option<f64>,
+    // window.screen and its orientation
+    screen_objects: Option<(ObjectHandle, ObjectHandle)>,
+    // the display as script last saw it, once it has looked at window.screen
+    seen_display: Cell<Option<Display>>,
     dom_implementation: RefCell<Option<Value>>,
     navigator_overrides: HashMap<String, Value>,
     // set while a prototype's method looks up what its object does itself, so that the
@@ -3135,7 +3140,9 @@ impl ScriptRuntime {
             print_requests: 0,
             printing: false,
             display: None,
-            screen_object: RefCell::new(None),
+            last_modified: None,
+            screen_objects: None,
+            seen_display: Cell::new(None),
             dom_implementation: RefCell::new(None),
             navigator_overrides: HashMap::default(),
             builtins_only: Cell::new(false),
@@ -3298,6 +3305,14 @@ impl ScriptRuntime {
             .borrow_mut()
             .set_prototype(Some(self.intrinsics.dom.prototype("EventTarget")));
         self.visual_viewport = Some(self.new_event_target(prototype));
+        let [screen, orientation] = ["Screen", "ScreenOrientation"].map(|interface| {
+            let prototype = self.intrinsics.hosts[interface].clone();
+            prototype
+                .borrow_mut()
+                .set_prototype(Some(self.intrinsics.dom.prototype("EventTarget")));
+            self.new_event_target(prototype)
+        });
+        self.screen_objects = Some((screen, orientation));
         self.create_navigation();
         let prototype = self.intrinsics.navigator_apis.media_devices.clone();
         self.media_devices = Some(self.new_event_target(prototype));
@@ -5316,69 +5331,93 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn set_display(&mut self, size: (f32, f32), available: [f32; 4]) {
-        let display = Display { size, available };
-        if self.display != Some(display) {
-            self.display = Some(display);
-            self.screen_object.replace(None);
-        }
+        self.display = Some(Display { size, available });
     }
 
-    // one object while the display stays the same, so screen === screen
-    fn screen(&self) -> Value {
-        if let Some(screen) = self.screen_object.borrow().as_ref() {
-            return screen.clone();
-        }
+    fn current_display(&self) -> Display {
         let viewport = (self.viewport.width, self.viewport.height);
-        let Display { size, available } = self.display.unwrap_or(Display {
+        self.display.unwrap_or(Display {
             size: viewport,
             available: [0.0, 0.0, viewport.0, viewport.1],
-        });
-        let number = |value: f32| Value::Number(f64::from(value.round()));
-        let landscape = size.0 >= size.1;
-        let orientation = plain_object([
-            (
-                "type".to_string(),
-                Value::String(
-                    if landscape {
-                        "landscape-primary"
-                    } else {
-                        "portrait-primary"
-                    }
-                    .into(),
-                ),
-            ),
-            ("angle".to_string(), Value::Number(0.0)),
-        ]);
-        let of_interface = |value: &Value, interface: &str| {
-            if let Value::Object(object) = value {
-                object
-                    .borrow_mut()
-                    .set_prototype(Some(self.intrinsics.hosts[interface].clone()));
-            }
+        })
+    }
+
+    fn screen(&self) -> Value {
+        if self.seen_display.get().is_none() {
+            self.seen_display.set(Some(self.current_display()));
+        }
+        self.screen_objects
+            .as_ref()
+            .map_or(Value::Undefined, |(screen, _)| {
+                Value::Object(screen.clone())
+            })
+    }
+
+    fn screen_member(&mut self, this: &Value, name: &str) -> Result<Value, ScriptError> {
+        let on_orientation = matches!(name, "type" | "angle");
+        let Some((screen, orientation)) = self.screen_objects.clone() else {
+            return Err(self.type_error("Illegal invocation"));
         };
-        of_interface(&orientation, "ScreenOrientation");
-        let screen = plain_object([
-            ("width".to_string(), number(size.0)),
-            ("height".to_string(), number(size.1)),
-            ("availLeft".to_string(), number(available[0])),
-            ("availTop".to_string(), number(available[1])),
-            ("availWidth".to_string(), number(available[2])),
-            ("availHeight".to_string(), number(available[3])),
-            ("colorDepth".to_string(), Value::Number(24.0)),
-            ("pixelDepth".to_string(), Value::Number(24.0)),
-            ("isExtended".to_string(), Value::Bool(false)),
-            ("orientation".to_string(), orientation),
-        ]);
-        of_interface(&screen, "Screen");
-        self.screen_object.replace(Some(screen.clone()));
-        screen
+        let wanted = if on_orientation {
+            &orientation
+        } else {
+            &screen
+        };
+        if !matches!(this, Value::Object(object) if ObjectHandle::ptr_eq(object, wanted)) {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let Display { size, available } = self.current_display();
+        let length = match name {
+            "width" => size.0,
+            "height" => size.1,
+            "availLeft" => available[0],
+            "availTop" => available[1],
+            "availWidth" => available[2],
+            "availHeight" => available[3],
+            "colorDepth" | "pixelDepth" => 24.0,
+            "isExtended" => return Ok(Value::Bool(false)),
+            "orientation" => return Ok(Value::Object(orientation.clone())),
+            "type" => {
+                let turned = if Self::is_landscape(size) {
+                    "landscape-primary"
+                } else {
+                    "portrait-primary"
+                };
+                return Ok(Value::String(turned.into()));
+            }
+            _ => 0.0,
+        };
+        Ok(Value::Number(f64::from(length.round())))
+    }
+
+    fn is_landscape(size: (f32, f32)) -> bool {
+        size.0 >= size.1
+    }
+
+    // fires change at the screen and at its orientation when the display is no longer the one
+    // script saw
+    fn report_display(&mut self) -> Result<(), ScriptError> {
+        let now = self.current_display();
+        let Some(seen) = self.seen_display.get().filter(|seen| *seen != now) else {
+            return Ok(());
+        };
+        self.seen_display.set(Some(now));
+        let Some((screen, orientation)) = self.screen_objects.clone() else {
+            return Ok(());
+        };
+        let turned = Self::is_landscape(seen.size) != Self::is_landscape(now.size);
+        for object in [Some(screen), turned.then_some(orientation)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(target) = self.listener_target(&Value::Object(object)) {
+                self.fire(target, "change", HostEventFields::default())?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn set_viewport_metrics(&mut self, viewport: ViewportMetrics) {
-        // the viewport stands in for an unknown display, so its screen follows it
-        if self.display.is_none() {
-            self.screen_object.replace(None);
-        }
         // a layout rounds at the device scale, so one measured at another scale is stale
         if viewport.device_pixel_ratio != self.viewport.device_pixel_ratio {
             *self.measured.borrow_mut() = None;
@@ -6616,7 +6655,15 @@ impl ScriptRuntime {
             "appName" => Value::String("Netscape".into()),
             "appCodeName" => Value::String("Mozilla".into()),
             "product" => Value::String("Gecko".into()),
-            "vendor" | "vendorSub" | "productSub" => Value::String("".into()),
+            "vendor" | "vendorSub" => Value::String("".into()),
+            "productSub" => Value::String("20030107".into()),
+            "plugins" => Value::Object(self.intrinsics.navigator_apis.plugins.clone()),
+            "mimeTypes" => Value::Object(self.intrinsics.navigator_apis.mime_types.clone()),
+            "javaEnabled" => self.native_function(
+                navigator_apis::NavFunction::JavaEnabled.into(),
+                "javaEnabled",
+                0,
+            ),
             "platform" => Value::String(
                 match std::env::consts::OS {
                     "windows" => "Win32",
@@ -19303,7 +19350,9 @@ impl ScriptRuntime {
             print_requests: _,
             printing: _,
             display: _,
-            screen_object: _,
+            last_modified: _,
+            screen_objects: _,
+            seen_display: _,
             dom_implementation: _,
             navigator_overrides: _,
             builtins_only: _,
@@ -19589,8 +19638,9 @@ impl ScriptRuntime {
             tracer.trace_promise(promise);
         }
         tracer.trace_value(&self.custom_registry);
-        if let Some(screen) = &*self.screen_object.borrow() {
-            tracer.trace_value(screen);
+        if let Some((screen, orientation)) = &self.screen_objects {
+            tracer.mark_object(screen.clone());
+            tracer.mark_object(orientation.clone());
         }
         if let Some(implementation) = &*self.dom_implementation.borrow() {
             tracer.trace_value(implementation);

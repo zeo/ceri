@@ -1305,6 +1305,7 @@ struct DocumentResponse {
     status: u16,
     policy: Option<String>,
     frame_options: Option<String>,
+    last_modified: Option<String>,
 }
 
 impl Default for DocumentResponse {
@@ -1313,6 +1314,7 @@ impl Default for DocumentResponse {
             status: 200,
             policy: None,
             frame_options: None,
+            last_modified: None,
         }
     }
 }
@@ -1460,6 +1462,7 @@ fn load_provider_document_at(
         served.status = response.status();
         served.policy = response.headers().get("content-security-policy").cloned();
         served.frame_options = response.headers().get("x-frame-options").cloned();
+        served.last_modified = response.headers().get("last-modified").cloned();
     }
     Ok(Some((request.url().clone(), resource)))
 }
@@ -2377,11 +2380,14 @@ impl Browser {
         inspector::inspect_node_json(page, node_id)
     }
 
-    // paces animation frames and the frames of anything in motion by the display's refresh
     pub fn set_display(&mut self, size: (f32, f32), available: [f32; 4]) {
+        if self.display == Some((size, available)) {
+            return;
+        }
         self.display = Some((size, available));
         if let Some(page) = self.page.as_mut() {
             page.runtime.set_display(size, available);
+            self.evaluate_media_queries();
         }
     }
 
@@ -2394,9 +2400,11 @@ impl Browser {
         if let Some(page) = self.page.as_mut() {
             let (w, h) = (self.viewport.width, self.viewport.height);
             page.runtime.set_display((w, h), [0.0, 0.0, w, h]);
+            self.evaluate_media_queries();
         }
     }
 
+    // paces animation frames and the frames of anything in motion by the display's refresh
     pub fn set_refresh_rate(&mut self, millihertz: u32) {
         self.frame_interval = frame_interval(millihertz);
         if let Some(page) = self.page.as_mut() {
@@ -2755,6 +2763,7 @@ impl Browser {
         let mut runtime = self.alloc_page_runtime(document.clone(), url.clone());
         let inspecting = crate::devtools_serving() || self.inspection.attached();
         self.configure_page_runtime(&mut runtime, true, true, inspecting);
+        runtime.set_last_modified(response.last_modified.as_deref());
         for failure in failed_sheets {
             runtime.report(failure);
         }
@@ -12961,6 +12970,53 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
                 "0,{} {} {} 255,InvalidStateError",
                 expected.red, expected.green, expected.blue
             ))
+        );
+    }
+
+    #[test]
+    fn the_screen_tells_when_the_display_changes() {
+        let mut browser = Browser::new(bundle("<p>a</p>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.set_display((1920.0, 1080.0), [0.0, 0.0, 1920.0, 1040.0]);
+        browser
+            .evaluate_script(
+                "const kept = screen;
+                screen.onchange = (event) => console.log('screen', event.target === kept, screen.width, screen.availHeight);
+                screen.orientation.addEventListener('change', () => console.log(screen.orientation.type));",
+            )
+            .expect("listeners should be added");
+        browser.set_display((1920.0, 1080.0), [0.0, 0.0, 1920.0, 1040.0]);
+        assert!(logs(&browser).is_empty());
+        browser.set_display((1920.0, 1080.0), [0.0, 0.0, 1920.0, 1000.0]);
+        browser.set_display((1080.0, 1920.0), [0.0, 0.0, 1080.0, 1880.0]);
+        assert_eq!(
+            logs(&browser),
+            [
+                "screen true 1920 1000",
+                "screen true 1080 1880",
+                "portrait-primary"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_document_says_when_its_server_last_changed_it() {
+        let read = "console.log(Date.parse(document.lastModified) - Date.UTC(2024, 0, 31, 5, 6, 7), document.lastModified.length)";
+        let page = (
+            "/",
+            "last-modified",
+            "Wed, 31 Jan 2024 05:06:07 GMT",
+            "<p>a</p>",
+        );
+        assert_eq!(framed(vec![page], read), ["0 19"]);
+        assert_eq!(
+            logged(
+                "<p>a</p>",
+                "console.log(Math.abs(Date.parse(document.lastModified) - Date.now()) < 5000, document.xmlVersion, document.rootElement, document.prerendering)"
+            ),
+            ["true null null false"]
         );
     }
 

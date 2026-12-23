@@ -22,6 +22,9 @@ pub(super) enum NavFunction {
     HasBeenActive,
     IsActive,
     SendBeacon,
+    JavaEnabled,
+    // a member of navigator.plugins or navigator.mimeTypes, which are empty as ceri has none
+    NoPlugins(&'static str),
     PostTask,
     Yield,
     // ceri reaches no camera, microphone or screen capture, as the permissions answer
@@ -100,6 +103,8 @@ pub(super) struct NavigatorInterfaces {
     pub(super) permissions: ObjectHandle,
     pub(super) storage: ObjectHandle,
     pub(super) locks: ObjectHandle,
+    pub(super) plugins: ObjectHandle,
+    pub(super) mime_types: ObjectHandle,
     pub(super) user_activation: ObjectHandle,
     permission_status: ObjectHandle,
     pub(super) media_devices: ObjectHandle,
@@ -115,6 +120,12 @@ use std::cell::Cell;
 
 fn native(function: NavFunction) -> Native {
     Native::Nav(Rc::new(function))
+}
+
+impl From<NavFunction> for Native {
+    fn from(function: NavFunction) -> Self {
+        native(function)
+    }
 }
 
 pub(super) fn create(
@@ -154,6 +165,16 @@ pub(super) fn create(
     let locks = plain(object_prototype, "LockManager");
     method(&locks, "request", NavFunction::LocksRequest, 2);
     method(&locks, "query", NavFunction::LocksQuery, 0);
+    let plugins = plain(object_prototype, "PluginArray");
+    method(&plugins, "refresh", NavFunction::NoPlugins("refresh"), 0);
+    let mime_types = plain(object_prototype, "MimeTypeArray");
+    for list in [&plugins, &mime_types] {
+        let length = native(NavFunction::NoPlugins("length"));
+        build.getter(list, "length", length, None);
+        method(list, "item", NavFunction::NoPlugins("item"), 1);
+        method(list, "namedItem", NavFunction::NoPlugins("namedItem"), 1);
+        build.method(list, "@@iterator", Native::ArrayValues, 0);
+    }
     let user_activation = plain(object_prototype, "UserActivation");
     for (name, function) in [
         ("hasBeenActive", NavFunction::HasBeenActive),
@@ -269,6 +290,8 @@ pub(super) fn create(
         (&media_devices, "MediaDevices"),
         (&service_workers, "ServiceWorkerContainer"),
         (&permission_status, "PermissionStatus"),
+        (&plugins, "PluginArray"),
+        (&mime_types, "MimeTypeArray"),
     ] {
         let constructor = build.constructor(Native::IllegalConstructor, name, 0, prototype);
         globals.push((name, Value::Object(constructor)));
@@ -277,6 +300,8 @@ pub(super) fn create(
         permissions,
         storage,
         locks,
+        plugins: super::wake_lock::instance(&plugins),
+        mime_types: super::wake_lock::instance(&mime_types),
         user_activation,
         permission_status,
         media_devices,
@@ -600,6 +625,12 @@ impl ScriptRuntime {
                     "Service workers are not supported in ceri",
                 ))))
             }
+            NavFunction::JavaEnabled => Ok(Value::Bool(false)),
+            NavFunction::NoPlugins(member) => Ok(match member {
+                "length" => Value::Number(0.0),
+                "refresh" => Value::Undefined,
+                _ => Value::Null,
+            }),
             NavFunction::GetRegistration => {
                 Ok(Value::Promise(self.fulfilled_promise(Value::Undefined)))
             }

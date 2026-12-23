@@ -647,6 +647,27 @@ impl ScriptRuntime {
         parse_iso(text, &offset).unwrap_or_else(|| parse_legacy(text, &offset))
     }
 
+    pub(crate) fn set_last_modified(&mut self, header: Option<&str>) {
+        self.last_modified = header
+            .map(|text| self.parse_date(text))
+            .filter(|time| time.is_finite());
+    }
+
+    // a document the server gave no time for was modified now
+    pub(super) fn last_modified_text(&self, page: bool) -> String {
+        let served = self.last_modified.filter(|_| page);
+        let at = parts(self.local(served.unwrap_or_else(|| self.now_milliseconds())));
+        format!(
+            "{:02}/{:02}/{:04} {:02}:{:02}:{:02}",
+            at.month + 1.0,
+            at.date,
+            at.year,
+            at.hours,
+            at.minutes,
+            at.seconds
+        )
+    }
+
     pub(super) fn date_value(&self, time: f64, prototype: Option<object::ObjectHandle>) -> Value {
         let prototype = prototype.unwrap_or_else(|| self.intrinsics.date_prototype.clone());
         Value::Object(new_object(JsObject::with_prototype(

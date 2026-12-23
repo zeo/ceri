@@ -144,6 +144,11 @@ pub(crate) enum WindowMethod {
     PerformanceNow,
     // a visualViewport getter, by name
     VisualViewport(&'static str),
+    // a getter of window.screen or of its orientation, by name
+    Screen(&'static str),
+    OrientationLock,
+    OrientationUnlock,
+    PerformanceToJson,
     PerformanceMark,
     PerformanceMeasure,
     PerformanceEntries,
@@ -4327,6 +4332,7 @@ impl ScriptRuntime {
                 self.dispatch(&event, target)?;
             }
         }
+        self.report_display()?;
         self.drain_microtasks()
     }
 
@@ -4525,6 +4531,7 @@ impl ScriptRuntime {
                 "setResourceTimingBufferSize",
                 WindowMethod::PerformanceSetResourceTimingBufferSize,
             ),
+            ("toJSON", WindowMethod::PerformanceToJson),
         ];
         let methods: Vec<(String, Value)> = methods
             .into_iter()
@@ -4532,6 +4539,7 @@ impl ScriptRuntime {
                 let length = u32::from(!matches!(
                     method,
                     WindowMethod::PerformanceNow
+                        | WindowMethod::PerformanceToJson
                         | WindowMethod::PerformanceEntries
                         | WindowMethod::PerformanceClearResourceTimings
                 ));
@@ -4657,6 +4665,38 @@ impl ScriptRuntime {
                 self.call_computed_style_trap(trap, node, pseudo, first, &arguments)?
             }
             WindowMethod::PerformanceNow => Value::Number(self.page_time.now()),
+            WindowMethod::PerformanceToJson => {
+                let mut entries = Vec::new();
+                for name in ["timeOrigin", "timing", "navigation"] {
+                    entries.push((name.to_string(), self.get_property(&this, name)?));
+                }
+                self.object_from_entries(entries)
+            }
+            WindowMethod::Screen(name) => self.screen_member(&this, name)?,
+            WindowMethod::OrientationLock => {
+                let wanted = self.coerce_string(first)?;
+                let known = matches!(
+                    wanted.as_str(),
+                    "any"
+                        | "natural"
+                        | "landscape"
+                        | "portrait"
+                        | "portrait-primary"
+                        | "portrait-secondary"
+                        | "landscape-primary"
+                        | "landscape-secondary"
+                );
+                Value::Promise(if known {
+                    self.rejected_promise_value(dom_exception(
+                        "NotSupportedError",
+                        "screen.orientation.lock() is not available on this device.",
+                    ))
+                } else {
+                    self.rejected_promise(format!("Failed to execute 'lock' on 'ScreenOrientation': The provided value '{wanted}' is not a valid enum value of type OrientationLockType."))
+                })
+            }
+            // a window's display is never held to an orientation
+            WindowMethod::OrientationUnlock => Value::Undefined,
             WindowMethod::VisualViewport(name) => {
                 let root = self.document.borrow().root();
                 let (left, top) = self.scroll_position(root);

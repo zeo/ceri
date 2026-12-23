@@ -76,6 +76,7 @@ const HANDLERS: &[(&str, &[&str])] = &[
     ("Performance", &["onresourcetimingbufferfull"]),
     ("PermissionStatus", &["onchange"]),
     ("WakeLockSentinel", &["onrelease"]),
+    ("Screen", &["onchange"]),
     ("ScreenOrientation", &["onchange"]),
     (
         "ServiceWorkerContainer",

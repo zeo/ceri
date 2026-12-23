@@ -225,7 +225,7 @@ const WINDOW_INTERFACES: &str = "\
     FocusEvent FormDataEvent GainNode HashChangeEvent Highlight HighlightRegistry History \
     IIRFilterNode IdleDeadline Image InputEvent IntersectionObserver IntersectionObserverEntry \
     KeyboardEvent KeyframeEffect Location MediaDevices MediaElementAudioSourceNode \
-    MediaQueryList MediaQueryListEvent MediaRecorder MediaStream \
+    MediaQueryList MediaQueryListEvent MediaRecorder MediaStream MimeTypeArray PluginArray \
     MediaStreamAudioDestinationNode MediaStreamTrack MouseEvent MutationObserver \
     MutationRecord NamedNodeMap NavigateEvent Navigation NavigationActivation \
     NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry \

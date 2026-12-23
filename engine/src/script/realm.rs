@@ -452,7 +452,9 @@ const NAVIGATOR_GETTERS: &[&str] = &[
     "gpu",
     "locks",
     "mediaDevices",
+    "mimeTypes",
     "permissions",
+    "plugins",
     "serviceWorker",
     "storage",
     "userActivation",
@@ -545,22 +547,6 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
             "devicePixelContentBoxSize",
         ],
     ),
-    (
-        "Screen",
-        &[
-            "width",
-            "height",
-            "availLeft",
-            "availTop",
-            "availWidth",
-            "availHeight",
-            "colorDepth",
-            "pixelDepth",
-            "isExtended",
-            "orientation",
-        ],
-    ),
-    ("ScreenOrientation", &["type", "angle"]),
     ("CaretPosition", &["offsetNode", "offset"]),
     (
         "MutationRecord",
@@ -772,7 +758,10 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
             ("item", 1),
         ],
     ),
-    ("Navigator", &[("getGamepads", 0), ("sendBeacon", 1)]),
+    (
+        "Navigator",
+        &[("getGamepads", 0), ("javaEnabled", 0), ("sendBeacon", 1)],
+    ),
     ("DOMTokenList", &[("toString", 0)]),
 ];
 
@@ -3166,6 +3155,48 @@ fn init_intl_and_hosts(
         0,
     );
     super::attributes::define_members(build, &hosts["Attr"], &hosts["NamedNodeMap"]);
+    for (interface, names) in [
+        (
+            "Screen",
+            &[
+                "availWidth",
+                "availHeight",
+                "width",
+                "height",
+                "colorDepth",
+                "pixelDepth",
+                "availLeft",
+                "availTop",
+                "orientation",
+                "isExtended",
+            ][..],
+        ),
+        ("ScreenOrientation", &["angle", "type"]),
+    ] {
+        for name in names {
+            build.getter(
+                &hosts[interface],
+                name,
+                Native::Window(super::geometry::WindowMethod::Screen(name)),
+                None,
+            );
+        }
+    }
+    for (name, method, length) in [
+        ("lock", super::geometry::WindowMethod::OrientationLock, 1),
+        (
+            "unlock",
+            super::geometry::WindowMethod::OrientationUnlock,
+            0,
+        ),
+    ] {
+        build.method(
+            &hosts["ScreenOrientation"],
+            name,
+            Native::Window(method),
+            length,
+        );
+    }
     for name in [
         "offsetLeft",
         "offsetTop",
