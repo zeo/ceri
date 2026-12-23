@@ -1954,6 +1954,7 @@ pub struct ScriptRuntime {
     time_zone: Rc<dyn dates::TimeZone>,
     // the locale Intl and navigator.language fall back to
     locale: String,
+    collation: std::cell::OnceCell<Arc<intl::Collation>>,
     host_runtime_info: Option<HostRuntimeInfo>,
     bridge: Option<Box<bridge::BridgeState>>,
     module_cache: BTreeMap<String, ModuleNamespace>,
@@ -3258,6 +3259,7 @@ impl ScriptRuntime {
             page_time: dates::PageTime::new(),
             time_zone: Rc::new(dates::Utc),
             locale: "en-US".to_string(),
+            collation: std::cell::OnceCell::new(),
             host_runtime_info,
             module_cache: BTreeMap::new(),
             resolved_module_urls: HashMap::default(),
@@ -4444,6 +4446,7 @@ impl ScriptRuntime {
 
     pub(crate) fn set_locale(&mut self, locale: String) {
         self.locale = locale;
+        self.collation = std::cell::OnceCell::new();
     }
 
     pub(crate) fn set_file_picker(&mut self, file_picker: Option<Rc<dyn FilePicker>>) {
@@ -19083,6 +19086,7 @@ impl ScriptRuntime {
             page_time: _,
             time_zone: _,
             locale: _,
+            collation: _,
             host_runtime_info: _,
             bridge: _,
             module_cache: _,

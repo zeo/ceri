@@ -3277,13 +3277,7 @@ fn has_property(property: Property, value: u32) -> bool {
         Property::Uppercase => character.is_uppercase(),
         Property::Lowercase => character.is_lowercase(),
         Property::Number => character.is_numeric(),
-        Property::Digit => {
-            character.is_ascii_digit()
-                || ('\u{660}'..='\u{669}').contains(&character)
-                || ('\u{6f0}'..='\u{6f9}').contains(&character)
-                || ('\u{966}'..='\u{96f}').contains(&character)
-                || ('\u{ff10}'..='\u{ff19}').contains(&character)
-        }
+        Property::Digit => super::intl::decimal_digit(character).is_some(),
         Property::Alphabetic => character.is_alphabetic(),
         Property::WhiteSpace => character.is_whitespace(),
         Property::Punctuation => {

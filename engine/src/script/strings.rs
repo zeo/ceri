@@ -1076,12 +1076,12 @@ impl ScriptRuntime {
             }
             M::LocaleCompare => {
                 let other = self.arg_js_str(arguments.first())?;
-                let order = locale_compare(&text, &other);
-                Value::Number(match order {
-                    std::cmp::Ordering::Less => -1.0,
-                    std::cmp::Ordering::Equal => 0.0,
-                    std::cmp::Ordering::Greater => 1.0,
-                })
+                let (locales, options) = (
+                    arguments.get(1).unwrap_or(&Value::Undefined),
+                    arguments.get(2).unwrap_or(&Value::Undefined),
+                );
+                let order = self.compare_in_locale(&text, &other, locales, options)?;
+                Value::Number(f64::from(order as i8))
             }
             M::PadStart | M::PadEnd | M::Repeat | M::Slice | M::Substring | M::Substr => {
                 self.call_string_slice_pad(method, text, arguments)?
@@ -1211,50 +1211,6 @@ impl ScriptRuntime {
             matches!(value, Value::Object(object) if matches!(object.borrow().class, object::ObjectClass::RegExp(_))),
         )
     }
-}
-
-// a locale-insensitive collation: letters compare case-insensitively first, then lowercase
-// before uppercase, as the root collation orders them
-pub(super) fn locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
-    if left.is_ascii() && right.is_ascii() {
-        let (lb, rb) = (left.as_bytes(), right.as_bytes());
-        let mut tie = std::cmp::Ordering::Equal;
-        let min_len = lb.len().min(rb.len());
-        for i in 0..min_len {
-            let (a, b) = (lb[i], rb[i]);
-            if a == b {
-                continue;
-            }
-            let (la, lb_c) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
-            if la != lb_c {
-                return la.cmp(&lb_c);
-            }
-            if tie == std::cmp::Ordering::Equal {
-                tie = if a.is_ascii_lowercase() {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Greater
-                };
-            }
-        }
-        return lb.len().cmp(&rb.len()).then(tie);
-    }
-    let left = crate::unicode::normalize(left, crate::unicode::NormalizationForm::Nfc);
-    let right = crate::unicode::normalize(right, crate::unicode::NormalizationForm::Nfc);
-    let folded = left.chars().flat_map(char::to_lowercase);
-    folded
-        .cmp(right.chars().flat_map(char::to_lowercase))
-        .then_with(|| {
-            left.chars()
-                .zip(right.chars())
-                .find(|(a, b)| a != b)
-                .map(|(a, b)| match (a.is_lowercase(), b.is_lowercase()) {
-                    (true, false) => std::cmp::Ordering::Less,
-                    (false, true) => std::cmp::Ordering::Greater,
-                    _ => a.cmp(&b),
-                })
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
 }
 
 // CSS.escape, the cssom's serialization of an identifier

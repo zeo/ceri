@@ -4693,7 +4693,7 @@ unsafe fn try_fast_leaf_string(
                     }
                 }
             }
-            super::strings::StringMethod::LocaleCompare => {
+            super::strings::StringMethod::LocaleCompare if count_usize <= 1 => {
                 return leaf_string_locale_compare(ctx, count_usize, call);
             }
             super::strings::StringMethod::CharAt if count_usize <= 1 => {
@@ -4930,11 +4930,9 @@ unsafe fn leaf_string_locale_compare(ctx: &mut JitCtx, count_usize: usize, call:
                 None
             };
             if let Some(other) = other_opt {
-                let num = match super::strings::locale_compare(text, other) {
-                    std::cmp::Ordering::Less => -1.0,
-                    std::cmp::Ordering::Equal => 0.0,
-                    std::cmp::Ordering::Greater => 1.0,
-                };
+                let collation = (*ctx.rt).collation();
+                let order = collation.compare(text, other, collation.defaults());
+                let num = f64::from(order as i8);
                 for i in call.return_base..call.sp_len {
                     drop_slot_fast(stack_ptr.add(i));
                 }

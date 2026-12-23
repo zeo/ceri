@@ -1,16 +1,20 @@
 // a compact Intl: number, date, plural, relative-time and collation formatting for English
 // and the common European locales, enough for apps that format dates, money and counts
 
+use super::locale::LocaleTag;
 use super::numbers::{round_digits, shortest_digits};
 use super::object::{JsObject, ObjectClass, new_object};
 use super::operations::is_primitive;
-use super::strings::locale_compare;
 use super::*;
 
+mod collation;
+mod collation_data;
 mod compact_patterns_data;
 mod date_patterns;
 mod date_patterns_data;
 mod relative_patterns_data;
+
+pub(super) use collation::{CaseFirst, Collation, Comparison, Sensitivity, decimal_digit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Language {
@@ -581,10 +585,17 @@ impl DateOptions {
     }
 }
 
-#[derive(Clone, Debug)]
 pub(super) struct CollatorOptions {
-    numeric: bool,
-    base: bool,
+    locale: String,
+    usage: &'static str,
+    collation: Arc<Collation>,
+    comparison: Comparison,
+}
+
+impl std::fmt::Debug for CollatorOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.locale)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1365,70 +1376,143 @@ fn relative_parts(
     Some(parts)
 }
 
-fn natural_compare(left: &str, right: &str, base: bool) -> std::cmp::Ordering {
-    let fold = |text: &str| {
-        if base {
-            text.to_lowercase()
-        } else {
-            text.to_string()
-        }
-    };
-    let (left, right) = (fold(left), fold(right));
-    let mut a = left.chars().peekable();
-    let mut b = right.chars().peekable();
-    loop {
-        match (a.peek().copied(), b.peek().copied()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let mut first = String::new();
-                while let Some(digit) = a.peek().copied().filter(char::is_ascii_digit) {
-                    first.push(digit);
-                    a.next();
-                }
-                let mut second = String::new();
-                while let Some(digit) = b.peek().copied().filter(char::is_ascii_digit) {
-                    second.push(digit);
-                    b.next();
-                }
-                let first = first.trim_start_matches('0');
-                let second = second.trim_start_matches('0');
-                let order = first
-                    .len()
-                    .cmp(&second.len())
-                    .then_with(|| first.cmp(second));
-                if order != std::cmp::Ordering::Equal {
-                    return order;
-                }
-            }
-            (Some(x), Some(y)) => {
-                let order = locale_compare(&x.to_string(), &y.to_string());
-                if order != std::cmp::Ordering::Equal {
-                    return order;
-                }
-                a.next();
-                b.next();
-            }
-        }
-    }
-}
-
 fn argument(arguments: &[Value], index: usize) -> Value {
     arguments.get(index).cloned().unwrap_or(Value::Undefined)
 }
 
 impl ScriptRuntime {
     pub(super) fn locale_argument(&mut self, value: &Value) -> Result<String, ScriptError> {
-        Ok(match value {
-            Value::Undefined => self.locale.clone(),
+        let text = match value {
+            Value::Undefined => return Ok(self.locale.clone()),
             Value::String(text) => text.to_string(),
-            Value::Array(list) => match list.borrow().first() {
-                Some(Value::String(text)) => text.to_string(),
-                _ => self.locale.clone(),
-            },
+            Value::Number(_) | Value::Bool(_) => return Ok(self.locale.clone()),
+            Value::Array(list) => {
+                let Some(first) = list.borrow().first().cloned() else {
+                    return Ok(self.locale.clone());
+                };
+                self.coerce_string(first)?.to_string()
+            }
             other => self.coerce_string(other.clone())?,
+        };
+        match LocaleTag::parse(&text) {
+            Some(tag) => Ok(tag.tag()),
+            None => Err(self.invalid_locale()),
+        }
+    }
+
+    pub(super) fn collation(&self) -> &Collation {
+        self.collation.get_or_init(|| Collation::of(&self.locale))
+    }
+
+    fn collator_choice(
+        &mut self,
+        options: &Value,
+        key: &str,
+        allowed: &[&'static str],
+    ) -> Result<Option<&'static str>, ScriptError> {
+        let Some(text) = self.option_text(options, key)? else {
+            return Ok(None);
+        };
+        match allowed.iter().find(|choice| **choice == text) {
+            Some(choice) => Ok(Some(choice)),
+            None => Err(self.range_error(format!(
+                "Value {text} out of range for Intl.Collator options property {key}"
+            ))),
+        }
+    }
+
+    pub(super) fn collator_options(
+        &mut self,
+        locales: &Value,
+        options: &Value,
+    ) -> Result<CollatorOptions, ScriptError> {
+        let requested = self.locale_argument(locales)?;
+        if matches!(options, Value::Null) {
+            return Err(self.type_error("Intl.Collator called on null or undefined"));
+        }
+        let usage = self
+            .collator_choice(options, "usage", &["sort", "search"])?
+            .unwrap_or("sort");
+        let numeric = match self.option_value(options, "numeric")? {
+            Value::Undefined => None,
+            value => Some(value.truthy()),
+        };
+        let first = self.collator_choice(options, "caseFirst", &["upper", "lower", "false"])?;
+        let sensitivity = self.collator_choice(
+            options,
+            "sensitivity",
+            &["base", "accent", "case", "variant"],
+        )?;
+        let ignore = match self.option_value(options, "ignorePunctuation")? {
+            Value::Undefined => None,
+            value => Some(value.truthy()),
+        };
+
+        let tag = LocaleTag::parse(&requested);
+        let keyword = |key| tag.as_ref().and_then(|tag| tag.keyword(key));
+        let mut locale = tag.as_ref().map_or(requested.clone(), LocaleTag::base_name);
+        let mut kept = String::new();
+        let asked_first = keyword("kf").filter(|_| first.is_none());
+        if let Some(value @ ("upper" | "lower" | "false")) = asked_first {
+            kept.push_str("-kf-");
+            kept.push_str(value);
+        }
+        let asked_numeric = keyword("kn").filter(|_| numeric.is_none());
+        match asked_numeric {
+            Some("") => kept.push_str("-kn"),
+            Some("false") => kept.push_str("-kn-false"),
+            _ => {}
+        }
+        let collation = Collation::of(&locale);
+        let mut comparison = collation.defaults();
+        match first.or(asked_first) {
+            Some("upper") => comparison.case_first = CaseFirst::Upper,
+            Some("lower") => comparison.case_first = CaseFirst::Lower,
+            Some("false") => comparison.case_first = CaseFirst::Off,
+            _ => {}
+        }
+        comparison.numeric = numeric.unwrap_or(asked_numeric == Some(""));
+        comparison.sensitivity = match sensitivity {
+            Some("base") => Sensitivity::Base,
+            Some("accent") => Sensitivity::Accent,
+            Some("case") => Sensitivity::Case,
+            _ => Sensitivity::Variant,
+        };
+        if let Some(ignore) = ignore {
+            comparison.ignore_punctuation = ignore;
+        }
+        if !kept.is_empty() {
+            locale.push_str("-u");
+            locale.push_str(&kept);
+        }
+        Ok(CollatorOptions {
+            locale,
+            usage,
+            collation,
+            comparison,
         })
+    }
+
+    pub(super) fn compare_in_locale(
+        &mut self,
+        left: &str,
+        right: &str,
+        locales: &Value,
+        options: &Value,
+    ) -> Result<std::cmp::Ordering, ScriptError> {
+        if matches!((locales, options), (Value::Undefined, Value::Undefined)) {
+            let collation = self.collation();
+            return Ok(collation.compare(left, right, collation.defaults()));
+        }
+        let options = self.collator_options(locales, options)?;
+        Ok(options.collation.compare(left, right, options.comparison))
+    }
+
+    fn option_value(&mut self, options: &Value, key: &str) -> Result<Value, ScriptError> {
+        if is_primitive(options) {
+            return Ok(Value::Undefined);
+        }
+        self.get_property(options, key)
     }
 
     pub(super) fn option_text(
@@ -2025,15 +2109,9 @@ impl ScriptRuntime {
                 Ok(self.intl_object(IntlState::Date(Rc::new(options)), prototype))
             }
             M::CollatorConstructor => {
-                let numeric =
-                    !is_primitive(&second) && self.get_property(&second, "numeric")?.truthy();
-                let sensitivity = self.option_text(&second, "sensitivity")?;
-                let base = matches!(sensitivity.as_deref(), Some("base" | "accent"));
+                let options = self.collator_options(&first, &second)?;
                 let prototype = self.intrinsics.intl_prototypes[2].clone();
-                Ok(self.intl_object(
-                    IntlState::Collator(Rc::new(CollatorOptions { numeric, base })),
-                    prototype,
-                ))
+                Ok(self.intl_object(IntlState::Collator(Rc::new(options)), prototype))
             }
             M::PluralRulesConstructor => {
                 let locale = self.locale_argument(&first)?;
@@ -2271,16 +2349,8 @@ impl ScriptRuntime {
             M::Compare(options) => {
                 let left = self.coerce_string(first)?;
                 let right = self.coerce_string(second)?;
-                let order = if options.numeric || options.base {
-                    natural_compare(&left, &right, options.base)
-                } else {
-                    locale_compare(&left, &right)
-                };
-                Ok(Value::Number(match order {
-                    std::cmp::Ordering::Less => -1.0,
-                    std::cmp::Ordering::Equal => 0.0,
-                    std::cmp::Ordering::Greater => 1.0,
-                }))
+                let order = options.collation.compare(&left, &right, options.comparison);
+                Ok(Value::Number(f64::from(order as i8)))
             }
             M::Select => {
                 let state = self.intl_state(&this)?;
@@ -2498,6 +2568,37 @@ impl ScriptRuntime {
                 ),
                 ("numberingSystem".to_string(), Value::String("latn".into())),
             ],
+            IntlState::Collator(options) => {
+                let text = |name: &str, value: &str| (name.into(), Value::String(value.into()));
+                let comparison = &options.comparison;
+                vec![
+                    text("locale", &options.locale),
+                    text("usage", options.usage),
+                    text(
+                        "sensitivity",
+                        match comparison.sensitivity {
+                            Sensitivity::Base => "base",
+                            Sensitivity::Accent => "accent",
+                            Sensitivity::Case => "case",
+                            Sensitivity::Variant => "variant",
+                        },
+                    ),
+                    (
+                        "ignorePunctuation".into(),
+                        Value::Bool(comparison.ignore_punctuation),
+                    ),
+                    text("collation", "default"),
+                    ("numeric".into(), Value::Bool(comparison.numeric)),
+                    text(
+                        "caseFirst",
+                        match comparison.case_first {
+                            CaseFirst::Upper => "upper",
+                            CaseFirst::Lower => "lower",
+                            CaseFirst::Off => "false",
+                        },
+                    ),
+                ]
+            }
             _ => vec![(
                 "locale".to_string(),
                 Value::String(self.locale.as_str().into()),
@@ -2679,9 +2780,68 @@ mod tests {
         assert_eq!(text(-1.0, "day").as_deref(), Some("yesterday"));
         assert_eq!(text(3.0, "hours").as_deref(), Some("in 3 hours"));
         assert_eq!(text(3.0, "decade"), None);
+    }
+
+    #[test]
+    fn texts_that_start_alike_still_sort_by_their_whole_letters_and_numbers() {
+        let mut runtime = ScriptRuntime::with_resources(
+            Rc::new(RefCell::new(Document::parse_markup("").unwrap())),
+            ResourceBundle::default(),
+            AppUrl::parse("https://app.ceri.invalid/").unwrap(),
+        );
+        runtime
+            .execute(
+                r#"const order = (locale, options, ...words) =>
+                    console.log(words.sort(new Intl.Collator(locale, options).compare).join());
+                order('en', {numeric: true}, 'v19', 'v2', 'é110', 'é19');
+                order('en', {}, 'ae\u0301', 'aez', 'ae');
+                order('zh', {}, 'ze', 'zé');
+                console.log(/^\p{Nd}+$/u.test('7٣๔'), /\p{Nd}/u.test('²'));"#,
+            )
+            .unwrap();
         assert_eq!(
-            natural_compare("item10", "item9", false),
-            std::cmp::Ordering::Greater
+            runtime.logs(),
+            ["é19,é110,v2,v19", "ae,ae\u{301},aez", "zé,ze", "true false"]
+        );
+    }
+
+    #[test]
+    fn collators_and_locale_compare_share_locales_and_options() {
+        let document = crate::dom::Document::parse_markup("<p></p>").expect("markup parses");
+        let mut runtime = ScriptRuntime::with_resources(
+            std::rc::Rc::new(std::cell::RefCell::new(document)),
+            Default::default(),
+            crate::AppUrl::parse("https://app.ceri.invalid/").expect("base URL"),
+        );
+        runtime.execute(
+            r#"
+            const text = f => { try { return String(f()); } catch (e) { return `${e.name}: ${e.message}`; } };
+            const shown = (...a) => JSON.stringify(new Intl.Collator(...a).resolvedOptions());
+            console.log(text(() => ['z', 'ä', 'a'].sort((a, b) => a.localeCompare(b, 'sv'))));
+            console.log(text(() => ['z', 'ä', 'a'].sort((a, b) => a.localeCompare(b))));
+            console.log('a'.localeCompare('Á', undefined, { sensitivity: 'base' }));
+            console.log(shown('sv', { numeric: true, caseFirst: 'upper', sensitivity: 'base' }));
+            console.log(shown('de-u-kn'));
+            console.log(text(() => new Intl.Collator('en', { sensitivity: 'x' })));
+            console.log(text(() => 'a'.localeCompare('b', 'x_')));
+            let order = 0;
+            for (let i = 0; i < 5000; i++) order += 'item10'.localeCompare('item9', 'en', { numeric: true });
+            console.log(order);
+            "#,
+        )
+        .expect("script runs");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "a,z,ä",
+                "a,ä,z",
+                "0",
+                r#"{"locale":"sv","usage":"sort","sensitivity":"base","ignorePunctuation":false,"collation":"default","numeric":true,"caseFirst":"upper"}"#,
+                r#"{"locale":"de-u-kn","usage":"sort","sensitivity":"variant","ignorePunctuation":false,"collation":"default","numeric":true,"caseFirst":"false"}"#,
+                "RangeError: Value x out of range for Intl.Collator options property sensitivity",
+                "RangeError: Incorrect locale information provided",
+                "5000",
+            ]
         );
     }
 }

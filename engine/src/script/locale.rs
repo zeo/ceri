@@ -210,7 +210,7 @@ impl LocaleTag {
         name
     }
 
-    fn keyword(&self, key: &str) -> Option<&str> {
+    pub(super) fn keyword(&self, key: &str) -> Option<&str> {
         self.keywords
             .iter()
             .find(|(held, _)| held == key)
@@ -429,7 +429,7 @@ impl ScriptRuntime {
         )))
     }
 
-    fn invalid_locale(&mut self) -> ScriptError {
+    pub(super) fn invalid_locale(&mut self) -> ScriptError {
         self.range_error("Incorrect locale information provided")
     }
 
