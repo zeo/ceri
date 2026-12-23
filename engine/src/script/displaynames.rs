@@ -1,7 +1,6 @@
-// Intl.DisplayNames in English, the one language ceri's Intl speaks, from the CLDR names in
-// display_names_data.rs
+// Intl.DisplayNames: the CLDR names of codes in the language asked for
 
-use super::display_names_data::*;
+use super::intl::Texts;
 use super::locale::LocaleTag;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, new_object};
 use super::operations::{is_primitive, plain_object};
@@ -17,6 +16,7 @@ pub(super) enum DisplayMember {
 
 #[derive(Debug)]
 pub(super) struct DisplayOptions {
+    locale: String,
     style: &'static str,
     kind: &'static str,
     fallback: &'static str,
@@ -37,27 +37,77 @@ const KINDS: [&str; 6] = [
     "dateTimeField",
 ];
 
-// (field, long, short, narrow)
-const FIELDS: [(&str, &str, &str, &str); 12] = [
-    ("era", "era", "era", "era"),
-    ("year", "year", "yr.", "yr"),
-    ("quarter", "quarter", "qtr.", "qtr"),
-    ("month", "month", "mo.", "mo"),
-    ("weekOfYear", "week", "wk.", "wk"),
-    ("weekday", "day of the week", "day of wk.", "day of wk."),
-    ("day", "day", "day", "day"),
-    ("dayPeriod", "AM/PM", "AM/PM", "AM/PM"),
-    ("hour", "hour", "hr.", "hr"),
-    ("minute", "minute", "min.", "min"),
-    ("second", "second", "sec.", "sec"),
-    ("timeZoneName", "time zone", "zone", "zone"),
-];
+// the table a subtag after the language is named in, none for a variant
+fn place(part: &str) -> Option<&'static str> {
+    match part.len() {
+        4 if part.bytes().all(|byte| byte.is_ascii_alphabetic()) => Some("script"),
+        2 | 3 => Some("region"),
+        _ => None,
+    }
+}
 
-fn find(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
-    table
-        .iter()
-        .find(|(held, _)| *held == key)
-        .map(|(_, name)| *name)
+impl DisplayOptions {
+    // a name in the style asked for, where the styles have names of their own
+    fn name(&self, texts: &Texts, table: &str, code: &str) -> Option<&'static str> {
+        let names = texts.fields(&format!("{table}:{code}"));
+        let style = match self.style {
+            "long" => 0,
+            "short" => 1,
+            _ => 2,
+        };
+        names
+            .get(style)
+            .filter(|name| !name.is_empty())
+            .or(names.first())
+            .copied()
+    }
+
+    // the dialect's name when CLDR has one for the tag or a leading part of it, otherwise the
+    // language, with the script, region and variants left over in parentheses
+    fn language_name(&self, texts: &Texts, tag: &LocaleTag) -> Option<String> {
+        let base = tag.base_name();
+        let (language, rest) = base.split_once('-').unwrap_or((&base, ""));
+        let mut rest: Vec<&str> = rest.split('-').filter(|part| !part.is_empty()).collect();
+        let mut name = None;
+        if self.language_display == "dialect" {
+            let own = rest.iter().take_while(|part| place(part).is_some()).count();
+            let names = texts.fields(&format!("dialect:{language}-{}", rest[..own].join("-")));
+            let short = names.get(1).filter(|_| self.style != "long");
+            if let Some(found) = short.or(names.first()) {
+                name = Some(*found);
+                rest.drain(..own);
+            }
+        }
+        let name = name.or_else(|| self.name(texts, "language", language));
+        if rest.is_empty() {
+            return name.map(str::to_string);
+        }
+        let details: Vec<String> = rest
+            .iter()
+            .map(|part| {
+                let Some(table) = place(part) else {
+                    let variant = texts.get(&format!("variant:{part}"));
+                    return variant.map_or_else(|| part.to_ascii_uppercase(), str::to_string);
+                };
+                self.name(texts, "within", part)
+                    .or_else(|| self.name(texts, table, part))
+                    .unwrap_or(part)
+                    .replace('(', "[")
+                    .replace(')', "]")
+                    .replace('\u{ff08}', "\u{ff3b}")
+                    .replace('\u{ff09}', "\u{ff3d}")
+            })
+            .collect();
+        let pattern = texts.fields("details");
+        let [pattern, joiner] = pattern[..] else {
+            return None;
+        };
+        Some(
+            pattern
+                .replace("{1}", &details.join(joiner))
+                .replace("{0}", name.unwrap_or(language)),
+        )
+    }
 }
 
 pub(super) fn create(
@@ -107,51 +157,6 @@ pub(super) fn create(
     DisplayInterfaces { prototype }
 }
 
-// the English name for a language tag: a dialect name when CLDR has one for the tag or a part
-// of it, otherwise the language with its script, region and variants in parentheses
-fn language_name(tag: &LocaleTag, dialect: bool) -> Option<String> {
-    let base = tag.base_name();
-    let mut parts: Vec<&str> = base.split('-').collect();
-    let language = parts.remove(0);
-    let mut name = None;
-    let mut rest = parts.clone();
-    if dialect {
-        // the longest leading part of the tag that has a dialect name
-        for take in (1..=parts.len()).rev() {
-            let candidate = std::iter::once(language)
-                .chain(parts[..take].iter().copied())
-                .collect::<Vec<_>>()
-                .join("-");
-            if let Some(found) = find(DIALECT_NAMES, &candidate) {
-                name = Some(found.to_string());
-                rest = parts[take..].to_vec();
-                break;
-            }
-        }
-    }
-    let name = match name {
-        Some(name) => name,
-        None => find(LANGUAGE_NAMES, language)?.to_string(),
-    };
-    let details: Vec<String> = rest
-        .iter()
-        .map(|part| {
-            if part.len() == 4 && part.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-                find(SCRIPT_NAMES, part).unwrap_or(part).to_string()
-            } else if part.len() <= 3 {
-                find(REGION_NAMES, part).unwrap_or(part).to_string()
-            } else {
-                part.to_string()
-            }
-        })
-        .collect();
-    Some(if details.is_empty() {
-        name
-    } else {
-        format!("{name} ({})", details.join(", "))
-    })
-}
-
 impl ScriptRuntime {
     fn display_options(value: &Value) -> Option<Rc<DisplayOptions>> {
         match value {
@@ -195,7 +200,8 @@ impl ScriptRuntime {
             return Err(self.type_error("Constructor Intl.DisplayNames requires 'new'"));
         }
         let locales = arguments.first().cloned().unwrap_or(Value::Undefined);
-        self.locale_argument(&locales)?;
+        let locale = self.locale_argument(&locales)?;
+        let locale = LocaleTag::parse(&locale).map_or(locale, |tag| tag.base_name());
         let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
         if is_primitive(&options) {
             return Err(self.type_error("Intl.DisplayNames needs an options object with a type"));
@@ -223,6 +229,7 @@ impl ScriptRuntime {
         Ok(Value::Object(new_object(JsObject::with_prototype(
             Some(prototype),
             ObjectClass::DisplayNames(Rc::new(DisplayOptions {
+                locale,
                 style,
                 kind,
                 fallback,
@@ -247,7 +254,7 @@ impl ScriptRuntime {
         let text = |text: &str| Value::String(text.to_string().into());
         if member == DisplayMember::ResolvedOptions {
             let mut entries = vec![
-                ("locale".to_string(), text("en")),
+                ("locale".to_string(), text(&options.locale)),
                 ("style".to_string(), text(options.style)),
                 ("type".to_string(), text(options.kind)),
                 ("fallback".to_string(), text(options.fallback)),
@@ -264,6 +271,8 @@ impl ScriptRuntime {
         let code = self.coerce_string(code)?;
         let invalid = |runtime: &mut Self| runtime.range_error(format!("invalid_argument: {code}"));
         let all = |predicate: fn(u8) -> bool| code.bytes().all(predicate);
+        let texts = Texts::names(&options.locale);
+        let named = |table: &str, code: &str| options.name(&texts, table, code).map(str::to_string);
         // the code checked and in canonical case, and the name when CLDR has one
         let (canonical, name): (String, Option<String>) = match options.kind {
             "language" => {
@@ -272,7 +281,7 @@ impl ScriptRuntime {
                 let Some(tag) = tag else {
                     return Err(invalid(self));
                 };
-                let name = language_name(&tag, options.language_display == "dialect");
+                let name = options.language_name(&texts, &tag);
                 (tag.base_name(), name)
             }
             "region" => {
@@ -282,7 +291,7 @@ impl ScriptRuntime {
                     return Err(invalid(self));
                 }
                 let code = code.to_ascii_uppercase();
-                let name = find(REGION_NAMES, &code).map(str::to_string);
+                let name = named("region", &code);
                 (code, name)
             }
             "script" => {
@@ -291,7 +300,7 @@ impl ScriptRuntime {
                 }
                 let mut code = code.to_ascii_lowercase();
                 code[..1].make_ascii_uppercase();
-                let name = find(SCRIPT_NAMES, &code).map(str::to_string);
+                let name = named("script", &code);
                 (code, name)
             }
             "currency" => {
@@ -299,7 +308,10 @@ impl ScriptRuntime {
                     return Err(invalid(self));
                 }
                 let code = code.to_ascii_uppercase();
-                let name = find(CURRENCY_NAMES, &code).map(str::to_string);
+                let name = texts
+                    .fields(&format!("currency:{code}"))
+                    .first()
+                    .map(|name| name.to_string());
                 (code, name)
             }
             "calendar" => {
@@ -312,26 +324,14 @@ impl ScriptRuntime {
                     return Err(invalid(self));
                 }
                 let code = code.to_ascii_lowercase();
-                let lookup = if code == "gregorian" {
-                    "gregory"
-                } else {
-                    code.as_str()
-                };
-                let name = find(CALENDAR_NAMES, lookup).map(str::to_string);
+                let name = named("calendar", &code);
                 (code, name)
             }
             _ => {
-                let Some(&(_, long, short, narrow)) =
-                    FIELDS.iter().find(|(field, _, _, _)| *field == code)
-                else {
+                let Some(name) = named("dateTimeField", &code) else {
                     return Err(invalid(self));
                 };
-                let name = match options.style {
-                    "short" => short,
-                    "narrow" => narrow,
-                    _ => long,
-                };
-                (code.clone(), Some(name.to_string()))
+                (code.clone(), Some(name))
             }
         };
         Ok(match (name, options.fallback) {
@@ -363,7 +363,7 @@ mod tests {
                     language.of("de-CH"), standard.of("sr-Latn"), names("region").of("de"), names("region").of("419"),
                     names("script").of("cyrl"), names("currency").of("eur"), names("calendar").of("gregory"),
                     names("dateTimeField").of("weekday"), names("dateTimeField", { style: "short" }).of("hour"),
-                    names("region").of("XA"), names("region", { fallback: "none" }).of("XA"),
+                    names("region").of("XA"), names("region", { fallback: "none" }).of("QQ"),
                     language.resolvedOptions().languageDisplay, new Intl.DisplayNames("de", { type: "region" }).resolvedOptions().locale,
                 ];
                 for (make of [() => new Intl.DisplayNames("en"), () => names("region").of("USA"),
@@ -378,9 +378,9 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some(
-                "American English|English (United States)|French|Traditional Chinese (Hong Kong SAR)|\
-                 Swiss High German|Serbian (Latin)|Germany|Latin America|Cyrillic|Euro|Gregorian Calendar|\
-                 day of the week|hr.|XA||dialect|en|TypeError|RangeError|RangeError|RangeError"
+                "American English|English (United States)|French|\
+                 Chinese (Traditional, Hong Kong SAR China)|Swiss High German|Serbian (Latin)|Germany|Latin America|Cyrillic|Euro|Gregorian Calendar|\
+                 day of the week|hr.|Pseudo-Accents||dialect|de|TypeError|RangeError|RangeError|RangeError"
             )
         );
     }

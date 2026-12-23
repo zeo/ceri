@@ -1,7 +1,8 @@
-// Intl.DurationFormat in English: each unit's style and display resolved as ECMA-402 orders
-// them, numeric hours, minutes and seconds joined with colons, fractional units folded into
-// the unit before them, and the parts joined as an English unit list
+// Intl.DurationFormat: each unit's style and display resolved as ECMA-402 orders them, numeric
+// hours, minutes and seconds joined as on a clock, fractional units folded into the unit before
+// them, and the parts joined as a list of units
 
+use super::intl::{duration_number, list_parts};
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, new_object};
 use super::operations::{is_primitive, plain_object};
 use super::realm::{Builder, Native};
@@ -28,28 +29,10 @@ const UNITS: [&str; 10] = [
     "nanoseconds",
 ];
 
-// (long singular, long plural, short singular, short plural, narrow)
-const NAMES: [(&str, &str, &str, &str, &str); 10] = [
-    ("year", "years", "yr", "yrs", "y"),
-    ("month", "months", "mth", "mths", "m"),
-    ("week", "weeks", "wk", "wks", "w"),
-    ("day", "days", "day", "days", "d"),
-    ("hour", "hours", "hr", "hr", "h"),
-    ("minute", "minutes", "min", "min", "m"),
-    ("second", "seconds", "sec", "sec", "s"),
-    ("millisecond", "milliseconds", "ms", "ms", "ms"),
-    (
-        "microsecond",
-        "microseconds",
-        "\u{3bc}s",
-        "\u{3bc}s",
-        "\u{3bc}s",
-    ),
-    ("nanosecond", "nanoseconds", "ns", "ns", "ns"),
-];
-
 #[derive(Debug)]
 pub(super) struct DurationOptions {
+    locale: String,
+    numbering: &'static str,
     style: &'static str,
     // each unit's style and whether it shows when zero
     units: [(&'static str, &'static str); 10],
@@ -108,18 +91,6 @@ pub(super) fn create(
     DurationInterfaces { prototype }
 }
 
-fn grouped(value: u64) -> String {
-    let digits = value.to_string();
-    let mut text = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            text.push(',');
-        }
-        text.push(digit);
-    }
-    text
-}
-
 // a piece of the formatted text, with the unit a number belongs to
 struct Piece {
     kind: &'static str,
@@ -161,17 +132,13 @@ impl ScriptRuntime {
         new_target: Value,
     ) -> Result<Value, ScriptError> {
         let locales = arguments.first().cloned().unwrap_or(Value::Undefined);
-        self.locale_argument(&locales)?;
+        let locale = self.locale_argument(&locales)?;
         let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
         if !matches!(options, Value::Undefined) && is_primitive(&options) {
             return Err(self.type_error("Options must be an object"));
         }
         self.duration_choice(&options, "localeMatcher", &["lookup", "best fit"])?;
-        if let Some(system) = self.option_text(&options, "numberingSystem")?
-            && !(3..=8).contains(&system.len())
-        {
-            return Err(self.range_error("Invalid numberingSystem"));
-        }
+        let (locale, numbering) = self.numbering(&locale, &options)?;
         let style = self
             .duration_choice(&options, "style", &["long", "short", "narrow", "digital"])?
             .unwrap_or("short");
@@ -254,6 +221,8 @@ impl ScriptRuntime {
         Ok(Value::Object(new_object(JsObject::with_prototype(
             Some(prototype),
             ObjectClass::DurationFormat(Rc::new(DurationOptions {
+                locale,
+                numbering,
                 style,
                 units,
                 fractional_digits,
@@ -289,145 +258,74 @@ impl ScriptRuntime {
         Ok(record)
     }
 
-    fn duration_pieces(&self, options: &DurationOptions, record: [f64; 10]) -> Vec<Vec<Piece>> {
+    fn duration_pieces(options: &DurationOptions, record: [f64; 10]) -> Vec<Vec<Piece>> {
         let negative = record.iter().any(|value| *value < 0.0);
+        let language = options.locale.split('-').next().unwrap_or_default();
+        let separator = if matches!(language, "da" | "fi" | "id") {
+            "."
+        } else {
+            ":"
+        };
         let mut signed = false;
         let mut groups: Vec<Vec<Piece>> = Vec::new();
         let mut clock: Vec<Piece> = Vec::new();
-        let mut index = 0;
-        while index < UNITS.len() {
-            let (style, display) = options.units[index];
-            let unit = UNITS[index];
+        for (index, &(style, display)) in options.units.iter().enumerate() {
+            if style == "fractional" {
+                continue;
+            }
             let mut value = record[index].abs();
+            let mut fraction = (0, 0);
             // fractional units below fold into this one as its decimals
-            let folds = index < 9 && options.units[index + 1].0 == "fractional";
-            let mut fraction = String::new();
-            if folds {
-                let mut scaled: f64 = 0.0;
-                let mut scale = 1.0;
-                for (below, amount) in record.iter().enumerate().skip(index + 1) {
-                    if options.units[below].0 != "fractional" {
-                        break;
-                    }
-                    scale *= 1000.0;
-                    scaled += amount.abs() / scale;
-                }
-                value += scaled.trunc();
-                let remainder = scaled.fract();
-                let digits = options.fractional_digits;
-                let mut text = format!("{:.9}", remainder);
-                text = text.trim_start_matches('0').to_string();
-                let mut decimals = text.trim_start_matches('.').to_string();
-                match digits {
-                    Some(digits) => decimals.truncate(digits as usize),
-                    None => decimals = decimals.trim_end_matches('0').to_string(),
-                }
-                if let Some(digits) = digits {
-                    while decimals.len() < digits as usize {
-                        decimals.push('0');
-                    }
-                }
-                fraction = decimals;
+            if index < 9 && options.units[index + 1].0 == "fractional" {
+                let places = 3 * (9 - index);
+                let one = 10_u128.pow(places as u32);
+                let below = (index + 1..10).fold(record[index].abs() as u128, |total, below| {
+                    total * 1000 + record[below].abs() as u128
+                });
+                // read back from its digits, so that cutting it off meets no rounding error
+                value = format!("{}.{:0places$}", below / one, below % one)
+                    .parse()
+                    .unwrap_or(value);
+                let digits = options.fractional_digits.map(|digits| digits as usize);
+                fraction = (digits.unwrap_or(0), digits.unwrap_or(9));
             }
             let numeric = matches!(style, "numeric" | "2-digit");
-            let shown = value != 0.0 || !fraction.is_empty() || display == "always";
-            if shown {
-                let sign = if negative && !signed {
-                    signed = true;
-                    "-"
-                } else {
-                    ""
-                };
-                let whole = value as u64;
-                if numeric {
-                    let digits = if style == "2-digit" {
-                        format!("{whole:02}")
-                    } else {
-                        whole.to_string()
-                    };
-                    if !clock.is_empty() {
-                        clock.push(Piece {
-                            kind: "literal",
-                            value: ":".to_string(),
-                            unit: None,
-                        });
-                    }
-                    clock.push(Piece {
-                        kind: "integer",
-                        value: format!("{sign}{digits}"),
-                        unit: Some(&unit[..unit.len() - 1]),
-                    });
-                    if !fraction.is_empty() {
-                        clock.push(Piece {
-                            kind: "decimal",
-                            value: ".".to_string(),
-                            unit: Some(&unit[..unit.len() - 1]),
-                        });
-                        clock.push(Piece {
-                            kind: "fraction",
-                            value: fraction.clone(),
-                            unit: Some(&unit[..unit.len() - 1]),
-                        });
-                    }
-                } else {
-                    if !clock.is_empty() {
-                        groups.push(std::mem::take(&mut clock));
-                    }
-                    let (long, longs, short, shorts, narrow) = NAMES[index];
-                    let one = whole == 1 && fraction.is_empty();
-                    let label = match style {
-                        "long" => {
-                            if one {
-                                long
-                            } else {
-                                longs
-                            }
-                        }
-                        "narrow" => narrow,
-                        _ => {
-                            if one {
-                                short
-                            } else {
-                                shorts
-                            }
-                        }
-                    };
-                    let mut group = vec![Piece {
-                        kind: "integer",
-                        value: format!("{sign}{}", grouped(whole)),
-                        unit: Some(&unit[..unit.len() - 1]),
-                    }];
-                    if !fraction.is_empty() {
-                        group.push(Piece {
-                            kind: "decimal",
-                            value: ".".to_string(),
-                            unit: Some(&unit[..unit.len() - 1]),
-                        });
-                        group.push(Piece {
-                            kind: "fraction",
-                            value: fraction.clone(),
-                            unit: Some(&unit[..unit.len() - 1]),
-                        });
-                    }
-                    group.push(Piece {
-                        kind: "literal",
-                        value: if style == "narrow" {
-                            label.to_string()
-                        } else {
-                            format!(" {label}")
-                        },
-                        unit: None,
-                    });
-                    groups.push(group);
-                }
+            // minutes stay between the hours and seconds of a clock
+            let between = index == 5
+                && !clock.is_empty()
+                && (options.units[6].1 == "always"
+                    || record[6..].iter().any(|value| *value != 0.0));
+            if value == 0.0 && display == "auto" && !between {
+                continue;
             }
-            if folds {
-                // the fractional units below are spent
-                while index + 1 < UNITS.len() && options.units[index + 1].0 == "fractional" {
-                    index += 1;
-                }
+            let unit = UNITS[index].trim_end_matches('s');
+            let number = duration_number(
+                &options.locale,
+                options.numbering,
+                (!numeric).then_some((unit, style)),
+                if style == "2-digit" { 2 } else { 1 },
+                fraction,
+                !signed,
+                if negative { -value } else { value },
+            );
+            signed |= negative;
+            let number = number.into_iter().map(|(kind, value)| Piece {
+                kind,
+                value,
+                unit: Some(unit),
+            });
+            if !numeric {
+                groups.push(number.collect());
+                continue;
             }
-            index += 1;
+            if !clock.is_empty() {
+                clock.push(Piece {
+                    kind: "literal",
+                    value: separator.to_string(),
+                    unit: None,
+                });
+            }
+            clock.extend(number);
         }
         if !clock.is_empty() {
             groups.push(clock);
@@ -452,8 +350,8 @@ impl ScriptRuntime {
         let text = |text: &str| Value::String(text.to_string().into());
         if member == DurationMember::ResolvedOptions {
             let mut entries = vec![
-                ("locale".to_string(), text("en")),
-                ("numberingSystem".to_string(), text("latn")),
+                ("locale".to_string(), text(&options.locale)),
+                ("numberingSystem".to_string(), text(options.numbering)),
                 ("style".to_string(), text(options.style)),
             ];
             for (index, unit) in UNITS.into_iter().enumerate() {
@@ -476,19 +374,28 @@ impl ScriptRuntime {
         }
         let duration = arguments.first().cloned().unwrap_or(Value::Undefined);
         let record = self.duration_record(duration)?;
-        let groups = self.duration_pieces(&options, record);
-        // an English unit list: a space between narrow parts, a comma and space otherwise
-        let separator = if options.style == "narrow" { " " } else { ", " };
+        let groups = Self::duration_pieces(&options, record);
+        let texts: Vec<String> = groups
+            .iter()
+            .map(|group| group.iter().map(|piece| piece.value.as_str()).collect())
+            .collect();
+        let style = if options.style == "digital" {
+            "short"
+        } else {
+            options.style
+        };
+        let mut groups = groups.into_iter();
         let mut pieces = Vec::new();
-        for (index, group) in groups.into_iter().enumerate() {
-            if index > 0 {
+        for (kind, value) in list_parts(&options.locale, "unit", style, &texts) {
+            if kind == "element" {
+                pieces.extend(groups.next().into_iter().flatten());
+            } else {
                 pieces.push(Piece {
-                    kind: "literal",
-                    value: separator.to_string(),
+                    kind,
+                    value,
                     unit: None,
                 });
             }
-            pieces.extend(group);
         }
         if member == DurationMember::Format {
             return Ok(Value::String(
@@ -557,7 +464,7 @@ mod tests {
             Some(
                 "1 hr, 2 min, 3 sec|1 hour, 2 minutes, 3 seconds|1h 2m 3s|1:02:03|0:05:00|\
                  2 years, 1 day|-1 hr, 30 min|0:00:03.45|1 day, 2:00:05.5|1:05:00|1 minute, 1 second|2-digit|\
-                 integer:2,literal: hr|RangeError|RangeError|TypeError|RangeError|TypeError"
+                 integer:2,literal: ,unit:hr|RangeError|RangeError|TypeError|RangeError|TypeError"
             )
         );
     }

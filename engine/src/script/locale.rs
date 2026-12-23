@@ -1,6 +1,7 @@
 // Intl.Locale over BCP 47 tags, with likely subtags, week data, hour cycles and time zones from
 // locale_data.rs, and Intl.supportedValuesOf answering what ceri's Intl formats
 
+use super::intl::{UNITS, default_numbering, numbering_systems, supported_zones};
 use super::locale_data::*;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::operations::{is_primitive, plain_object};
@@ -534,14 +535,17 @@ impl ScriptRuntime {
             LocaleMember::SupportedValuesOf => {
                 let key = arguments.first().cloned().unwrap_or(Value::Undefined);
                 let key = self.coerce_string(key)?;
-                // what ceri's Intl formats: the gregorian calendar, latin digits, UTC and local
-                // time, and any currency code, with no collation types or units
+                // what ceri's Intl formats: the gregorian calendar only, and no collation types
                 let values: Vec<String> = match key.as_str() {
                     "calendar" => vec!["gregory".to_string()],
-                    "collation" | "unit" => Vec::new(),
+                    "collation" => Vec::new(),
                     "currency" => CURRENCIES.split(' ').map(str::to_string).collect(),
-                    "numberingSystem" => vec!["latn".to_string()],
-                    "timeZone" => vec!["UTC".to_string()],
+                    "numberingSystem" => numbering_systems()
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                    "timeZone" => supported_zones(),
+                    "unit" => UNITS.map(str::to_string).to_vec(),
                     _ => {
                         return Err(self.range_error(format!("Invalid key : {key}")));
                     }
@@ -580,9 +584,10 @@ impl ScriptRuntime {
             LocaleMember::Collations => {
                 list(tag.keyword("co").map(str::to_string).into_iter().collect())
             }
-            LocaleMember::NumberingSystems => {
-                list(vec![tag.keyword("nu").unwrap_or("latn").to_string()])
-            }
+            LocaleMember::NumberingSystems => list(vec![match tag.keyword("nu") {
+                Some(system) => system.to_string(),
+                None => default_numbering(&tag.base_name()).to_string(),
+            }]),
             LocaleMember::HourCycles => {
                 let region = tag.maximized().region.unwrap_or_default();
                 let cycle = tag.keyword("hc").unwrap_or_else(|| {
@@ -614,7 +619,7 @@ impl ScriptRuntime {
             }
             LocaleMember::WeekInfo => {
                 let region = tag.maximized().region.unwrap_or_default();
-                let (_, first, minimal, weekend) = WEEK_DATA
+                let (_, first, _, weekend) = WEEK_DATA
                     .iter()
                     .find(|(held, _, _, _)| *held == region)
                     .or_else(|| WEEK_DATA.iter().find(|(held, _, _, _)| *held == "001"))
@@ -634,7 +639,6 @@ impl ScriptRuntime {
                 plain_object([
                     ("firstDay".to_string(), Value::Number(f64::from(first))),
                     ("weekend".to_string(), Self::new_array(weekend)),
-                    ("minimalDays".to_string(), Value::Number(f64::from(minimal))),
                 ])
             }
             LocaleMember::Constructor | LocaleMember::SupportedValuesOf => {
@@ -682,7 +686,7 @@ mod tests {
                 const seen = [us.toString(), us.baseName, us.region, us.script, us.numeric, us.hourCycle];
                 seen.push(new Intl.Locale("en").maximize().toString(), new Intl.Locale("en-Latn-US").minimize().toString());
                 const week = new Intl.Locale("en-US").getWeekInfo();
-                seen.push(week.firstDay, week.weekend.join(), new Intl.Locale("de").getWeekInfo().minimalDays);
+                seen.push(week.firstDay, week.weekend.join(), "minimalDays" in new Intl.Locale("de").getWeekInfo());
                 seen.push(new Intl.Locale("ar").getTextInfo().direction, new Intl.Locale("en-GB").getHourCycles().join());
                 seen.push(new Intl.Locale("en-IN").getTimeZones().join(), new Intl.Locale("en").getTimeZones());
                 seen.push(Intl.supportedValuesOf("calendar").join(), Intl.supportedValuesOf("currency").includes("EUR"));
@@ -699,7 +703,7 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some(
-                "en-US-u-hc-h12-kn|en-US|US||true|h12|en-Latn-US|en|7|6,7|4|rtl|h23|Asia/Kolkata||\
+                "en-US-u-hc-h12-kn|en-US|US||true|h12|en-Latn-US|en|7|6,7|false|rtl|h23|Asia/Kolkata||\
                  gregory|true|RangeError|TypeError|RangeError|RangeError|[object Intl.Locale]|en-US-u-hc-h12-kn"
             )
         );

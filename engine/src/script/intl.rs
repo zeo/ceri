@@ -1,5 +1,4 @@
-// a compact Intl: number, date, plural, relative-time and collation formatting for English
-// and the common European locales, enough for apps that format dates, money and counts
+// Intl: number, date, plural, relative-time and list formatting and collation
 
 use super::locale::LocaleTag;
 use super::numbers::{round_digits, shortest_digits};
@@ -9,89 +8,25 @@ use super::*;
 
 mod collation;
 mod collation_data;
-mod compact_patterns_data;
 mod date_patterns;
 mod date_patterns_data;
-mod relative_patterns_data;
+mod locale_texts;
+mod number_format;
+
+pub(super) use locale_texts::Texts;
+use number_format::{
+    currency_digits, format_number_parts, format_number_range_parts, numbering_system,
+    plural_category, plural_range,
+};
 
 pub(super) use collation::{CaseFirst, Collation, Comparison, Sensitivity, decimal_digit};
+pub(super) use number_format::{default_numbering, numbering_systems};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Language {
-    English,
-    German,
-    French,
-    Spanish,
-    Italian,
-    Portuguese,
-    Dutch,
-    Russian,
-    Polish,
-    Japanese,
-    Chinese,
-}
-
-fn language(locale: &str) -> Language {
-    match locale
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("en")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "de" => Language::German,
-        "fr" => Language::French,
-        "es" => Language::Spanish,
-        "it" => Language::Italian,
-        "pt" => Language::Portuguese,
-        "nl" => Language::Dutch,
-        "ru" | "uk" => Language::Russian,
-        "pl" => Language::Polish,
-        "ja" => Language::Japanese,
-        "zh" => Language::Chinese,
-        _ => Language::English,
-    }
-}
-
-// the decimal separator a locale writes
+// the decimal separator a locale writes with the digits it uses by itself
 pub(super) fn decimal_separator(locale: &str) -> &'static str {
-    separators(language(locale)).1
-}
-
-// group separator, decimal separator, and whether currency follows the number
-fn separators(language: Language) -> (&'static str, &'static str, bool) {
-    match language {
-        Language::German
-        | Language::Spanish
-        | Language::Italian
-        | Language::Portuguese
-        | Language::Dutch => (".", ",", true),
-        Language::French => ("\u{202f}", ",", true),
-        Language::Russian | Language::Polish => ("\u{a0}", ",", true),
-        _ => (",", ".", false),
-    }
-}
-
-fn currency_symbol(code: &str) -> (String, usize) {
-    let (symbol, digits) = match code {
-        "USD" => ("$", 2),
-        "EUR" => ("€", 2),
-        "GBP" => ("£", 2),
-        "JPY" => ("¥", 0),
-        "CNY" => ("CN¥", 2),
-        "INR" => ("₹", 2),
-        "KRW" => ("₩", 0),
-        "CAD" => ("CA$", 2),
-        "AUD" => ("A$", 2),
-        "BRL" => ("R$", 2),
-        "MXN" => ("MX$", 2),
-        "CHF" => ("CHF", 2),
-        "SEK" => ("SEK", 2),
-        "RUB" => ("RUB", 2),
-        "PLN" => ("PLN", 2),
-        other => (other, 2),
-    };
-    (symbol.to_string(), digits)
+    let texts = Texts::formats(locale);
+    let separator = texts.fields("symbols").first().copied();
+    separator.unwrap_or(".")
 }
 
 #[derive(Clone, Debug)]
@@ -103,316 +38,60 @@ pub(super) enum NumberStyle {
     Unit(String, &'static str),
 }
 
-// english forms of the sanctioned units: short for one and other, long for one and other, then
-// narrow
-const UNITS: &[(&str, [&str; 5])] = &[
-    (
-        "acre",
-        ["{0} ac", "{0} ac", "{0} acre", "{0} acres", "{0}ac"],
-    ),
-    (
-        "bit",
-        ["{0} bit", "{0} bit", "{0} bit", "{0} bits", "{0}bit"],
-    ),
-    (
-        "byte",
-        ["{0} byte", "{0} byte", "{0} byte", "{0} bytes", "{0}B"],
-    ),
-    (
-        "celsius",
-        [
-            "{0}\u{b0}C",
-            "{0}\u{b0}C",
-            "{0} degree Celsius",
-            "{0} degrees Celsius",
-            "{0}\u{b0}C",
-        ],
-    ),
-    (
-        "centimeter",
-        [
-            "{0} cm",
-            "{0} cm",
-            "{0} centimeter",
-            "{0} centimeters",
-            "{0}cm",
-        ],
-    ),
-    (
-        "day",
-        ["{0} day", "{0} days", "{0} day", "{0} days", "{0}d"],
-    ),
-    (
-        "degree",
-        [
-            "{0} deg",
-            "{0} deg",
-            "{0} degree",
-            "{0} degrees",
-            "{0}\u{b0}",
-        ],
-    ),
-    (
-        "fahrenheit",
-        [
-            "{0}\u{b0}F",
-            "{0}\u{b0}F",
-            "{0} degree Fahrenheit",
-            "{0} degrees Fahrenheit",
-            "{0}\u{b0}",
-        ],
-    ),
-    (
-        "fluid-ounce",
-        [
-            "{0} fl oz",
-            "{0} fl oz",
-            "{0} fluid ounce",
-            "{0} fluid ounces",
-            "{0}fl oz",
-        ],
-    ),
-    (
-        "foot",
-        ["{0} ft", "{0} ft", "{0} foot", "{0} feet", "{0}\u{2032}"],
-    ),
-    (
-        "gallon",
-        ["{0} gal", "{0} gal", "{0} gallon", "{0} gallons", "{0}gal"],
-    ),
-    (
-        "gigabit",
-        ["{0} Gb", "{0} Gb", "{0} gigabit", "{0} gigabits", "{0}Gb"],
-    ),
-    (
-        "gigabyte",
-        ["{0} GB", "{0} GB", "{0} gigabyte", "{0} gigabytes", "{0}GB"],
-    ),
-    ("gram", ["{0} g", "{0} g", "{0} gram", "{0} grams", "{0}g"]),
-    (
-        "hectare",
-        ["{0} ha", "{0} ha", "{0} hectare", "{0} hectares", "{0}ha"],
-    ),
-    (
-        "hour",
-        ["{0} hr", "{0} hr", "{0} hour", "{0} hours", "{0}h"],
-    ),
-    (
-        "inch",
-        ["{0} in", "{0} in", "{0} inch", "{0} inches", "{0}\u{2033}"],
-    ),
-    (
-        "kilobit",
-        ["{0} kb", "{0} kb", "{0} kilobit", "{0} kilobits", "{0}kb"],
-    ),
-    (
-        "kilobyte",
-        ["{0} kB", "{0} kB", "{0} kilobyte", "{0} kilobytes", "{0}kB"],
-    ),
-    (
-        "kilogram",
-        ["{0} kg", "{0} kg", "{0} kilogram", "{0} kilograms", "{0}kg"],
-    ),
-    (
-        "kilometer",
-        [
-            "{0} km",
-            "{0} km",
-            "{0} kilometer",
-            "{0} kilometers",
-            "{0}km",
-        ],
-    ),
-    (
-        "liter",
-        ["{0} L", "{0} L", "{0} liter", "{0} liters", "{0}L"],
-    ),
-    (
-        "megabit",
-        ["{0} Mb", "{0} Mb", "{0} megabit", "{0} megabits", "{0}Mb"],
-    ),
-    (
-        "megabyte",
-        ["{0} MB", "{0} MB", "{0} megabyte", "{0} megabytes", "{0}MB"],
-    ),
-    (
-        "meter",
-        ["{0} m", "{0} m", "{0} meter", "{0} meters", "{0}m"],
-    ),
-    (
-        "microsecond",
-        [
-            "{0} \u{3bc}s",
-            "{0} \u{3bc}s",
-            "{0} microsecond",
-            "{0} microseconds",
-            "{0}\u{3bc}s",
-        ],
-    ),
-    (
-        "mile",
-        ["{0} mi", "{0} mi", "{0} mile", "{0} miles", "{0}mi"],
-    ),
-    (
-        "mile-scandinavian",
-        [
-            "{0} smi",
-            "{0} smi",
-            "{0} mile-scandinavian",
-            "{0} miles-scandinavian",
-            "{0}smi",
-        ],
-    ),
-    (
-        "milliliter",
-        [
-            "{0} mL",
-            "{0} mL",
-            "{0} milliliter",
-            "{0} milliliters",
-            "{0}mL",
-        ],
-    ),
-    (
-        "millimeter",
-        [
-            "{0} mm",
-            "{0} mm",
-            "{0} millimeter",
-            "{0} millimeters",
-            "{0}mm",
-        ],
-    ),
-    (
-        "millisecond",
-        [
-            "{0} ms",
-            "{0} ms",
-            "{0} millisecond",
-            "{0} milliseconds",
-            "{0}ms",
-        ],
-    ),
-    (
-        "minute",
-        ["{0} min", "{0} min", "{0} minute", "{0} minutes", "{0}m"],
-    ),
-    (
-        "month",
-        ["{0} mth", "{0} mths", "{0} month", "{0} months", "{0}m"],
-    ),
-    (
-        "nanosecond",
-        [
-            "{0} ns",
-            "{0} ns",
-            "{0} nanosecond",
-            "{0} nanoseconds",
-            "{0}ns",
-        ],
-    ),
-    (
-        "ounce",
-        ["{0} oz", "{0} oz", "{0} ounce", "{0} ounces", "{0}oz"],
-    ),
-    (
-        "percent",
-        ["{0}%", "{0}%", "{0} percent", "{0} percent", "{0}%"],
-    ),
-    (
-        "petabyte",
-        ["{0} PB", "{0} PB", "{0} petabyte", "{0} petabytes", "{0}PB"],
-    ),
-    (
-        "pound",
-        ["{0} lb", "{0} lb", "{0} pound", "{0} pounds", "{0}#"],
-    ),
-    (
-        "second",
-        ["{0} sec", "{0} sec", "{0} second", "{0} seconds", "{0}s"],
-    ),
-    (
-        "stone",
-        ["{0} st", "{0} st", "{0} stone", "{0} stones", "{0}st"],
-    ),
-    (
-        "terabit",
-        ["{0} Tb", "{0} Tb", "{0} terabit", "{0} terabits", "{0}Tb"],
-    ),
-    (
-        "terabyte",
-        ["{0} TB", "{0} TB", "{0} terabyte", "{0} terabytes", "{0}TB"],
-    ),
-    (
-        "week",
-        ["{0} wk", "{0} wks", "{0} week", "{0} weeks", "{0}w"],
-    ),
-    (
-        "yard",
-        ["{0} yd", "{0} yd", "{0} yard", "{0} yards", "{0}yd"],
-    ),
-    (
-        "year",
-        ["{0} yr", "{0} yrs", "{0} year", "{0} years", "{0}y"],
-    ),
+// the units ECMA-402 sanctions
+pub(super) const UNITS: [&str; 45] = [
+    "acre",
+    "bit",
+    "byte",
+    "celsius",
+    "centimeter",
+    "day",
+    "degree",
+    "fahrenheit",
+    "fluid-ounce",
+    "foot",
+    "gallon",
+    "gigabit",
+    "gigabyte",
+    "gram",
+    "hectare",
+    "hour",
+    "inch",
+    "kilobit",
+    "kilobyte",
+    "kilogram",
+    "kilometer",
+    "liter",
+    "megabit",
+    "megabyte",
+    "meter",
+    "microsecond",
+    "mile",
+    "mile-scandinavian",
+    "milliliter",
+    "millimeter",
+    "millisecond",
+    "minute",
+    "month",
+    "nanosecond",
+    "ounce",
+    "percent",
+    "petabyte",
+    "pound",
+    "second",
+    "stone",
+    "terabit",
+    "terabyte",
+    "week",
+    "yard",
+    "year",
 ];
 
-fn unit_forms(unit: &str) -> Option<&'static [&'static str; 5]> {
-    UNITS
-        .iter()
-        .find(|(name, _)| *name == unit)
-        .map(|(_, forms)| forms)
-}
-
 fn is_sanctioned_unit(unit: &str) -> bool {
-    unit_forms(unit).is_some()
+    UNITS.contains(&unit)
         || unit
             .split_once("-per-")
-            .is_some_and(|(over, under)| unit_forms(over).is_some() && unit_forms(under).is_some())
-}
-
-// the pattern a unit formats with, {0} standing for the number
-fn unit_pattern(unit: &str, display: &str, one: bool) -> String {
-    if let Some(forms) = unit_forms(unit) {
-        return match display {
-            "long" => forms[2 + usize::from(!one)],
-            "narrow" => forms[4],
-            _ => forms[usize::from(!one)],
-        }
-        .to_string();
-    }
-    let Some((over, under)) = unit.split_once("-per-") else {
-        return "{0}".to_string();
-    };
-    let symbol = |unit: &str| {
-        unit_forms(unit).map_or(String::new(), |forms| {
-            forms[1].trim_start_matches("{0}").trim_start().to_string()
-        })
-    };
-    let per = match under {
-        "hour" => "h".to_string(),
-        "minute" => "min".to_string(),
-        "second" => "s".to_string(),
-        "day" => "d".to_string(),
-        "week" => "w".to_string(),
-        "month" => "m".to_string(),
-        "year" => "y".to_string(),
-        other => symbol(other),
-    };
-    let short = match unit {
-        "mile-per-hour" => "mph".to_string(),
-        "mile-per-gallon" => "mpg".to_string(),
-        _ => format!("{}/{per}", symbol(over)),
-    };
-    match display {
-        "long" => format!(
-            "{} per {}",
-            unit_pattern(over, "long", one),
-            unit_pattern(under, "long", true).trim_start_matches("{0} ")
-        ),
-        "narrow" => format!("{{0}}{short}"),
-        _ => format!("{{0}} {short}"),
-    }
+            .is_some_and(|(over, under)| UNITS.contains(&over) && UNITS.contains(&under))
 }
 
 #[derive(Clone, Debug)]
@@ -422,9 +101,9 @@ pub(super) struct NumberOptions {
     minimum_fraction: usize,
     maximum_fraction: usize,
     minimum_integer: usize,
-    grouping: bool,
-    // integer digits a number needs before it is grouped at all: 4 always, 5 for min2
-    grouping_from: usize,
+    numbering: &'static str,
+    // auto, always, min2 or false
+    grouping: &'static str,
     significant: Option<(usize, usize)>,
     priority: &'static str,
     // Some(true) for long compact names, Some(false) for short ones
@@ -438,6 +117,39 @@ pub(super) struct NumberOptions {
     // currencySign: accounting, negatives in parentheses where the locale writes them so
     accounting: bool,
     currency_display: &'static str,
+}
+
+// one amount of a duration, cut off rather than rounded: named by its unit, or bare on a clock
+pub(super) fn duration_number(
+    locale: &str,
+    numbering: &'static str,
+    unit: Option<(&str, &'static str)>,
+    minimum_integer: usize,
+    (minimum_fraction, maximum_fraction): (usize, usize),
+    signed: bool,
+    value: f64,
+) -> Vec<(&'static str, String)> {
+    let options = NumberOptions {
+        locale: locale.to_string(),
+        grouping: if unit.is_some() { "auto" } else { "false" },
+        style: unit.map_or(NumberStyle::Decimal, |(unit, display)| {
+            NumberStyle::Unit(unit.to_string(), display)
+        }),
+        minimum_fraction,
+        maximum_fraction,
+        minimum_integer,
+        numbering,
+        significant: None,
+        priority: "auto",
+        compact: None,
+        exponent_step: None,
+        sign: if signed { "auto" } else { "never" },
+        rounding: "trunc",
+        strip_integer_zeros: false,
+        accounting: false,
+        currency_display: "symbol",
+    };
+    format_number_parts(&options, value)
 }
 
 // an offset zone as +hh:mm, from +hh, +hhmm or +hh:mm
@@ -482,13 +194,41 @@ const CLDR_ZONE_NAMES: &[(&str, &str)] = &[
     ("Pacific/Chuuk", "Pacific/Truk"),
 ];
 
+// links of the IANA database that CLDR counts as zones of their own
+const CLDR_ZONES: &[&str] = &[
+    "America/Kralendijk",
+    "America/Lower_Princes",
+    "America/Marigot",
+    "America/St_Barthelemy",
+    "Arctic/Longyearbyen",
+    "Europe/Bratislava",
+    "Europe/Busingen",
+    "Europe/Mariehamn",
+    "Europe/Podgorica",
+    "Europe/San_Marino",
+    "Europe/Vatican",
+    "CST6CDT",
+    "EST5EDT",
+    "MST7MDT",
+    "PST8PDT",
+];
+
 // a time zone as a formatter resolves it: UTC for its aliases, a link by the zone it names,
 // in CLDR's spelling
 pub(super) fn canonical_zone(zone: &str) -> Option<String> {
     if let Some(offset) = offset_zone(zone) {
         return Some(offset);
     }
-    let primary = super::tz::primary(zone)?;
+    if zone.eq_ignore_ascii_case("Atlantic/Jan_Mayen") {
+        return Some("Arctic/Longyearbyen".to_string());
+    }
+    if let Some(kept) = CLDR_ZONES
+        .iter()
+        .find(|kept| kept.eq_ignore_ascii_case(zone))
+    {
+        return Some(kept.to_string());
+    }
+    let primary = super::tz::primary(zone).filter(|name| *name != "Factory")?;
     Some(match primary {
         "Etc/UTC" | "Etc/GMT" | "Etc/UCT" | "Etc/Universal" | "Etc/Zulu" | "Etc/Greenwich" => {
             "UTC".to_string()
@@ -502,6 +242,19 @@ pub(super) fn canonical_zone(zone: &str) -> Option<String> {
             .map_or(other, |(_, cldr)| cldr)
             .to_string(),
     })
+}
+
+// the zones of a place, by the names formatters resolve them to
+pub(super) fn supported_zones() -> Vec<String> {
+    let mut zones: Vec<String> = super::tz::zones()
+        .into_iter()
+        .chain(CLDR_ZONES.iter().copied())
+        .filter(|zone| zone.contains('/') && !zone.starts_with("Etc/"))
+        .filter_map(canonical_zone)
+        .collect();
+    zones.sort();
+    zones.dedup();
+    zones
 }
 
 impl ScriptRuntime {
@@ -537,6 +290,8 @@ pub(super) fn zone_offset(zone: &str, time: f64) -> i32 {
 #[derive(Clone, Debug, Default)]
 pub(super) struct DateOptions {
     locale: String,
+    // empty for the digits the locale uses by itself
+    numbering: &'static str,
     date_style: Option<String>,
     time_style: Option<String>,
     weekday: Option<String>,
@@ -600,7 +355,7 @@ impl std::fmt::Debug for CollatorOptions {
 
 #[derive(Clone, Debug)]
 pub(super) struct PluralOptions {
-    locale: String,
+    number: NumberOptions,
     ordinal: bool,
 }
 
@@ -620,75 +375,57 @@ pub(super) struct ListOptions {
     style: String,
 }
 
-// the pieces a list is joined with: what goes between two items, between the earlier ones of
-// more, and before the last of more
-fn list_joints(options: &ListOptions) -> (String, String, String) {
-    let language = options
-        .locale
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("en")
-        .to_ascii_lowercase();
-    let narrow = options.style == "narrow";
-    if options.kind == "unit" {
-        return match (language.as_str(), narrow) {
-            ("en", true) => (" ".into(), " ".into(), " ".into()),
-            _ => (", ".into(), ", ".into(), ", ".into()),
-        };
+// spanish says e and u for y and o before the same sound, and hebrew sets its and off from a
+// word in other letters
+fn fitted_joint(joint: &'static str, language: &str, next: &str) -> &'static str {
+    let next = next.to_lowercase();
+    let opens = |starts: &[&str]| starts.iter().any(|start| next.starts_with(start));
+    match (language, joint) {
+        ("es", " y ") if opens(&["i", "hi"]) && !opens(&["hia", "hie"]) => " e ",
+        ("es", " o ") if opens(&["o", "ho", "8"]) || next == "11" => " u ",
+        ("he", " \u{5d5}") if !opens_in_hebrew(&next) => " \u{5d5}-",
+        _ => joint,
     }
-    let disjunction = options.kind == "disjunction";
-    let word = match (language.as_str(), disjunction) {
-        ("en", false) if options.style == "short" => "&",
-        ("en", false) => "and",
-        ("en", true) => "or",
-        ("de", false) => "und",
-        ("de", true) => "oder",
-        ("fr", false) => "et",
-        ("fr", true) => "ou",
-        ("es", false) => "y",
-        ("es", true) => "o",
-        ("it", false) => "e",
-        ("it", true) => "o",
-        ("nl", false) => "en",
-        ("nl", true) => "of",
-        ("pt", false) => "e",
-        ("pt", true) => "ou",
-        ("pl", false) => "i",
-        ("pl", true) => "lub",
-        ("uk", false) => "\u{456}",
-        ("uk", true) => "\u{430}\u{431}\u{43e}",
-        ("ru", false) => "\u{438}",
-        ("ru", true) => "\u{438}\u{43b}\u{438}",
-        (_, false) => "and",
-        (_, true) => "or",
-    };
-    if language == "en" && narrow && !disjunction {
-        return (", ".into(), ", ".into(), ", ".into());
-    }
-    let pair = format!(" {word} ");
-    // english puts a comma before the last item of three or more
-    let last = if language == "en" {
-        format!(", {word} ")
-    } else {
-        pair.clone()
-    };
-    (pair, ", ".into(), last)
+}
+
+fn opens_in_hebrew(text: &str) -> bool {
+    let first = text.chars().next();
+    first.is_some_and(|first| matches!(first, '\u{591}'..='\u{5f4}' | '\u{fb1d}'..='\u{fb4f}'))
 }
 
 // the list as pieces of text: each item and the joints between them
-fn list_parts(options: &ListOptions, items: &[String]) -> Vec<(&'static str, String)> {
-    let (pair, middle, last) = list_joints(options);
+pub(super) fn list_parts(
+    locale: &str,
+    kind: &str,
+    style: &str,
+    items: &[String],
+) -> Vec<(&'static str, String)> {
+    let joints = Texts::formats(locale).fields(&format!("list:{kind}:{style}"));
+    let joint = |index: usize| joints.get(index).copied().unwrap_or_default();
+    let language = locale.split(['-', '_']).next().unwrap_or_default();
     let mut parts = Vec::new();
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
-            let joint = match (items.len(), index == items.len() - 1) {
-                (2, _) => &pair,
-                (_, true) => &last,
-                _ => &middle,
+            let between = match (items.len(), index) {
+                (2, _) => joint(0),
+                (length, _) if index == length - 1 => joint(3),
+                (_, 1) => joint(1),
+                _ => joint(2),
             };
-            parts.push(("literal", joint.clone()));
+            let between = fitted_joint(between, language, item);
+            if !between.is_empty() {
+                parts.push(("literal", between.to_string()));
+            }
         }
         parts.push(("element", item.clone()));
+    }
+    let closing = match items.len() {
+        0 | 1 => "",
+        2 => joint(4),
+        _ => joint(5),
+    };
+    if !closing.is_empty() {
+        parts.push(("literal", closing.to_string()));
     }
     parts
 }
@@ -715,6 +452,7 @@ pub(super) enum IntlMethod {
     FormatGetter,
     CompareGetter,
     Select,
+    SelectRange,
     RelativeFormat,
     RelativeFormatToParts,
     ResolvedOptions,
@@ -847,400 +585,6 @@ fn rounded(
     }
 }
 
-// the CLDR compact pattern for a number of 10^power and the first plural count it has, by the
-// locale's own rows, its CLDR parent's, its language's or English's
-fn compact_pattern(locale: &str, long: bool, power: i32, counts: &[&str]) -> Option<&'static str> {
-    use compact_patterns_data::{COMPACT_PARENTS, COMPACT_PATTERNS};
-    let subtags: Vec<&str> = locale.split(['-', '_']).take(3).collect();
-    let tags = (1..=subtags.len())
-        .rev()
-        .map(|count| subtags[..count].join("-"));
-    let known = |tag: &str| {
-        COMPACT_PATTERNS
-            .iter()
-            .any(|row| row.0.eq_ignore_ascii_case(tag))
-    };
-    let parent = |tag: &str| {
-        COMPACT_PARENTS
-            .iter()
-            .find(|(child, _)| child.eq_ignore_ascii_case(tag))
-            .map(|(_, parent)| parent.to_string())
-    };
-    let table = tags
-        .flat_map(|tag| {
-            let parent = parent(&tag);
-            [Some(tag), parent]
-        })
-        .flatten()
-        .find(|tag| known(tag))
-        .unwrap_or_else(|| "en".to_string());
-    let power = u8::try_from(power.min(14)).ok()?;
-    let rows: Vec<_> = COMPACT_PATTERNS
-        .iter()
-        .filter(|row| row.0.eq_ignore_ascii_case(&table) && row.2 == power)
-        .collect();
-    let display = if long && rows.iter().any(|row| row.1 == "long") {
-        "long"
-    } else {
-        "short"
-    };
-    counts
-        .iter()
-        .find_map(|count| rows.iter().find(|row| row.1 == display && row.3 == *count))
-        .map(|row| row.4)
-}
-
-// a compact pattern's text beside the number: the spaces at its ends as literals and the name
-// between them, spaces and all, as the compact part
-fn push_compact_affix(affix: &str, parts: &mut Vec<(&'static str, String)>) {
-    let name = affix.trim();
-    let start = affix.find(name).unwrap_or(0);
-    let pieces = [
-        ("literal", &affix[..start]),
-        ("compact", name),
-        ("literal", &affix[start + name.len()..]),
-    ];
-    for (kind, text) in pieces.into_iter().filter(|(_, text)| !text.is_empty()) {
-        parts.push((kind, text.to_string()));
-    }
-}
-
-// a currency as the display option names it
-fn currency_text(code: &str, display: &str) -> String {
-    let symbol = currency_symbol(code).0;
-    match display {
-        "code" => code.to_string(),
-        "narrowSymbol" => match symbol.as_str() {
-            "CA$" | "A$" | "MX$" | "US$" => "$".to_string(),
-            "CN\u{a5}" => "\u{a5}".to_string(),
-            _ => symbol,
-        },
-        _ => symbol,
-    }
-}
-
-fn push_grouped_integer(
-    integer: &str,
-    separator: &str,
-    indian: bool,
-    parts: &mut Vec<(&'static str, String)>,
-) {
-    // indian grouping keeps three digits at the end and pairs before them
-    if indian && integer.len() > 3 {
-        let (head, tail) = integer.split_at(integer.len() - 3);
-        let first = head.len() % 2;
-        let mut start = 0;
-        if first > 0 {
-            parts.push(("integer", head[..first].to_string()));
-            start = first;
-        }
-        while start < head.len() {
-            if start > 0 {
-                parts.push(("group", separator.to_string()));
-            }
-            parts.push(("integer", head[start..start + 2].to_string()));
-            start += 2;
-        }
-        parts.push(("group", separator.to_string()));
-        parts.push(("integer", tail.to_string()));
-        return;
-    }
-    let mut start = 0;
-    let first_len = integer.len() % 3;
-    if first_len > 0 {
-        parts.push(("integer", integer[..first_len].to_string()));
-        start = first_len;
-    }
-    while start < integer.len() {
-        if start > 0 {
-            parts.push(("group", separator.to_string()));
-        }
-        parts.push(("integer", integer[start..start + 3].to_string()));
-        start += 3;
-    }
-}
-
-pub(super) fn format_number_parts(
-    options: &NumberOptions,
-    value: f64,
-) -> Vec<(&'static str, String)> {
-    let language = language(&options.locale);
-    let (group_separator, decimal, currency_after) = separators(language);
-    if value.is_nan() {
-        return vec![("nan", "NaN".to_string())];
-    }
-    let scaled = if matches!(options.style, NumberStyle::Percent) {
-        value * 100.0
-    } else {
-        value
-    };
-    let mut body_parts = Vec::new();
-    let mut exponent_parts = None;
-    if scaled.is_infinite() {
-        body_parts.push(("infinity", "∞".to_string()));
-    } else {
-        let (digits, exponent) = if scaled == 0.0 {
-            (vec![0], 0)
-        } else {
-            shortest_digits(scaled.abs())
-        };
-        let below_zero = scaled.is_sign_negative();
-        let (mut integer, mut fraction) = rounded(options, &digits, exponent, below_zero);
-        if let Some(step) = options.exponent_step {
-            let mut power = if scaled == 0.0 {
-                0
-            } else {
-                exponent - exponent.rem_euclid(step)
-            };
-            (integer, fraction) = rounded(options, &digits, exponent - power, below_zero);
-            // a carry such as 9.9999 to 10 moves the exponent on
-            if scaled != 0.0 && integer.len() as i32 > exponent - power + 1 {
-                power = exponent + 1 - (exponent + 1).rem_euclid(step);
-                (integer, fraction) = rounded(options, &digits, exponent - power, below_zero);
-            }
-            exponent_parts = Some(power);
-        }
-        let mut affixes = None;
-        if let (Some(long), false) = (options.compact, scaled == 0.0) {
-            let mut magnitude = exponent;
-            let mut carried = false;
-            loop {
-                let pattern = compact_pattern(&options.locale, long, magnitude, &["other"])
-                    .filter(|pattern| *pattern != "0");
-                let shift = pattern.map_or(0, |pattern| {
-                    magnitude.min(14) - pattern.matches('0').count() as i32 + 1
-                });
-                (integer, fraction) = rounded(options, &digits, exponent - shift, below_zero);
-                // rounding can carry into the next size up, 999,999 becoming 1M and not 1000K
-                let rounded_magnitude = integer.len() as i32 - 1 + shift;
-                if !carried && integer != "0" && rounded_magnitude > magnitude {
-                    magnitude = rounded_magnitude;
-                    carried = true;
-                    continue;
-                }
-                let Some(pattern) = pattern else {
-                    break;
-                };
-                let shown: f64 = format!("{integer}.{fraction}0").parse().unwrap_or(0.0);
-                let plural = PluralOptions {
-                    locale: options.locale.clone(),
-                    ordinal: false,
-                };
-                let category = plural_category(&plural, shown);
-                let counts: &[&str] = if shown == 1.0 && fraction.is_empty() {
-                    &["1", category, "other"]
-                } else {
-                    &[category, "other"]
-                };
-                let pattern =
-                    compact_pattern(&options.locale, long, magnitude, counts).unwrap_or(pattern);
-                affixes = Some(match (pattern.find('0'), pattern.rfind('0')) {
-                    (Some(start), Some(end)) => (&pattern[..start], &pattern[end + 1..], true),
-                    _ => ("", pattern, false),
-                });
-                break;
-            }
-        }
-        if options.strip_integer_zeros && fraction.bytes().all(|digit| digit == b'0') {
-            fraction.clear();
-        }
-        let shows_number = affixes.is_none_or(|(_, _, number)| number);
-        if let Some((prefix, _, _)) = affixes {
-            push_compact_affix(prefix, &mut body_parts);
-        }
-        let integer = format!("{integer:0>width$}", width = options.minimum_integer);
-        if shows_number && options.grouping && integer.len() >= options.grouping_from {
-            let mut subtags = options.locale.split(['-', '_']);
-            let indian = subtags
-                .next()
-                .is_some_and(|language| language.eq_ignore_ascii_case("hi"))
-                || subtags.any(|subtag| subtag.eq_ignore_ascii_case("in"));
-            push_grouped_integer(&integer, group_separator, indian, &mut body_parts);
-        } else if shows_number {
-            body_parts.push(("integer", integer));
-        }
-        if shows_number && !fraction.is_empty() {
-            body_parts.push(("decimal", decimal.to_string()));
-            body_parts.push(("fraction", fraction));
-        }
-        if let Some((_, suffix, _)) = affixes {
-            push_compact_affix(suffix, &mut body_parts);
-        }
-        if let Some(power) = exponent_parts {
-            body_parts.push(("exponentSeparator", "E".to_string()));
-            if power < 0 {
-                body_parts.push(("exponentMinusSign", "-".to_string()));
-            }
-            body_parts.push(("exponentInteger", power.unsigned_abs().to_string()));
-        }
-    }
-    let has_nonzero = body_parts.iter().any(|(kind, part)| {
-        matches!(*kind, "integer" | "fraction" | "infinity")
-            && part.bytes().any(|byte| byte != b'0')
-    });
-    let negative = scaled.is_sign_negative();
-    let sign = match options.sign {
-        "never" => None,
-        "always" => Some(negative),
-        "exceptZero" => has_nonzero.then_some(negative),
-        "negative" => (negative && has_nonzero).then_some(true),
-        _ => negative.then_some(true),
-    };
-    let parenthesized = sign == Some(true)
-        && options.accounting
-        && matches!(options.style, NumberStyle::Currency(_))
-        && matches!(language, Language::English);
-    let mut parts = Vec::with_capacity(body_parts.len() + 4);
-    match sign {
-        _ if parenthesized => parts.push(("literal", "(".to_string())),
-        Some(true) => parts.push(("minusSign", "-".to_string())),
-        Some(false) => parts.push(("plusSign", "+".to_string())),
-        None => {}
-    }
-    if let NumberStyle::Currency(code) = &options.style
-        && !currency_after
-    {
-        let text = currency_text(code, options.currency_display);
-        // a currency that ends in a letter is spaced from the digits
-        let spaced = text.chars().last().is_some_and(char::is_alphabetic);
-        parts.push(("currency", text));
-        if spaced {
-            parts.push(("literal", "\u{a0}".to_string()));
-        }
-    }
-    parts.extend(body_parts);
-    match &options.style {
-        NumberStyle::Decimal => {}
-        NumberStyle::Percent => match language {
-            Language::English | Language::Japanese | Language::Chinese => {
-                parts.push(("percentSign", "%".to_string()));
-            }
-            Language::French => {
-                parts.push(("literal", "\u{202f}".to_string()));
-                parts.push(("percentSign", "%".to_string()));
-            }
-            _ => {
-                parts.push(("literal", "\u{a0}".to_string()));
-                parts.push(("percentSign", "%".to_string()));
-            }
-        },
-        NumberStyle::Currency(code) if currency_after => {
-            parts.push(("literal", "\u{a0}".to_string()));
-            parts.push(("currency", currency_text(code, options.currency_display)));
-        }
-        NumberStyle::Currency(_) => {}
-        NumberStyle::Unit(unit, display) => {
-            let one = !parts.iter().any(|(kind, _)| *kind == "fraction")
-                && parts
-                    .iter()
-                    .filter(|(kind, _)| matches!(*kind, "integer" | "group"))
-                    .map(|(_, text)| text.as_str())
-                    .eq(["1"]);
-            let pattern = unit_pattern(unit, display, one);
-            let suffix = pattern.trim_start_matches("{0}");
-            if let Some(name) = suffix.strip_prefix(' ') {
-                parts.push(("literal", " ".to_string()));
-                parts.push(("unit", name.to_string()));
-            } else if !suffix.is_empty() {
-                parts.push(("unit", suffix.to_string()));
-            }
-        }
-    }
-    if parenthesized {
-        parts.push(("literal", ")".to_string()));
-    }
-    parts
-}
-
-// both ends with their source, an affix they share past one character said once as icu does,
-// and spaces around the dash when an affix repeats
-fn format_number_range_parts(
-    options: &NumberOptions,
-    start: f64,
-    end: f64,
-) -> Vec<(&'static str, String, &'static str)> {
-    let ends = [start, end].map(|value| format_number_parts(options, value));
-    let text = |parts: &[(&'static str, String)]| {
-        parts
-            .iter()
-            .map(|(_, value)| value.as_str())
-            .collect::<String>()
-    };
-    if text(&ends[0]) == text(&ends[1]) {
-        return std::iter::once(("approximatelySign", "~".to_string(), "shared"))
-            .chain(
-                ends[0]
-                    .iter()
-                    .map(|(kind, value)| (*kind, value.clone(), "shared")),
-            )
-            .collect();
-    }
-    let core = |kind: &str| {
-        !matches!(
-            kind,
-            "minusSign" | "plusSign" | "currency" | "percentSign" | "unit" | "literal"
-        )
-    };
-    let split = |parts: &[(&'static str, String)]| {
-        let first = parts
-            .iter()
-            .position(|(kind, _)| core(kind))
-            .unwrap_or(parts.len());
-        let last = parts
-            .iter()
-            .rposition(|(kind, _)| core(kind))
-            .map_or(first, |last| last + 1);
-        (first, last.max(first))
-    };
-    let [(start_first, start_last), (end_first, end_last)] = [split(&ends[0]), split(&ends[1])];
-    let shared = |one: &[(&'static str, String)], other: &[(&'static str, String)]| {
-        text(one) == text(other) && text(one).chars().count() > 1
-    };
-    let shared_prefix = shared(&ends[0][..start_first], &ends[1][..end_first]);
-    let shared_suffix = shared(&ends[0][start_last..], &ends[1][end_last..]);
-    let repeats = |range: &[(&'static str, String)]| !range.is_empty();
-    let spaced = (!shared_prefix
-        && (repeats(&ends[0][..start_first]) || repeats(&ends[1][..end_first])))
-        || (!shared_suffix && (repeats(&ends[0][start_last..]) || repeats(&ends[1][end_last..])))
-        || ends
-            .iter()
-            .flatten()
-            .any(|(kind, _)| matches!(*kind, "compact" | "exponentSeparator"));
-    let tag = |parts: &[(&'static str, String)], source: &'static str| {
-        parts
-            .iter()
-            .map(move |(kind, value)| (*kind, value.clone(), source))
-            .collect::<Vec<_>>()
-    };
-    let mut out = Vec::new();
-    out.extend(tag(
-        &ends[0][..start_first],
-        if shared_prefix {
-            "shared"
-        } else {
-            "startRange"
-        },
-    ));
-    out.extend(tag(&ends[0][start_first..start_last], "startRange"));
-    if !shared_suffix {
-        out.extend(tag(&ends[0][start_last..], "startRange"));
-    }
-    out.push((
-        "literal",
-        if spaced { " \u{2013} " } else { "\u{2013}" }.to_string(),
-        "shared",
-    ));
-    if !shared_prefix {
-        out.extend(tag(&ends[1][..end_first], "endRange"));
-    }
-    out.extend(tag(&ends[1][end_first..end_last], "endRange"));
-    out.extend(tag(
-        &ends[1][end_last..],
-        if shared_suffix { "shared" } else { "endRange" },
-    ));
-    out
-}
-
 pub(super) fn format_number(options: &NumberOptions, value: f64) -> String {
     let mut text = String::new();
     for (_, part) in format_number_parts(options, value) {
@@ -1249,73 +593,12 @@ pub(super) fn format_number(options: &NumberOptions, value: f64) -> String {
     text
 }
 
-fn plural_category(options: &PluralOptions, value: f64) -> &'static str {
-    let integer = value.fract() == 0.0;
-    let n = value.abs();
-    if options.ordinal {
-        if language(&options.locale) != Language::English {
-            return "other";
-        }
-        let (ten, hundred) = (n % 10.0, n % 100.0);
-        return if ten == 1.0 && hundred != 11.0 {
-            "one"
-        } else if ten == 2.0 && hundred != 12.0 {
-            "two"
-        } else if ten == 3.0 && hundred != 13.0 {
-            "few"
-        } else {
-            "other"
-        };
-    }
-    // CLDR gives pt-PT the English rule and Brazilian Portuguese the French one
-    let portugal = options.locale.to_ascii_lowercase().starts_with("pt-pt");
-    match language(&options.locale) {
-        Language::French | Language::Portuguese if !portugal => {
-            if n < 2.0 {
-                "one"
-            } else {
-                "other"
-            }
-        }
-        Language::Japanese | Language::Chinese => "other",
-        Language::Russian if integer => {
-            let (ten, hundred) = (n % 10.0, n % 100.0);
-            if ten == 1.0 && hundred != 11.0 {
-                "one"
-            } else if (2.0..=4.0).contains(&ten) && !(12.0..=14.0).contains(&hundred) {
-                "few"
-            } else {
-                "many"
-            }
-        }
-        Language::Polish if integer => {
-            let (ten, hundred) = (n % 10.0, n % 100.0);
-            if n == 1.0 {
-                "one"
-            } else if (2.0..=4.0).contains(&ten) && !(12.0..=14.0).contains(&hundred) {
-                "few"
-            } else {
-                "many"
-            }
-        }
-        Language::Russian | Language::Polish => "other",
-        _ => {
-            if n == 1.0 && integer {
-                "one"
-            } else {
-                "other"
-            }
-        }
-    }
-}
-
 // a value said relative to now, as parts whose flag marks the number; none for an unknown unit
 fn relative_parts(
     options: &RelativeOptions,
     value: f64,
     unit: &str,
 ) -> Option<Vec<(&'static str, String, bool)>> {
-    use relative_patterns_data::{RELATIVE_PATTERNS, RELATIVE_PHRASES};
     let unit = unit.strip_suffix('s').unwrap_or(unit);
     if !matches!(
         unit,
@@ -1323,44 +606,29 @@ fn relative_parts(
     ) {
         return None;
     }
-    let locale = &options.number.locale;
-    let language = locale.split(['-', '_']).next().unwrap_or("en");
-    // the locale itself, then its language, then english
-    let chain = [locale.as_str(), language, "en"];
+    let texts = Texts::formats(&options.number.locale);
     let style = options.style;
     if options.auto && value.fract() == 0.0 && (-2.0..=2.0).contains(&value) {
-        let wanted = value as i8;
-        let phrase = chain.iter().find_map(|tag| {
-            RELATIVE_PHRASES
-                .iter()
-                .find(|row| {
-                    row.0.eq_ignore_ascii_case(tag)
-                        && (row.1, row.2, row.3) == (style, unit, wanted)
-                })
-                .map(|row| row.4)
-        });
-        if let Some(phrase) = phrase {
-            return Some(vec![("literal", phrase.to_string(), false)]);
+        let phrases = texts.fields(&format!("phrases:{style}:{unit}"));
+        let phrase = phrases.get((value + 2.0) as usize);
+        if let Some(phrase) = phrase.filter(|phrase| !phrase.is_empty()) {
+            return Some(vec![("literal", (*phrase).to_string(), false)]);
         }
     }
-    let future = !value.is_sign_negative();
-    let plural = PluralOptions {
-        locale: locale.clone(),
-        ordinal: false,
+    let forms = texts.fields(&format!("relative:{style}:{unit}"));
+    let side = if value.is_sign_negative() {
+        forms.get(..6)
+    } else {
+        forms.get(6..)
+    }?;
+    let category = plural_category(&options.number, false, value.abs());
+    let count = locale_texts::COUNTS
+        .iter()
+        .position(|name| *name == category)?;
+    let pattern = locale_texts::counted(side, count);
+    let Some((before, after)) = pattern.split_once("{0}") else {
+        return Some(vec![("literal", pattern.to_string(), false)]);
     };
-    let category = plural_category(&plural, value.abs());
-    let pattern = [category, "other"].iter().find_map(|count| {
-        chain.iter().find_map(|tag| {
-            RELATIVE_PATTERNS
-                .iter()
-                .find(|row| {
-                    row.0.eq_ignore_ascii_case(tag)
-                        && (row.1, row.2, row.3, row.4) == (style, unit, future, *count)
-                })
-                .map(|row| row.5)
-        })
-    })?;
-    let (before, after) = pattern.split_once("{0}").unwrap_or((pattern, ""));
     let mut parts = Vec::new();
     if !before.is_empty() {
         parts.push(("literal", before.to_string(), false));
@@ -1550,12 +818,78 @@ impl ScriptRuntime {
         }
     }
 
+    // the numbering system asked for by the option or the locale, and the locale with no other
+    // extension than the one that names it
+    pub(super) fn numbering(
+        &mut self,
+        locale: &str,
+        options: &Value,
+    ) -> Result<(String, &'static str), ScriptError> {
+        let asked = self.option_text(options, "numberingSystem")?;
+        if let Some(name) = &asked {
+            let formed = name.split('-').all(|part| {
+                (3..=8).contains(&part.len())
+                    && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+            if !formed {
+                return Err(self.range_error(format!("Invalid numberingSystem : {name}")));
+            }
+        }
+        let asked = asked.as_deref().and_then(numbering_system);
+        let Some(tag) = LocaleTag::parse(locale) else {
+            return Err(self.invalid_locale());
+        };
+        let base = tag.base_name();
+        let named = tag.keyword("nu").and_then(numbering_system);
+        Ok(
+            match named.filter(|named| asked.is_none_or(|asked| asked == *named)) {
+                Some(named) => (format!("{base}-u-nu-{named}"), named),
+                None => {
+                    let system = asked.unwrap_or_else(|| default_numbering(&base));
+                    (base, system)
+                }
+            },
+        )
+    }
+
+    // the digits a plural is chosen by, from the options that say how many there are
+    fn plural_digits(
+        &mut self,
+        locales: &Value,
+        options: &Value,
+    ) -> Result<NumberOptions, ScriptError> {
+        let mut digits = Vec::new();
+        for key in [
+            "minimumIntegerDigits",
+            "minimumFractionDigits",
+            "maximumFractionDigits",
+            "minimumSignificantDigits",
+            "maximumSignificantDigits",
+            "roundingMode",
+            "roundingPriority",
+            "trailingZeroDisplay",
+        ] {
+            digits.push((key.to_string(), self.option_value(options, key)?));
+        }
+        let digits = self.object_from_entries(digits);
+        let mut number = self.number_options(locales, &digits)?;
+        // the plural rules name the language alone, portugal's being the only region with its own
+        let locale = number.locale.split("-u-").next().unwrap_or_default();
+        number.locale = match locale {
+            "pt-PT" => locale,
+            _ => locale.split('-').next().unwrap_or_default(),
+        }
+        .to_string();
+        Ok(number)
+    }
+
     pub(super) fn number_options(
         &mut self,
         locales: &Value,
         options: &Value,
     ) -> Result<NumberOptions, ScriptError> {
         let locale = self.locale_argument(locales)?;
+        let (locale, numbering) = self.numbering(&locale, options)?;
         let style = match self.option_text(options, "style")?.as_deref() {
             None | Some("decimal") => NumberStyle::Decimal,
             Some("unit") => {
@@ -1581,7 +915,14 @@ impl ScriptRuntime {
             }
             Some("percent") => NumberStyle::Percent,
             Some("currency") => match self.option_text(options, "currency")? {
-                Some(code) => NumberStyle::Currency(code.to_ascii_uppercase()),
+                Some(code)
+                    if code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_alphabetic()) =>
+                {
+                    NumberStyle::Currency(code.to_ascii_uppercase())
+                }
+                Some(code) => {
+                    return Err(self.range_error(format!("Invalid currency code : {code}")));
+                }
                 None => {
                     return Err(self.type_error("Currency code is required with currency style."));
                 }
@@ -1609,7 +950,7 @@ impl ScriptRuntime {
         };
         let (default_minimum, default_maximum) = match &style {
             NumberStyle::Currency(code) if !compact => {
-                let digits = currency_symbol(code).1;
+                let digits = currency_digits(code);
                 (digits, digits)
             }
             NumberStyle::Percent => (0, 0),
@@ -1689,14 +1030,15 @@ impl ScriptRuntime {
         } else {
             self.get_property(options, "useGrouping")?
         };
-        let default_grouping = (true, compact.is_some());
-        let (grouping, min2) = match grouping_value {
+        let default_grouping = if compact.is_some() { "min2" } else { "auto" };
+        let grouping = match grouping_value {
             Value::Undefined => default_grouping,
-            Value::Bool(true) => (true, false),
-            value if !value.truthy() => (false, false),
+            Value::Bool(true) => "always",
+            value if !value.truthy() => "false",
             value => match self.coerce_string(value)?.as_str() {
-                "min2" => (true, true),
-                "auto" | "always" => (true, false),
+                "min2" => "min2",
+                "auto" => "auto",
+                "always" => "always",
                 "true" | "false" => default_grouping,
                 other => {
                     return Err(self.range_error(format!(
@@ -1713,8 +1055,8 @@ impl ScriptRuntime {
             minimum_integer: self
                 .option_number(options, "minimumIntegerDigits", (1.0, 21.0))?
                 .unwrap_or(1),
+            numbering,
             grouping,
-            grouping_from: if min2 { 5 } else { 4 },
             significant,
             priority,
             compact,
@@ -1780,8 +1122,11 @@ impl ScriptRuntime {
         locales: &Value,
         options: &Value,
     ) -> Result<DateOptions, ScriptError> {
+        let requested = self.locale_argument(locales)?;
+        let (locale, numbering) = self.numbering(&requested, options)?;
         let mut result = DateOptions {
-            locale: self.locale_argument(locales)?,
+            locale,
+            numbering,
             ..DateOptions::default()
         };
         let numeric: &[&str] = &["numeric", "2-digit"];
@@ -1836,6 +1181,34 @@ impl ScriptRuntime {
                         );
                     }
                 });
+            }
+        }
+        if let Some(tag) = LocaleTag::parse(&requested) {
+            let cycle = tag
+                .keyword("hc")
+                .filter(|cycle| matches!(*cycle, "h11" | "h12" | "h23" | "h24"))
+                .filter(|cycle| {
+                    result.hour12.is_none()
+                        && result
+                            .hour_cycle
+                            .as_deref()
+                            .is_none_or(|held| held == *cycle)
+                });
+            let mut kept = String::new();
+            if tag.keyword("ca") == Some("gregory") {
+                kept.push_str("-ca-gregory");
+            }
+            if let Some(cycle) = cycle {
+                kept.push_str("-hc-");
+                kept.push_str(cycle);
+                result.hour_cycle = Some(cycle.to_string());
+            }
+            if !kept.is_empty() {
+                let (base, rest) = match result.locale.split_once("-u") {
+                    Some((base, rest)) => (base, rest),
+                    None => (result.locale.as_str(), ""),
+                };
+                result.locale = format!("{base}-u{kept}{rest}");
             }
         }
         let components = result.weekday.is_some()
@@ -2114,16 +1487,18 @@ impl ScriptRuntime {
                 Ok(self.intl_object(IntlState::Collator(Rc::new(options)), prototype))
             }
             M::PluralRulesConstructor => {
-                let locale = self.locale_argument(&first)?;
+                let number = self.plural_digits(&first, &second)?;
                 let ordinal = self.option_text(&second, "type")?.as_deref() == Some("ordinal");
                 let prototype = self.intrinsics.intl_prototypes[3].clone();
                 Ok(self.intl_object(
-                    IntlState::Plural(Rc::new(PluralOptions { locale, ordinal })),
+                    IntlState::Plural(Rc::new(PluralOptions { number, ordinal })),
                     prototype,
                 ))
             }
             M::RelativeTimeFormatConstructor => {
-                let number = self.number_options(&first, &Value::Undefined)?;
+                let mut number = self.number_options(&first, &Value::Undefined)?;
+                let locale = self.locale_argument(&first)?;
+                (number.locale, number.numbering) = self.numbering(&locale, &second)?;
                 let style = self.number_choice(&second, "style", &["long", "short", "narrow"])?;
                 let auto = self.number_choice(&second, "numeric", &["always", "auto"])? == "auto";
                 let prototype = self.intrinsics.intl_prototypes[4].clone();
@@ -2172,12 +1547,7 @@ impl ScriptRuntime {
                 let options = options.clone();
                 let values = match &first {
                     Value::Undefined => Vec::new(),
-                    Value::Array(list) => list.borrow().to_vec(),
-                    _ => {
-                        return Err(
-                            self.type_error("Iterable yielded a value which is not a string")
-                        );
-                    }
+                    _ => self.iterate_to_vec(first.clone())?,
                 };
                 let mut items = Vec::new();
                 for value in values {
@@ -2188,7 +1558,7 @@ impl ScriptRuntime {
                     };
                     items.push(text.to_string());
                 }
-                let parts = list_parts(&options, &items);
+                let parts = list_parts(&options.locale, &options.kind, &options.style, &items);
                 if matches!(method, M::ListFormat) {
                     let joined: String = parts.into_iter().map(|(_, text)| text).collect();
                     return Ok(Value::String(joined.into()));
@@ -2359,7 +1729,31 @@ impl ScriptRuntime {
                 };
                 let options = options.clone();
                 let number = self.coerce_number(first)?;
-                Ok(Value::String(plural_category(&options, number).into()))
+                Ok(Value::String(
+                    plural_category(&options.number, options.ordinal, number).into(),
+                ))
+            }
+            M::SelectRange => {
+                let state = self.intl_state(&this)?;
+                let IntlState::Plural(options) = &*state else {
+                    return Err(self.type_error("selectRange is not available on this object"));
+                };
+                let options = options.clone();
+                for (name, value) in [("startRange", &first), ("endRange", &second)] {
+                    if matches!(value, Value::Undefined) {
+                        return Err(self.type_error(format!("Invalid {name} : undefined")));
+                    }
+                }
+                let start = self.coerce_number(first)?;
+                let end = self.coerce_number(second)?;
+                for (name, value) in [("startRange", start), ("endRange", end)] {
+                    if value.is_nan() {
+                        return Err(self.range_error(format!("Invalid {name} : NaN")));
+                    }
+                }
+                Ok(Value::String(
+                    plural_range(&options.number, options.ordinal, start, end).into(),
+                ))
             }
             M::RelativeFormat | M::RelativeFormatToParts => {
                 let state = self.intl_state(&this)?;
@@ -2414,7 +1808,10 @@ impl ScriptRuntime {
                         "locale".to_string(),
                         Value::String(options.locale.as_str().into()),
                     ),
-                    ("numberingSystem".to_string(), Value::String("latn".into())),
+                    (
+                        "numberingSystem".to_string(),
+                        Value::String(options.numbering.into()),
+                    ),
                 ];
                 let text =
                     |name: &str, value: &str| (name.to_string(), Value::String(value.into()));
@@ -2451,10 +1848,9 @@ impl ScriptRuntime {
                     entries.push(number("minimumSignificantDigits", minimum));
                     entries.push(number("maximumSignificantDigits", maximum));
                 }
-                let grouping = match (options.grouping, options.grouping_from) {
-                    (false, _) => Value::Bool(false),
-                    (true, 5) => Value::String("min2".into()),
-                    (true, _) => Value::String("auto".into()),
+                let grouping = match options.grouping {
+                    "false" => Value::Bool(false),
+                    grouping => Value::String(grouping.into()),
                 };
                 entries.push(("useGrouping".to_string(), grouping));
                 let notation = match (options.compact, options.exponent_step) {
@@ -2492,7 +1888,10 @@ impl ScriptRuntime {
                         Value::String(options.locale.as_str().into()),
                     ),
                     ("calendar".to_string(), Value::String("gregory".into())),
-                    ("numberingSystem".to_string(), Value::String("latn".into())),
+                    (
+                        "numberingSystem".to_string(),
+                        Value::String(options.numbering.into()),
+                    ),
                     (
                         "timeZone".to_string(),
                         Value::String(match &options.zone {
@@ -2566,7 +1965,10 @@ impl ScriptRuntime {
                     "numeric".to_string(),
                     Value::String(if options.auto { "auto" } else { "always" }.into()),
                 ),
-                ("numberingSystem".to_string(), Value::String("latn".into())),
+                (
+                    "numberingSystem".to_string(),
+                    Value::String(options.number.numbering.into()),
+                ),
             ],
             IntlState::Collator(options) => {
                 let text = |name: &str, value: &str| (name.into(), Value::String(value.into()));
@@ -2599,10 +2001,55 @@ impl ScriptRuntime {
                     ),
                 ]
             }
-            _ => vec![(
-                "locale".to_string(),
-                Value::String(self.locale.as_str().into()),
-            )],
+            IntlState::Plural(options) => {
+                let text =
+                    |name: &str, value: &str| (name.to_string(), Value::String(value.into()));
+                let number =
+                    |name: &str, value: usize| (name.to_string(), Value::Number(value as f64));
+                let digits = &options.number;
+                let mut entries = vec![
+                    text("locale", &digits.locale),
+                    text(
+                        "type",
+                        if options.ordinal {
+                            "ordinal"
+                        } else {
+                            "cardinal"
+                        },
+                    ),
+                    number("minimumIntegerDigits", digits.minimum_integer),
+                ];
+                if digits.significant.is_none() || digits.priority != "auto" {
+                    entries.push(number("minimumFractionDigits", digits.minimum_fraction));
+                    entries.push(number("maximumFractionDigits", digits.maximum_fraction));
+                }
+                if let Some((minimum, maximum)) = digits.significant {
+                    entries.push(number("minimumSignificantDigits", minimum));
+                    entries.push(number("maximumSignificantDigits", maximum));
+                }
+                let categories = Texts::formats(&digits.locale).counts(options.ordinal);
+                let categories = categories
+                    .into_iter()
+                    .map(|name| Value::String(name.into()));
+                entries.extend([
+                    (
+                        "pluralCategories".to_string(),
+                        Self::new_array(categories.collect()),
+                    ),
+                    number("roundingIncrement", 1),
+                    text("roundingMode", digits.rounding),
+                    text("roundingPriority", digits.priority),
+                    text(
+                        "trailingZeroDisplay",
+                        if digits.strip_integer_zeros {
+                            "stripIfInteger"
+                        } else {
+                            "auto"
+                        },
+                    ),
+                ]);
+                entries
+            }
         };
         Ok(self.object_from_entries(entries))
     }
@@ -2619,8 +2066,8 @@ mod tests {
             minimum_fraction: minimum,
             maximum_fraction: maximum,
             minimum_integer: 1,
-            grouping: true,
-            grouping_from: 4,
+            numbering: default_numbering(locale),
+            grouping: "auto",
             significant: None,
             priority: "auto",
             compact: None,
@@ -2725,6 +2172,82 @@ mod tests {
     }
 
     #[test]
+    fn numbers_lists_dates_and_names_follow_each_language() {
+        let document = crate::dom::Document::parse("").expect("document should parse");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        let seen = runtime.evaluate_script(
+            r#"
+            const n = (locale, options, value) => new Intl.NumberFormat(locale, options).format(value);
+            const seen = [
+              n("de", { style: "unit", unit: "kilometer-per-hour", unitDisplay: "long" }, 2.5),
+              n("pl", { style: "unit", unit: "day", unitDisplay: "long" }, 3),
+              n("he", { style: "unit", unit: "day", unitDisplay: "long" }, 2),
+              n("ar-EG", {}, 1234.5), n("en-u-nu-deva", {}, 12), n("hi", { numberingSystem: "deva" }, 1234567),
+              n("de", { notation: "compact", compactDisplay: "long" }, 2e6),
+              n("en", { notation: "compact", style: "currency", currency: "USD" }, 1.5e6),
+              n("ja", { style: "currency", currency: "JPY" }, -5),
+              new Intl.NumberFormat("de", { notation: "compact" }).formatRange(2e6, 3e6),
+              new Intl.ListFormat("es").format(["a", "hijo"]), new Intl.ListFormat("es").format(new Set(["a", "hielo"])),
+              new Intl.ListFormat("ja").format(["a", "b", "c"]),
+              new Intl.PluralRules("ru").select(3), new Intl.PluralRules("uk", { type: "ordinal" }).selectRange(1, 3),
+              new Intl.RelativeTimeFormat("fr", { numeric: "auto" }).format(-1, "day"),
+              new Intl.RelativeTimeFormat("pl").format(3, "week"),
+              new Intl.DateTimeFormat("en-u-nu-deva", { timeZone: "UTC" }).format(0),
+              new Intl.DateTimeFormat("en-u-hc-h23", { hour: "numeric", timeZone: "UTC" }).format(46800000),
+              new Intl.DateTimeFormat("en-u-hc-h23", { hour: "numeric", hour12: true, timeZone: "UTC" }).format(46800000),
+              new Intl.DateTimeFormat("en-u-hc-h23", { hour: "numeric" }).resolvedOptions().locale,
+              new Intl.DisplayNames("fr", { type: "region" }).of("DE"),
+              new Intl.DisplayNames("ja", { type: "currency" }).of("EUR"),
+              new Intl.DisplayNames("de", { type: "language" }).of("en-GB"),
+              new Intl.DisplayNames("en", { type: "language" }).of("de-1996"),
+              new Intl.Locale("fa").getNumberingSystems().join(),
+              Intl.supportedValuesOf("numberingSystem").length, Intl.supportedValuesOf("unit").length,
+              Intl.supportedValuesOf("timeZone").length,
+            ];
+            for (const make of [() => n("en", { style: "currency", currency: "EURO" }, 1),
+                                () => new Intl.PluralRules("en").selectRange(1, NaN)]) {
+              try { make(); } catch (error) { seen.push(error.name); }
+            }
+            seen.join("|")
+            "#,
+        );
+        let expected = [
+            "2,5 Kilometer pro Stunde",
+            "3 dni",
+            "יומיים",
+            "١٬٢٣٤٫٥",
+            "१२",
+            "१२,३४,५६७",
+            "2 Millionen",
+            "$1.5M",
+            "-￥5",
+            "2\u{2013}3\u{a0}Mio.",
+            "a e hijo",
+            "a y hielo",
+            "a、b、c",
+            "few",
+            "few",
+            "hier",
+            "za 3 tygodnie",
+            "१/१/१९७०",
+            "13",
+            "1 PM",
+            "en-u-hc-h23",
+            "Allemagne",
+            "ユーロ",
+            "Englisch (Vereinigtes Königreich)",
+            "German (German orthography of 1996)",
+            "arabext",
+            "78",
+            "45",
+            "418",
+            "RangeError",
+            "RangeError",
+        ];
+        assert_eq!(seen.unwrap().split('|').collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
     fn dates_plurals_and_relative_times_format() {
         let local = 1_705_331_045_000.0;
         let format_date = |options: &DateOptions, local: f64| {
@@ -2756,12 +2279,9 @@ mod tests {
             ..DateOptions::default()
         };
         assert_eq!(format_date(&german, local), "15. Januar 2024");
-        let plural = PluralOptions {
-            locale: "en".to_string(),
-            ordinal: true,
-        };
+        let plural = options("en", NumberStyle::Decimal, 0, 3);
         assert_eq!(
-            [1.0, 2.0, 3.0, 11.0, 22.0].map(|n| plural_category(&plural, n)),
+            [1.0, 2.0, 3.0, 11.0, 22.0].map(|n| plural_category(&plural, true, n)),
             ["one", "two", "few", "other", "two"]
         );
         let relative = RelativeOptions {

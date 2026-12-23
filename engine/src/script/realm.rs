@@ -2927,7 +2927,13 @@ fn init_intl_and_hosts(
                 None,
             ),
             ("PluralRules", _) => {
-                build.method(&prototype, "select", Native::Intl(Rc::new(I::Select)), 1)
+                build.method(&prototype, "select", Native::Intl(Rc::new(I::Select)), 1);
+                build.method(
+                    &prototype,
+                    "selectRange",
+                    Native::Intl(Rc::new(I::SelectRange)),
+                    2,
+                )
             }
             ("ListFormat", _) => {
                 build.method(

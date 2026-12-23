@@ -6,6 +6,7 @@ use super::DateOptions;
 use super::date_patterns_data::{
     DATE_LOCALES, DATE_SKELETONS, PATTERN_ZONES, STRINGS, TIME_SKELETONS,
 };
+use super::number_format::digits_in;
 
 const WEEKDAY_STYLES: [&str; 4] = ["", "narrow", "short", "long"];
 const YEAR_STYLES: [&str; 3] = ["", "2-digit", "numeric"];
@@ -272,14 +273,12 @@ fn insert_fraction(pattern: &str, digits: u8, separator: &str) -> String {
     output
 }
 
-fn localize_digits(text: &str, digits: &str) -> String {
-    if digits.starts_with('0') {
-        return text.to_string();
+fn numbering(options: &DateOptions) -> &'static str {
+    if options.numbering.is_empty() {
+        super::default_numbering(&options.locale)
+    } else {
+        options.numbering
     }
-    let digits: Vec<char> = digits.chars().collect();
-    text.chars()
-        .map(|c| c.to_digit(10).map_or(c, |value| digits[value as usize]))
-        .collect()
 }
 
 fn padded(value: i64, width: usize) -> String {
@@ -289,6 +288,7 @@ fn padded(value: i64, width: usize) -> String {
 // a zone's name in a style, or its offset in the locale's GMT format
 fn zone_name(
     locale: &Locale,
+    digits: &str,
     letter: char,
     count: usize,
     zone: Option<&str>,
@@ -345,11 +345,10 @@ fn zone_name(
     } else {
         format!("{hours}:{rest:02}")
     };
-    let digits = locale.text(DIGITS);
     format!(
         "{}{sign}{}{}",
         locale.text(base + 1),
-        localize_digits(&number, digits),
+        digits_in(&number, digits),
         locale.text(base + 2)
     )
 }
@@ -374,8 +373,8 @@ pub(super) fn format_parts(
         within % 1000,
     );
     let weekday = (days + 4.0).rem_euclid(7.0) as usize;
-    let digits = locale.text(DIGITS);
-    let numeric = |value: i64, width: usize| localize_digits(&padded(value, width), digits);
+    let digits = numbering(options);
+    let numeric = |value: i64, width: usize| digits_in(&padded(value, width), digits);
     let mut parts: Vec<Part> = Vec::new();
     let mut push = |kind: &'static str, value: String| {
         if kind == "literal"
@@ -492,12 +491,12 @@ pub(super) fn format_parts(
                     .chain(std::iter::repeat('0'))
                     .take(count)
                     .collect();
-                push("fractionalSecond", localize_digits(&text, digits));
+                push("fractionalSecond", digits_in(&text, digits));
             }
             'z' | 'v' | 'V' | 'O' | 'Z' | 'X' | 'x' => {
                 push(
                     "timeZoneName",
-                    zone_name(&locale, c, count, zone, offset_seconds),
+                    zone_name(&locale, digits, c, count, zone, offset_seconds),
                 );
             }
             _ => push("literal", c.to_string().repeat(count)),

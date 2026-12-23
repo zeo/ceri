@@ -152,6 +152,10 @@ pub(super) fn lookup(identifier: &str) -> Option<(&'static str, Rc<Zone>)> {
 }
 
 // the zone an identifier names, as the database names that zone rather than a link to it
+pub(super) fn zones() -> Vec<&'static str> {
+    INDEX.with(|index| index.zones.clone())
+}
+
 pub(super) fn primary(identifier: &str) -> Option<&'static str> {
     INDEX.with(|index| {
         let &(_, zone) = index.names.get(&identifier.to_ascii_lowercase())?;
