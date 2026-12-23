@@ -268,11 +268,12 @@ impl ScriptRuntime {
     // Selection.modify: what it does not know it leaves alone
     pub(in crate::script) fn modify_selection(
         &mut self,
+        selection: &SelectionHandle,
         alter: &str,
         direction: &str,
         granularity: &str,
     ) {
-        let Some((anchor, focus)) = self.selection.anchor_focus() else {
+        let Some((anchor, focus)) = selection.anchor_focus() else {
             return;
         };
         let extend = match alter.to_ascii_lowercase().as_str() {
@@ -303,7 +304,7 @@ impl ScriptRuntime {
             None => {
                 let document = self.document.borrow();
                 let root = document.ancestors(focus.node).last().unwrap_or(focus.node);
-                match document.body() {
+                match document.body_of(root) {
                     Some(body) if document.shadow_host(root).is_none() => body,
                     _ => root,
                 }
@@ -313,7 +314,7 @@ impl ScriptRuntime {
         let mut x = None;
         let to = match reach {
             Reach::Character if !extend && anchor != focus => {
-                let Some(range) = self.selection.range().map(|range| range.get()) else {
+                let Some(range) = selection.range().map(|range| range.get()) else {
                     return;
                 };
                 let covered = self.trimmed(scope, range);
@@ -344,8 +345,7 @@ impl ScriptRuntime {
             x,
         });
         self.editables.typing = None;
-        let selection = self.selection.clone();
-        self.select_points(&selection, if extend { anchor } else { to }, to, true);
+        self.select_points(selection, if extend { anchor } else { to }, to, true);
     }
 
     fn runs_right_to_left(&mut self, node: NodeId) -> bool {

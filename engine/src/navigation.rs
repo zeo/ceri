@@ -1,6 +1,6 @@
 use crate::csp::{Directive, Initiator, Policies};
 use crate::css::{ColorScheme, FontFaceSource, Shared, StyleState, Stylesheet};
-use crate::dom::{AccessibilityNode, Document, NodeId, ScriptSource, StylesheetSource};
+use crate::dom::{AccessibilityNode, Boundary, Document, NodeId, ScriptSource, StylesheetSource};
 use crate::font::FontSet;
 use crate::image::{Image, Natural};
 use crate::layout::{
@@ -9,7 +9,7 @@ use crate::layout::{
 use crate::paint::Canvas;
 use crate::script::cors::ElementLoad;
 use crate::script::{
-    EntryRecord, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers, LayoutInputs,
+    EntryRecord, FrameNodes, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers, LayoutInputs,
     ModuleSourceLoader, NavigationRequest, ScriptRuntime, StorageData, StorageHandle,
     ViewportMetrics, runtime_error,
 };
@@ -1568,6 +1568,35 @@ struct FrameHit {
 fn place_pointer(page: &mut Page, inner: Option<&FrameHit>, x: f32, y: f32) {
     let (frame, point) = inner.map_or((None, (x, y)), |inner| (Some(inner.owner), inner.point));
     page.runtime.place_pointer(frame, point, (x, y));
+}
+
+// a node of a layout by its name in the page, which a frame's layout has a copy of
+fn page_node(nodes: Option<&FrameNodes>, node: NodeId) -> Option<NodeId> {
+    nodes.map_or(Some(node), |nodes| nodes.original(node))
+}
+
+fn page_boundary(
+    document: &Document,
+    nodes: Option<&FrameNodes>,
+    position: usize,
+) -> Option<Boundary> {
+    let (node, offset) = document.text_point(position)?;
+    let node = page_node(nodes, node)?;
+    Some(Boundary { node, offset })
+}
+
+// a pressed bar, grip or slider, with the press by the document it is in
+struct PressedPart<T> {
+    node: NodeId,
+    part: T,
+    point: (f32, f32),
+}
+
+// what a point of a document selects from
+enum TextHit {
+    Control(NodeId, usize),
+    Prose(NodeId, usize),
+    Units(Boundary, Boundary, SelectionUnit),
 }
 
 pub struct Browser {
@@ -3407,22 +3436,106 @@ impl Browser {
         }
     }
 
+    // reads the layout and the document of the page, or of a frame with the names of its nodes
+    fn read_document<T>(
+        &mut self,
+        viewport: Size,
+        frame: Option<NodeId>,
+        read: impl FnOnce(&LayoutDocument, &Document, Option<&FrameNodes>) -> Option<T>,
+    ) -> Result<Option<T>, NavigationError> {
+        if let Some(owner) = frame {
+            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+            let found = page
+                .runtime
+                .read_frame_layout(owner, |layout, document, nodes| {
+                    read(layout, document, Some(nodes))
+                });
+            return Ok(found.flatten());
+        }
+        let _fonts = crate::font::use_fonts(
+            self.fonts.clone(),
+            self.effective_dpr(self.viewport.device_pixel_ratio),
+        );
+        let layout = self.layout(viewport)?;
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
+        Ok(read(&layout, &page.document.borrow(), None))
+    }
+
+    // the frame that took the press, until the next one
+    fn pressed_frame(&self) -> Option<NodeId> {
+        self.frame_press.map(|press| press.owner)
+    }
+
+    // where a point of the page falls in a frame, whether or not the frame shows it
+    fn point_in(
+        &self,
+        viewport: Size,
+        frame: Option<NodeId>,
+        (x, y): (f32, f32),
+    ) -> Result<Option<(f32, f32)>, NavigationError> {
+        let Some(owner) = frame else {
+            return Ok(Some((x, y)));
+        };
+        let _fonts = crate::font::use_fonts(
+            self.fonts.clone(),
+            self.effective_dpr(self.viewport.device_pixel_ratio),
+        );
+        let point = self.layout(viewport)?.frame_point(owner, x, y);
+        Ok(point.map(|(x, y, _)| (x, y)))
+    }
+
+    // the pointer by the coordinates of the document a dragged part is in
+    fn drag_point(&self, node: NodeId, x: f32, y: f32) -> Result<(f32, f32), NavigationError> {
+        let point = self.unzoom_point(x, y);
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
+        let viewport = Size {
+            width: self.viewport.width,
+            height: self.viewport.height,
+        };
+        let inner = self.point_in(viewport, page.runtime.frame_of_node(node), point)?;
+        Ok(inner.unwrap_or(point))
+    }
+
+    // looks for a pressed part in the page, whose own bars can lie over an iframe, and then in
+    // the frame that took the press, with the point by the document it was found in
+    fn read_pressed<T>(
+        &mut self,
+        viewport: Size,
+        point: (f32, f32),
+        read: impl Fn(&LayoutDocument, f32, f32) -> Option<(NodeId, T)>,
+    ) -> Result<Option<PressedPart<T>>, NavigationError> {
+        let pressed = self.pressed_frame();
+        for frame in std::iter::once(None).chain(pressed.map(Some)) {
+            let Some((x, y)) = self.point_in(viewport, frame, point)? else {
+                continue;
+            };
+            let found = self.read_document(viewport, frame, |layout, _, nodes| {
+                let (node, part) = read(layout, x, y)?;
+                Some(PressedPart {
+                    node: page_node(nodes, node)?,
+                    part,
+                    point: (x, y),
+                })
+            })?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
     // a press on an element's resize grip, with the size and pointer it drags from
     pub(crate) fn resize_grip_at(&mut self, viewport: Size, x: f32, y: f32) -> Option<ResizeDrag> {
-        let (x, y) = self.unzoom_point(x, y);
-        let (node, resize) = {
-            let _fonts = crate::font::use_fonts(
-                self.fonts.clone(),
-                self.effective_dpr(self.viewport.device_pixel_ratio),
-            );
-            self.layout(viewport).ok()?.resize_grip_at(x, y)?
-        };
-        let basis = self.page.as_mut()?.runtime.resize_basis(node)?;
+        let point = self.unzoom_point(x, y);
+        let pressed = self
+            .read_pressed(viewport, point, LayoutDocument::resize_grip_at)
+            .ok()??;
+        let basis = self.page.as_mut()?.runtime.resize_basis(pressed.node)?;
         Some(ResizeDrag {
-            node,
-            pointer: (x, y),
+            node: pressed.node,
+            pointer: pressed.point,
             basis,
-            axes: resize.axes(),
+            axes: pressed.part.axes(),
         })
     }
 
@@ -3432,7 +3545,7 @@ impl Browser {
         x: f32,
         y: f32,
     ) -> Result<bool, NavigationError> {
-        let (x, y) = self.unzoom_point(x, y);
+        let (x, y) = self.drag_point(drag.node, x, y)?;
         let size = |on: bool, basis: f32, moved: f32| on.then(|| (basis + moved).max(0.0));
         let width = size(drag.axes.0, drag.basis.0, x - drag.pointer.0);
         let height = size(drag.axes.1, drag.basis.1, y - drag.pointer.1);
@@ -3442,13 +3555,18 @@ impl Browser {
     }
 
     // returns the scrollbar thumb drag state under a pointer press
-    pub fn thumb_at(&self, viewport: Size, x: f32, y: f32) -> Option<ThumbDrag> {
-        let (x, y) = self.unzoom_point(x, y);
-        let _fonts = crate::font::use_fonts(
-            self.fonts.clone(),
-            self.effective_dpr(self.viewport.device_pixel_ratio),
-        );
-        self.layout(viewport).ok()?.thumb_drag_at(x, y)
+    pub fn thumb_at(&mut self, viewport: Size, x: f32, y: f32) -> Option<ThumbDrag> {
+        let point = self.unzoom_point(x, y);
+        let pressed = self
+            .read_pressed(viewport, point, |layout, x, y| {
+                let drag = layout.thumb_drag_at(x, y)?;
+                Some((drag.node, drag))
+            })
+            .ok()??;
+        Some(ThumbDrag {
+            node: pressed.node,
+            ..pressed.part
+        })
     }
 
     // whether a press at a point lands in an app-region drag area, which moves the window
@@ -3487,15 +3605,16 @@ impl Browser {
 
     // the element a press here would drag: the nearest one whose draggable is true, which by
     // default an image or a link is
-    pub fn drag_source_at(&self, viewport: Size, x: f32, y: f32) -> Option<NodeId> {
-        let page = self.page.as_ref()?;
+    pub fn drag_source_at(&mut self, viewport: Size, x: f32, y: f32) -> Option<NodeId> {
         let (x, y) = self.unzoom_point(x, y);
         let _fonts = crate::font::use_fonts(
             self.fonts.clone(),
             self.effective_dpr(self.viewport.device_pixel_ratio),
         );
-        let node = self.input_hit(viewport, x, y).ok()??;
-        let document = page.document.borrow();
+        let hit = self.input_hit(viewport, x, y).ok()?;
+        let inner = self.frame_hit(viewport, hit, x, y).ok()?;
+        let node = inner.map(|inner| inner.node).or(hit)?;
+        let document = self.page.as_ref()?.document.borrow();
         std::iter::once(node)
             .chain(document.ancestors(node))
             .find(|&node| {
@@ -3517,10 +3636,14 @@ impl Browser {
     // dragstart reports where the press began, as Blink fires it with the press event; true
     // when no handler prevented it, and the pointer is the drag's until the button is let go
     pub fn start_drag(&mut self, source: NodeId, x: f32, y: f32) -> Result<bool, NavigationError> {
+        let inner = self.drag_point(source, x, y)?;
         let (x, y) = self.unzoom_point(x, y);
         let over = self.hovered_node;
+        // the drag goes to whatever is under the pointer, not to where the press was
+        self.frame_press = None;
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        page.runtime.set_pointer_position(x, y);
+        let frame = page.runtime.frame_of_node(source);
+        page.runtime.place_pointer(frame, inner, (x, y));
         let started = page
             .runtime
             .start_drag(source, over)
@@ -3538,8 +3661,10 @@ impl Browser {
     pub fn drag_to(&mut self, viewport: Size, x: f32, y: f32) -> Result<(), NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
         let hit = self.input_hit(viewport, x, y)?;
+        let inner = self.frame_hit(viewport, hit, x, y)?;
+        let hit = inner.as_ref().map(|inner| inner.node).or(hit);
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        page.runtime.set_pointer_position(x, y);
+        place_pointer(page, inner.as_ref(), x, y);
         page.runtime.drag_to(hit).map_err(script_error)?;
         self.cursor = match page.runtime.drag_operation() {
             "copy" => crate::css::Cursor::Copy,
@@ -3554,22 +3679,27 @@ impl Browser {
     pub fn drop_drag(&mut self, viewport: Size, x: f32, y: f32) -> Result<(), NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
         let hit = self.input_hit(viewport, x, y)?;
-        let layout = self.layout(viewport)?;
-        let caret = {
-            let _fonts = crate::font::use_fonts(
-                self.fonts.clone(),
-                self.effective_dpr(self.viewport.device_pixel_ratio),
-            );
-            layout.control_text_offset_at(x, y).or_else(|| {
-                let page = self.page.as_ref()?;
-                let (host, _) = page.runtime.editing_host(hit?)?;
-                let place = layout.host_place_at(&page.document.borrow(), host, x, y)?;
+        let inner = self.frame_hit(viewport, hit, x, y)?;
+        let hit = inner.as_ref().map(|inner| inner.node).or(hit);
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
+        let host = hit.and_then(|hit| page.runtime.editing_host(hit));
+        let (frame, (px, py)) =
+            (inner.as_ref()).map_or((None, (x, y)), |inner| (Some(inner.owner), inner.point));
+        let caret = self.read_document(viewport, frame, |layout, document, nodes| {
+            let (node, offset) = layout.control_text_offset_at(px, py).or_else(|| {
+                let (host, _) = host?;
+                let host = nodes.map_or(Some(host), |nodes| nodes.copy(host))?;
+                let place = layout.host_place_at(document, host, px, py)?;
                 Some((place.node, place.offset))
-            })
+            })?;
+            Some((page_node(nodes, node)?, offset))
+        })?;
+        self.cursor = match &inner {
+            Some(inner) => inner.cursor,
+            None => self.layout(viewport)?.cursor_at(x, y),
         };
-        self.cursor = layout.cursor_at(x, y);
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        page.runtime.set_pointer_position(x, y);
+        place_pointer(page, inner.as_ref(), x, y);
         page.runtime.drop_drag(hit, caret).map_err(script_error)?;
         self.process_pending_navigation()?;
         Ok(())
@@ -3617,7 +3747,7 @@ impl Browser {
         x: f32,
         y: f32,
     ) -> Result<bool, NavigationError> {
-        let (x, y) = self.unzoom_point(x, y);
+        let (x, y) = self.drag_point(drag.node, x, y)?;
         // the thumb keeps the pointer's offset inside it from the press, so it
         // does not jump to center under the pointer
         let travel = (if drag.vertical {
@@ -3688,25 +3818,28 @@ impl Browser {
         x: f32,
         y: f32,
     ) -> Result<Option<RangeDrag>, NavigationError> {
-        let (ux, uy) = self.unzoom_point(x, y);
-        let drag = {
-            let _fonts = crate::font::use_fonts(
-                self.fonts.clone(),
-                self.effective_dpr(self.viewport.device_pixel_ratio),
-            );
-            self.layout(viewport)?.range_drag_at(ux, uy)
-        };
-        let Some(mut drag) = drag else {
+        let point = self.unzoom_point(x, y);
+        let found = self.read_pressed(viewport, point, |layout, x, y| {
+            let drag = layout.range_drag_at(x, y)?;
+            Some((drag.node, drag))
+        })?;
+        let Some(PressedPart { node, part, .. }) = found else {
             return Ok(None);
         };
+        let mut drag = RangeDrag { node, ..part };
         let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
         drag.pressed = page.runtime.control_value(drag.node).unwrap_or_default();
-        self.drag_range(&drag, x)?;
+        self.drag_range(&drag, x, y)?;
         Ok(Some(drag))
     }
 
-    pub(crate) fn drag_range(&mut self, drag: &RangeDrag, x: f32) -> Result<bool, NavigationError> {
-        let (x, _) = self.unzoom_point(x, 0.0);
+    pub(crate) fn drag_range(
+        &mut self,
+        drag: &RangeDrag,
+        x: f32,
+        y: f32,
+    ) -> Result<bool, NavigationError> {
+        let (x, _) = self.drag_point(drag.node, x, y)?;
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let changed = page
             .runtime
@@ -3737,40 +3870,40 @@ impl Browser {
     ) -> Result<bool, NavigationError> {
         let extend = clicks < 2 && self.pointer_modifiers.shift;
         let point = self.unzoom_point(x, y);
-        let (hit, layout) = {
-            let _fonts = crate::font::use_fonts(
-                self.fonts.clone(),
-                self.effective_dpr(self.viewport.device_pixel_ratio),
-            );
-            (
-                self.input_hit(viewport, point.0, point.1)?,
-                self.layout(viewport)?,
-            )
+        let frame = self.pressed_frame();
+        let draggable = clicks < 2 && self.drag_source_at(viewport, x, y).is_some();
+        let Some((x_in, y_in)) = self.point_in(viewport, frame, point)? else {
+            return Ok(false);
         };
-        let in_control = layout.control_text_offset_at(point.0, point.1).is_some();
-        let mut extend_from = in_control;
-        if let Some(hit) = hit.filter(|_| !in_control) {
-            if clicks < 2 && self.drag_source_at(viewport, x, y).is_some()
-                || !layout.selectable_at(point.0, point.1)
-            {
-                return Ok(false);
+        // a control and a point off every box start no selection of the document's text
+        let pressed = self.read_document(viewport, frame, |layout, document, nodes| {
+            if layout.control_text_offset_at(x_in, y_in).is_some() {
+                return Some((true, None));
             }
-            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-            let target = {
-                let document = page.document.borrow();
-                let on_button = std::iter::once(hit)
-                    .chain(document.ancestors(hit))
-                    .filter_map(|node| document.element(node))
-                    .any(|element| matches!(element.name.as_str(), "button" | "input" | "select"));
-                if on_button {
-                    return Ok(false);
-                }
-                layout
-                    .prose_text_offset_at(point.0, point.1, false)
-                    .map(|(text, _)| text)
-                    .filter(|&text| document.is_inclusive_ancestor(hit, text))
-                    .unwrap_or(hit)
+            let Some(hit) =
+                layout.hit_test_where(x_in, y_in, |node| crate::layout::is_inert(document, node))
+            else {
+                return Some((false, None));
             };
+            let on_button = std::iter::once(hit)
+                .chain(document.ancestors(hit))
+                .filter_map(|node| document.element(node))
+                .any(|element| matches!(element.name.as_str(), "button" | "input" | "select"));
+            if draggable || on_button || !layout.selectable_at(x_in, y_in) {
+                return None;
+            }
+            let target = layout
+                .prose_text_offset_at(x_in, y_in, false)
+                .map(|(text, _)| text)
+                .filter(|&text| document.is_inclusive_ancestor(hit, text))
+                .unwrap_or(hit);
+            Some((false, page_node(nodes, target)))
+        })?;
+        let Some((mut extend_from, target)) = pressed else {
+            return Ok(false);
+        };
+        if let Some(target) = target {
+            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             if !page
                 .runtime
                 .starts_selection(target)
@@ -3779,7 +3912,7 @@ impl Browser {
                 self.process_pending_navigation()?;
                 return Ok(false);
             }
-            extend_from = page.runtime.document_selection_points().is_some();
+            extend_from = page.runtime.selection_ends(frame).is_some();
         }
         let selected = if clicks >= 2 {
             self.select_unit_at(viewport, x, y, clicks)?
@@ -3799,66 +3932,69 @@ impl Browser {
         y: f32,
         extend: bool,
     ) -> Result<bool, NavigationError> {
-        let (x, y) = self.unzoom_point(x, y);
-        let layout = {
-            let _fonts = crate::font::use_fonts(
-                self.fonts.clone(),
-                self.effective_dpr(self.viewport.device_pixel_ratio),
-            );
-            self.layout(viewport)?
-        };
         if !extend {
             self.selection_unit = None;
         }
-        if let Some((node, offset)) = layout.control_text_offset_at(x, y) {
-            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-            return page
-                .runtime
-                .select_control_offset(node, offset, extend)
-                .map_err(script_error);
-        }
-        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        let found = layout.prose_text_offset_at(x, y, extend).or_else(|| {
-            let host = page.runtime.focused_host().filter(|_| !extend)?;
-            let place = layout.host_place_at(&page.document.borrow(), host, x, y)?;
-            Some((place.node, place.offset))
-        });
-        let Some((node, offset)) = found else {
-            if !extend {
-                page.runtime
-                    .clear_document_selection()
-                    .map_err(script_error)?;
-            }
+        let unit = self.selection_unit;
+        let frame = self.pressed_frame();
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
+        let host = page
+            .runtime
+            .focused_host()
+            .filter(|&host| !extend && page.runtime.frame_of_node(host) == frame);
+        let point = self.unzoom_point(x, y);
+        let Some((x, y)) = self.point_in(viewport, frame, point)? else {
             return Ok(false);
         };
-        let Some(unit) = self.selection_unit.filter(|_| extend) else {
-            return page
-                .runtime
-                .select_prose_offset(node, offset, extend)
-                .map_err(script_error);
-        };
-        // a drag after a multi-click grows by whole units from the clicked one
-        let (anchor, focus) = {
-            let document = page.document.borrow();
-            let Some(position) = document.node_text_offset(node).map(|start| start + offset) else {
-                return Ok(false);
+        let found = self.read_document(viewport, frame, |layout, document, nodes| {
+            if let Some((node, offset)) = layout.control_text_offset_at(x, y) {
+                return Some(TextHit::Control(page_node(nodes, node)?, offset));
+            }
+            let (node, offset) = layout.prose_text_offset_at(x, y, extend).or_else(|| {
+                let host = host.and_then(|host| match nodes {
+                    Some(nodes) => nodes.copy(host),
+                    None => Some(host),
+                })?;
+                let place = layout.host_place_at(document, host, x, y)?;
+                Some((place.node, place.offset))
+            })?;
+            let Some(unit) = unit else {
+                return Some(TextHit::Prose(page_node(nodes, node)?, offset));
             };
-            let (word_start, word_end) = if unit.words {
-                crate::selection::word_around(&document, node, offset)
-                    .unwrap_or((position, position))
-            } else {
-                (position, position)
-            };
-            if position < unit.start {
+            // a drag after a multi-click grows by whole units from the clicked one
+            let position = document.node_text_offset(node)? + offset;
+            let (word_start, word_end) = unit
+                .words
+                .then(|| crate::selection::word_around(document, node, offset))
+                .flatten()
+                .unwrap_or((position, position));
+            let (anchor, focus) = if position < unit.start {
                 (unit.end, word_start)
             } else {
                 (unit.start, word_end.max(unit.end))
+            };
+            Some(TextHit::Units(
+                page_boundary(document, nodes, anchor)?,
+                page_boundary(document, nodes, focus)?,
+                unit,
+            ))
+        })?;
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        match found {
+            Some(TextHit::Control(node, offset)) => {
+                page.runtime.select_control_offset(node, offset, extend)
             }
-        };
-        page.runtime
-            .select_document_points(anchor, focus, false)
-            .map_err(script_error)?;
-        Ok(true)
+            Some(TextHit::Prose(node, offset)) => {
+                page.runtime.select_prose_offset(node, offset, extend)
+            }
+            Some(TextHit::Units(anchor, focus, _)) => page
+                .runtime
+                .select_boundaries(anchor, focus, false)
+                .map(|_| true),
+            None if !extend => page.runtime.clear_selection(frame).map(|_| false),
+            None => Ok(false),
+        }
+        .map_err(script_error)
     }
 
     // a double click selects the word under the pointer, a triple click its block
@@ -3869,74 +4005,93 @@ impl Browser {
         y: f32,
         clicks: u32,
     ) -> Result<bool, NavigationError> {
-        let (x, y) = self.unzoom_point(x, y);
-        let layout = {
-            let _fonts = crate::font::use_fonts(
-                self.fonts.clone(),
-                self.effective_dpr(self.viewport.device_pixel_ratio),
-            );
-            self.layout(viewport)?
-        };
-        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        if let Some((node, offset)) = layout.control_text_offset_at(x, y) {
-            let value = page.runtime.control_value(node).unwrap_or_default();
-            let units = value.encode_utf16().collect::<Vec<_>>();
-            let (start, end) = if clicks == 2 {
-                crate::text::word_at(&units, offset)
-            } else {
-                (0, units.len())
-            };
-            return page
-                .runtime
-                .select_control_range(node, start, end)
-                .map_err(script_error);
-        }
-        let Some((node, offset)) = layout.prose_text_offset_at(x, y, false) else {
+        let words = clicks == 2;
+        let frame = self.pressed_frame();
+        let point = self.unzoom_point(x, y);
+        let Some((x, y)) = self.point_in(viewport, frame, point)? else {
             return Ok(false);
         };
-        let bounds = {
-            let document = page.document.borrow();
-            if clicks == 2 {
-                crate::selection::word_around(&document, node, offset)
-            } else {
-                document
-                    .node_text_offset(node)
-                    .map(|start| start + offset)
-                    .and_then(|position| {
-                        crate::selection::ProseText::new(&layout, &document).block_around(position)
-                    })
+        let found = self.read_document(viewport, frame, |layout, document, nodes| {
+            if let Some((node, offset)) = layout.control_text_offset_at(x, y) {
+                return Some(TextHit::Control(page_node(nodes, node)?, offset));
             }
+            let (node, offset) = layout.prose_text_offset_at(x, y, false)?;
+            let (start, end) = if words {
+                crate::selection::word_around(document, node, offset)?
+            } else {
+                let position = document.node_text_offset(node)? + offset;
+                crate::selection::ProseText::new(layout, document).block_around(position)?
+            };
+            Some(TextHit::Units(
+                page_boundary(document, nodes, start)?,
+                page_boundary(document, nodes, end)?,
+                SelectionUnit { start, end, words },
+            ))
+        })?;
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        match found {
+            Some(TextHit::Control(node, offset)) => {
+                let value = page.runtime.control_value(node).unwrap_or_default();
+                let units = value.encode_utf16().collect::<Vec<_>>();
+                let (start, end) = if words {
+                    crate::text::word_at(&units, offset)
+                } else {
+                    (0, units.len())
+                };
+                page.runtime
+                    .select_control_range(node, start, end)
+                    .map_err(script_error)
+            }
+            Some(TextHit::Units(anchor, focus, unit)) => {
+                self.selection_unit = Some(unit);
+                page.runtime
+                    .select_boundaries(anchor, focus, true)
+                    .map_err(script_error)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    // the anchor and focus of the selected text by position in their document's text
+    fn prose_points(
+        &mut self,
+        frame: Option<NodeId>,
+    ) -> Result<Option<(usize, usize)>, NavigationError> {
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        let Some((anchor, focus)) = page.runtime.selection_ends(frame) else {
+            return Ok(None);
         };
-        let Some((start, end)) = bounds else {
-            return Ok(false);
+        let Some(owner) = frame else {
+            let document = page.document.borrow();
+            return Ok(document
+                .boundary_text_position(anchor)
+                .zip(document.boundary_text_position(focus)));
         };
-        self.selection_unit = Some(SelectionUnit {
-            start,
-            end,
-            words: clicks == 2,
+        let points = page.runtime.read_frame_layout(owner, |_, document, nodes| {
+            let position = |Boundary { node, offset }| {
+                let node = nodes.copy(node)?;
+                document.boundary_text_position(Boundary { node, offset })
+            };
+            position(anchor).zip(position(focus))
         });
-        page.runtime
-            .select_document_points(start, end, true)
-            .map_err(script_error)?;
-        Ok(true)
+        Ok(points.flatten())
     }
 
     // the selected prose as a reader sees it, for the clipboard
-    pub fn selected_text(&self, viewport: Size) -> Result<String, NavigationError> {
+    pub fn selected_text(&mut self, viewport: Size) -> Result<String, NavigationError> {
         let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
-        let Some((anchor, focus)) = page.runtime.document_selection_points() else {
+        let frame = page.runtime.focused_frame();
+        let Some((anchor, focus)) = self.prose_points(frame)? else {
             return Ok(String::new());
         };
-        let layout = {
-            let _fonts = crate::font::use_fonts(
-                self.fonts.clone(),
-                self.effective_dpr(self.viewport.device_pixel_ratio),
-            );
-            self.layout(viewport)?
-        };
-        let document = page.document.borrow();
-        Ok(crate::selection::ProseText::new(&layout, &document)
-            .text_between(anchor.min(focus), anchor.max(focus)))
+        let text = self.read_document(viewport, frame, |layout, document, _| {
+            Some(
+                crate::selection::ProseText::new(layout, document)
+                    .text_between(anchor.min(focus), anchor.max(focus)),
+            )
+        })?;
+        Ok(text.unwrap_or_default())
     }
 
     // copy, select-all and keyboard extension over prose while no text control has focus
@@ -3951,7 +4106,9 @@ impl Browser {
         if (modifiers.alt && !by_word) || page.runtime.focused_text_control() {
             return Ok(None);
         }
-        let points = page.runtime.document_selection_points();
+        let frame = page.runtime.focused_frame();
+        let points = self.prose_points(frame)?;
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
         let action = match key {
             "c" | "C" if command && points.is_some_and(|(anchor, focus)| anchor != focus) => {
                 ProseKey::Copy
@@ -3984,43 +4141,30 @@ impl Browser {
             }
             return Ok(Some(true));
         }
-        let layout = {
-            let _fonts =
-                crate::font::use_fonts(self.fonts.clone(), self.viewport.device_pixel_ratio);
-            self.layout(viewport)?
-        };
-        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        let selection = {
-            let prose = crate::selection::ProseText::new(&layout, &page.document.borrow());
-            match (action, points) {
-                (ProseKey::SelectAll, _) => prose.bounds(),
-                (_, Some((anchor, focus))) => {
-                    let forward = matches!(key, "ArrowRight" | "End");
-                    // Cmd with an arrow moves to the line edge on macOS
-                    let focus = match key {
-                        "Home" | "End" => prose.line_edge(focus, forward),
-                        _ if by_word => prose.step_word(focus, forward),
-                        _ if modifiers.meta && cfg!(target_os = "macos") => {
-                            prose.line_edge(focus, forward)
-                        }
-                        _ => prose.step_character(focus, forward),
-                    };
-                    Some((anchor, focus))
-                }
-                _ => None,
-            }
-        };
-        let Some((anchor, focus)) = selection else {
+        let selection = self.read_document(viewport, frame, |layout, document, nodes| {
+            let prose = crate::selection::ProseText::new(layout, document);
+            let place = |position| page_boundary(document, nodes, position);
+            let Some((anchor, focus)) = points.filter(|_| action == ProseKey::Extend) else {
+                let (start, end) = prose.bounds()?;
+                let body = document.body().and_then(|body| page_node(nodes, body));
+                return Some((place(start)?, place(end)?, body));
+            };
+            let forward = matches!(key, "ArrowRight" | "End");
+            // Cmd with an arrow moves to the line edge on macOS
+            let to = match key {
+                "Home" | "End" => prose.line_edge(focus, forward),
+                _ if by_word => prose.step_word(focus, forward),
+                _ if modifiers.meta && cfg!(target_os = "macos") => prose.line_edge(focus, forward),
+                _ => prose.step_character(focus, forward),
+            };
+            let from = place(anchor)?;
+            let begins = anchor == focus && to != focus;
+            Some((from, place(to)?, begins.then_some(from.node)))
+        })?;
+        let Some((anchor, focus, begins_at)) = selection else {
             return Ok(Some(dispatch.handled));
         };
-        let begins_at = match (action, points) {
-            (ProseKey::SelectAll, _) => page.document.borrow().body(),
-            (_, Some((from, to))) if from == to && focus != to => {
-                let document = page.document.borrow();
-                document.text_point(from).map(|(node, _)| node)
-            }
-            _ => None,
-        };
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         if let Some(node) = begins_at
             && !page.runtime.starts_selection(node).map_err(script_error)?
         {
@@ -4028,7 +4172,7 @@ impl Browser {
         }
         self.selection_unit = None;
         page.runtime
-            .select_document_points(anchor, focus, action == ProseKey::SelectAll)
+            .select_boundaries(anchor, focus, action == ProseKey::SelectAll)
             .map_err(script_error)?;
         Ok(Some(true))
     }
@@ -4243,7 +4387,10 @@ impl Browser {
                 .map(|drag| drag.node);
             std::mem::replace(&mut self.hovered_thumb, thumb) != thumb
         };
-        let on_grip = event == "pointerdown" && layout.resize_grip_at(x, y).is_some();
+        let on_grip = event == "pointerdown"
+            && self
+                .read_pressed(viewport, (x, y), LayoutDocument::resize_grip_at)?
+                .is_some();
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         place_pointer(page, inner.as_ref(), x, y);
         page.runtime.set_press_on_grip(on_grip);
@@ -18258,6 +18405,37 @@ b</code></pre>
             browser.advance_time(10).expect("time passes");
         }
         logs(&browser)
+    }
+
+    #[test]
+    fn a_frame_shows_what_is_selected_in_it() {
+        let size = Size {
+            width: 300.0,
+            height: 300.0,
+        };
+        let mut browser = Browser::new(bundle(
+            "<style>body{margin:0} iframe{display:block;border:0;width:200px;height:100px}</style><iframe id=f></iframe>
+             <script>const D = f.contentDocument;
+             D.write('<style>body{margin:0;font:20px/20px monospace}p{margin:0}::selection{background:#0f0;color:#0f0}</style><p>word</p>');
+             D.close();</script>",
+        ));
+        browser.set_viewport(size, 1.0);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("the page loads");
+        let green = |browser: &Browser| {
+            let canvas = browser.paint(size).expect("the page paints");
+            pixel_at(&canvas, 20, 10) == [0, 255, 0, 255]
+        };
+        assert!(!green(&browser));
+        browser
+            .evaluate_script("f.contentWindow.getSelection().selectAllChildren(D.body)")
+            .expect("the text is selected");
+        assert!(green(&browser));
+        browser
+            .evaluate_script("f.contentWindow.getSelection().removeAllRanges()")
+            .expect("the selection is cleared");
+        assert!(!green(&browser));
     }
 
     #[test]

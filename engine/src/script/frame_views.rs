@@ -1,7 +1,8 @@
 use super::geometry::{KeptComputed, LayoutInputs, MeasuredLayout};
+use super::ranges::text_spans;
 use super::*;
 use crate::css::Shared;
-use crate::layout::{ImageLayer, LayoutDocument, Size};
+use crate::layout::{ImageLayer, LayoutDocument, ProseSpan, Size};
 use crate::motion::MotionEvent;
 
 // a frame's document as styles and layout read it: a copy of its own, whose nodes have other
@@ -25,6 +26,8 @@ pub(crate) struct FramePaint {
     // the source of each img, none while it waits to come near the viewport
     pub(crate) pictures: BTreeMap<NodeId, Option<String>>,
     pub(crate) layers: Vec<ImageLayer>,
+    // the selected text and the caret of an editing host
+    pub(crate) selections: Vec<ProseSpan>,
 }
 
 pub(crate) struct FrameNodes {
@@ -269,12 +272,22 @@ impl ScriptRuntime {
                 ..self.video_layer(node)?
             })
         });
+        let mut selections = (self.frame_windows[&owner].selection.range())
+            .and_then(|range| view.nodes.range(range.get()))
+            .map(|range| text_spans(&view.document.borrow(), range))
+            .unwrap_or_default();
+        if let Some((host, node, offset)) = self.host_caret()
+            && let Some((host, node)) = view.nodes.copy(host).zip(view.nodes.copy(node))
+        {
+            selections.push(ProseSpan::caret(host, node, offset));
+        }
         let paint = FramePaint {
             document: view.document.clone(),
             inputs: view.inputs.clone(),
             base,
             pictures,
             layers: canvases.chain(videos).collect(),
+            selections,
         };
         self.frame_windows[&owner].view.replace(Some(view));
         Some(paint)

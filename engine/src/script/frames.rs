@@ -1,4 +1,5 @@
 use super::object::{Property, Slot};
+use super::ranges::{SelectionSnapshot, new_selection};
 use super::reflect::ProxyData;
 use super::*;
 use crate::csp::{Directive, Initiator};
@@ -59,6 +60,8 @@ pub(super) struct FrameWindow {
     pub(super) view: RefCell<Option<Box<super::frame_views::FrameView>>>,
     // the page clock when the document came, from which its animations play
     pub(super) opened: u64,
+    pub(super) selection: SelectionHandle,
+    pub(super) reported_selection: SelectionSnapshot,
 }
 
 impl FrameWindow {
@@ -95,6 +98,7 @@ pub(super) enum FrameMethod {
     ScrollTo(NodeId),
     ScrollBy(NodeId),
     Focus(NodeId),
+    GetSelection(NodeId),
     Post(NodeId, u32),
     Load(NodeId, u32),
     Loaded(NodeId, u32),
@@ -557,6 +561,8 @@ impl ScriptRuntime {
                 written_scripts: 0,
                 view: RefCell::default(),
                 opened: self.clock,
+                selection: new_selection(&self.intrinsics),
+                reported_selection: None,
             },
         );
         Ok(())
@@ -986,7 +992,9 @@ impl ScriptRuntime {
             .set_prototype(Some(intrinsics.dom.prototype("EventTarget")));
         let prototype = intrinsics.dom.prototype("Window");
         inner.borrow_mut().set_prototype(Some(prototype));
+        let selection = intrinsics.ranges.selection.clone();
         let frame = self.frame_windows.get_mut(&owner)?;
+        (frame.selection.object.borrow_mut()).set_prototype(Some(selection));
         frame.realm = Some(realm);
         let root = frame.document.as_ref()?.id;
         self.move_wrappers(root, 0, realm);
@@ -1051,6 +1059,10 @@ impl ScriptRuntime {
                     self.native_function(Native::Frame(FrameMethod::ScrollBy(owner)), name, 0)
                 }
                 "focus" => self.native_function(Native::Frame(FrameMethod::Focus(owner)), name, 0),
+                "getSelection" => {
+                    let method = FrameMethod::GetSelection(owner);
+                    self.native_function(Native::Frame(method), name, 0)
+                }
                 // these would rewrite the page's address
                 "history" | "navigation" | "event" => continue,
                 _ => match self.member_window(name) {
@@ -1461,6 +1473,11 @@ impl ScriptRuntime {
                     self.change_focus(Some(owner), None)?;
                 }
                 return Ok(Value::Undefined);
+            }
+            FrameMethod::GetSelection(owner) => {
+                return Ok(self.frame_windows.get(&owner).map_or(Value::Null, |frame| {
+                    Value::Selection(frame.selection.clone())
+                }));
             }
             FrameMethod::MatchMedia(owner) => {
                 let query =

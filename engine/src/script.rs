@@ -163,7 +163,7 @@ pub(crate) use canvas::{base64, canvas_size};
 pub(crate) use custom::valid_custom_element_name;
 pub use dates::TimeZone;
 pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
-pub(crate) use frame_views::FramePaint;
+pub(crate) use frame_views::{FrameNodes, FramePaint};
 pub(crate) use geometry::LayoutInputs;
 pub(crate) use images::image_key;
 pub(crate) use inspector::{Answer, NodeArgument, NodeCall, encoded_body, frame_id, set_frame_id};
@@ -1600,6 +1600,8 @@ pub struct ScriptRuntime {
     focused_element: Option<NodeId>,
     // the iframe whose window has the focus, or none for the page's
     focused_frame: Option<NodeId>,
+    // the frame, or the page, whose document runs an editing command
+    edited_frame: Option<Option<NodeId>>,
     // the element the url fragment last scrolled to, which :target matches
     target_element: Option<NodeId>,
     // pseudo-classes devtools holds on, by element
@@ -2990,6 +2992,7 @@ impl ScriptRuntime {
             attribute_handlers: HashMap::default(),
             focused_element: None,
             focused_frame: None,
+            edited_frame: None,
             target_element: None,
             forced_pseudo_classes: BTreeMap::new(),
             pointer_modality: false,
@@ -4951,54 +4954,10 @@ impl ScriptRuntime {
         }
         spans.extend(
             self.host_caret()
-                .map(|(host, node, offset)| crate::layout::ProseSpan {
-                    node,
-                    start: offset,
-                    end: offset,
-                    continued: false,
-                    highlight: None,
-                    caret: Some((host, crate::css::Color::BLACK)),
-                }),
+                .filter(|&(host, ..)| self.frame_of_node(host).is_none())
+                .map(|(host, node, offset)| crate::layout::ProseSpan::caret(host, node, offset)),
         );
         spans
-    }
-
-    // the document selection as flat UTF-16 (anchor, focus) text positions
-    pub(crate) fn document_selection_points(&self) -> Option<(usize, usize)> {
-        let (anchor, focus) = self.selection.anchor_focus()?;
-        self.boundary_position(anchor)
-            .zip(self.boundary_position(focus))
-    }
-
-    // selects between two flat text positions; a fresh selection replaces the range object
-    pub(crate) fn select_document_points(
-        &mut self,
-        anchor: usize,
-        focus: usize,
-        fresh: bool,
-    ) -> Result<bool, ScriptError> {
-        let _heap = heap::enter(self.heap_id);
-        let boundary = |position: usize| -> Option<Boundary> {
-            let (node, offset) = self.document.borrow().text_point(position)?;
-            Some(Boundary { node, offset })
-        };
-        let Some((anchor, focus)) = boundary(anchor).zip(boundary(focus)) else {
-            return Ok(false);
-        };
-        let before = self.selection_snapshot();
-        let selection = self.selection.clone();
-        self.select_points(&selection, anchor, focus, fresh);
-        let changed = self.selection_snapshot() != before;
-        self.drain_microtasks()?;
-        Ok(changed)
-    }
-
-    pub(crate) fn clear_document_selection(&mut self) -> Result<bool, ScriptError> {
-        let _heap = heap::enter(self.heap_id);
-        let changed = self.selection.range().is_some();
-        self.selection.state.borrow_mut().range = None;
-        self.drain_microtasks()?;
-        Ok(changed)
     }
 
     // dispatches a bubbling transition or animation event with its name and elapsed time
@@ -5338,7 +5297,7 @@ impl ScriptRuntime {
             node: text_node,
             offset,
         };
-        let selection = self.selection.clone();
+        let selection = self.selection_of(text_node);
         let anchor = extend
             .then(|| selection.anchor_focus().map(|(anchor, _)| anchor))
             .flatten();
@@ -19201,6 +19160,7 @@ impl ScriptRuntime {
             attribute_handlers: _,
             focused_element: _,
             focused_frame: _,
+            edited_frame: _,
             target_element: _,
             forced_pseudo_classes: _,
             pointer_modality: _,
@@ -19710,6 +19670,10 @@ impl ScriptRuntime {
             tracer.mark_object(frame.window.clone());
             tracer.mark_object(frame.inner.clone());
             tracer.trace_value(&frame.location);
+            tracer.mark_object(frame.selection.object.clone());
+            if let Some(range) = frame.selection.range() {
+                tracer.mark_object(range.object.clone());
+            }
         }
     }
 }
@@ -23794,7 +23758,7 @@ mod tests {
         runtime
             .dispatch_hover_change(Some(input), Some(button))
             .expect("hover should move");
-        runtime.set_pointer_position(12.0, 8.0);
+        runtime.place_pointer(None, (12.0, 8.0), (12.0, 8.0));
         runtime.set_pointer_button(0, true);
         runtime
             .dispatch_pointer_event(button, "pointerdown")

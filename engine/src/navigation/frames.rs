@@ -188,7 +188,7 @@ impl Browser {
                 && held.state.eq_ignoring_clock(&state)
                 && (held.state.clock == state.clock || held.wake.is_none_or(|wake| now < wake))
         });
-        let (layout, wake) = match kept {
+        let (mut layout, wake) = match kept {
             Some(held) => (held.layout.clone(), held.wake),
             None => {
                 crate::css::take_animation_wake();
@@ -234,6 +234,11 @@ impl Browser {
                 (Rc::new(layout), wake)
             }
         };
+        let selections =
+            crate::layout::styled_selections(&paint.selections, &document, &styled, &state);
+        if layout.prose_selections != selections {
+            Rc::make_mut(&mut layout).prose_selections = selections;
+        }
         let mut layers = paint.layers;
         layers.extend(animation_layers(page, &layout));
         let image = held
@@ -302,6 +307,7 @@ impl Browser {
             base: self.current_url.clone()?,
             pictures,
             layers: Vec::new(),
+            selections: Vec::new(),
         };
         Some((paint, markup.to_string()))
     }

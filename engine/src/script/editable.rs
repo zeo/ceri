@@ -195,7 +195,11 @@ impl ScriptRuntime {
 
     // the host both ends of the selection are in
     pub(super) fn selected_host(&self) -> Option<(NodeId, bool)> {
-        let (anchor, focus) = self.selection.anchor_focus()?;
+        self.host_of_selection(&self.current_selection())
+    }
+
+    fn host_of_selection(&self, selection: &SelectionHandle) -> Option<(NodeId, bool)> {
+        let (anchor, focus) = selection.anchor_focus()?;
         let host = self.editing_host(anchor.node)?;
         (self.editing_host(focus.node)? == host).then_some(host)
     }
@@ -208,7 +212,7 @@ impl ScriptRuntime {
     // the focused host with the node its caret is drawn at: a text, a br or an empty block
     pub(crate) fn host_caret(&self) -> Option<(NodeId, NodeId, usize)> {
         let host = self.focused_host()?;
-        let range = self.selection.range()?.get();
+        let range = self.selection_of(host).range()?.get();
         let inside = self
             .document
             .borrow()
@@ -257,7 +261,7 @@ impl ScriptRuntime {
     // an element that takes focus with no caret in it gets one at its start
     pub(super) fn place_first_caret(&mut self, host: NodeId) {
         if self
-            .selected_host()
+            .host_of_selection(&self.selection_of(host))
             .is_some_and(|(selected, _)| selected == host)
         {
             return;
@@ -273,7 +277,7 @@ impl ScriptRuntime {
     }
 
     fn set_host_selection(&mut self, anchor: Boundary, focus: Boundary) {
-        let selection = self.selection.clone();
+        let selection = self.selection_of(anchor.node);
         self.select_points(&selection, anchor, focus, false);
     }
 
@@ -1700,7 +1704,7 @@ impl ScriptRuntime {
     }
 
     fn host_range(&mut self, host: NodeId) -> Option<LiveRange> {
-        let range = self.selection.range()?.get();
+        let range = self.selection_of(host).range()?.get();
         Some(if range.start == range.end {
             LiveRange::collapsed(self.settle(host, range.start))
         } else {
@@ -1854,7 +1858,7 @@ impl ScriptRuntime {
     }
 
     fn host_state(&self, host: NodeId) -> HostState {
-        let (anchor, focus) = self.selection.anchor_focus().unwrap_or_else(|| {
+        let (anchor, focus) = self.selection_of(host).anchor_focus().unwrap_or_else(|| {
             let start = Boundary {
                 node: host,
                 offset: 0,
@@ -2138,7 +2142,7 @@ impl ScriptRuntime {
         forward: bool,
         modifiers: KeyModifiers,
     ) -> Result<bool, ScriptError> {
-        let Some((anchor, focus)) = self.selection.anchor_focus() else {
+        let Some((anchor, focus)) = self.selection_of(host).anchor_focus() else {
             return Ok(false);
         };
         if modifiers.shift && anchor == focus && !self.starts_selection(host)? {
@@ -2168,7 +2172,7 @@ impl ScriptRuntime {
         key: &str,
         modifiers: KeyModifiers,
     ) -> Result<bool, ScriptError> {
-        let Some((anchor, focus)) = self.selection.anchor_focus() else {
+        let Some((anchor, focus)) = self.selection_of(host).anchor_focus() else {
             return Ok(false);
         };
         if modifiers.shift && anchor == focus && !self.starts_selection(host)? {
@@ -2251,7 +2255,7 @@ impl ScriptRuntime {
             return Ok(false);
         }
         if composition.end > 0
-            && let Some((_, focus)) = self.selection.anchor_focus()
+            && let Some((_, focus)) = self.selection_of(host).anchor_focus()
             && let Some(start) = focus.offset.checked_sub(composition.end)
         {
             self.set_host_selection(
@@ -2280,7 +2284,7 @@ impl ScriptRuntime {
     }
 
     fn cut_from_host(&mut self) -> Result<bool, ScriptError> {
-        let Some(range) = self.selection.range().map(|range| range.get()) else {
+        let Some(range) = self.current_selection().range().map(|range| range.get()) else {
             return Ok(false);
         };
         let Some(clipboard) = self.clipboard_provider.clone() else {
@@ -2343,7 +2347,7 @@ impl ScriptRuntime {
                 return Ok(true);
             }
             "unselect" => {
-                self.clear_document_selection()?;
+                self.clear_selection(self.current_frame())?;
                 return Ok(true);
             }
             _ => {}

@@ -101,7 +101,7 @@ const HOW: &[(&str, f64)] = &[
 pub(super) struct RangeInterfaces {
     range: ObjectHandle,
     static_range: ObjectHandle,
-    selection: ObjectHandle,
+    pub(super) selection: ObjectHandle,
 }
 
 pub(super) struct StaticRange {
@@ -259,6 +259,12 @@ impl SelectionRecord {
         self.state.borrow().range.clone()
     }
 
+    pub(super) fn snapshot(&self) -> SelectionSnapshot {
+        let state = self.state.borrow();
+        let range = state.range.as_ref()?;
+        Some((Rc::as_ptr(range) as usize, range.get(), state.backward))
+    }
+
     fn set(&self, range: Option<RangeHandle>, backward: bool) {
         let mut state = self.state.borrow_mut();
         state.range = range;
@@ -275,6 +281,37 @@ impl SelectionRecord {
             (range.start, range.end)
         })
     }
+}
+
+// the text a range covers, one span for each text node
+pub(super) fn text_spans(document: &Document, range: LiveRange) -> Vec<crate::layout::ProseSpan> {
+    let LiveRange { start, end } = range;
+    if !document.is_connected(start.node) || !document.is_connected(end.node) {
+        return Vec::new();
+    }
+    let spans = if start.node == end.node && document.is_text(start.node) {
+        let end = end.offset.min(document.node_length(end.node));
+        Vec::from_iter((start.offset < end).then_some((start.node, start.offset, end)))
+    } else {
+        document
+            .boundary_text_position(start)
+            .zip(document.boundary_text_position(end))
+            .filter(|(start, end)| start < end)
+            .map(|(start, end)| document.text_node_spans(start, end))
+            .unwrap_or_default()
+    };
+    spans
+        .into_iter()
+        .enumerate()
+        .map(|(index, (node, start, end))| crate::layout::ProseSpan {
+            node,
+            start,
+            end,
+            continued: index > 0,
+            highlight: None,
+            caret: None,
+        })
+        .collect()
 }
 
 // what selectionchange compares: the selection's range object, its boundaries and direction
@@ -433,53 +470,96 @@ impl ScriptRuntime {
         }
     }
 
-    // the text a range covers, one span for each text node
     pub(super) fn range_text_spans(&self, range: LiveRange) -> Vec<crate::layout::ProseSpan> {
-        let LiveRange { start, end } = range;
-        let document = self.document.borrow();
-        if !document.is_connected(start.node) || !document.is_connected(end.node) {
-            return Vec::new();
-        }
-        let spans = if start.node == end.node && document.is_text(start.node) {
-            let end = end.offset.min(document.node_length(end.node));
-            Vec::from_iter((start.offset < end).then_some((start.node, start.offset, end)))
-        } else {
-            document
-                .boundary_text_position(start)
-                .zip(document.boundary_text_position(end))
-                .filter(|(start, end)| start < end)
-                .map(|(start, end)| document.text_node_spans(start, end))
-                .unwrap_or_default()
-        };
-        spans
-            .into_iter()
-            .enumerate()
-            .map(|(index, (node, start, end))| crate::layout::ProseSpan {
-                node,
-                start,
-                end,
-                continued: index > 0,
-                highlight: None,
-                caret: None,
-            })
-            .collect()
+        text_spans(&self.document.borrow(), range)
     }
 
-    pub(super) fn selection_snapshot(&self) -> SelectionSnapshot {
-        let state = self.selection.state.borrow();
-        let range = state.range.as_ref()?;
-        Some((Rc::as_ptr(range) as usize, range.get(), state.backward))
+    // the selection of the document a node is in
+    pub(super) fn selection_of(&self, node: NodeId) -> SelectionHandle {
+        self.selection_in(self.frame_of_node(node))
     }
 
-    // fires selectionchange at the document once the selection differs from what listeners
+    fn selection_in(&self, frame: Option<NodeId>) -> SelectionHandle {
+        frame
+            .and_then(|owner| self.frame_windows.get(&owner))
+            .map_or(&self.selection, |frame| &frame.selection)
+            .clone()
+    }
+
+    // the frame the user is in, or the one whose document runs an editing command
+    pub(super) fn current_frame(&self) -> Option<NodeId> {
+        self.edited_frame.unwrap_or(self.focused_frame)
+    }
+
+    pub(super) fn current_selection(&self) -> SelectionHandle {
+        self.selection_in(self.current_frame())
+    }
+
+    // runs an editing command of the document a node is in, wherever the focus is
+    pub(super) fn editing_in<T>(&mut self, node: NodeId, run: impl FnOnce(&mut Self) -> T) -> T {
+        let frame = self.frame_of_node(node);
+        let outer = self.edited_frame.replace(frame);
+        let result = run(self);
+        self.edited_frame = outer;
+        result
+    }
+
+    // the anchor and focus of the selection in the page or in a frame
+    pub(crate) fn selection_ends(&self, frame: Option<NodeId>) -> Option<(Boundary, Boundary)> {
+        self.selection_in(frame).anchor_focus()
+    }
+
+    // a fresh selection replaces the range object
+    pub(crate) fn select_boundaries(
+        &mut self,
+        anchor: Boundary,
+        focus: Boundary,
+        fresh: bool,
+    ) -> Result<bool, ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let selection = self.selection_of(anchor.node);
+        let before = selection.snapshot();
+        self.select_points(&selection, anchor, focus, fresh);
+        let changed = selection.snapshot() != before;
+        self.drain_microtasks()?;
+        Ok(changed)
+    }
+
+    pub(crate) fn clear_selection(&mut self, frame: Option<NodeId>) -> Result<bool, ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let changed = self
+            .selection_in(frame)
+            .state
+            .borrow_mut()
+            .range
+            .take()
+            .is_some();
+        self.drain_microtasks()?;
+        Ok(changed)
+    }
+
+    // fires selectionchange at a document once its selection differs from what listeners
     // last saw, which coalesces every change made since the previous checkpoint
     pub(super) fn sync_selection_change(&mut self) -> Result<(), ScriptError> {
-        let current = self.selection_snapshot();
-        if current == self.reported_selection {
-            return Ok(());
+        let current = self.selection.snapshot();
+        if current != self.reported_selection {
+            self.reported_selection = current;
+            self.dispatch_event(self.document_node(), "selectionchange")?;
         }
-        self.reported_selection = current;
-        self.dispatch_event(self.document_node(), "selectionchange")?;
+        let mut changed = Vec::new();
+        for (&owner, frame) in &mut self.frame_windows {
+            let current = frame.selection.snapshot();
+            if current != frame.reported_selection {
+                frame.reported_selection = current;
+                changed.push(owner);
+            }
+        }
+        changed.sort_unstable();
+        for owner in changed {
+            if let Some(root) = self.frame_root(owner) {
+                self.dispatch_event(root, "selectionchange")?;
+            }
+        }
         Ok(())
     }
 
@@ -496,8 +576,10 @@ impl ScriptRuntime {
         document.tree_root(left) == document.tree_root(right)
     }
 
-    fn in_document(&self, node: NodeId) -> bool {
-        self.document.borrow().is_connected(node)
+    fn can_select(&self, selection: &SelectionHandle, node: NodeId) -> bool {
+        let attached =
+            self.document.borrow().is_connected(node) || self.frame_of_node(node).is_some();
+        attached && Rc::ptr_eq(selection, &self.selection_of(node))
     }
 
     fn range_node_argument(
@@ -1404,7 +1486,7 @@ impl ScriptRuntime {
                         "Failed to execute 'addRange' on 'Selection': parameter 1 is not of type 'Range'.",
                     ));
                 };
-                if range.is_none() && self.in_document(added.get().start.node) {
+                if range.is_none() && self.can_select(selection, added.get().start.node) {
                     selection.set(Some(added), false);
                 }
                 Value::Undefined
@@ -1435,7 +1517,7 @@ impl ScriptRuntime {
                     return Ok(Value::Undefined);
                 }
                 let point = self.boundary_argument(arguments, 0, name, "Selection")?;
-                if self.in_document(point.node) {
+                if self.can_select(selection, point.node) {
                     self.select_new_range(selection, LiveRange::collapsed(point), false);
                 }
                 Value::Undefined
@@ -1454,7 +1536,7 @@ impl ScriptRuntime {
             }
             "extend" => {
                 let focus = self.boundary_argument(arguments, 0, name, "Selection")?;
-                if !self.in_document(focus.node) {
+                if !self.can_select(selection, focus.node) {
                     return Ok(Value::Undefined);
                 }
                 let Some((anchor, _)) = anchor_focus else {
@@ -1466,7 +1548,8 @@ impl ScriptRuntime {
             "setBaseAndExtent" => {
                 let anchor = self.boundary_argument(arguments, 0, name, "Selection")?;
                 let focus = self.boundary_argument(arguments, 2, name, "Selection")?;
-                if self.in_document(anchor.node) && self.in_document(focus.node) {
+                if self.can_select(selection, anchor.node) && self.can_select(selection, focus.node)
+                {
                     self.select_points(selection, anchor, focus, true);
                 }
                 Value::Undefined
@@ -1477,7 +1560,7 @@ impl ScriptRuntime {
                     *word = self.coerce_string(argument.clone())?;
                 }
                 let [alter, direction, granularity] = &words;
-                self.modify_selection(alter, direction, granularity);
+                self.modify_selection(selection, alter, direction, granularity);
                 Value::Undefined
             }
             "getComposedRanges" => {
@@ -1494,7 +1577,7 @@ impl ScriptRuntime {
             }
             "selectAllChildren" => {
                 let node = self.range_node_argument(arguments, 0, name, "Selection")?;
-                if self.in_document(node) {
+                if self.can_select(selection, node) {
                     let length = self.document.borrow().children(node).len();
                     let range = LiveRange {
                         start: Boundary { node, offset: 0 },

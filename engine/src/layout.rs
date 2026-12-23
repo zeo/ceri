@@ -6104,6 +6104,19 @@ pub(crate) struct ProseSpan {
     pub(crate) caret: Option<(NodeId, Color)>,
 }
 
+impl ProseSpan {
+    pub(crate) fn caret(host: NodeId, node: NodeId, offset: usize) -> Self {
+        Self {
+            node,
+            start: offset,
+            end: offset,
+            continued: false,
+            highlight: None,
+            caret: Some((host, Color::BLACK)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct HighlightStyle {
     pub(crate) color: Option<Color>,

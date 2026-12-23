@@ -2522,10 +2522,6 @@ impl ScriptRuntime {
         });
     }
 
-    pub(crate) fn set_pointer_position(&mut self, x: f32, y: f32) {
-        self.place_pointer(None, (x, y), (x, y));
-    }
-
     // the element that has captured the pointer or is about to
     pub(crate) fn pointer_captor(&self) -> Option<NodeId> {
         self.pointer.pending_capture.or(self.pointer.capture)

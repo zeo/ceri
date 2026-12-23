@@ -389,13 +389,14 @@ impl ScriptRuntime {
         let command = command.to_ascii_lowercase();
         let control = self
             .focused_element
-            .filter(|&node| self.is_text_control(node));
+            .filter(|&node| self.is_text_control(node))
+            .filter(|&node| self.frame_of_node(node) == self.current_frame());
         match (command.as_str(), control) {
             ("copy" | "cut", _) if !self.transiently_active() => Ok(false),
             ("copy", Some(node)) => self.run_editing_shortcut(node, "c"),
             ("cut", Some(node)) => self.run_editing_shortcut(node, "x"),
             ("copy", None) => {
-                let Some(range) = self.selection.range() else {
+                let Some(range) = self.current_selection().range() else {
                     return Ok(false);
                 };
                 let text = self.range_text(range.get());

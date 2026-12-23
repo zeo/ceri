@@ -2396,7 +2396,7 @@ impl EngineHost {
                 let dragged = match (&self.resizing, &self.selecting_thumb, &self.range_drag) {
                     (Some(drag), ..) => self.browser.drag_resize(drag, x, y)?,
                     (_, Some(drag), _) => self.browser.drag_thumb(drag, x, y)?,
-                    (.., Some(drag)) => self.browser.drag_range(drag, x)?,
+                    (.., Some(drag)) => self.browser.drag_range(drag, x, y)?,
                     _ => false,
                 };
                 let extended =
@@ -5728,11 +5728,18 @@ mod tests {
                         .evaluate_script(rest)
                         .expect("a step should run");
                 }
-                "press" => {
-                    let (x, y) = rest.split_once(',').expect("a press has a place");
+                "press" | "down" | "move" | "up" => {
+                    let (x, y) = rest.split_once(',').expect("a pointer has a place");
                     let at = (x.parse().unwrap(), y.parse().unwrap());
-                    press(&mut host, at);
-                    release(&mut host, at);
+                    if verb == "move" {
+                        drag(&mut host, at);
+                    }
+                    if matches!(verb, "press" | "down") {
+                        press(&mut host, at);
+                    }
+                    if matches!(verb, "press" | "up") {
+                        release(&mut host, at);
+                    }
                 }
                 "key" => {
                     let (held, key) = rest.rsplit_once('+').unwrap_or(("", rest));
@@ -6000,6 +6007,114 @@ mod tests {
                     "js log(W.scrollY + ' ' + scrollY)",
                 ],
                 "blur page focus frame keydown BODY 400 0",
+            ),
+        ] {
+            assert_eq!(edited(FRAMED, steps), expected, "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn a_frame_selects_drags_and_edits_in_its_own_document() {
+        const FRAMED: &str = r#"<style>body{margin:0;font:16px/20px monospace}iframe,input{position:absolute}iframe{border:0;left:100px;top:50px;width:200px;height:200px}</style><input id=o style="left:0;top:300px"><p id=q>page words</p><iframe id=f></iframe><script>
+            const W = f.contentWindow, D = f.contentDocument, el = id => D.getElementById(id);
+            D.write("<body style='margin:0;height:600px;font:16px/20px monospace'><style>p{margin:0}input,#z{position:absolute;left:10px;margin:0;width:100px;height:20px;box-sizing:border-box}</style><p id=t>hello wide world</p><input id=r type=range style='top:40px'><input id=i value='abc defgh' style='top:70px'><div id=z style='top:100px;height:40px;resize:both;overflow:auto'></div><p style='margin-top:140px'>last <b>line</b></p>");
+            D.close();
+            for (const [name, d] of [['P', document], ['F', D]]) for (const type of ['selectstart', 'selectionchange', 'input', 'change'])
+                d.addEventListener(type, e => log(name + '.' + type));
+            const st = () => log('[' + W.getSelection() + '|' + getSelection() + ']');
+        </script>"#;
+        const START: &str = "F.selectstart F.selectionchange";
+        for (steps, expected) in [
+            (
+                &["press 150,60", "press 150,60", "js st()"][..],
+                format!("{START} {START} [hello|]"),
+            ),
+            (
+                &["press 150,60", "press 150,60", "press 150,60", "js st()"],
+                format!("{START} {START} {START} [hello wide world|]"),
+            ),
+            (
+                &["down 101,60", "move 320,60", "up 320,60", "js st()"],
+                format!("{START} F.selectionchange [hello wide|]"),
+            ),
+            (
+                &[
+                    "press 150,60",
+                    "key ctrl+a",
+                    "key ctrl+c",
+                    "js o.focus(); out.length = 0",
+                    "key ctrl+v",
+                    "js out.length = 0; log(o.value)",
+                ],
+                "hello wide world last line".to_string(),
+            ),
+            (
+                &[
+                    "down 120,100",
+                    "js log(el('r').value)",
+                    "move 190,300",
+                    "js log(el('r').value)",
+                    "up 190,300",
+                    "js st()",
+                ],
+                "F.input 2 F.input 86 F.change [|]".to_string(),
+            ),
+            (
+                &[
+                    "down 293,70",
+                    "move 293,100",
+                    "js log(W.scrollY > 20 && scrollY == 0)",
+                    "up 293,100",
+                    "js st()",
+                ],
+                "true [|]".to_string(),
+            ),
+            (
+                &[
+                    "down 206,186",
+                    "move 226,196",
+                    "js log(el('z').offsetWidth + 'x' + el('z').offsetHeight)",
+                    "up 226,196",
+                    "js st()",
+                ],
+                "120x50 [|]".to_string(),
+            ),
+            (
+                &[
+                    "press 130,130",
+                    "press 130,130",
+                    "js log(el('i').value.slice(el('i').selectionStart, el('i').selectionEnd))",
+                ],
+                "F.selectionchange F.selectionchange abc".to_string(),
+            ),
+            (
+                &[
+                    "js W.getSelection().selectAllChildren(el('t'))",
+                    "js log(D.getSelection() === W.getSelection())",
+                    "js W.getSelection().collapse(el('t').firstChild, 2)",
+                    "js W.getSelection().modify('extend', 'forward', 'character')",
+                    "js getSelection().selectAllChildren(q)",
+                    "js st()",
+                ],
+                "F.selectionchange true F.selectionchange F.selectionchange P.selectionchange [l|page words]"
+                    .to_string(),
+            ),
+            (
+                &[
+                    "js getSelection().collapse(el('t'), 0)",
+                    "js W.getSelection().collapse(q, 0)",
+                    "js log(getSelection().rangeCount + W.getSelection().rangeCount)",
+                ],
+                "0".to_string(),
+            ),
+            (
+                &[
+                    "js el('t').contentEditable = true",
+                    "js el('t').focus(); W.getSelection().selectAllChildren(el('t')); out.length = 0",
+                    "js log(D.execCommand('bold')); log(document.execCommand('italic'))",
+                    "js log(el('t').innerHTML)",
+                ],
+                "F.selectionchange F.input true false F.selectionchange <b>hello wide world</b>".to_string(),
             ),
         ] {
             assert_eq!(edited(FRAMED, steps), expected, "{steps:?}");
@@ -7479,9 +7594,10 @@ b
             .find(|(x, y)| layout.thumb_drag_at(*x, *y).is_some())
             .expect("the pane should paint a thumb at its top");
         press(&mut host, thumb);
+        let viewport = host.viewport();
         let page_selection = host
-            .browser()
-            .selected_text(host.viewport())
+            .browser_mut()
+            .selected_text(viewport)
             .expect("selection should read");
         assert_eq!(page_selection, "");
     }

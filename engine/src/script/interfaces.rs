@@ -3178,8 +3178,8 @@ impl ScriptRuntime {
             // a parsed document makes its nodes in the same tree store as the page's
             (
                 _,
-                "createElement" | "createTextNode" | "createRange" | "getSelection" | "importNode"
-                | "adoptNode" | "createTreeWalker" | "createNodeIterator" | "getAnimations",
+                "createElement" | "createTextNode" | "createRange" | "importNode" | "adoptNode"
+                | "createTreeWalker" | "createNodeIterator" | "getAnimations",
             ) if parsed_document => Value::Document,
             _ => Value::Element(handle),
         };
@@ -3471,6 +3471,12 @@ impl ScriptRuntime {
                 // the parser discards doctype declarations
                 Value::Null
             }
+            ("getSelection", Access::Call) if parsed_document => self
+                .frame_of_node(node)
+                .and_then(|owner| self.frame_windows.get(&owner))
+                .map_or(Value::Null, |frame| {
+                    Value::Selection(frame.selection.clone())
+                }),
             ("documentElement", Access::Get) if parsed_document => {
                 let element = self.document.borrow().document_element_of(node);
                 self.optional_node(element)
@@ -4775,7 +4781,9 @@ impl ScriptRuntime {
                     None | Some(Value::Undefined) => String::new(),
                     Some(value) => self.coerce_string(value)?,
                 };
-                Value::Bool(self.exec_command(&command, &value)?)
+                Value::Bool(
+                    self.editing_in(node, |runtime| runtime.exec_command(&command, &value))?,
+                )
             }
             ("queryCommandSupported", Access::Call) | ("queryCommandEnabled", Access::Call) => {
                 let command = self.coerce_string(first.clone())?.to_ascii_lowercase();
@@ -4786,13 +4794,18 @@ impl ScriptRuntime {
                 let for_host = editable::is_host_command(&command);
                 let enabled = match command.as_str() {
                     "copy" | "cut" => self.transiently_active(),
-                    "undo" | "redo" => self.can_undo(command == "redo"),
+                    "undo" | "redo" => {
+                        self.editing_in(node, |runtime| runtime.can_undo(command == "redo"))
+                    }
                     _ => {
                         (known
-                            && self
-                                .focused_element
-                                .is_some_and(|node| self.is_text_control(node)))
-                            || self.selected_host().is_some()
+                            && self.focused_element.is_some_and(|focused| {
+                                self.is_text_control(focused)
+                                    && self.frame_of_node(focused) == self.frame_of_node(node)
+                            }))
+                            || self
+                                .editing_in(node, |runtime| runtime.selected_host())
+                                .is_some()
                     }
                 };
                 Value::Bool(
@@ -4801,15 +4814,16 @@ impl ScriptRuntime {
             }
             ("queryCommandState", Access::Call) => {
                 let command = self.coerce_string(first.clone())?.to_ascii_lowercase();
-                Value::Bool(self.command_state(&command)?)
+                Value::Bool(self.editing_in(node, |runtime| runtime.command_state(&command))?)
             }
             ("queryCommandIndeterm", Access::Call) => {
                 let command = self.coerce_string(first.clone())?.to_ascii_lowercase();
-                Value::Bool(self.command_is_mixed(&command)?)
+                Value::Bool(self.editing_in(node, |runtime| runtime.command_is_mixed(&command))?)
             }
             ("queryCommandValue", Access::Call) => {
                 let command = self.coerce_string(first.clone())?.to_ascii_lowercase();
-                Value::String(self.command_value(&command)?.into())
+                let value = self.editing_in(node, |runtime| runtime.command_value(&command))?;
+                Value::String(value.into())
             }
             ("activeViewTransition", Access::Get) => self.active_view_transition(),
             ("currentScript", Access::Get) if on_document => self.current_script_value(node),
