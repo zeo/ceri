@@ -181,7 +181,7 @@ impl AppUrl {
     }
 
     // an http or https address, whose path is held still escaped
-    fn is_web(&self) -> bool {
+    pub(crate) fn is_web(&self) -> bool {
         self.custom_origin.is_some() && !self.is_local()
     }
 
@@ -497,7 +497,12 @@ pub struct ResourceRequest {
     cache_mode: ResourceCacheMode,
     top_level: bool,
     credentials: bool,
+    referral: Referral,
 }
+
+// the address a request is made from and the referrer policy it asks for, none and empty for
+// those of the page
+pub(crate) type Referral = (Option<Box<AppUrl>>, &'static str);
 
 impl ResourceRequest {
     pub fn new(
@@ -523,6 +528,7 @@ impl ResourceRequest {
             cache_mode: ResourceCacheMode::Default,
             top_level: false,
             credentials: true,
+            referral: Referral::default(),
         })
     }
 
@@ -535,6 +541,7 @@ impl ResourceRequest {
             cache_mode: ResourceCacheMode::Default,
             top_level: false,
             credentials: true,
+            referral: Referral::default(),
         }
     }
 
@@ -551,6 +558,27 @@ impl ResourceRequest {
     // whether the host may send its cookies and logins with this and keep the ones it answers with
     pub fn with_credentials(mut self, credentials: bool) -> Self {
         self.credentials = credentials;
+        self
+    }
+
+    pub(crate) fn referred_by(mut self, referral: Referral) -> Self {
+        self.referral = referral;
+        self
+    }
+
+    pub(crate) fn referral(&self) -> &Referral {
+        &self.referral
+    }
+
+    // tells the server what document.referrer will read in the document it answers with
+    pub(crate) fn led_from(mut self, referrer: &str) -> Self {
+        let web = AppUrl::parse_web(referrer).is_ok_and(|from| from.is_web());
+        if web && self.url.is_web() {
+            self.headers
+                .insert("referer".to_string(), referrer.to_string());
+        } else {
+            self.referral.1 = "no-referrer";
+        }
         self
     }
 
@@ -1286,13 +1314,6 @@ fn recovery_status(error: &NavigationError) -> u16 {
     }
 }
 
-fn load_provider_resource(
-    provider: &dyn ResourceProvider,
-    url: &AppUrl,
-) -> Result<Option<(AppUrl, Resource)>, NavigationError> {
-    load_provider_request_at(provider, &ResourceRequest::get(url.clone()), 0)
-}
-
 fn load_provider_request_at(
     provider: &dyn ResourceProvider,
     request: &ResourceRequest,
@@ -1374,7 +1395,9 @@ fn load_document(
                 && let Some(provider) = provider
             {
                 let shell_url = url.with_path("/index.html")?;
-                if let Some((_, resource)) = load_provider_resource(provider, &shell_url)? {
+                if let Some((_, resource)) =
+                    load_provider_request_at(provider, &ResourceRequest::get(shell_url), 0)?
+                {
                     return Ok(LoadedResource {
                         url: url.clone(),
                         resource,
@@ -1500,12 +1523,20 @@ fn redirect_navigation_request(
         headers.remove("content-length");
         headers.remove("content-type");
     }
+    if let Some(referrer) = headers.remove("referer") {
+        let referrer = crate::script::redirected_referrer(referrer, &target);
+        if !referrer.is_empty() {
+            headers.insert("referer".to_string(), referrer);
+        }
+    }
     let cache_mode = request.cache_mode().clone();
     let top_level = request.is_top_level();
+    let referral = request.referral().clone();
     ResourceRequest::new(target, method, headers, body).map(|request| {
         request
             .with_cache_mode(cache_mode)
             .with_top_level(top_level)
+            .referred_by(referral)
     })
 }
 
@@ -2490,11 +2521,14 @@ impl Browser {
                 .runtime
                 .document_base()
                 .unwrap_or_else(|| page_url.clone());
+            let provider = page.runtime.resource_provider();
             refresh_stylesheet(
                 &page.document.borrow(),
                 &page.layout_inputs,
                 &base,
-                &|url: &AppUrl, asks: &ElementLoad| self.load_sheet_resource(page_url, url, asks),
+                &|url: &AppUrl, asks: &ElementLoad| {
+                    self.load_sheet_resource(provider.as_deref(), page_url, url, asks)
+                },
             );
         }
         let current = page.layout_inputs.borrow().stylesheet.clone();
@@ -2559,13 +2593,14 @@ impl Browser {
 
     fn load_sheet_resource(
         &self,
+        provider: Option<&dyn ResourceProvider>,
         page: &AppUrl,
         url: &AppUrl,
         asks: &ElementLoad,
     ) -> Result<Resource, NavigationError> {
         load_for_element(
             &self.resources,
-            self.resource_provider.as_deref(),
+            provider,
             self.web_origin(page).as_deref(),
             url,
             asks,
@@ -2574,27 +2609,17 @@ impl Browser {
         .map(|(_, resource)| resource)
     }
 
-    fn load_subresource(&self, url: &AppUrl) -> Result<Resource, NavigationError> {
-        self.load_subresource_with_url(url)
-            .map(|loaded| loaded.resource)
-    }
-
-    fn load_subresource_with_url(&self, url: &AppUrl) -> Result<LoadedResource, NavigationError> {
+    fn load_picture(&self, page: &Page, request: &ResourceRequest) -> Option<Resource> {
         let sent = crate::netlog::send();
-        let loaded = self.find_subresource(url);
-        crate::netlog::record(sent, &ResourceRequest::get(url.clone()), None, || {
-            recorded(url, &loaded)
-        });
-        loaded
+        let provider = page.runtime.resource_provider();
+        let loaded = find_subresource_in(&self.resources, provider.as_deref(), request);
+        crate::netlog::record(sent, request, None, || recorded(request.url(), &loaded));
+        loaded.ok().map(|loaded| loaded.resource)
     }
 
-    fn find_subresource(&self, url: &AppUrl) -> Result<LoadedResource, NavigationError> {
-        find_subresource_in(&self.resources, self.resource_provider.as_deref(), url)
-    }
-
-    fn web_font_fetcher(&self) -> crate::font::WebFontFetcher {
+    fn web_font_fetcher(&self, runtime: &ScriptRuntime) -> crate::font::WebFontFetcher {
         let resources = self.resources.clone();
-        let provider = self.resource_provider.clone();
+        let provider = runtime.resource_provider();
         let web_mode = self.web_mode;
         Rc::new(move |url: &str| {
             let parsed = if web_mode {
@@ -2603,10 +2628,9 @@ impl Browser {
                 AppUrl::parse(url).ok()?
             };
             let sent = crate::netlog::send();
-            let loaded = find_subresource_in(&resources, provider.as_deref(), &parsed);
-            crate::netlog::record(sent, &ResourceRequest::get(parsed.clone()), None, || {
-                recorded(&parsed, &loaded)
-            });
+            let request = ResourceRequest::get(parsed.clone());
+            let loaded = find_subresource_in(&resources, provider.as_deref(), &request);
+            crate::netlog::record(sent, &request, None, || recorded(&parsed, &loaded));
             loaded.ok().map(|loaded| loaded.resource.body)
         })
     }
@@ -2646,7 +2670,7 @@ impl Browser {
 
     fn navigate_request(
         &mut self,
-        request: ResourceRequest,
+        mut request: ResourceRequest,
         mut commit: HistoryCommit,
         redirect_depth: usize,
     ) -> Result<NavigationStatus, NavigationError> {
@@ -2656,6 +2680,9 @@ impl Browser {
         }
         if !self.confirm_leaving() {
             return Ok(NavigationStatus::Loaded);
+        }
+        if self.web_mode {
+            request = request.led_from(commit.state_mut().referrer());
         }
         let sent = crate::netlog::send();
         let mut response = DocumentResponse::default();
@@ -2768,9 +2795,19 @@ impl Browser {
                 (scripts, blocking),
             )
         };
+        let mut runtime = self.alloc_page_runtime(document.clone(), url.clone());
+        let inspecting = crate::devtools_serving() || self.inspection.attached();
+        self.configure_page_runtime(&mut runtime, true, true, inspecting);
+        runtime.set_last_modified(response.last_modified.as_deref());
+        runtime.set_referrer(
+            commit.state_mut().referrer(),
+            response.referrer_policy.as_deref(),
+        );
+        let provider = runtime.resource_provider();
         // a stylesheet that fails to load is left out and the page renders without it
-        let load =
-            |target: &AppUrl, asks: &ElementLoad| self.load_sheet_resource(&url, target, asks);
+        let load = |target: &AppUrl, asks: &ElementLoad| {
+            self.load_sheet_resource(provider.as_deref(), &url, target, asks)
+        };
         let base = {
             let document = document.borrow();
             document_base(&url, &document, document.root())
@@ -2791,14 +2828,6 @@ impl Browser {
                 (source, text.unwrap_or_default())
             })
             .collect::<Vec<_>>();
-        let mut runtime = self.alloc_page_runtime(document.clone(), url.clone());
-        let inspecting = crate::devtools_serving() || self.inspection.attached();
-        self.configure_page_runtime(&mut runtime, true, true, inspecting);
-        runtime.set_last_modified(response.last_modified.as_deref());
-        runtime.set_referrer(
-            commit.state_mut().referrer(),
-            response.referrer_policy.as_deref(),
-        );
         runtime.set_arrival(Arrival {
             kind: match commit {
                 HistoryCommit::Traverse { index, .. } if self.history_index == Some(index) => {
@@ -2826,7 +2855,7 @@ impl Browser {
             runtime.report(format!("dropped CSS rule: {dropped}"));
         }
         self.fonts
-            .set_web_font_fetcher(Some(self.web_font_fetcher()));
+            .set_web_font_fetcher(Some(self.web_font_fetcher(&runtime)));
         load_web_fonts(&load, &self.fonts, &base, &parsed_stylesheet, &policies);
         runtime.report_refusals();
         let layout_inputs = self.layout_inputs(parsed_stylesheet, sheets, &document.borrow());
@@ -5213,7 +5242,10 @@ impl Browser {
                         .chosen_image_source(node)
                         .or_else(|| document.attribute(node, "src").map(|src| (src, 1.0)))
                         .unzip();
-                    let image = source.and_then(|source| self.image_for(page, base, source));
+                    let image = source.and_then(|source| {
+                        let policy = crate::script::asked_policy(&document, node);
+                        self.image_for(page, base, source, policy)
+                    });
                     if let (Some(image), Some(density)) = (image, density) {
                         image_sizes.insert(node, image.natural(density));
                     } else if page.runtime.image_failed(node) {
@@ -5371,7 +5403,7 @@ impl Browser {
                     let image = self
                         .current_url
                         .as_ref()
-                        .and_then(|base| self.image_for(page, base, url));
+                        .and_then(|base| self.image_for(page, base, url, ""));
                     Some(image.map(|image| image.natural(1.0)))
                 };
                 if size_markers(&layout, &mut style_state, load) {
@@ -5791,8 +5823,12 @@ impl Browser {
                     .or_else(|| document.attribute(node, "src"))
                     .map(str::to_string),
             };
+            let policy = match background {
+                Some(_) => "",
+                None => crate::script::asked_policy(document, node),
+            };
             let Some(image) =
-                reference.and_then(|reference| self.image_for(page, base, &reference))
+                reference.and_then(|reference| self.image_for(page, base, &reference, policy))
             else {
                 continue;
             };
@@ -5809,10 +5845,16 @@ impl Browser {
     }
 
     // decodes an image reference once per document, from data: URLs or app-origin resources
-    fn image_for(&self, page: &Page, base: &AppUrl, reference: &str) -> Option<Arc<Image>> {
+    fn image_for(
+        &self,
+        page: &Page,
+        base: &AppUrl,
+        reference: &str,
+        referrer_policy: &'static str,
+    ) -> Option<Arc<Image>> {
         let base = &page.runtime.document_base().unwrap_or_else(|| base.clone());
         let policies = page.document.borrow().content_security_policy().clone();
-        self.image_under(page, base, &policies, reference)
+        self.image_under(page, base, &policies, reference, referrer_policy)
     }
 
     fn image_under(
@@ -5821,6 +5863,7 @@ impl Browser {
         base: &AppUrl,
         policies: &Policies,
         reference: &str,
+        referrer_policy: &'static str,
     ) -> Option<Arc<Image>> {
         let reference = reference.trim();
         let key = crate::script::image_key(base, reference)?;
@@ -5837,7 +5880,10 @@ impl Browser {
             base.resolve(reference)
                 .ok()
                 .filter(|url| permitted(&url.to_string()))
-                .and_then(|url| self.load_subresource(&url).ok())
+                .and_then(|url| {
+                    let request = ResourceRequest::get(url).referred_by((None, referrer_policy));
+                    self.load_picture(page, &request)
+                })
                 .map(|resource| (resource.mime_type.clone(), resource.body().to_vec()))
         };
         let decoded = encoded
@@ -6239,9 +6285,10 @@ impl Browser {
             let document = document.borrow();
             document_base(page, &document, document.root())
         };
+        let provider = runtime.resource_provider();
         let mut module_loader = ModuleLoader {
             resources: &self.resources,
-            provider: self.resource_provider.as_deref(),
+            provider: provider.as_deref(),
             policies,
             page: self.web_origin(page),
             failed: false,
@@ -6476,6 +6523,7 @@ pub(crate) fn load_for_element(
     asks: &ElementLoad,
     kind: Option<&'static str>,
 ) -> Result<(AppUrl, Resource), NavigationError> {
+    let request = ResourceRequest::get(url.clone()).referred_by(asks.referral().clone());
     let (url, resource) = match page.zip(asks.request()) {
         Some((page, (mode, credentials))) => {
             if mode == "same-origin" && url.origin() != page {
@@ -6485,16 +6533,21 @@ pub(crate) fn load_for_element(
                      been blocked."
                 )));
             }
-            crate::script::load_as_page(resources, provider, url, Some(page), mode, credentials)
-                .map_err(|error| NavigationError::Refused(error.message))?
-                .ok_or_else(|| NavigationError::ResourceNotFound(url.path().to_string()))?
+            crate::script::load_as_page(
+                resources,
+                provider,
+                &request,
+                Some(page),
+                mode,
+                credentials,
+            )
+            .map_err(|error| NavigationError::Refused(error.message))?
+            .ok_or_else(|| NavigationError::ResourceNotFound(url.path().to_string()))?
         }
         None => {
             let sent = crate::netlog::send();
-            let loaded = find_subresource_in(resources, provider, url);
-            crate::netlog::record(sent, &ResourceRequest::get(url.clone()), kind, || {
-                recorded(url, &loaded)
-            });
+            let loaded = find_subresource_in(resources, provider, &request);
+            crate::netlog::record(sent, &request, kind, || recorded(url, &loaded));
             let LoadedResource { url, resource } = loaded?;
             (url, resource)
         }
@@ -6535,7 +6588,7 @@ impl ModuleLoader<'_> {
             self.provider,
             self.page.as_deref(),
             &url,
-            &ElementLoad::default().module(),
+            &ElementLoad::default().module().imported_by(referrer),
             Some("Script"),
         )
         .map_err(|error| match error {
@@ -6910,8 +6963,9 @@ fn expand_imports(
 fn find_subresource_in(
     resources: &ResourceBundle,
     provider: Option<&dyn ResourceProvider>,
-    url: &AppUrl,
+    request: &ResourceRequest,
 ) -> Result<LoadedResource, NavigationError> {
+    let url = request.url();
     match resources.load_subresource(url) {
         Ok(resource) => Ok(LoadedResource {
             url: url.clone(),
@@ -6919,7 +6973,8 @@ fn find_subresource_in(
         }),
         Err(NavigationError::ResourceNotFound(path)) => {
             if let Some(provider) = provider
-                && let Some((loaded_url, resource)) = load_provider_resource(provider, url)?
+                && let Some((loaded_url, resource)) =
+                    load_provider_request_at(provider, request, 0)?
             {
                 return Ok(LoadedResource {
                     url: loaded_url,
@@ -18732,6 +18787,136 @@ b</code></pre>
             browser.advance_time(10).expect("time passes");
         }
         logs(&browser)
+    }
+
+    // answers with the page or an empty script, and keeps who each request said it came from
+    struct Asked(&'static str, RefCell<Vec<String>>);
+
+    impl Asked {
+        fn hear(&self, url: &str, said: Option<&String>) {
+            let line = format!("{url} < {}", said.map_or("-", String::as_str));
+            self.1.borrow_mut().push(line.replace("https://", ""));
+        }
+    }
+
+    impl ResourceProvider for Asked {
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn spawn_external(&self, request: &ExternalRequest, _: ExternalReport) -> bool {
+            self.hear(request.url(), request.headers().get("referer"));
+            false
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            self.hear(&request.url().to_string(), request.headers().get("referer"));
+            let (kind, body) = match request.url().path() {
+                "/m.js" => ("text/javascript", "import './n.js'"),
+                "/page" | "/next" => ("text/html", self.0),
+                path if path.ends_with(".css") => ("text/css", ""),
+                _ => ("text/javascript", ""),
+            };
+            let (status, to) = match request.url().path() {
+                "/away" => (302, "https://b.example/landed"),
+                _ => (200, ""),
+            };
+            ResourceResponse::new(
+                status,
+                kind,
+                BTreeMap::from([
+                    ("location".to_string(), to.to_string()),
+                    ("access-control-allow-origin".to_string(), "*".to_string()),
+                ]),
+                body,
+            )
+            .map(Some)
+        }
+    }
+
+    #[test]
+    fn servers_hear_which_page_a_request_came_from() {
+        let site = Rc::new(Asked(
+            "<link rel=stylesheet href=/s.css><script src=https://b.example/x.js></script>\
+             <script src=/quiet.js referrerpolicy=no-referrer></script>\
+             <script type=module src=/m.js></script>\
+             <img src=/hidden.png referrerpolicy=no-referrer width=9 height=9>",
+            RefCell::default(),
+        ));
+        let mut browser = Browser::with_resource_provider(ResourceBundle::default(), site.clone())
+            .with_web_mode(true);
+        browser
+            .navigate("https://a.example/page?q#part")
+            .expect("the page loads");
+        browser
+            .paint(Size {
+                width: 200.0,
+                height: 200.0,
+            })
+            .expect("the page paints");
+        let mut asked = |script: &str| {
+            browser.evaluate_script(script).expect("the script runs");
+            for _ in 0..4 {
+                browser.advance_time(10).expect("time passes");
+            }
+            let mut heard = std::mem::take(&mut *site.1.borrow_mut());
+            heard.sort();
+            // a broken picture is asked for by the painter and by the page
+            heard.dedup();
+            heard
+        };
+        assert_eq!(
+            asked(""),
+            [
+                "a.example/hidden.png < -",
+                "a.example/m.js < a.example/page?q",
+                "a.example/n.js < a.example/m.js",
+                "a.example/page?q#part < -",
+                "a.example/quiet.js < -",
+                "a.example/s.css < a.example/page?q",
+                "b.example/x.js < a.example/",
+            ]
+        );
+        assert_eq!(
+            asked(
+                "fetch('/away'); fetch('/none', {referrer: ''}); fetch('/other', {referrer: '/o?q'});\
+                 fetch('https://b.example/all', {referrerPolicy: 'unsafe-url'});\
+                 var x = new XMLHttpRequest(); x.open('GET', '/xhr');\
+                 x.setRequestHeader('Referer', 'https://fake.example/'); x.send();\
+                 var i = new Image(); i.referrerPolicy = 'origin'; i.src = '/i.png'"
+            ),
+            [
+                "a.example/away < a.example/page?q",
+                "a.example/i.png < a.example/",
+                "a.example/none < -",
+                "a.example/other < a.example/o?q",
+                "a.example/xhr < a.example/page?q",
+                "b.example/all < a.example/page?q",
+                "b.example/landed < a.example/",
+            ]
+        );
+        assert_eq!(
+            asked(
+                "history.pushState(0, '', '/pushed#z'); fetch('/late'); new EventSource('/es');\
+                 document.head.insertAdjacentHTML('beforeend', '<meta name=referrer content=origin>');\
+                 fetch('/meta')"
+            ),
+            [
+                "a.example/es < a.example/pushed",
+                "a.example/late < a.example/pushed",
+                "a.example/meta < a.example/",
+            ]
+        );
+        assert_eq!(
+            asked("location.href = '/away'"),
+            [
+                "a.example/away < a.example/",
+                "b.example/landed < a.example/"
+            ]
+        );
     }
 
     #[test]

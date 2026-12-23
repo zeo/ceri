@@ -1,4 +1,5 @@
 use super::*;
+use crate::navigation::{ExternalReport, ExternalRequest, Referral, SocketConnector};
 
 const LONGEST: usize = 4096;
 
@@ -6,7 +7,8 @@ const LONGEST: usize = 4096;
 #[derive(Default)]
 pub(super) struct Referrer {
     pub(super) text: String,
-    policy: &'static str,
+    // shared with the provider that names the page to servers
+    policy: Rc<Cell<&'static str>>,
 }
 
 impl Referrer {
@@ -14,7 +16,7 @@ impl Referrer {
         let policy = header.and_then(|header| header.split(',').rev().find_map(named));
         Self {
             text,
-            policy: policy.unwrap_or_default(),
+            policy: Rc::new(Cell::new(policy.unwrap_or_default())),
         }
     }
 }
@@ -28,17 +30,32 @@ impl HistoryState {
         self.referrer = referrer;
     }
 
-    // a server that sends the reader on to another origin shows it no more than the default
     pub(crate) fn redirect_referrer(&mut self, to: &AppUrl) {
-        let from = crate::weburl::Url::parse(&self.referrer, None);
-        if let Some(from) = from.filter(|from| from.origin() != to.origin()) {
-            self.referrer = if from.scheme() == "https" && to.scheme() == "http" {
+        self.referrer = redirected_referrer(std::mem::take(&mut self.referrer), to);
+    }
+}
+
+// a server that sends the reader on to another origin shows it no more than the default
+pub(crate) fn redirected_referrer(referrer: String, to: &AppUrl) -> String {
+    match crate::weburl::Url::parse(&referrer, None) {
+        Some(from) if from.origin() != to.origin() => {
+            if from.scheme() == "https" && to.scheme() == "http" {
                 String::new()
             } else {
                 format!("{}/", from.origin())
-            };
+            }
         }
+        _ => referrer,
     }
+}
+
+// the policy an element's referrerpolicy names
+pub(super) fn asked(document: &Document, node: NodeId) -> Option<&'static str> {
+    document.attribute(node, "referrerpolicy").and_then(named)
+}
+
+pub(crate) fn asked_policy(document: &Document, node: NodeId) -> &'static str {
+    asked(document, node).unwrap_or_default()
 }
 
 fn named(policy: &str) -> Option<&'static str> {
@@ -57,6 +74,21 @@ fn named_by_meta(policy: &str) -> Option<&'static str> {
         "origin-when-crossorigin" => Some("origin-when-cross-origin"),
         _ => None,
     })
+}
+
+// the policy the last meta that names one gives the document at a root
+fn by_meta(document: &Document, root: NodeId) -> Option<&'static str> {
+    document
+        .descendants(root)
+        .filter_map(|node| document.element(node))
+        .filter(|element| {
+            element.name == "meta"
+                && element
+                    .attr("name")
+                    .is_some_and(|name| name.eq_ignore_ascii_case("referrer"))
+        })
+        .filter_map(|element| named_by_meta(element.attr("content")?))
+        .last()
 }
 
 fn without_fragment(url: &AppUrl) -> String {
@@ -83,9 +115,142 @@ fn told(policy: &str, from: &AppUrl, to: Option<&AppUrl>) -> String {
     }
 }
 
+// names the page a request was made from to the server, as far as the policy lets it; every
+// hop of a redirect comes through here on its own
+struct Referring {
+    inner: Rc<dyn ResourceProvider>,
+    page: LocationHandle,
+    document: Rc<RefCell<Document>>,
+    policy: Rc<Cell<&'static str>>,
+}
+
+impl Referring {
+    fn signed(&self, request: &ResourceRequest) -> Option<ResourceRequest> {
+        if request.headers().contains_key("referer") {
+            return None;
+        }
+        let (from, policy) = request.referral();
+        let from = from
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| self.page.borrow().clone());
+        let policy = match *policy {
+            "" => self
+                .document
+                .try_borrow()
+                .ok()
+                .and_then(|document| by_meta(&document, document.root()))
+                .unwrap_or(self.policy.get()),
+            policy => policy,
+        };
+        let referrer = match from.is_web() {
+            true => told(policy, &from, Some(request.url())),
+            false => String::new(),
+        };
+        Some(request.clone().led_from(&referrer))
+    }
+}
+
+impl ResourceProvider for Referring {
+    fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+        self.inner.provide(url)
+    }
+
+    fn provide_external(
+        &self,
+        request: &ExternalRequest,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.inner.provide_external(request)
+    }
+
+    fn spawn_external(&self, request: &ExternalRequest, report: ExternalReport) -> bool {
+        self.inner.spawn_external(request, report)
+    }
+
+    fn provide_request(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<Resource>, NavigationError> {
+        self.inner
+            .provide_request(self.signed(request).as_ref().unwrap_or(request))
+    }
+
+    fn provide_response(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.inner
+            .provide_response(self.signed(request).as_ref().unwrap_or(request))
+    }
+
+    fn media(&self, url: &AppUrl) -> Option<crate::MediaSource> {
+        self.inner.media(url)
+    }
+
+    fn connect_socket(&self, url: &str) -> Option<SocketConnector> {
+        self.inner.connect_socket(url)
+    }
+}
+
 impl ScriptRuntime {
     pub(crate) fn set_referrer(&mut self, referrer: &str, policy: Option<&str>) {
-        self.referrer = Referrer::new(referrer.to_string(), policy);
+        let named = Referrer::new(referrer.to_string(), policy);
+        self.referrer.text = named.text;
+        self.referrer.policy.set(named.policy.get());
+    }
+
+    pub(super) fn name_referrers(&mut self) {
+        self.resource_provider = self.resource_provider.take().map(|inner| {
+            Rc::new(Referring {
+                inner,
+                page: self.location.clone(),
+                document: self.document.clone(),
+                policy: self.referrer.policy.clone(),
+            }) as Rc<dyn ResourceProvider>
+        });
+    }
+
+    // what a fetch names itself by; the running script's document, unless its init says another
+    pub(super) fn fetch_referral(&self, asked: &cors::RequestPolicy) -> Referral {
+        if !self.web_mode {
+            return Referral::default();
+        }
+        let from = match asked.referrer.as_str() {
+            "" => return (None, "no-referrer"),
+            "about:client" => None,
+            url => AppUrl::parse_web(url).ok(),
+        };
+        let (client, policy) = self.client(self.script_frame());
+        let policy = match asked.referrer_policy {
+            "" => policy,
+            policy => policy,
+        };
+        (Some(Box::new(from.unwrap_or(client))), policy)
+    }
+
+    // the fetch init that names the document an image is in
+    pub(super) fn image_referral(&mut self, node: NodeId) -> Value {
+        if !self.web_mode {
+            return Value::Undefined;
+        }
+        let (client, policy) = self.client(self.frame_around(node));
+        let policy = asked(&self.document.borrow(), node).unwrap_or(policy);
+        self.object_from_entries(vec![
+            (
+                "referrer".to_string(),
+                Value::String(client.to_string().into()),
+            ),
+            ("referrerPolicy".to_string(), Value::String(policy.into())),
+        ])
+    }
+
+    pub(super) fn source_referrer(&self, url: &str) -> Option<String> {
+        if !self.web_mode || !self.location.borrow().is_web() {
+            return None;
+        }
+        let to = AppUrl::parse_web(url).ok()?;
+        let referrer = self.referrer_from(self.script_frame(), None, Some(&to));
+        (!referrer.is_empty()).then_some(referrer)
     }
 
     // what document.referrer reads in the document at a root
@@ -133,6 +298,12 @@ impl ScriptRuntime {
         policy: Option<&'static str>,
         to: Option<&AppUrl>,
     ) -> String {
+        let (from, own) = self.client(frame);
+        told(policy.unwrap_or(own), &from, to)
+    }
+
+    // the address and policy the document of a frame, or the page, goes by
+    fn client(&self, frame: Option<NodeId>) -> (AppUrl, &'static str) {
         let shown = frame.and_then(|owner| self.frame_windows.get(&owner));
         // a srcdoc or blank document goes by the address and policy of the page
         let page = shown.and_then(|frame| frame.page_location());
@@ -140,26 +311,16 @@ impl ScriptRuntime {
             (Some(_), Some(frame)) => &frame.referrer,
             _ => &self.referrer,
         };
-        let policy = policy
-            .or_else(|| {
-                let document = self.document.borrow();
-                let root = shown
-                    .and_then(|frame| frame.document.as_ref())
-                    .map_or_else(|| document.root(), |handle| handle.id);
-                document
-                    .descendants(root)
-                    .filter_map(|node| document.element(node))
-                    .filter(|element| {
-                        element.name == "meta"
-                            && element
-                                .attr("name")
-                                .is_some_and(|name| name.eq_ignore_ascii_case("referrer"))
-                    })
-                    .filter_map(|element| named_by_meta(element.attr("content")?))
-                    .last()
-            })
-            .unwrap_or(own.policy);
-        told(policy, &page.unwrap_or(&self.location).borrow(), to)
+        let document = self.document.borrow();
+        let root = shown
+            .and_then(|frame| frame.document.as_ref())
+            .map_or_else(|| document.root(), |handle| handle.id);
+        let policy = match by_meta(&document, root).unwrap_or(own.policy.get()) {
+            "" => "strict-origin-when-cross-origin",
+            policy => policy,
+        };
+        let from = page.unwrap_or(&self.location).borrow().clone();
+        (from, policy)
     }
 
     // the blank document an iframe starts with learns the address whatever the policy

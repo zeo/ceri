@@ -320,7 +320,7 @@ impl ScriptRuntime {
             .borrow()
             .attribute(node, "crossorigin")
             .is_some();
-        let image = url.and_then(|url| self.decoded_image(&url, cors));
+        let image = url.and_then(|url| self.decoded_image(node, &url, cors));
         let load = self.image_loads.get_mut(&node).expect("checked above");
         load.natural = image.as_ref().map(|image| natural_size(image, density));
         load.pending = false;
@@ -345,7 +345,7 @@ impl ScriptRuntime {
 
     // decodes once per document; a failure is tried again on the next request for it, and a
     // cors load fetches again when the picture was only fetched without one
-    fn decoded_image(&mut self, url: &str, cors: bool) -> Option<Arc<Image>> {
+    fn decoded_image(&mut self, node: NodeId, url: &str, cors: bool) -> Option<Arc<Image>> {
         let checked = !cors || self.cors_images.contains_key(url);
         if let (true, Some(Some(image))) = (checked, self.images.borrow().get(url)) {
             return Some(image.clone());
@@ -364,8 +364,9 @@ impl ScriptRuntime {
             }
             None if url.starts_with("blob:") => None,
             None => {
+                let init = self.image_referral(node);
                 let promise = self.fetch(
-                    &[Value::String(url.to_string().into())],
+                    &[Value::String(url.to_string().into()), init],
                     crate::csp::Directive::Img,
                     "Image",
                     cors,

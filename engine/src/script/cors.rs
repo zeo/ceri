@@ -2,6 +2,7 @@
 // XMLHttpRequest, as the fetch standard has it
 
 use super::*;
+use crate::navigation::Referral;
 use std::time::{Duration, Instant};
 
 const PREFLIGHT_SECONDS: u64 = 5;
@@ -380,6 +381,7 @@ pub(super) fn integrity_holds(metadata: &str, bytes: &[u8]) -> bool {
 pub(crate) struct ElementLoad {
     credentials: Option<&'static str>,
     integrity: String,
+    referral: Referral,
 }
 
 impl ElementLoad {
@@ -396,7 +398,17 @@ impl ElementLoad {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
+            referral: (None, asked_policy(document, node)),
         }
+    }
+
+    pub(crate) fn imported_by(mut self, module: &AppUrl) -> Self {
+        self.referral.0 = Some(Box::new(module.clone()));
+        self
+    }
+
+    pub(crate) fn referral(&self) -> &Referral {
+        &self.referral
     }
 
     // a module is always asked for with cors
@@ -502,6 +514,7 @@ impl WebFetch {
             .map(|sent| {
                 sent.with_cache_mode(request.cache_mode().clone())
                     .with_credentials(credentials)
+                    .referred_by(request.referral().clone())
             })
             .map_err(|error| runtime_error(error.to_string()))
     }
@@ -549,7 +562,8 @@ impl WebFetch {
         }
         let asked = ResourceRequest::new(url.clone(), "OPTIONS", asked, Vec::new())
             .map_err(|error| runtime_error(error.to_string()))?
-            .with_credentials(false);
+            .with_credentials(false)
+            .referred_by(request.referral().clone());
         let sent = crate::netlog::send();
         let answer = provider
             .map(|provider| provider.provide_response(&asked))

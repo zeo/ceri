@@ -122,11 +122,12 @@ impl Browser {
             }
         };
         let sealed = srcdoc.is_some();
+        let provider = page.runtime.resource_provider();
         let load = |url: &AppUrl, asks: &ElementLoad| {
             if sealed {
                 return Err(NavigationError::Refused(url.to_string()));
             }
-            self.load_sheet_resource(page_url, url, asks)
+            self.load_sheet_resource(provider.as_deref(), page_url, url, asks)
         };
         refresh_stylesheet(&paint.document.borrow(), &paint.inputs, &paint.base, &load);
         let notes = std::mem::take(&mut paint.inputs.borrow_mut().notes);
@@ -178,7 +179,7 @@ impl Browser {
             if sealed && !reference.trim_start().starts_with("data:") {
                 return None;
             }
-            self.image_under(page, &paint.base, &policies, reference)
+            self.image_under(page, &paint.base, &policies, reference, "")
         };
         let _fonts = crate::font::use_fonts(fonts, scale);
         let now = page.runtime.now();

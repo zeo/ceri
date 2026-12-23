@@ -56,6 +56,7 @@ mod matrices;
 mod messaging;
 mod navigation_api;
 pub(crate) use navigation_api::EntryRecord;
+pub(crate) use referrer::{asked_policy, redirected_referrer};
 mod navigator_apis;
 mod netfetch;
 mod transfer;
@@ -2037,7 +2038,7 @@ pub(crate) fn permit_module(policies: &Policies, url: &AppUrl) -> Result<(), Scr
 pub(crate) fn load_as_page(
     resources: &ResourceBundle,
     provider: Option<&dyn ResourceProvider>,
-    url: &AppUrl,
+    request: &ResourceRequest,
     page: Option<&str>,
     mode: &'static str,
     credentials: &'static str,
@@ -2053,8 +2054,7 @@ pub(crate) fn load_as_page(
             cors::Preflights::default(),
         )
     });
-    let request = ResourceRequest::get(url.clone());
-    resolve_runtime_request(resources, provider, &request, web.as_mut())
+    resolve_runtime_request(resources, provider, request, web.as_mut())
 }
 
 fn resolve_runtime_resource(
@@ -2233,7 +2233,10 @@ fn redirect_request(
     }
     let cache_mode = request.cache_mode().clone();
     ResourceRequest::new(target, method, headers, body)
-        .map(|request| request.with_cache_mode(cache_mode))
+        .map(|sent| {
+            sent.with_cache_mode(cache_mode)
+                .referred_by(request.referral().clone())
+        })
         .map_err(|error| runtime_error(error.to_string()))
 }
 
@@ -4420,7 +4423,14 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn set_web_mode(&mut self, enabled: bool) {
+        if enabled && !self.web_mode {
+            self.name_referrers();
+        }
         self.web_mode = enabled;
+    }
+
+    pub(crate) fn resource_provider(&self) -> Option<Rc<dyn ResourceProvider>> {
+        self.resource_provider.clone()
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -4646,7 +4656,7 @@ impl ScriptRuntime {
         let (_, resource) = load_as_page(
             &resources,
             provider.as_deref(),
-            &url,
+            &ResourceRequest::get(url.clone()).referred_by((Some(Box::new(base_url)), "")),
             self.cors_page().as_deref(),
             "cors",
             "same-origin",
@@ -10748,7 +10758,7 @@ impl ScriptRuntime {
                 let referrer = self.referrer_to(Some(node), Some(&url));
                 self.request_frame(
                     owner,
-                    frames::FrameLoad::Page(ResourceRequest::get(url), referrer),
+                    frames::FrameLoad::Page(Box::new(ResourceRequest::get(url)), referrer),
                 );
                 return Ok(());
             }
@@ -10772,7 +10782,7 @@ impl ScriptRuntime {
                 .map_err(|error| runtime_error(error.to_string()))?;
             let referrer = self.referrer_to(Some(node), Some(&url));
             if let Some(owner) = frame {
-                self.request_frame(owner, frames::FrameLoad::Page(request, referrer));
+                self.request_frame(owner, frames::FrameLoad::Page(Box::new(request), referrer));
                 return Ok(());
             }
             self.navigation.next.source = Some(submitter.unwrap_or(node));
@@ -13749,7 +13759,9 @@ impl ScriptRuntime {
         }
         let request = match ResourceRequest::new(url.clone(), options.method, headers, options.body)
         {
-            Ok(request) => request.with_cache_mode(options.policy.cache.clone()),
+            Ok(request) => request
+                .with_cache_mode(options.policy.cache.clone())
+                .referred_by(self.fetch_referral(&options.policy)),
             Err(error) => return self.rejected_promise(error.to_string()),
         };
         if let Some(target) = external {

@@ -177,6 +177,9 @@ impl ScriptRuntime {
             headers.insert("Origin".to_string(), page.clone());
         }
         let credentials = with_credentials || foreign.is_none();
+        if let Some(referrer) = self.source_referrer(&url) {
+            headers.insert("Referer".to_string(), referrer);
+        }
         let check = self.content_security_policy().url(
             crate::csp::Directive::Connect,
             &url,

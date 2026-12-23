@@ -440,7 +440,10 @@ impl Browser {
             && let Some(base) = &self.current_url
         {
             let policies = page.document.borrow().content_security_policy().clone();
-            let load = |url: &AppUrl, asks: &ElementLoad| self.load_sheet_resource(base, url, asks);
+            let provider = page.runtime.resource_provider();
+            let load = |url: &AppUrl, asks: &ElementLoad| {
+                self.load_sheet_resource(provider.as_deref(), base, url, asks)
+            };
             load_web_fonts(&load, &inputs.fonts, base, &stylesheet, &policies);
         }
         inputs.stylesheet = Rc::new(stylesheet);

@@ -15,7 +15,7 @@ pub(super) enum FrameLoad {
     Attributes,
     // with what the document learns of the one that asked for it
     Blank(String),
-    Page(ResourceRequest, String),
+    Page(Box<ResourceRequest>, String),
 }
 
 struct FrameSource {
@@ -337,7 +337,7 @@ impl ScriptRuntime {
         let referrer = source.referrer.text.clone();
         self.install_frame(owner, source, None, loads)?;
         if let Some(request) = request {
-            self.request_frame(owner, FrameLoad::Page(request, referrer));
+            self.request_frame(owner, FrameLoad::Page(Box::new(request), referrer));
         }
         Ok(())
     }
@@ -375,7 +375,7 @@ impl ScriptRuntime {
                 let page = if source.sandboxed {
                     None
                 } else {
-                    self.load_frame_page(&request)
+                    self.load_frame_page(&(*request).led_from(&referrer))
                 };
                 source.opaque = page.is_none();
                 let policy = page
@@ -762,7 +762,10 @@ impl ScriptRuntime {
             }
         }
         let referrer = self.referrer_to(link, Some(&url));
-        self.request_frame(owner, FrameLoad::Page(ResourceRequest::get(url), referrer));
+        self.request_frame(
+            owner,
+            FrameLoad::Page(Box::new(ResourceRequest::get(url)), referrer),
+        );
         Ok(())
     }
 
@@ -1449,7 +1452,7 @@ impl ScriptRuntime {
                     Some(page) => {
                         let url = page.borrow().clone();
                         let referrer = self.referrer_from(Some(owner), None, Some(&url));
-                        FrameLoad::Page(ResourceRequest::get(url), referrer)
+                        FrameLoad::Page(Box::new(ResourceRequest::get(url)), referrer)
                     }
                     None => FrameLoad::Attributes,
                 };
