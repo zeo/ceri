@@ -1916,6 +1916,7 @@ impl<'a> Subject<'a> {
 
     fn replaced(self, style: &Style) -> bool {
         matches!(self.name(), "img" | "canvas" | "video" | "audio" | "iframe")
+            && style.alt_box.is_none()
             || self.svg_root().is_some()
             || style.replaced_by.is_some()
     }
@@ -1974,18 +1975,37 @@ impl<'a> Subject<'a> {
         stylesheet.generated_content_pair(self.document, self.node, state)
     }
 
+    // the alternative text of an image that has no picture
+    fn alt_text(self, state: &StyleState) -> Option<Child<'a>> {
+        if self.name() != "img" || !state.image_sizes.get(&self.node)?.failed {
+            return None;
+        }
+        let text = crate::css::alt_text(self.document, self.node)?;
+        Some(Child::Element(Subject {
+            generated: Some((PseudoElement::AltText, text)),
+            ..self
+        }))
+    }
+
     fn content_children(
         self,
         text_node: Option<NodeId>,
         content: &'a str,
     ) -> impl Iterator<Item = Child<'a>> {
-        content_pieces(content).map(move |piece| match piece {
+        let icon = matches!(self.generated, Some((PseudoElement::AltText, _))).then_some(
+            Child::Element(Subject {
+                generated: Some((PseudoElement::BrokenIcon, "")),
+                ..self
+            }),
+        );
+        let pieces = content_pieces(content).map(move |piece| match piece {
             ContentPiece::Text(text) => Child::Text(text_node, text),
             ContentPiece::Picture(image) => Child::Element(Subject {
                 generated: Some((PseudoElement::Picture(image), "")),
                 ..self
             }),
-        })
+        });
+        icon.into_iter().chain(pieces)
     }
 
     // text and element children in order, with generated boxes first and last
@@ -2040,6 +2060,7 @@ impl<'a> Subject<'a> {
             })
         };
         items.extend(generated_box(PseudoElement::Before, &generated[0]));
+        items.extend(self.alt_text(state));
         if !self.document.has_shadow_roots() {
             let raw = self.document.children(self.node);
             items.reserve(raw.len() + usize::from(generated[1].is_some()));
@@ -2113,6 +2134,9 @@ impl<'a> Subject<'a> {
                 node: self.node,
                 generated: Some((PseudoElement::Before, content)),
             }));
+        }
+        if let Some(alt_text) = self.alt_text(state) {
+            visit(alt_text);
         }
         let summary = self.closed_details_summary();
         if !self.document.has_shadow_roots() {
@@ -26901,6 +26925,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         && generated[1].is_none()
         && !node.document.has_shadow_roots()
         && node.document.children(node.node).is_empty()
+        && style.alt_box.is_none()
         && !matches!(style.display, Display::Grid | Display::InlineGrid)
     {
         return extras + bounded(aspect_ratio_width.unwrap_or(0.0));
@@ -31938,8 +31963,14 @@ fn append_atomic(
     let outer_height = laid_out.rect.height + laid_out.margin.top + laid_out.margin.bottom;
     let control = matches!(node.name(), "input" | "textarea" | "select" | "button");
     let clipped = style.display == Display::InlineBlock && style.overflow.clips() && !control;
-    let baseline = (!clipped && !node.replaced(style))
+    let baseline = ((!clipped || style.alt_box.is_some()) && !node.replaced(style))
         .then(|| match style.display {
+            // an outlined image stands on the outline around its alternative text
+            Display::InlineBlock if clipped => laid_out
+                .children
+                .iter()
+                .find(|child| child.tag == "::alt-text")
+                .map(|outline| outline.rect.y + outline.rect.height),
             Display::InlineBlock => last_baseline(&laid_out),
             _ => first_baseline(&laid_out),
         })

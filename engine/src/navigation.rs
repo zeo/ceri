@@ -5140,6 +5140,8 @@ impl Browser {
                     let image = source.and_then(|source| self.image_for(page, base, source));
                     if let (Some(image), Some(density)) = (image, density) {
                         image_sizes.insert(node, image.natural(density));
+                    } else if page.runtime.image_failed(node) {
+                        image_sizes.insert(node, Natural::FAILED);
                     }
                 }
             }
@@ -23689,6 +23691,84 @@ c</pre>
                 .expect("image fixture should be accepted");
         }
         resources
+    }
+
+    #[test]
+    fn an_image_without_a_picture_shows_its_alternative_text() {
+        let source = r#"<style>body{margin:0;font:16px/20px monospace}</style>
+            <div id=h></div><script>
+            const show = html => { h.innerHTML = `A${html}<b>B</b>`; };
+            const say = () => { const [i, b] = h.children, r = i.getBoundingClientRect();
+                console.log(r.width, r.height, r.y, b.getBoundingClientRect().x, h.offsetHeight,
+                    getComputedStyle(i).display); };
+            </script>"#;
+        let mut browser = Browser::new(image_bundle(source));
+        let viewport = Size {
+            width: 400.0,
+            height: 200.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut measured = |script: &str| {
+            browser.evaluate_script(script).expect("script should run");
+            for _ in 0..4 {
+                browser.advance_time(10).expect("time should pass");
+            }
+            let layout = browser.layout(viewport).expect("layout should build");
+            browser.evaluate_script("say()").expect("script should run");
+            let canvas = browser.paint(viewport).expect("page should paint");
+            let icon = find_box(&layout.root, "::broken-icon").map(|icon| icon.rect);
+            (logs(&browser).pop().expect("a measure"), icon, canvas)
+        };
+        // the letters are 12 pixels wide and stand on 18, and the broken picture is 16 wide
+        let (text, icon, canvas) = measured("show('<img src=no.png alt=cat>')");
+        assert_eq!(text, "52 20 0 64 20 inline");
+        let icon = icon.expect("a broken picture");
+        assert_eq!(
+            (icon.x, icon.y, icon.width, icon.height),
+            (12.0, 0.0, 16.0, 16.0)
+        );
+        assert_eq!(pixel_at(&canvas, 12, 0), [0xa0, 0xa0, 0xa0, 255]);
+        assert_eq!(pixel_at(&canvas, 15, 3), [0xd6, 0xe8, 0xfb, 255]);
+        for (html, expected) in [
+            ("<img src=no.png>", "16 16 2 28 20 inline"),
+            ("<img src=no.png alt>", "0 0 18 12 20 inline"),
+            ("<img src=no.png title=tip>", "52 20 0 64 20 inline"),
+            ("<img alt=cat>", "52 20 0 64 20 inline"),
+            ("<img>", "0 0 18 12 20 inline"),
+            (
+                "<img src=no.png alt=cat width=100 height=50>",
+                "52 20 0 64 20 inline",
+            ),
+            (
+                "<img src=no.png width=100 height=50>",
+                "100 50 0 112 52 inline",
+            ),
+            (
+                "<img src=no.png width=100 height=50 style=margin:4px>",
+                "100 50 4 120 58 inline",
+            ),
+            (
+                "<img src=no.png alt=cat style=display:block;width:80px>",
+                "80 20 20 0 60 block",
+            ),
+        ] {
+            assert_eq!(measured(&format!("show('{html}')")).0, expected, "{html}");
+        }
+        let (text, icon, _) = measured("show('<img src=no.png width=10 height=10>')");
+        assert!(text.starts_with("10 10 "), "{text}");
+        assert!(icon.is_none_or(|icon| icon.width == 0.0));
+        measured("show('<img src=no.png alt=cat>')");
+        let (text, ..) = measured("h.children[0].alt = 'a cat'");
+        assert_eq!(text, "76 20 0 88 20 inline");
+        let (text, icon, _) = measured("h.children[0].src = 'rgb8.png'");
+        assert!(text.starts_with("13 7 "), "{text}");
+        assert!(icon.is_none());
+        let (text, icon, _) = measured("h.children[0].src = 'gone.png'");
+        assert_eq!(text, "76 20 0 88 20 inline");
+        assert!(icon.is_some());
     }
 
     fn image_page(

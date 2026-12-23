@@ -152,7 +152,9 @@ impl ScriptRuntime {
         load.url = url;
         load.chosen = chosen;
         if let Some(image) = &cached {
-            self.note_natural_size(node, Some(image.natural(density)));
+            self.note_natural_size(node, image.natural(density));
+        } else {
+            self.note_missing_image(node);
         }
         for waiter in abandoned {
             self.settle_promise(&waiter, PromiseOutcome::Rejected(decode_failure()));
@@ -169,16 +171,27 @@ impl ScriptRuntime {
     }
 
     // script may measure a picture as soon as it has loaded, ahead of the frame that shows it
-    fn note_natural_size(&self, node: NodeId, natural: Option<Natural>) {
-        let Some(inputs) = &self.layout_inputs else {
-            return;
-        };
-        let mut inputs = inputs.borrow_mut();
-        let sizes = inputs.extras.image_sizes.make_mut();
-        match natural {
-            Some(natural) => sizes.insert(node, natural),
-            None => sizes.remove(&node),
-        };
+    fn note_natural_size(&self, node: NodeId, natural: Natural) {
+        if let Some(inputs) = &self.layout_inputs {
+            let mut inputs = inputs.borrow_mut();
+            inputs.extras.image_sizes.make_mut().insert(node, natural);
+        }
+    }
+
+    fn note_missing_image(&self, node: NodeId) {
+        if self.image_failed(node) {
+            self.note_natural_size(node, Natural::FAILED);
+        } else if let Some(inputs) = &self.layout_inputs {
+            let mut inputs = inputs.borrow_mut();
+            inputs.extras.image_sizes.make_mut().remove(&node);
+        }
+    }
+
+    // there is no picture to show for it, for want of a source or because that did not load
+    pub(crate) fn image_failed(&self, node: NodeId) -> bool {
+        self.image_loads
+            .get(&node)
+            .is_some_and(|load| !load.pending && load.natural.is_none())
     }
 
     // the sizes known of a frame's pictures, by the nodes of the copy it is laid out from
@@ -188,7 +201,14 @@ impl ScriptRuntime {
     ) -> std::collections::BTreeMap<NodeId, Natural> {
         self.image_loads
             .iter()
-            .filter_map(|(&node, load)| Some((nodes.copy(node)?, Natural::of(load.natural?))))
+            .filter_map(|(&node, load)| {
+                let natural = match load.natural {
+                    Some(size) => Natural::of(size),
+                    None if self.image_failed(node) => Natural::FAILED,
+                    None => return None,
+                };
+                Some((nodes.copy(node)?, natural))
+            })
             .collect()
     }
 
@@ -306,7 +326,10 @@ impl ScriptRuntime {
         load.pending = false;
         let loaded = load.natural.is_some();
         let waiters = std::mem::take(&mut load.waiters);
-        self.note_natural_size(node, image.map(|image| image.natural(density)));
+        match image {
+            Some(image) => self.note_natural_size(node, image.natural(density)),
+            None => self.note_missing_image(node),
+        }
         for waiter in waiters {
             let outcome = match loaded {
                 true => PromiseOutcome::Fulfilled(Value::Undefined),

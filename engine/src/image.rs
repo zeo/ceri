@@ -27,14 +27,23 @@ pub(crate) struct Image {
 pub(crate) struct Natural {
     pub(crate) size: Option<(f32, f32)>,
     pub(crate) ratio: Option<f32>,
+    // there is no picture and none is on its way
+    pub(crate) failed: bool,
 }
 
 impl Natural {
+    pub(crate) const FAILED: Self = Self {
+        size: Some((0.0, 0.0)),
+        ratio: None,
+        failed: true,
+    };
+
     pub(crate) fn of((width, height): (u32, u32)) -> Self {
         let size = (width as f32, height as f32);
         Self {
             size: Some(size),
             ratio: (width > 0 && height > 0).then_some(size.0 / size.1),
+            failed: false,
         }
     }
 }
@@ -512,6 +521,7 @@ fn svg_size(root: &crate::dom::Element) -> Result<(Natural, u32, u32), ImageErro
     let natural = Natural {
         size,
         ratio: size.map(|(width, height)| width / height).or(ratio),
+        failed: false,
     };
     let width = parse_dimension(width, "width")?;
     let height = parse_dimension(height, "height")?;

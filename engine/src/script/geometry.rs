@@ -5095,7 +5095,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             .map_or_else(|| "auto".to_string(), px)
     };
     match property {
-        "display" => match style.display {
+        "display" => match style.alt_box.unwrap_or(style.display) {
             crate::Display::Inline | crate::Display::InlineBlock if blockified => {
                 crate::Display::Block
             }

@@ -7742,6 +7742,9 @@ pub(crate) struct Style {
     // the size an image, a canvas or a video has by itself
     pub(crate) natural: Option<(f32, f32)>,
     pub(crate) replaced_by: Option<LayerList>,
+    // the display an image without a picture was given, once it is laid out as a box around
+    // its alternative text
+    pub(crate) alt_box: Option<Display>,
     pub object_fit: ObjectFit,
     // where object-fit places the picture, when not centred
     pub object_position: Option<(Length, Length)>,
@@ -8125,6 +8128,7 @@ impl Style {
             aspect_ratio_auto: true,
             natural: None,
             replaced_by: None,
+            alt_box: None,
             object_fit: ObjectFit::Fill,
             object_position: None,
             transform: None,
@@ -12723,6 +12727,21 @@ impl Stylesheet {
             });
             return Rc::new(picture_style(&inherited, image, state));
         }
+        if let Some(part @ (PseudoElement::AltText | PseudoElement::BrokenIcon)) = context.pseudo {
+            let (document, node) = (context.document, context.node);
+            let image = self.style_for_rc(StyleContext {
+                pseudo: None,
+                parent_text: context.parent_text.clone(),
+                ..context
+            });
+            let mut style = *self.style_for_rc(StyleContext {
+                pseudo: Some(PseudoElement::Unstyled),
+                ..context
+            });
+            let boxed = alt_text_keeps_size(&image, document, node);
+            style_alt_part(&mut style, part, boxed.then_some(&image));
+            return Rc::new(style);
+        }
         // a remembered style has no record of the animated values that made it, which a script
         // reading this element's computed style needs
         if context.pseudo.is_none() && is_asked_moving(context.node) {
@@ -13495,6 +13514,22 @@ impl Stylesheet {
                 .size
                 .or(default)
                 .map(|(width, height)| (width * zoom, height * zoom));
+            if natural.failed && alt_text(document, node).is_some() {
+                style.natural = None;
+                style.alt_box = Some(style.display);
+                let keeps_size = alt_text_keeps_size(&style, document, node);
+                if style.display == Display::Inline {
+                    style.display = Display::InlineBlock;
+                    if !keeps_size {
+                        style.width = Length::Auto;
+                        style.height = Length::Auto;
+                        style.aspect_ratio = None;
+                    }
+                }
+                if keeps_size {
+                    apply_declaration(&mut style, "overflow", "clip");
+                }
+            }
         }
         if let Some(node) = own
             && self.may_replace_content(document, node)
@@ -17652,6 +17687,9 @@ pub(crate) enum PseudoElement {
     FirstLetter,
     // a picture among the content of another pseudo-element, which no selector names
     Picture(LayerList),
+    // what an image without a picture shows, which no selector names either
+    AltText,
+    BrokenIcon,
     // the parts of an input type=range, which draw only under appearance: none
     SliderTrack,
     SliderThumb,
@@ -17716,6 +17754,8 @@ impl PseudoElement {
             Self::HorizontalScrollbarThumb => 21,
             Self::Unstyled => 22,
             Self::FirstLetter => 23,
+            Self::AltText => 24,
+            Self::BrokenIcon => 25,
             Self::Picture(image) => (19 << 27) | image.0,
             Self::Highlight(name) => (20 << 27) | name.0.get(),
         }
@@ -17749,6 +17789,8 @@ impl PseudoElement {
             Self::Marker => "::marker",
             Self::FirstLetter => "::first-letter",
             Self::Picture(_) => "::picture",
+            Self::AltText => "::alt-text",
+            Self::BrokenIcon => "::broken-icon",
             Self::SliderTrack => "::-webkit-slider-runnable-track",
             Self::SliderThumb => "::-webkit-slider-thumb",
             Self::Scrollbar | Self::HorizontalScrollbar => "::-webkit-scrollbar",
@@ -21267,6 +21309,76 @@ fn replacing_image(
     match layer.image {
         LayerImage::Url(source) => Some((image, source, layer.resolution)),
         _ => None,
+    }
+}
+
+// the text shown for an image that has no picture, and none for one that stands for nothing
+pub(crate) fn alt_text(document: &Document, node: NodeId) -> Option<&str> {
+    let named = |name| document.attribute(node, name);
+    let text = named("alt").or_else(|| named("title"));
+    let has_source = named("src").is_some_and(|source| !source.is_empty());
+    let shown = if has_source {
+        text != Some("")
+    } else {
+        named("alt").is_some_and(|alt| !alt.is_empty())
+    };
+    shown.then(|| text.unwrap_or(""))
+}
+
+// an image of a known size with no alternative text of its own keeps that size
+fn alt_text_keeps_size(style: &Style, document: &Document, node: NodeId) -> bool {
+    let set = [style.width, style.height].map(|length| length != Length::Auto);
+    let sized = (set[0] && set[1]) || ((set[0] || set[1]) && style.aspect_ratio.is_some());
+    sized
+        && document
+            .attribute(node, "alt")
+            .is_none_or(|alt| alt.is_empty())
+}
+
+// the block around an image's alternative text, or the broken picture before it. an image that
+// keeps its size is outlined, unless it is too small to hold the picture
+fn style_alt_part(style: &mut Style, part: PseudoElement, sized: Option<&Style>) {
+    const OUTLINE: [(&str, &str); 6] = [
+        ("height", "100%"),
+        ("box-sizing", "border-box"),
+        ("overflow", "hidden"),
+        ("border", "1px solid silver"),
+        ("padding", "1px"),
+        ("text-align", "start"),
+    ];
+    const ICON: [(&str, &str); 9] = [
+        ("box-sizing", "border-box"),
+        ("width", "16px"),
+        ("height", "16px"),
+        ("border", "1px solid #a0a0a0"),
+        ("background-color", "#d6e8fb"),
+        (
+            "background-image",
+            "linear-gradient(135deg, transparent 45%, white 45%, white 57%, transparent 57%), \
+             linear-gradient(to top right, #5fa65a 50%, transparent 50%), \
+             linear-gradient(to top left, #5fa65a 50%, transparent 50%)",
+        ),
+        ("background-size", "14px 14px, 8px 7px, 9px 5px"),
+        ("background-position", "0 0, 0 100%, 100% 100%"),
+        ("background-repeat", "no-repeat"),
+    ];
+    let small = sized.is_some_and(|image| {
+        [image.width, image.height]
+            .iter()
+            .any(|length| matches!(length, Length::Px(size) if *size < 18.0 * image.zoom))
+    });
+    style.display = Display::Block;
+    let declarations: &[(&str, &str)] = match part {
+        PseudoElement::AltText if sized.is_some() && !small => &OUTLINE,
+        PseudoElement::AltText => &[],
+        _ if small => &[("display", "none")],
+        _ => &ICON,
+    };
+    for (property, value) in declarations {
+        apply_zoomed(style, property, value);
+    }
+    if part == PseudoElement::BrokenIcon {
+        style.float = if style.rtl { Float::Right } else { Float::Left };
     }
 }
 
