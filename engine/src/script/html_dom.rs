@@ -367,71 +367,6 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    fn attribute_node(&self, node: NodeId, name: &str) -> Value {
-        let value = self
-            .document
-            .borrow()
-            .attribute(node, name)
-            .map(str::to_string);
-        value.map_or(Value::Null, |value| {
-            self.attr_object(name, &value, self.node_value(node))
-        })
-    }
-
-    // the name an attribute method was given, which html elements hold in lowercase
-    fn attribute_name(&mut self, name: &str, arguments: &[Value]) -> Result<String, ScriptError> {
-        let index = usize::from(name.ends_with("NS"));
-        let asked = arguments.get(index).cloned().unwrap_or(Value::Undefined);
-        let mut asked = self.coerce_string(asked)?;
-        if index == 0 {
-            asked.make_ascii_lowercase();
-        }
-        Ok(asked)
-    }
-
-    fn set_or_remove_attribute_node(
-        &mut self,
-        handle: &ElementHandle,
-        attr: Value,
-        removes: bool,
-    ) -> Result<Value, ScriptError> {
-        if !matches!(attr, Value::Object(_))
-            || !matches!(self.get_property(&attr, "nodeType")?, Value::Number(2.0))
-        {
-            return Err(self.type_error("parameter 1 is not of type 'Attr'."));
-        }
-        let name = self.get_property(&attr, "name")?;
-        let name = self.coerce_string(name)?;
-        let owner = match self.get_property(&attr, "ownerElement")?.resolve() {
-            Value::Element(owner) => Some(owner.id),
-            _ => None,
-        };
-        let old = self.attribute_node(handle.id, &name);
-        if removes {
-            if owner != Some(handle.id) || matches!(old, Value::Null) {
-                return Err(self.throw_value(dom_exception(
-                    "NotFoundError",
-                    "The node provided is owned by another element.",
-                )));
-            }
-            self.remove_element_attribute(handle, &name);
-            self.set_property(&attr, "ownerElement", Value::Null, true)?;
-            return Ok(attr);
-        }
-        if owner.is_some_and(|owner| owner != handle.id) {
-            return Err(self.throw_value(dom_exception(
-                "InUseAttributeError",
-                "The node provided is an attribute node that is already an attribute of another Element; attribute nodes must be explicitly cloned.",
-            )));
-        }
-        let value = self.get_property(&attr, "value")?;
-        let value = self.coerce_string(value)?;
-        self.set_element_attribute(handle, &name, value);
-        let owner = self.node_value(handle.id);
-        self.set_property(&attr, "ownerElement", owner, true)?;
-        Ok(old)
-    }
-
     // the members whose kind reads and writes an attribute by a rule of its own
     pub(super) fn reflected_member(
         &mut self,
@@ -736,23 +671,8 @@ impl ScriptRuntime {
                 self.insert_node(node, moved, before)?;
                 Value::Undefined
             }
-            "createAttribute" | "createAttributeNS" => {
-                let asked = self.attribute_name(name, arguments)?;
-                if !valid_element_local_name(&asked) {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidCharacterError",
-                        &format!(
-                            "The localName provided ('{asked}') contains an invalid character."
-                        ),
-                    )));
-                }
-                self.attr_object(&asked, "", Value::Null)
-            }
-            "getAttributeNode" | "getAttributeNodeNS" => {
-                let asked = self.attribute_name(name, arguments)?;
-                self.attribute_node(node, &asked)
-            }
-            _ => self.set_or_remove_attribute_node(handle, first, name == "removeAttributeNode")?,
+            "createAttribute" | "createAttributeNS" => self.create_attribute(name, arguments)?,
+            _ => self.attribute_node_member(handle, name, arguments)?,
         })
     }
 

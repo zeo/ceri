@@ -1577,7 +1577,8 @@ impl ScriptRuntime {
                     } else if let ObjectClass::Svg(_)
                     | ObjectClass::Transfer(_)
                     | ObjectClass::CssRule(_)
-                    | ObjectClass::MediaList(_) = &borrowed.class
+                    | ObjectClass::MediaList(_)
+                    | ObjectClass::NamedNodeMap(_) = &borrowed.class
                     {
                         let indexed = match &borrowed.class {
                             ObjectClass::Svg(list) => self.svg_index(list, key),
@@ -1585,6 +1586,7 @@ impl ScriptRuntime {
                             ObjectClass::CssRule(_) | ObjectClass::MediaList(_) => {
                                 self.css_index(&current, key)
                             }
+                            ObjectClass::NamedNodeMap(_) => self.map_attribute(&current, key),
                             _ => None,
                         };
                         if let Some(value) = indexed {
@@ -2161,7 +2163,9 @@ impl ScriptRuntime {
                             Slot::Data(_) => Found::Writable,
                         },
                         None => {
-                            if exotic_own(&borrowed, key).is_some() {
+                            if exotic_own(&borrowed, key).is_some()
+                                || self.map_attribute(&current, key).is_some()
+                            {
                                 Found::ReadOnly
                             } else {
                                 Found::Next(borrowed.prototype_or(&self.intrinsics))
@@ -2810,7 +2814,10 @@ impl ScriptRuntime {
                         self.ensure_deferred_evaluated(&module_key)?;
                         return Ok(object.borrow().contains_key(key));
                     }
-                    if borrowed.contains_key(key) || exotic_own(&borrowed, key).is_some() {
+                    if borrowed.contains_key(key)
+                        || exotic_own(&borrowed, key).is_some()
+                        || self.map_attribute(&object, key).is_some()
+                    {
                         return Ok(true);
                     }
                     current = borrowed.prototype_or(&self.intrinsics);
@@ -3143,7 +3150,7 @@ impl ScriptRuntime {
                 let keys: Vec<String> = {
                     let borrowed = object.borrow();
                     let mut keys = Vec::new();
-                    keys.extend((0..exotic_length(&borrowed)).map(|index| index.to_string()));
+                    keys.extend((0..self.index_count(&borrowed)).map(|index| index.to_string()));
                     borrowed.collect_enumerable_keys(include_symbols, &mut keys);
                     keys
                 };
@@ -3389,7 +3396,7 @@ impl ScriptRuntime {
                     );
                     let borrowed = object.borrow();
                     let mut keys = Vec::new();
-                    keys.extend((0..exotic_length(&borrowed)).map(|index| index.to_string()));
+                    keys.extend((0..self.index_count(&borrowed)).map(|index| index.to_string()));
                     borrowed.collect_enumerable_keys(false, &mut keys);
                     drop(borrowed);
                     if is_deferred {
@@ -3417,7 +3424,7 @@ impl ScriptRuntime {
                         current = borrowed.prototype_or(&self.intrinsics);
                         continue;
                     }
-                    for index in 0..exotic_length(&borrowed) {
+                    for index in 0..self.index_count(&borrowed) {
                         let key = index.to_string();
                         if seen.insert(key.clone()) {
                             keys.push(key);
@@ -3449,7 +3456,7 @@ impl ScriptRuntime {
                         current = borrowed.prototype_or(&self.intrinsics);
                         continue;
                     }
-                    for index in 0..exotic_length(&borrowed) {
+                    for index in 0..self.index_count(&borrowed) {
                         let key = index.to_string();
                         if seen.insert(key.clone()) {
                             keys.push(key);
@@ -3481,7 +3488,7 @@ impl ScriptRuntime {
                         current = borrowed.prototype_or(&self.intrinsics);
                         continue;
                     }
-                    for index in 0..exotic_length(&borrowed) {
+                    for index in 0..self.index_count(&borrowed) {
                         let key = index.to_string();
                         if seen.insert(key.clone()) {
                             keys.push(key);

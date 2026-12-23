@@ -1164,6 +1164,10 @@ impl ScriptRuntime {
         if !super::heap::take_swept(self.heap_id) {
             return;
         }
+        self.attribute_objects.borrow_mut().retain(|_, objects| {
+            objects.retain(super::object::ObjectWeak::is_alive);
+            !objects.is_empty()
+        });
         let before = self.event_targets.len();
         self.event_targets.retain(|_, object| object.is_alive());
         if self.event_targets.len() == before {

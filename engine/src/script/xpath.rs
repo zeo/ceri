@@ -1683,32 +1683,6 @@ impl ScriptRuntime {
         }
     }
 
-    // an attribute as the attributes list hands it out
-    fn attribute_value(&self, element: NodeId, index: usize) -> Value {
-        let attribute = self.document.borrow().element(element).and_then(|found| {
-            found
-                .attrs
-                .iter()
-                .nth(index)
-                .map(|(name, value)| (name.clone(), value.clone()))
-        });
-        let Some((name, value)) = attribute else {
-            return Value::Null;
-        };
-        let attribute = self.object_from_entries(vec![
-            ("name".to_string(), Value::String(name.clone().into())),
-            ("localName".to_string(), Value::String(name.clone().into())),
-            ("nodeName".to_string(), Value::String(name.into())),
-            ("value".to_string(), Value::String(value.clone().into())),
-            ("nodeValue".to_string(), Value::String(value.into())),
-            ("nodeType".to_string(), Value::Number(2.0)),
-            ("namespaceURI".to_string(), Value::Null),
-            ("specified".to_string(), Value::Bool(true)),
-            ("ownerElement".to_string(), self.node_value(element)),
-        ]);
-        self.host_object(attribute, "Attr")
-    }
-
     fn run_xpath(
         &mut self,
         expression: &Compiled,
@@ -1779,7 +1753,7 @@ impl ScriptRuntime {
                         .map(|node| match node {
                             XNode::Node(node) => self.node_value(node),
                             XNode::Attribute(element, index) => {
-                                self.attribute_value(element, index)
+                                self.attribute_at(element, index).unwrap_or(Value::Null)
                             }
                         })
                         .collect(),

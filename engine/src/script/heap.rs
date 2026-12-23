@@ -2333,6 +2333,8 @@ impl Tracer {
             ObjectClass::CssRule(rule) => rule.trace(self),
             ObjectClass::RuleList(array) => self.mark_array(array.clone()),
             ObjectClass::MediaList(owner) => self.mark_object(owner.clone()),
+            ObjectClass::Attr(record) => record.trace(self),
+            ObjectClass::NamedNodeMap(owner) => self.trace_element(owner),
             ObjectClass::DisposableStack(stack) => stack.trace(self),
             ObjectClass::Stream(stream) => stream.trace(self),
             ObjectClass::IteratorHelper(helper) => {

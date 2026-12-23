@@ -191,6 +191,7 @@ pub(super) enum Native {
     Walk(super::traversal::WalkMember),
     Helper(super::iterator_helpers::HelperMember),
     Markup(super::markup::MarkupMember),
+    Attribute(super::attributes::AttributeMember),
     Path(super::path2d::PathMember),
     Matrix(super::matrices::MatrixMember),
     Svg(super::svg_dom::SvgMember),
@@ -512,9 +513,7 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
             "valueMissing",
         ],
     ),
-    ("Attr", &["name", "value", "ownerElement"]),
     ("NodeList", &["length"]),
-    ("NamedNodeMap", &["length"]),
     ("DOMTokenList", &["length", "value"]),
     ("DOMException", &["code", "name", "message"]),
     ("History", &["length", "scrollRestoration", "state"]),
@@ -3165,27 +3164,7 @@ fn init_intl_and_hosts(
         Native::CaretRect,
         0,
     );
-    if let Some(named_node_map) = hosts.get("NamedNodeMap") {
-        build.method(named_node_map, "@@iterator", Native::ArrayValues, 0);
-        build.method(
-            named_node_map,
-            "getNamedItem",
-            Native::Markup(super::markup::MarkupMember::NamedNodeMapGetNamedItem),
-            1,
-        );
-        build.method(
-            named_node_map,
-            "getNamedItemNS",
-            Native::Markup(super::markup::MarkupMember::NamedNodeMapGetNamedItemNs),
-            2,
-        );
-        build.method(
-            named_node_map,
-            "item",
-            Native::Markup(super::markup::MarkupMember::NamedNodeMapItem),
-            1,
-        );
-    }
+    super::attributes::define_members(build, &hosts["Attr"], &hosts["NamedNodeMap"]);
     for name in [
         "offsetLeft",
         "offsetTop",
@@ -4138,6 +4117,13 @@ impl ScriptRuntime {
                                 writable: false,
                                 ..Property::data(value)
                             }),
+                        ObjectClass::NamedNodeMap(_) => {
+                            self.map_attribute(object, key).map(|attr| Property {
+                                writable: false,
+                                enumerable: super::object::array_index(key).is_some(),
+                                ..Property::data(attr)
+                            })
+                        }
                         _ => None,
                     },
                 }
@@ -4397,6 +4383,19 @@ impl ScriptRuntime {
                 {
                     let count = super::operations::exotic_length(&borrowed);
                     keys.splice(0..0, (0..count).map(|index| index.to_string()));
+                }
+                if let ObjectClass::NamedNodeMap(owner) = &borrowed.class
+                    && !symbols
+                {
+                    let names = self.attribute_names(owner.id);
+                    let indices = (0..names.len()).map(|index| index.to_string());
+                    let mut listed: Vec<String> = indices.collect();
+                    for name in names.into_iter().chain(keys) {
+                        if !listed.contains(&name) {
+                            listed.push(name);
+                        }
+                    }
+                    keys = listed;
                 }
                 keys
             }
@@ -5181,6 +5180,7 @@ impl ScriptRuntime {
             Native::Range(member) => self.call_range_member(*member, this, arguments),
             Native::FileSystem(member) => self.call_file_system(member.clone(), this, arguments),
             Native::Transfer(member) => self.call_transfer(*member, this, arguments),
+            Native::Attribute(member) => self.call_attribute(*member, &this, &arguments),
             Native::Highlight(member) => self.call_highlight(*member, this, arguments),
             Native::Observer(method) => self.call_observer_method(*method, this, arguments),
             Native::Xhr(member) => self.call_xhr(*member, this, arguments),

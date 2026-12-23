@@ -2948,6 +2948,9 @@ impl ScriptRuntime {
                 Access::Call,
             ) => Ok(self.create_dom_node_fast(member, arguments)),
             (Value::Document, "importNode", Access::Call) => {
+                if let Some(copy) = arguments.first().and_then(|attr| self.clone_attr(attr)) {
+                    return Ok(Some(copy));
+                }
                 let node = match arguments.first().map(Value::resolve) {
                     Some(Value::Element(handle)) => handle.id,
                     Some(Value::Document) => {
@@ -3061,6 +3064,11 @@ impl ScriptRuntime {
             return Ok(result);
         }
         if let Some(result) = self.call_event_target(member, &this, &arguments)? {
+            return Ok(result);
+        }
+        if let Some(result) =
+            self.call_attr_node(member.name(), member.access, &this, &arguments)?
+        {
             return Ok(result);
         }
         if let Value::AbortSignal(signal) = this.resolve() {
@@ -3543,22 +3551,7 @@ impl ScriptRuntime {
                 self.set_outer_text(node, &text)?;
                 Value::Undefined
             }
-            ("attributes", Access::Get) => {
-                let attributes = self
-                    .document
-                    .borrow()
-                    .element(node)
-                    .map(|element| element.attrs.clone())
-                    .unwrap_or_default();
-                let owner = self.node_value(node);
-                self.named_node_map_object(
-                    attributes
-                        .into_iter()
-                        .map(|(name, value)| (name.to_string(), value.to_string()))
-                        .collect(),
-                    owner,
-                )
-            }
+            ("attributes", Access::Get) => self.attributes_object(handle),
             ("content", Access::Get) => {
                 let content = self.document.borrow_mut().ensure_template_content(node);
                 self.optional_node(content)
@@ -3963,6 +3956,10 @@ impl ScriptRuntime {
                 self.node_value(root)
             }
             ("compareDocumentPosition", Access::Call) => {
+                if matches!(first, Value::Object(_)) {
+                    let this = self.node_value(node);
+                    return self.compare_attributes(&this, first).map(Some);
+                }
                 let Some(other) = self.node_object_id(first) else {
                     return Err(self.type_error(
                         "Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.",
@@ -4116,17 +4113,7 @@ impl ScriptRuntime {
                 }
             }
             ("getAttributeNS" | "hasAttributeNS" | "removeAttributeNS", Access::Call) => {
-                let local = self.coerce_string(second.clone())?;
-                let found = self.document.borrow().element(node).and_then(|element| {
-                    element
-                        .attrs
-                        .keys()
-                        .find(|name| {
-                            **name == local
-                                || name.rsplit_once(':').is_some_and(|(_, tail)| tail == local)
-                        })
-                        .cloned()
-                });
+                let found = self.find_attribute_ns(node, arguments)?;
                 match member.name() {
                     "getAttributeNS" => found
                         .and_then(|name| {
@@ -4809,7 +4796,7 @@ impl ScriptRuntime {
     }
 
     // the node behind a value, for methods that compare or take nodes
-    fn node_object_id(&self, value: &Value) -> Option<NodeId> {
+    pub(super) fn node_object_id(&self, value: &Value) -> Option<NodeId> {
         match value.resolve() {
             Value::Element(handle) => Some(handle.id),
             Value::Document => Some(self.document_node()),
@@ -4914,7 +4901,7 @@ fn equal_nodes(document: &Document, left: NodeId, right: NodeId) -> bool {
 }
 
 // compareDocumentPosition's bit mask
-fn document_position(document: &Document, node: NodeId, other: NodeId) -> u16 {
+pub(super) fn document_position(document: &Document, node: NodeId, other: NodeId) -> u16 {
     const DISCONNECTED: u16 = 1;
     const PRECEDING: u16 = 2;
     const FOLLOWING: u16 = 4;

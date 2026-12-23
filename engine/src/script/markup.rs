@@ -16,9 +16,6 @@ pub(super) enum MarkupMember {
     CreateDocument,
     CreateDocumentType,
     HasFeature,
-    NamedNodeMapGetNamedItem,
-    NamedNodeMapGetNamedItemNs,
-    NamedNodeMapItem,
 }
 
 pub(super) fn create(
@@ -222,40 +219,6 @@ impl ScriptRuntime {
                 Ok(self.host_object(doctype, "DocumentType"))
             }
             MarkupMember::HasFeature => Ok(Value::Bool(true)),
-            MarkupMember::NamedNodeMapGetNamedItem | MarkupMember::NamedNodeMapGetNamedItemNs => {
-                let target = if matches!(member, MarkupMember::NamedNodeMapGetNamedItemNs) {
-                    self.coerce_string(arguments.get(1).cloned().unwrap_or(Value::Undefined))?
-                } else {
-                    self.coerce_string(first)?
-                };
-                let len = self
-                    .get_property(&this, "length")?
-                    .number()
-                    .unwrap_or(0.0)
-                    .max(0.0) as usize;
-                for index in 0..len {
-                    let item = self.get_property(&this, &index.to_string())?;
-                    if let Value::String(attr_name) = self.get_property(&item, "name")?
-                        && attr_name.as_ref() == target
-                    {
-                        return Ok(item);
-                    }
-                }
-                Ok(Value::Null)
-            }
-            MarkupMember::NamedNodeMapItem => {
-                let len = self
-                    .get_property(&this, "length")?
-                    .number()
-                    .unwrap_or(0.0)
-                    .max(0.0) as usize;
-                let index = self.coerce_number(first)?;
-                if index.is_finite() && index >= 0.0 && (index as usize) < len {
-                    self.get_property(&this, &(index as usize).to_string())
-                } else {
-                    Ok(Value::Null)
-                }
-            }
         }
     }
 
@@ -319,54 +282,6 @@ impl ScriptRuntime {
             "open" => self.node_value(root),
             _ => Value::Undefined,
         })
-    }
-
-    pub(super) fn attr_object(&self, name: &str, value: &str, owner: Value) -> Value {
-        let attr = self.object_from_entries(vec![
-            ("name".to_string(), Value::String(name.into())),
-            ("nodeName".to_string(), Value::String(name.into())),
-            ("localName".to_string(), Value::String(name.into())),
-            ("value".to_string(), Value::String(value.into())),
-            ("nodeValue".to_string(), Value::String(value.into())),
-            ("textContent".to_string(), Value::String(value.into())),
-            ("nodeType".to_string(), Value::Number(2.0)),
-            ("namespaceURI".to_string(), Value::Null),
-            ("prefix".to_string(), Value::Null),
-            ("specified".to_string(), Value::Bool(true)),
-            ("ownerElement".to_string(), owner),
-        ]);
-        self.host_object(attr, "Attr")
-    }
-
-    pub(super) fn named_node_map_object(
-        &self,
-        attrs: Vec<(String, String)>,
-        owner: Value,
-    ) -> Value {
-        let len = attrs.len();
-        let mut map = JsObject::with_prototype(
-            Some(self.intrinsics.hosts["NamedNodeMap"].clone()),
-            ObjectClass::Ordinary,
-        );
-        for (index, (name, value)) in attrs.into_iter().enumerate() {
-            let attr = self.attr_object(&name, &value, owner.clone());
-            map.define(index.to_string(), Property::data(attr.clone()));
-            if !matches!(
-                name.as_str(),
-                "length" | "item" | "getNamedItem" | "getNamedItemNS" | "@@iterator"
-            ) && name.parse::<usize>().is_err()
-            {
-                map.define(name, Property::hidden(attr));
-            }
-        }
-        map.define(
-            "length".to_string(),
-            Property {
-                writable: false,
-                ..Property::hidden(Value::Number(len as f64))
-            },
-        );
-        Value::Object(new_object(map))
     }
 
     pub(super) fn dom_implementation_object(&self) -> Value {

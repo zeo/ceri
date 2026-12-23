@@ -4,6 +4,7 @@ mod activation;
 mod animations;
 mod arrays;
 mod ast;
+mod attributes;
 #[cfg(feature = "media")]
 mod audio;
 #[cfg(not(feature = "media"))]
@@ -1716,6 +1717,8 @@ pub struct ScriptRuntime {
     // PerformanceObservers that observe, kept alive while they do
     perf_observers: Vec<(ObjectHandle, Rc<perf_observers::PerfObserver>)>,
     event_targets: HashMap<u32, object::ObjectWeak>,
+    // the live attribute maps and attributes script holds of each element
+    attribute_objects: RefCell<HashMap<NodeId, Vec<object::ObjectWeak>>>,
     next_event_target: u32,
     // event target objects with listeners stay alive for as long as the listeners do
     held_targets: HashMap<u32, ObjectHandle>,
@@ -3019,6 +3022,7 @@ impl ScriptRuntime {
             performance_entries: Vec::new(),
             perf_observers: Vec::new(),
             event_targets: HashMap::default(),
+            attribute_objects: RefCell::default(),
             next_event_target: 0,
             held_targets: HashMap::default(),
             observers: HashMap::default(),
@@ -3222,6 +3226,9 @@ impl ScriptRuntime {
         self.performance = self.performance_object();
         // made now, as making it is what gives its prototype its methods
         self.dom_implementation_object();
+        self.intrinsics.hosts["Attr"]
+            .borrow_mut()
+            .set_prototype(Some(self.intrinsics.dom.prototype("Node")));
         let prototype = self.intrinsics.hosts["VisualViewport"].clone();
         prototype
             .borrow_mut()
@@ -3496,6 +3503,9 @@ impl ScriptRuntime {
         self.internals.retain(|node, _| !gone(*node));
         self.form_reported.retain(|node, _| !gone(*node));
         self.nonces.retain(|node, _| !gone(*node));
+        self.attribute_objects
+            .get_mut()
+            .retain(|node, _| !gone(*node));
         self.control_values.retain(|node, _| !gone(*node));
         let checked_before = self.control_checked.len();
         self.control_checked.retain(|node, _| !gone(*node));
@@ -3591,6 +3601,14 @@ impl ScriptRuntime {
         index: usize,
         method: &str,
     ) -> Result<NodeId, ScriptError> {
+        if matches!(method, "appendChild" | "insertBefore" | "replaceChild")
+            && let Some(name) = arguments.get(index).and_then(Self::attr_name)
+        {
+            return Err(self.throw_value(dom_exception(
+                "HierarchyRequestError",
+                &format!("Failed to execute '{method}' on 'Node': Nodes of type '{name}' may not be inserted inside other nodes."),
+            )));
+        }
         match arguments.get(index).map(Value::resolve) {
             Some(Value::Element(handle)) => Ok(handle.id),
             Some(Value::Document) => Ok(self.document.borrow().root()),
@@ -8488,6 +8506,7 @@ impl ScriptRuntime {
                 .borrow_mut()
                 .set_attribute(node, "selected", String::new());
         } else {
+            self.release_attribute(node, "selected");
             self.document
                 .borrow_mut()
                 .remove_attribute(node, "selected");
@@ -8524,6 +8543,7 @@ impl ScriptRuntime {
                 .borrow_mut()
                 .set_attribute(node, "multiple", String::new());
         } else {
+            self.release_attribute(node, "multiple");
             self.document
                 .borrow_mut()
                 .remove_attribute(node, "multiple");
@@ -8779,6 +8799,7 @@ impl ScriptRuntime {
                 .borrow_mut()
                 .set_attribute(node, "checked", String::new());
         } else {
+            self.release_attribute(node, "checked");
             self.document.borrow_mut().remove_attribute(node, "checked");
         }
         if !self.dirty_checked_controls.contains(&node) {
@@ -9693,6 +9714,9 @@ impl ScriptRuntime {
 
     // a reflected boolean attribute, where clearing one that is absent still succeeds
     fn set_boolean_attribute(&mut self, handle: &ElementHandle, name: &str, on: bool) -> bool {
+        if !on {
+            self.release_attribute(handle.id, name);
+        }
         let mut document = self.document.borrow_mut();
         if on {
             document.set_attribute(handle.id, name, String::new())
@@ -9705,6 +9729,7 @@ impl ScriptRuntime {
     fn remove_element_attribute(&mut self, handle: &ElementHandle, name: &str) -> bool {
         let node = handle.id;
         let retyped = self.value_before_retyping(node, name);
+        self.release_attribute(node, name);
         let changed = self.document.borrow_mut().remove_attribute(node, name);
         if let Some((mode, value)) = retyped {
             self.input_type_changed(handle, mode, value);
@@ -18904,6 +18929,7 @@ impl ScriptRuntime {
             performance_entries: _,
             perf_observers: _,
             event_targets: _,
+            attribute_objects: _,
             next_event_target: _,
             held_targets: _,
             observers: _,
