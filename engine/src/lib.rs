@@ -351,6 +351,14 @@ mod properties;
 mod range;
 #[cfg(test)]
 mod replay;
+// the jit, which is x86-64 only, is all that uses some of these
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    )),
+    allow(dead_code)
+)]
 mod script;
 mod segment;
 mod selection;

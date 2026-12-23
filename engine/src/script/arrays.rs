@@ -1309,6 +1309,13 @@ impl ScriptRuntime {
                 } else {
                     Vec::new()
                 };
+                #[cfg_attr(
+                    not(all(
+                        target_arch = "x86_64",
+                        any(target_os = "windows", target_os = "linux")
+                    )),
+                    allow(unused_variables)
+                )]
                 let Value::Array(array_handle) = &this else {
                     unreachable!("checked above")
                 };

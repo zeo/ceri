@@ -57,4 +57,4 @@ Top-level navigation stays on the app origin and Ceri's own recovery documents. 
 
 The source layout covers Windows, macOS, and Linux on x64 and ARM64. The engine has no per-target archive, and its bundle is the executable plus packaged assets.
 
-Windows x64 is the locally validated path for this repository, and CI builds and tests macOS ARM64. Clipboard, file input and time zone adapters are implemented for both. macOS on x64 has not been run. A macOS release still needs a Developer ID signature and notarization, and Linux still needs signing and installed-runtime smoke gates.
+Windows x64 is the locally validated path for this repository, and CI builds and tests macOS ARM64. The JIT compiles for x64 Windows and Linux only, so scripts on macOS run in the interpreter. Clipboard, file input and time zone adapters are implemented for both. macOS on x64 has not been run. A macOS release still needs a Developer ID signature and notarization, and Linux still needs signing and installed-runtime smoke gates.
