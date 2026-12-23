@@ -158,7 +158,7 @@ pub(super) fn rule_prelude(text: &str) -> String {
 }
 
 // a list of media queries as browsers write it, with one space after each comma and colon
-pub(super) fn media_text(source: &str) -> String {
+pub(in crate::script) fn media_text(source: &str) -> String {
     let mut text = String::with_capacity(source.len());
     for word in source.split_whitespace() {
         if !text.is_empty() && !text.ends_with('(') && !word.starts_with([',', ':', ')']) {

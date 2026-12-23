@@ -154,6 +154,8 @@ impl Browser {
         };
         state.viewport_width = viewport.width;
         state.viewport_height = viewport.height;
+        state.screen = page.runtime.screen_size();
+        state.resolution = self.effective_dpr(self.viewport.device_pixel_ratio);
         state.color_scheme = self.preferences.color_scheme;
         state.reduced_motion = self.preferences.reduced_motion;
         state.forced_colors = self.preferences.forced_colors;

@@ -4257,6 +4257,7 @@ impl ScriptRuntime {
                 prototype
             }
         };
+        let query = super::cssom::rules::media_text(&query);
         let matches = self.media_matches(&query, frame);
         let object = self.new_event_target(prototype);
         {
@@ -4287,6 +4288,8 @@ impl ScriptRuntime {
         let state = StyleState {
             viewport_width: viewport.width,
             viewport_height: viewport.height,
+            screen: self.current_display().size,
+            resolution: self.viewport.device_pixel_ratio,
             color_scheme: extras.color_scheme,
             reduced_motion: extras.reduced_motion,
             forced_colors: extras.forced_colors,

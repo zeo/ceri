@@ -10,18 +10,31 @@ enum Condition<T> {
     Not(Box<Condition<T>>),
     And(Vec<Condition<T>>),
     Or(Vec<Condition<T>>),
-    // a test this engine does not know, which is false
+    // a test this engine does not know, whose negation is not known either
     Unknown,
 }
 
 impl<T> Condition<T> {
-    fn evaluate(&self, test: &dyn Fn(&T) -> bool) -> bool {
+    // none when the answer hangs on a test this engine does not know
+    fn evaluate(&self, test: &dyn Fn(&T) -> bool) -> Option<bool> {
+        // one deciding part settles the whole, whatever the unknown ones are
+        let settle = |parts: &[Self], deciding: bool| {
+            let mut answer = Some(!deciding);
+            for part in parts {
+                match part.evaluate(test) {
+                    Some(result) if result == deciding => return Some(deciding),
+                    Some(_) => {}
+                    None => answer = None,
+                }
+            }
+            answer
+        };
         match self {
-            Self::Leaf(leaf) => test(leaf),
-            Self::Not(inner) => !inner.evaluate(test),
-            Self::And(parts) => parts.iter().all(|part| part.evaluate(test)),
-            Self::Or(parts) => parts.iter().any(|part| part.evaluate(test)),
-            Self::Unknown => false,
+            Self::Leaf(leaf) => Some(test(leaf)),
+            Self::Not(inner) => inner.evaluate(test).map(|result| !result),
+            Self::And(parts) => settle(parts, false),
+            Self::Or(parts) => settle(parts, true),
+            Self::Unknown => None,
         }
     }
 }
@@ -185,13 +198,16 @@ enum Feature {
     Width(Range),
     Height(Range),
     AspectRatio(Range),
+    DeviceWidth(Range),
+    DeviceHeight(Range),
+    DeviceAspectRatio(Range),
+    // in device pixels per css pixel
+    Resolution(Range),
     Portrait(bool),
     ColorScheme(ColorScheme),
     ReducedMotion(bool),
     ForcedColors(bool),
     Contrast(Contrast),
-    Hover(bool),
-    FinePointer(bool),
     Always(bool),
 }
 
@@ -240,7 +256,7 @@ fn parse_ratio(value: &str) -> Option<f32> {
         ),
         None => (value.trim().parse::<f32>().ok()?, 1.0),
     };
-    (height > 0.0).then_some(width / height)
+    (width >= 0.0 && height >= 0.0).then_some(width / height)
 }
 
 // a size feature by name, from min-, max- or plain forms and from range comparisons
@@ -249,8 +265,32 @@ fn size_feature(name: &str, range: Range) -> Option<Feature> {
         "width" | "inline-size" => Feature::Width(range),
         "height" | "block-size" => Feature::Height(range),
         "aspect-ratio" => Feature::AspectRatio(range),
+        "device-width" => Feature::DeviceWidth(range),
+        "device-height" => Feature::DeviceHeight(range),
+        "device-aspect-ratio" => Feature::DeviceAspectRatio(range),
+        "resolution" | "-webkit-device-pixel-ratio" => Feature::Resolution(range),
+        // eight bits a channel, with no palette
+        "color" => Feature::Always(range.contains(8.0)),
+        "color-index" | "monochrome" => Feature::Always(range.contains(0.0)),
         _ => return None,
     })
+}
+
+// the value a size feature is compared with, in the unit the feature is measured in
+fn parse_bound(name: &str, value: &str) -> Option<f32> {
+    let value = value.trim();
+    match name {
+        "aspect-ratio" | "device-aspect-ratio" => parse_ratio(value),
+        "resolution" => crate::css::parse_resolution(
+            value
+                .strip_prefix("calc(")
+                .and_then(|inner| inner.strip_suffix(')'))
+                .map_or(value, str::trim),
+        ),
+        "-webkit-device-pixel-ratio" => value.parse().ok(),
+        "color" | "color-index" | "monochrome" => value.parse::<u32>().ok().map(|n| n as f32),
+        _ => parse_dimension(value),
+    }
 }
 
 fn parse_feature(text: &str) -> Option<Feature> {
@@ -259,53 +299,65 @@ fn parse_feature(text: &str) -> Option<Feature> {
         return parse_range_feature(&text);
     }
     let Some((name, value)) = text.split_once(':') else {
-        return Some(match text.as_str() {
-            "hover" | "any-hover" | "pointer" | "any-pointer" | "color" | "grid" => {
-                Feature::Always(text != "grid")
-            }
-            "monochrome" | "inverted-colors" => Feature::Always(false),
-            _ => return None,
+        let above_zero = Range {
+            min: Some((0.0, false)),
+            max: None,
+        };
+        return size_feature(&text, above_zero).or_else(|| {
+            Some(match text.as_str() {
+                "hover"
+                | "any-hover"
+                | "pointer"
+                | "any-pointer"
+                | "orientation"
+                | "update"
+                | "overflow-block"
+                | "overflow-inline"
+                | "color-gamut"
+                | "dynamic-range"
+                | "prefers-color-scheme"
+                | "scripting"
+                | "display-mode"
+                | "-webkit-transform-3d" => Feature::Always(true),
+                "grid" | "inverted-colors" | "prefers-reduced-transparency" => {
+                    Feature::Always(false)
+                }
+                "prefers-reduced-motion" => Feature::ReducedMotion(true),
+                "forced-colors" | "prefers-contrast" => Feature::ForcedColors(true),
+                _ => return None,
+            })
         });
     };
     let (name, value) = (name.trim(), value.trim());
-    let measured = |value: &str, name: &str| {
-        if name.ends_with("aspect-ratio") {
-            parse_ratio(value)
-        } else {
-            parse_dimension(value)
-        }
+    let unprefixed = name.strip_prefix("-webkit-").unwrap_or(name);
+    let (base, lower, upper) = if let Some(base) = unprefixed.strip_prefix("min-") {
+        (base, true, false)
+    } else if let Some(base) = unprefixed.strip_prefix("max-") {
+        (base, false, true)
+    } else {
+        (unprefixed, true, true)
     };
-    if let Some(base) = name.strip_prefix("min-") {
-        let bound = measured(value, base)?;
+    let base = match (unprefixed == name, base) {
+        (true, base) => base,
+        (false, "device-pixel-ratio") => "-webkit-device-pixel-ratio",
+        (false, _) => name,
+    };
+    if size_feature(base, Range::default()).is_some() {
+        let bound = Some((parse_bound(base, value)?, true));
         return size_feature(
             base,
             Range {
-                min: Some((bound, true)),
-                max: None,
+                min: bound.filter(|_| lower),
+                max: bound.filter(|_| upper),
             },
         );
     }
-    if let Some(base) = name.strip_prefix("max-") {
-        let bound = measured(value, base)?;
-        return size_feature(
-            base,
-            Range {
-                min: None,
-                max: Some((bound, true)),
-            },
-        );
-    }
+    let keyword = |known: &[&str], held: &str| {
+        known
+            .contains(&value)
+            .then_some(Feature::Always(value == held))
+    };
     Some(match name {
-        "width" | "height" | "inline-size" | "block-size" | "aspect-ratio" => {
-            let exact = measured(value, name)?;
-            size_feature(
-                name,
-                Range {
-                    min: Some((exact, true)),
-                    max: Some((exact, true)),
-                },
-            )?
-        }
         "orientation" => Feature::Portrait(match value {
             "portrait" => true,
             "landscape" => false,
@@ -321,8 +373,9 @@ fn parse_feature(text: &str) -> Option<Feature> {
             "no-preference" => false,
             _ => return None,
         }),
-        "hover" | "any-hover" => Feature::Hover(value == "hover"),
-        "pointer" | "any-pointer" => Feature::FinePointer(value == "fine"),
+        // a desktop window has a mouse
+        "hover" | "any-hover" => keyword(&["none", "hover"], "hover")?,
+        "pointer" | "any-pointer" => keyword(&["none", "coarse", "fine"], "fine")?,
         "forced-colors" => Feature::ForcedColors(match value {
             "active" => true,
             "none" => false,
@@ -335,9 +388,26 @@ fn parse_feature(text: &str) -> Option<Feature> {
             "custom" => Contrast::Custom,
             _ => return None,
         }),
-        "prefers-reduced-transparency" => Feature::Always(value == "no-preference"),
-        "display-mode" => Feature::Always(value == "standalone"),
-        "scripting" => Feature::Always(value == "enabled"),
+        "prefers-reduced-transparency" => keyword(&["no-preference", "reduce"], "no-preference")?,
+        "display-mode" => keyword(
+            &[
+                "browser",
+                "standalone",
+                "minimal-ui",
+                "fullscreen",
+                "window-controls-overlay",
+                "picture-in-picture",
+            ],
+            "standalone",
+        )?,
+        "scripting" => keyword(&["none", "initial-only", "enabled"], "enabled")?,
+        "update" => keyword(&["none", "slow", "fast"], "fast")?,
+        "overflow-block" => keyword(&["none", "scroll", "paged"], "scroll")?,
+        "overflow-inline" => keyword(&["none", "scroll"], "scroll")?,
+        "color-gamut" => keyword(&["srgb", "p3", "rec2020"], "srgb")?,
+        "dynamic-range" => keyword(&["standard", "high"], "standard")?,
+        "grid" => keyword(&["0", "1"], "0")?,
+        "-webkit-transform-3d" => keyword(&["0", "1"], "1")?,
         _ => return None,
     })
 }
@@ -379,7 +449,7 @@ fn parse_range_feature(text: &str) -> Option<Feature> {
     let is_name = |token: &str| {
         token
             .chars()
-            .next()
+            .find(|&character| character != '-')
             .is_some_and(|character| character.is_ascii_alphabetic())
     };
     match tokens.as_slice() {
@@ -391,7 +461,9 @@ fn parse_range_feature(text: &str) -> Option<Feature> {
             name = Some(*right);
             apply(flip(operator), parse_bound(right, left)?);
         }
-        [low, first, middle, second, high] if is_name(middle) => {
+        [low, first, middle, second, high]
+            if is_name(middle) && *first != "=" && first[..1] == second[..1] =>
+        {
             name = Some(*middle);
             apply(flip(first), parse_bound(middle, low)?);
             apply(second, parse_bound(middle, high)?);
@@ -409,14 +481,6 @@ fn flip(operator: &str) -> &str {
         ">" => "<",
         ">=" => "<=",
         other => other,
-    }
-}
-
-fn parse_bound(name: &str, value: &str) -> Option<f32> {
-    if name.ends_with("aspect-ratio") {
-        parse_ratio(value)
-    } else {
-        parse_dimension(value)
     }
 }
 
@@ -452,11 +516,11 @@ impl MediaQueryList {
     pub(crate) fn matches(&self, state: &StyleState) -> bool {
         let viewport = (state.viewport_width, state.viewport_height);
         self.0.iter().any(|query| {
-            let matched = query.screen
-                && query.condition.as_ref().is_none_or(|condition| {
-                    condition.evaluate(&|feature| media_feature(feature, viewport, state))
-                });
-            matched != query.negated
+            let condition = query.condition.as_ref().map_or(Some(true), |condition| {
+                condition.evaluate(&|feature| media_feature(feature, viewport, state))
+            });
+            let matched = if query.screen { condition } else { Some(false) };
+            matched.is_some_and(|matched| matched != query.negated)
         })
     }
 }
@@ -485,19 +549,31 @@ fn parse_media_query(text: &str) -> MediaQuery {
     let screen = matches!(first.as_str(), "all" | "screen");
     let condition =
         strip_keyword(rest, "and").map(|condition| parse_condition(condition, &parse_feature));
-    let malformed = !rest.is_empty() && condition.is_none();
+    let reserved = matches!(first.as_str(), "not" | "only" | "and" | "or" | "layer");
+    if reserved || (!rest.is_empty() && condition.is_none()) {
+        return MediaQuery {
+            negated: false,
+            screen: true,
+            condition: Some(Condition::Unknown),
+        };
+    }
     MediaQuery {
         negated,
-        screen: screen && !malformed,
+        screen,
         condition,
     }
 }
 
 fn media_feature(feature: &Feature, (width, height): (f32, f32), state: &StyleState) -> bool {
+    let screen = state.screen;
     match *feature {
         Feature::Width(range) => range.contains(width),
         Feature::Height(range) => range.contains(height),
         Feature::AspectRatio(range) => height > 0.0 && range.contains(width / height),
+        Feature::DeviceWidth(range) => range.contains(screen.0),
+        Feature::DeviceHeight(range) => range.contains(screen.1),
+        Feature::DeviceAspectRatio(range) => screen.1 > 0.0 && range.contains(screen.0 / screen.1),
+        Feature::Resolution(range) => range.contains(state.resolution),
         Feature::Portrait(portrait) => (height >= width) == portrait,
         Feature::ColorScheme(scheme) => scheme == state.color_scheme,
         Feature::ReducedMotion(reduced) => reduced == state.reduced_motion,
@@ -513,8 +589,6 @@ fn media_feature(feature: &Feature, (width, height): (f32, f32), state: &StyleSt
                     Some(_) => Contrast::Custom,
                 }
         }
-        // a desktop window has a mouse
-        Feature::Hover(hover) | Feature::FinePointer(hover) => hover,
         Feature::Always(result) => result,
     }
 }
@@ -572,7 +646,7 @@ impl ContainerQuery {
                 container.both_axes && (container.height >= container.width) == portrait
             }
             _ => false,
-        })
+        }) == Some(true)
     }
 }
 
@@ -585,13 +659,13 @@ pub(crate) fn supports(text: &str) -> bool {
         {
             return Some(crate::css::parses_complex_selector(selector));
         }
-        let (property, value) = leaf.split_once(':')?;
-        Some(crate::css::supports_declaration(
-            property.trim(),
-            value.trim(),
-        ))
+        // what is no declaration is not supported, so its negation holds
+        Some(leaf.split_once(':').is_some_and(|(property, value)| {
+            crate::css::supports_declaration(property.trim(), value.trim())
+        }))
     })
     .evaluate(&|supported| *supported)
+        == Some(true)
 }
 
 #[cfg(test)]
@@ -603,6 +677,8 @@ mod tests {
         let state = StyleState {
             viewport_width: 800.0,
             viewport_height: 600.0,
+            screen: (1920.0, 1080.0),
+            resolution: 1.5,
             ..StyleState::default()
         };
         let matches = |query: &str| MediaQueryList::parse(query).matches(&state);
@@ -616,6 +692,24 @@ mod tests {
         assert!(matches("(min-aspect-ratio: 4/3)"));
         assert!(!matches("(not (hover)) or (max-width: 10px)"));
         assert!(!matches("(unknown-feature: 1)"));
+        assert!(!matches("not (unknown-feature: 1)"));
+        assert!(!matches("not (hover: sideways)"));
+        assert!(matches("(unknown-feature: 1) or (width)"));
+        assert!(matches("not all and (monochrome)"));
+        assert!(!matches("not screen or (width)"));
+        assert!(matches(
+            "(max-device-width: 1920px) and (device-height: 1080px)"
+        ));
+        assert!(matches("(device-aspect-ratio: 16/9)"));
+        assert!(matches("(min-resolution: 144dpi) and (resolution < 2x)"));
+        assert!(!matches("(min-resolution: 1.5)"));
+        assert!(matches("(-webkit-min-device-pixel-ratio: 1.5)"));
+        assert!(!matches("(-webkit-max-device-pixel-ratio: 1)"));
+        assert!(matches(
+            "(min-color: 8) and (color-index: 0) and (update: fast)"
+        ));
+        assert!(!matches("(1px < width > 2px)"));
+        assert!(matches("(-webkit-device-pixel-ratio >= 1)"));
         assert!(matches("(width >= calc(40rem + 120px))"));
         assert!(!matches("(width < calc(50rem))"));
         assert!(matches("(min-width: min(50em, 2000px))"));
@@ -631,6 +725,7 @@ mod tests {
         assert!(supports("(display: flex) and (not (display: run-in))"));
         assert!(supports("(display: contents)"));
         assert!(!supports("(colour: red)"));
+        assert!(supports("not (nonsense)"));
         assert!(supports("selector(a > b) or (display: nonsense)"));
         assert!(
             supports("selector(&)") && supports("selector(.a &)") && supports("selector(& .b)")

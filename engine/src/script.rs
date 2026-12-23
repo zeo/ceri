@@ -5162,6 +5162,8 @@ impl ScriptRuntime {
             scroll_offsets,
             text_selections,
             script_animations,
+            screen: self.current_display().size,
+            resolution: self.viewport.device_pixel_ratio,
             ..self.selector_state(hovered_path)
         }
     }
@@ -5340,6 +5342,10 @@ impl ScriptRuntime {
             size: viewport,
             available: [0.0, 0.0, viewport.0, viewport.1],
         })
+    }
+
+    pub(crate) fn screen_size(&self) -> (f32, f32) {
+        self.current_display().size
     }
 
     fn screen(&self) -> Value {

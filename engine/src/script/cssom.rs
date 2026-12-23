@@ -10,7 +10,7 @@ use super::*;
 use rules::{Context, Parts, RuleKind, media_queries, rule_prelude, split_rules};
 use std::cell::{Cell, OnceCell};
 
-mod rules;
+pub(super) mod rules;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CssomMember {

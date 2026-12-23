@@ -12984,7 +12984,8 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
             .evaluate_script(
                 "const kept = screen;
                 screen.onchange = (event) => console.log('screen', event.target === kept, screen.width, screen.availHeight);
-                screen.orientation.addEventListener('change', () => console.log(screen.orientation.type));",
+                screen.orientation.addEventListener('change', () => console.log(screen.orientation.type));
+                matchMedia('(device-width: 1080px)').onchange = (event) => console.log('query', event.matches);",
             )
             .expect("listeners should be added");
         browser.set_display((1920.0, 1080.0), [0.0, 0.0, 1920.0, 1040.0]);
@@ -12995,6 +12996,7 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
             logs(&browser),
             [
                 "screen true 1920 1000",
+                "query true",
                 "screen true 1080 1880",
                 "portrait-primary"
             ]

@@ -4942,6 +4942,9 @@ pub(crate) struct StyleState {
     pub(crate) text_selections: Shared<BTreeMap<NodeId, (usize, usize, bool)>>,
     pub(crate) viewport_width: f32,
     pub(crate) viewport_height: f32,
+    // the size of the display, and the device pixels a css pixel covers
+    pub(crate) screen: (f32, f32),
+    pub(crate) resolution: f32,
     pub(crate) color_scheme: ColorScheme,
     // the user's palette while the system forces colours, as windows high contrast does
     pub(crate) forced_colors: Option<SystemColors>,
@@ -5030,6 +5033,8 @@ impl StyleState {
             && self.text_selections == other.text_selections
             && self.viewport_width == other.viewport_width
             && self.viewport_height == other.viewport_height
+            && self.screen == other.screen
+            && self.resolution == other.resolution
             && self.color_scheme == other.color_scheme
             && self.forced_colors == other.forced_colors
             && self.reduced_motion == other.reduced_motion
@@ -5066,6 +5071,8 @@ impl StyleState {
             && self.text_selections == other.text_selections
             && self.viewport_width == other.viewport_width
             && self.viewport_height == other.viewport_height
+            && self.screen == other.screen
+            && self.resolution == other.resolution
             && self.color_scheme == other.color_scheme
             && self.forced_colors == other.forced_colors
             && self.reduced_motion == other.reduced_motion
@@ -5105,6 +5112,8 @@ impl StyleState {
             && self.text_selections == other.text_selections
             && self.viewport_width == other.viewport_width
             && self.viewport_height == other.viewport_height
+            && self.screen == other.screen
+            && self.resolution == other.resolution
             && self.color_scheme == other.color_scheme
             && self.forced_colors == other.forced_colors
             && self.reduced_motion == other.reduced_motion
@@ -30245,7 +30254,7 @@ fn split_quote_aware(source: &str, on_comma: bool) -> Vec<&str> {
     parts
 }
 
-fn parse_image_set_resolution(token: &str) -> Option<f32> {
+pub(crate) fn parse_resolution(token: &str) -> Option<f32> {
     let lower = token.trim().to_ascii_lowercase();
     let (num_str, factor) = if let Some(n) = lower.strip_suffix("dppx") {
         (n, 1.0_f32)
@@ -30314,7 +30323,7 @@ fn parse_image_set(value: &str) -> Option<(Option<LayerImage>, f32)> {
                 }
                 supported = Some(ok);
             } else {
-                let r = parse_image_set_resolution(tok)?;
+                let r = parse_resolution(tok)?;
                 if res.is_some() {
                     return None;
                 }
