@@ -456,6 +456,7 @@ const NAVIGATOR_GETTERS: &[&str] = &[
     "serviceWorker",
     "storage",
     "userActivation",
+    "wakeLock",
 ];
 
 // properties pages reach through a descriptor of the prototype of the interface they are on

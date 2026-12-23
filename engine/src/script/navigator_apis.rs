@@ -5,6 +5,7 @@
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::operations::{is_callable, is_primitive, plain_object};
 use super::realm::{Builder, Native};
+use super::wake_lock::WakeLockMember;
 use super::*;
 
 // how long a press or key keeps the page transiently activated, as in Chromium
@@ -39,6 +40,7 @@ pub(super) enum NavFunction {
     RunTask(Rc<PostedTask>),
     // the yield promise settles in a task of its own
     Resume(PromiseHandle),
+    WakeLock(WakeLockMember),
     // the signal a posted task or lock request was given aborted
     Aborted(Rc<PostedTask>),
 }
@@ -100,6 +102,8 @@ pub(super) struct NavigatorInterfaces {
     permission_status: ObjectHandle,
     pub(super) media_devices: ObjectHandle,
     pub(super) service_workers: ObjectHandle,
+    pub(super) wake_lock: ObjectHandle,
+    pub(super) wake_lock_sentinel: ObjectHandle,
 }
 
 use std::cell::Cell;
@@ -200,7 +204,30 @@ pub(super) fn create(
         NavFunction::GetRegistrations,
         0,
     );
+    let wake_lock = plain(object_prototype, "WakeLock");
+    method(
+        &wake_lock,
+        "request",
+        NavFunction::WakeLock(WakeLockMember::Request),
+        0,
+    );
+    let wake_lock_sentinel = plain(event_target, "WakeLockSentinel");
+    for (name, member) in [
+        ("released", WakeLockMember::Released),
+        ("type", WakeLockMember::Type),
+    ] {
+        let get = native(NavFunction::WakeLock(member));
+        build.getter(&wake_lock_sentinel, name, get, None);
+    }
+    method(
+        &wake_lock_sentinel,
+        "release",
+        NavFunction::WakeLock(WakeLockMember::Release),
+        0,
+    );
     for (prototype, name) in [
+        (&wake_lock, "WakeLock"),
+        (&wake_lock_sentinel, "WakeLockSentinel"),
         (&media_devices, "MediaDevices"),
         (&service_workers, "ServiceWorkerContainer"),
         (&permission_status, "PermissionStatus"),
@@ -216,17 +243,24 @@ pub(super) fn create(
         permission_status,
         media_devices,
         service_workers,
+        wake_lock: super::wake_lock::instance(&wake_lock),
+        wake_lock_sentinel,
     }
 }
 
 // what a permission name answers in ceri: what it grants, and what it has no way to give
-fn permission_state(name: &str, notifications: &str) -> Option<&'static str> {
+fn permission_state(
+    name: &str,
+    notifications: &str,
+    wake_lock: &'static str,
+) -> Option<&'static str> {
     Some(match name {
         "notifications" | "push" => match notifications {
             "granted" => "granted",
             "denied" => "denied",
             _ => "prompt",
         },
+        "screen-wake-lock" => wake_lock,
         "clipboard-read" | "clipboard-write" | "persistent-storage" => "granted",
         "geolocation"
         | "camera"
@@ -234,7 +268,6 @@ fn permission_state(name: &str, notifications: &str) -> Option<&'static str> {
         | "midi"
         | "background-sync"
         | "background-fetch"
-        | "screen-wake-lock"
         | "local-fonts"
         | "window-management"
         | "accelerometer"
@@ -447,7 +480,7 @@ impl ScriptRuntime {
     pub(super) fn call_nav(
         &mut self,
         function: NavFunction,
-        _this: Value,
+        this: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
@@ -458,7 +491,9 @@ impl ScriptRuntime {
                 }
                 let name = self.get_property(&first, "name")?;
                 let name = self.coerce_string(name)?;
-                let Some(state) = permission_state(&name, self.notice_permission()) else {
+                let Some(state) =
+                    permission_state(&name, self.notice_permission(), self.wake_lock_permission())
+                else {
                     return Ok(Value::Promise(self.rejected_promise(format!("Failed to execute 'query' on 'Permissions': The provided value '{name}' is not a valid enum value of type PermissionName."))));
                 };
                 let prototype = self.intrinsics.navigator_apis.permission_status.clone();
@@ -714,6 +749,7 @@ impl ScriptRuntime {
                 self.schedule_native_task(native(NavFunction::Resume(promise.clone())));
                 Ok(Value::Promise(promise))
             }
+            NavFunction::WakeLock(member) => self.call_wake_lock(member, &this, &first),
             NavFunction::Resume(promise) => {
                 self.settle_promise(&promise, PromiseOutcome::Fulfilled(Value::Undefined));
                 Ok(Value::Undefined)

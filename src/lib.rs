@@ -9,6 +9,7 @@ pub mod assets;
 #[cfg(target_os = "linux")]
 pub mod atspi;
 pub mod autostart;
+mod awake;
 pub mod launch;
 pub mod nsaccessibility;
 

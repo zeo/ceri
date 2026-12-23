@@ -897,6 +897,7 @@ fn run_app(
                 browser
                     .with_script_dialogs(Rc::new(DesktopDialogs))
                     .with_link_opener(Rc::new(DesktopLinks))
+                    .with_screen_wake(Rc::new(crate::awake::DesktopScreen))
             })
         },
         lifecycle,

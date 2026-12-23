@@ -1006,6 +1006,11 @@ pub trait LinkOpener {
 
 // the modal alert, confirm and prompt a page asks for, titled with the page's title; without
 // one a page goes on as headless Chrome does, with no answer from anyone
+pub trait ScreenWake {
+    // the screen stays on until what this returns is dropped
+    fn keep_awake(&self) -> Result<Box<dyn std::any::Any>, String>;
+}
+
 pub trait ScriptDialogs {
     fn alert(&self, title: &str, message: &str);
 
@@ -1404,6 +1409,7 @@ pub struct Browser {
     file_picker: Option<Rc<dyn FilePicker>>,
     clipboard_provider: Option<Rc<dyn ClipboardProvider>>,
     script_dialogs: Option<Rc<dyn ScriptDialogs>>,
+    screen_wake: Option<Rc<dyn ScreenWake>>,
     link_opener: Option<Rc<dyn LinkOpener>>,
     audio_device: Option<Rc<dyn crate::AudioDevice>>,
     media_decoder: Option<Arc<dyn crate::MediaDecoder>>,
@@ -1701,6 +1707,7 @@ impl Browser {
         runtime.set_audio(self.audio_device.clone(), self.waker.clone());
         runtime.set_host_muted(self.muted);
         runtime.allow_pointer_lock(self.pointer_lock);
+        runtime.set_screen_wake(self.screen_wake.clone());
         runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
         runtime.set_media_encoder(self.media_encoder.clone());
         runtime.set_socket_waker(self.waker.clone());
@@ -1776,6 +1783,7 @@ impl Browser {
             file_picker: None,
             clipboard_provider: None,
             script_dialogs: None,
+            screen_wake: None,
             link_opener: None,
             audio_device: None,
             media_decoder: None,
@@ -1888,6 +1896,11 @@ impl Browser {
 
     pub fn with_link_opener(mut self, opener: Rc<dyn LinkOpener>) -> Self {
         self.link_opener = Some(opener);
+        self
+    }
+
+    pub fn with_screen_wake(mut self, screen: Rc<dyn ScreenWake>) -> Self {
+        self.screen_wake = Some(screen);
         self
     }
 

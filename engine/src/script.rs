@@ -133,6 +133,7 @@ mod urlpattern;
 mod urls;
 mod viewtransitions;
 mod vm;
+mod wake_lock;
 mod wasm_api;
 #[cfg(feature = "webcodecs")]
 mod webcodecs;
@@ -1865,6 +1866,7 @@ pub struct ScriptRuntime {
     // the element the page asked to show fullscreen, which the window follows
     fullscreen_element: Option<NodeId>,
     pointer_lock: pointer_lock::PointerLock,
+    wake_locks: wake_lock::WakeLocks,
     // document.fonts and the faces it holds
     font_set: RefCell<Option<object::ObjectHandle>>,
     font_set_faces: RefCell<Vec<object::ObjectHandle>>,
@@ -3128,6 +3130,7 @@ impl ScriptRuntime {
             activated_at: None,
             fullscreen_element: None,
             pointer_lock: pointer_lock::PointerLock::default(),
+            wake_locks: wake_lock::WakeLocks::default(),
             font_set: RefCell::new(None),
             font_set_faces: RefCell::new(Vec::new()),
             font_sheet_faces: RefCell::new(Vec::new()),
@@ -5716,6 +5719,7 @@ impl ScriptRuntime {
         if !visible {
             self.leave_fullscreen()?;
             self.leave_pointer_lock(false)?;
+            self.release_wake_locks()?;
         }
         self.fire(
             ListenerTarget::Node(self.document_node()),
@@ -6386,6 +6390,7 @@ impl ScriptRuntime {
             "serviceWorker" => Value::Object(self.service_workers.clone()?),
             #[cfg(feature = "webgpu")]
             "gpu" => Value::Object(self.intrinsics.webgpu.gpu_instance.clone()),
+            "wakeLock" => Value::Object(self.intrinsics.navigator_apis.wake_lock.clone()),
             "userActivation" => {
                 Value::Object(self.intrinsics.navigator_apis.user_activation.clone())
             }
@@ -19034,6 +19039,7 @@ impl ScriptRuntime {
             activated_at: _,
             fullscreen_element: _,
             pointer_lock: _,
+            wake_locks: _,
             font_set: _,
             font_set_faces: _,
             font_sheet_faces: _,
@@ -19313,6 +19319,7 @@ impl ScriptRuntime {
                 tracer.mark_object(obj.clone());
             }
         }
+        self.wake_locks.trace(tracer);
         for req in self.lock_queue.borrow().iter() {
             req.trace(tracer);
         }

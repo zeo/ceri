@@ -425,8 +425,8 @@ pub use navigation::{
     FILES_ORIGIN, FilePicker, FilePickerRequest, FileSelection, LinkOpener, NavigationError,
     NavigationFailure, NavigationStatus, PathPickerKind, PathPickerRequest, PickerFileType,
     Resource, ResourceBundle, ResourceCacheMode, ResourceProvider, ResourceRequest,
-    ResourceResponse, ScriptDialogs, SocketConnector, SocketStream, UserPreferences, external_url,
-    mime_type_for,
+    ResourceResponse, ScreenWake, ScriptDialogs, SocketConnector, SocketStream, UserPreferences,
+    external_url, mime_type_for,
 };
 pub use paint::Canvas;
 #[cfg(all(feature = "windowed", target_os = "windows"))]
