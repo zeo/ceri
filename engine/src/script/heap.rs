@@ -2703,6 +2703,38 @@ mod tests {
     }
 
     #[test]
+    fn web_interfaces_list_their_members_and_language_ones_do_not() {
+        let document = Document::parse("<body></body>").expect("document");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        let script = r#"
+            const keys = o => { const all = []; for (const k in o) all.push(k); return all; };
+            const blob = keys(new Blob(["a"]));
+            console.log(["size", "type", "slice", "text"].every(k => blob.includes(k)), blob.includes("constructor"));
+            console.log(keys(new Headers()).includes("append"), keys(new URLSearchParams()).includes("get"));
+            console.log(Object.keys(URL).includes("createObjectURL"), Object.keys(URL).includes("prototype"));
+            console.log(keys([]).length, keys(new Map()).length, keys(new Error("x")).length, keys(() => 1).length, keys(Promise.resolve()).length);
+            function tagged() {}
+            tagged.note = 1;
+            console.log(keys(document.childNodes).includes("item"), keys(new DOMException("x")).includes("ABORT_ERR"), keys(document.implementation).includes("createDocument"), keys(performance).includes("now"));
+            console.log(keys(tagged).join(), keys("ab").join(), keys(5).length);
+            console.log(Object.keys(Blob.prototype).some(k => k.startsWith("@@")));
+            "#;
+        runtime.execute(script).expect("script");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "true false",
+                "true true",
+                "true false",
+                "0 0 0 0 0",
+                "true true true true",
+                "note 0,1 0",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
     fn host_values_take_subclasses_patches_and_expandos() {
         let document = Document::parse("<body></body>").expect("document");
         let mut runtime = ScriptRuntime::with_resources(

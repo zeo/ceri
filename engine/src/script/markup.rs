@@ -385,7 +385,7 @@ impl ScriptRuntime {
             let method = self.native_function(Native::Markup(member), name, length);
             prototype
                 .borrow_mut()
-                .define(name.to_string(), Property::hidden(method));
+                .define(name.to_string(), Property::data(method));
         }
         let value = self.host_object(plain_object([]), "DOMImplementation");
         *self.dom_implementation.borrow_mut() = Some(value.clone());

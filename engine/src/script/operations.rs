@@ -3351,9 +3351,6 @@ impl ScriptRuntime {
             return self.own_enumerable_keys(value);
         }
         match value {
-            Value::Storage(_) | Value::Dataset(_) | Value::Style(_) => {
-                self.own_enumerable_keys(value)
-            }
             Value::Object(object) => {
                 // fast path: if no prototype in the chain has enumerable keys (the common case
                 // with Object.prototype), no shadowing is possible and no HashSet is needed
@@ -3499,7 +3496,8 @@ impl ScriptRuntime {
                 }
                 Ok(keys)
             }
-            Value::Window => {
+            Value::Undefined | Value::Null => Ok(Vec::new()),
+            _ => {
                 let mut seen = HashSet::default();
                 let mut keys = Vec::new();
                 for key in self.own_enumerable_keys(value)? {
@@ -3522,11 +3520,6 @@ impl ScriptRuntime {
                 }
                 Ok(keys)
             }
-            Value::Undefined | Value::Null => Ok(Vec::new()),
-            other => Ok(enumerable_object_properties(other.clone())?
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect()),
         }
     }
 

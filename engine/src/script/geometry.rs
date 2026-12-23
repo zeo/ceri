@@ -4410,9 +4410,7 @@ impl ScriptRuntime {
         // the methods belong to the prototype, where a script that replaces one on the
         // object still finds the original
         for (name, method) in methods {
-            prototype
-                .borrow_mut()
-                .define(name, Property::hidden(method));
+            prototype.borrow_mut().define(name, Property::data(method));
         }
         let performance = self.new_event_target(prototype);
         for (name, value) in [

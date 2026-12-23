@@ -21677,7 +21677,7 @@ mod tests {
             document.borrow().element_text_content(out).as_deref(),
             Some(
                 "false|two|two|b key,seen|1|true|true|3|9|true|false|||function|true|0\
-                 |b key,seen|{\"b key\":\"two\",\"seen\":\"1\"}|function|kept"
+                 |b key,seen,getItem,setItem,removeItem,clear,key,length|{\"b key\":\"two\",\"seen\":\"1\"}|function|kept"
             )
         );
     }

@@ -3382,6 +3382,35 @@ impl JsObject {
     }
 
     // defines or replaces a property with exact attributes
+    // makes every member but the named ones and symbols enumerable, as a web interface has them
+    pub(super) fn expose_members(&mut self, hidden: &[&str]) {
+        let exposed = |key: &str, attrs: u8| {
+            if is_symbol_key(key) || hidden.contains(&key) {
+                attrs
+            } else {
+                attrs | ATTR_ENUMERABLE
+            }
+        };
+        let shape = &self.shape;
+        if (shape.keys.iter().zip(&shape.attrs)).all(|(key, &attrs)| exposed(key, attrs) == attrs) {
+            return;
+        }
+        if shape.own {
+            let shape = self.own_shape();
+            for (key, attrs) in shape.keys.iter().zip(&mut shape.attrs) {
+                *attrs = exposed(key, *attrs);
+            }
+            shape.recompute_flags();
+            return;
+        }
+        // a shared shape is what lets lookups through a prototype be cached
+        let next = (shape.keys.iter().zip(&shape.attrs))
+            .fold(Shape::root(), |next, (key, &attrs)| {
+                next.with_key_attrs(key, exposed(key, attrs))
+            });
+        self.set_shape(next);
+    }
+
     pub(super) fn define(&mut self, key: String, property: Property) {
         self.define_key(&key, property);
     }

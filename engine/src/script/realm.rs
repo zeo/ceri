@@ -576,6 +576,55 @@ const HOST_CLASSES: &[(&str, Option<&str>)] = &[
     ("AbortController", None),
 ];
 
+// what the language itself defines, whose members no loop over an object sees
+const LANGUAGE_GLOBALS: &[&str] = &[
+    "AggregateError",
+    "Array",
+    "ArrayBuffer",
+    "AsyncDisposableStack",
+    "AsyncIterator",
+    "BigInt",
+    "BigInt64Array",
+    "BigUint64Array",
+    "Boolean",
+    "DataView",
+    "Date",
+    "DisposableStack",
+    "Error",
+    "EvalError",
+    "FinalizationRegistry",
+    "Float16Array",
+    "Float32Array",
+    "Float64Array",
+    "Function",
+    "Int16Array",
+    "Int32Array",
+    "Int8Array",
+    "Iterator",
+    "Map",
+    "Number",
+    "Object",
+    "Promise",
+    "RangeError",
+    "ReferenceError",
+    "RegExp",
+    "Set",
+    "SharedArrayBuffer",
+    "String",
+    "SuppressedError",
+    "Symbol",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "Uint16Array",
+    "Uint32Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "WeakMap",
+    "WeakRef",
+    "WeakSet",
+];
+
 fn host_constructor_length(interface: &str) -> u32 {
     match interface {
         "File" => 2,
@@ -3324,6 +3373,22 @@ fn create_intrinsics_inner(
         &intl.hosts,
         &mut globals,
     );
+    for (name, value) in &globals {
+        let Value::Object(constructor) = value else {
+            continue;
+        };
+        if LANGUAGE_GLOBALS.contains(name) {
+            continue;
+        }
+        let prototype = match constructor.borrow().slot_ref("prototype") {
+            Some(Slot::Data(Value::Object(prototype))) => prototype.clone(),
+            _ => continue,
+        };
+        prototype.borrow_mut().expose_members(&["constructor"]);
+        constructor
+            .borrow_mut()
+            .expose_members(&["length", "name", "prototype"]);
+    }
     let object_proto_shape = object_prototype.borrow().shape_id();
     let array_proto_shape = iter_arr.array_prototype.borrow().shape_id();
     let string_proto_shape = prim.string_prototype.borrow().shape_id();
