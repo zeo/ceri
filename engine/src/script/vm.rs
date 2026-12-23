@@ -11289,7 +11289,9 @@ impl ScriptRuntime {
             if self.has_property(&target, name)? {
                 return self.get_property(&target, name);
             }
-            return Ok(Value::Undefined);
+            return Ok(self
+                .frame_named_property(self.active_realm, name)
+                .unwrap_or(Value::Undefined));
         }
         match self.get_global_accessor(name) {
             Some(value) => value,

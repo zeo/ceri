@@ -4012,7 +4012,9 @@ impl ScriptRuntime {
             if self.has_property(&target, name)? {
                 return self.get_property(&target, name);
             }
-            return Err(self.reference_error(format!("{name} is not defined")));
+            return self
+                .frame_named_property(self.active_realm, name)
+                .ok_or_else(|| self.reference_error(format!("{name} is not defined")));
         }
         if let Some(value) = self.get_global_accessor(name) {
             return value;

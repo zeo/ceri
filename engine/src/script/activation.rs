@@ -317,19 +317,26 @@ impl ScriptRuntime {
         let link = self
             .with_element(node, |element| {
                 (element.name == "a").then(|| {
-                    let blank = element
-                        .attr("target")
-                        .is_some_and(|target| target.trim().eq_ignore_ascii_case("_blank"));
+                    let target = element.attr("target").unwrap_or_default().to_string();
                     let download = element.attr("download").map(str::to_string);
-                    Some((element.attr("href")?.to_string(), blank, download))
+                    Some((element.attr("href")?.to_string(), target, download))
                 })
             })
             .flatten()
             .flatten();
         if !self.is_leaving()
-            && let Some((reference, blank, download)) = link
+            && let Some((mut reference, target, download)) = link
         {
-            if blank && self.web_mode {
+            // what a frame's link names is relative to the frame, wherever it opens
+            if self.frame_of_node(node).is_some()
+                && !reference.trim_start().starts_with('#')
+                && let Some(url) = self.resolve_node_url(node, &reference)
+            {
+                reference = url.to_string();
+            }
+            if let Some(owner) = self.target_frame(node, &target) {
+                self.navigate_frame_address(owner, &reference)?;
+            } else if target.trim().eq_ignore_ascii_case("_blank") && self.web_mode {
                 self.queue_navigation(NavigationRequest::Open {
                     reference,
                     background: false,

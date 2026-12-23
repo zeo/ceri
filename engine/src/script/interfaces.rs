@@ -3129,7 +3129,7 @@ impl ScriptRuntime {
                 return Ok(Value::String(
                     value
                         .map(|value| {
-                            self.resolve_document_url(&value)
+                            self.resolve_node_url(node, &value)
                                 .map_or(value, |url| url.to_string())
                         })
                         .unwrap_or_default()
@@ -4147,7 +4147,7 @@ impl ScriptRuntime {
                 }
                 None => self.member(Value::Element(handle.clone()), "innerHTML")?,
             },
-            ("baseURI", Access::Get) => match self.resolve_document_url("") {
+            ("baseURI", Access::Get) => match self.node_base(node) {
                 Some(base) => Value::String(base.to_string().into()),
                 None => Value::String(self.location.borrow().to_string().into()),
             },
@@ -4384,7 +4384,7 @@ impl ScriptRuntime {
                     .borrow()
                     .attribute(node, "href")
                     .map(String::from);
-                let url = href.and_then(|href| self.resolve_document_url(&href));
+                let url = href.and_then(|href| self.resolve_node_url(node, &href));
                 if access == Access::Get {
                     let Some(url) = url else {
                         return Ok(Some(Value::String("".into())));

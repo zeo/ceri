@@ -1366,7 +1366,7 @@ impl ScriptRuntime {
         if src.is_empty() {
             return None;
         }
-        images::image_key(&self.document_base()?, src)
+        images::image_key(&self.node_base(node)?, src)
     }
 
     fn retry_media_source(&mut self, node: NodeId, generation: u64) -> Result<(), ScriptError> {

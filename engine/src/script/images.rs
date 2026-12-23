@@ -129,7 +129,7 @@ impl ScriptRuntime {
         let source = chosen.as_ref().map(|(reference, _)| reference.clone());
         let density = chosen.as_ref().map_or(1.0, |&(_, density)| density);
         let url = source.as_deref().and_then(|source| {
-            let base = self.document_base()?;
+            let base = self.node_base(node)?;
             image_key(&base, source).filter(|_| !source.trim().is_empty())
         });
         let cached = url

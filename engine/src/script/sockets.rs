@@ -168,8 +168,7 @@ impl ScriptRuntime {
         let reference =
             self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
         let base = self
-            .base_url
-            .as_ref()
+            .script_base()
             .and_then(|base| crate::weburl::Url::parse(&base.to_string(), None));
         let Some(mut url) = crate::weburl::Url::parse(&reference, base.as_ref()) else {
             return Err(self.socket_failure(

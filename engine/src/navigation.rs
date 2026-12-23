@@ -1303,6 +1303,121 @@ fn load_provider_request_at(
 struct DocumentResponse {
     status: u16,
     policy: Option<String>,
+    frame_options: Option<String>,
+}
+
+impl Default for DocumentResponse {
+    fn default() -> Self {
+        Self {
+            status: 200,
+            policy: None,
+            frame_options: None,
+        }
+    }
+}
+
+fn load_document(
+    resources: &ResourceBundle,
+    provider: Option<&dyn ResourceProvider>,
+    web_mode: bool,
+    request: &ResourceRequest,
+    served: &mut DocumentResponse,
+) -> Result<LoadedResource, NavigationError> {
+    let url = request.url();
+    if request.method() != "GET" {
+        let Some(provider) = provider else {
+            return Err(NavigationError::ResourceProvider(
+                "non-GET navigation requires a resource provider".to_string(),
+            ));
+        };
+        return load_provider_document_at(provider, request, 0, Some(served))?
+            .map(|(url, resource)| LoadedResource { url, resource })
+            .ok_or_else(|| NavigationError::ResourceNotFound(url.path().to_string()));
+    }
+    if web_mode || url.is_custom_origin() {
+        if let Some(provider) = provider
+            && let Some((loaded_url, resource)) =
+                load_provider_document_at(provider, request, 0, Some(served))?
+        {
+            return Ok(LoadedResource {
+                url: loaded_url,
+                resource,
+            });
+        }
+        return Err(NavigationError::ResourceNotFound(url.path().to_string()));
+    }
+    match resources.load(url) {
+        Ok(resource) => Ok(LoadedResource {
+            url: url.clone(),
+            resource,
+        }),
+        Err(NavigationError::ResourceNotFound(path)) => {
+            if let Some(provider) = provider
+                && let Some((loaded_url, resource)) =
+                    load_provider_request_at(provider, request, 0)?
+            {
+                return Ok(LoadedResource {
+                    url: loaded_url,
+                    resource,
+                });
+            }
+            if is_extensionless_path(url.path())
+                && let Some(provider) = provider
+            {
+                let shell_url = url.with_path("/index.html")?;
+                if let Some((_, resource)) = load_provider_resource(provider, &shell_url)? {
+                    return Ok(LoadedResource {
+                        url: url.clone(),
+                        resource,
+                    });
+                }
+            }
+            Err(NavigationError::ResourceNotFound(path))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) struct FramePage {
+    pub(crate) url: AppUrl,
+    pub(crate) html: String,
+    pub(crate) policy: Option<String>,
+    pub(crate) frame_options: Option<String>,
+}
+
+// the page an iframe asks for; the runtime decides whether it may show
+pub(crate) fn load_frame_page(
+    resources: &ResourceBundle,
+    provider: Option<&dyn ResourceProvider>,
+    web_mode: bool,
+    request: &ResourceRequest,
+) -> Result<FramePage, NavigationError> {
+    let sent = crate::netlog::send();
+    let mut served = DocumentResponse::default();
+    let loaded = load_document(resources, provider, web_mode, request, &mut served);
+    crate::netlog::record(sent, request, None, || {
+        let mut reply = recorded(request.url(), &loaded)?;
+        if loaded.is_ok() {
+            reply.status = served.status;
+        }
+        Ok(reply)
+    });
+    let LoadedResource { url, resource } = loaded?;
+    if !is_html(&resource) {
+        return Err(NavigationError::ResourceProvider(format!(
+            "unsupported frame resource: {}",
+            resource.mime_type
+        )));
+    }
+    let html = String::from_utf8(resource.body).map_err(|error| {
+        NavigationError::ResourceProvider(format!("HTML resource is not UTF-8: {error}"))
+    })?;
+    Ok(FramePage {
+        url,
+        html,
+        policy: served.policy,
+        frame_options: served.frame_options,
+    })
 }
 
 // a web document that came with an error status and a page of its own is the site's to show
@@ -1343,6 +1458,7 @@ fn load_provider_document_at(
     if let Some(served) = served {
         served.status = response.status();
         served.policy = response.headers().get("content-security-policy").cloned();
+        served.frame_options = response.headers().get("x-frame-options").cloned();
     }
     Ok(Some((request.url().clone(), resource)))
 }
@@ -2341,81 +2457,6 @@ impl Browser {
         self.preferences
     }
 
-    fn load_resource_request(
-        &self,
-        request: &ResourceRequest,
-        served: &mut DocumentResponse,
-    ) -> Result<LoadedResource, NavigationError> {
-        let url = request.url();
-        if self.web_mode || url.is_custom_origin() {
-            if let Some(provider) = &self.resource_provider
-                && let Some((loaded_url, resource)) =
-                    load_provider_document_at(provider.as_ref(), request, 0, Some(served))?
-            {
-                return Ok(LoadedResource {
-                    url: loaded_url,
-                    resource,
-                });
-            }
-            return Err(NavigationError::ResourceNotFound(url.path().to_string()));
-        }
-        match self.resources.load(url) {
-            Ok(resource) => Ok(LoadedResource {
-                url: url.clone(),
-                resource,
-            }),
-            Err(NavigationError::ResourceNotFound(path)) => {
-                if let Some(provider) = &self.resource_provider
-                    && let Some((loaded_url, resource)) =
-                        load_provider_request_at(provider.as_ref(), request, 0)?
-                {
-                    return Ok(LoadedResource {
-                        url: loaded_url,
-                        resource,
-                    });
-                }
-                if is_extensionless_path(url.path())
-                    && let Some(provider) = &self.resource_provider
-                {
-                    let shell_url = url.with_path("/index.html")?;
-                    if let Some((_, resource)) =
-                        load_provider_resource(provider.as_ref(), &shell_url)?
-                    {
-                        return Ok(LoadedResource {
-                            url: url.clone(),
-                            resource,
-                        });
-                    }
-                }
-                Err(NavigationError::ResourceNotFound(path))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn load_navigation_request(
-        &self,
-        request: &ResourceRequest,
-        served: &mut DocumentResponse,
-    ) -> Result<LoadedResource, NavigationError> {
-        if request.method() == "GET" {
-            return self.load_resource_request(request, served);
-        }
-        let Some(provider) = &self.resource_provider else {
-            return Err(NavigationError::ResourceProvider(
-                "non-GET navigation requires a resource provider".to_string(),
-            ));
-        };
-        let Some((url, resource)) =
-            load_provider_document_at(provider.as_ref(), request, 0, Some(served))?
-        else {
-            return Err(NavigationError::ResourceNotFound(
-                request.url().path().to_string(),
-            ));
-        };
-        Ok(LoadedResource { url, resource })
-    }
-
     // the origin a page's cors checks run for, which pages of an app have none of
     fn web_origin(&self, page: &AppUrl) -> Option<String> {
         self.web_mode.then(|| page.origin().to_string())
@@ -2519,11 +2560,14 @@ impl Browser {
             return Err(NavigationError::WrongOrigin);
         }
         let sent = crate::netlog::send();
-        let mut response = DocumentResponse {
-            status: 200,
-            policy: None,
-        };
-        let loaded = self.load_navigation_request(&request, &mut response);
+        let mut response = DocumentResponse::default();
+        let loaded = load_document(
+            &self.resources,
+            self.resource_provider.as_deref(),
+            self.web_mode,
+            &request,
+            &mut response,
+        );
         let served = response.status;
         crate::netlog::record_navigation(sent, &request, self.next_document_id, || {
             let mut reply = recorded(&requested_url, &loaded)?;
@@ -2625,7 +2669,10 @@ impl Browser {
         // a stylesheet that fails to load is left out and the page renders without it
         let load =
             |target: &AppUrl, asks: &ElementLoad| self.load_sheet_resource(&url, target, asks);
-        let base = document_base(&url, &document.borrow());
+        let base = {
+            let document = document.borrow();
+            document_base(&url, &document, document.root())
+        };
         let mut failed_sheets = Vec::new();
         let mut parsed_links = Vec::new();
         let sheets = stylesheet_sources
@@ -5347,7 +5394,8 @@ impl Browser {
             None => Document::parse(parent.attribute(element.node, "srcdoc")?).ok()?,
         };
         let mut policies = parent.content_security_policy().clone();
-        for policy in document.meta_policies() {
+        let served = page.runtime.frame_policy(element.node).map(String::from);
+        for policy in served.into_iter().chain(document.meta_policies()) {
             Rc::make_mut(&mut policies).add(&policy);
         }
         document.set_content_security_policy(policies.clone());
@@ -5805,7 +5853,11 @@ impl Browser {
         policies: &Policies,
         runtime: &mut ScriptRuntime,
     ) {
-        let base = &document_base(page, &runtime.document().borrow());
+        let base = &{
+            let document = runtime.document();
+            let document = document.borrow();
+            document_base(page, &document, document.root())
+        };
         let mut module_loader = ModuleLoader {
             resources: &self.resources,
             provider: self.resource_provider.as_deref(),
@@ -6259,9 +6311,9 @@ fn sealed_sheet(mut text: String) -> String {
 
 // the address a page's relative references resolve against: the first base element's href, or
 // the page's own
-pub(crate) fn document_base(url: &AppUrl, document: &Document) -> AppUrl {
+pub(crate) fn document_base(url: &AppUrl, document: &Document, root: NodeId) -> AppUrl {
     document
-        .descendants(document.root())
+        .descendants(root)
         .find_map(|node| {
             let element = document
                 .element(node)
@@ -17992,6 +18044,200 @@ b</code></pre>
             .expect("the page loads");
         browser.evaluate_script(source).expect("the script runs");
         logs(&browser)
+    }
+
+    // a site whose pages are html, with a policy header for some of them
+    struct FramedSite(Vec<(&'static str, &'static str, &'static str, &'static str)>);
+
+    impl ResourceProvider for FramedSite {
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            let path = request.url().path();
+            if path == "/echo" {
+                let body = format!(
+                    "<script>parent.console.log('echo {} {}')</script>",
+                    request.method(),
+                    String::from_utf8_lossy(request.body())
+                );
+                return ResourceResponse::new(200, "text/html", BTreeMap::new(), body.into_bytes())
+                    .map(Some);
+            }
+            let Some((_, header, value, html)) = self.0.iter().find(|page| page.0 == path) else {
+                return Ok(None);
+            };
+            let mut headers = BTreeMap::new();
+            if !header.is_empty() {
+                headers.insert(header.to_string(), value.to_string());
+            }
+            ResourceResponse::new(200, "text/html", headers, html.as_bytes().to_vec()).map(Some)
+        }
+    }
+
+    fn framed(
+        pages: Vec<(&'static str, &'static str, &'static str, &'static str)>,
+        source: &str,
+    ) -> Vec<String> {
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(FramedSite(pages)))
+                .with_web_mode(true);
+        browser
+            .navigate("https://media.example/")
+            .expect("the page loads");
+        browser.evaluate_script(source).expect("the script runs");
+        for _ in 0..8 {
+            browser.advance_time(10).expect("time passes");
+        }
+        logs(&browser)
+    }
+
+    #[test]
+    fn a_frame_loads_a_page_of_the_same_origin_with_its_own_address() {
+        let logs = framed(
+            vec![
+                ("/", "", "", "<iframe id=f src='/in/one.html?q#h'></iframe>"),
+                (
+                    "/in/one.html",
+                    "",
+                    "",
+                    "<p id=p>inner</p><a id=a href=two.html>x</a><script>
+                     parent.console.log(location.href, location.pathname, location.hash, document.URL,
+                         document.baseURI, a.href, new Request('r').url, window === parent,
+                         typeof p, typeof nope, 'p' in window);
+                     onhashchange = e => parent.console.log('hash', e.oldURL.slice(-2), e.newURL.slice(-2));
+                     </script>",
+                ),
+                (
+                    "/in/two.html",
+                    "",
+                    "",
+                    "<base href=/deep/><img id=i src=x.png><script>
+                     parent.console.log('two', document.baseURI, i.src, location.pathname)</script>",
+                ),
+            ],
+            "let loads = 0;
+             f.onload = () => {
+                 loads++;
+                 console.log('load', loads, f.contentDocument.URL, f.contentWindow.location.host,
+                     f.contentWindow.p?.textContent, 'p' in f.contentWindow, typeof p);
+                 if (loads === 1) {
+                     f.contentWindow.location.hash = 'k';
+                     setTimeout(() => f.contentDocument.getElementById('a').click(), 20);
+                 }
+             };",
+        );
+        let first = "https://media.example/in/one.html?q";
+        assert_eq!(
+            logs,
+            [
+                &format!(
+                    "{first}#h /in/one.html #h {first}#h {first}#h \
+                     https://media.example/in/two.html https://media.example/in/r false object undefined true"
+                )[..],
+                &format!("load 1 {first}#h media.example inner true undefined"),
+                "hash #h #k",
+                "two https://media.example/deep/ https://media.example/deep/x.png /in/two.html",
+                "load 2 https://media.example/in/two.html media.example undefined false undefined",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_policy_keeps_a_page_out_of_a_frame() {
+        let inner = "<script>parent.console.log('ran')</script>";
+        let run = |outer: &'static str, header, value| {
+            framed(
+                vec![
+                    (
+                        "/",
+                        "content-security-policy",
+                        outer,
+                        "<iframe id=f src=/in></iframe>",
+                    ),
+                    ("/in", header, value, inner),
+                ],
+                "f.onload = () => console.log('load', f.contentDocument === null)",
+            )
+            .into_iter()
+            .filter(|line| line == "ran" || line.starts_with("load"))
+            .collect::<Vec<_>>()
+        };
+        let shown = ["ran", "load false"];
+        let refused = ["load true"];
+        assert_eq!(run("", "", ""), shown);
+        assert_eq!(run("frame-src 'none'", "", ""), refused);
+        assert_eq!(run("child-src 'none'", "", ""), refused);
+        assert_eq!(run("frame-src 'self'", "", ""), shown);
+        assert_eq!(run("", "x-frame-options", "DENY"), refused);
+        assert_eq!(run("", "x-frame-options", "SAMEORIGIN"), shown);
+        let policy = "content-security-policy";
+        assert_eq!(run("", policy, "frame-ancestors 'none'"), refused);
+        assert_eq!(run("", policy, "frame-ancestors 'self'"), shown);
+        // the policy a page is served with holds for its own scripts alone
+        assert_eq!(run("", policy, "script-src 'none'"), ["load false"]);
+    }
+
+    #[test]
+    fn frames_of_another_origin_or_a_sandbox_load_nothing() {
+        for frame in [
+            "<iframe id=f src=https://other.example/in></iframe>",
+            "<iframe id=f sandbox=allow-scripts src=/in></iframe>",
+        ] {
+            let logs = framed(
+                vec![
+                    ("/", "", "", frame),
+                    ("/in", "", "", "<script>parent.console.log('ran')</script>"),
+                ],
+                "console.log(f.contentDocument === null);
+                 f.contentWindow.location = '/in';",
+            );
+            assert!(logs.contains(&"true".to_string()), "{frame}: {logs:?}");
+            assert_eq!(
+                logs.contains(&"ran".to_string()),
+                !frame.contains("sandbox"),
+                "{frame}: {logs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn links_and_forms_open_in_the_frame_they_name() {
+        let logs = framed(
+            vec![
+                (
+                    "/",
+                    "",
+                    "",
+                    "<iframe name=n id=f></iframe><a id=a href=/in target=n>x</a>
+                     <form id=g action=/echo target=n><input name=k value='1 2'></form>
+                     <form id=p action=/echo method=post target=n><input name=k value=3></form>",
+                ),
+                ("/in", "", "", "<script>parent.console.log('in', name)</script>"),
+            ],
+            "a.click();
+             setTimeout(() => g.submit(), 20);
+             setTimeout(() => p.submit(), 40);
+             setTimeout(() => console.log(location.pathname, f.contentWindow.location.pathname), 70);",
+        );
+        assert_eq!(logs, ["in n", "echo GET ", "echo POST k=3", "/ /echo"]);
+    }
+
+    #[test]
+    fn a_base_element_moves_what_scripts_fetch() {
+        let logs = framed(
+            vec![
+                ("/", "", "", "<base href=/deep/>"),
+                ("/deep/x", "", "", "found"),
+            ],
+            "console.log(new Request('x').url);
+             fetch('x').then(r => r.text()).then(t => console.log(t));",
+        );
+        assert_eq!(logs, ["https://media.example/deep/x", "found"]);
     }
 
     #[test]

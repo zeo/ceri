@@ -667,13 +667,13 @@ enum LiveQuery {
     // a table's rows or bodies, a section's rows or a row's cells, by the member that asks
     Table(NodeId, &'static str),
     // the elements a window names by an id, or by the name of an embed, form, img or object
-    WindowNamed(String),
+    WindowNamed(NodeId, String),
 }
 
 // every name the document gives the window, with the document and the stamp it was read at
 #[derive(Default)]
 struct WindowNames {
-    read: Option<(u64, u64)>,
+    read: Option<(NodeId, u64, u64)>,
     nodes: HashMap<String, Vec<NodeId>>,
 }
 
@@ -759,7 +759,7 @@ impl LiveQuery {
                         || document.attribute(control, "name") == Some(name)
                 })
                 .collect(),
-            Self::WindowNamed(name) => elements_under(document.root(), &|element| {
+            Self::WindowNamed(root, name) => elements_under(*root, &|element| {
                 window_names(element).any(|named| named == name)
             }),
             Self::DocumentMember(root, member) => elements_under(*root, &|element| match *member {
@@ -4979,7 +4979,7 @@ impl ScriptRuntime {
         {
             return Some(base.clone());
         }
-        let base = crate::navigation::document_base(page, &document);
+        let base = crate::navigation::document_base(page, &document, document.root());
         *cached = Some((version, page.clone(), base.clone()));
         Some(base)
     }
@@ -6926,7 +6926,10 @@ impl ScriptRuntime {
                     "location has no property {property}"
                 )))
             }
-            Value::Location(url) => Self::member_location(&url, property),
+            Value::Location(url) => match self.frame_location_method(&url, property) {
+                Some(method) => Ok(method),
+                None => Self::member_location(&url, property),
+            },
             Value::History(history) => {
                 Self::member_history(&history, property, self.builtins_only.get())
             }
@@ -7489,6 +7492,9 @@ impl ScriptRuntime {
                 self.assign_worker_global_callback(property, value)?;
                 true
             }
+            Value::Location(url) if !Rc::ptr_eq(&url, &self.location) => {
+                self.set_frame_location(&url, property, &value_string)?
+            }
             Value::Location(_) if property == "href" => {
                 self.request_location_navigation(value_string, false)?;
                 true
@@ -7797,6 +7803,10 @@ impl ScriptRuntime {
 
     // an element the document names the window by, or every one that shares the name
     fn window_named_property(&self, name: &str) -> Option<Value> {
+        self.named_property_under(self.document_node(), name)
+    }
+
+    fn named_property_under(&self, root: NodeId, name: &str) -> Option<Value> {
         if self.worker_sender.is_some() {
             return None;
         }
@@ -7834,8 +7844,9 @@ impl ScriptRuntime {
         let document = self.document.borrow();
         let mut names = self.window_names.borrow_mut();
         // only a change to the tree or to an id or name attribute moves a name
-        let current = names.read.is_some_and(|(identity, since)| {
-            identity == document.identity()
+        let current = names.read.is_some_and(|(read, identity, since)| {
+            read == root
+                && identity == document.identity()
                 && document.structural_stamp() <= since
                 && document
                     .selector_changes_since(since)
@@ -7849,19 +7860,19 @@ impl ScriptRuntime {
         });
         if !current {
             names.nodes.clear();
-            for node in document.descendants(document.root()) {
+            for node in document.descendants(root) {
                 if let Some(element) = document.element(node) {
                     for named in window_names(element) {
                         names.nodes.entry(named.to_string()).or_default().push(node);
                     }
                 }
             }
-            names.read = Some((document.identity(), document.change_stamp()));
+            names.read = Some((root, document.identity(), document.change_stamp()));
         }
         let only = match names.nodes.get(name)?.as_slice() {
             [only] => *only,
             _ => {
-                let query = LiveQuery::WindowNamed(name.to_string());
+                let query = LiveQuery::WindowNamed(root, name.to_string());
                 return Some(Value::NodeList(NodeListData::live(query)));
             }
         };
@@ -10107,7 +10118,7 @@ impl ScriptRuntime {
                     )
                 }
                 input => {
-                    let base_url = self.base_url.as_ref().ok_or_else(|| {
+                    let base_url = self.script_base().ok_or_else(|| {
                         runtime_error("Request is unavailable without a document URL")
                     })?;
                     let reference = input.string_value();
@@ -10179,7 +10190,7 @@ impl ScriptRuntime {
                     }
                 };
             }
-            policy = policy.read(|name| init.get(name).cloned(), self.base_url.as_ref())?;
+            policy = policy.read(|name| init.get(name).cloned(), self.script_base().as_ref())?;
             signal = parse_signal(init.get("signal"), signal)?;
         }
         let method = cors::request_method(&method)?;
@@ -10361,10 +10372,20 @@ impl ScriptRuntime {
         let Value::FormData(form_data) = self.form_data(node, submitter)? else {
             unreachable!("form data constructor returns form data");
         };
-        let base = self
-            .base_url
-            .clone()
-            .ok_or_else(|| runtime_error("form submission requires a document URL"))?;
+        let base = match self.frame_of_node(node) {
+            Some(_) => self.node_base(node),
+            None => self.base_url.clone(),
+        }
+        .ok_or_else(|| runtime_error("form submission requires a document URL"))?;
+        let target = {
+            let document = self.document.borrow();
+            submitter
+                .and_then(|submitter| document.attribute(submitter, "formtarget"))
+                .or_else(|| document.attribute(node, "target"))
+                .unwrap_or_default()
+                .to_string()
+        };
+        let frame = self.target_frame(node, &target);
         let url = base
             .resolve(&action)
             .map_err(|error| runtime_error(error.to_string()))?;
@@ -10389,6 +10410,10 @@ impl ScriptRuntime {
                 };
                 url.with_query_fragment(query, url.fragment().to_string())
             };
+            if let Some(owner) = frame {
+                self.request_frame(owner, frames::FrameLoad::Page(ResourceRequest::get(url)));
+                return Ok(());
+            }
             self.navigation.next.source = Some(submitter.unwrap_or(node));
             self.request_location_navigation(url.to_string(), false)?;
         } else {
@@ -10407,6 +10432,10 @@ impl ScriptRuntime {
             headers.insert("content-type".to_string(), content_type);
             let request = ResourceRequest::new(url.clone(), "POST", headers, body)
                 .map_err(|error| runtime_error(error.to_string()))?;
+            if let Some(owner) = frame {
+                self.request_frame(owner, frames::FrameLoad::Page(request));
+                return Ok(());
+            }
             self.navigation.next.source = Some(submitter.unwrap_or(node));
             self.navigation.next.form_data = Some(Value::FormData(form_data));
             if self.fire_navigate(navigation_api::Proposal {
@@ -13293,7 +13322,7 @@ impl ScriptRuntime {
             }
             input => {
                 let reference = input.string_value();
-                let Some(base_url) = &self.base_url else {
+                let Some(base_url) = self.script_base() else {
                     return self.rejected_promise("fetch is unavailable without a document URL");
                 };
                 held = held_address(&reference);
@@ -13331,7 +13360,7 @@ impl ScriptRuntime {
         let options = match parse_fetch_options(
             arguments.get(1),
             request_input.as_ref(),
-            self.base_url.as_ref(),
+            self.script_base().as_ref(),
         ) {
             Ok(options) => options,
             Err(error) => return self.rejected_promise(error.message),
@@ -13761,7 +13790,7 @@ impl ScriptRuntime {
                 request.headers.borrow().values.clone(),
             )),
             Value::String(reference) => {
-                let Some(base_url) = &self.base_url else {
+                let Some(base_url) = self.script_base() else {
                     return Err(runtime_error("Cache request URL needs a document URL"));
                 };
                 let url = base_url
@@ -19491,6 +19520,7 @@ impl ScriptRuntime {
         for frame in self.frame_windows.values() {
             tracer.mark_object(frame.window.clone());
             tracer.mark_object(frame.inner.clone());
+            tracer.trace_value(&frame.location);
         }
     }
 }

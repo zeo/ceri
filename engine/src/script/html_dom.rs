@@ -588,9 +588,9 @@ impl ScriptRuntime {
                     .to_string();
                 // an empty action submits to the document itself, whatever its base
                 Value::String(if value.is_empty() {
-                    self.location.borrow().to_string().into()
+                    self.node_address(node).into()
                 } else {
-                    self.resolve_document_url(&value)
+                    self.resolve_node_url(node, &value)
                         .map_or(value, |url| url.to_string())
                         .into()
                 })

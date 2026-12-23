@@ -19,6 +19,9 @@ pub(crate) enum Directive {
     Font,
     Connect,
     Worker,
+    Frame,
+    // who may frame the document that carries the policy
+    FrameAncestors,
     // eval, new Function and string timers
     Eval,
 }
@@ -32,6 +35,8 @@ impl Directive {
             Self::StyleElem => &["style-src-elem", "style-src", "default-src"],
             Self::StyleAttr => &["style-src-attr", "style-src", "default-src"],
             Self::Worker => &["worker-src", "child-src", "script-src", "default-src"],
+            Self::Frame => &["frame-src", "child-src", "default-src"],
+            Self::FrameAncestors => &["frame-ancestors"],
             Self::Img => &["img-src", "default-src"],
             Self::Media => &["media-src", "default-src"],
             Self::Font => &["font-src", "default-src"],
@@ -58,6 +63,7 @@ impl Directive {
             Self::Font => "load the font",
             Self::Connect => "connect to",
             Self::Worker => "create a worker from",
+            Self::Frame | Self::FrameAncestors => "frame",
         }
     }
 }
@@ -469,6 +475,12 @@ impl Policies {
         for policy in &mut self.list[start..] {
             policy.bundled.clone_from(&digests);
         }
+    }
+
+    pub(crate) fn governs(&self, directive: Directive) -> bool {
+        self.list
+            .iter()
+            .any(|policy| policy.governing(directive).is_some())
     }
 
     pub(crate) fn url(

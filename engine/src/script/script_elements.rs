@@ -169,7 +169,7 @@ impl ScriptRuntime {
     // whether the script's code could be had; an exception it throws is reported, and the
     // script still counts as loaded
     fn load_and_run(&mut self, node: NodeId, source: ScriptSource) -> bool {
-        let Some(base) = self.document_base() else {
+        let Some(base) = self.node_base(node) else {
             return false;
         };
         let resources = self.resources.clone().unwrap_or_default();
@@ -312,7 +312,7 @@ impl ScriptRuntime {
                 .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
             {
                 href.to_string()
-            } else if let Some(base) = self.document_base() {
+            } else if let Some(base) = self.node_base(node) {
                 base.resolve(href)
                     .map(|url| url.to_string())
                     .unwrap_or_else(|_| href.to_string())
@@ -425,7 +425,7 @@ impl ScriptRuntime {
                     || crate::navigation::is_css(&crate::navigation::Resource::new(mime, body))
             });
         }
-        let Some(base) = self.document_base() else {
+        let Some(base) = self.node_base(node) else {
             return false;
         };
         let Ok(url) = base.resolve(&href) else {

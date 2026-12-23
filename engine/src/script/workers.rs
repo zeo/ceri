@@ -460,8 +460,7 @@ impl ScriptRuntime {
         let reference = self.coerce_string(reference.clone())?;
         let (name, script_type, credentials) = self.worker_options(arguments.get(1))?;
         let base_url = self
-            .base_url
-            .clone()
+            .script_base()
             .unwrap_or_else(|| self.location.borrow().clone());
         // a blob or data URL holds the script itself, and the worker's address is the page's
         let scheme = reference.split(':').next().unwrap_or_default();
