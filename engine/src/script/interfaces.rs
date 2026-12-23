@@ -3178,9 +3178,8 @@ impl ScriptRuntime {
             // a parsed document makes its nodes in the same tree store as the page's
             (
                 _,
-                "createElement" | "createTextNode" | "createRange" | "getSelection"
-                | "activeElement" | "importNode" | "adoptNode" | "createTreeWalker"
-                | "createNodeIterator" | "getAnimations",
+                "createElement" | "createTextNode" | "createRange" | "getSelection" | "importNode"
+                | "adoptNode" | "createTreeWalker" | "createNodeIterator" | "getAnimations",
             ) if parsed_document => Value::Document,
             _ => Value::Element(handle),
         };
@@ -4260,7 +4259,7 @@ impl ScriptRuntime {
     ) -> Result<Option<Value>, ScriptError> {
         let node = handle.id;
         let value = match (member.name(), member.access) {
-            ("hasFocus", Access::Call) => Value::Bool(self.visible),
+            ("hasFocus", Access::Call) => Value::Bool(self.visible && self.has_focus(node)),
             // an enumerated attribute that reads as one of its keywords or as nothing
             ("shadowRootMode", Access::Get) => {
                 let mode = self
@@ -4712,10 +4711,10 @@ impl ScriptRuntime {
                         .collect(),
                 )
             }
-            ("activeElement", Access::Get)
-                if self.document.borrow().shadow_host(node).is_some() =>
-            {
-                let active = self.active_element_in(node);
+            ("activeElement", Access::Get) => {
+                // with nothing focused the body is a document's active element
+                let active =
+                    (self.active_element_in(node)).or_else(|| self.document.borrow().body_of(node));
                 self.optional_node(active)
             }
             ("host", Access::Get) => {
@@ -4752,7 +4751,7 @@ impl ScriptRuntime {
                 } else {
                     let source = self.coerce_string(first.clone())?;
                     let fragment = self.parse_fragment(&source)?;
-                    self.replace_children_quietly(node, Some(fragment));
+                    self.replace_children_quietly(node, Some(fragment))?;
                     Value::Undefined
                 }
             }
@@ -4766,7 +4765,7 @@ impl ScriptRuntime {
                     .borrow_mut()
                     .ensure_template_content(node)
                     .unwrap_or(node);
-                self.replace_children_quietly(target, Some(fragment));
+                self.replace_children_quietly(target, Some(fragment))?;
                 Value::Undefined
             }
             ("startViewTransition", Access::Call) => self.start_view_transition(first.clone())?,

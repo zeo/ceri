@@ -2203,9 +2203,17 @@ impl ScriptRuntime {
         let Some((_, node, offset)) = self.host_caret() else {
             return;
         };
-        let rect = self
-            .measure()
-            .and_then(|measured| measured.layout.host_caret_rect(node, offset));
+        let caret = |runtime: &Self, node| {
+            runtime
+                .measure()
+                .and_then(|measured| measured.layout.host_caret_rect(node, offset))
+        };
+        let rect = match self.frame_of_node(node) {
+            Some(_) => self
+                .in_frame(node, |runtime, copy| caret(runtime, copy))
+                .flatten(),
+            None => caret(self, node),
+        };
         let Some(rect) = rect else {
             return;
         };

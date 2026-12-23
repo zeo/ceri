@@ -2483,6 +2483,24 @@ impl ScriptRuntime {
         self.drain_microtasks()
     }
 
+    // the window of an iframe, or the page's, hears that it has or lost the focus
+    pub(super) fn fire_window_focus(
+        &mut self,
+        frame: Option<NodeId>,
+        event_type: &str,
+    ) -> Result<(), ScriptError> {
+        let target = match frame {
+            Some(owner) => match self.frame_windows.get(&owner) {
+                Some(frame) => ListenerTarget::Object(frame.target),
+                None => return Ok(()),
+            },
+            None => ListenerTarget::Window,
+        };
+        let event = self.new_event("Event", event_type.into(), false, false, false, true);
+        self.dispatch(&event, target)?;
+        self.drain_microtasks()
+    }
+
     pub(super) fn optional_node_value(&self, node: Option<NodeId>) -> Value {
         node.filter(|&node| self.document.borrow().contains(node))
             .map_or(Value::Null, |node| self.node_value(node))
@@ -2682,7 +2700,7 @@ impl ScriptRuntime {
         });
         match focusable {
             Some(focusable) => self.focus_node(focusable),
-            None => self.blur_focused(),
+            None => self.change_focus(self.frame_of_node(node), None),
         }
     }
 

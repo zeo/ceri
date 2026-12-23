@@ -7137,6 +7137,17 @@ impl LayoutDocument {
         ))
     }
 
+    // where a point of an iframe's viewport shows on the page
+    pub(crate) fn frame_place(&self, owner: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (left, top, _) = self.frame_point(owner, 0.0, 0.0)?;
+        let (a, b, _) = self.frame_point(owner, 1.0, 0.0)?;
+        let (c, d, _) = self.frame_point(owner, 0.0, 1.0)?;
+        let (a, b, c, d) = (a - left, b - top, c - left, d - top);
+        let scale = a * d - b * c;
+        let (x, y) = (x - left, y - top);
+        (scale != 0.0).then(|| ((x * d - y * c) / scale, (y * a - x * b) / scale))
+    }
+
     // what scrolling at a point moves: the innermost scroller with somewhere left to go that
     // way, as far out as overscroll-behavior lets it chain, and what of the scroll gets there
     pub(crate) fn scroll_target(

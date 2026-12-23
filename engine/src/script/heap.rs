@@ -1890,6 +1890,7 @@ impl Tracer {
             | Builtin::WindowPrompt
             | Builtin::WindowPrint
             | Builtin::WindowNoop
+            | Builtin::WindowFocus
             | Builtin::WindowOpen
             | Builtin::WindowGetSelection
             | Builtin::ClipboardReadText

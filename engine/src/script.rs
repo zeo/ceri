@@ -1233,7 +1233,8 @@ enum Builtin {
     WindowConfirm,
     WindowPrompt,
     WindowPrint,
-    // close, focus, blur, stop and the like, which a page in a tab has no say over
+    WindowFocus,
+    // close, blur, stop and the like, which a page in a tab has no say over
     WindowNoop,
     WindowOpen,
     WindowGetSelection,
@@ -1597,6 +1598,8 @@ pub struct ScriptRuntime {
     // compiled inline on* attributes, keyed by their source so an edit recompiles
     attribute_handlers: HashMap<(NodeId, String), (String, Value)>,
     focused_element: Option<NodeId>,
+    // the iframe whose window has the focus, or none for the page's
+    focused_frame: Option<NodeId>,
     // the element the url fragment last scrolled to, which :target matches
     target_element: Option<NodeId>,
     // pseudo-classes devtools holds on, by element
@@ -2986,6 +2989,7 @@ impl ScriptRuntime {
             event_handlers: HashMap::default(),
             attribute_handlers: HashMap::default(),
             focused_element: None,
+            focused_frame: None,
             target_element: None,
             forced_pseudo_classes: BTreeMap::new(),
             pointer_modality: false,
@@ -3636,9 +3640,10 @@ impl ScriptRuntime {
         {
             self.composition_cancel()?;
         }
-        if self
-            .focused_element
-            .is_some_and(|focused| inside(&self.document.borrow(), focused))
+        // an iframe that goes takes the focus with it unheard
+        if self.focused_element != self.focused_frame
+            && (self.focused_element)
+                .is_some_and(|focused| inside(&self.document.borrow(), focused))
         {
             self.blur_focused()?;
         }
@@ -4675,7 +4680,21 @@ impl ScriptRuntime {
 
     // focus without the focusable check, for a dialog that takes focus itself
     fn move_focus(&mut self, node: NodeId) -> Result<bool, ScriptError> {
-        if self.focused_element == Some(node) {
+        let frame = if self.is_live_frame(node) {
+            Some(node)
+        } else {
+            self.frame_of_node(node)
+        };
+        self.change_focus(frame, Some(node))
+    }
+
+    // gives the focus to a window, the page's or that of an iframe, and to an element there
+    pub(super) fn change_focus(
+        &mut self,
+        frame: Option<NodeId>,
+        element: Option<NodeId>,
+    ) -> Result<bool, ScriptError> {
+        if (self.focused_frame, self.focused_element) == (frame, element) {
             return Ok(false);
         }
         if self.composition.is_some() {
@@ -4685,34 +4704,53 @@ impl ScriptRuntime {
             self.commit_edit(previous)?;
         }
         self.space_press = None;
-        let previous = self.focused_element.replace(node);
-        if self.is_editing_host(node) {
+        let left = std::mem::replace(&mut self.focused_frame, frame);
+        let previous = std::mem::replace(&mut self.focused_element, element);
+        if let Some(node) = element
+            && self.is_editing_host(node)
+        {
             self.place_first_caret(node);
         }
-        if let Some(previous) = previous {
-            self.fire_focus_change(previous, "blur", Some(node))?;
+        // an iframe focused itself hears nothing of the focus moving on to what is in it
+        let previous = previous.filter(|_| previous != left || left != frame);
+        // neither side of a change between documents learns of the other
+        let together = previous.zip(element).is_none_or(|(previous, element)| {
+            self.frame_of_node(previous) == self.frame_of_node(element)
+        });
+        // an iframe that was focused itself loses the focus after its window does
+        let (first, last) = if previous.is_some() && previous == left {
+            (None, previous)
+        } else {
+            (previous, None)
+        };
+        if let Some(previous) = first {
+            self.fire_focus_change(previous, "blur", element.filter(|_| together))?;
         }
-        self.fire_focus_change(node, "focus", previous)?;
+        if left != frame {
+            self.fire_window_focus(left, "blur")?;
+            self.fire_window_focus(frame, "focus")?;
+        }
+        if let Some(previous) = last {
+            self.fire_focus_change(previous, "blur", element.filter(|_| together))?;
+        }
+        if let Some(node) = element {
+            self.fire_focus_change(node, "focus", previous.filter(|_| together))?;
+        }
         Ok(true)
     }
 
+    // takes the focus from its element, which leaves it with the window that is in
     pub(crate) fn blur_focused(&mut self) -> Result<bool, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let composition_changed = self.composition_cancel()?;
-        if let Some(focused) = self.focused_element {
-            self.commit_edit(focused)?;
-        }
+        let frame = (self.focused_frame).filter(|_| self.focused_element != self.focused_frame);
         self.space_press = None;
-        let Some(node) = self.focused_element.take() else {
-            return Ok(composition_changed);
-        };
-        self.fire_focus_change(node, "blur", None)?;
-        Ok(true)
+        Ok(self.change_focus(frame, None)? || composition_changed)
     }
 
     pub(crate) fn apply_autofocus(&mut self) -> Result<bool, ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        if self.focused_element.is_some() {
+        if self.active_element().is_some() {
             return Ok(false);
         }
         let candidates = self.document.borrow().autofocus_candidates();
@@ -4726,12 +4764,10 @@ impl ScriptRuntime {
 
     // what tab steps through: each thing that takes focus in the order its box comes in, those
     // with a positive tabindex first, and the focused element itself whatever its tabindex
-    fn tab_stops(&self) -> Vec<NodeId> {
+    fn tab_stops(&self, scope: NodeId) -> Vec<NodeId> {
         let document = self.document.borrow();
-        // a modal dialog keeps tab inside itself
-        let scope = self.modal_dialogs().last().copied();
         let mut stops = Vec::new();
-        let mut pending = vec![scope.unwrap_or(document.root())];
+        let mut pending = vec![scope];
         while let Some(node) = pending.pop() {
             // a negative tabindex on a host leaves its whole shadow tree out
             if document.shadow_root(node).is_some()
@@ -4743,6 +4779,7 @@ impl ScriptRuntime {
             }
             pending.extend(document.flat_children(node).iter().rev());
             if self.focused_element == Some(node)
+                || self.focused_frame == Some(node)
                 || (self.is_focusable(node) && self.tab_index(node) >= 0)
             {
                 stops.push(node);
@@ -4765,29 +4802,64 @@ impl ScriptRuntime {
                 .is_some_and(|focused| group.contains(&focused))
     }
 
-    fn move_focus_sequential(&mut self, backwards: bool) -> Result<bool, ScriptError> {
-        let mut stops = self.tab_stops();
+    // the stop after one of a document's, or its first, where an iframe stands for the stops of
+    // its own document
+    fn next_stop(
+        &mut self,
+        frame: Option<NodeId>,
+        past: Option<NodeId>,
+        backwards: bool,
+    ) -> Option<NodeId> {
+        let scope = match frame {
+            Some(owner) => self.frame_root(owner)?,
+            // a modal dialog keeps tab inside itself
+            None => (self.modal_dialogs().last().copied())
+                .unwrap_or_else(|| self.document.borrow().root()),
+        };
+        let mut stops = self.tab_stops(scope);
         if backwards {
             stops.reverse();
         }
-        if let Some(at) = stops
-            .iter()
-            .position(|&node| self.focused_element == Some(node))
-        {
-            stops.rotate_left(at + 1);
-            stops.pop();
-        }
-        let mut next = None;
-        for node in stops {
-            if !self.tab_skips(node) && self.is_shown(node) {
-                next = Some(node);
-                break;
+        if let Some(at) = stops.iter().position(|&node| Some(node) == past) {
+            if frame.is_some() {
+                stops.drain(..=at);
+            } else {
+                stops.rotate_left(at + 1);
+                // a frame that tab has run out of can be entered again
+                if past != self.focused_frame {
+                    stops.pop();
+                }
             }
         }
+        for node in stops {
+            if self.tab_skips(node) || !self.is_shown(node) {
+                continue;
+            }
+            let inner = (self.is_live_frame(node))
+                .then(|| self.next_stop(Some(node), None, backwards))
+                .flatten();
+            return Some(inner.unwrap_or(node));
+        }
+        None
+    }
+
+    fn move_focus_sequential(&mut self, backwards: bool) -> Result<bool, ScriptError> {
+        let mut past = self.focused_element;
+        let mut next = None;
+        if let Some(owner) = self.focused_frame {
+            let inside = past.filter(|&node| node != owner);
+            next = self.next_stop(Some(owner), inside, backwards);
+            past = Some(owner);
+        }
+        let next = next.or_else(|| self.next_stop(None, past, backwards));
         let Some(next) = next else {
             return Ok(false);
         };
-        let moved = self.focus_node(next)?;
+        let moved = if self.is_live_frame(next) {
+            self.change_focus(Some(next), None)?
+        } else {
+            self.focus_node(next)?
+        };
         // a field reached by tab has its text selected, ready to type over
         if self.focused_element == Some(next)
             && self.is_selection_control(next)
@@ -4802,7 +4874,7 @@ impl ScriptRuntime {
 
     // scrolls to what just took focus, to its middle when none of it shows
     fn reveal_focus(&mut self) -> Result<(), ScriptError> {
-        match self.focused_element {
+        match self.active_element() {
             Some(node) => self.scroll_into_view_if_needed(node, true),
             None => Ok(()),
         }
@@ -4982,10 +5054,18 @@ impl ScriptRuntime {
 
     // keys go to the focused element, or the body when nothing has focus
     pub(crate) fn key_target(&self) -> Option<NodeId> {
+        if self.focused_element.is_some() && self.focused_element != self.focused_frame {
+            return self.focused_element;
+        }
+        let root = (self.focused_frame).and_then(|owner| self.frame_root(owner));
         let document = self.document.borrow();
-        self.focused_element
-            .or_else(|| document.body())
-            .or_else(|| document.document_element())
+        if let Some(root) = root {
+            return document.body_of(root).or_else(|| {
+                (document.children(root).iter().copied())
+                    .find(|&node| document.element(node).is_some())
+            });
+        }
+        document.body().or_else(|| document.document_element())
     }
 
     pub(crate) fn focused_text_control(&self) -> bool {
@@ -5129,7 +5209,7 @@ impl ScriptRuntime {
     pub(crate) fn selector_state(&self, hovered_path: Option<NodeId>) -> StyleState {
         let mut state = StyleState {
             hovered: hovered_path,
-            focused: self.focused_element,
+            focused: (self.focused_element).filter(|_| self.focused_element != self.focused_frame),
             fullscreen: self.fullscreen_element,
             target: self.target_element,
             top_layer: Shared::from_value(self.top_layer_elements()),
@@ -5941,14 +6021,19 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn active_element(&self) -> Option<NodeId> {
-        self.focused_element
+        self.focused_element.or(self.focused_frame)
+    }
+
+    pub(crate) fn focused_frame(&self) -> Option<NodeId> {
+        self.focused_frame
     }
 
     fn active_element_in(&self, tree: NodeId) -> Option<NodeId> {
         self.seen_from(tree, self.active_element()?)
     }
 
-    // an element as a tree sees it: one inside a shadow tree shows as that tree's host
+    // an element as a tree sees it: one inside a shadow tree shows as that tree's host, and one
+    // in a frame as the iframe
     fn seen_from(&self, tree: NodeId, mut node: NodeId) -> Option<NodeId> {
         let document = self.document.borrow();
         loop {
@@ -5956,7 +6041,10 @@ impl ScriptRuntime {
             if root == tree {
                 return Some(node);
             }
-            node = document.shadow_host(root)?.0;
+            node = match document.shadow_host(root) {
+                Some((host, _)) => host,
+                None => self.frame_owner(root)?,
+            };
         }
     }
 
@@ -6472,7 +6560,8 @@ impl ScriptRuntime {
                 Ok(Value::Number(self.element_lists()[5].len() as f64))
             }
             "closed" if self.worker_sender.is_none() => Ok(Value::Bool(false)),
-            "close" | "focus" | "blur" | "stop" | "moveTo" | "moveBy" | "resizeTo" | "resizeBy"
+            "focus" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowFocus)),
+            "close" | "blur" | "stop" | "moveTo" | "moveBy" | "resizeTo" | "resizeBy"
             | "captureEvents" | "releaseEvents"
                 if self.worker_sender.is_none() =>
             {
@@ -7969,14 +8058,19 @@ impl ScriptRuntime {
         {
             return false;
         }
+        // what keeps the focus from an iframe keeps it from all that is in it
+        let outer = self.frame_of_node(node).unwrap_or(node);
+        if outer != node && crate::layout::is_inert(&document, outer) {
+            return false;
+        }
         // an open modal dialog leaves everything outside it inert
         if let Some(&dialog) = self.modal_dialogs().last()
-            && !std::iter::successors(Some(node), |&node| document.event_parent(node))
+            && !std::iter::successors(Some(outer), |&node| document.event_parent(node))
                 .any(|node| node == dialog)
         {
             return false;
         }
-        if element.attr("tabindex").is_some() {
+        if element.attr("tabindex").is_some() || self.is_live_frame(node) {
             return true;
         }
         // a link that is being edited is text to put the caret in
@@ -9500,7 +9594,7 @@ impl ScriptRuntime {
             return Ok(false);
         }
         let text = (!text.is_empty()).then(|| self.document.borrow_mut().create_text(text));
-        self.replace_children_quietly(node, text);
+        self.replace_children_quietly(node, text)?;
         Ok(true)
     }
 
@@ -9743,7 +9837,7 @@ impl ScriptRuntime {
             "script" | "style" => {
                 let text =
                     (!source.is_empty()).then(|| self.document.borrow_mut().create_text(source));
-                self.replace_children_quietly(node, text);
+                self.replace_children_quietly(node, text)?;
                 return Ok(true);
             }
             "textarea" | "title" => self.parse_fragment(&source.replace('<', "&lt;"))?,
@@ -9754,7 +9848,7 @@ impl ScriptRuntime {
             .borrow_mut()
             .ensure_template_content(node)
             .unwrap_or(node);
-        self.replace_children_quietly(target, Some(fragment));
+        self.replace_children_quietly(target, Some(fragment))?;
         self.refresh_select_state_after_inner_html(node);
         Ok(true)
     }
@@ -9784,7 +9878,7 @@ impl ScriptRuntime {
     }
 
     fn set_inner_text(&mut self, node: NodeId, text: &str) -> Result<(), ScriptError> {
-        self.replace_children_quietly(node, None);
+        self.replace_children_quietly(node, None)?;
         let fragment = self.rendered_text_fragment(text);
         self.insert_node(node, fragment, None)?;
         Ok(())
@@ -9845,7 +9939,24 @@ impl ScriptRuntime {
         Ok(true)
     }
 
-    fn replace_children_quietly(&mut self, parent: NodeId, replacement: Option<NodeId>) {
+    fn replace_children_quietly(
+        &mut self,
+        parent: NodeId,
+        replacement: Option<NodeId>,
+    ) -> Result<(), ScriptError> {
+        if self.focused_element.is_some_and(|focused| {
+            focused != parent
+                && self
+                    .document
+                    .borrow()
+                    .is_inclusive_ancestor(parent, focused)
+        }) {
+            // nothing but this call holds the replacement while the blur is heard
+            self.gc_inhibit += 1;
+            let blurred = self.blur_focused();
+            self.gc_inhibit -= 1;
+            blurred?;
+        }
         let mut document = self.document.borrow_mut();
         for child in document.children(parent).to_vec() {
             document.remove(child);
@@ -9862,6 +9973,7 @@ impl ScriptRuntime {
             #[cfg(feature = "media")]
             self.media_children_inserted(parent, &inserted);
         }
+        Ok(())
     }
 
     fn set_element_outer_html(
@@ -10606,6 +10718,7 @@ impl ScriptRuntime {
             | Builtin::WindowPrompt
             | Builtin::WindowPrint
             | Builtin::WindowNoop
+            | Builtin::WindowFocus
             | Builtin::LocationAssign
             | Builtin::LocationReplace
             | Builtin::LocationReload
@@ -11086,6 +11199,12 @@ impl ScriptRuntime {
                 })
             }
             Builtin::WindowNoop => Ok(Value::Undefined),
+            Builtin::WindowFocus => {
+                if self.focused_frame.is_some() {
+                    self.change_focus(None, None)?;
+                }
+                Ok(Value::Undefined)
+            }
             Builtin::WindowPrint => {
                 if self.worker_sender.is_some() || self.printing {
                     return Ok(Value::Undefined);
@@ -11178,7 +11297,9 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Builtin::ElementBlur(handle) => {
-                if self.focused_element == Some(handle.id)
+                if self.focused_frame == Some(handle.id) {
+                    self.change_focus(None, None)?;
+                } else if self.focused_element == Some(handle.id)
                     || self.delegates_focus(handle.id) && self.holds_focus(handle.id)
                 {
                     self.blur_focused()?;
@@ -19079,6 +19200,7 @@ impl ScriptRuntime {
             event_handlers: _,
             attribute_handlers: _,
             focused_element: _,
+            focused_frame: _,
             target_element: _,
             forced_pseudo_classes: _,
             pointer_modality: _,

@@ -39,7 +39,7 @@ pub(super) struct FrameWindow {
     pub(super) window: ObjectHandle,
     pub(super) inner: ObjectHandle,
     connection: u32,
-    target: u32,
+    pub(super) target: u32,
     url: &'static str,
     // a location over the page's address, or an object that names the url above
     pub(super) location: Value,
@@ -94,6 +94,7 @@ pub(super) enum FrameMethod {
     ScrollY(NodeId),
     ScrollTo(NodeId),
     ScrollBy(NodeId),
+    Focus(NodeId),
     Post(NodeId, u32),
     Load(NodeId, u32),
     Loaded(NodeId, u32),
@@ -155,6 +156,7 @@ impl ScriptRuntime {
     fn discard_frame(&mut self, owner: NodeId) {
         if let Some(frame) = self.frame_windows.remove(&owner) {
             let id = frame.target;
+            self.forget_frame_focus(owner, frame.document.as_ref().map(|handle| handle.id));
             self.held_targets.remove(&id);
             self.event_targets.remove(&id);
             self.event_listeners.remove(&ListenerTarget::Object(id));
@@ -164,6 +166,21 @@ impl ScriptRuntime {
                 self.move_wrappers(document.id, realm, 0);
             }
             self.orphan_recheck_at = 0;
+        }
+    }
+
+    // what was focused in a document that is gone hears nothing of it; an iframe that only shows
+    // another document keeps the focus
+    fn forget_frame_focus(&mut self, owner: NodeId, root: Option<NodeId>) {
+        let document = self.document.borrow();
+        let inside = |node: NodeId| Some(document.shadow_including_root(node)) == root;
+        let connected = document.is_connected(owner);
+        if (self.focused_element).is_some_and(|node| inside(node) || node == owner && !connected) {
+            self.focused_element = None;
+            self.composition = None;
+        }
+        if !connected && self.focused_frame == Some(owner) {
+            self.focused_frame = None;
         }
     }
 
@@ -833,7 +850,24 @@ impl ScriptRuntime {
         Some(root)
     }
 
-    fn frame_owner(&self, root: NodeId) -> Option<NodeId> {
+    // whether an iframe shows a document that scripts and input can reach
+    pub(super) fn is_live_frame(&self, node: NodeId) -> bool {
+        (self.frame_windows.get(&node)).is_some_and(|frame| frame.document.is_some())
+            && self.document.borrow().frame_hosts.contains(&node)
+    }
+
+    pub(super) fn frame_root(&self, owner: NodeId) -> Option<NodeId> {
+        let handle = self.frame_windows.get(&owner)?.document.as_ref()?;
+        Some(handle.id)
+    }
+
+    // the page has the focus also while one of its iframes does
+    pub(super) fn has_focus(&self, root: NodeId) -> bool {
+        root == self.document.borrow().root()
+            || (self.focused_frame).is_some_and(|owner| self.frame_owner(root) == Some(owner))
+    }
+
+    pub(super) fn frame_owner(&self, root: NodeId) -> Option<NodeId> {
         self.frame_windows.iter().find_map(|(&owner, frame)| {
             (self.document.borrow().frame_hosts.contains(&owner)
                 && frame
@@ -1016,6 +1050,7 @@ impl ScriptRuntime {
                 "scrollBy" => {
                     self.native_function(Native::Frame(FrameMethod::ScrollBy(owner)), name, 0)
                 }
+                "focus" => self.native_function(Native::Frame(FrameMethod::Focus(owner)), name, 0),
                 // these would rewrite the page's address
                 "history" | "navigation" | "event" => continue,
                 _ => match self.member_window(name) {
@@ -1418,6 +1453,12 @@ impl ScriptRuntime {
                 if let Some(root) = self.frame_paint_root(owner) {
                     let relative = matches!(method, FrameMethod::ScrollBy(_));
                     self.set_window_scroll(root, &arguments, relative)?;
+                }
+                return Ok(Value::Undefined);
+            }
+            FrameMethod::Focus(owner) => {
+                if self.is_live_frame(owner) && self.focused_frame != Some(owner) {
+                    self.change_focus(Some(owner), None)?;
                 }
                 return Ok(Value::Undefined);
             }

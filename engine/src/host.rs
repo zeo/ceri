@@ -5934,6 +5934,79 @@ mod tests {
     }
 
     #[test]
+    fn focus_and_keys_move_between_the_page_and_the_document_of_an_iframe() {
+        const FRAMED: &str = r#"<style>body{margin:0}input,button,iframe{position:absolute}iframe{border:0}</style><input id=o style="left:0;top:0;width:80px;height:20px"><iframe id=f style="left:100px;top:50px;width:200px;height:200px"></iframe><script>
+            const name = t => t.id || t.nodeName || (t === window ? 'page' : 'frame');
+            const W = f.contentWindow, D = f.contentDocument;
+            D.write("<body style='margin:0;height:600px'><style>input,button{position:absolute;left:10px;width:100px;height:20px}</style><input id=i style='top:10px'><button id=b style='top:50px'>go</button>");
+            D.close();
+            for (const w of [window, W]) for (const type of ['focus', 'blur', 'keydown'])
+                w.addEventListener(type, e => log(type + ' ' + name(e.target) + (e.relatedTarget ? '<' + name(e.relatedTarget) : '')), true);
+            const st = () => log([document.activeElement, D.activeElement].map(name) + ' ' + D.hasFocus() + ' ' + (D.querySelector(':focus') || {}).id + ' ' + document.querySelector(':focus')?.id + ';');
+        </script>"#;
+        for (steps, expected) in [
+            (
+                &[
+                    "press 120,70",
+                    "type a",
+                    "js st(); log(D.getElementById('i').value)",
+                ][..],
+                "blur page focus frame focus i keydown i f,i true i undefined; a",
+            ),
+            (
+                &[
+                    "js o.focus()",
+                    "key Tab",
+                    "key Tab",
+                    "js st()",
+                    "key Tab",
+                    "js st()",
+                ],
+                "focus o keydown o blur o blur page focus frame focus i keydown i blur i<b focus b<i \
+                 f,b true b undefined; keydown b blur b blur frame focus page focus o \
+                 o,BODY false undefined o;",
+            ),
+            (
+                &[
+                    "js o.focus()",
+                    "js f.focus()",
+                    "js st()",
+                    "js f.blur()",
+                    "js st()",
+                ],
+                "focus o blur o<f blur page focus frame focus f<o f,BODY true undefined undefined; \
+                 blur frame focus page blur f BODY,BODY false undefined undefined;",
+            ),
+            (
+                &[
+                    "js D.getElementById('i').focus()",
+                    "js f.remove()",
+                    "js log(name(document.activeElement))",
+                ],
+                "blur page focus frame focus i BODY",
+            ),
+            (
+                &[
+                    "js D.getElementById('i').focus()",
+                    "js D.body.innerHTML = ''",
+                    "js st()",
+                ],
+                "blur page focus frame focus i blur i f,BODY true undefined undefined;",
+            ),
+            (
+                &[
+                    "press 250,200",
+                    "key End",
+                    "js log(W.scrollY + ' ' + scrollY)",
+                ],
+                "blur page focus frame keydown BODY 400 0",
+            ),
+        ] {
+            assert_eq!(edited(FRAMED, steps), expected, "{steps:?}");
+        }
+    }
+
+    #[test]
     fn an_editing_host_changes_its_lines_and_looks_as_commands_ask() {
         const HELPERS: &str = r#"<script>const exec=(...a)=>document.execCommand(...a);const state=c=>document.queryCommandState(c);const value=c=>document.queryCommandValue(c);const X=(...a)=>{log(exec(...a));D()};const Q=()=>log(['bold','underline'].map(n=>+state(n)+'/'+(+document.queryCommandIndeterm(n))+'/'+value(n)).join('|'));const E=(...a)=>{h.focus();getSelection().setBaseAndExtent(...a)};const t=s=>[...document.querySelectorAll('#h *')].flatMap(e=>[...e.childNodes]).concat([...h.childNodes]).find(n=>n.data==s)</script>"#;
         for (html, steps, expected) in [

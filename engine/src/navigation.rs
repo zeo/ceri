@@ -2930,8 +2930,6 @@ impl Browser {
             .map_or((0.0, 0.0), |page| page.runtime.document_scroll_offset())
     }
 
-    // a scroller whose content shrank stays where that left it, also once the content grows
-    // again; until a page has loaded, the place it is to be restored to is kept instead
     // scrolls the focused field to its caret where that has moved since the last frame
     pub(crate) fn follow_caret(&mut self, viewport: Size) -> Result<(), NavigationError> {
         let moved = self
@@ -2941,19 +2939,17 @@ impl Browser {
         let Some((node, caret)) = moved else {
             return Ok(());
         };
-        let offset = {
-            let _fonts = crate::font::use_fonts(
-                self.fonts.clone(),
-                self.effective_dpr(self.viewport.device_pixel_ratio),
-            );
-            self.layout(viewport)?.caret_scroll(node, caret)
-        };
+        let offset = self.read_layout_with(viewport, node, |layout, node| {
+            layout.caret_scroll(node, caret)
+        })?;
         if let (Some(page), Some(offset)) = (self.page.as_mut(), offset) {
             page.runtime.set_scroll_offset(node, offset);
         }
         Ok(())
     }
 
+    // a scroller whose content shrank stays where that left it, also once the content grows
+    // again; until a page has loaded, the place it is to be restored to is kept instead
     pub(crate) fn settle_scroll(&mut self, viewport: Size) -> Result<(), NavigationError> {
         let Some(page) = self
             .page
@@ -4365,6 +4361,27 @@ impl Browser {
         Ok(handled || moved || scrolled)
     }
 
+    // reads the layout a node is in, the page's or that of the frame it is in
+    fn read_layout_with<T>(
+        &mut self,
+        viewport: Size,
+        node: NodeId,
+        read: impl FnOnce(&LayoutDocument, NodeId) -> Option<T>,
+    ) -> Result<Option<T>, NavigationError> {
+        let _fonts = crate::font::use_fonts(
+            self.fonts.clone(),
+            self.effective_dpr(self.viewport.device_pixel_ratio),
+        );
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        let Some(owner) = page.runtime.frame_of_node(node) else {
+            return Ok(read(&*self.layout(viewport)?, node));
+        };
+        let found = page
+            .runtime
+            .read_frame_layout(owner, |layout, _, nodes| read(layout, nodes.copy(node)?));
+        Ok(found.flatten())
+    }
+
     // up or down a line in a text area, as its lines were last laid out
     fn move_caret_by_line(&mut self) -> Result<bool, NavigationError> {
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
@@ -4376,17 +4393,11 @@ impl Browser {
             width: self.viewport.width,
             height: self.viewport.height,
         };
-        let (offset, x) = {
-            let _fonts = crate::font::use_fonts(
-                self.fonts.clone(),
-                self.effective_dpr(self.viewport.device_pixel_ratio),
-            );
-            let layout = self.layout(viewport)?;
-            let x = goal.or_else(|| layout.caret_x(line_move.node, caret));
-            let offset =
-                x.and_then(|x| layout.line_offset(line_move.node, caret, line_move.down, x));
-            (offset, x)
-        };
+        let mut x = goal;
+        let offset = self.read_layout_with(viewport, line_move.node, |layout, node| {
+            x = x.or_else(|| layout.caret_x(node, caret));
+            layout.line_offset(node, caret, line_move.down, x?)
+        })?;
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         page.runtime
             .finish_line_move(line_move, offset, x)
@@ -4409,7 +4420,13 @@ impl Browser {
             width: self.viewport.width,
             height: self.viewport.height,
         };
-        let screen = viewport.height * 0.875;
+        let focused = page.runtime.active_element();
+        let frame = page.runtime.focused_frame();
+        let frame_box = match frame {
+            Some(owner) => (self.layout(viewport)?.find_node_boxes(owner).first()).map(|b| b.rect),
+            None => None,
+        };
+        let screen = frame_box.map_or(viewport.height, |rect| rect.height) * 0.875;
         let (delta_x, delta_y) = match key {
             "Home" => (0.0, f32::MIN),
             "End" => (0.0, f32::MAX),
@@ -4424,23 +4441,38 @@ impl Browser {
             " " => (0.0, screen),
             _ => return Ok(false),
         };
-        let focused = page.runtime.active_element();
-        let middle = (viewport.width / 2.0, viewport.height / 2.0);
-        let (x, y) = match focused {
-            Some(node) => self
-                .layout(viewport)?
-                .find_node_boxes(node)
-                .first()
-                .map(|found| {
-                    (
-                        found.rect.x + found.rect.width / 2.0,
-                        found.rect.y + found.rect.height / 2.0,
-                    )
-                }),
-            None => self.pressed_at,
-        }
-        .filter(|&(x, y)| (0.0..viewport.width).contains(&x) && (0.0..viewport.height).contains(&y))
-        .unwrap_or(middle);
+        let middle =
+            |rect: crate::layout::Rect| (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let point = match focused {
+            Some(node) if focused != frame => {
+                self.read_layout_with(viewport, node, |layout, node| {
+                    layout
+                        .find_node_boxes(node)
+                        .first()
+                        .map(|found| middle(found.rect))
+                })?
+            }
+            _ => self.pressed_at,
+        };
+        let point = match frame {
+            Some(owner) => {
+                let layout = self.layout(viewport)?;
+                let place = match point {
+                    Some((x, y)) if focused != frame => layout.frame_place(owner, x, y),
+                    place => place,
+                };
+                // what the frame does not show scrolls from its middle
+                place
+                    .filter(|&(x, y)| layout.frame_point(owner, x, y).is_some_and(|at| at.2))
+                    .or(frame_box.map(middle))
+            }
+            None => point,
+        };
+        let (x, y) = point
+            .filter(|&(x, y)| {
+                (0.0..viewport.width).contains(&x) && (0.0..viewport.height).contains(&y)
+            })
+            .unwrap_or((viewport.width / 2.0, viewport.height / 2.0));
         self.scroll_at(viewport, x, y, delta_x, delta_y)
     }
 
@@ -4633,7 +4665,8 @@ impl Browser {
     // returns the viewport-clamped css bounding box of the focused text control for os ime popups
     pub fn focused_ime_cursor_rect(&mut self, viewport: Size) -> Option<[f32; 4]> {
         let runtime = &self.page.as_ref()?.runtime;
-        let caret = runtime.host_caret();
+        let frame = runtime.focused_frame();
+        let caret = runtime.host_caret().map(|(_, node, offset)| (node, offset));
         if caret.is_none() && !runtime.focused_text_control() {
             return None;
         }
@@ -4641,15 +4674,36 @@ impl Browser {
             self.fonts.clone(),
             self.effective_dpr(self.viewport.device_pixel_ratio),
         );
-        let tree = self.layout(viewport).ok()?;
-        let rect = match caret {
-            Some((_, node, offset)) => tree.host_caret_rect(node, offset),
+        let find = |tree: &LayoutDocument, caret: Option<(NodeId, usize)>| match caret {
+            Some((node, offset)) => tree.host_caret_rect(node, offset),
             None => {
                 let mut bounds = None;
                 Self::find_focused_control_rect(&tree.root, (0.0, 0.0), &mut bounds);
                 bounds
             }
-        }?;
+        };
+        let rect = match frame {
+            Some(owner) => {
+                let runtime = &mut self.page.as_mut()?.runtime;
+                let inner = runtime.read_frame_layout(owner, |tree, _, nodes| {
+                    let caret = match caret {
+                        Some((node, offset)) => Some((nodes.copy(node)?, offset)),
+                        None => None,
+                    };
+                    find(tree, caret)
+                })??;
+                let tree = self.layout(viewport).ok()?;
+                let (x, y) = tree.frame_place(owner, inner.x, inner.y)?;
+                let (right, bottom) = tree.frame_place(owner, inner.right(), inner.bottom())?;
+                crate::layout::Rect {
+                    x,
+                    y,
+                    width: right - x,
+                    height: bottom - y,
+                }
+            }
+            None => find(&*self.layout(viewport).ok()?, caret)?,
+        };
         if !rect.x.is_finite()
             || !rect.y.is_finite()
             || !rect.width.is_finite()
@@ -18358,6 +18412,15 @@ b</code></pre>
             heard(&mut browser, 20.0, 30.0, "click"),
             "F click HTML null -80,-20 30 -80,30 0,0|F dblclick HTML null -80,-20 30 -80,30 0,0"
         );
+        browser
+            .evaluate_script("f.contentDocument.body.insertAdjacentHTML('beforeend', '<input id=t style=\"position:absolute;left:10px;top:120px;width:80px;height:20px\">'); f.contentDocument.getElementById('t').focus(); take()")
+            .unwrap();
+        let caret = browser.focused_ime_cursor_rect(size).unwrap();
+        assert!((110.0..120.0).contains(&caret[0]), "{caret:?}");
+        assert!((120.0..140.0).contains(&caret[1]), "{caret:?}");
+        browser
+            .evaluate_script("f.contentWindow.focus(); take()")
+            .unwrap();
         let left = heard(&mut browser, 20.0, 30.0, "pointermove");
         assert!(left.starts_with("F mouseout i null -80,-20"), "{left}");
         assert!(left.contains("P mouseout f HTML 20,30"), "{left}");
