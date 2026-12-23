@@ -44,20 +44,26 @@ struct EventInterface {
 use Field::{Any, Core, CoreWritable, Flag, Method, Number, Text};
 
 // the events whose handler attribute on body sets the window's handler
-const BODY_SETS_ON_WINDOW: [&str; 16] = [
+const BODY_SETS_ON_WINDOW: [&str; 22] = [
     "blur",
+    "error",
     "focus",
     "load",
     "resize",
     "scroll",
+    "afterprint",
+    "beforeprint",
     "beforeunload",
     "hashchange",
+    "languagechange",
     "message",
+    "messageerror",
     "offline",
     "online",
     "pagehide",
     "pageshow",
     "popstate",
+    "rejectionhandled",
     "storage",
     "unhandledrejection",
     "unload",
@@ -1510,7 +1516,55 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
-    // the on* handler property of a node or the window
+    // the window whose handlers a body element's on* members stand for
+    fn body_window(&self, target: ListenerTarget, event: &str) -> Option<ListenerTarget> {
+        let ListenerTarget::Node(node) = target else {
+            return None;
+        };
+        if !BODY_SETS_ON_WINDOW.contains(&event) {
+            return None;
+        }
+        let root = {
+            let document = self.document.borrow();
+            let body = super::interfaces::interface_of(&document, node) == "HTMLBodyElement";
+            body.then(|| document.tree_root(node))?
+        };
+        if let Some(id) = self.frame_target_of_root(root) {
+            return Some(ListenerTarget::Object(id));
+        }
+        // a parsed document has no window
+        let parsed = matches!(self.document.borrow().kind(root), Some(NodeKind::Document));
+        (!parsed || root == self.document_node()).then_some(ListenerTarget::Window)
+    }
+
+    // an on* member as script reads it
+    pub(super) fn handler_member(&mut self, target: ListenerTarget, event: &str) -> Value {
+        let target = self.body_window(target, event).unwrap_or(target);
+        self.event_handler(target, event)
+    }
+
+    // an on* member as script sets it
+    pub(super) fn set_handler_member(
+        &mut self,
+        target: ListenerTarget,
+        event: &str,
+        value: Value,
+    ) -> Result<(), ScriptError> {
+        let Some(window) = self.body_window(target, event) else {
+            self.set_event_handler(target, event, value);
+            return Ok(());
+        };
+        let window = self.target_value(window);
+        let value = if is_primitive(&value) {
+            Value::Null
+        } else {
+            value
+        };
+        self.with_realm(0, |runtime| {
+            runtime.set_property(&window, &format!("on{event}"), value, false)
+        })
+    }
+
     // the on* handler of a node or the window; a node without a script-set handler falls back
     // to its inline attribute
     pub(super) fn event_handler(&mut self, target: ListenerTarget, event: &str) -> Value {
@@ -1529,11 +1583,9 @@ impl ScriptRuntime {
                     .and_then(|body| self.attribute_handler(body, event))
                     .unwrap_or(Value::Null);
             }
-            ListenerTarget::Node(node)
-                if BODY_SETS_ON_WINDOW.contains(&event)
-                    && self.document.borrow().body() == Some(node) =>
-            {
-                None
+            // heard at the window
+            ListenerTarget::Node(_) if self.body_window(target, event).is_some() => {
+                return Value::Null;
             }
             ListenerTarget::Node(node) => Some(node),
             ListenerTarget::Object(id) => {
@@ -1552,17 +1604,13 @@ impl ScriptRuntime {
                 if !is_primitive(&handler) {
                     return handler;
                 }
-                // these four are heard at the body itself in a frame
-                if !frame
-                    || !BODY_SETS_ON_WINDOW.contains(&event)
-                    || matches!(event, "blur" | "error" | "focus" | "scroll")
-                {
+                if !frame || !BODY_SETS_ON_WINDOW.contains(&event) {
                     return Value::Null;
                 }
-                let Some(body) = self.frame_body(id) else {
-                    return Value::Null;
-                };
-                return self.event_handler(ListenerTarget::Node(body), event);
+                return self
+                    .frame_body(id)
+                    .and_then(|body| self.attribute_handler(body, event))
+                    .unwrap_or(Value::Null);
             }
         };
         if let Some(handler) = self.event_handlers.get(&(target, event.to_string())) {
@@ -1662,8 +1710,17 @@ impl ScriptRuntime {
                 .insert(key, (source, Value::Undefined));
             return None;
         }
+        let parameters = if event == "error"
+            && self
+                .body_window(ListenerTarget::Node(node), event)
+                .is_some()
+        {
+            "event, source, lineno, colno, error"
+        } else {
+            "event"
+        };
         let compiled = self.with_realm(realm, |runtime| {
-            runtime.compile_function_text("event", &source)
+            runtime.compile_function_text(parameters, &source)
         });
         match compiled {
             Ok(handler) => {
@@ -1817,7 +1874,8 @@ impl ScriptRuntime {
             let handler = self.event_handler(target, event_type);
             if !matches!(handler, Value::Null) {
                 invoked = true;
-                let kind = if target == ListenerTarget::Window && event.interface == "ErrorEvent" {
+                let window = !matches!(target, ListenerTarget::Node(_));
+                let kind = if window && event.interface == "ErrorEvent" {
                     CallbackKind::ErrorHandler
                 } else {
                     CallbackKind::Handler

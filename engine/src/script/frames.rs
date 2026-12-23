@@ -1574,6 +1574,59 @@ impl ScriptRuntime {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_body_hands_its_window_handlers_to_the_window() {
+        let source = r#"
+            const b = document.body, f = () => {}, g = () => {};
+            for (const name of ["onhashchange", "onload", "onerror", "onblur", "onmessage"]) {
+                b[name] = f;
+                const set = window[name] === f;
+                window[name] = g;
+                const read = b[name] === g, loose = document.createElement("body")[name] === g;
+                b[name] = 5;
+                console.log(name, name in b, set, read, loose, window[name]);
+            }
+            b.onclick = f;
+            console.log(window.onclick, b.onclick === f, "onhashchange" in document.createElement("p"));
+            const parsed = new DOMParser().parseFromString("<body>", "text/html").body;
+            parsed.onhashchange = f;
+            console.log(window.onhashchange);
+            b.onhashchange = event => console.log("changed", event.currentTarget === window);
+            b.onblur = event => console.log("blur", event.target === window);
+            b.onerror = (...all) => { console.log("error", all.length); return true; };
+            b.dispatchEvent(new Event("hashchange"));
+            b.dispatchEvent(new Event("blur"));
+            dispatchEvent(new Event("hashchange"));
+            dispatchEvent(new Event("blur"));
+            dispatchEvent(new ErrorEvent("error", { message: "x" }));
+            const frame = document.querySelector("iframe"), inner = frame.contentWindow;
+            inner.document.body.onhashchange = () => console.log("inner");
+            console.log(typeof inner.onhashchange, inner.onhashchange === b.onhashchange);
+            inner.dispatchEvent(new Event("hashchange"));
+            inner.document.body.setAttribute("onerror", "parent.console.log(event, typeof lineno); return true");
+            inner.dispatchEvent(new inner.ErrorEvent("error", { message: "bad" }));
+        "#;
+        let (_, logs) = page("<body><iframe></iframe></body>", source);
+        assert_eq!(
+            logs,
+            [
+                "onhashchange true true true true null",
+                "onload true true true true null",
+                "onerror true true true true null",
+                "onblur true true true true null",
+                "onmessage true true true true null",
+                "null true false",
+                "null",
+                "changed true",
+                "blur true",
+                "error 5",
+                "function false",
+                "inner",
+                "bad number",
+            ]
+        );
+    }
+
     fn page(html: &str, source: &str) -> (ScriptRuntime, Vec<String>) {
         let document = crate::dom::Document::parse(html).expect("document");
         let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));

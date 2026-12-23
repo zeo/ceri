@@ -1734,6 +1734,30 @@ static INTERFACES: &[Interface] = &[
             ("aLink", Attr("alink")),
             ("bgColor", Attr("bgcolor")),
             ("background", Attr("background")),
+            ("onafterprint", Handler),
+            ("onbeforeprint", Handler),
+            ("onbeforeunload", Handler),
+            ("onblur", Handler),
+            ("onerror", Handler),
+            ("onfocus", Handler),
+            ("ongamepadconnected", Handler),
+            ("ongamepaddisconnected", Handler),
+            ("onhashchange", Handler),
+            ("onlanguagechange", Handler),
+            ("onload", Handler),
+            ("onmessage", Handler),
+            ("onmessageerror", Handler),
+            ("onoffline", Handler),
+            ("ononline", Handler),
+            ("onpagehide", Handler),
+            ("onpageshow", Handler),
+            ("onpopstate", Handler),
+            ("onrejectionhandled", Handler),
+            ("onresize", Handler),
+            ("onscroll", Handler),
+            ("onstorage", Handler),
+            ("onunhandledrejection", Handler),
+            ("onunload", Handler),
         ],
     },
     Interface {
@@ -3230,9 +3254,9 @@ impl ScriptRuntime {
         };
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         Ok(Some(match (name, member.access) {
-            (_, Access::Get) => self.event_handler(target, &name[2..]),
+            (_, Access::Get) => self.handler_member(target, &name[2..]),
             (_, Access::Set) => {
-                self.set_event_handler(target, &name[2..], first);
+                self.set_handler_member(target, &name[2..], first)?;
                 Value::Undefined
             }
             ("addEventListener", _) => {
