@@ -611,10 +611,9 @@ impl ResourceRequest {
     }
 }
 
-// a fetch outside the app origin, which the host allows or refuses on its own policy
-#[derive(Clone, Debug, PartialEq, Eq)]
 // what an outside request started with spawn_external reports, in this order: the head,
 // any number of chunks of the body, then done, or a failure at any point
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExternalEvent {
     Head {
         status: u16,
@@ -628,6 +627,7 @@ pub enum ExternalEvent {
 
 pub type ExternalReport = Box<dyn Fn(ExternalEvent) + Send>;
 
+// a fetch outside the app origin, which the host allows or refuses on its own policy
 #[derive(Clone)]
 pub struct ExternalRequest {
     url: String,
@@ -697,13 +697,13 @@ impl ExternalRequest {
     }
 }
 
-// only absolute https targets without credentials or fragments can leave the app origin
 // an absolute URL whose origin is not the app's own, a mailto: or tel: link included
 fn outside_app(reference: &str) -> bool {
     crate::weburl::Url::parse(reference.trim(), None)
         .is_some_and(|url| ![APP_ORIGIN, FILES_ORIGIN].contains(&url.origin().as_str()))
 }
 
+// only absolute https targets without credentials or fragments can leave the app origin
 pub fn external_url(reference: &str) -> Result<String, NavigationError> {
     let reference = reference.trim();
     let Some(rest) = reference.strip_prefix("https://") else {
@@ -5532,8 +5532,6 @@ impl Browser {
             .map(|(canvas, _)| canvas)
     }
 
-    // with planes, a video a presenter can show under the canvas comes back as its frame and
-    // where it goes, and the canvas leaves its box transparent
     // the canvas colour of the layout last made, for the window to show past a frame of an
     // earlier size
     pub(crate) fn canvas_color(&self) -> [u8; 3] {
@@ -5545,6 +5543,8 @@ impl Browser {
             })
     }
 
+    // with planes, a video a presenter can show under the canvas comes back as its frame and
+    // where it goes, and the canvas leaves its box transparent
     pub(crate) fn paint_planes(
         &self,
         viewport: Size,
@@ -6836,7 +6836,6 @@ fn place_in(html: &str, offset: usize) -> (u32, u32) {
     (line as u32, column as u32)
 }
 
-// the sheets as one text, each inside its element's media query when that has one
 // the page's sheet from its text, knowing which shadow tree each link inside one styles; a
 // style element inside one is read from the tree itself
 fn page_sheet(text: &str, sheets: &[(SheetSource, String)]) -> (Stylesheet, Vec<String>) {
@@ -6854,6 +6853,7 @@ fn page_sheet(text: &str, sheets: &[(SheetSource, String)]) -> (Stylesheet, Vec<
     (stylesheet, dropped)
 }
 
+// the sheets as one text, each inside its element's media query when that has one
 fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
     sheets
         .iter()

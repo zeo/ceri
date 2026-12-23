@@ -236,7 +236,6 @@ pub struct LayoutBox {
     pub(crate) control_focused: bool,
     // the axes its grip resizes, none where it shows all its overflow
     pub(crate) resize: Resize,
-    // how far the text area of a field is in from the left and the right of its border box
     // a text control's left and right insets, and its caret color
     pub(crate) control_insets: Option<Box<(f32, f32, Color)>>,
     pub children: Vec<Rc<LayoutBox>>,
@@ -2008,7 +2007,6 @@ impl<'a> Subject<'a> {
         icon.into_iter().chain(pieces)
     }
 
-    // text and element children in order, with generated boxes first and last
     // a details element without open shows its first summary child and nothing else
     fn closed_details_summary(self) -> Option<Option<NodeId>> {
         let element = self.element()?;
@@ -2031,6 +2029,7 @@ impl<'a> Subject<'a> {
         )
     }
 
+    // text and element children in order, with generated boxes first and last
     fn children(
         self,
         generated: &'a [Option<String>; 2],
@@ -7303,12 +7302,12 @@ impl LayoutDocument {
         Some((target.node, settled))
     }
 
-    // maps a pointer over a scrollbar thumb to the drag state that moves it
     // the element whose resize grip is under a point, and the axes it resizes
     pub(crate) fn resize_grip_at(&self, x: f32, y: f32) -> Option<(NodeId, Resize)> {
         resize_grip_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
     }
 
+    // maps a pointer over a scrollbar thumb to the drag state that moves it
     pub(crate) fn thumb_drag_at(&self, x: f32, y: f32) -> Option<ThumbDrag> {
         thumb_drag_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
     }

@@ -2776,8 +2776,6 @@ impl ScriptRuntime {
         ))
     }
 
-    // the nearest ancestor that places absolute boxes or is zoomed apart from the element, or the
-    // body, that offsetTop and offsetLeft measure from
     // an element whose display is contents has no box, only its children have
     fn displays_contents(&mut self, node: NodeId) -> bool {
         self.measure()
@@ -2790,6 +2788,8 @@ impl ScriptRuntime {
                 .unwrap_or(false)
     }
 
+    // the nearest ancestor that places absolute boxes or is zoomed apart from the element, or the
+    // body, that offsetTop and offsetLeft measure from
     fn offset_parent(&self, node: NodeId) -> Option<NodeId> {
         let own = *self.node_boxes(node).first()?;
         let document = self.document.borrow();

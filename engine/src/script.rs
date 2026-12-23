@@ -644,7 +644,7 @@ impl std::ops::DerefMut for ArrayData {
         &mut self.values
     }
 }
-// named properties set on arrays, keyed by allocation while the array is alive
+
 type NodeListHandle = Rc<NodeListData>;
 
 struct NodeListData {
@@ -685,7 +685,6 @@ struct WindowNames {
     nodes: HashMap<String, Vec<NodeId>>,
 }
 
-// the names an element gives the window it is in
 // the dom standard's valid element local name: past a leading ascii letter only what would
 // end the tag in markup is refused, and otherwise the name keeps to the xml-like characters
 pub(crate) fn valid_element_local_name(name: &str) -> bool {
@@ -703,6 +702,7 @@ pub(crate) fn valid_element_local_name(name: &str) -> bool {
     }
 }
 
+// the names an element gives the window it is in
 fn window_names(element: &crate::dom::Element) -> impl Iterator<Item = &str> {
     let named = matches!(
         element.name.as_str(),
@@ -6116,8 +6116,6 @@ impl ScriptRuntime {
         !self.async_waits.is_empty() || (self.socket_waker().is_none() && !self.workers.is_empty())
     }
 
-    // history entries were already added synchronously, so they reach the browser before any
-    // navigation queued alongside them
     // a page already on its way elsewhere skips the default action of what sent it there
     fn is_leaving(&self) -> bool {
         self.pending_navigation.is_some()
@@ -6129,6 +6127,8 @@ impl ScriptRuntime {
             })
     }
 
+    // history entries were already added synchronously, so they reach the browser before any
+    // navigation queued alongside them
     pub(crate) fn take_navigation_request(&mut self) -> Option<NavigationRequest> {
         if self.pending_history.is_empty() {
             self.pending_navigation.take()
@@ -8067,8 +8067,6 @@ impl ScriptRuntime {
             .map(Value::Element)
     }
 
-    // a form's control by its id or name, which reads as a member of the form, or every one
-    // that shares it
     // a form's controls take in the form-associated custom elements it owns
     fn query_nodes(&self, query: &LiveQuery) -> Vec<NodeId> {
         if let LiveQuery::SelectedOptions(select) = query {
@@ -8092,6 +8090,8 @@ impl ScriptRuntime {
         query.nodes(&self.document.borrow())
     }
 
+    // a form's control by its id or name, which reads as a member of the form, or every one
+    // that shares it
     fn form_named_control(&self, form: NodeId, name: &str) -> Option<Value> {
         if name.is_empty()
             || self
@@ -10013,8 +10013,6 @@ impl ScriptRuntime {
         Ok(true)
     }
 
-    // swaps every child of a node for one node or fragment, the way innerHTML and
-    // textContent replace content without firing removal steps for each child
     // the nodes innerText and outerText write: a text node per line, a br between lines
     fn rendered_text_fragment(&mut self, text: &str) -> NodeId {
         let mut document = self.document.borrow_mut();
@@ -10099,6 +10097,8 @@ impl ScriptRuntime {
         Ok(true)
     }
 
+    // swaps every child of a node for one node or fragment, the way innerHTML and
+    // textContent replace content without firing removal steps for each child
     fn replace_children_quietly(
         &mut self,
         parent: NodeId,
