@@ -982,11 +982,18 @@ impl ScriptRuntime {
                     _ => {
                         let mut options =
                             self.date_options(&argument(&arguments, 0), &argument(&arguments, 1))?;
-                        if options.is_empty() {
-                            options.fill_defaults(
-                                matches!(method, M::ToLocaleString | M::ToLocaleDateString),
-                                matches!(method, M::ToLocaleString | M::ToLocaleTimeString),
-                            );
+                        let date = !matches!(method, M::ToLocaleTimeString);
+                        let time = !matches!(method, M::ToLocaleDateString);
+                        let refused = match (date, time) {
+                            (true, false) if options.time_style.is_some() => Some("timeStyle"),
+                            (false, true) if options.date_style.is_some() => Some("dateStyle"),
+                            _ => None,
+                        };
+                        if let Some(name) = refused {
+                            return Err(self.type_error(format!("Invalid option : {name}")));
+                        }
+                        if !(date && options.has_date() || time && options.has_time()) {
+                            options.fill_defaults(date, time);
                         }
                         self.format_date_with(&options, &this)?
                     }

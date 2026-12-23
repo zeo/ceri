@@ -16,6 +16,8 @@ mod locale_texts;
 mod number_format;
 mod zone_names;
 
+pub(super) use date_patterns::Calendar;
+use date_patterns::CalendarDay;
 pub(super) use locale_texts::Texts;
 use locale_texts::speaks;
 use number_format::{
@@ -302,17 +304,27 @@ pub(super) fn zone_offset(zone: &str, time: f64) -> i32 {
     super::tz::lookup(zone).map_or(0, |(_, found)| found.offset((time / 1000.0).floor() as i64))
 }
 
+// whether text has the form of a unicode extension's type, as numberingSystem and calendar take
+fn is_type_name(text: &str) -> bool {
+    text.split('-').all(|part| {
+        (3..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct DateOptions {
     locale: String,
     // empty for the digits the locale uses by itself
     numbering: &'static str,
-    date_style: Option<String>,
-    time_style: Option<String>,
+    pub(super) date_style: Option<String>,
+    pub(super) time_style: Option<String>,
+    calendar: Calendar,
     weekday: Option<String>,
+    era: Option<String>,
     year: Option<String>,
     month: Option<String>,
     day: Option<String>,
+    day_period: Option<String>,
     hour: Option<String>,
     minute: Option<String>,
     second: Option<String>,
@@ -325,23 +337,23 @@ pub(super) struct DateOptions {
 }
 
 impl DateOptions {
-    // no component or style was asked for
-    pub(super) fn is_empty(&self) -> bool {
-        self.date_style.is_none()
-            && self.time_style.is_none()
-            && self.weekday.is_none()
-            && self.year.is_none()
-            && self.month.is_none()
-            && self.day.is_none()
-            && self.hour.is_none()
-            && self.minute.is_none()
-            && self.second.is_none()
-            && self.time_zone_name.is_none()
-            && self.fractional.is_none()
+    pub(super) fn has_date(&self) -> bool {
+        self.weekday.is_some() || self.year.is_some() || self.month.is_some() || self.day.is_some()
     }
 
-    // the components toLocaleString and its siblings show by default
+    pub(super) fn has_time(&self) -> bool {
+        self.day_period.is_some()
+            || self.hour.is_some()
+            || self.minute.is_some()
+            || self.second.is_some()
+            || self.fractional.is_some()
+    }
+
+    // the date and time shown where the options asked for neither of what is wanted
     pub(super) fn fill_defaults(&mut self, date: bool, time: bool) {
+        if self.date_style.is_some() || self.time_style.is_some() {
+            return;
+        }
         if date {
             self.year = Some("numeric".to_string());
             self.month = Some("numeric".to_string());
@@ -948,14 +960,10 @@ impl ScriptRuntime {
         options: &Value,
     ) -> Result<(String, &'static str), ScriptError> {
         let asked = self.option_text(options, "numberingSystem")?;
-        if let Some(name) = &asked {
-            let formed = name.split('-').all(|part| {
-                (3..=8).contains(&part.len())
-                    && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            });
-            if !formed {
-                return Err(self.range_error(format!("Invalid numberingSystem : {name}")));
-            }
+        if let Some(name) = &asked
+            && !is_type_name(name)
+        {
+            return Err(self.range_error(format!("Invalid numberingSystem : {name}")));
         }
         let asked = asked.as_deref().and_then(numbering_system);
         let Some(tag) = LocaleTag::parse(locale) else {
@@ -1264,6 +1272,13 @@ impl ScriptRuntime {
         options: &Value,
     ) -> Result<DateOptions, ScriptError> {
         let requested = self.locale_argument(locales)?;
+        self.date_option(options, "localeMatcher", &["lookup", "best fit"])?;
+        let calendar = self.option_text(options, "calendar")?;
+        if let Some(name) = &calendar
+            && !is_type_name(name)
+        {
+            return Err(self.range_error(format!("Invalid calendar : {name}")));
+        }
         let (locale, numbering) = self.numbering(&requested, options)?;
         let mut result = DateOptions {
             locale,
@@ -1272,35 +1287,32 @@ impl ScriptRuntime {
         };
         let numeric: &[&str] = &["numeric", "2-digit"];
         let text_or_numeric: &[&str] = &["numeric", "2-digit", "narrow", "short", "long"];
+        let names: &[&str] = &["narrow", "short", "long"];
         let styles: &[&str] = &["full", "long", "medium", "short"];
-        result.weekday = self.date_option(options, "weekday", &["narrow", "short", "long"])?;
-        result.year = self.date_option(options, "year", numeric)?;
-        result.month = self.date_option(options, "month", text_or_numeric)?;
-        result.day = self.date_option(options, "day", numeric)?;
-        result.hour = self.date_option(options, "hour", numeric)?;
-        result.minute = self.date_option(options, "minute", numeric)?;
-        result.second = self.date_option(options, "second", numeric)?;
-        result.time_zone_name = self.date_option(
-            options,
-            "timeZoneName",
-            &[
-                "short",
-                "long",
-                "shortOffset",
-                "longOffset",
-                "shortGeneric",
-                "longGeneric",
-            ],
-        )?;
-        result.date_style = self.date_option(options, "dateStyle", styles)?;
-        result.time_style = self.date_option(options, "timeStyle", styles)?;
         if !is_primitive(options) {
             result.hour12 = match self.get_property(options, "hour12")? {
                 Value::Undefined => None,
                 value => Some(value.truthy()),
             };
-            result.hour_cycle =
-                self.date_option(options, "hourCycle", &["h11", "h12", "h23", "h24"])?;
+        }
+        result.hour_cycle =
+            self.date_option(options, "hourCycle", &["h11", "h12", "h23", "h24"])?;
+        if let Some(zone) = self.option_text(options, "timeZone")? {
+            let Some(zone) = canonical_zone(&zone) else {
+                return Err(self.range_error(format!("Invalid time zone specified: {zone}")));
+            };
+            result.zone = Some(zone);
+        }
+        result.weekday = self.date_option(options, "weekday", names)?;
+        result.era = self.date_option(options, "era", names)?;
+        result.year = self.date_option(options, "year", numeric)?;
+        result.month = self.date_option(options, "month", text_or_numeric)?;
+        result.day = self.date_option(options, "day", numeric)?;
+        result.day_period = self.date_option(options, "dayPeriod", names)?;
+        result.hour = self.date_option(options, "hour", numeric)?;
+        result.minute = self.date_option(options, "minute", numeric)?;
+        result.second = self.date_option(options, "second", numeric)?;
+        if !is_primitive(options) {
             result.fractional = match self.get_property(options, "fractionalSecondDigits")? {
                 Value::Undefined => None,
                 value => {
@@ -1313,17 +1325,26 @@ impl ScriptRuntime {
                     Some(digits.floor() as u8)
                 }
             };
-            if let Some(zone) = self.option_text(options, "timeZone")? {
-                result.zone = Some(match canonical_zone(&zone) {
-                    Some(zone) => zone,
-                    None => {
-                        return Err(
-                            self.range_error(format!("Invalid time zone specified: {zone}"))
-                        );
-                    }
-                });
-            }
         }
+        result.time_zone_name = self.date_option(
+            options,
+            "timeZoneName",
+            &[
+                "short",
+                "long",
+                "shortOffset",
+                "longOffset",
+                "shortGeneric",
+                "longGeneric",
+            ],
+        )?;
+        self.date_option(options, "formatMatcher", &["basic", "best fit"])?;
+        result.date_style = self.date_option(options, "dateStyle", styles)?;
+        result.time_style = self.date_option(options, "timeStyle", styles)?;
+        let asked = calendar
+            .as_deref()
+            .and_then(|name| Calendar::named(name, &requested));
+        result.calendar = asked.unwrap_or_else(|| Calendar::of_locale(&requested));
         if let Some(tag) = LocaleTag::parse(&requested) {
             let cycle = tag
                 .keyword("hc")
@@ -1336,8 +1357,14 @@ impl ScriptRuntime {
                             .is_none_or(|held| held == *cycle)
                 });
             let mut kept = String::new();
-            if tag.keyword("ca") == Some("gregory") {
-                kept.push_str("-ca-gregory");
+            if let Some(named) = tag
+                .keyword("ca")
+                .and_then(|name| Calendar::named(name, &requested))
+                .filter(|named| calendar.is_none() || asked == Some(*named))
+            {
+                kept.push_str("-ca-");
+                kept.push_str(named.name());
+                result.calendar = named;
             }
             if let Some(cycle) = cycle {
                 kept.push_str("-hc-");
@@ -1352,15 +1379,10 @@ impl ScriptRuntime {
                 result.locale = format!("{base}-u{kept}{rest}");
             }
         }
-        let components = result.weekday.is_some()
-            || result.year.is_some()
-            || result.month.is_some()
-            || result.day.is_some()
-            || result.hour.is_some()
-            || result.minute.is_some()
-            || result.second.is_some()
-            || result.time_zone_name.is_some()
-            || result.fractional.is_some();
+        let components = result.has_date()
+            || result.has_time()
+            || result.era.is_some()
+            || result.time_zone_name.is_some();
         if components && (result.date_style.is_some() || result.time_style.is_some()) {
             return Err(self.type_error(
                 "Can't set option dateStyle or timeStyle together with date and time components",
@@ -1430,7 +1452,7 @@ impl ScriptRuntime {
         (local, offset, zone)
     }
 
-    // two times as one range the way icu writes it in english: fields both share above the
+    // two times as one range the way icu writes it: fields both share above the
     // largest that differs said once, a field the format lacks added when only it differs
     fn date_range_parts(
         &self,
@@ -1451,16 +1473,28 @@ impl ScriptRuntime {
         let fields = |time: f64| {
             let local = self.zoned(options, time);
             let days = (local / 86_400_000.0).floor();
-            let (year, month, day) = super::dates::civil_from_days(days);
-            let within = local - days * 86_400_000.0;
-            [
+            let CalendarDay {
+                current_era,
                 year,
                 month,
                 day,
+            } = options.calendar.day(days);
+            let within = local - days * 86_400_000.0;
+            [
+                if current_era { year } else { 1 - year } as f64,
+                month as f64,
+                day as f64,
                 (within / 3_600_000.0).floor(),
                 (within / 60_000.0).floor() % 60.0,
                 (within / 1000.0).floor() % 60.0,
             ]
+        };
+        let eras = |time: f64| {
+            let local = self.zoned(options, time);
+            options
+                .calendar
+                .day((local / 86_400_000.0).floor())
+                .current_era
         };
         let differs = fields(start)
             .iter()
@@ -1472,6 +1506,10 @@ impl ScriptRuntime {
             date_patterns::format_parts(options, local, offset, zone.as_deref())
         };
         let mut options = options.clone();
+        let same_era = eras(start) == eras(end);
+        if options.era.is_none() && !same_era {
+            options.era = Some("short".to_string());
+        }
         let mut ends = [view(&options, start), view(&options, end)];
         let shown = ends[0]
             .iter()
@@ -1516,6 +1554,21 @@ impl ScriptRuntime {
             part.kind == "month" && part.value.bytes().all(|byte| byte.is_ascii_digit())
         });
         let has_time = ends[0].iter().any(|part| part.kind == "hour");
+        let separator =
+            date_patterns::range_separator(&options, if same_era { largest } else { 6 });
+        // hours in the same half of a day name their part of it once
+        if options.day_period.is_some()
+            && largest <= 2
+            && let [one, other] =
+                [start, end].map(|time| (self.zoned(&options, time) / 43_200_000.0).floor())
+            && one == other
+            && let Some(at) = ends[0].iter().position(|part| part.kind == "dayPeriod")
+            && ends[1].get(at).is_some_and(|part| part.kind == "dayPeriod")
+        {
+            let leads = ends[0][at..].iter().any(|part| part.kind == "hour");
+            let kept = ends[usize::from(!leads)][at].value.clone();
+            ends[usize::from(leads)][at].value = kept;
+        }
         let collapses = largest < 3 || !(numeric_month || has_time);
         let same = |one: &date_patterns::Part, other: &date_patterns::Part| {
             one.kind == other.kind && one.value == other.value
@@ -1547,7 +1600,7 @@ impl ScriptRuntime {
         }
         let mut out = tag(&first[..prefix], "shared");
         out.extend(tag(&first[prefix..first.len() - suffix], "startRange"));
-        out.push(("literal", " \u{2013} ".to_string(), "shared"));
+        out.push(("literal", separator.to_string(), "shared"));
         out.extend(tag(&second[prefix..second.len() - suffix], "endRange"));
         out.extend(tag(&first[first.len() - suffix..], "shared"));
         out
@@ -1631,7 +1684,10 @@ impl ScriptRuntime {
                 Ok(self.intl_object(IntlState::Number(Rc::new(options)), prototype))
             }
             M::DateTimeFormatConstructor => {
-                let options = self.date_options(&first, &second)?;
+                let mut options = self.date_options(&first, &second)?;
+                if !options.has_date() && !options.has_time() {
+                    options.fill_defaults(true, false);
+                }
                 let prototype = self.intrinsics.intl_prototypes[1].clone();
                 Ok(self.intl_object(IntlState::Date(Rc::new(options)), prototype))
             }
@@ -2060,7 +2116,10 @@ impl ScriptRuntime {
                         "locale".to_string(),
                         Value::String(options.locale.as_str().into()),
                     ),
-                    ("calendar".to_string(), Value::String("gregory".into())),
+                    (
+                        "calendar".to_string(),
+                        Value::String(options.calendar.name().into()),
+                    ),
                     (
                         "numberingSystem".to_string(),
                         Value::String(options.numbering.into()),
@@ -2081,36 +2140,39 @@ impl ScriptRuntime {
                         Value::Bool(matches!(cycle, "h11" | "h12")),
                     ));
                 }
-                let defaulted = options.is_empty();
+                let styled = options.date_style.is_some() || options.time_style.is_some();
+                let components = if styled {
+                    Vec::new()
+                } else {
+                    date_patterns::components(options)
+                };
+                let shown = |name| {
+                    let found = components.iter().find(|(found, _)| *found == name);
+                    found.map(|(_, style)| *style)
+                };
                 let fields = [
-                    ("weekday", &options.weekday),
-                    ("year", &options.year),
-                    ("month", &options.month),
-                    ("day", &options.day),
-                    ("hour", &options.hour),
-                    ("minute", &options.minute),
-                    ("second", &options.second),
-                    ("timeZoneName", &options.time_zone_name),
-                    ("dateStyle", &options.date_style),
-                    ("timeStyle", &options.time_style),
+                    ("weekday", shown("weekday")),
+                    ("era", options.era.as_deref()),
+                    ("year", shown("year")),
+                    ("month", shown("month")),
+                    ("day", shown("day")),
+                    ("dayPeriod", shown("dayPeriod")),
+                    ("hour", shown("hour")),
+                    ("minute", shown("minute")),
+                    ("second", shown("second")),
+                    ("fractionalSecondDigits", None),
+                    ("timeZoneName", options.time_zone_name.as_deref()),
+                    ("dateStyle", options.date_style.as_deref()),
+                    ("timeStyle", options.time_style.as_deref()),
                 ];
-                for (name, value) in fields {
-                    let shown = match value {
-                        Some(value) => Some(value.clone()),
-                        None if defaulted && matches!(name, "year" | "month" | "day") => {
-                            Some("numeric".to_string())
-                        }
-                        None => None,
-                    };
-                    if let Some(shown) = shown {
-                        entries.push((name.to_string(), Value::String(shown.into())));
+                for (name, style) in fields {
+                    if let Some(style) = style {
+                        entries.push((name.to_string(), Value::String(style.into())));
+                    } else if name == "fractionalSecondDigits"
+                        && let Some(digits) = options.fractional
+                    {
+                        entries.push((name.to_string(), Value::Number(f64::from(digits))));
                     }
-                }
-                if let Some(digits) = options.fractional {
-                    entries.push((
-                        "fractionalSecondDigits".to_string(),
-                        Value::Number(f64::from(digits)),
-                    ));
                 }
                 entries
             }
@@ -2526,6 +2588,55 @@ mod tests {
             "RangeError",
         ];
         assert_eq!(seen.unwrap().split('|').collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn dates_follow_calendars_eras_and_day_periods() {
+        let document = Rc::new(RefCell::new(
+            crate::dom::Document::parse_markup("").unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document);
+        let source = r#"
+            const T = Date.UTC(2026, 11, 23, 15, 4, 5);
+            const show = (locale, options, ...times) => {
+                const format = new Intl.DateTimeFormat(locale, { timeZone: "UTC", ...options });
+                return times.length ? format.formatRange(...times) : format.format(T);
+            };
+            const zone = { timeZone: "UTC" };
+            [
+                show("fa"), show("th"), show("zh-TW-u-ca-roc"), show("fa", { calendar: "gregory" }),
+                show("en", { era: "short" }), show("en", { timeZoneName: "short" }),
+                show("en", { fractionalSecondDigits: 2 }), show("en", { hour: "numeric", dayPeriod: "long" }),
+                show("en", { weekday: "long", hour: "numeric", minute: "numeric" }),
+                show("en", { year: "numeric" }, Date.UTC(-300, 0), T),
+                show("en", { hour: "numeric", dayPeriod: "long" }, T, T + 3 * 3600000),
+                show("fa", { year: "numeric" }, Date.UTC(-300, 6), T),
+                new Date(T).toLocaleTimeString("en", { ...zone, era: "short" }),
+                new Intl.DateTimeFormat("fa", zone).resolvedOptions().calendar,
+                new Intl.DateTimeFormat("th-u-ca-gregory", zone).resolvedOptions().locale,
+                Intl.supportedValuesOf("calendar").join(),
+            ].join("\n")
+        "#;
+        let shown = runtime.evaluate_script(source).unwrap();
+        let expected = [
+            "\u{6f1}\u{6f4}\u{6f0}\u{6f5}/\u{6f1}\u{6f0}/\u{6f2}",
+            "23/12/2569",
+            "\u{6c11}\u{570b}115/12/23",
+            "\u{6f2}\u{6f0}\u{6f2}\u{6f6}/\u{6f1}\u{6f2}/\u{6f2}\u{6f3}",
+            "12/23/2026 AD",
+            "12/23/2026, UTC",
+            "00",
+            "3 in the afternoon",
+            "Wednesday 3:04 PM",
+            "301 BC \u{2013} 2026 AD",
+            "3 \u{2013} 6 in the evening",
+            "\u{200e}\u{2212}\u{6f9}\u{6f2}\u{6f1} \u{62a}\u{627} \u{6f1}\u{6f4}\u{6f0}\u{6f5}",
+            "AD, 3:04:05 PM",
+            "persian",
+            "th-u-ca-gregory",
+            "buddhist,gregory,persian,roc",
+        ];
+        assert_eq!(shown.lines().collect::<Vec<_>>(), expected);
     }
 
     #[test]

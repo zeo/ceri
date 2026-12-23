@@ -17,6 +17,7 @@ import sys
 import urllib.parse
 import urllib.request
 
+# a tag without a calendar is formatted in the gregorian one
 LOCALES = [
     "en-US", "en-GB", "en-AU", "en-CA", "en-IN", "en-IE", "en-NZ", "en-ZA", "en-SG",
     "de-DE", "de-AT", "de-CH", "fr-FR", "fr-CA", "fr-CH", "fr-BE", "es-ES", "es-MX", "es-419",
@@ -24,14 +25,15 @@ LOCALES = [
     "uk-UA", "pl-PL", "cs-CZ", "sk-SK", "sv-SE", "da-DK", "nb-NO", "fi-FI", "hu-HU", "ro-RO",
     "bg-BG", "hr-HR", "sr-RS", "sl-SI", "el-GR", "tr-TR", "he-IL", "ar-EG", "ar-SA", "fa-IR",
     "hi-IN", "bn-BD", "th-TH", "vi-VN", "id-ID", "ms-MY", "ja-JP", "ko-KR", "zh-CN", "zh-TW",
-    "zh-HK", "lt-LT", "lv-LV", "et-EE", "ca-ES", "fil-PH", "ur-PK", "ta-IN", "kk-KZ",
+    "zh-HK", "lt-LT", "lv-LV", "et-EE", "ca-ES", "fil-PH", "ur-PK", "ta-IN", "kk-KZ", "fa-AF",
+    "fa-IR-u-ca-persian", "fa-AF-u-ca-persian", "th-TH-u-ca-buddhist", "zh-TW-u-ca-roc",
 ]
 
-DATE_SKELETONS = 4 * 3 * 6 * 3
-TIME_SKELETONS = 5 * 3 * 3 * 7
+DATE_SKELETONS = 2 * 4 * 3 * 6 * 3
+TIME_SKELETONS = 8 * 3 * 3 * 7
 # dates, times, glue, the default hour, date and time styles, months, weekdays, day periods,
 # eras, digits and the GMT format, as the runtime reads them
-ROW = DATE_SKELETONS + TIME_SKELETONS + 4 + 1 + 4 + 4 + 72 + 56 + 2 + 4 + 1 + 10
+ROW = DATE_SKELETONS + TIME_SKELETONS + 6 + 1 + 4 + 4 + 72 + 56 + 2 + 78 + 6 + 1 + 10 + 12 * 5
 
 
 def edge_path(given):

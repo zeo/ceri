@@ -1,7 +1,7 @@
 // Intl.Locale over BCP 47 tags, with likely subtags, week data, hour cycles and time zones from
 // locale_data.rs, and Intl.supportedValuesOf answering what ceri's Intl formats
 
-use super::intl::{UNITS, default_numbering, numbering_systems, supported_zones};
+use super::intl::{Calendar, UNITS, default_numbering, numbering_systems, supported_zones};
 use super::locale_aliases::*;
 use super::locale_data::*;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
@@ -661,9 +661,11 @@ impl ScriptRuntime {
             LocaleMember::SupportedValuesOf => {
                 let key = arguments.first().cloned().unwrap_or(Value::Undefined);
                 let key = self.coerce_string(key)?;
-                // what ceri's Intl formats: the gregorian calendar only, and no collation types
+                // what ceri's Intl formats, with no collation types
                 let values: Vec<String> = match key.as_str() {
-                    "calendar" => vec!["gregory".to_string()],
+                    "calendar" => Calendar::ALL
+                        .map(|calendar| calendar.name().to_string())
+                        .to_vec(),
                     "collation" => Vec::new(),
                     "currency" => CURRENCIES.split(' ').map(str::to_string).collect(),
                     "numberingSystem" => numbering_systems()
@@ -705,7 +707,12 @@ impl ScriptRuntime {
             LocaleMember::Maximize => self.locale_object(prototype, tag.maximized()),
             LocaleMember::Minimize => self.locale_object(prototype, tag.minimized()),
             LocaleMember::Calendars => {
-                list(vec![tag.keyword("ca").unwrap_or("gregory").to_string()])
+                let own = Calendar::of_locale(&tag.tag()).name();
+                list(match tag.keyword("ca") {
+                    Some(calendar) => vec![calendar.to_string()],
+                    None if own == "gregory" => vec![own.to_string()],
+                    None => vec![own.to_string(), "gregory".to_string()],
+                })
             }
             LocaleMember::Collations => {
                 list(tag.keyword("co").map(str::to_string).into_iter().collect())
@@ -912,7 +919,7 @@ mod tests {
             document.borrow().element_text_content(out).as_deref(),
             Some(
                 "en-US-u-hc-h12-kn|en-US|US||true|h12|en-Latn-US|en|7|6,7|false|rtl|h23|Asia/Kolkata||\
-                 gregory|true|RangeError|TypeError|RangeError|RangeError|[object Intl.Locale]|en-US-u-hc-h12-kn"
+                 buddhist,gregory,persian,roc|true|RangeError|TypeError|RangeError|RangeError|[object Intl.Locale]|en-US-u-hc-h12-kn"
             )
         );
     }

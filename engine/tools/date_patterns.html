@@ -10,22 +10,34 @@ const WEEKDAYS = ["", "narrow", "short", "long"];
 const YEARS = ["", "2-digit", "numeric"];
 const MONTHS = ["", "2-digit", "numeric", "narrow", "short", "long"];
 const DAYS = ["", "2-digit", "numeric"];
-const HOURS = [["", undefined], ["numeric", true], ["2-digit", true], ["numeric", false], ["2-digit", false]];
+// the last three carry a day period, which a 24-hour clock leaves out
+const HOURS = [["", undefined], ["numeric", true], ["2-digit", true], ["numeric", false], ["2-digit", false], ["numeric", true, "long"], ["2-digit", true, "long"], ["", undefined, "long"]];
 const TWO = ["", "numeric", "2-digit"];
 const ZONE_NAMES = ["", "short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric"];
 const ZONE_LETTERS = { short: "z", long: "zzzz", shortOffset: "O", longOffset: "OOOO", shortGeneric: "v", longGeneric: "vvvv" };
-// 2024-07-04 is a Thursday: one-digit month, day, hour, minute and second
-const SAMPLE = Date.UTC(2024, 6, 4, 9, 5, 7, 123);
-const AFTERNOON = Date.UTC(2024, 6, 4, 15, 5, 7, 123);
-const MIDNIGHT = Date.UTC(2024, 6, 4, 0, 5, 7, 123);
+const HOUR = 3600000;
+
+// the fourth day of each month of the locale's calendar; the seventh month's, at 09:05:07, is
+// the sample time: month, day, hour, minute and second all have one digit
+function monthDays(locale) {
+  const calendar = new Intl.DateTimeFormat(locale).resolvedOptions().calendar;
+  const format = new Intl.DateTimeFormat(`en-u-ca-${calendar}`, { month: "numeric", day: "numeric", timeZone: "UTC" });
+  const days = [];
+  for (let time = Date.UTC(2024, 0, 1); time < Date.UTC(2025, 0, 1); time += 24 * HOUR) {
+    const parts = Object.fromEntries(format.formatToParts(time).map((part) => [part.type, part.value]));
+    if (parts.day === "4") days[Number(parts.month) - 1] = time;
+  }
+  return days;
+}
 
 const quote = (text) => /[A-Za-z']/.test(text) ? "'" + text.replace(/'/g, "''") + "'" : text;
 
-function names(locale) {
+function names(locale, days) {
+  const sample = days[6] + 9 * HOUR;
   const format = (options, time) => new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" }).formatToParts(time);
   const take = (parts, type) => (parts.find((part) => part.type === type) || { value: "" }).value;
   const monthsOf = (width, standalone) => Array.from({ length: 12 }, (_, month) => {
-    const time = Date.UTC(2024, month, 4);
+    const time = days[month];
     const named = take(format(standalone ? { month: width } : { month: width, day: "numeric" }, time), "month");
     // bulgarian and lithuanian write a short month with a day as digits and spell it out only
     // beside a weekday and year
@@ -36,23 +48,30 @@ function names(locale) {
   const months = [monthsOf("long", false), monthsOf("short", false), monthsOf("narrow", false), monthsOf("long", true), monthsOf("short", true), monthsOf("narrow", true)];
   // Intl has no short weekday width apart from abbreviated, so short repeats it
   const weekdays = [weekdaysOf("long", false), weekdaysOf("short", false), weekdaysOf("short", false), weekdaysOf("narrow", false), weekdaysOf("long", true), weekdaysOf("short", true), weekdaysOf("short", true), weekdaysOf("narrow", true)];
-  const periods = [take(format({ hour: "numeric", hour12: true }, SAMPLE), "dayPeriod"), take(format({ hour: "numeric", hour12: true }, AFTERNOON), "dayPeriod")];
+  const periods = [take(format({ hour: "numeric", hour12: true }, sample), "dayPeriod"), take(format({ hour: "numeric", hour12: true }, sample + 6 * HOUR), "dayPeriod")];
+  // the words for each hour, then for midnight and noon to the minute
+  const dayPeriods = ["narrow", "short", "long"].flatMap((width) => {
+    const word = (time) => take(format({ hour: "numeric", minute: "2-digit", hour12: true, dayPeriod: width }, days[6] + time), "dayPeriod");
+    return [...Array.from({ length: 24 }, (_, hour) => word((hour + 0.5) * HOUR)), word(0), word(12 * HOUR)];
+  });
   const eraOf = (width, time) => take(format({ era: width, year: "numeric" }, time), "era");
   const bc = Date.UTC(-100, 0, 1);
-  const eras = [eraOf("short", bc), eraOf("short", SAMPLE), eraOf("long", bc), eraOf("long", SAMPLE)];
+  const eras = ["narrow", "short", "long"].flatMap((width) => [eraOf(width, bc), eraOf(width, sample)]);
   const digits = new Intl.NumberFormat(locale, { useGrouping: false }).format(1234567890);
   const digitTable = digits[9] + digits.slice(0, 9);
-  return { months, weekdays, periods, eras, digits: digitTable };
+  return { days, months, weekdays, periods, dayPeriods, eras, digits: digitTable };
 }
 
 function pattern(locale, options, table) {
   const make = (time) => new Intl.DateTimeFormat(locale, { ...options, timeZone: options.timeZone || "UTC" }).formatToParts(time);
-  const morning = make(SAMPLE);
-  const afternoon = make(AFTERNOON);
-  const midnight = make(MIDNIGHT);
+  const start = table.days[6] + 5 * 60000 + 7123;
+  const weekday = new Date(start).getUTCDay();
+  const morning = make(start + 9 * HOUR);
+  const afternoon = make(start + 15 * HOUR);
+  const midnight = make(start);
   // july alone cannot tell a long month from a short one where both are the same word, as
   // german juli is, so april's form is matched as well
-  const april = (make(Date.UTC(2024, 3, 4, 9, 5, 7)).find((part) => part.type === "month") || { value: "" }).value;
+  const april = (make(table.days[3]).find((part) => part.type === "month") || { value: "" }).value;
   const fromNative = (value) => value.replace(/./g, (c) => { const index = table.digits.indexOf(c); return index < 0 ? c : String(index); });
   let out = "";
   morning.forEach((part, index) => {
@@ -73,11 +92,11 @@ function pattern(locale, options, table) {
       case "day": out += fromNative(value).length === 2 ? "dd" : "d"; break;
       case "weekday": {
         const forms = ["EEEE", "EEE", "EEEEEE", "EEEEE", "cccc", "ccc", "cccccc", "ccccc"];
-        const found = table.weekdays.findIndex((list) => list[4] === value);
+        const found = table.weekdays.findIndex((list) => list[weekday] === value);
         out += forms[found < 0 ? 1 : found];
         break;
       }
-      case "dayPeriod": out += value === table.periods[0] || value === table.periods[1] ? "a" : "B"; break;
+      case "dayPeriod": out += !options.dayPeriod && (value === table.periods[0] || value === table.periods[1]) ? "a" : "B"; break;
       case "hour": {
         const width = fromNative(value).length;
         const later = fromNative(afternoon[index].value);
@@ -95,6 +114,23 @@ function pattern(locale, options, table) {
     }
   });
   return out;
+}
+
+// what stands between the ends of a range, for each kind of format and each largest field that
+// differs: year, month, day, hour, minute
+function rangeSeparators(locale) {
+  const numeric = { year: "numeric", month: "numeric", day: "numeric" };
+  const clock = { hour: "numeric", minute: "numeric" };
+  const kinds = [numeric, { ...numeric, month: "short" }, { ...numeric, month: "long" }, { month: "numeric", day: "numeric" }, { month: "short", day: "numeric" }, { year: "numeric" }, { year: "numeric", month: "short" }, { year: "numeric", month: "long" }, { month: "short" }, { hour: "numeric" }, clock, { ...numeric, ...clock }];
+  const start = Date.UTC(2024, 4, 14, 8, 20);
+  const ends = [Date.UTC(2025, 7, 16, 8, 20), Date.UTC(2024, 7, 16, 8, 20), Date.UTC(2024, 4, 16, 8, 20), Date.UTC(2024, 4, 14, 10, 20), Date.UTC(2024, 4, 14, 8, 40)];
+  return kinds.flatMap((options) => ends.map((end) => {
+    const parts = new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" }).formatRangeToParts(start, end);
+    const second = parts.findIndex((part) => part.source === "endRange");
+    if (second < 0) return "";
+    const before = parts.slice(0, second).map((part) => part.value).join("");
+    return before.match(/\s*(?:[\u2010-\u2015~\uff5e\u301c\u81f3-]|\u062a\u0627)\s*$/)?.[0] ?? `?${before}`;
+  }));
 }
 
 function zoneParts(locale, table) {
@@ -116,39 +152,47 @@ function zoneParts(locale, table) {
 }
 
 const result = {};
-for (const locale of LOCALES) {
-  const table = names(locale);
+for (const tag of LOCALES) {
+  const locale = tag.includes("-u-") ? tag : `${tag}-u-ca-gregory`;
+  const table = names(locale, monthDays(locale));
   const values = [];
-  for (const weekday of WEEKDAYS) for (const year of YEARS) for (const month of MONTHS) for (const day of DAYS) {
+  for (const era of ["", "short"]) for (const weekday of WEEKDAYS) for (const year of YEARS) for (const month of MONTHS) for (const day of DAYS) {
     const options = {};
+    if (era) options.era = era;
     if (weekday) options.weekday = weekday;
     if (year) options.year = year;
     if (month) options.month = month;
     if (day) options.day = day;
     values.push(Object.keys(options).length ? pattern(locale, options, table) : "");
   }
-  for (const [hour, twelve] of HOURS) for (const minute of TWO) for (const second of TWO) for (const zone of ZONE_NAMES) {
+  for (const [hour, twelve, dayPeriod] of HOURS) for (const minute of TWO) for (const second of TWO) for (const zone of ZONE_NAMES) {
     const options = {};
     if (hour) { options.hour = hour; options.hour12 = twelve; }
+    if (dayPeriod) options.dayPeriod = dayPeriod;
     if (minute) options.minute = minute;
     if (second) options.second = second;
     if (zone) options.timeZoneName = zone;
-    values.push(Object.keys(options).length ? pattern(locale, options, table).trim() : "");
+    // a zone alone brings the default date along
+    const text = Object.keys(options).length ? pattern(locale, options, table).trim() : "";
+    values.push(hour || dayPeriod || minute || second ? text : text.replace(/'[^']*'/g, "").match(/[zvO]+/)?.[0] ?? "");
   }
-  // the date-time glue of each date style, read off combined patterns
-  const time = pattern(locale, { hour: "numeric", minute: "2-digit" }, table);
-  for (const date of [{ weekday: "long", year: "numeric", month: "long", day: "numeric" }, { year: "numeric", month: "long", day: "numeric" }, { year: "numeric", month: "short", day: "numeric" }, { year: "numeric", month: "numeric", day: "numeric" }]) {
-    const datePattern = pattern(locale, date, table);
-    const combined = pattern(locale, { ...date, hour: "numeric", minute: "2-digit" }, table);
-    values.push(combined.includes(datePattern) && combined.includes(time) ? combined.replace(datePattern, "{1}").replace(time, "{0}") : "{1}, {0}");
+  // the glue of a date and a time for each date style, then of a weekday and a time with
+  // minutes and without
+  const clock = { hour: "numeric", minute: "2-digit" };
+  const numeric = { year: "numeric", month: "numeric", day: "numeric" };
+  for (const [date, time] of [[{ ...numeric, weekday: "long", month: "long" }, clock], [{ ...numeric, month: "long" }, clock], [{ ...numeric, month: "short" }, clock], [numeric, clock], [{ weekday: "long" }, clock], [{ weekday: "long" }, { hour: "numeric" }]]) {
+    const [datePattern, timePattern, combined] = [date, time, { ...date, ...time }].map((options) => pattern(locale, options, table));
+    // a weekday beside a time can take its other form
+    const joined = [datePattern, datePattern.replaceAll("c", "E")].find((text) => combined.includes(text) && combined.includes(timePattern));
+    values.push(joined ? combined.replace(joined, "{1}").replace(timePattern, "{0}") : "{1}, {0}");
   }
   values.push(pattern(locale, { hour: "numeric" }, table));
   for (const style of ["full", "long", "medium", "short"]) values.push(pattern(locale, { dateStyle: style }, table));
   for (const style of ["full", "long", "medium", "short"]) values.push(pattern(locale, { timeStyle: style }, table));
   for (const list of table.months) values.push(...list);
   for (const list of table.weekdays) values.push(...list);
-  values.push(...table.periods, ...table.eras, table.digits, ...zoneParts(locale, table));
-  result[locale] = values;
+  values.push(...table.periods, ...table.dayPeriods, ...table.eras, table.digits, ...zoneParts(locale, table), ...rangeSeparators(locale));
+  result[tag] = values;
 }
 document.getElementById("out").textContent = JSON.stringify(result);
 </script>

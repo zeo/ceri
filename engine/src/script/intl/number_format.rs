@@ -153,6 +153,12 @@ fn numbering_of(texts: &Texts) -> &'static str {
         .unwrap_or("latn")
 }
 
+// the minus a locale writes before a numbering system's digits
+pub(super) fn minus_sign(locale: &str, system: &'static str) -> String {
+    let texts = NumberTexts::new(locale, system);
+    texts.sign(true).replace('-', texts.symbol(MINUS))
+}
+
 impl NumberTexts {
     fn new(locale: &str, system: &'static str) -> NumberTexts {
         let texts = Texts::formats(locale);
