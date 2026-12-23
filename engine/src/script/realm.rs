@@ -701,7 +701,6 @@ const HOST_INTERFACES: &[&str] = &[
     "DOMStringMap",
     "SVGAnimatedString",
     "CSSStyleDeclaration",
-    "StyleSheetList",
     "MediaQueryList",
     "FileList",
     "DataTransferItem",
@@ -3917,6 +3916,11 @@ impl ScriptRuntime {
                     }
                     None => match &borrowed.class {
                         ObjectClass::String(text) => string_own_property(text, key),
+                        ObjectClass::RuleList(_) => super::operations::exotic_own(&borrowed, key)
+                            .map(|value| Property {
+                                writable: false,
+                                ..Property::data(value)
+                            }),
                         _ => None,
                     },
                 }
@@ -4123,6 +4127,12 @@ impl ScriptRuntime {
                         .take_while(|key| array_index(key).is_some())
                         .count();
                     keys.insert(insert_at, "length".to_string());
+                }
+                if let ObjectClass::RuleList(_) = &borrowed.class
+                    && !symbols
+                {
+                    let count = super::operations::exotic_length(&borrowed);
+                    keys.splice(0..0, (0..count).map(|index| index.to_string()));
                 }
                 keys
             }

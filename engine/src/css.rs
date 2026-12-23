@@ -20910,12 +20910,15 @@ fn parse_time(value: &str) -> Option<f64> {
 
 // the next statement or block of a stylesheet or rule body, skipping strings, escapes and
 // parenthesized text such as url(data:...;...) when looking for its end
-enum CssItem<'a> {
+pub(crate) enum CssItem<'a> {
     Statement(&'a str),
     Block { header: &'a str, body: &'a str },
 }
 
-fn next_css_item<'a>(source: &'a str, cursor: &mut usize) -> Option<Result<CssItem<'a>, String>> {
+pub(crate) fn next_css_item<'a>(
+    source: &'a str,
+    cursor: &mut usize,
+) -> Option<Result<CssItem<'a>, String>> {
     let bytes = source.as_bytes();
     while *cursor < bytes.len() && (bytes[*cursor].is_ascii_whitespace() || bytes[*cursor] == b';')
     {
@@ -27199,6 +27202,22 @@ pub(crate) fn style_declarations(text: &str) -> Vec<Declaration> {
     declarations.retain(|declaration| names_property(&declaration.property));
     for declaration in &mut declarations {
         declaration.value = specified_text(&declaration.property, &declaration.value);
+    }
+    declarations
+}
+
+// the declarations of an at-rule such as @font-face, whose names need not be properties
+pub(crate) fn descriptor_declarations(text: &str) -> Vec<Declaration> {
+    let mut declarations = Vec::new();
+    let mut cursor = 0;
+    while let Some(item) = next_css_item(text, &mut cursor) {
+        let Ok(CssItem::Statement(text)) = item else {
+            continue;
+        };
+        if let Ok(mut declaration) = split_declaration(text) {
+            declaration.value = specified_text(&declaration.property, &declaration.value);
+            declarations.push(declaration);
+        }
     }
     declarations
 }
@@ -34565,7 +34584,7 @@ fn default_display(name: &str) -> Display {
     }
 }
 
-fn without_comments(source: &str) -> Cow<'_, str> {
+pub(crate) fn without_comments(source: &str) -> Cow<'_, str> {
     if source.contains("/*") {
         Cow::Owned(strip_comments(source).0)
     } else {

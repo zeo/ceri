@@ -1566,10 +1566,17 @@ impl ScriptRuntime {
                         let proxy = proxy.clone();
                         drop(borrowed);
                         return self.proxy_get_tail(&proxy, key, receiver);
-                    } else if let ObjectClass::Svg(_) | ObjectClass::Transfer(_) = &borrowed.class {
+                    } else if let ObjectClass::Svg(_)
+                    | ObjectClass::Transfer(_)
+                    | ObjectClass::CssRule(_)
+                    | ObjectClass::MediaList(_) = &borrowed.class
+                    {
                         let indexed = match &borrowed.class {
                             ObjectClass::Svg(list) => self.svg_index(list, key),
                             ObjectClass::Transfer(object) => object.index(key),
+                            ObjectClass::CssRule(_) | ObjectClass::MediaList(_) => {
+                                self.css_index(&current, key)
+                            }
                             _ => None,
                         };
                         if let Some(value) = indexed {
@@ -3121,11 +3128,7 @@ impl ScriptRuntime {
                 let keys: Vec<String> = {
                     let borrowed = object.borrow();
                     let mut keys = Vec::new();
-                    if let ObjectClass::String(text) = &borrowed.class {
-                        keys.extend(
-                            (0..super::strings::utf16_length(text)).map(|index| index.to_string()),
-                        );
-                    }
+                    keys.extend((0..exotic_length(&borrowed)).map(|index| index.to_string()));
                     borrowed.collect_enumerable_keys(include_symbols, &mut keys);
                     keys
                 };
@@ -3286,8 +3289,8 @@ impl ScriptRuntime {
                 } else {
                     0
                 };
-                let keys: Rc<[JsStr]> = if let ObjectClass::String(text) = &borrowed.class {
-                    let mut keys: Vec<JsStr> = (0..super::strings::utf16_length(text))
+                let keys: Rc<[JsStr]> = if exotic_length(&borrowed) > 0 {
+                    let mut keys: Vec<JsStr> = (0..exotic_length(&borrowed))
                         .map(|index| JsStr::from(index.to_string()))
                         .collect();
                     borrowed.visit_for_in_keys(|key, enumerable| {
@@ -3374,11 +3377,7 @@ impl ScriptRuntime {
                     );
                     let borrowed = object.borrow();
                     let mut keys = Vec::new();
-                    if let ObjectClass::String(text) = &borrowed.class {
-                        keys.extend(
-                            (0..super::strings::utf16_length(text)).map(|index| index.to_string()),
-                        );
-                    }
+                    keys.extend((0..exotic_length(&borrowed)).map(|index| index.to_string()));
                     borrowed.collect_enumerable_keys(false, &mut keys);
                     drop(borrowed);
                     if is_deferred {
@@ -3406,12 +3405,10 @@ impl ScriptRuntime {
                         current = borrowed.prototype_or(&self.intrinsics);
                         continue;
                     }
-                    if let ObjectClass::String(text) = &borrowed.class {
-                        for index in 0..super::strings::utf16_length(text) {
-                            let key = index.to_string();
-                            if seen.insert(key.clone()) {
-                                keys.push(key);
-                            }
+                    for index in 0..exotic_length(&borrowed) {
+                        let key = index.to_string();
+                        if seen.insert(key.clone()) {
+                            keys.push(key);
                         }
                     }
                     borrowed.visit_for_in_keys(|key, enumerable| {
@@ -3440,12 +3437,10 @@ impl ScriptRuntime {
                         current = borrowed.prototype_or(&self.intrinsics);
                         continue;
                     }
-                    if let ObjectClass::String(text) = &borrowed.class {
-                        for index in 0..super::strings::utf16_length(text) {
-                            let key = index.to_string();
-                            if seen.insert(key.clone()) {
-                                keys.push(key);
-                            }
+                    for index in 0..exotic_length(&borrowed) {
+                        let key = index.to_string();
+                        if seen.insert(key.clone()) {
+                            keys.push(key);
                         }
                     }
                     borrowed.visit_for_in_keys(|key, enumerable| {
@@ -3474,12 +3469,10 @@ impl ScriptRuntime {
                         current = borrowed.prototype_or(&self.intrinsics);
                         continue;
                     }
-                    if let ObjectClass::String(text) = &borrowed.class {
-                        for index in 0..super::strings::utf16_length(text) {
-                            let key = index.to_string();
-                            if seen.insert(key.clone()) {
-                                keys.push(key);
-                            }
+                    for index in 0..exotic_length(&borrowed) {
+                        let key = index.to_string();
+                        if seen.insert(key.clone()) {
+                            keys.push(key);
                         }
                     }
                     borrowed.visit_for_in_keys(|key, enumerable| {
@@ -4667,8 +4660,17 @@ fn step_state(
     }
 }
 
+// how many indices an object answers from its internal slot
+pub(super) fn exotic_length(object: &JsObject) -> usize {
+    match &object.class {
+        ObjectClass::String(text) => super::strings::utf16_length(text),
+        ObjectClass::RuleList(array) => array.borrow().values.len(),
+        _ => 0,
+    }
+}
+
 // own properties computed from an object's internal slot rather than stored
-fn exotic_own(object: &JsObject, key: &str) -> Option<Value> {
+pub(super) fn exotic_own(object: &JsObject, key: &str) -> Option<Value> {
     match &object.class {
         ObjectClass::String(text) => {
             if key == "length" {
@@ -4676,6 +4678,10 @@ fn exotic_own(object: &JsObject, key: &str) -> Option<Value> {
             }
             let index = array_index(key)?;
             super::strings::unit_at_js(text, index as usize)
+        }
+        ObjectClass::RuleList(array) => {
+            let index = array_index(key)?;
+            array.borrow().values.get(index as usize).cloned()
         }
         _ => None,
     }

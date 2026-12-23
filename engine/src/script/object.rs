@@ -392,6 +392,9 @@ pub(super) enum ObjectClass {
     // a CSSStyleSheet, and a rule it lists
     Sheet(Rc<super::cssom::SheetState>),
     CssRule(Rc<super::cssom::RuleState>),
+    // a CSSRuleList or StyleSheetList over its array, and the MediaList of a rule or sheet
+    RuleList(super::ArrayHandle),
+    MediaList(ObjectHandle),
     // an Intl.Segmenter, the segments of a string, or an iterator over them
     Segmenter(Rc<super::segmenter::SegmenterState>),
     DisposableStack(Rc<super::disposables::DisposableStack>),
@@ -1691,6 +1694,9 @@ fn class_jit_flags(class: &ObjectClass) -> u8 {
         | ObjectClass::DeferredModuleNamespace(_)
         | ObjectClass::Svg(_)
         | ObjectClass::Transfer(_)
+        | ObjectClass::CssRule(_)
+        | ObjectClass::RuleList(_)
+        | ObjectClass::MediaList(_)
         | ObjectClass::Arguments(Some(_)) => JIT_FLAG_NO_PROTO_IC,
         _ => 0,
     }

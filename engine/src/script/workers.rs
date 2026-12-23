@@ -210,7 +210,8 @@ const WINDOW_INTERFACES: &str = "\
     AudioDestinationNode AudioListener AudioNode AudioParam AudioParamMap \
     AudioScheduledSourceNode AudioWorklet AudioWorkletNode BaseAudioContext BiquadFilterNode \
     BlobEvent CDATASection CSS CSSCharsetRule CSSConditionRule CSSContainerRule \
-    CSSFontFaceRule CSSGroupingRule CSSImageValue CSSImportRule CSSKeyframesRule \
+    CSSFontFaceRule CSSGroupingRule CSSImageValue CSSImportRule CSSKeyframeRule \
+    CSSKeyframesRule CSSNestedDeclarations CSSRuleList MediaList \
     CSSLayerBlockRule CSSLayerStatementRule CSSMatrixComponent CSSMediaRule CSSNamespaceRule \
     CSSPageRule CSSPerspective CSSRotate CSSRule CSSScale CSSScopeRule CSSSkew \
     CSSStartingStyleRule CSSStyleDeclaration CSSStyleRule CSSStyleSheet CSSSupportsRule \

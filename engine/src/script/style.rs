@@ -57,29 +57,39 @@ impl ScriptRuntime {
             .set_attribute(node, "style", text);
     }
 
-    // declares a property in an element's style attribute, or takes it out for an empty value;
-    // a value the property does not take changes nothing
+    // declares a property in an element's style attribute, or takes it out for an empty value
     pub(super) fn set_inline_style(&self, node: NodeId, name: &str, value: &str, important: bool) {
         let mut block = self.inline_style(node);
-        if value.is_empty() {
-            if !block.remove(properties::standard(name)) {
-                return;
-            }
-        } else {
-            if block.holds(name, value, important) {
-                return;
-            }
-            let Some(declaration) = crate::css::style_declaration(name, value, important) else {
-                return;
-            };
-            if block.holds(&declaration.property, &declaration.value, important) {
-                return;
-            }
-            block.set(declaration);
+        if !block.edit(name, value, important) {
+            return;
         }
         let edited = std::mem::take(&mut *block);
         drop(block);
         self.store_inline_style(node, edited);
+    }
+
+    // reads the declarations behind a style object: a rule's, or an element's style attribute
+    fn read_block<T>(
+        &self,
+        handle: &ElementHandle,
+        read: impl FnOnce(&DeclarationBlock) -> T,
+    ) -> T {
+        match Self::css_rule(&handle.object) {
+            Some(rule) => read(&rule.block().borrow()),
+            None => read(&self.inline_style(handle.id)),
+        }
+    }
+
+    fn set_style(&self, handle: &ElementHandle, name: &str, value: &str, important: bool) {
+        match Self::css_rule(&handle.object) {
+            Some(rule) => {
+                let edited = rule.block().borrow_mut().edit(name, value, important);
+                if edited {
+                    self.rule_style_changed(&rule);
+                }
+            }
+            None => self.set_inline_style(handle.id, name, value, important),
+        }
     }
 
     pub(super) fn inline_declarations(&self, node: NodeId) -> Vec<(String, String)> {
@@ -102,23 +112,25 @@ impl ScriptRuntime {
             "setProperty" => return method(StyleMethod::Set),
             "removeProperty" => return method(StyleMethod::Remove),
             "item" => return method(StyleMethod::Item),
-            "cssText" => Value::String(self.inline_style(handle.id).text().into()),
-            "length" => Value::Number(self.inline_style(handle.id).names().len() as f64),
+            "cssText" => Value::String(self.read_block(&handle, DeclarationBlock::text).into()),
+            "length" => Value::Number(self.read_block(&handle, |block| block.names().len()) as f64),
+            "parentRule" if Self::css_rule(&handle.object).is_some() => {
+                Value::Object(handle.object.clone())
+            }
             "parentRule" => Value::Null,
             _ => {
                 if let Some(index) = array_index(property) {
-                    let block = self.inline_style(handle.id);
-                    return Ok(block
-                        .names()
-                        .get(index as usize)
-                        .map_or(Value::Undefined, |name| Value::String((*name).into())));
+                    return Ok(self.read_block(&handle, |block| {
+                        (block.names().get(index as usize))
+                            .map_or(Value::Undefined, |name| Value::String((*name).into()))
+                    }));
                 }
                 let Some(name) = style_member(property) else {
                     return Err(runtime_error(format!(
                         "CSSStyleDeclaration has no property {property}"
                     )));
                 };
-                let value = self.inline_style(handle.id).get(properties::standard(name));
+                let value = self.read_block(&handle, |block| block.get(properties::standard(name)));
                 Value::String(value.map_or(String::new(), |(value, _)| value).into())
             }
         })
@@ -126,9 +138,15 @@ impl ScriptRuntime {
 
     pub(super) fn assign_style(&self, handle: &ElementHandle, property: &str, value: &str) {
         if property == "cssText" {
-            self.store_inline_style(handle.id, DeclarationBlock::parse(value));
+            match Self::css_rule(&handle.object) {
+                Some(rule) => {
+                    rule.set_text(value);
+                    self.rule_style_changed(&rule);
+                }
+                None => self.store_inline_style(handle.id, DeclarationBlock::parse(value)),
+            }
         } else if let Some(name) = style_member(property) {
-            self.set_inline_style(handle.id, name, value, false);
+            self.set_style(handle, name, value, false);
         }
     }
 
@@ -138,12 +156,12 @@ impl ScriptRuntime {
         method: StyleMethod,
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
-        let node = handle.id;
         if method == StyleMethod::Item {
             let index =
                 super::operations::to_uint32_number(self.coerce_number(argument(arguments, 0))?);
-            let block = self.inline_style(node);
-            let name = block.names().get(index as usize).map(|name| (*name).into());
+            let name = self.read_block(handle, |block| {
+                block.names().get(index as usize).map(|name| (*name).into())
+            });
             return Ok(Value::String(name.unwrap_or_default()));
         }
         let mut name = self.coerce_string(argument(arguments, 0))?;
@@ -158,13 +176,13 @@ impl ScriptRuntime {
             };
             let important = priority.eq_ignore_ascii_case("important");
             if important || priority.is_empty() {
-                self.set_inline_style(node, &name, &value, important);
+                self.set_style(handle, &name, &value, important);
             }
             return Ok(Value::Undefined);
         }
-        let held = self.inline_style(node).get(properties::standard(&name));
+        let held = self.read_block(handle, |block| block.get(properties::standard(&name)));
         if method == StyleMethod::Remove {
-            self.set_inline_style(node, &name, "", false);
+            self.set_style(handle, &name, "", false);
         }
         Ok(Value::String(match held {
             None => "".into(),
@@ -183,26 +201,28 @@ impl ScriptRuntime {
 
     // what a style object enumerates: the longhands it declares by number, then every property
     pub(super) fn style_entries(&self, handle: &ElementHandle) -> Vec<(String, Value)> {
-        let block = self.inline_style(handle.id);
-        let declared = (block.names().into_iter().enumerate())
-            .map(|(index, name)| (index.to_string(), Value::String(name.into())));
-        let mut entries: Vec<_> = declared.collect();
-        for name in properties::names() {
-            if let Some(name) = style_member(name) {
-                let value = block
-                    .get(properties::standard(name))
-                    .map_or(String::new(), |(value, _)| value);
-                entries.push((member_name(name), Value::String(value.into())));
+        self.read_block(handle, |block| {
+            let declared = (block.names().into_iter().enumerate())
+                .map(|(index, name)| (index.to_string(), Value::String(name.into())));
+            let mut entries: Vec<_> = declared.collect();
+            for name in properties::names() {
+                if let Some(name) = style_member(name) {
+                    let value = block
+                        .get(properties::standard(name))
+                        .map_or(String::new(), |(value, _)| value);
+                    entries.push((member_name(name), Value::String(value.into())));
+                }
             }
-        }
-        entries
+            entries
+        })
     }
 
     pub(super) fn style_names(&self, handle: &ElementHandle) -> Vec<Value> {
-        let block = self.inline_style(handle.id);
-        (block.names().into_iter())
-            .map(|name| Value::String(name.into()))
-            .collect()
+        self.read_block(handle, |block| {
+            (block.names().into_iter())
+                .map(|name| Value::String(name.into()))
+                .collect()
+        })
     }
 }
 

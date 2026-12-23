@@ -110,6 +110,35 @@ impl DeclarationBlock {
         block
     }
 
+    // the same for an at-rule's descriptors, where the last of each name counts
+    pub(super) fn descriptors(text: &str) -> Self {
+        let mut block = Self::default();
+        for declaration in crate::css::descriptor_declarations(text) {
+            block.0.retain(|held| held.property != declaration.property);
+            block.0.push(declaration);
+        }
+        block
+    }
+
+    // declares a property, or takes it out for an empty value, and says whether that changed
+    // anything; a value the property does not take changes nothing
+    pub(super) fn edit(&mut self, name: &str, value: &str, important: bool) -> bool {
+        if value.is_empty() {
+            return self.remove(properties::standard(name));
+        }
+        if self.holds(name, value, important) {
+            return false;
+        }
+        let Some(declaration) = crate::css::style_declaration(name, value, important) else {
+            return false;
+        };
+        if self.holds(&declaration.property, &declaration.value, important) {
+            return false;
+        }
+        self.set(declaration);
+        true
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = String::new();
         for declaration in &self.0 {

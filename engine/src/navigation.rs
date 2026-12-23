@@ -17937,6 +17937,131 @@ b</code></pre>
         browser.page.as_ref().expect("page").runtime.logs().to_vec()
     }
 
+    fn logged(html: &str, source: &str) -> Vec<String> {
+        let mut browser = Browser::new(bundle(html));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("the page loads");
+        browser.evaluate_script(source).expect("the script runs");
+        logs(&browser)
+    }
+
+    #[test]
+    fn editing_a_rule_restyles_the_page_and_keeps_the_rule() {
+        let logs = logged(
+            "<style>.a { color: red; & b { color: red } } @media (min-width: 1px) { p { color: red } }</style>\
+             <div class=a><b>x</b></div><p>y</p>",
+            r#"
+            const rules = document.styleSheets[1].cssRules;
+            const [rule, media] = rules;
+            const color = name => getComputedStyle(document.querySelector(name)).color;
+            const inner = media.cssRules[0];
+            rule.style.color = 'blue';
+            rule.cssRules[0].style.setProperty('color', 'lime', 'important');
+            inner.style = 'color: blue';
+            console.log(color('.a'), color('b'), color('p'));
+            console.log(rules[0] === rule, media.cssRules[0] === inner, inner.parentRule === media);
+            console.log(rule.style === rule.style, rule.style.parentRule === rule);
+            rule.selectorText = 'p';
+            rule.selectorText = '!!';
+            console.log(rule.selectorText, color('.a'));
+            media.media.mediaText = 'print';
+            console.log(media.conditionText, media.media[0], color('p'));
+            "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "rgb(0, 0, 255) rgb(0, 255, 0) rgb(0, 0, 255)",
+                "true true true",
+                "true true",
+                "p rgb(0, 0, 0)",
+                "print print rgb(0, 0, 255)",
+            ]
+        );
+    }
+
+    #[test]
+    fn rules_go_in_and_out_of_the_rule_that_holds_them() {
+        let logs = logged(
+            "<style>@media all { p { color: red } } p { top: 1px } @keyframes k { from { top: 1px } }</style><p>y</p>",
+            r#"
+            const [media, style, frames] = document.styleSheets[1].cssRules;
+            const color = () => getComputedStyle(document.querySelector('p')).color;
+            const list = media.cssRules, first = list[0];
+            console.log(media.insertRule('p { color: blue }', 1), list.length, color());
+            media.deleteRule(1);
+            console.log(list.length, list[1], color());
+            media.deleteRule(0);
+            first.style.color = 'lime';
+            console.log(first.parentRule, first.parentStyleSheet, first.cssText, color());
+            for (const run of [
+                () => media.insertRule('p {}', 9), () => media.insertRule('junk'),
+                () => media.insertRule('@import "a.css"'), () => media.deleteRule(0),
+                () => style.insertRule('@font-face {}'), () => media.insertRule(),
+            ]) {
+                try { run(); console.log('no error'); } catch (error) { console.log(error.name); }
+            }
+            style.insertRule('.n { left: 1px }');
+            console.log(style.cssRules[0].cssText);
+            frames.appendRule('to { top: 2px }');
+            frames.name = 'other';
+            frames.deleteRule('0%');
+            console.log(frames.length, frames[0].keyText, frames.findRule('to') === frames[0], frames.name);
+            console.log(Object.keys(frames.cssRules).join(), 0 in list, 0 in frames.cssRules);
+            "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "1 2 rgb(0, 0, 255)",
+                "1 undefined rgb(255, 0, 0)",
+                "null null p { color: lime; } rgb(0, 0, 0)",
+                "IndexSizeError",
+                "SyntaxError",
+                "HierarchyRequestError",
+                "IndexSizeError",
+                "HierarchyRequestError",
+                "TypeError",
+                "& .n { left: 1px; }",
+                "1 100% true other",
+                "0 false true",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_constructed_sheet_takes_edits_and_a_media_list() {
+        let logs = logged(
+            "<p>y</p>",
+            r#"
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync('p { color: red }');
+            document.adoptedStyleSheets = [sheet];
+            const color = () => getComputedStyle(document.querySelector('p')).color;
+            sheet.cssRules[0].style.color = 'blue';
+            console.log(color(), sheet.media.length);
+            sheet.media.appendMedium('print');
+            console.log(color(), String(sheet.media));
+            sheet.media.deleteMedium('print');
+            console.log(color());
+            const old = sheet.cssRules[0];
+            sheet.replaceSync('p { color: lime }');
+            old.style.color = 'red';
+            console.log(color(), old.parentStyleSheet);
+            "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "rgb(0, 0, 255) 0",
+                "rgb(0, 0, 0) print",
+                "rgb(0, 0, 255)",
+                "rgb(0, 255, 0) null",
+            ]
+        );
+    }
+
     #[test]
     fn a_page_takes_over_links_and_history_steps_through_navigation() {
         let mut browser = Browser::new(bundle(

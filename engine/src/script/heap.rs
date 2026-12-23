@@ -2305,6 +2305,8 @@ impl Tracer {
             ObjectClass::FontFace(face) => face.trace(self),
             ObjectClass::Sheet(sheet) => sheet.trace(self),
             ObjectClass::CssRule(rule) => rule.trace(self),
+            ObjectClass::RuleList(array) => self.mark_array(array.clone()),
+            ObjectClass::MediaList(owner) => self.mark_object(owner.clone()),
             ObjectClass::DisposableStack(stack) => stack.trace(self),
             ObjectClass::Stream(stream) => stream.trace(self),
             ObjectClass::IteratorHelper(helper) => {
