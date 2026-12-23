@@ -34,6 +34,7 @@ mod events;
 mod eventsource;
 mod filereader;
 mod fontfaces;
+mod frame_views;
 mod frames;
 mod from_async;
 mod geometry;
@@ -1647,6 +1648,10 @@ pub struct ScriptRuntime {
     // set while a pass that runs no script reads many boxes, so each read takes the last
     // measurement as it is instead of building the style state again to check it
     measure_pinned: Cell<bool>,
+    // set while a frame's own document stands in for the page's
+    in_frame_view: bool,
+    // and that frame has no box, so nothing in it has one either
+    frame_unrendered: bool,
     // the document's options, form controls, canvases and videos, found again only once its
     // elements or attributes change: the style state is built from them for every layout and
     // measure
@@ -2985,6 +2990,8 @@ impl ScriptRuntime {
             layout_inputs: None,
             measured: RefCell::new(None),
             measure_pinned: Cell::new(false),
+            in_frame_view: false,
+            frame_unrendered: false,
             controls: RefCell::new(None),
             document_base: RefCell::new(None),
             disabled_controls: RefCell::new(None),
@@ -19053,6 +19060,8 @@ impl ScriptRuntime {
             layout_inputs: _,
             measured: _,
             measure_pinned: _,
+            in_frame_view: _,
+            frame_unrendered: _,
             controls: _,
             document_base: _,
             disabled_controls: _,

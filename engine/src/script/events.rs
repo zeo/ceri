@@ -1474,6 +1474,7 @@ impl ScriptRuntime {
                         | Native::ParsedLink(..)
                         | Native::Frame(
                             super::frames::FrameMethod::Load(..)
+                                | super::frames::FrameMethod::Loaded(..)
                                 | super::frames::FrameMethod::Fetch(..)
                         )
                         | Native::ImageDeliver(..)

@@ -1397,7 +1397,9 @@ impl ScriptRuntime {
                         .last();
                 element(self, last)
             }
-            "getBBox" => self.svg_bounding_box(node),
+            "getBBox" => self
+                .in_frame(node, |rt, copy| rt.svg_bounding_box(copy))
+                .unwrap_or_else(|| self.svg_bounding_box(node)),
             "getCTM" | "getScreenCTM" => {
                 let space = self.svg_space(node, name == "getScreenCTM");
                 self.svg_matrix_value(space.map(f64::from))

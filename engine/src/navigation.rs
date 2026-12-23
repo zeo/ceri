@@ -18075,7 +18075,12 @@ b</code></pre>
             if !header.is_empty() {
                 headers.insert(header.to_string(), value.to_string());
             }
-            ResourceResponse::new(200, "text/html", headers, html.as_bytes().to_vec()).map(Some)
+            let kind = if path.ends_with(".css") {
+                "text/css"
+            } else {
+                "text/html"
+            };
+            ResourceResponse::new(200, kind, headers, html.as_bytes().to_vec()).map(Some)
         }
     }
 
@@ -18094,6 +18099,100 @@ b</code></pre>
             browser.advance_time(10).expect("time passes");
         }
         logs(&browser)
+    }
+
+    #[test]
+    fn a_hidden_element_resolves_viewport_units_against_the_window() {
+        let mut browser = Browser::new(bundle(
+            "<div id=a style='display:none;width:50vw;height:10vh'></div>",
+        ));
+        browser.set_viewport(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            1.0,
+        );
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser
+            .evaluate_script("console.log(getComputedStyle(a).width, getComputedStyle(a).height)")
+            .unwrap();
+        assert_eq!(logs(&browser), ["200px 30px"]);
+    }
+
+    #[test]
+    fn a_frame_measures_and_styles_its_own_document() {
+        let logs = framed(
+            vec![
+                (
+                    "/",
+                    "",
+                    "",
+                    "<style>body { margin: 0 } #a { width: 999px }</style>
+                     <iframe id=f src='/in/one.html' style='width:300px;height:150px;border:2px solid;padding:10px'></iframe>
+                     <iframe id=h src='/in/one.html' style='display:none'></iframe>",
+                ),
+                ("/in/s.css", "", "", ".ext { color: rgb(1, 2, 3); width: 50% }"),
+                (
+                    "/in/one.html",
+                    "",
+                    "",
+                    "<link rel=stylesheet href=s.css><style>body { margin: 8px }
+                     #a { position: relative; width: 100px; height: 40px; --c: 7px }
+                     #b { position: absolute; left: 10px; top: 5px; width: 20px; height: 10px }
+                     #v { width: 50vw; height: 10vh } .n { display: none }
+                     #a::before { content: 'x' }
+                     @media (max-width: 250px) { #a { width: 60px } }</style>
+                     <div id=a><div id=b></div></div><div id=v></div><p id=e class=ext>one</p><i id=n class=n>two</i>
+                     <script>parent.console.log('in', getComputedStyle(a).width, innerWidth, innerHeight,
+                         matchMedia('(max-width: 250px)').matches, matchMedia('(width: 300px)').matches)</script>",
+                ),
+            ],
+            "onload = () => {
+               for (const id of ['f', 'h']) {
+                 const d = document.getElementById(id).contentDocument, q = i => d.getElementById(i);
+                 const r = q('b').getBoundingClientRect();
+                 const s = getComputedStyle(q('a'));
+                 const range = d.createRange();
+                 range.selectNodeContents(q('e'));
+                 console.log(id, r.x, r.y, r.width, r.height, q('b').offsetLeft, q('b').offsetParent === q('a'),
+                     s.width, s.getPropertyValue('--c'), getComputedStyle(q('a'), '::before').content,
+                     getComputedStyle(q('v')).width, getComputedStyle(q('v')).height,
+                     getComputedStyle(q('e')).color, q('e').offsetWidth);
+                 console.log(id, q('a').checkVisibility(), q('n').checkVisibility(), q('n').offsetWidth,
+                     d.elementFromPoint(20, 15) === q('b'),
+                     d.elementsFromPoint(20, 15).map(e => e.localName).join('>'),
+                     range.getBoundingClientRect().x, d.documentElement.clientWidth,
+                     d.body.innerText === d.body.textContent);
+               }
+               const d = f.contentDocument, a = d.getElementById('a'), live = getComputedStyle(a);
+               f.style.width = '200px';
+               console.log(live.width, f.contentWindow.innerWidth);
+               a.style.height = '33px';
+               console.log(a.offsetHeight, live.height);
+               const sheet = d.createElement('style');
+               sheet.textContent = '#a { width: 77px !important }';
+               d.head.append(sheet);
+               console.log(a.offsetWidth);
+               a.remove();
+               console.log('[' + live.width + ']', a.offsetWidth);
+             }",
+        );
+        assert_eq!(
+            logs,
+            [
+                "in 100px 300 150 false true",
+                "in 60px 0 0 true false",
+                "f 18 13 20 10 10 true 100px 7px \"x\" 150px 15px rgb(1, 2, 3) 142",
+                "f true false 0 true div>div>body>html 8 300 false",
+                "h 0 0 0 0 0 false 60px 7px \"x\" 0px 0px rgb(1, 2, 3) 0",
+                "h false false 0 false  0 0 true",
+                "60px 200",
+                "33 33px",
+                "77",
+                "[] 0",
+            ]
+        );
     }
 
     #[test]

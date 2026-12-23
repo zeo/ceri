@@ -782,7 +782,8 @@ impl ScriptRuntime {
         let mut entries = Vec::new();
         for (index, node) in nodes.into_iter().enumerate() {
             let (border, content) = self
-                .box_sizes(node)
+                .in_frame(node, |rt, copy| rt.box_sizes(copy))
+                .unwrap_or_else(|| self.box_sizes(node))
                 .unwrap_or((Rect::default(), Rect::default()));
             let Some(Observation::Resize {
                 border_box, last, ..

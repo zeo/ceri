@@ -1352,9 +1352,9 @@ impl ScriptRuntime {
     fn supports_source(&self, node: NodeId, child: NodeId) -> bool {
         let doc = self.document.borrow();
         doc.parent(child) == Some(node)
-            && doc
-                .attribute(child, "media")
-                .is_none_or(|s| s.trim().is_empty() || self.media_matches(s))
+            && doc.attribute(child, "media").is_none_or(|s| {
+                s.trim().is_empty() || self.media_matches(s, self.frame_of_node(node))
+            })
             && doc
                 .attribute(child, "type")
                 .is_none_or(|s| s.trim().is_empty() || !self.can_play_type(s).is_empty())

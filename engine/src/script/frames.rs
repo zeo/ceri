@@ -46,7 +46,7 @@ pub(super) struct FrameWindow {
     policy: Option<String>,
     next: Option<FrameLoad>,
     loaded_at: u64,
-    document: Option<ElementHandle>,
+    pub(super) document: Option<ElementHandle>,
     // made when something first needs it, as it costs the page its compiled code
     realm: Option<u16>,
     scripts: bool,
@@ -55,10 +55,12 @@ pub(super) struct FrameWindow {
     markup_scripts: Vec<NodeId>,
     // how many scripts of what document.write has written so far have run
     written_scripts: usize,
+    // its styles and layout, once something has asked for them
+    pub(super) view: Option<Box<super::frame_views::FrameView>>,
 }
 
 impl FrameWindow {
-    fn page_location(&self) -> Option<&LocationHandle> {
+    pub(super) fn page_location(&self) -> Option<&LocationHandle> {
         match &self.location {
             Value::Location(location) => Some(location),
             _ => None,
@@ -85,8 +87,10 @@ pub(super) enum FrameMethod {
     Has(NodeId, u32),
     Width(NodeId),
     Height(NodeId),
+    MatchMedia(NodeId),
     Post(NodeId, u32),
     Load(NodeId, u32),
+    Loaded(NodeId, u32),
     Fetch(NodeId, u32),
     HashChange(NodeId, u32),
     Location(NodeId, u32),
@@ -120,7 +124,8 @@ impl ScriptRuntime {
                 });
             }
         }
-        for node in frames {
+        // the walk meets the last frame first, and frames load in the order they stand in
+        for node in frames.into_iter().rev() {
             if let Err(error) = self.navigate_frame(node) {
                 self.report(error.to_string());
             }
@@ -527,6 +532,7 @@ impl ScriptRuntime {
                 load_pending,
                 markup_scripts,
                 written_scripts: 0,
+                view: None,
             },
         );
         Ok(())
@@ -986,6 +992,9 @@ impl ScriptRuntime {
                     members.push((name, Slot::accessor(Some(getter), None)));
                     continue;
                 }
+                "matchMedia" => {
+                    self.native_function(Native::Frame(FrameMethod::MatchMedia(owner)), name, 1)
+                }
                 "status" => Value::String("".into()),
                 // these would move the page instead of the frame
                 "scroll" | "scrollTo" | "scrollBy" => Value::builtin(Builtin::WindowNoop),
@@ -1133,7 +1142,9 @@ impl ScriptRuntime {
         let frame = &self.frame_windows[&owner];
         let root = frame.document.as_ref().map(|handle| handle.id);
         if let Some(root) = root {
-            if frame.scripts {
+            let scripts_run = frame.scripts;
+            self.load_images_in(root);
+            if scripts_run {
                 let (deferred, blocking): (Vec<_>, Vec<_>) = {
                     let document = self.document.borrow();
                     scripts
@@ -1166,8 +1177,23 @@ impl ScriptRuntime {
                 true,
             );
             self.dispatch(&ready, ListenerTarget::Node(root))?;
+        }
+        self.finish_frame(owner, id)
+    }
+
+    // the load events of a frame, held back until its pictures are in
+    fn finish_frame(&mut self, owner: NodeId, id: u32) -> Result<(), ScriptError> {
+        let Some(frame) = (self.frame_windows.get(&owner)).filter(|frame| frame.target == id)
+        else {
+            return Ok(());
+        };
+        if let Some(root) = frame.document.as_ref().map(|handle| handle.id) {
             // a script that sent the frame elsewhere leaves this load without an end
             if !self.frame_is_loading(root, id) || self.frame_windows[&owner].next.is_some() {
+                return Ok(());
+            }
+            if self.frame_images_pending(owner) {
+                self.schedule_native_task(Native::Frame(FrameMethod::Loaded(owner, id)));
                 return Ok(());
             }
             let load = self.new_event("Event", "load".to_string(), false, false, false, true);
@@ -1330,6 +1356,10 @@ impl ScriptRuntime {
                 self.load_frame(owner, id)?;
                 return Ok(Value::Undefined);
             }
+            FrameMethod::Loaded(owner, id) => {
+                self.finish_frame(owner, id)?;
+                return Ok(Value::Undefined);
+            }
             FrameMethod::Fetch(owner, id) => {
                 self.fetch_frame(owner, id)?;
                 return Ok(Value::Undefined);
@@ -1342,13 +1372,18 @@ impl ScriptRuntime {
                 return self.call_location_method(method, owner, id, arguments);
             }
             FrameMethod::Width(owner) | FrameMethod::Height(owner) => {
+                let size = self.frame_viewport(owner);
                 let side = if matches!(method, FrameMethod::Width(_)) {
-                    "clientWidth"
+                    size.width
                 } else {
-                    "clientHeight"
+                    size.height
                 };
-                let owner = self.node_value(owner);
-                return self.get_property(&owner, side);
+                return Ok(Value::Number(f64::from(side.round())));
+            }
+            FrameMethod::MatchMedia(owner) => {
+                let query =
+                    self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
+                return Ok(self.match_media(query, Some(owner)));
             }
             FrameMethod::Has(owner, id) => (owner, id),
             FrameMethod::Get(owner, id) | FrameMethod::Set(owner, id) => (owner, id),

@@ -3650,7 +3650,9 @@ impl ScriptRuntime {
                     return Ok(Some(Value::Undefined));
                 }
                 // the rendered size, else the attribute, else the picture's own
-                let rendered = self.box_sizes(node).map(|(_, content)| {
+                let sizes = self.in_frame(node, |rt, copy| rt.box_sizes(copy));
+                let sizes = sizes.unwrap_or_else(|| self.box_sizes(node));
+                let rendered = sizes.map(|(_, content)| {
                     if horizontal {
                         content.width
                     } else {
@@ -4081,12 +4083,20 @@ impl ScriptRuntime {
             ("elementsFromPoint", Access::Call) if on_document => {
                 let x = self.coerce_number(first.clone())?;
                 let y = self.coerce_number(second.clone())?;
+                let elements = match self.read_frame(node, |runtime, nodes| {
+                    let found = runtime.elements_from_point(x, y).into_iter();
+                    found.filter_map(|node| nodes.original(node)).collect()
+                }) {
+                    Some(elements) => elements,
+                    None => self.elements_from_point(x, y),
+                };
                 // the document sees a node inside a shadow tree as its host
-                let elements = self.elements_from_point(x, y);
                 Self::new_array(
                     elements
                         .into_iter()
-                        .map(|node| self.node_value(self.retarget(node, ListenerTarget::Window)))
+                        .map(|found| {
+                            self.node_value(self.retarget(found, ListenerTarget::Node(node)))
+                        })
                         .collect(),
                 )
             }
@@ -4561,14 +4571,27 @@ impl ScriptRuntime {
             ("elementFromPoint", Access::Call) if on_document => {
                 let x = self.coerce_number(first.clone())?;
                 let y = self.coerce_number(second.clone())?;
-                self.element_from_point(x, y).map_or(Value::Null, |node| {
-                    self.node_value(self.retarget(node, ListenerTarget::Window))
+                let found = match self.read_frame(node, |runtime, nodes| {
+                    nodes.original(runtime.element_from_point(x, y)?)
+                }) {
+                    Some(found) => found,
+                    None => self.element_from_point(x, y),
+                };
+                found.map_or(Value::Null, |found| {
+                    self.node_value(self.retarget(found, ListenerTarget::Node(node)))
                 })
             }
             ("caretPositionFromPoint" | "caretRangeFromPoint", Access::Call) if on_document => {
                 let x = self.coerce_number(first.clone())?;
                 let y = self.coerce_number(second.clone())?;
-                match self.caret_from_point(x, y) {
+                let caret = match self.read_frame(node, |runtime, nodes| {
+                    let (node, offset, rect) = runtime.caret_from_point(x, y)?;
+                    Some((nodes.original(node)?, offset, rect))
+                }) {
+                    Some(caret) => caret,
+                    None => self.caret_from_point(x, y),
+                };
+                match caret {
                     None => Value::Null,
                     Some((node, offset, rect)) if member.name() == "caretPositionFromPoint" => {
                         let position = self.object_from_entries(vec![

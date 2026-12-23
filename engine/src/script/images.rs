@@ -110,6 +110,10 @@ impl ScriptRuntime {
             (image_nodes, media_nodes, track_nodes)
         };
         for node in image_nodes {
+            // a script that ran before a frame's load may have started this one
+            if self.image_loads.contains_key(&node) {
+                continue;
+            }
             self.update_image(node);
         }
         for node in media_nodes {
@@ -159,6 +163,11 @@ impl ScriptRuntime {
         }
     }
 
+    pub(super) fn frame_images_pending(&self, owner: NodeId) -> bool {
+        (self.image_loads.iter())
+            .any(|(&node, load)| load.pending && self.frame_of_node(node) == Some(owner))
+    }
+
     // script may measure a picture as soon as it has loaded, ahead of the frame that shows it
     fn note_natural_size(&self, node: NodeId, natural: Option<Natural>) {
         let Some(inputs) = &self.layout_inputs else {
@@ -170,6 +179,17 @@ impl ScriptRuntime {
             Some(natural) => sizes.insert(node, natural),
             None => sizes.remove(&node),
         };
+    }
+
+    // the sizes known of a frame's pictures, by the nodes of the copy it is laid out from
+    pub(super) fn image_sizes_in(
+        &self,
+        nodes: &super::frame_views::FrameNodes,
+    ) -> std::collections::BTreeMap<NodeId, Natural> {
+        self.image_loads
+            .iter()
+            .filter_map(|(&node, load)| Some((nodes.copy(node)?, Natural::of(load.natural?))))
+            .collect()
     }
 
     // the size of a picture that needs no fetch: one decoded already, or held in its own url.
@@ -224,7 +244,11 @@ impl ScriptRuntime {
         }
     }
 
+    // a frame does not scroll, so what it holds counts as in reach
     fn near_viewport(&self, node: NodeId) -> bool {
+        if self.frame_of_node(node).is_some() {
+            return true;
+        }
         let (width, height) = (self.viewport.width, self.viewport.height);
         self.document.borrow().is_connected(node)
             && self.bounding_box(node).is_some_and(|rect| {
@@ -554,9 +578,9 @@ impl ScriptRuntime {
                 .find_map(|source| {
                     let candidates = parse_srcset(document.attribute(source, "srcset")?);
                     let skipped = candidates.is_empty()
-                        || document
-                            .attribute(source, "media")
-                            .is_some_and(|media| !self.media_matches(media))
+                        || document.attribute(source, "media").is_some_and(|media| {
+                            !self.media_matches(media, self.frame_of_node(node))
+                        })
                         || document
                             .attribute(source, "type")
                             .is_some_and(|mime| !decodable_type(mime));
@@ -591,7 +615,7 @@ impl ScriptRuntime {
                 (candidates, document.attribute(node, "sizes"))
             }
         };
-        let size = self.source_size(sizes);
+        let size = self.source_size(sizes, self.frame_of_node(node));
         let densities = candidates.into_iter().map(|(url, descriptor)| {
             let density = match descriptor {
                 None => 1.0,
@@ -617,10 +641,11 @@ impl ScriptRuntime {
     }
 
     // the width the first matching entry of sizes names, the viewport's when none does
-    fn source_size(&self, sizes: Option<&str>) -> f32 {
+    fn source_size(&self, sizes: Option<&str>, frame: Option<NodeId>) -> f32 {
+        let size = self.viewport_of(frame);
         let viewport = crate::layout::Size {
-            width: self.viewport.width,
-            height: self.viewport.height,
+            width: size.width,
+            height: size.height,
         };
         let _environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
             viewport,
@@ -643,7 +668,7 @@ impl ScriptRuntime {
                 }
                 let split = entry.rfind(|c: char| c.is_ascii_whitespace())?;
                 let (condition, size) = entry.split_at(split);
-                self.media_matches(condition.trim())
+                self.media_matches(condition.trim(), frame)
                     .then(|| length(size.trim()))
                     .flatten()
             })

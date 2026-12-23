@@ -531,8 +531,12 @@ impl ScriptRuntime {
 
     // writes the text of the sheets a root adopted for the cascade to read
     fn refresh_adopted(&self, root: NodeId) {
-        let texts: Vec<String> = self
-            .adopted_sheets
+        let texts = self.adopted_texts(root);
+        self.document.borrow_mut().set_adopted_sheets(root, texts);
+    }
+
+    pub(super) fn adopted_texts(&self, root: NodeId) -> Vec<String> {
+        self.adopted_sheets
             .borrow()
             .get(&root)
             .into_iter()
@@ -546,8 +550,7 @@ impl ScriptRuntime {
                     media => format!("@media {media} {{ {text} }}"),
                 }
             })
-            .collect();
-        self.document.borrow_mut().set_adopted_sheets(root, texts);
+            .collect()
     }
 
     pub(super) fn adopted_sheets_value(&self, root: NodeId) -> Value {

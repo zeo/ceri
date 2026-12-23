@@ -33,6 +33,27 @@ pub(crate) struct LayoutInputs {
     pub(crate) motion: crate::motion::Motion,
 }
 
+impl LayoutInputs {
+    // a frame starts with no sheet of its own and the page's fonts
+    pub(super) fn for_frame(page: &Self) -> Self {
+        let fonts = page
+            .fonts
+            .source()
+            .map_or_else(FontSet::builtin, FontSet::from_source);
+        fonts.set_web_font_fetcher(page.fonts.web_font_fetcher());
+        Self {
+            stylesheet: Rc::new(Stylesheet::default()),
+            sheets: Vec::new(),
+            sheets_version: u64::MAX,
+            notes: Vec::new(),
+            fonts: Rc::new(fonts),
+            fonts_stamp: 0,
+            extras: StyleState::default(),
+            motion: crate::motion::Motion::default(),
+        }
+    }
+}
+
 // caches a few single-node lookups before building the full box index map
 enum BoxCache {
     Small(Vec<(NodeId, Vec<BoxGeometry>)>),
@@ -142,6 +163,8 @@ pub(super) struct MediaQueryRecord {
     object: super::object::ObjectWeak,
     query: String,
     matches: bool,
+    // the frame whose code asked, which answers for its own size
+    frame: Option<NodeId>,
 }
 
 #[derive(Clone)]
@@ -1814,7 +1837,7 @@ impl ScriptRuntime {
     // starts, replaces and cancels what the styles call for as they stand now, as a frame and
     // a script that reads a style or a box both do first
     pub(crate) fn settle_motion(&self, viewport: Size) -> bool {
-        let Some(inputs) = &self.layout_inputs else {
+        let Some(inputs) = self.layout_inputs.as_ref().filter(|_| !self.in_frame_view) else {
             return false;
         };
         let state = StyleState {
@@ -1842,7 +1865,12 @@ impl ScriptRuntime {
     // what selectors and conditions match against, with nothing in motion
     fn selected_state(&self, inputs: &LayoutInputs) -> StyleState {
         let extras = &inputs.extras;
-        let mut state = self.style_state(extras.hovered);
+        // what is hovered, focused or scrolled is known by the page's own nodes
+        let mut state = if self.in_frame_view {
+            StyleState::default()
+        } else {
+            self.style_state(extras.hovered)
+        };
         state.hovered_part = extras.hovered_part;
         state.viewport_width = self.viewport.width;
         state.viewport_height = self.viewport.height;
@@ -1875,8 +1903,10 @@ impl ScriptRuntime {
                 image_sizes.insert(node, crate::image::Natural::of(size));
             }
             drop(document);
-            for &node in &lists[3] {
-                image_sizes.insert(node, crate::image::Natural::of(self.video_size(node)));
+            if !self.in_frame_view {
+                for &node in &lists[3] {
+                    image_sizes.insert(node, crate::image::Natural::of(self.video_size(node)));
+                }
             }
         }
         state
@@ -1929,6 +1959,9 @@ impl ScriptRuntime {
 
     // a fresh layout when the document or its state changed since the last measurement
     pub(super) fn measure(&self) -> Option<std::cell::Ref<'_, MeasuredLayout>> {
+        if self.frame_unrendered {
+            return None;
+        }
         if self.measure_pinned.get() && self.measured.borrow().is_some() {
             return std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok();
         }
@@ -2313,6 +2346,9 @@ impl ScriptRuntime {
 
     // whether an element has a box to see, as far as a document nobody lays out can tell
     pub(super) fn is_shown(&mut self, node: NodeId) -> bool {
+        if let Some(found) = self.in_frame(node, Self::is_shown) {
+            return found;
+        }
         self.layout_inputs.is_none()
             || (!self.node_boxes(node).is_empty()
                 && self.computed_single_property(node, "visibility").as_deref() == Some("visible"))
@@ -2325,9 +2361,6 @@ impl ScriptRuntime {
         node: NodeId,
         options: &Value,
     ) -> Result<bool, ScriptError> {
-        if self.node_boxes(node).is_empty() {
-            return Ok(false);
-        }
         let mut asked = |names: [&str; 2]| -> Result<bool, ScriptError> {
             if is_primitive(options) {
                 return Ok(false);
@@ -2341,10 +2374,20 @@ impl ScriptRuntime {
         };
         let opacity = asked(["checkOpacity", "opacityProperty"])?;
         let visibility = asked(["checkVisibilityCSS", "visibilityProperty"])?;
+        Ok(self.renders(node, opacity, visibility))
+    }
+
+    fn renders(&mut self, node: NodeId, opacity: bool, visibility: bool) -> bool {
+        if let Some(found) = self.in_frame(node, |rt, copy| rt.renders(copy, opacity, visibility)) {
+            return found;
+        }
+        if self.node_boxes(node).is_empty() {
+            return false;
+        }
         if visibility
             && self.computed_single_property(node, "visibility").as_deref() != Some("visible")
         {
-            return Ok(false);
+            return false;
         }
         if opacity {
             let ancestry: Vec<NodeId> = {
@@ -2360,11 +2403,11 @@ impl ScriptRuntime {
                     .as_deref()
                     == Some("0")
                 {
-                    return Ok(false);
+                    return false;
                 }
             }
         }
-        Ok(true)
+        true
     }
 
     // what a resize grip drags from: the width and height an element computes to, which are
@@ -2483,7 +2526,12 @@ impl ScriptRuntime {
 
     // a range's rects as cssom view lists them: the boxes of each element it selects whose
     // parent it does not, then the selected part of each text node, one rect per line
-    pub(super) fn range_rects(&self, range: crate::dom::LiveRange) -> Vec<Rect> {
+    pub(super) fn range_rects(&mut self, range: crate::dom::LiveRange) -> Vec<Rect> {
+        if let Some(Some(rects)) = self.read_frame(range.start.node, |runtime, nodes| {
+            Some(runtime.range_rects(nodes.range(range)?))
+        }) {
+            return rects;
+        }
         let Some(measured) = self.measure() else {
             return Vec::new();
         };
@@ -2666,6 +2714,18 @@ impl ScriptRuntime {
 
     // the nearest ancestor that places absolute boxes or is zoomed apart from the element, or the
     // body, that offsetTop and offsetLeft measure from
+    // an element whose display is contents has no box, only its children have
+    fn displays_contents(&mut self, node: NodeId) -> bool {
+        self.measure()
+            .is_some_and(|measured| measured.lookup_boxes(node).is_empty())
+            && self
+                .with_computed_styles(Some(node), |stylesheet, document, state| {
+                    let (style, _) = stylesheet.computed_style(document, node, state)?;
+                    Some(style.display == crate::Display::Contents)
+                })
+                .unwrap_or(false)
+    }
+
     fn offset_parent(&self, node: NodeId) -> Option<NodeId> {
         let own = *self.node_boxes(node).first()?;
         let document = self.document.borrow();
@@ -2792,7 +2852,24 @@ impl ScriptRuntime {
         node: NodeId,
         name: &str,
     ) -> Result<Option<Value>, ScriptError> {
-        // an element whose display is contents has no box, only its children have
+        if name == "offsetParent" {
+            let parent = match self.read_frame(node, |runtime, nodes| {
+                let copy = nodes
+                    .copy(node)
+                    .filter(|&copy| !runtime.displays_contents(copy))?;
+                nodes.original(runtime.offset_parent(copy)?)
+            }) {
+                Some(parent) => parent,
+                None if self.displays_contents(node) => None,
+                None => self.offset_parent(node),
+            };
+            return Ok(Some(
+                parent.map_or(Value::Null, |parent| self.node_value(parent)),
+            ));
+        }
+        if let Some(found) = self.in_frame(node, |rt, copy| rt.element_geometry(copy, name)) {
+            return found;
+        }
         if matches!(
             name,
             "getBoundingClientRect"
@@ -2801,21 +2878,11 @@ impl ScriptRuntime {
                 | "offsetHeight"
                 | "offsetTop"
                 | "offsetLeft"
-                | "offsetParent"
-        ) && self
-            .measure()
-            .is_some_and(|measured| measured.lookup_boxes(node).is_empty())
-            && self
-                .with_computed_styles(Some(node), |stylesheet, document, state| {
-                    let (style, _) = stylesheet.computed_style(document, node, state)?;
-                    Some(style.display == crate::Display::Contents)
-                })
-                .unwrap_or(false)
+        ) && self.displays_contents(node)
         {
             return Ok(Some(match name {
                 "getBoundingClientRect" => self.rect_object(Rect::default()),
                 "getClientRects" => Self::new_array(Vec::new()),
-                "offsetParent" => Value::Null,
                 _ => Value::Number(0.0),
             }));
         }
@@ -2927,9 +2994,6 @@ impl ScriptRuntime {
                 };
                 number(distance / geometry.zoom)
             }
-            "offsetParent" => self
-                .offset_parent(node)
-                .map_or(Value::Null, |parent| self.node_value(parent)),
             "currentCSSZoom" => {
                 let zoom = self.with_computed_styles(Some(node), |stylesheet, document, state| {
                     let (style, _) = stylesheet.computed_style(document, node, state)?;
@@ -3088,11 +3152,19 @@ impl ScriptRuntime {
 
     // innerText: the text as the page lays it out, or the text content of what is not rendered
     pub(super) fn rendered_text(&mut self, node: NodeId) -> String {
+        if let Some(text) = self.in_frame(node, Self::rendered_text) {
+            return text;
+        }
         self.rendered_text_in(node, None)
     }
 
     // the rendered text of what a selection holds, without what is inert
     pub(super) fn selected_text(&mut self, range: crate::dom::LiveRange) -> String {
+        if let Some(Some(text)) = self.read_frame(range.start.node, |runtime, nodes| {
+            Some(runtime.selected_text(nodes.range(range)?))
+        }) {
+            return text;
+        }
         let root = {
             let document = self.document.borrow();
             std::iter::successors(Some(range.start.node), |&node| document.parent(node))
@@ -3115,7 +3187,7 @@ impl ScriptRuntime {
             Some(range) => runtime.range_text(range),
             None => runtime.document.borrow().text_content(node),
         };
-        if !self.document.borrow().is_connected(node) {
+        if self.frame_unrendered || !self.document.borrow().is_connected(node) {
             return unrendered(self);
         }
         let collected = self.with_computed_styles(None, |stylesheet, document, state| {
@@ -3176,6 +3248,11 @@ impl ScriptRuntime {
         pseudo: Option<crate::css::PseudoElement>,
         typed: bool,
     ) -> BTreeMap<String, String> {
+        if let Some(values) =
+            self.in_frame(node, |rt, copy| rt.computed_values(copy, pseudo, typed))
+        {
+            return values;
+        }
         let mut values = BTreeMap::new();
         let Some(inputs) = self.layout_inputs.clone() else {
             return values;
@@ -3277,7 +3354,7 @@ impl ScriptRuntime {
             own: &own,
             blockified,
             grid_item,
-            undisplayed,
+            undisplayed: undisplayed || self.frame_unrendered,
             sized: pseudo.is_some()
                 || takes_size(&self.document.borrow(), node, &style, blockified),
         };
@@ -3475,6 +3552,10 @@ impl ScriptRuntime {
     }
 
     fn computed_custom_property(&mut self, node: NodeId, name: &str) -> Option<String> {
+        if let Some(value) = self.in_frame(node, |rt, copy| rt.computed_custom_property(copy, name))
+        {
+            return value;
+        }
         let inputs = self.layout_inputs.clone()?;
         self.refresh_stylesheet();
         if inputs.borrow().stylesheet.has_container_queries() {
@@ -3491,6 +3572,11 @@ impl ScriptRuntime {
     }
 
     fn computed_single_property(&mut self, node: NodeId, property: &str) -> Option<String> {
+        if let Some(value) =
+            self.in_frame(node, |rt, copy| rt.computed_single_property(copy, property))
+        {
+            return value;
+        }
         if property.starts_with("--") {
             return self.computed_custom_property(node, property);
         }
@@ -3622,10 +3708,10 @@ impl ScriptRuntime {
                 .flatten();
             let zoom = geometry.map_or(1.0, |geometry| geometry.zoom);
             let geometry = geometry.map(BoxGeometry::unzoomed);
+            let _environment = self.use_viewport_environment(self.kept_root());
+            let _containers = self.use_container_environment(node);
+            let _unit_font = use_unit_font(&style, font_size);
             let (padding, margin) = if needs_edges {
-                let _environment = self.use_viewport_environment(self.kept_root());
-                let _containers = self.use_container_environment(node);
-                let _unit_font = use_unit_font(&style, font_size);
                 let parent_width = self
                     .document
                     .borrow()
@@ -3649,7 +3735,7 @@ impl ScriptRuntime {
                 own: &own,
                 blockified,
                 grid_item,
-                undisplayed,
+                undisplayed: undisplayed || self.frame_unrendered,
                 sized: takes_size(&self.document.borrow(), node, &style, blockified),
             };
             let _fonts = crate::font::use_fonts(
@@ -3883,15 +3969,21 @@ impl ScriptRuntime {
         node: NodeId,
         pseudo: Option<crate::css::PseudoElement>,
     ) -> ObjectHandle {
-        self.refresh_stylesheet();
-        let stamp = ComputedStamp {
-            version: self.document.borrow().version(),
-            sheet: self
-                .layout_inputs
-                .as_ref()
-                .map(|inputs| crate::navigation::SheetIdentity::of(&inputs.borrow().stylesheet)),
-            viewport: (self.viewport.width, self.viewport.height),
+        // counted by the page's document, as each copy of a frame's starts its own count
+        let version = self.document.borrow().version();
+        let stamp_of = |runtime: &mut Self| {
+            runtime.refresh_stylesheet();
+            ComputedStamp {
+                version,
+                sheet: runtime.layout_inputs.as_ref().map(|inputs| {
+                    crate::navigation::SheetIdentity::of(&inputs.borrow().stylesheet)
+                }),
+                viewport: (runtime.viewport.width, runtime.viewport.height),
+            }
         };
+        let in_frame = self.in_frame(node, |runtime, _| stamp_of(runtime));
+        let framed = in_frame.is_some();
+        let stamp = in_frame.unwrap_or_else(|| stamp_of(self));
         if !self.computed_style_handlers.contains_key(&(node, pseudo)) {
             let handler = self.computed_style_handler(node, pseudo);
             self.computed_style_handlers.insert(
@@ -3909,10 +4001,12 @@ impl ScriptRuntime {
             return declaration;
         }
         let first = shared.filled_at.is_none();
-        let mut values = self.style_snapshot(node, pseudo);
+        let mut values = self
+            .in_frame(node, |rt, copy| rt.style_snapshot(copy, pseudo))
+            .unwrap_or_else(|| self.style_snapshot(node, pseudo));
         // an element out of the document has no style: every property reads empty and none
         // are listed
-        let connected = self.document.borrow().is_connected(node);
+        let connected = framed || self.document.borrow().is_connected(node);
         if !connected {
             values.retain(|property, _| !property.starts_with("--"));
             values.values_mut().for_each(String::clear);
@@ -3997,6 +4091,11 @@ impl ScriptRuntime {
         pseudo: Option<crate::css::PseudoElement>,
         name: &str,
     ) -> Option<String> {
+        if let Some(value) = self.in_frame(node, |rt, copy| {
+            rt.live_computed_property(copy, pseudo, name)
+        }) {
+            return value;
+        }
         if !self.document.borrow().is_connected(node) {
             return Some(String::new());
         }
@@ -4085,7 +4184,7 @@ impl ScriptRuntime {
     }
 
     // a media query list from script, kept so a change in the answer fires its change event
-    fn match_media(&mut self, query: String) -> Value {
+    pub(super) fn match_media(&mut self, query: String, frame: Option<NodeId>) -> Value {
         let prototype = match &self.media_list_prototype {
             Some(prototype) => prototype.clone(),
             None => {
@@ -4120,7 +4219,7 @@ impl ScriptRuntime {
                 prototype
             }
         };
-        let matches = self.media_matches(&query);
+        let matches = self.media_matches(&query, frame);
         let object = self.new_event_target(prototype);
         {
             let mut list = object.borrow_mut();
@@ -4135,19 +4234,21 @@ impl ScriptRuntime {
             object: object.downgrade(),
             query,
             matches,
+            frame,
         });
         Value::Object(object)
     }
 
-    pub(super) fn media_matches(&self, query: &str) -> bool {
+    pub(super) fn media_matches(&self, query: &str, frame: Option<NodeId>) -> bool {
+        let viewport = self.viewport_of(frame);
         let extras = self
             .layout_inputs
             .as_ref()
             .map(|inputs| inputs.borrow().extras.clone())
             .unwrap_or_default();
         let state = StyleState {
-            viewport_width: self.viewport.width,
-            viewport_height: self.viewport.height,
+            viewport_width: viewport.width,
+            viewport_height: viewport.height,
             color_scheme: extras.color_scheme,
             reduced_motion: extras.reduced_motion,
             forced_colors: extras.forced_colors,
@@ -4159,10 +4260,14 @@ impl ScriptRuntime {
     // re-evaluates live media query lists after the viewport or preferences change, firing
     // change at each whose answer flipped
     pub(crate) fn evaluate_media_queries(&mut self) -> Result<(), ScriptError> {
-        self.media_queries.retain(|record| record.object.is_alive());
+        let frames = &self.frame_windows;
+        self.media_queries.retain(|record| {
+            record.object.is_alive() && record.frame.is_none_or(|owner| frames.contains_key(&owner))
+        });
         let mut changed = Vec::new();
         for index in 0..self.media_queries.len() {
-            let matches = self.media_matches(&self.media_queries[index].query);
+            let record = &self.media_queries[index];
+            let matches = self.media_matches(&record.query, record.frame);
             let record = &mut self.media_queries[index];
             if matches != record.matches {
                 record.matches = matches;
@@ -4467,7 +4572,7 @@ impl ScriptRuntime {
             },
             WindowMethod::MatchMedia => {
                 let query = self.coerce_string(first)?;
-                self.match_media(query)
+                self.match_media(query, None)
             }
             WindowMethod::MediaAddListener | WindowMethod::MediaRemoveListener => {
                 let Some(target) = self.listener_target(&this) else {
@@ -4590,7 +4695,11 @@ impl ScriptRuntime {
                     }
                     if key_str.starts_with("--") {
                         let value = match pseudo {
-                            _ if !self.document.borrow().is_connected(node) => None,
+                            _ if self.frame_of_node(node).is_none()
+                                && !self.document.borrow().is_connected(node) =>
+                            {
+                                None
+                            }
                             None => self.computed_custom_property(node, key_str),
                             Some(_) => self.live_computed_property(node, pseudo, key_str),
                         };
