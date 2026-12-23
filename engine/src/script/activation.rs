@@ -337,7 +337,7 @@ impl ScriptRuntime {
                 reference = url.to_string();
             }
             if let Some(owner) = self.target_frame(node, &target) {
-                self.navigate_frame_address(owner, &reference)?;
+                self.navigate_frame_address(owner, &reference, Some(node))?;
             } else if target.trim().eq_ignore_ascii_case("_blank") && self.web_mode {
                 self.queue_navigation(NavigationRequest::Open {
                     reference,

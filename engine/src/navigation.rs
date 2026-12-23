@@ -1306,6 +1306,7 @@ struct DocumentResponse {
     policy: Option<String>,
     frame_options: Option<String>,
     last_modified: Option<String>,
+    referrer_policy: Option<String>,
 }
 
 impl Default for DocumentResponse {
@@ -1315,6 +1316,7 @@ impl Default for DocumentResponse {
             policy: None,
             frame_options: None,
             last_modified: None,
+            referrer_policy: None,
         }
     }
 }
@@ -1386,6 +1388,7 @@ pub(crate) struct FramePage {
     pub(crate) html: String,
     pub(crate) policy: Option<String>,
     pub(crate) frame_options: Option<String>,
+    pub(crate) referrer_policy: Option<String>,
 }
 
 // the page an iframe asks for; the runtime decides whether it may show
@@ -1420,6 +1423,7 @@ pub(crate) fn load_frame_page(
         html,
         policy: served.policy,
         frame_options: served.frame_options,
+        referrer_policy: served.referrer_policy,
     })
 }
 
@@ -1463,6 +1467,7 @@ fn load_provider_document_at(
         served.policy = response.headers().get("content-security-policy").cloned();
         served.frame_options = response.headers().get("x-frame-options").cloned();
         served.last_modified = response.headers().get("last-modified").cloned();
+        served.referrer_policy = response.headers().get("referrer-policy").cloned();
     }
     Ok(Some((request.url().clone(), resource)))
 }
@@ -1545,6 +1550,14 @@ enum HistoryCommit {
     Push { state: HistoryState },
     Replace { state: HistoryState },
     Traverse { index: usize, state: HistoryState },
+}
+
+impl HistoryCommit {
+    fn state_mut(&mut self) -> &mut HistoryState {
+        match self {
+            Self::Push { state } | Self::Replace { state } | Self::Traverse { state, .. } => state,
+        }
+    }
 }
 
 pub(crate) struct PrintInputs {
@@ -2676,6 +2689,9 @@ impl Browser {
         if url.is_files() {
             return Err(NavigationError::WrongOrigin);
         }
+        if url.origin() != requested_url.origin() {
+            commit.state_mut().redirect_referrer(&url);
+        }
         if !is_html(&resource) {
             self.install_error_page(
                 &url,
@@ -2764,6 +2780,10 @@ impl Browser {
         let inspecting = crate::devtools_serving() || self.inspection.attached();
         self.configure_page_runtime(&mut runtime, true, true, inspecting);
         runtime.set_last_modified(response.last_modified.as_deref());
+        runtime.set_referrer(
+            commit.state_mut().referrer(),
+            response.referrer_policy.as_deref(),
+        );
         for failure in failed_sheets {
             runtime.report(failure);
         }
@@ -5889,11 +5909,9 @@ impl Browser {
                 };
                 self.navigate_url(url, commit, redirect_depth + 1)
             }
-            NavigationRequest::Submit { request } => self.navigate_request(
+            NavigationRequest::Submit { request, state } => self.navigate_request(
                 request.with_top_level(true),
-                HistoryCommit::Push {
-                    state: HistoryState::default(),
-                },
+                HistoryCommit::Push { state },
                 redirect_depth + 1,
             ),
             NavigationRequest::PushState { reference, state } => {
@@ -6011,8 +6029,15 @@ impl Browser {
             return Ok(NavigationStatus::Loaded);
         }
         let url = self.history[target].clone();
-        let state = self.history_states[target].clone();
+        let mut state = self.history_states[target].clone();
         let document_id = self.history_document_ids[target];
+        // a page that reloads itself is where the reader came from
+        if delta == 0
+            && !by_user
+            && let Some(page) = &self.page
+        {
+            state.set_referrer(page.runtime.referrer_from(None, None, Some(&url)));
+        }
         // history.go(0) and location.reload() load the current entry again
         if delta != 0 && self.current_document_id == Some(document_id) {
             self.history_index = Some(target);
@@ -18470,6 +18495,70 @@ b</code></pre>
             browser.advance_time(10).expect("time passes");
         }
         logs(&browser)
+    }
+
+    #[test]
+    fn a_document_knows_the_one_that_led_to_it() {
+        let site = FramedSite(vec![
+            ("/", "", "", "<p>first</p>"),
+            (
+                "/quiet",
+                "referrer-policy",
+                "origin, bogus",
+                "<a id=a href='/last'>go</a>",
+            ),
+            (
+                "/last",
+                "",
+                "",
+                "<meta name=referrer content=never><a id=a href='/' referrerpolicy=unsafe-url>go</a>\
+                 <a id=b rel=noreferrer href='/'>go</a>",
+            ),
+            ("/inner", "", "", "<p>inner</p>"),
+        ]);
+        let mut browser = Browser::with_resource_provider(ResourceBundle::default(), Rc::new(site))
+            .with_web_mode(true);
+        browser
+            .navigate("https://media.example/?q=1#part")
+            .expect("the page loads");
+        let mut seen = Vec::new();
+        for step in [
+            "",
+            "location.href = '/quiet?x'",
+            "a.click()",
+            "a.click()",
+            "location.href = '/last'",
+            "b.click()",
+            "history.pushState(0, '', '/?pushed#part'); location.reload()",
+            "var f = document.createElement('iframe'); f.src = '/inner'; document.body.append(f)",
+            "var g = document.createElement('iframe'); g.srcdoc = 'x'; document.body.append(g)",
+        ] {
+            browser.evaluate_script(step).expect("the step runs");
+            for _ in 0..4 {
+                browser.advance_time(10).expect("time passes");
+            }
+            browser
+                .evaluate_script(
+                    "console.log([document, ...[...document.querySelectorAll('iframe')]\
+                     .map(f => f.contentDocument)].map(d => d.referrer).join(' '))",
+                )
+                .expect("the referrer reads");
+            seen.extend(logs(&browser).last().cloned());
+        }
+        assert_eq!(
+            seen,
+            [
+                "",
+                "https://media.example/?q=1",
+                "https://media.example/",
+                "https://media.example/last",
+                "https://media.example/",
+                "",
+                "https://media.example/?pushed",
+                "https://media.example/?pushed https://media.example/?pushed",
+                "https://media.example/?pushed https://media.example/?pushed https://media.example/",
+            ]
+        );
     }
 
     #[test]

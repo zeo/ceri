@@ -629,13 +629,11 @@ impl ScriptRuntime {
 
     // the state the next navigation asks for its entry to have
     pub(super) fn next_entry_state(&self) -> HistoryState {
-        HistoryState::with_navigation(
-            self.navigation
-                .next
-                .state
-                .clone()
-                .unwrap_or(CloneValue::Undefined),
-        )
+        let state = self.navigation.next.state.clone();
+        HistoryState {
+            referrer: self.referrer.text.clone(),
+            ..HistoryState::with_navigation(state.unwrap_or(CloneValue::Undefined))
+        }
     }
 
     pub(super) fn replaces_entry(&self, url: &AppUrl) -> bool {

@@ -1,5 +1,6 @@
 use super::object::{Property, Slot};
 use super::ranges::{SelectionSnapshot, new_selection};
+use super::referrer::Referrer;
 use super::reflect::ProxyData;
 use super::*;
 use crate::csp::{Directive, Initiator};
@@ -12,8 +13,9 @@ const WRITE_DEPTH: usize = 20;
 pub(super) enum FrameLoad {
     // what its attributes ask for
     Attributes,
-    Blank,
-    Page(ResourceRequest),
+    // with what the document learns of the one that asked for it
+    Blank(String),
+    Page(ResourceRequest, String),
 }
 
 struct FrameSource {
@@ -24,6 +26,7 @@ struct FrameSource {
     // sandboxed, or another origin's page, which is not loaded
     opaque: bool,
     scripts: bool,
+    referrer: Referrer,
 }
 
 impl FrameSource {
@@ -45,6 +48,7 @@ pub(super) struct FrameWindow {
     // a location over the page's address, or an object that names the url above
     pub(super) location: Value,
     policy: Option<String>,
+    pub(super) referrer: Referrer,
     next: Option<FrameLoad>,
     loaded_at: u64,
     pub(super) document: Option<ElementHandle>,
@@ -265,12 +269,19 @@ impl ScriptRuntime {
                 .map(ResourceRequest::get);
             foreign = request.is_none();
         }
+        drop(document);
+        let referrer = match &request {
+            Some(request) => self.referrer_to(Some(owner), Some(request.url())),
+            None if srcdoc.is_some() => self.referrer_to(Some(owner), None),
+            None => self.blank_referrer(),
+        };
         FrameSource {
             srcdoc,
             request,
             sandboxed,
             opaque: sandboxed || foreign,
             scripts,
+            referrer: Referrer::new(referrer, None),
         }
     }
 
@@ -321,9 +332,10 @@ impl ScriptRuntime {
                 src.is_empty() || src.eq_ignore_ascii_case("about:blank")
             });
         let loads = source.srcdoc.is_some() || blank;
+        let referrer = source.referrer.text.clone();
         self.install_frame(owner, source, None, loads)?;
         if let Some(request) = request {
-            self.request_frame(owner, FrameLoad::Page(request));
+            self.request_frame(owner, FrameLoad::Page(request, referrer));
         }
         Ok(())
     }
@@ -352,17 +364,22 @@ impl ScriptRuntime {
         let mut source = self.frame_source(owner);
         let page = match load {
             FrameLoad::Attributes => return self.navigate_frame(owner),
-            FrameLoad::Blank => {
+            FrameLoad::Blank(referrer) => {
+                source.referrer = Referrer::new(referrer, None);
                 source.opaque = source.sandboxed;
                 None
             }
-            FrameLoad::Page(request) => {
+            FrameLoad::Page(request, referrer) => {
                 let page = if source.sandboxed {
                     None
                 } else {
                     self.load_frame_page(&request)
                 };
                 source.opaque = page.is_none();
+                let policy = page
+                    .as_ref()
+                    .and_then(|page| page.referrer_policy.as_deref());
+                source.referrer = Referrer::new(referrer, policy);
                 page
             }
         };
@@ -551,6 +568,7 @@ impl ScriptRuntime {
                 url: source.url(),
                 location,
                 policy,
+                referrer: source.referrer,
                 next: None,
                 loaded_at: self.document.borrow().change_stamp(),
                 document,
@@ -668,9 +686,9 @@ impl ScriptRuntime {
         if let Some((owner, _)) = self.frame_of_location(location) {
             let url = url.to_string();
             if name == "href" {
-                self.navigate_frame_address(owner, value)?;
+                self.navigate_frame_address(owner, value, None)?;
             } else if name != "hash" || url != address {
-                self.navigate_frame_address(owner, &url)?;
+                self.navigate_frame_address(owner, &url, None)?;
             }
         }
         Ok(true)
@@ -681,6 +699,7 @@ impl ScriptRuntime {
         &mut self,
         owner: NodeId,
         reference: &str,
+        link: Option<NodeId>,
     ) -> Result<(), ScriptError> {
         let reference = reference.trim();
         let Some(frame) = self.frame_windows.get(&owner) else {
@@ -702,7 +721,8 @@ impl ScriptRuntime {
             return Ok(());
         }
         if reference.eq_ignore_ascii_case("about:blank") {
-            self.request_frame(owner, FrameLoad::Blank);
+            let referrer = self.referrer_to(link, None);
+            self.request_frame(owner, FrameLoad::Blank(referrer));
             return Ok(());
         }
         let base = base.unwrap_or_else(|| self.location.borrow().clone());
@@ -737,7 +757,8 @@ impl ScriptRuntime {
                 return Ok(());
             }
         }
-        self.request_frame(owner, FrameLoad::Page(ResourceRequest::get(url)));
+        let referrer = self.referrer_to(link, Some(&url));
+        self.request_frame(owner, FrameLoad::Page(ResourceRequest::get(url), referrer));
         Ok(())
     }
 
@@ -761,7 +782,7 @@ impl ScriptRuntime {
     }
 
     // the frame whose document a node is in or, for one in no document, whose code runs
-    fn frame_around(&self, node: NodeId) -> Option<NodeId> {
+    pub(super) fn frame_around(&self, node: NodeId) -> Option<NodeId> {
         if self.frame_windows.is_empty() {
             return None;
         }
@@ -793,10 +814,16 @@ impl ScriptRuntime {
 
     // what the references a script passes to fetch and the like resolve against
     pub(super) fn script_base(&self) -> Option<AppUrl> {
-        match self.frame_of_realm(self.active_realm) {
-            Some((owner, _)) => self.frame_base(owner),
+        match self.script_frame() {
+            Some(owner) => self.frame_base(owner),
             None => self.document_base(),
         }
+    }
+
+    // the frame whose script runs
+    pub(super) fn script_frame(&self) -> Option<NodeId> {
+        self.frame_of_realm(self.active_realm)
+            .map(|(owner, _)| owner)
     }
 
     pub(super) fn resolve_node_url(&self, node: NodeId, value: &str) -> Option<crate::weburl::Url> {
@@ -1404,11 +1431,15 @@ impl ScriptRuntime {
             FrameMethod::Navigate(..) => {
                 let reference =
                     self.coerce_string(arguments.into_iter().next().unwrap_or(Value::Undefined))?;
-                self.navigate_frame_address(owner, &reference)?;
+                self.navigate_frame_address(owner, &reference, None)?;
             }
             _ => {
                 let load = match frame.page_location() {
-                    Some(page) => FrameLoad::Page(ResourceRequest::get(page.borrow().clone())),
+                    Some(page) => {
+                        let url = page.borrow().clone();
+                        let referrer = self.referrer_from(Some(owner), None, Some(&url));
+                        FrameLoad::Page(ResourceRequest::get(url), referrer)
+                    }
                     None => FrameLoad::Attributes,
                 };
                 self.request_frame(owner, load);
@@ -1519,7 +1550,7 @@ impl ScriptRuntime {
         // any page may send a frame elsewhere, whoever it shows
         if key == "location" && !get && !has {
             let reference = self.coerce_string(arguments[2].clone())?;
-            self.navigate_frame_address(owner, &reference)?;
+            self.navigate_frame_address(owner, &reference, None)?;
             return Ok(Value::Bool(true));
         }
         let frame = &self.frame_windows[&owner];

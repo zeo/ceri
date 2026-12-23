@@ -114,6 +114,7 @@ mod pointer_lock;
 mod promises;
 mod ranges;
 mod realm;
+mod referrer;
 mod reflect;
 mod regexp;
 mod rsa;
@@ -1807,6 +1808,7 @@ pub struct ScriptRuntime {
     display: Option<Display>,
     // when the server says the page last changed
     last_modified: Option<f64>,
+    referrer: referrer::Referrer,
     // window.screen and its orientation
     screen_objects: Option<(ObjectHandle, ObjectHandle)>,
     // the display as script last saw it, once it has looked at window.screen
@@ -2566,6 +2568,8 @@ pub(crate) struct HistoryState {
     navigation: CloneValue,
     key: String,
     id: String,
+    // what document.referrer reads once the entry is loaded
+    referrer: String,
 }
 
 impl Default for HistoryState {
@@ -2580,6 +2584,7 @@ impl Default for HistoryState {
             navigation: CloneValue::Undefined,
             key: uuid(),
             id: uuid(),
+            referrer: String::new(),
         }
     }
 }
@@ -2593,6 +2598,7 @@ pub(crate) enum NavigationRequest {
     },
     Submit {
         request: ResourceRequest,
+        state: HistoryState,
     },
     PushState {
         reference: String,
@@ -3141,6 +3147,7 @@ impl ScriptRuntime {
             printing: false,
             display: None,
             last_modified: None,
+            referrer: referrer::Referrer::default(),
             screen_objects: None,
             seen_display: Cell::new(None),
             dom_implementation: RefCell::new(None),
@@ -6107,6 +6114,7 @@ impl ScriptRuntime {
         };
         let state = HistoryState {
             classic: clone_for_storage(&state.resolve())?,
+            referrer: self.referrer.text.clone(),
             ..HistoryState::default()
         };
         let current = self.location.borrow().clone();
@@ -6178,7 +6186,7 @@ impl ScriptRuntime {
         {
             return Ok(());
         }
-        let state = self.next_entry_state();
+        let mut state = self.next_entry_state();
         let current = self.location.borrow().clone();
         let mut replace_history = replace_history;
         if let Ok(url) = current.resolve(&reference) {
@@ -6187,6 +6195,9 @@ impl ScriptRuntime {
             let same_document =
                 reference.contains('#') && without_fragment(&url) == without_fragment(&current);
             replace_history |= self.replaces_entry(&url);
+            if !same_document {
+                state.referrer = self.referrer_to(self.navigation.next.source, Some(&url));
+            }
             if !self.fire_navigate(navigation_api::Proposal {
                 kind: if replace_history { "replace" } else { "push" },
                 url: url.clone(),
@@ -10601,7 +10612,11 @@ impl ScriptRuntime {
                 url.with_query_fragment(query, url.fragment().to_string())
             };
             if let Some(owner) = frame {
-                self.request_frame(owner, frames::FrameLoad::Page(ResourceRequest::get(url)));
+                let referrer = self.referrer_to(Some(node), Some(&url));
+                self.request_frame(
+                    owner,
+                    frames::FrameLoad::Page(ResourceRequest::get(url), referrer),
+                );
                 return Ok(());
             }
             self.navigation.next.source = Some(submitter.unwrap_or(node));
@@ -10622,8 +10637,9 @@ impl ScriptRuntime {
             headers.insert("content-type".to_string(), content_type);
             let request = ResourceRequest::new(url.clone(), "POST", headers, body)
                 .map_err(|error| runtime_error(error.to_string()))?;
+            let referrer = self.referrer_to(Some(node), Some(&url));
             if let Some(owner) = frame {
-                self.request_frame(owner, frames::FrameLoad::Page(request));
+                self.request_frame(owner, frames::FrameLoad::Page(request, referrer));
                 return Ok(());
             }
             self.navigation.next.source = Some(submitter.unwrap_or(node));
@@ -10636,7 +10652,11 @@ impl ScriptRuntime {
                 cancelable: true,
                 state: HistoryState::default(),
             })? {
-                self.queue_navigation(NavigationRequest::Submit { request });
+                let state = HistoryState {
+                    referrer,
+                    ..HistoryState::default()
+                };
+                self.queue_navigation(NavigationRequest::Submit { request, state });
             }
         }
         Ok(())
@@ -19357,6 +19377,7 @@ impl ScriptRuntime {
             printing: _,
             display: _,
             last_modified: _,
+            referrer: _,
             screen_objects: _,
             seen_display: _,
             dom_implementation: _,

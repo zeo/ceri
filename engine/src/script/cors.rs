@@ -8,7 +8,7 @@ const PREFLIGHT_SECONDS: u64 = 5;
 const MAX_PREFLIGHT_SECONDS: u64 = 7200;
 const MAX_PREFLIGHTS: usize = 256;
 
-const REFERRER_POLICIES: &[&str] = &[
+pub(super) const REFERRER_POLICIES: &[&str] = &[
     "",
     "no-referrer",
     "no-referrer-when-downgrade",

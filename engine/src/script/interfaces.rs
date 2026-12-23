@@ -4231,7 +4231,7 @@ impl ScriptRuntime {
             ("contentType", Access::Get) => Value::String("text/html".into()),
             ("compatMode", Access::Get) => Value::String("CSS1Compat".into()),
             ("implementation", Access::Get) => self.dom_implementation_object(),
-            ("referrer", Access::Get) => Value::String("".into()),
+            ("referrer", Access::Get) => Value::String(self.referrer_text(node).into()),
             ("lastModified", Access::Get) => {
                 Value::String(self.last_modified_text(node == self.document_node()).into())
             }
