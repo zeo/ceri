@@ -415,6 +415,7 @@ pub(super) enum ObjectClass {
     WebGpu(Rc<super::webgpu::WebGpuObject>),
     WebCodecs(Rc<super::webcodecs::WebCodecsObject>),
     IndexedDb(Box<super::indexeddb::Item>),
+    Caches(Box<super::caches::Item>),
     ImageBitmap(super::canvas::ImageBitmapHandle),
 }
 

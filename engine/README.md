@@ -82,7 +82,7 @@ The current slice implements:
 - app-origin `URL` (`URL.canParse` and `URL.parse` included) and `URLSearchParams` constructors with URL resolution, query parsing, mutation, sorting, and linked `searchParams` updates
 - `URLSearchParams` key, value, and entry iterators, `forEach()`, and `Symbol.iterator` preserve duplicate pairs and URL linkage
 - app-origin `localStorage` and `sessionStorage` key/value stores shared across full-document navigations in one browser session
-- bounded in-memory `CacheStorage` with `open()`, `has()`, `delete()`, `keys()`, and cross-cache `match()`, plus `Cache` `put()`, `match()`, `delete()`, and `keys()` over immutable response snapshots that survive full-document navigation
+- `CacheStorage` and `Cache` with the full set of methods and match options, `Vary`, streamed bodies, and all-or-nothing `addAll()`, shared by an origin's pages and workers and kept across full-document navigation
 - bounded `IndexedDB` with `indexedDB.open()`, `deleteDatabase()`, and `databases()`, callback-based open and operation requests, version upgrades, object-store creation and deletion, readonly or readwrite transactions, and structured-cloned `put()`, `add()`, `get()`, `delete()`, `clear()`, `count()`, `getAll()`, and `getAllKeys()` records that survive full-document navigation; primitives, arrays, plain objects, `Map`, `Set`, `ArrayBuffer`, typed arrays, `Blob`, `File`, `Error`, cycles, and shared-reference DAGs share the HTML Spec `structuredClone` path (which also supports `transfer` detaching, and shares a `SharedArrayBuffer` with its clone, which IndexedDB refuses to store), and `Browser::with_storage_directory()` persists the same value set through a versioned atomic snapshot while reading the prior JSON snapshot format, while sessionStorage stays session-only; indexes and cursors remain separate gates
 - `crypto.subtle.digest()` and HMAC (`importKey()`, `exportKey()`, `sign()`, `verify()`, with extractable/usage checks and constant-time verification) over `ArrayBuffer` or typed-array views for SHA-1, SHA-256, SHA-384, and SHA-512, with typed promise rejection for unsupported algorithms or input types
 - bounded `ArrayBuffer` and `Uint8Array` construction with shared backing buffers, byte-offset and length views, numeric indexing, `set()`, copying `slice()`, sharing `subarray()`, and byte-body integration
@@ -312,7 +312,7 @@ The storage demo exercises app-owned `localStorage` and `sessionStorage` values 
 cargo run -p ceri-engine --bin ceri-engine -- --input engine/storage-demo.html --asset-root engine --url https://app.ceri.invalid/ --output target/ceri-storage-demo.bmp --click run-storage
 ```
 
-The stores live in the `Browser` instance, so values survive full-document navigation and remain isolated from other browser instances. `Browser::with_storage_directory()` adds an optional versioned atomic snapshot for localStorage, CacheStorage, and IndexedDB. sessionStorage stays in memory for the browser session. Quota enforcement and cross-process sharing remain separate gates.
+The stores live in the `Browser` instance, so values survive full-document navigation and remain isolated from other browser instances. `Browser::with_storage_directory()` adds an optional versioned atomic snapshot for localStorage, with IndexedDB in files beside it and CacheStorage in a `caches` directory. sessionStorage stays in memory for the browser session. Quota enforcement and cross-process sharing remain separate gates.
 
 The form demo exercises named controls, `FormData`, and a cancellable submit event:
 

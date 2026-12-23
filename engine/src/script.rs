@@ -14,6 +14,7 @@ mod base64;
 mod bigint;
 mod bridge;
 mod broadcast;
+mod caches;
 mod canvas;
 mod clipboard;
 mod close_watchers;
@@ -849,7 +850,6 @@ type BlobHandle = Rc<BlobData>;
 type HostObjectMap = HashMap<usize, (std::rc::Weak<dyn std::any::Any>, ObjectHandle)>;
 type FileHandle = Rc<FileData>;
 type FileListHandle = Rc<Vec<FileHandle>>;
-type CacheHandle = Rc<RefCell<CacheData>>;
 type TypedArrayHandle = Rc<RefCell<TypedArrayData>>;
 type CanvasContextHandle = Rc<RefCell<canvas::CanvasContextData>>;
 type AbortSignalHandle = Rc<RefCell<AbortSignalData>>;
@@ -1059,8 +1059,6 @@ enum Value {
     AbortSignal(AbortSignalHandle),
     WebAssemblyNamespace,
     Request(RequestHandle),
-    CacheStorage(StorageHandle),
-    Cache(CacheHandle),
     VmIterator(Rc<RefCell<VmIterator>>),
     Builtin(Rc<Builtin>),
     // cell bindings sit last right below Slot::Accessor niche tags so JIT checks all three in one compare
@@ -1276,15 +1274,6 @@ enum Builtin {
     StorageKey(StorageHandle),
     StorageRemoveItem(StorageHandle),
     StorageSetItem(StorageHandle),
-    CacheStorageOpen(StorageHandle),
-    CacheStorageHas(StorageHandle),
-    CacheStorageDelete(StorageHandle),
-    CacheStorageKeys(StorageHandle),
-    CacheStorageMatch(StorageHandle),
-    CachePut(CacheHandle),
-    CacheMatch(CacheHandle),
-    CacheDelete(CacheHandle),
-    CacheKeys(CacheHandle),
     FormDataAppend(FormDataHandle),
     FormDataDelete(FormDataHandle),
     FormDataGet(FormDataHandle),
@@ -1844,6 +1833,7 @@ pub struct ScriptRuntime {
     file_lists: RefCell<HashMap<NodeId, FileListHandle>>,
     file_picker: Option<Rc<dyn FilePicker>>,
     files: filesystem::FileAccess,
+    caches: Arc<caches::CacheStore>,
     clipboard_provider: Option<Rc<dyn ClipboardProvider>>,
     drag: Option<dragging::Drag>,
     script_dialogs: Option<Rc<dyn crate::navigation::ScriptDialogs>>,
@@ -2314,8 +2304,7 @@ pub fn seed_local_storage(
 
 pub(crate) struct StorageData {
     values: BTreeMap<String, String>,
-    caches: BTreeMap<String, CacheHandle>,
-    cache_order: Vec<String>,
+    caches: Arc<caches::CacheStore>,
     databases: indexeddb::Databases,
     files: Arc<filesystem::OriginFiles>,
     persistence_path: Option<PathBuf>,
@@ -2340,8 +2329,7 @@ impl StorageData {
     pub(crate) fn new() -> Self {
         Self {
             values: BTreeMap::new(),
-            caches: BTreeMap::new(),
-            cache_order: Vec::new(),
+            caches: Arc::default(),
             databases: indexeddb::Databases::default(),
             files: Arc::new(filesystem::OriginFiles::temporary()),
             persistence_path: None,
@@ -2375,6 +2363,9 @@ impl StorageData {
             Self::new()
         };
         storage.databases.load(&directory)?;
+        let caches = caches::CacheStore::under(&directory)?;
+        caches.adopt(&storage.caches)?;
+        storage.caches = caches;
         storage.files = Arc::new(filesystem::OriginFiles::under(&directory));
         storage.persistence_path = Some(path);
         Ok(storage)
@@ -2387,6 +2378,7 @@ impl StorageData {
         if let Some(directory) = path.parent() {
             self.databases.persist(directory)?;
         }
+        self.caches.persist()?;
         let bytes = encode_storage(self)?;
         if *self.persisted.borrow() == bytes {
             return Ok(());
@@ -2395,31 +2387,6 @@ impl StorageData {
         *self.persisted.borrow_mut() = bytes;
         Ok(())
     }
-}
-
-struct CacheData {
-    entries: BTreeMap<String, CacheEntry>,
-    order: Vec<String>,
-}
-
-#[derive(Clone)]
-struct CacheEntry {
-    request_url: String,
-    request_method: String,
-    request_headers: BTreeMap<String, String>,
-    response: CachedResponse,
-}
-
-#[derive(Clone)]
-struct CachedResponse {
-    url: String,
-    status: u16,
-    status_text: String,
-    mime_type: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
-    redirected: bool,
-    response_type: String,
 }
 
 #[derive(Clone)]
@@ -2994,7 +2961,6 @@ impl ScriptRuntime {
             ("postMessage", Value::builtin(Builtin::WindowPostMessage)),
             ("localStorage", Value::Storage(local_storage.clone())),
             ("sessionStorage", Value::Storage(session_storage.clone())),
-            ("caches", Value::CacheStorage(local_storage.clone())),
             ("fetch", Value::builtin(Builtin::Fetch)),
             ("setTimeout", Value::builtin(Builtin::SetTimeout)),
             ("clearTimeout", Value::builtin(Builtin::ClearTimeout)),
@@ -3206,6 +3172,7 @@ impl ScriptRuntime {
             file_lists: RefCell::new(HashMap::default()),
             file_picker: None,
             files: filesystem::FileAccess::new(local_storage.borrow().files.clone()),
+            caches: local_storage.borrow().caches.clone(),
             clipboard_provider: None,
             drag: None,
             script_dialogs: None,
@@ -3323,6 +3290,7 @@ impl ScriptRuntime {
             .borrow_mut()
             .values
             .insert("indexedDB".to_string(), factory);
+        runtime.expose_caches(runtime.caches.clone());
         runtime
     }
 
@@ -7236,23 +7204,6 @@ impl ScriptRuntime {
                     .map(|(_, item)| Value::String(item.into()))
                     .ok_or_else(|| runtime_error(format!("storage has no property {property}"))),
             },
-            Value::CacheStorage(storage) => match property {
-                "open" => Ok(Value::builtin(Builtin::CacheStorageOpen(storage))),
-                "has" => Ok(Value::builtin(Builtin::CacheStorageHas(storage))),
-                "delete" => Ok(Value::builtin(Builtin::CacheStorageDelete(storage))),
-                "keys" => Ok(Value::builtin(Builtin::CacheStorageKeys(storage))),
-                "match" => Ok(Value::builtin(Builtin::CacheStorageMatch(storage))),
-                _ => Err(runtime_error(format!(
-                    "CacheStorage has no property {property}"
-                ))),
-            },
-            Value::Cache(cache) => match property {
-                "put" => Ok(Value::builtin(Builtin::CachePut(cache))),
-                "match" => Ok(Value::builtin(Builtin::CacheMatch(cache))),
-                "delete" => Ok(Value::builtin(Builtin::CacheDelete(cache))),
-                "keys" => Ok(Value::builtin(Builtin::CacheKeys(cache))),
-                _ => Err(runtime_error(format!("Cache has no property {property}"))),
-            },
             Value::FormData(form_data) => match property {
                 "append" => Ok(Value::builtin(Builtin::FormDataAppend(form_data))),
                 "delete" => Ok(Value::builtin(Builtin::FormDataDelete(form_data))),
@@ -10936,16 +10887,7 @@ impl ScriptRuntime {
             | Builtin::StorageClear(_)) => {
                 self.call_builtin_text_canvas_storage(builtin, arguments)
             }
-            builtin @ (Builtin::CacheStorageOpen(_)
-            | Builtin::CacheStorageHas(_)
-            | Builtin::CacheStorageDelete(_)
-            | Builtin::CacheStorageKeys(_)
-            | Builtin::CacheStorageMatch(_)
-            | Builtin::CachePut(_)
-            | Builtin::CacheMatch(_)
-            | Builtin::CacheDelete(_)
-            | Builtin::CacheKeys(_)
-            | Builtin::FormDataAppend(_)
+            builtin @ (Builtin::FormDataAppend(_)
             | Builtin::FormDataDelete(_)
             | Builtin::FormDataGet(_)
             | Builtin::FormDataGetAll(_)
@@ -11798,15 +11740,6 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         match builtin {
-            Builtin::CacheStorageOpen(storage) => self.cache_storage_open(storage, &arguments),
-            Builtin::CacheStorageHas(storage) => self.cache_storage_has(storage, &arguments),
-            Builtin::CacheStorageDelete(storage) => self.cache_storage_delete(storage, &arguments),
-            Builtin::CacheStorageKeys(storage) => self.cache_storage_keys(storage),
-            Builtin::CacheStorageMatch(storage) => self.cache_storage_match(storage, &arguments),
-            Builtin::CachePut(cache) => self.cache_put(cache, &arguments),
-            Builtin::CacheMatch(cache) => self.cache_match(cache, &arguments),
-            Builtin::CacheDelete(cache) => self.cache_delete(cache, &arguments),
-            Builtin::CacheKeys(cache) => self.cache_keys(cache),
             Builtin::FormDataAppend(form_data) => {
                 let name = arguments
                     .first()
@@ -13937,249 +13870,6 @@ impl ScriptRuntime {
         }
     }
 
-    fn cache_storage_open(
-        &self,
-        storage: StorageHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let name = match cache_name(arguments.first()) {
-            Ok(name) => name,
-            Err(error) => return Ok(Value::Promise(self.rejected_promise(error.message))),
-        };
-        let cache = {
-            let mut storage = storage.borrow_mut();
-            if let Some(cache) = storage.caches.get(&name) {
-                cache.clone()
-            } else {
-                let cache = Rc::new(RefCell::new(CacheData {
-                    entries: BTreeMap::new(),
-                    order: Vec::new(),
-                }));
-                storage.caches.insert(name.clone(), cache.clone());
-                storage.cache_order.push(name);
-                cache
-            }
-        };
-        Ok(Value::Promise(self.fulfilled_promise(Value::Cache(cache))))
-    }
-
-    fn cache_storage_has(
-        &self,
-        storage: StorageHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let name = match cache_name(arguments.first()) {
-            Ok(name) => name,
-            Err(error) => return Ok(Value::Promise(self.rejected_promise(error.message))),
-        };
-        Ok(Value::Promise(self.fulfilled_promise(Value::Bool(
-            storage.borrow().caches.contains_key(&name),
-        ))))
-    }
-
-    fn cache_storage_delete(
-        &self,
-        storage: StorageHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let name = match cache_name(arguments.first()) {
-            Ok(name) => name,
-            Err(error) => return Ok(Value::Promise(self.rejected_promise(error.message))),
-        };
-        let mut storage = storage.borrow_mut();
-        let deleted = storage.caches.remove(&name).is_some();
-        if deleted {
-            storage.cache_order.retain(|candidate| candidate != &name);
-        }
-        Ok(Value::Promise(self.fulfilled_promise(Value::Bool(deleted))))
-    }
-
-    fn cache_storage_keys(&self, storage: StorageHandle) -> Result<Value, ScriptError> {
-        let names = storage
-            .borrow()
-            .cache_order
-            .iter()
-            .cloned()
-            .map(|text| Value::String(text.into()))
-            .collect();
-        Ok(Value::Promise(
-            self.fulfilled_promise(Value::Array(heap::alloc_array(names))),
-        ))
-    }
-
-    fn cache_storage_match(
-        &self,
-        storage: StorageHandle,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        let (url, method, _) = match self.cache_request_parts(arguments.first()) {
-            Ok(parts) => parts,
-            Err(error) => return Ok(Value::Promise(self.rejected_promise(error.message))),
-        };
-        let key = cache_key(&url, &method);
-        let storage = storage.borrow();
-        let cached = storage.cache_order.iter().find_map(|name| {
-            storage.caches.get(name).and_then(|cache| {
-                cache
-                    .borrow()
-                    .entries
-                    .get(&key)
-                    .map(|entry| entry.response.clone())
-            })
-        });
-        let value = cached
-            .map(cached_response_value)
-            .unwrap_or(Value::Undefined);
-        Ok(Value::Promise(self.fulfilled_promise(value)))
-    }
-
-    fn cache_put(&self, cache: CacheHandle, arguments: &[Value]) -> Result<Value, ScriptError> {
-        let (url, method, request_headers) = match self.cache_request_parts(arguments.first()) {
-            Ok(parts) => parts,
-            Err(error) => return Ok(Value::Promise(self.rejected_promise(error.message))),
-        };
-        if !matches!(method.as_str(), "GET" | "HEAD") {
-            return Ok(Value::Promise(
-                self.rejected_promise("Cache.put only accepts GET or HEAD requests"),
-            ));
-        }
-        let response = match arguments.get(1).map(Value::resolve) {
-            Some(Value::Response(response)) => response,
-            _ => {
-                return Ok(Value::Promise(
-                    self.rejected_promise("Cache.put expects a Response"),
-                ));
-            }
-        };
-        let response = match cached_response_from_response(&response) {
-            Ok(response) => response,
-            Err(error) => return Ok(Value::Promise(self.rejected_promise(error.message))),
-        };
-        let key = cache_key(&url, &method);
-        let mut cache = cache.borrow_mut();
-        if !cache.entries.contains_key(&key) && cache.entries.len() >= MAX_CACHE_ENTRIES {
-            return Ok(Value::Promise(
-                self.rejected_promise("Cache entry limit exceeded"),
-            ));
-        }
-        if !cache.entries.contains_key(&key) {
-            cache.order.push(key.clone());
-        }
-        cache.entries.insert(
-            key,
-            CacheEntry {
-                request_url: url.to_string(),
-                request_method: method,
-                request_headers,
-                response,
-            },
-        );
-        Ok(Value::Promise(self.fulfilled_promise(Value::Undefined)))
-    }
-
-    fn cache_match(&self, cache: CacheHandle, arguments: &[Value]) -> Result<Value, ScriptError> {
-        let (url, method, _) = match self.cache_request_parts(arguments.first()) {
-            Ok(parts) => parts,
-            Err(error) => return Ok(Value::Promise(self.rejected_promise(error.message))),
-        };
-        let key = cache_key(&url, &method);
-        let value = cache
-            .borrow()
-            .entries
-            .get(&key)
-            .map(|entry| cached_response_value(entry.response.clone()))
-            .unwrap_or(Value::Undefined);
-        Ok(Value::Promise(self.fulfilled_promise(value)))
-    }
-
-    fn cache_delete(&self, cache: CacheHandle, arguments: &[Value]) -> Result<Value, ScriptError> {
-        let (url, method, _) = match self.cache_request_parts(arguments.first()) {
-            Ok(parts) => parts,
-            Err(error) => return Ok(Value::Promise(self.rejected_promise(error.message))),
-        };
-        let key = cache_key(&url, &method);
-        let mut cache = cache.borrow_mut();
-        let deleted = cache.entries.remove(&key).is_some();
-        if deleted {
-            cache.order.retain(|candidate| candidate != &key);
-        }
-        Ok(Value::Promise(self.fulfilled_promise(Value::Bool(deleted))))
-    }
-
-    fn cache_keys(&self, cache: CacheHandle) -> Result<Value, ScriptError> {
-        let cache = cache.borrow();
-        let requests = match cache
-            .order
-            .iter()
-            .filter_map(|key| cache.entries.get(key))
-            .map(|entry| {
-                let url = if self.web_mode {
-                    AppUrl::parse_web(&entry.request_url)
-                } else {
-                    AppUrl::parse(&entry.request_url)
-                }
-                .map_err(|error| runtime_error(error.to_string()))?;
-                Ok(Value::Request(request_handle(
-                    url,
-                    entry.request_method.clone(),
-                    entry.request_headers.clone(),
-                    Vec::new(),
-                    cors::RequestPolicy::default(),
-                    None,
-                )))
-            })
-            .collect::<Result<Vec<_>, ScriptError>>()
-        {
-            Ok(requests) => requests,
-            Err(error) => return Ok(Value::Promise(self.rejected_promise(error.message))),
-        };
-        Ok(Value::Promise(
-            self.fulfilled_promise(Self::new_array(requests)),
-        ))
-    }
-
-    fn cache_request_parts(
-        &self,
-        value: Option<&Value>,
-    ) -> Result<(AppUrl, String, BTreeMap<String, String>), ScriptError> {
-        let value = value
-            .cloned()
-            .ok_or_else(|| runtime_error("Cache request is required"))?
-            .resolve();
-        match value {
-            Value::Request(request) if request.policy.held.is_some() => {
-                Err(runtime_error("Request scheme is unsupported by a cache"))
-            }
-            Value::Request(request) => Ok((
-                request.url.clone(),
-                request.method.clone(),
-                request.headers.borrow().values.clone(),
-            )),
-            Value::String(reference) => {
-                let Some(base_url) = self.script_base() else {
-                    return Err(runtime_error("Cache request URL needs a document URL"));
-                };
-                let url = base_url
-                    .resolve(&reference)
-                    .map_err(|_| runtime_error(format!("Cache rejected URL {reference}")))?;
-                Ok((url, "GET".to_string(), BTreeMap::new()))
-            }
-            Value::Object(object) if matches!(object.borrow().class, ObjectClass::Url(_)) => {
-                let href = object_display(&object);
-                let url = if self.web_mode {
-                    AppUrl::parse_web(&href)
-                } else {
-                    AppUrl::parse(&href)
-                }
-                .map_err(|_| runtime_error(format!("Cache rejected URL {href}")))?;
-                Ok((url, "GET".to_string(), BTreeMap::new()))
-            }
-            _ => Err(runtime_error(
-                "Cache request must be a Request or URL string",
-            )),
-        }
-    }
-
     fn consume_response_body(&self, response: &ResponseHandle) -> Result<Vec<u8>, ScriptError> {
         let mut body = response.body.borrow_mut();
         if body.consumed || body.disturbed || body.locked {
@@ -14653,8 +14343,6 @@ impl Value {
             Self::AbortSignal(signal) => Self::AbortSignal(signal.clone()),
             Self::WebAssemblyNamespace => Self::WebAssemblyNamespace,
             Self::Request(request) => Self::Request(request.clone()),
-            Self::CacheStorage(storage) => Self::CacheStorage(storage.clone()),
-            Self::Cache(cache) => Self::Cache(cache.clone()),
             Self::VmIterator(iterator) => Self::VmIterator(iterator.clone()),
             Self::Builtin(builtin) => Self::Builtin(builtin.clone()),
         }
@@ -14779,8 +14467,6 @@ impl Value {
             Self::Location(value) => value.borrow().to_string(),
             Self::History(_) => "[object History]".to_string(),
             Self::Storage(_) => "[object Storage]".to_string(),
-            Self::CacheStorage(_) => "[object CacheStorage]".to_string(),
-            Self::Cache(_) => "[object Cache]".to_string(),
             Self::FormData(_) => "[object FormData]".to_string(),
             Self::Blob(_) => "[object Blob]".to_string(),
             Self::File(_) => "[object File]".to_string(),
@@ -15927,9 +15613,6 @@ fn subtle_error_value(name: &str, message: impl Into<String>) -> Value {
     }))
 }
 
-const MAX_CACHE_NAME_BYTES: usize = 256;
-const MAX_CACHE_ENTRIES: usize = 1024;
-const MAX_CACHED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const STORAGE_FILE_NAME: &str = "storage.bin";
 const STORAGE_MAGIC: &[u8] = b"CERI-STORAGE\0";
 const LEGACY_STORAGE_FORMAT_VERSION: u32 = 1;
@@ -16616,62 +16299,9 @@ fn encode_storage(storage: &StorageData) -> io::Result<Vec<u8>> {
         writer.write_string(value, MAX_STORAGE_VALUE_BYTES, "localStorage value")?;
     }
 
-    writer.write_count(storage.cache_order.len(), MAX_CACHE_ENTRIES, "cache names")?;
-    for name in &storage.cache_order {
-        writer.write_string(name, MAX_CACHE_NAME_BYTES, "cache name")?;
-    }
-    writer.write_count(storage.caches.len(), MAX_CACHE_ENTRIES, "caches")?;
-    for (name, cache) in &storage.caches {
-        writer.write_string(name, MAX_CACHE_NAME_BYTES, "cache name")?;
-        let cache = cache.borrow();
-        writer.write_count(cache.order.len(), MAX_CACHE_ENTRIES, "cache entry order")?;
-        for key in &cache.order {
-            writer.write_string(key, MAX_STORAGE_TEXT_BYTES, "cache entry key")?;
-        }
-        writer.write_count(cache.entries.len(), MAX_CACHE_ENTRIES, "cache entries")?;
-        for (key, entry) in &cache.entries {
-            writer.write_string(key, MAX_STORAGE_TEXT_BYTES, "cache entry key")?;
-            writer.write_string(
-                &entry.request_url,
-                MAX_STORAGE_TEXT_BYTES,
-                "cache request URL",
-            )?;
-            writer.write_string(
-                &entry.request_method,
-                MAX_STORAGE_HEADER_BYTES,
-                "cache request method",
-            )?;
-            write_headers(&mut writer, &entry.request_headers)?;
-            writer.write_string(
-                &entry.response.url,
-                MAX_STORAGE_TEXT_BYTES,
-                "cached response URL",
-            )?;
-            writer.write_u16(entry.response.status);
-            writer.write_string(
-                &entry.response.status_text,
-                MAX_STORAGE_HEADER_BYTES,
-                "cached response status text",
-            )?;
-            writer.write_string(
-                &entry.response.mime_type,
-                MAX_STORAGE_HEADER_BYTES,
-                "cached response MIME type",
-            )?;
-            write_headers(&mut writer, &entry.response.headers)?;
-            writer.write_bytes(
-                &entry.response.body,
-                MAX_CACHED_RESPONSE_BYTES,
-                "cached response body",
-            )?;
-            writer.write_bool(entry.response.redirected);
-            writer.write_string(
-                &entry.response.response_type,
-                MAX_STORAGE_HEADER_BYTES,
-                "cached response type",
-            )?;
-        }
-    }
+    // the format's place for caches, which have files of their own now
+    writer.write_count(0, 0, "cache names")?;
+    writer.write_count(0, 0, "caches")?;
 
     if writer.bytes.len() > MAX_STORAGE_FILE_BYTES {
         return Err(storage_invalid("storage file limit exceeded"));
@@ -16719,7 +16349,7 @@ fn decode_storage(bytes: &[u8]) -> io::Result<StorageData> {
 
     let mut storage = StorageData::new();
     decode_storage_values(&mut reader, &mut storage)?;
-    decode_storage_caches(&mut reader, &mut storage)?;
+    caches::read_old(&mut reader, &storage.caches)?;
     if format_version < STORAGE_FORMAT_VERSION {
         storage
             .databases
@@ -16747,91 +16377,6 @@ fn decode_storage_values(
         }
     }
     Ok(())
-}
-
-#[cfg_attr(debug_assertions, inline(never))]
-fn decode_storage_caches(
-    reader: &mut StorageReader<'_>,
-    storage: &mut StorageData,
-) -> io::Result<()> {
-    let cache_order_count = reader.read_count(MAX_CACHE_ENTRIES, "cache names")?;
-    for _ in 0..cache_order_count {
-        let name = reader.read_string(MAX_CACHE_NAME_BYTES, "cache name")?;
-        if storage.cache_order.contains(&name) {
-            return Err(storage_invalid("duplicate cache name in storage file"));
-        }
-        storage.cache_order.push(name);
-    }
-    let cache_count = reader.read_count(MAX_CACHE_ENTRIES, "caches")?;
-    for _ in 0..cache_count {
-        let name = reader.read_string(MAX_CACHE_NAME_BYTES, "cache name")?;
-        let order_count = reader.read_count(MAX_CACHE_ENTRIES, "cache entry order")?;
-        let mut order = Vec::with_capacity(order_count);
-        for _ in 0..order_count {
-            order.push(reader.read_string(MAX_STORAGE_TEXT_BYTES, "cache entry key")?);
-        }
-        let entry_count = reader.read_count(MAX_CACHE_ENTRIES, "cache entries")?;
-        let mut entries = BTreeMap::new();
-        for _ in 0..entry_count {
-            let (key, entry) = decode_cache_entry(reader)?;
-            if entries.insert(key, entry).is_some() {
-                return Err(storage_invalid("duplicate cache entry in storage file"));
-            }
-        }
-        if storage.caches.contains_key(&name) {
-            return Err(storage_invalid("duplicate cache name in storage file"));
-        }
-        storage
-            .caches
-            .insert(name, Rc::new(RefCell::new(CacheData { entries, order })));
-    }
-    if storage
-        .cache_order
-        .iter()
-        .any(|name| !storage.caches.contains_key(name))
-        || storage
-            .caches
-            .keys()
-            .any(|name| !storage.cache_order.contains(name))
-    {
-        return Err(storage_invalid("cache order does not match cache records"));
-    }
-    Ok(())
-}
-
-#[cfg_attr(debug_assertions, inline(never))]
-fn decode_cache_entry(reader: &mut StorageReader<'_>) -> io::Result<(String, CacheEntry)> {
-    let key = reader.read_string(MAX_STORAGE_TEXT_BYTES, "cache entry key")?;
-    let request_url = reader.read_string(MAX_STORAGE_TEXT_BYTES, "cache request URL")?;
-    let request_method = reader.read_string(MAX_STORAGE_HEADER_BYTES, "cache request method")?;
-    let request_headers = read_headers(reader)?;
-    let response_url = reader.read_string(MAX_STORAGE_TEXT_BYTES, "cached response URL")?;
-    let status = reader.read_u16()?;
-    let status_text =
-        reader.read_string(MAX_STORAGE_HEADER_BYTES, "cached response status text")?;
-    let mime_type = reader.read_string(MAX_STORAGE_HEADER_BYTES, "cached response MIME type")?;
-    let headers = read_headers(reader)?;
-    let body = reader.read_bytes(MAX_CACHED_RESPONSE_BYTES, "cached response body")?;
-    let redirected = reader.read_bool()?;
-    let response_type = reader.read_string(MAX_STORAGE_HEADER_BYTES, "cached response type")?;
-    Ok((
-        key,
-        CacheEntry {
-            request_url,
-            request_method,
-            request_headers,
-            response: CachedResponse {
-                url: response_url,
-                status,
-                status_text,
-                mime_type,
-                headers,
-                body,
-                redirected,
-                response_type,
-            },
-        },
-    ))
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -16925,63 +16470,6 @@ fn dom_exception(name: &str, message: &str) -> Value {
         code: None,
         class_name: "DOMException".to_string(),
     }))
-}
-
-fn cache_name(value: Option<&Value>) -> Result<String, ScriptError> {
-    let value = value.ok_or_else(|| runtime_error("Cache name is required"))?;
-    let name = value.string_value();
-    if name.len() > MAX_CACHE_NAME_BYTES {
-        return Err(runtime_error("Cache name exceeds the deterministic limit"));
-    }
-    Ok(name)
-}
-
-fn cache_key(url: &AppUrl, method: &str) -> String {
-    format!("{method}\n{url}")
-}
-
-fn cached_response_from_response(response: &ResponseHandle) -> Result<CachedResponse, ScriptError> {
-    let body = {
-        let mut body_state = response.body.borrow_mut();
-        if body_state.consumed || body_state.disturbed || body_state.locked {
-            return Err(runtime_error("response body is already used"));
-        }
-        let body = body_state.bytes[body_state.cursor..].to_vec();
-        if body.len() > MAX_CACHED_RESPONSE_BYTES {
-            return Err(runtime_error(
-                "Cache response exceeds the deterministic byte limit",
-            ));
-        }
-        body_state.cursor = body_state.bytes.len();
-        body_state.consumed = true;
-        body_state.disturbed = true;
-        body
-    };
-    Ok(CachedResponse {
-        url: response.url.clone(),
-        status: response.status,
-        status_text: response.status_text.clone(),
-        mime_type: response.mime_type.clone(),
-        headers: response.headers.borrow().values.clone(),
-        body,
-        redirected: response.redirected,
-        response_type: response.response_type.clone(),
-    })
-}
-
-fn cached_response_value(response: CachedResponse) -> Value {
-    Value::Response(Rc::new(response_data(
-        response.url,
-        response.status,
-        response.status_text,
-        response.mime_type,
-        headers_handle(response.headers, false),
-        response.body,
-        ResponseMetadata {
-            redirected: response.redirected,
-            response_type: response.response_type,
-        },
-    )))
 }
 
 fn response_body(bytes: Vec<u8>) -> ResponseBodyHandle {
@@ -18429,8 +17917,6 @@ fn value_typeof(value: &Value) -> &'static str {
         | Value::Location(_)
         | Value::History(_)
         | Value::Storage(_)
-        | Value::CacheStorage(_)
-        | Value::Cache(_)
         | Value::FormData(_)
         | Value::Blob(_)
         | Value::File(_)
@@ -19069,8 +18555,6 @@ fn values_equal_slow(left: &Value, right: &Value) -> bool {
         (Value::Range(left), Value::Range(right)) => Rc::ptr_eq(left, right),
         (Value::Selection(left), Value::Selection(right)) => Rc::ptr_eq(left, right),
         (Value::Storage(left), Value::Storage(right)) => Rc::ptr_eq(left, right),
-        (Value::CacheStorage(left), Value::CacheStorage(right)) => Rc::ptr_eq(left, right),
-        (Value::Cache(left), Value::Cache(right)) => Rc::ptr_eq(left, right),
         (Value::Navigator, Value::Navigator)
         | (Value::Document, Value::Document)
         | (Value::Window, Value::Window)
@@ -19512,6 +18996,7 @@ impl ScriptRuntime {
             file_lists: _,
             file_picker: _,
             files: _,
+            caches: _,
             clipboard_provider: _,
             drag: _,
             script_dialogs: _,

@@ -309,6 +309,8 @@ pub(super) enum Native {
     WebGpu(super::webgpu::WebGpuMember),
     WebCodecs(super::webcodecs::WebCodecsMember),
     IndexedDb(&'static str, &'static str),
+    Caches(&'static str, &'static str),
+    CacheStep(Rc<super::caches::Step>),
     MediaRecorder(super::mediarecorder::MediaRecorderMember),
     ImageBitmapWidth,
     ImageBitmapHeight,
@@ -1042,6 +1044,7 @@ pub(super) struct Intrinsics {
     pub(super) webgpu: super::webgpu::WebGpuInterfaces,
     pub(super) webcodecs: super::webcodecs::WebCodecsInterfaces,
     pub(super) indexed_db: super::indexeddb::Prototypes,
+    pub(super) caches: super::caches::Prototypes,
     pub(super) media_recorder: super::mediarecorder::MediaRecorderInterfaces,
 }
 
@@ -1197,6 +1200,13 @@ impl Intrinsics {
                 other.indexed_db.get(name).cloned()
             })
             .or_else(|| {
+                let (name, _) = self
+                    .caches
+                    .iter()
+                    .find(|(_, candidate)| ObjectHandle::ptr_eq(candidate, proto))?;
+                other.caches.get(name).cloned()
+            })
+            .or_else(|| {
                 self.media_recorder
                     .matching_prototype(proto, &other.media_recorder)
             })
@@ -1264,6 +1274,7 @@ impl Intrinsics {
         self.webgpu.collect_roots(out);
         self.webcodecs.collect_roots(out);
         out.extend(self.indexed_db.values().cloned());
+        out.extend(self.caches.values().cloned());
         self.file_system.collect_roots(out);
         self.media_recorder.collect_roots(out);
         #[cfg(feature = "media")]
@@ -1518,6 +1529,7 @@ struct PlatformWebApiIntrinsics {
     webgpu: super::webgpu::WebGpuInterfaces,
     webcodecs: super::webcodecs::WebCodecsInterfaces,
     indexed_db: super::indexeddb::Prototypes,
+    caches: super::caches::Prototypes,
     media_recorder: super::mediarecorder::MediaRecorderInterfaces,
 }
 
@@ -3413,6 +3425,7 @@ fn init_platform_web_apis(
     let webgpu = super::webgpu::create(build, object_prototype, globals);
     let webcodecs =
         super::webcodecs::create(build, object_prototype, event_target_prototype, globals);
+    let caches = super::caches::create(build, object_prototype, globals);
     let indexed_db = super::indexeddb::create(
         build,
         object_prototype,
@@ -3439,6 +3452,7 @@ fn init_platform_web_apis(
         webgpu,
         webcodecs,
         indexed_db,
+        caches,
         media_recorder,
     })
 }
@@ -3705,6 +3719,7 @@ fn create_intrinsics_inner(
         webgpu: platform.webgpu,
         webcodecs: platform.webcodecs,
         indexed_db: platform.indexed_db,
+        caches: platform.caches,
         media_recorder: platform.media_recorder,
     };
     let tracked = build
@@ -5355,6 +5370,8 @@ impl ScriptRuntime {
             Native::Wasm(member) => self.call_wasm(member, this, arguments),
             Native::WebGpu(member) => self.call_webgpu(member, this, arguments),
             Native::WebCodecs(member) => self.call_webcodecs(member, this, arguments),
+            Native::Caches(interface, name) => self.call_caches(interface, name, &this, &arguments),
+            Native::CacheStep(step) => self.step_cache(step, &arguments),
             Native::IndexedDb(interface, name) => {
                 self.call_indexed_db(interface, name, &this, &arguments)
             }

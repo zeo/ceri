@@ -677,14 +677,17 @@ impl ScriptRuntime {
                     _ => 0,
                 };
                 let (file_bytes, file_quota) = self.files.usage();
+                let (cached, cache_quota) = (self.caches.used(), self.caches.quota());
                 let estimate = plain_object([
                     (
                         "usage".to_string(),
-                        Value::Number(usage as f64 + file_bytes as f64),
+                        Value::Number(usage as f64 + file_bytes as f64 + cached as f64),
                     ),
                     (
                         "quota".to_string(),
-                        Value::Number(MAX_STORAGE_FILE_BYTES as f64 + file_quota as f64),
+                        Value::Number(
+                            MAX_STORAGE_FILE_BYTES as f64 + file_quota as f64 + cache_quota as f64,
+                        ),
                     ),
                 ]);
                 Ok(Value::Promise(self.fulfilled_promise(estimate)))

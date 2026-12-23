@@ -1770,11 +1770,9 @@ impl Tracer {
             | Value::SubtleCrypto
             | Value::Storage(_)
             | Value::WebAssemblyNamespace
-            | Value::CacheStorage(_)
             | Value::Blob(_)
             | Value::File(_)
-            | Value::Headers(_)
-            | Value::Cache(_) => {}
+            | Value::Headers(_) => {}
             Value::FileList(files) => {
                 for file in files.iter() {
                     self.trace_value_slow(&Value::File(file.clone()));
@@ -1904,15 +1902,6 @@ impl Tracer {
             | Builtin::StorageKey(_)
             | Builtin::StorageRemoveItem(_)
             | Builtin::StorageSetItem(_)
-            | Builtin::CacheStorageOpen(_)
-            | Builtin::CacheStorageHas(_)
-            | Builtin::CacheStorageDelete(_)
-            | Builtin::CacheStorageKeys(_)
-            | Builtin::CacheStorageMatch(_)
-            | Builtin::CachePut(_)
-            | Builtin::CacheMatch(_)
-            | Builtin::CacheDelete(_)
-            | Builtin::CacheKeys(_)
             | Builtin::FormDataAppend(_)
             | Builtin::FormDataDelete(_)
             | Builtin::FormDataGet(_)
@@ -2137,6 +2126,7 @@ impl Tracer {
             }
             Native::ViewTransition(transition, _) => transition.trace(self),
             Native::Stream(func) => func.trace(self),
+            Native::CacheStep(step) => step.trace(self),
             Native::Nav(func) => func.trace(self),
             Native::PerfDeliver(observer) => observer.trace(self),
             Native::Wasm(member) => member.trace(self),
@@ -2255,6 +2245,7 @@ impl Tracer {
             ObjectClass::WebGpu(gpu_obj) => gpu_obj.trace(self),
             ObjectClass::WebCodecs(wc_obj) => wc_obj.trace(self),
             ObjectClass::IndexedDb(item) => item.trace(self),
+            ObjectClass::Caches(_) => {}
             ObjectClass::PerfObserver(observer) => observer.trace(self),
             ObjectClass::PerfEntries(entries) => {
                 for entry in entries.iter() {

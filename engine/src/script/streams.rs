@@ -976,6 +976,11 @@ impl ScriptRuntime {
         self.error_readable(stream, reason);
     }
 
+    pub(super) fn stream_is_taken(stream: &Rc<RefCell<Readable>>) -> bool {
+        let stream = stream.borrow();
+        stream.reader.is_some() || stream.disturbed
+    }
+
     // the stream a body was made from when script gave one, rather than bytes
     pub(super) fn script_body(holder: &ReadableStreamHandle) -> Option<Rc<RefCell<Readable>>> {
         let object = holder.borrow().object.clone()?;

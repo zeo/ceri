@@ -344,6 +344,7 @@ struct WorkerStart {
     resources: ResourceBundle,
     provider: Option<WorkerResourceProvider>,
     files: filesystem::FileAccess,
+    caches: Arc<caches::CacheStore>,
     parent: ParentLink,
     stop: Arc<AtomicBool>,
     waker: Waker,
@@ -405,6 +406,7 @@ impl WorkerStart {
         runtime.worker_script_type = Some(self.script_type);
         runtime.set_web_mode(self.web_mode);
         runtime.enter_worker_files(self.files);
+        runtime.expose_caches(self.caches);
         runtime.set_audio(None, Some(self.waker.clone()));
         runtime.set_media_decoder(None, Some(self.waker.clone()));
         runtime.set_socket_waker(Some(self.waker));
@@ -556,6 +558,7 @@ impl ScriptRuntime {
                     resources: self.resources.clone().unwrap_or_default(),
                     provider,
                     files: self.files.clone(),
+                    caches: self.caches.clone(),
                     parent: parent.clone(),
                     stop: stop.clone(),
                     waker,
@@ -862,6 +865,10 @@ impl ScriptRuntime {
             if let Err(error) = self.advance_tick(elapsed).and_then(|_| self.pump()) {
                 self.report_exception(error);
             }
+            // the page may be idle and so not write what its worker cached
+            if let Err(error) = self.caches.persist() {
+                self.report(format!("the caches could not be written: {error}"));
+            }
         }
     }
 
@@ -968,6 +975,31 @@ mod tests {
         step(&mut runtime, |runtime| runtime.logs().len() >= lines);
         let logs = runtime.logs().to_vec();
         (runtime, logs)
+    }
+
+    #[test]
+    fn a_worker_shares_the_caches_of_its_page() {
+        let (_, logs) = run(
+            r#"
+            caches.open("a").then(cache => cache.put("/p", new Response("page"))).then(() => {
+                const worker = new Worker("/w.js");
+                worker.onmessage = async (event) =>
+                    console.log(event.data, await (await caches.match("/w")).text());
+            });
+            "#,
+            &[(
+                "/w.js",
+                r#"
+                (async () => {
+                    const cache = await caches.open("a");
+                    await cache.put("/w", new Response("worker"));
+                    postMessage(await (await cache.match("/p")).text());
+                })();
+                "#,
+            )],
+            1,
+        );
+        assert_eq!(logs, ["page worker"]);
     }
 
     fn step(runtime: &mut ScriptRuntime, done: impl Fn(&ScriptRuntime) -> bool) {
