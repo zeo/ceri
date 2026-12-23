@@ -1,4 +1,5 @@
 use super::geometry::shortest_sides;
+use super::specified::value_text;
 use crate::css::Declaration;
 use crate::properties;
 
@@ -92,7 +93,8 @@ impl DeclarationBlock {
     // what is kept of a block's text: the last valid declaration of each property
     pub(super) fn parse(text: &str) -> Self {
         let mut block = Self::default();
-        for declaration in crate::css::style_declarations(text) {
+        for mut declaration in crate::css::style_declarations(text) {
+            declaration.value = value_text(&declaration.property, &declaration.value);
             let stands = |held: &Declaration| held.important && !declaration.important;
             if (block.0.iter())
                 .any(|held| stands(held) && covers(&held.property, &declaration.property))
@@ -129,9 +131,10 @@ impl DeclarationBlock {
         if self.holds(name, value, important) {
             return false;
         }
-        let Some(declaration) = crate::css::style_declaration(name, value, important) else {
+        let Some(mut declaration) = crate::css::style_declaration(name, value, important) else {
             return false;
         };
+        declaration.value = value_text(&declaration.property, &declaration.value);
         if self.holds(&declaration.property, &declaration.value, important) {
             return false;
         }

@@ -30802,7 +30802,11 @@ fn extract_flex_parts(value: &str) -> Option<(String, String, String)> {
     if grow.is_none() && basis.is_none() {
         return None;
     }
-    let basis = basis.unwrap_or(if grow.is_some() { "0px" } else { "auto" });
+    let basis = basis.unwrap_or(match numbers.get(2) {
+        Some(0.0) => "0px",
+        Some(_) => return None,
+        None => "0%",
+    });
     Some((
         format!("{}", grow.unwrap_or(1.0).max(0.0)),
         format!("{}", shrink.unwrap_or(1.0).max(0.0)),
@@ -31449,13 +31453,15 @@ fn declared_longhand(shorthand: &str, value: &str, longhand: &str) -> Option<Str
     if !covering_shorthands(longhand).contains(&shorthand) {
         return None;
     }
-    // a flex that names no basis leaves it 0%, and none or auto leave it auto
+    // a flex that names no basis leaves it 0%, a third number is a zero length, and none or auto
+    // leave it auto
     if shorthand == "flex" && longhand == "flex-basis" {
         let words = split_words(value);
         return Some(match words.as_slice() {
             [word] if matches!(word.to_ascii_lowercase().as_str(), "none" | "auto") => {
                 "auto".to_string()
             }
+            [_, _, "0"] => "0px".to_string(),
             _ => words
                 .iter()
                 .find(|word| word.parse::<f64>().is_err())
@@ -34544,11 +34550,11 @@ fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, Length)> {
     if grow.is_none() && basis.is_none() {
         return None;
     }
-    // a bare flex factor sets the basis to zero, so items share all the space
-    let basis = basis.unwrap_or(if grow.is_some() {
-        Length::Percent(0.0)
-    } else {
-        Length::Auto
+    // bare flex factors set the basis to no percent, and a zero after two of them to no pixels
+    let basis = basis.unwrap_or(match numbers.get(2) {
+        Some(0.0) => Length::Px(0.0),
+        Some(_) => return None,
+        None => Length::Percent(0.0),
     });
     Some((
         grow.unwrap_or(1.0).max(0.0),

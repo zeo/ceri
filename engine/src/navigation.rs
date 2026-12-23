@@ -14545,7 +14545,7 @@ bb</pre>
         );
         assert_eq!(
             document.borrow().style_property(status, "color").as_deref(),
-            Some("#42d3b4")
+            Some("rgb(66, 211, 180)")
         );
     }
 
@@ -17944,6 +17944,19 @@ b</code></pre>
             .expect("the page loads");
         browser.evaluate_script(source).expect("the script runs");
         logs(&browser)
+    }
+
+    #[test]
+    fn a_zero_flex_basis_is_no_pixels_and_a_missing_one_no_percent() {
+        let logs = logged(
+            "<style>.c{display:flex;flex-direction:column}.c>div{min-height:0}.c p{height:30px;margin:0}\
+             </style><div class=c><div style='flex:1'><p></p></div></div>\
+             <div class=c><div style='flex:1 1 0'><p></p></div></div>",
+            "for (const item of document.querySelectorAll('.c > div')) {
+                 console.log(item.style.flex, getComputedStyle(item).flexBasis, item.offsetHeight);
+             }",
+        );
+        assert_eq!(logs, ["1 1 0% 0% 30", "1 1 0px 0px 0"]);
     }
 
     #[test]

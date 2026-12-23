@@ -640,7 +640,7 @@ mod tests {
         for (source, text) in [
             (
                 ".x{color:red;margin : 0  auto}",
-                ".x { color: red; margin: 0 auto; }",
+                ".x { color: red; margin: 0px auto; }",
             ),
             ("a   b{}", "a b { }"),
             (

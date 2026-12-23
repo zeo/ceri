@@ -1316,7 +1316,7 @@ fn resolved_lengths(property: &str, value: &str, font_size: f32) -> Option<Strin
                 word.to_string()
             }
             // min(), max() and clamp() keep their percentages, and size bounds resolve elsewhere
-            Some(_) if word.contains('(') => word.to_string(),
+            Some(_) if word.contains('(') || word.ends_with('%') => word.to_string(),
             Some(length) => length
                 .resolve(0.0, font_size)
                 .map_or_else(|| word.to_string(), px),

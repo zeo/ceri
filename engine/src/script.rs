@@ -119,6 +119,7 @@ mod segmenter;
 mod select;
 mod slots;
 mod sockets;
+mod specified;
 mod streams;
 mod strings;
 mod style;
@@ -20741,7 +20742,7 @@ mod tests {
         );
         assert_eq!(
             document.borrow().style_property(status, "color").as_deref(),
-            Some("#42d3b4")
+            Some("rgb(66, 211, 180)")
         );
     }
 
@@ -26664,7 +26665,7 @@ mod tests {
                 .borrow()
                 .style_property(created, "color")
                 .as_deref(),
-            Some("#42d3b4")
+            Some("rgb(66, 211, 180)")
         );
     }
 
