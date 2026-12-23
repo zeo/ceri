@@ -6122,6 +6122,70 @@ mod tests {
     }
 
     #[test]
+    fn design_mode_edits_the_whole_document() {
+        const STATE: &str = "js log([document.designMode,a.isContentEditable,document.activeElement.nodeName,a.textContent].join())";
+        for (html, steps, expected) in [
+            (
+                "<p id=a>one two</p>",
+                vec![
+                    STATE,
+                    "js document.designMode='ON'",
+                    "js document.designMode='what'",
+                    "press 300,500",
+                    "type X",
+                    STATE,
+                    "js addEventListener('focusout',e=>log(e.target.nodeName))",
+                    "js document.designMode='off'",
+                    "type Y",
+                    STATE,
+                ],
+                "off,false,BODY,one two i.insertText.X on,true,BODY,one twoX BODY off,false,BODY,one twoX",
+            ),
+            (
+                "<div><a id=a href='#z'>linklink</a></div><input id=i value=v>",
+                vec![
+                    "js document.designMode='on'",
+                    "press 20,10",
+                    "js log(location.hash+document.activeElement.nodeName)",
+                    "js document.designMode='off'",
+                    "press 20,10",
+                    "js log(location.hash+document.activeElement.nodeName)",
+                ],
+                "BODY #zA",
+            ),
+            (
+                "<div contenteditable><a id=a href='#z'>linklink</a></div>",
+                vec![
+                    "press 20,10",
+                    "js log(location.hash+document.activeElement.nodeName)",
+                ],
+                "DIV",
+            ),
+        ] {
+            assert_eq!(edited(html, &steps), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn empty_space_below_the_content_belongs_to_the_root_element() {
+        const LISTEN: &str = "js for(const t of ['pointerdown','mouseup','click'])document.addEventListener(t,e=>log(t+':'+e.target.nodeName))";
+        for (html, steps, expected) in [
+            (
+                "<p>one</p>",
+                vec![LISTEN, "press 300,500"],
+                "pointerdown:HTML mouseup:HTML click:HTML",
+            ),
+            (
+                "<style>#d::backdrop{display:none}</style><dialog id=d>hi</dialog>",
+                vec!["js d.showModal()", LISTEN, "press 30,550"],
+                "pointerdown:HTML mouseup:HTML click:HTML",
+            ),
+        ] {
+            assert_eq!(edited(html, &steps), expected, "{html}");
+        }
+    }
+
+    #[test]
     fn an_editing_host_changes_its_lines_and_looks_as_commands_ask() {
         const HELPERS: &str = r#"<script>const exec=(...a)=>document.execCommand(...a);const state=c=>document.queryCommandState(c);const value=c=>document.queryCommandValue(c);const X=(...a)=>{log(exec(...a));D()};const Q=()=>log(['bold','underline'].map(n=>+state(n)+'/'+(+document.queryCommandIndeterm(n))+'/'+value(n)).join('|'));const E=(...a)=>{h.focus();getSelection().setBaseAndExtent(...a)};const t=s=>[...document.querySelectorAll('#h *')].flatMap(e=>[...e.childNodes]).concat([...h.childNodes]).find(n=>n.data==s)</script>"#;
         for (html, steps, expected) in [

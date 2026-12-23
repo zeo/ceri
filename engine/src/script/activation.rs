@@ -324,7 +324,9 @@ impl ScriptRuntime {
             })
             .flatten()
             .flatten();
+        // a link inside editable text is text to edit
         if !self.is_leaving()
+            && self.editing_host(node).is_none()
             && let Some((mut reference, target, download)) = link
         {
             // what a frame's link names is relative to the frame, wherever it opens

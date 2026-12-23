@@ -2742,6 +2742,13 @@ impl ScriptRuntime {
     // a press focuses the nearest thing that takes focus, and takes it from everything else
     // when nothing there does
     fn focus_for_press(&mut self, node: NodeId) -> Result<bool, ScriptError> {
+        if self.in_design_mode(node) {
+            let body = {
+                let document = self.document.borrow();
+                document.body_of(document.tree_root(node))
+            };
+            return self.change_focus(self.frame_of_node(node), body);
+        }
         let holders = {
             let document = self.document.borrow();
             std::iter::successors(Some(node), |&node| document.composed_parent(node))

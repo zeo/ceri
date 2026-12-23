@@ -5083,7 +5083,12 @@ impl Browser {
         Ok(match &self.page {
             Some(page) => {
                 let document = page.document.borrow();
-                layout.hit_test_where(x, y, |node| crate::layout::is_inert(&document, node))
+                let view = self.effective_viewport(viewport);
+                let within = (0.0..view.width).contains(&x) && (0.0..view.height).contains(&y);
+                // the part of the view no box covers belongs to the root element
+                layout
+                    .hit_test_where(x, y, |node| crate::layout::is_inert(&document, node))
+                    .or_else(|| document.document_element().filter(|_| within))
             }
             None => layout.hit_test(x, y),
         })

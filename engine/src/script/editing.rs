@@ -824,7 +824,7 @@ impl ScriptRuntime {
             self.drain_microtasks()?;
             return Ok(true);
         }
-        if key == "Tab" && !command && !modifiers.alt {
+        if key == "Tab" && !command && !modifiers.alt && !self.in_design_mode(focused) {
             return self.move_focus_sequential(modifiers.shift);
         }
         if self.step_range_by_key(focused, key)? {

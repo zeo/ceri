@@ -1823,6 +1823,8 @@ pub struct ScriptRuntime {
     inline_modules: u64,
     option_lists: RefCell<Vec<(std::rc::Weak<NodeListData>, NodeId)>>,
     child_lists: RefCell<HashMap<(NodeId, bool), std::rc::Weak<NodeListData>>>,
+    // the roots of the documents whose designMode is on
+    design_documents: HashSet<NodeId>,
     // nonces a script set through the property, each with the attribute it then had, since
     // the property keeps its own value until the attribute changes
     nonces: HashMap<NodeId, (String, Option<String>)>,
@@ -3144,6 +3146,7 @@ impl ScriptRuntime {
             inline_modules: 0,
             option_lists: RefCell::default(),
             child_lists: RefCell::default(),
+            design_documents: HashSet::default(),
             nonces: HashMap::default(),
             cors_images: HashMap::default(),
             document_writes: HashMap::default(),
@@ -3563,6 +3566,7 @@ impl ScriptRuntime {
         self.custom_version += 1;
         self.internals.retain(|node, _| !gone(*node));
         self.form_reported.retain(|node, _| !gone(*node));
+        self.design_documents.retain(|node| !gone(*node));
         self.nonces.retain(|node, _| !gone(*node));
         self.attribute_objects
             .get_mut()
@@ -19311,6 +19315,7 @@ impl ScriptRuntime {
             inline_modules: _,
             option_lists: _,
             child_lists: _,
+            design_documents: _,
             nonces: _,
             cors_images: _,
             document_writes: _,

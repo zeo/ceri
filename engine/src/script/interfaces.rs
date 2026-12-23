@@ -782,6 +782,7 @@ static INTERFACES: &[Interface] = &[
             ("inputEncoding", ReadOnly),
             ("contentType", ReadOnly),
             ("compatMode", ReadOnly),
+            ("designMode", ReadWrite),
             ("implementation", ReadOnly),
             ("referrer", ReadOnly),
             ("dir", ReadWrite),
@@ -3601,6 +3602,27 @@ impl ScriptRuntime {
                     .unwrap_or_default()
                     .into(),
             ),
+            ("designMode", Access::Get) => {
+                let on = self.design_documents.contains(&node);
+                Value::String(if on { "on" } else { "off" }.into())
+            }
+            ("designMode", Access::Set) => {
+                let mode = self.coerce_string(first.clone())?;
+                if mode.eq_ignore_ascii_case("on") {
+                    self.design_documents.insert(node);
+                } else if mode.eq_ignore_ascii_case("off") {
+                    self.design_documents.remove(&node);
+                    let body = self.document.borrow().body_of(node);
+                    let frame = self.frame_of_node(node);
+                    let left = body.filter(|&body| {
+                        self.focused_element == Some(body) && !self.is_focusable(body)
+                    });
+                    if left.is_some() {
+                        self.change_focus(frame, None)?;
+                    }
+                }
+                Value::Undefined
+            }
             ("title", Access::Set) if on_document => {
                 let title = self.coerce_string(first.clone())?;
                 let existing = {
@@ -4406,7 +4428,9 @@ impl ScriptRuntime {
                     .find_map(|ancestor| {
                         content_editable_state(document.attribute(ancestor, "contenteditable"))
                     });
-                Value::Bool(state.is_some_and(|state| state != "false"))
+                Value::Bool(
+                    state.is_some_and(|state| state != "false") || self.in_design_mode(node),
+                )
             }
             (
                 "origin" | "protocol" | "username" | "password" | "host" | "hostname" | "port"

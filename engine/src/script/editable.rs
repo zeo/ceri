@@ -180,12 +180,25 @@ impl ScriptRuntime {
         let mut found = None;
         for node in std::iter::once(node).chain(document.ancestors(node)) {
             match interfaces::content_editable_state(document.attribute(node, "contenteditable")) {
-                Some("false") => break,
+                Some("false") => return found,
                 Some(state) => found = Some((node, state == "plaintext-only")),
                 None => {}
             }
         }
-        found
+        // a document in design mode is edited as one host, its body
+        self.in_design_mode(node)
+            .then(|| document.body_of(document.tree_root(node)))
+            .flatten()
+            .filter(|&body| document.is_inclusive_ancestor(body, node))
+            .map(|body| (body, false))
+            .or(found)
+    }
+
+    pub(super) fn in_design_mode(&self, node: NodeId) -> bool {
+        !self.design_documents.is_empty()
+            && self
+                .design_documents
+                .contains(&self.document.borrow().tree_root(node))
     }
 
     pub(super) fn is_editing_host(&self, node: NodeId) -> bool {
@@ -206,7 +219,10 @@ impl ScriptRuntime {
 
     pub(crate) fn focused_host(&self) -> Option<NodeId> {
         let (host, _) = self.selected_host()?;
-        (self.focused_element == Some(host)).then_some(host)
+        // design mode types at the caret whether or not the body was focused
+        let focused = self.focused_element == Some(host)
+            || (self.in_design_mode(host) && self.key_target() == Some(host));
+        focused.then_some(host)
     }
 
     // the focused host with the node its caret is drawn at: a text, a br or an empty block
