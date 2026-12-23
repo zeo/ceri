@@ -229,6 +229,8 @@ pub(super) enum Native {
     PortConstructor,
     // an interface whose objects only the engine makes
     IllegalConstructor,
+    // an interface whose objects are values of their own, such as Blob
+    HostConstructor(&'static str),
     // reads one property of navigator, for the accessor Navigator.prototype has for it
     HtmlCollectionLength,
     NavigatorGetter(&'static str),
@@ -382,6 +384,7 @@ impl Native {
                 | Native::RectConstructor(_)
                 | Native::PointConstructor(_)
                 | Native::PortConstructor
+                | Native::HostConstructor(_)
                 | Native::IllegalConstructor
                 | Native::QuadConstructor
                 | Native::Locale(super::locale::LocaleMember::Constructor)
@@ -459,7 +462,29 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
             "integrity",
             "keepalive",
             "isHistoryNavigation",
+            "isReloadNavigation",
             "duplex",
+            "method",
+            "headers",
+            "body",
+            "bodyUsed",
+            "cache",
+            "redirect",
+            "signal",
+        ],
+    ),
+    (
+        "Response",
+        &[
+            "type",
+            "url",
+            "status",
+            "ok",
+            "redirected",
+            "statusText",
+            "headers",
+            "body",
+            "bodyUsed",
         ],
     ),
     (
@@ -480,7 +505,7 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
     ),
     ("Attr", &["name", "value", "ownerElement"]),
     ("Blob", &["size", "type"]),
-    ("File", &["name", "lastModified"]),
+    ("File", &["name", "lastModified", "webkitRelativePath"]),
     ("AbortController", &["signal"]),
     ("Storage", &["length"]),
     ("Crypto", &["subtle"]),
@@ -542,11 +567,22 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
 // interfaces whose objects answer their methods themselves, each with the interface it
 // inherits from
 const HOST_CLASSES: &[(&str, Option<&str>)] = &[
+    ("Headers", None),
+    ("Request", None),
+    ("Response", None),
     ("FormData", None),
     ("Blob", None),
     ("File", Some("Blob")),
     ("AbortController", None),
 ];
+
+fn host_constructor_length(interface: &str) -> u32 {
+    match interface {
+        "File" => 2,
+        "Request" => 1,
+        _ => 0,
+    }
+}
 
 // the methods a prototype hands out for calls through it, which go to the object itself
 const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
@@ -2880,7 +2916,6 @@ fn init_intl_and_hosts(
         "@@toStringTag",
         Value::String("Headers".into()),
     );
-    build.value(&headers_proto, "constructor", Value::HeadersConstructor);
     for (name, member, length) in [
         ("append", super::HeadersMember::Append, 2),
         ("delete", super::HeadersMember::Delete, 1),
@@ -2903,26 +2938,33 @@ fn init_intl_and_hosts(
         .borrow_mut()
         .define("@@iterator".to_string(), Property::hidden(entries_fn));
     hosts.insert("Headers", headers_proto);
-    for (name, ctor) in [
-        ("Request", Value::RequestConstructor),
-        ("Response", Value::ResponseConstructor),
-    ] {
-        let proto = plain(object_prototype);
-        build.value(&proto, "@@toStringTag", Value::String(name.into()));
-        build.value(&proto, "constructor", ctor);
-        hosts.insert(name, proto);
-    }
     for (interface, parent) in HOST_CLASSES {
-        let proto = plain(parent.map_or(object_prototype, |parent| &hosts[parent]));
+        let proto = hosts
+            .entry(interface)
+            .or_insert_with(|| plain(object_prototype))
+            .clone();
+        if let Some(parent) = parent {
+            proto
+                .borrow_mut()
+                .set_prototype(Some(hosts[parent].clone()));
+        }
         build.value(&proto, "@@toStringTag", Value::String((*interface).into()));
-        let constructor = match *interface {
-            "FormData" => Value::FormDataConstructor,
-            "Blob" => Value::BlobConstructor,
-            "File" => Value::FileConstructor,
-            _ => Value::AbortControllerConstructor,
-        };
-        build.value(&proto, "constructor", constructor);
-        hosts.insert(interface, proto);
+        let constructor = build.constructor(
+            Native::HostConstructor(interface),
+            interface,
+            host_constructor_length(interface),
+            &proto,
+        );
+        if *interface == "Response" {
+            for (name, made) in [
+                ("error", super::Builtin::ResponseErrorConstructor),
+                ("json", super::Builtin::ResponseJsonConstructor),
+                ("redirect", super::Builtin::ResponseRedirectConstructor),
+            ] {
+                build.value(&constructor, name, Value::builtin(made));
+            }
+        }
+        globals.push((interface, Value::Object(constructor)));
     }
     for (interface, methods) in HOST_METHODS {
         for (name, length) in *methods {
@@ -6488,6 +6530,7 @@ impl ScriptRuntime {
             | Native::DataTransferConstructor
             | Native::QuadConstructor
             | Native::PortConstructor
+            | Native::HostConstructor(_)
             | Native::IllegalConstructor
             | Native::AnimConstructor
             | Native::EffectConstructor
@@ -6724,6 +6767,9 @@ impl ScriptRuntime {
             Native::AudioConstructor(class) => Err(self.type_error(format!(
                 "Failed to construct '{}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
                 super::audio::class_name(*class)
+            ))),
+            Native::HostConstructor(name) => Err(self.type_error(format!(
+                "Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
             ))),
             Native::VttCueConstructor => Err(self.type_error(
                 "Failed to construct 'VTTCue': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
@@ -7246,6 +7292,23 @@ impl ScriptRuntime {
                 self.call_typed(method, Value::Undefined, arguments, Some(new_target))
             }
             Native::DomConstructor(name) => self.construct_dom(name, arguments, new_target),
+            Native::HostConstructor(name) => {
+                let required = host_constructor_length(name) as usize;
+                if arguments.len() < required {
+                    return Err(self.type_error(format!(
+                        "Failed to construct '{name}': {required} argument{} required, but only {} present.",
+                        if required == 1 { "" } else { "s" },
+                        arguments.len()
+                    )));
+                }
+                let fallback = self.intrinsics.hosts[name].clone();
+                let prototype = prototype_for(self, fallback)?;
+                let made = self.construct_interface(name, arguments)?;
+                if subclass && let Some(object) = self.wrapper_object(&made) {
+                    object.borrow_mut().set_prototype(Some(prototype));
+                }
+                Ok(made)
+            }
             Native::EventConstructor(name) => self.construct_event(name, arguments, new_target),
             Native::RangeConstructor(name) => self.construct_range(name, arguments, new_target),
             Native::ObserverConstructor(kind) => {

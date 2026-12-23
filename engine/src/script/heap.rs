@@ -1448,6 +1448,28 @@ pub(super) struct Tracer {
     scopes: Vec<*const Entry<Scope>>,
     weak_maps: Vec<Rc<RefCell<super::collections::Collection>>>,
     seen_rc: RcSet,
+    host_objects: super::HostObjectMap,
+}
+
+pub(super) fn held_address(held: &Rc<dyn std::any::Any>) -> usize {
+    Rc::as_ptr(held).cast::<()>() as usize
+}
+
+impl Value {
+    // the interface and storage of a value whose properties a page can add to or patch, but
+    // which is no object itself
+    pub(super) fn host_interface(&self) -> Option<(&'static str, Rc<dyn std::any::Any>)> {
+        Some(match self {
+            Value::Response(held) => ("Response", held.clone()),
+            Value::Request(held) => ("Request", held.clone()),
+            Value::Headers(held) => ("Headers", held.clone()),
+            Value::FormData(held) => ("FormData", held.clone()),
+            Value::Blob(held) => ("Blob", held.clone()),
+            Value::File(held) => ("File", held.clone()),
+            Value::AbortController(held) => ("AbortController", held.clone()),
+            _ => return None,
+        })
+    }
 }
 
 #[inline(always)]
@@ -1521,6 +1543,7 @@ impl Tracer {
             arrays: Vec::with_capacity(arr_cap),
             scopes: Vec::with_capacity(scope_cap),
             weak_maps: Vec::new(),
+            host_objects: HashMap::default(),
             seen_rc: RcSet::default(),
         }
     }
@@ -1722,6 +1745,12 @@ impl Tracer {
     #[cold]
     #[inline(never)]
     fn trace_value_slow(&mut self, value: &Value) {
+        if !self.host_objects.is_empty()
+            && let Some((_, held)) = value.host_interface()
+            && let Some((_, object)) = self.host_objects.get(&held_address(&held))
+        {
+            self.mark_object(object.clone());
+        }
         match value {
             Value::Undefined
             | Value::Uninitialized
@@ -1732,7 +1761,6 @@ impl Tracer {
             | Value::Symbol(_)
             | Value::BigInt(_)
             | Value::Error(_)
-            | Value::ResponseConstructor
             | Value::Bytes(_)
             | Value::Document
             | Value::Window
@@ -1742,19 +1770,24 @@ impl Tracer {
             | Value::Crypto
             | Value::SubtleCrypto
             | Value::Storage(_)
-            | Value::FormData(_)
+            | Value::WebAssemblyNamespace
+            | Value::CacheStorage(_)
             | Value::Blob(_)
             | Value::File(_)
-            | Value::FileList(_)
-            | Value::WebAssemblyNamespace
-            | Value::HeadersConstructor
-            | Value::RequestConstructor
-            | Value::FormDataConstructor
-            | Value::BlobConstructor
-            | Value::FileConstructor
-            | Value::AbortControllerConstructor
-            | Value::CacheStorage(_)
+            | Value::Headers(_)
             | Value::Cache(_) => {}
+            Value::FileList(files) => {
+                for file in files.iter() {
+                    self.trace_value_slow(&Value::File(file.clone()));
+                }
+            }
+            Value::FormData(form) => {
+                for (_, entry) in &form.borrow().pairs {
+                    if let super::FormDataEntry::File(file) = entry {
+                        self.trace_value_slow(&Value::File(file.clone()));
+                    }
+                }
+            }
             Value::Object(handle) => self.mark_object(handle.clone()),
             Value::Array(handle) => self.mark_array(handle.clone()),
             Value::ArrayIter(_) => {}
@@ -1809,13 +1842,6 @@ impl Tracer {
             }
             Value::TypedArray(array) => self.trace_typed_array(array),
             Value::Promise(promise) => self.trace_promise(promise),
-            Value::Headers(headers) => {
-                if self.visit_rc(headers) {
-                    for value in headers.borrow().overrides.values() {
-                        self.trace_value(value);
-                    }
-                }
-            }
             Value::History(history) => {
                 if self.visit_rc(history) {
                     let history = history.borrow();
@@ -2445,6 +2471,7 @@ impl ScriptRuntime {
         let object_proto_raw = self.intrinsics.object_prototype.raw_bits();
         let function_proto_raw = self.intrinsics.function_prototype.raw_bits();
         let mut tracer = Tracer::new(heap_ptr, self.heap_id, object_proto_raw, function_proto_raw);
+        tracer.host_objects = self.host_objects.take();
         // pinned intrinsics are roots and their outgoing edges (e.g. properties added to
         // Object.prototype or global constructors) must be traced too
         heap.objects.push_pinned(&mut tracer.objects);
@@ -2478,6 +2505,9 @@ impl ScriptRuntime {
         tracer.drain();
         tracer.ephemeron_fixpoint();
         let weak_maps = std::mem::take(&mut tracer.weak_maps);
+        let mut host_objects = std::mem::take(&mut tracer.host_objects);
+        host_objects.retain(|_, (_, object)| tracer.is_object_marked(object.downgrade()));
+        self.host_objects.replace(host_objects);
         drop(tracer);
 
         // invalidate JIT GetGlobal inline caches before sweeping any handles
@@ -2670,6 +2700,84 @@ mod tests {
         page.release_heap();
         assert_eq!(live_nodes(), baseline, "a released runtime's nodes all go");
         drop(kept);
+    }
+
+    #[test]
+    fn host_values_take_subclasses_patches_and_expandos() {
+        let document = Document::parse("<body></body>").expect("document");
+        let mut runtime = ScriptRuntime::with_resources(
+            Rc::new(RefCell::new(document)),
+            Default::default(),
+            crate::AppUrl::parse("https://app.ceri.invalid/").expect("url"),
+        );
+        runtime
+            .execute(
+                r##"
+                class Reply extends Response {
+                    constructor(body, note) { super(body, { status: 201 }); this.note = note; }
+                    get status() { return super.status + 1; }
+                    json() { return "mine"; }
+                    toString() { return "a reply"; }
+                }
+                var reply = new Reply("{}", { deep: "kept" });
+                console.log(reply instanceof Reply, reply instanceof Response, reply.status, reply.json(), reply.ok, `${reply}`);
+                console.log(Object.getPrototypeOf(reply) === Reply.prototype, reply.constructor.name, Object.keys(reply).join());
+                for (const [name, args] of [["Blob", [["a"]]], ["File", [["a"], "n"]], ["FormData", []],
+                    ["Headers", []], ["Request", ["/x"]], ["Response", []], ["AbortController", []]]) {
+                    const Base = globalThis[name];
+                    class Own extends Base { extra() { return "extra"; } }
+                    const own = new Own(...args), plain = new Base(...args);
+                    let bare = "";
+                    try { Base(...args); } catch (error) { bare = error.name; }
+                    Base.prototype.patched = function () { return this === own ? "own" : "plain"; };
+                    console.log(name, typeof Base, own.extra(), own instanceof Base, plain instanceof Own,
+                        own.patched(), plain.patched(), bare, Object.keys(own).length, String(own));
+                }
+                console.log(new File([], "n") instanceof Blob, Object.getPrototypeOf(File) === Blob);
+                var headers = new Headers({ a: "1" });
+                const get = Headers.prototype.get;
+                Headers.prototype.get = function (name) { return "patched " + get.call(this, name); };
+                console.log(headers.get("a"));
+                Headers.prototype.get = get;
+                headers.get = () => "own";
+                console.log(headers.get("a"), delete headers.get, headers.get("a"));
+                console.log(Response.error().type, Response.json({}).status, Object.getOwnPropertyNames(Response).sort().join());
+                var form = new FormData();
+                form.append("f", Object.assign(new File(["x"], "n"), { tag: { deep: "in form" } }));
+                var loop = new Blob(["x"]);
+                loop.self = loop;
+                loop = null;
+                "##,
+            )
+            .expect("script");
+        let held = runtime.host_objects.borrow().len();
+        runtime.collect_garbage();
+        assert!(runtime.host_objects.borrow().len() < held);
+        runtime
+            .execute("console.log(reply.note.deep, form.get('f').tag.deep, reply.json())")
+            .expect("script");
+        let row = |name: &str| {
+            format!("{name} function extra true false own plain TypeError 0 [object {name}]")
+        };
+        assert_eq!(
+            runtime.logs(),
+            [
+                "true true 202 mine true a reply".to_string(),
+                "true Reply note".to_string(),
+                row("Blob"),
+                row("File"),
+                row("FormData"),
+                row("Headers"),
+                row("Request"),
+                row("Response"),
+                row("AbortController"),
+                "true true".to_string(),
+                "patched 1".to_string(),
+                "own true 1".to_string(),
+                "error 200 error,json,length,name,prototype,redirect".to_string(),
+                "kept in form mine".to_string(),
+            ]
+        );
     }
 
     #[test]

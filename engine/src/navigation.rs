@@ -444,10 +444,14 @@ impl ResourceResponse {
     }
 
     pub(crate) fn from_resource(resource: Resource) -> Self {
+        let headers = match resource.mime_type.as_str() {
+            "" => BTreeMap::new(),
+            named => BTreeMap::from([("content-type".to_string(), named.to_string())]),
+        };
         Self {
             status: 200,
             mime_type: resource.mime_type,
-            headers: BTreeMap::new(),
+            headers,
             body: resource.body,
         }
     }

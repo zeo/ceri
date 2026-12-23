@@ -1718,7 +1718,10 @@ impl ScriptRuntime {
                 _ => return Err(self.type_error("value is not a constructor")),
             }
         }
-        Ok(Prepared::Done(self.construct_host(callee, arguments)?))
+        Err(self.type_error(match callee {
+            Value::Builtin(_) => "value is not a constructor".to_string(),
+            other => format!("{} is not a constructor", other.string_value()),
+        }))
     }
 
     // the prototype for a new instance: new.target's prototype property, or Object.prototype
@@ -1992,20 +1995,7 @@ impl ScriptRuntime {
                 Builtin::Native(native) => self.call_native(native, this, arguments),
                 _ => self.call_builtin(builtin, arguments),
             },
-            other if is_callable(&other) => self.call_host_constructor(other, arguments),
             other => Err(self.type_error(format!("{} is not a function", other.string_value()))),
-        }
-    }
-
-    fn construct_host(
-        &mut self,
-        callee: Value,
-        arguments: Vec<Value>,
-    ) -> Result<Value, ScriptError> {
-        match callee {
-            Value::Builtin(_) => Err(self.type_error("value is not a constructor")),
-            other if is_callable(&other) => self.call_host_constructor(other, arguments),
-            other => Err(self.type_error(format!("{} is not a constructor", other.string_value()))),
         }
     }
 

@@ -2509,8 +2509,31 @@ impl ScriptRuntime {
             Value::Promise(promise) => Some(super::promise_object(promise)),
             Value::Bytes(bytes) => Some(self.buffer_object(bytes)),
             Value::Document => Some(self.node_handle(self.document_node()).object.clone()),
-            _ => None,
+            _ => {
+                let (interface, held) = value.host_interface()?;
+                Some(self.existing_host_object(&held).unwrap_or_else(|| {
+                    let object = new_object(JsObject::with_prototype(
+                        Some(self.intrinsics.hosts[interface].clone()),
+                        ObjectClass::Ordinary,
+                    ));
+                    self.host_objects.borrow_mut().insert(
+                        super::heap::held_address(&held),
+                        (Rc::downgrade(&held), object.clone()),
+                    );
+                    object
+                }))
+            }
         }
+    }
+
+    pub(super) fn existing_host_object(
+        &self,
+        held: &Rc<dyn std::any::Any>,
+    ) -> Option<ObjectHandle> {
+        self.host_objects
+            .borrow()
+            .get(&super::heap::held_address(held))
+            .map(|(_, object)| object.clone())
     }
 
     pub(super) fn backing_object(&self, value: &Value) -> Option<ObjectHandle> {

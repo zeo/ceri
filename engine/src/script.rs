@@ -824,6 +824,7 @@ type HistoryHandle = Rc<RefCell<HistoryData>>;
 pub(crate) type StorageHandle = Rc<RefCell<StorageData>>;
 type FormDataHandle = Rc<RefCell<FormDataData>>;
 type BlobHandle = Rc<BlobData>;
+type HostObjectMap = HashMap<usize, (std::rc::Weak<dyn std::any::Any>, ObjectHandle)>;
 type FileHandle = Rc<FileData>;
 type FileListHandle = Rc<Vec<FileHandle>>;
 type CacheHandle = Rc<RefCell<CacheData>>;
@@ -1016,7 +1017,6 @@ enum Value {
     AnimatedClass(ElementHandle),
     Event(Rc<events::EventRecord>),
     Response(ResponseHandle),
-    ResponseConstructor,
     Bytes(BytesHandle),
     TypedArray(TypedArrayHandle),
     Headers(HeadersHandle),
@@ -1038,12 +1038,6 @@ enum Value {
     AbortSignal(AbortSignalHandle),
     WebAssemblyNamespace,
     Request(RequestHandle),
-    HeadersConstructor,
-    RequestConstructor,
-    FormDataConstructor,
-    BlobConstructor,
-    FileConstructor,
-    AbortControllerConstructor,
     CacheStorage(StorageHandle),
     Cache(CacheHandle),
     VmIterator(Rc<RefCell<VmIterator>>),
@@ -1795,6 +1789,9 @@ pub struct ScriptRuntime {
     // set while a prototype's method looks up what its object does itself, so that the
     // lookup passes over anything a script put on the object under the same name
     builtins_only: Cell<bool>,
+    // the objects that hold what scripts put on a blob, response or the like, and the
+    // prototype a subclass gave it, by the address of the value they stand for
+    host_objects: RefCell<HostObjectMap>,
     // document.readyState; a page that navigation loads starts at loading
     ready_state: Cell<&'static str>,
     // the clock when the document turned interactive and when its load event fired, which
@@ -2446,8 +2443,6 @@ struct HeadersData {
     values: BTreeMap<String, String>,
     set_cookies: Vec<String>,
     mutable: bool,
-    // what a script set on the object itself, such as a method it wraps
-    overrides: HashMap<String, Value>,
 }
 
 impl HeadersData {
@@ -2863,13 +2858,6 @@ impl ScriptRuntime {
                 Value::builtin(Builtin::CreateImageBitmap),
             ),
             ("postMessage", Value::builtin(Builtin::WindowPostMessage)),
-            ("AbortController", Value::AbortControllerConstructor),
-            ("FormData", Value::FormDataConstructor),
-            ("Blob", Value::BlobConstructor),
-            ("File", Value::FileConstructor),
-            ("Request", Value::RequestConstructor),
-            ("Response", Value::ResponseConstructor),
-            ("Headers", Value::HeadersConstructor),
             ("localStorage", Value::Storage(local_storage.clone())),
             ("sessionStorage", Value::Storage(session_storage.clone())),
             ("caches", Value::CacheStorage(local_storage.clone())),
@@ -3087,6 +3075,7 @@ impl ScriptRuntime {
             dom_implementation: RefCell::new(None),
             navigator_overrides: HashMap::default(),
             builtins_only: Cell::new(false),
+            host_objects: RefCell::default(),
             ready_state: Cell::new("complete"),
             interactive_at: 0.0,
             loaded_at: 0.0,
@@ -6307,7 +6296,6 @@ impl ScriptRuntime {
             "atob" => Ok(Value::builtin(Builtin::Atob)),
             "btoa" => Ok(Value::builtin(Builtin::Btoa)),
             "createImageBitmap" => Ok(Value::builtin(Builtin::CreateImageBitmap)),
-            "AbortController" => Ok(Value::AbortControllerConstructor),
             "fetch" => Ok(Value::builtin(Builtin::Fetch)),
             "setTimeout" => Ok(Value::builtin(Builtin::SetTimeout)),
             "clearTimeout" | "clearInterval" => Ok(Value::builtin(Builtin::ClearTimeout)),
@@ -6849,6 +6837,7 @@ impl ScriptRuntime {
                 _ => Err(runtime_error(format!("Blob has no property {property}"))),
             },
             Value::File(file) => match property {
+                "webkitRelativePath" => Ok(Value::String("".into())),
                 "size" => Ok(Value::Number(file.bytes.len() as f64)),
                 "type" => Ok(Value::String(file.mime_type.clone().into())),
                 "name" => Ok(Value::String(file.name.clone().into())),
@@ -6889,7 +6878,6 @@ impl ScriptRuntime {
                 "ok" => Ok(Value::Bool((200..300).contains(&response.status))),
                 "redirected" => Ok(Value::Bool(response.redirected)),
                 "statusText" => Ok(Value::String(response.status_text.clone().into())),
-                "mimeType" => Ok(Value::String(response.mime_type.clone().into())),
                 "headers" => Ok(Value::Headers(response.headers.clone())),
                 "bodyUsed" => Ok(Value::Bool(response_body_used(&response.body))),
                 "body" => Ok(self.body_stream(&response.stream)),
@@ -6904,38 +6892,6 @@ impl ScriptRuntime {
                     "response has no property {property}"
                 ))),
             },
-            Value::ResponseConstructor => match property {
-                "prototype" => Ok(Value::Object(self.intrinsics.hosts["Response"].clone())),
-                "error" => Ok(Value::builtin(Builtin::ResponseErrorConstructor)),
-                "json" => Ok(Value::builtin(Builtin::ResponseJsonConstructor)),
-                "redirect" => Ok(Value::builtin(Builtin::ResponseRedirectConstructor)),
-                _ => Err(runtime_error(format!(
-                    "Response has no property {property}"
-                ))),
-            },
-            Value::RequestConstructor => match property {
-                "prototype" => Ok(Value::Object(self.intrinsics.hosts["Request"].clone())),
-                _ => Err(runtime_error(format!("Request has no property {property}"))),
-            },
-            Value::HeadersConstructor => match property {
-                "prototype" => Ok(Value::Object(self.intrinsics.hosts["Headers"].clone())),
-                _ => Err(runtime_error(format!("Headers has no property {property}"))),
-            },
-            constructor @ (Value::FormDataConstructor
-            | Value::BlobConstructor
-            | Value::FileConstructor
-            | Value::AbortControllerConstructor) => {
-                let name = match constructor {
-                    Value::FormDataConstructor => "FormData",
-                    Value::BlobConstructor => "Blob",
-                    Value::FileConstructor => "File",
-                    _ => "AbortController",
-                };
-                match property {
-                    "prototype" => Ok(Value::Object(self.intrinsics.hosts[name].clone())),
-                    _ => Err(runtime_error(format!("{name} has no property {property}"))),
-                }
-            }
             Value::Request(request) => match property {
                 "url" => Ok(Value::String(
                     match &request.policy.held {
@@ -6960,7 +6916,7 @@ impl ScriptRuntime {
                 "integrity" => Ok(Value::String(request.policy.integrity.clone().into())),
                 "keepalive" => Ok(Value::Bool(request.policy.keepalive)),
                 "destination" => Ok(Value::String("".into())),
-                "isHistoryNavigation" => Ok(Value::Bool(false)),
+                "isHistoryNavigation" | "isReloadNavigation" => Ok(Value::Bool(false)),
                 "duplex" => Ok(Value::String("half".into())),
                 "bodyUsed" => Ok(Value::Bool(response_body_used(&request.body))),
                 "signal" => Ok(request
@@ -6977,13 +6933,6 @@ impl ScriptRuntime {
                 "formData" => Ok(Value::builtin(Builtin::RequestFormData(request))),
                 _ => Err(runtime_error(format!("request has no property {property}"))),
             },
-            Value::Headers(headers) => headers
-                .borrow()
-                .overrides
-                .get(property)
-                .filter(|_| !self.builtins_only.get())
-                .cloned()
-                .ok_or_else(|| runtime_error(format!("headers has no property {property}"))),
             Value::Iterator(iterator) => match property {
                 "length" => {
                     let iterator = iterator.borrow();
@@ -7433,13 +7382,6 @@ impl ScriptRuntime {
             }
             Value::Navigator => {
                 self.navigator_overrides.insert(property.to_string(), value);
-                true
-            }
-            Value::Headers(headers) => {
-                headers
-                    .borrow_mut()
-                    .overrides
-                    .insert(property.to_string(), value);
                 true
             }
             _ => false,
@@ -9715,23 +9657,21 @@ impl ScriptRuntime {
         self.call_function(callee, Value::Undefined, arguments)
     }
 
-    fn call_host_constructor(
+    fn construct_interface(
         &mut self,
-        callee: Value,
+        interface: &str,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
-        match callee.resolve() {
-            Value::Builtin(builtin) => self.call_builtin(builtin, arguments),
-            Value::FormDataConstructor => self.construct_form_data(arguments),
-            Value::BlobConstructor => self.construct_blob(arguments),
-            Value::FileConstructor => self.construct_file(arguments),
-            Value::HeadersConstructor => self.construct_headers(arguments),
-            Value::RequestConstructor => self.construct_request(arguments).map_err(|error| {
+        match interface {
+            "FormData" => self.construct_form_data(arguments),
+            "Blob" => self.construct_blob(arguments),
+            "File" => self.construct_file(arguments),
+            "Headers" => self.construct_headers(arguments),
+            "Request" => self.construct_request(arguments).map_err(|error| {
                 runtime_error(format!("Failed to construct 'Request': {}", error.message))
             }),
-            Value::ResponseConstructor => self.construct_response(arguments),
-            Value::AbortControllerConstructor => Ok(self.construct_abort_controller()),
-            _ => Err(runtime_error("value is not callable")),
+            "Response" => self.construct_response(arguments),
+            _ => Ok(self.construct_abort_controller()),
         }
     }
 
@@ -14132,7 +14072,6 @@ impl Value {
             Self::AnimatedClass(class) => Self::AnimatedClass(class.clone()),
             Self::Event(event) => Self::Event(event.clone()),
             Self::Response(response) => Self::Response(response.clone()),
-            Self::ResponseConstructor => Self::ResponseConstructor,
             Self::Bytes(bytes) => Self::Bytes(bytes.clone()),
             Self::TypedArray(array) => Self::TypedArray(array.clone()),
             Self::Headers(headers) => Self::Headers(headers.clone()),
@@ -14154,12 +14093,6 @@ impl Value {
             Self::AbortSignal(signal) => Self::AbortSignal(signal.clone()),
             Self::WebAssemblyNamespace => Self::WebAssemblyNamespace,
             Self::Request(request) => Self::Request(request.clone()),
-            Self::HeadersConstructor => Self::HeadersConstructor,
-            Self::RequestConstructor => Self::RequestConstructor,
-            Self::FormDataConstructor => Self::FormDataConstructor,
-            Self::BlobConstructor => Self::BlobConstructor,
-            Self::FileConstructor => Self::FileConstructor,
-            Self::AbortControllerConstructor => Self::AbortControllerConstructor,
             Self::CacheStorage(storage) => Self::CacheStorage(storage.clone()),
             Self::Cache(cache) => Self::Cache(cache.clone()),
             Self::VmIterator(iterator) => Self::VmIterator(iterator.clone()),
@@ -14296,13 +14229,6 @@ impl Value {
             Self::AbortController(_) => "[object AbortController]".to_string(),
             Self::AbortSignal(_) => "[object AbortSignal]".to_string(),
             Self::WebAssemblyNamespace => "[object WebAssembly]".to_string(),
-            Self::ResponseConstructor => "[function Response]".to_string(),
-            Self::RequestConstructor => "[function Request]".to_string(),
-            Self::HeadersConstructor => "[function Headers]".to_string(),
-            Self::FormDataConstructor => "[function FormData]".to_string(),
-            Self::BlobConstructor => "[function Blob]".to_string(),
-            Self::FileConstructor => "[function File]".to_string(),
-            Self::AbortControllerConstructor => "[function AbortController]".to_string(),
             Self::VmIterator(_) | Self::ArrayIter(_) => "[object Iterator]".to_string(),
             Self::Builtin(_) => "function () { [native code] }".to_string(),
         }
@@ -16529,7 +16455,6 @@ fn headers_handle_with_cookies(
         values,
         set_cookies,
         mutable,
-        overrides: HashMap::default(),
     }))
 }
 
@@ -17964,14 +17889,7 @@ fn value_typeof(value: &Value) -> &'static str {
         Value::Binding(_) | Value::ConstBinding(_) => {
             unreachable!("binding values resolve before typeof")
         }
-        Value::Builtin(_)
-        | Value::ResponseConstructor
-        | Value::RequestConstructor
-        | Value::HeadersConstructor
-        | Value::FormDataConstructor
-        | Value::BlobConstructor
-        | Value::FileConstructor
-        | Value::AbortControllerConstructor => "function",
+        Value::Builtin(_) => "function",
     }
 }
 
@@ -18599,13 +18517,6 @@ fn values_equal_slow(left: &Value, right: &Value) -> bool {
         | (Value::Document, Value::Document)
         | (Value::Window, Value::Window)
         | (Value::WebAssemblyNamespace, Value::WebAssemblyNamespace)
-        | (Value::ResponseConstructor, Value::ResponseConstructor)
-        | (Value::RequestConstructor, Value::RequestConstructor)
-        | (Value::HeadersConstructor, Value::HeadersConstructor)
-        | (Value::FormDataConstructor, Value::FormDataConstructor)
-        | (Value::BlobConstructor, Value::BlobConstructor)
-        | (Value::FileConstructor, Value::FileConstructor)
-        | (Value::AbortControllerConstructor, Value::AbortControllerConstructor)
         | (Value::Clipboard, Value::Clipboard)
         | (Value::Crypto, Value::Crypto)
         | (Value::SubtleCrypto, Value::SubtleCrypto) => true,
@@ -19047,6 +18958,8 @@ impl ScriptRuntime {
             dom_implementation: _,
             navigator_overrides: _,
             builtins_only: _,
+            // marked with the values they stand for
+            host_objects: _,
             ready_state: _,
             interactive_at: _,
             loaded_at: _,
@@ -27077,7 +26990,7 @@ mod tests {
                 const status = document.getElementById("status");
                 fetch("./data.json").then((response) => {
                     response.text().then((body) => {
-                        status.textContent = response.status + "|" + response.ok + "|" + response.mimeType + "|" + response.url + "|" + body;
+                        status.textContent = response.status + "|" + response.ok + "|" + response.headers.get("content-type") + "|" + response.url + "|" + body;
                     });
                 });
                 "#,
@@ -27312,7 +27225,7 @@ mod tests {
                         try { new Response("body", { status: 600 }); } catch (error) { invalidStatus = error.message; }
                         let nullBody = "";
                         try { new Response("", { status: 204 }); } catch (error) { nullBody = error.message; }
-                        status.textContent = response.type + "|" + response.url + "|" + response.status + "|" + response.statusText + "|" + response.ok + "|" + response.headers.get("x-added") + "|" + response.headers.get("x-clone") + "|" + response.bodyUsed + "|" + clone.bodyUsed + "|" + body + "|" + cloneError + "|" + json.status + "|" + json.statusText + "|" + json.mimeType + "|" + json.headers.get("content-type") + "|" + jsonBody + "|" + invalidStatus + "|" + nullBody;
+                        status.textContent = response.type + "|" + response.url + "|" + response.status + "|" + response.statusText + "|" + response.ok + "|" + response.headers.get("x-added") + "|" + response.headers.get("x-clone") + "|" + response.bodyUsed + "|" + clone.bodyUsed + "|" + body + "|" + cloneError + "|" + json.status + "|" + json.statusText + "|" + json.headers.get("content-type") + "|" + jsonBody + "|" + invalidStatus + "|" + nullBody;
                     });
                 });
                 "#,
@@ -27325,7 +27238,7 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some(
-                "default||201|Created|true|yes|null|false|true|created|response body is already used|202|Accepted|application/json|application/json|{\"answer\":42}|Response status must be an integer between 200 and 599|Response body is not allowed for this status"
+                "default||201|Created|true|yes|null|false|true|created|response body is already used|202|Accepted|application/json|{\"answer\":42}|Response status must be an integer between 200 and 599|Response body is not allowed for this status"
             )
         );
     }

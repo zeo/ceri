@@ -97,14 +97,7 @@ pub(super) fn is_callable(value: &Value) -> bool {
     match value {
         Value::Object(object) => object.borrow().is_callable(),
         Value::Binding(cell) | Value::ConstBinding(cell) => is_callable(&cell.borrow()),
-        Value::Builtin(_)
-        | Value::ResponseConstructor
-        | Value::RequestConstructor
-        | Value::HeadersConstructor
-        | Value::FormDataConstructor
-        | Value::BlobConstructor
-        | Value::FileConstructor
-        | Value::AbortControllerConstructor => true,
+        Value::Builtin(_) => true,
         _ => false,
     }
 }
@@ -433,6 +426,13 @@ impl ScriptRuntime {
             | Value::Event(_)
             | Value::Range(_)
             | Value::Selection(_)
+            | Value::Response(_)
+            | Value::Request(_)
+            | Value::Headers(_)
+            | Value::FormData(_)
+            | Value::Blob(_)
+            | Value::File(_)
+            | Value::AbortController(_)
             | Value::Promise(_) => {
                 let exotic = self.get_property(&value, "@@toPrimitive")?;
                 if !matches!(exotic, Value::Undefined | Value::Null) {
@@ -993,7 +993,7 @@ impl ScriptRuntime {
             return self.instance_of(value, &target);
         }
         if !matches!(constructor, Value::Object(_)) {
-            return Ok(host_instance_of(value, constructor));
+            return Ok(false);
         }
         if is_primitive(value) {
             return Ok(false);
@@ -1251,13 +1251,12 @@ impl ScriptRuntime {
             Value::Style(_) => intrinsics.hosts["CSSStyleDeclaration"].clone(),
             Value::AbortSignal(_) => intrinsics.dom.prototype("AbortSignal"),
             Value::FileList(_) => intrinsics.hosts["FileList"].clone(),
-            Value::Headers(_) => intrinsics.hosts["Headers"].clone(),
-            Value::Request(_) => intrinsics.hosts["Request"].clone(),
-            Value::FormData(_) => intrinsics.hosts["FormData"].clone(),
-            Value::Blob(_) => intrinsics.hosts["Blob"].clone(),
-            Value::File(_) => intrinsics.hosts["File"].clone(),
-            Value::AbortController(_) => intrinsics.hosts["AbortController"].clone(),
-            Value::Response(_) => intrinsics.hosts["Response"].clone(),
+            value if let Some((interface, held)) = value.host_interface() => {
+                match self.existing_host_object(&held) {
+                    Some(object) => return object.borrow().prototype_or(&self.intrinsics),
+                    None => intrinsics.hosts[interface].clone(),
+                }
+            }
             value if is_callable(value) => intrinsics.function_prototype.clone(),
             _ => intrinsics.object_prototype.clone(),
         })
@@ -1382,6 +1381,15 @@ impl ScriptRuntime {
                 Some(prototype) => self.ordinary_get(prototype, key, value),
                 None => Ok(Value::Undefined),
             };
+        }
+        // a page's own properties, a subclass's methods and a patched prototype come first
+        if !self.builtins_only.get()
+            && let Some((interface, held)) = value.host_interface()
+        {
+            let object = self
+                .existing_host_object(&held)
+                .unwrap_or_else(|| self.intrinsics.hosts[interface].clone());
+            return self.ordinary_get(object, key, value);
         }
         match self.member(value.clone(), key) {
             Ok(found) => Ok(found),
@@ -1742,6 +1750,13 @@ impl ScriptRuntime {
             | Value::Range(_)
             | Value::Selection(_)
             | Value::Promise(_)
+            | Value::Response(_)
+            | Value::Request(_)
+            | Value::Headers(_)
+            | Value::FormData(_)
+            | Value::Blob(_)
+            | Value::File(_)
+            | Value::AbortController(_)
             | Value::Bytes(_) => {
                 let object = self
                     .wrapper_object(target)
@@ -4740,23 +4755,6 @@ fn power(base: f64, exponent: f64) -> f64 {
         return f64::NAN;
     }
     base.powf(exponent)
-}
-
-// instanceof against the host constructors that are not function objects
-fn host_instance_of(value: &Value, constructor: &Value) -> bool {
-    matches!(
-        (value, constructor),
-        (Value::Blob(_), Value::BlobConstructor)
-            | (
-                Value::File(_),
-                Value::FileConstructor | Value::BlobConstructor
-            )
-            | (Value::Response(_), Value::ResponseConstructor)
-            | (Value::Request(_), Value::RequestConstructor)
-            | (Value::Headers(_), Value::HeadersConstructor)
-            | (Value::FormData(_), Value::FormDataConstructor)
-            | (Value::AbortController(_), Value::AbortControllerConstructor)
-    )
 }
 
 // the values a host collection yields when iterated
