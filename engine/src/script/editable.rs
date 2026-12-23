@@ -227,7 +227,7 @@ impl ScriptRuntime {
 
     // the focused host with the node its caret is drawn at: a text, a br or an empty block
     pub(crate) fn host_caret(&self) -> Option<(NodeId, NodeId, usize)> {
-        let host = self.focused_host()?;
+        let host = self.focused_host().filter(|_| self.window_focused)?;
         let range = self.selection_of(host).range()?.get();
         let inside = self
             .document

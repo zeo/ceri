@@ -1692,6 +1692,7 @@ pub struct Browser {
     waker: Option<crate::bridge::Waker>,
     frame_interval: u64,
     visible: bool,
+    focused: bool,
     pointer_modifiers: KeyModifiers,
     viewport: ViewportMetrics,
     preferences: UserPreferences,
@@ -1956,6 +1957,7 @@ impl Browser {
         runtime.set_frame_interval(self.frame_interval);
         if start_hidden {
             runtime.start_hidden(!self.visible);
+            runtime.start_focused(self.focused);
         }
         runtime.set_pointer_modifiers(self.pointer_modifiers);
         if inspecting {
@@ -2061,6 +2063,7 @@ impl Browser {
             waker: None,
             frame_interval: FRAME_INTERVAL,
             visible: true,
+            focused: true,
             pointer_modifiers: KeyModifiers::default(),
             viewport: ViewportMetrics::default(),
             preferences: UserPreferences::default(),
@@ -4874,7 +4877,7 @@ impl Browser {
         let runtime = &self.page.as_ref()?.runtime;
         let frame = runtime.focused_frame();
         let caret = runtime.host_caret().map(|(_, node, offset)| (node, offset));
-        if caret.is_none() && !runtime.focused_text_control() {
+        if caret.is_none() && !(runtime.window_focused() && runtime.focused_text_control()) {
             return None;
         }
         let _fonts = crate::font::use_fonts(
@@ -4955,14 +4958,22 @@ impl Browser {
         }
     }
 
+    // the window lost the focus: its focused element hears blur, and gets the focus back with it
     pub fn blur(&mut self) -> Result<bool, NavigationError> {
         let unlocked = self.exit_pointer_lock()?;
-        let handled = unlocked | {
-            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-            page.runtime
-                .blur_focused()
-                .map_err(|error| NavigationError::Script(error.to_string()))?
+        Ok(self.set_focused(false)? || unlocked)
+    }
+
+    // whether the page's window has the focus, as it does until told otherwise
+    pub fn set_focused(&mut self, focused: bool) -> Result<bool, NavigationError> {
+        self.focused = focused;
+        let Some(page) = self.page.as_mut() else {
+            return Ok(false);
         };
+        let handled = page
+            .runtime
+            .set_window_focused(focused)
+            .map_err(|error| NavigationError::Script(error.to_string()))?;
         if self.process_pending_navigation()?.is_some() {
             Ok(true)
         } else {

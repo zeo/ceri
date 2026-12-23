@@ -1760,6 +1760,8 @@ pub struct ScriptRuntime {
     in_idle_callback: bool,
     // whether the page's window shows; a hidden page runs no animation frames
     visible: bool,
+    // whether the window has the focus; one without it keeps its focused element, unfocused
+    window_focused: bool,
     media_queries: Vec<geometry::MediaQueryRecord>,
     media_list_prototype: Option<ObjectHandle>,
     performance: Value,
@@ -3141,6 +3143,7 @@ impl ScriptRuntime {
             frame_interval: crate::navigation::FRAME_INTERVAL,
             in_idle_callback: false,
             visible: true,
+            window_focused: true,
             media_queries: Vec::new(),
             media_list_prototype: None,
             performance: Value::Undefined,
@@ -4806,6 +4809,10 @@ impl ScriptRuntime {
         {
             self.place_first_caret(node);
         }
+        // nothing is heard until the window has the focus again
+        if !self.window_focused {
+            return Ok(true);
+        }
         // an iframe focused itself hears nothing of the focus moving on to what is in it
         let previous = previous.filter(|_| previous != left || left != frame);
         // neither side of a change between documents learns of the other
@@ -4841,6 +4848,37 @@ impl ScriptRuntime {
         let frame = (self.focused_frame).filter(|_| self.focused_element != self.focused_frame);
         self.space_press = None;
         Ok(self.change_focus(frame, None)? || composition_changed)
+    }
+
+    // the page's window got the focus, or lost it, which its focused element hears too
+    pub(crate) fn set_window_focused(&mut self, focused: bool) -> Result<bool, ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        if self.window_focused == focused {
+            return Ok(false);
+        }
+        self.window_focused = focused;
+        if focused {
+            let element = self.focused_element;
+            self.fire_window_focus(self.focused_frame, "focus")?;
+            if let Some(node) = element.filter(|_| self.focused_element == element) {
+                self.fire_focus_change(node, "focus", None)?;
+            }
+            return Ok(true);
+        }
+        self.composition_cancel()?;
+        self.space_press = None;
+        if let Some(node) = self.focused_element {
+            self.commit_edit(node)?;
+        }
+        let (frame, element) = (self.focused_frame, self.focused_element);
+        if let Some(node) = element.filter(|_| element != frame) {
+            self.fire_focus_change(node, "blur", None)?;
+        }
+        self.fire_window_focus(frame, "blur")?;
+        if let Some(node) = element.filter(|_| element == frame) {
+            self.fire_focus_change(node, "blur", None)?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn apply_autofocus(&mut self) -> Result<bool, ScriptError> {
@@ -5262,7 +5300,8 @@ impl ScriptRuntime {
     pub(crate) fn selector_state(&self, hovered_path: Option<NodeId>) -> StyleState {
         let mut state = StyleState {
             hovered: hovered_path,
-            focused: (self.focused_element).filter(|_| self.focused_element != self.focused_frame),
+            focused: (self.focused_element)
+                .filter(|_| self.window_focused && self.focused_element != self.focused_frame),
             fullscreen: self.fullscreen_element,
             target: self.target_element,
             top_layer: Shared::from_value(self.top_layer_elements()),
@@ -6034,6 +6073,14 @@ impl ScriptRuntime {
     // a page that loads in a hidden window starts hidden, with no event
     pub(crate) fn start_hidden(&mut self, hidden: bool) {
         self.visible = !hidden;
+    }
+
+    pub(crate) fn start_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+    }
+
+    pub(crate) fn window_focused(&self) -> bool {
+        self.window_focused
     }
 
     // the page's window was shown, or hidden or minimised
@@ -19395,6 +19442,7 @@ impl ScriptRuntime {
             frame_interval: _,
             in_idle_callback: _,
             visible: _,
+            window_focused: _,
             media_queries: _,
             media_list_prototype: _,
             performance: _,

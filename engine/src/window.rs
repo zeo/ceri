@@ -2266,6 +2266,7 @@ impl AppWindow {
                     // window is told of neither while it is out of focus
                     let scheme = self.window_color_scheme();
                     self.apply_preferences(scheme);
+                    self.submit(InputEvent::Focus);
                 } else {
                     if self.edge.take().is_some() {
                         self.show_cursor();

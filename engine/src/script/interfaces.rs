@@ -4344,7 +4344,9 @@ impl ScriptRuntime {
     ) -> Result<Option<Value>, ScriptError> {
         let node = handle.id;
         let value = match (member.name(), member.access) {
-            ("hasFocus", Access::Call) => Value::Bool(self.visible && self.has_focus(node)),
+            ("hasFocus", Access::Call) => {
+                Value::Bool(self.visible && self.window_focused && self.has_focus(node))
+            }
             // an enumerated attribute that reads as one of its keywords or as nothing
             ("shadowRootMode", Access::Get) => {
                 let mode = self

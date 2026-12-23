@@ -1253,6 +1253,7 @@ pub enum WireInputEvent {
     },
     CompositionCancel,
     Blur,
+    Focus,
     ModifiersChanged(WireModifiers),
     AdvanceTime(u64),
 }
@@ -1307,6 +1308,7 @@ impl From<WireInputEvent> for InputEvent {
             WireInputEvent::CompositionCommit { text } => Self::CompositionCommit { text },
             WireInputEvent::CompositionCancel => Self::CompositionCancel,
             WireInputEvent::Blur => Self::Blur,
+            WireInputEvent::Focus => Self::Focus,
             WireInputEvent::ModifiersChanged(modifiers) => Self::ModifiersChanged(modifiers.into()),
             WireInputEvent::AdvanceTime(ms) => Self::AdvanceTime(ms),
         }
@@ -1447,6 +1449,7 @@ enum HostMessage {
         runtime_state: Option<String>,
         runtime_session: Option<String>,
         window_label: String,
+        focused: bool,
         enable_host_bridge: bool,
         enable_script_dialogs: bool,
         grants: Vec<WireGrant>,
@@ -2154,6 +2157,7 @@ struct WorkerInitArgs {
     runtime_state: Option<String>,
     runtime_session: Option<String>,
     window_label: String,
+    focused: bool,
     enable_host_bridge: bool,
     enable_script_dialogs: bool,
     grants: Vec<WireGrant>,
@@ -2248,6 +2252,7 @@ fn worker_handle_init(channel: &Rc<SharedChannel>, args: WorkerInitArgs) -> Box<
     {
         browser = worker_attach_runtime(browser, name, state, session);
     }
+    let _ = browser.set_focused(args.focused);
     worker_build_host(browser, args.width, args.height, args.scale)
 }
 
@@ -2972,6 +2977,7 @@ fn worker_loop_with_initial(
                 runtime_state,
                 runtime_session,
                 window_label,
+                focused,
                 enable_host_bridge,
                 enable_script_dialogs,
                 grants,
@@ -2991,6 +2997,7 @@ fn worker_loop_with_initial(
                         runtime_state,
                         runtime_session,
                         window_label,
+                        focused,
                         enable_host_bridge,
                         enable_script_dialogs,
                         grants,
@@ -3618,8 +3625,10 @@ impl SandboxedRenderer {
             self.config.scale = scale;
             self.last_frame = None;
         }
-        if matches!(event, WireInputEvent::Blur) {
-            self.focused = false;
+        match event {
+            WireInputEvent::Blur => self.focused = false,
+            WireInputEvent::Focus => self.focused = true,
+            _ => {}
         }
         if self.recovery.is_some() {
             return Ok(InputOutcome {
@@ -3780,8 +3789,12 @@ impl SandboxedRenderer {
     pub fn set_focused(&mut self, focused: bool) -> Result<InputOutcome, String> {
         let was_focused = self.focused;
         self.focused = focused;
-        if !focused && was_focused {
-            return self.input(WireInputEvent::Blur);
+        if focused != was_focused {
+            return self.input(if focused {
+                WireInputEvent::Focus
+            } else {
+                WireInputEvent::Blur
+            });
         }
         Ok(InputOutcome {
             handled: false,
@@ -4474,6 +4487,7 @@ impl SandboxedRenderer {
                 runtime_state: self.config.runtime_state.clone(),
                 runtime_session: self.config.runtime_session.clone(),
                 window_label: self.config.window_label.clone(),
+                focused: self.focused,
                 enable_host_bridge: self.command_bridge.is_some(),
                 enable_script_dialogs: self.dialog_bridge.is_some(),
                 grants: self.config.grants.clone(),
@@ -6840,6 +6854,9 @@ mod tests {
                     box.addEventListener("blur", () => {
                         out.textContent += "|blurred";
                     });
+                    addEventListener("focus", () => {
+                        out.textContent += "|refocused";
+                    });
                     window.ceri.listen("tick", (ev) => {
                         const v = (ev.payload.i * 10) % 250;
                         cell.style.background = `rgb(${v}, 80, 140)`;
@@ -6916,6 +6933,11 @@ mod tests {
         assert!(after_blur.contains_text("|blurred"), "{after_blur:?}");
         renderer.set_focused(true).expect("refocus window");
         assert!(renderer.is_focused());
+        let after_focus = renderer
+            .accessibility_tree()
+            .expect("a11y after focus")
+            .expect("tree");
+        assert!(after_focus.contains_text("|refocused"), "{after_focus:?}");
 
         // resize + scale change invalidates delta base and produces clean scaled full frame
         assert!(renderer.resize(0.0, 100.0, 1.0).is_err());
@@ -9287,6 +9309,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             runtime_state: Some("ok".into()),
             runtime_session: Some("s1".into()),
             window_label: "win0".into(),
+            focused: true,
             enable_host_bridge: false,
             enable_script_dialogs: false,
             grants: Vec::new(),
@@ -9330,6 +9353,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 runtime_state: None,
                 runtime_session: None,
                 window_label: "w".into(),
+                focused: true,
                 enable_host_bridge: false,
                 enable_script_dialogs: false,
                 grants: Vec::new(),

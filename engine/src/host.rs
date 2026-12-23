@@ -162,7 +162,9 @@ pub enum InputEvent {
         text: String,
     },
     CompositionCancel,
+    // the window lost the focus, or got it
     Blur,
+    Focus,
     ModifiersChanged(KeyModifiers),
     ScaleChanged(f32),
     PreferencesChanged(UserPreferences),
@@ -2235,6 +2237,17 @@ impl EngineHost {
 
     pub fn input(&mut self, event: InputEvent) -> Result<InputResult, NavigationError> {
         self.pump_workers()?;
+        // a window that takes a press or a key has the focus, told so or not
+        if matches!(
+            event,
+            InputEvent::PointerDown { .. }
+                | InputEvent::Click { .. }
+                | InputEvent::KeyDown { .. }
+                | InputEvent::Key { pressed: true, .. }
+                | InputEvent::TextInput { .. }
+        ) {
+            self.browser.set_focused(true)?;
+        }
         // a devtools session picking a node takes the pointer from the page
         let picked = match &event {
             InputEvent::PointerMove { x, y } => self.browser.pick_hover(self.viewport, *x, *y)?,
@@ -2671,6 +2684,10 @@ impl EngineHost {
             },
             InputEvent::Blur => InputResult {
                 handled: self.browser.blur()?,
+                ..InputResult::default()
+            },
+            InputEvent::Focus => InputResult {
+                handled: self.browser.set_focused(true)?,
                 ..InputResult::default()
             },
             InputEvent::ModifiersChanged(modifiers) => {
@@ -5783,6 +5800,12 @@ mod tests {
                             .expect("text should be accepted");
                     }
                 }
+                "away" => {
+                    host.input(InputEvent::Blur).expect("blur");
+                }
+                "back" => {
+                    host.input(InputEvent::Focus).expect("focus");
+                }
                 "focus" => {
                     host.browser_mut()
                         .evaluate_script(&format!("document.getElementById('{rest}').focus()"))
@@ -6201,6 +6224,41 @@ mod tests {
         ] {
             assert_eq!(edited(html, &steps), expected, "{html}");
         }
+    }
+
+    #[test]
+    fn a_window_takes_the_focus_from_its_page_and_gives_it_back() {
+        let page = r#"<input id=a><input id=b><script>
+            const said = () => log([document.hasFocus(), document.activeElement.id,
+                document.querySelector(":focus")?.id].join());
+            for (const type of ["focus", "blur", "focusin", "focusout", "change"])
+                addEventListener(type, (e) => log(type + ":" + (e.target.id ?? "window")), true);
+        </script>"#;
+        assert_eq!(
+            edited(
+                page,
+                &[
+                    "js a.focus()",
+                    "type q",
+                    "js out.length = 0",
+                    "away",
+                    "js said()",
+                    "js b.focus()",
+                    "js said()",
+                    "back",
+                    "js said()",
+                ]
+            ),
+            "change:a blur:a focusout:a blur:window false,a, false,b, \
+             focus:window focus:b focusin:b true,b,b"
+        );
+        assert_eq!(
+            edited(
+                page,
+                &["js a.focus()", "away", "js out.length = 0", "type q"]
+            ),
+            "focus:window focus:a focusin:a b.insertText.q i.insertText.q"
+        );
     }
 
     #[test]
