@@ -2701,6 +2701,7 @@ impl Browser {
             stylesheet: Rc::new(stylesheet),
             sheets,
             sheets_version: document.version(),
+            unparsed_sheets: None,
             notes: Vec::new(),
             fonts: self.fonts.clone(),
             fonts_stamp: 0,
@@ -2930,17 +2931,22 @@ impl Browser {
                 })
                 .map(|(node, source)| (node, nonce(node), source))
                 .collect::<Vec<_>>();
-            // module scripts unless async, and classic scripts with src and defer, wait until
-            // parsing ends and then run in document order
-            let deferred = |(node, _, source): &(NodeId, _, ScriptSource)| match source {
-                ScriptSource::InlineModule(_) | ScriptSource::ExternalModule(_) => {
-                    !has(*node, "async")
+            // module scripts, and classic scripts with src and defer, wait until parsing ends
+            // and then run in document order, after the async ones, which hold nothing up
+            let turn = |(node, _, source): &(NodeId, _, ScriptSource)| match source {
+                ScriptSource::InlineModule(_)
+                | ScriptSource::ExternalModule(_)
+                | ScriptSource::External(_)
+                    if has(*node, "async") =>
+                {
+                    1
                 }
-                ScriptSource::External(_) => has(*node, "defer") && !has(*node, "async"),
-                _ => false,
+                ScriptSource::InlineModule(_) | ScriptSource::ExternalModule(_) => 2,
+                ScriptSource::External(_) if has(*node, "defer") => 2,
+                _ => 0,
             };
-            scripts.sort_by_key(deferred);
-            let blocking = scripts.iter().filter(|script| !deferred(script)).count();
+            scripts.sort_by_key(turn);
+            let blocking = scripts.iter().filter(|script| turn(script) == 0).count();
             (
                 sheet_sources(&document),
                 document.stylesheet_elements(),
@@ -3049,9 +3055,15 @@ impl Browser {
             from.map(|index| self.history_states[index].record(self.history[index].clone(), false)),
         );
         runtime.load_document_images();
-        runtime.load_document_frames();
         runtime.queue_parsed_details_toggles();
         runtime.announce_parsed_links(parsed_links);
+        let blocking_nodes = script_sources[..blocking_scripts]
+            .iter()
+            .map(|(node, ..)| *node)
+            .collect::<Vec<_>>();
+        runtime.hold_unparsed(&blocking_nodes);
+        layout_inputs.borrow_mut().unparsed_sheets = Some(Vec::new());
+        runtime.load_document_frames();
         if let HistoryCommit::Traverse { state, .. } = &commit {
             runtime
                 .set_history_state(state)
@@ -3073,6 +3085,14 @@ impl Browser {
             &policies,
             &mut runtime,
         );
+        let provider = runtime.resource_provider();
+        refresh_stylesheet(
+            &document.borrow(),
+            &layout_inputs,
+            &base,
+            &|target, asks| self.load_sheet_resource(provider.as_deref(), &url, target, asks),
+        );
+        layout_inputs.borrow_mut().unparsed_sheets = None;
         if let Err(error) = runtime.finish_parsing() {
             runtime.report(format!("page load events failed: {error}"));
         }
@@ -6469,6 +6489,13 @@ impl Browser {
         // modules run after classic scripts, so each kind keeps its own place in the source
         let mut cursors = [0, 0];
         for (index, (node, nonce, source)) in sources.iter().enumerate() {
+            if (1..=blocking).contains(&index) {
+                runtime.parse_on();
+            }
+            // an earlier script took this one, or what it stands in, out of the document
+            if index < blocking && !runtime.connected_to_document(*node) {
+                continue;
+            }
             if index == blocking
                 && let Err(error) = runtime.become_interactive()
             {
@@ -6521,6 +6548,7 @@ impl Browser {
                 runtime.announce_script(*node, loaded);
             }
         }
+        runtime.parse_on();
     }
 
     // whether the script was let run
@@ -7317,7 +7345,11 @@ pub(crate) fn refresh_stylesheet(
     let policies = document.content_security_policy().clone();
     let mut sheets = Vec::with_capacity(sources.len());
     for source in sources {
-        let text = match inputs.sheets.iter().find(|(old, _)| *old == source) {
+        let mut known = inputs
+            .sheets
+            .iter()
+            .chain(inputs.unparsed_sheets.iter().flatten());
+        let text = match known.find(|(old, _)| *old == source) {
             Some((_, text)) => text.clone(),
             None => load_sheet(load, base, &source, &policies)
                 .unwrap_or_else(|error| {
@@ -7341,7 +7373,10 @@ pub(crate) fn refresh_stylesheet(
         add_script_fonts(document, &mut inputs);
     }
     inputs.stylesheet = Rc::new(stylesheet);
-    inputs.sheets = sheets;
+    let before = std::mem::replace(&mut inputs.sheets, sheets);
+    if let Some(unparsed) = &mut inputs.unparsed_sheets {
+        unparsed.extend(before);
+    }
 }
 
 pub(crate) fn is_css(resource: &Resource) -> bool {
@@ -23864,6 +23899,51 @@ rustup</i></span></p>
                 .evaluate_script(r#"seen.join(", ")"#)
                 .expect("seen should read"),
             "inserted, module"
+        );
+    }
+
+    #[test]
+    fn scripts_find_only_what_the_parser_has_read_before_them() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html><html><head><script>
+                const seen = [...document.querySelectorAll("*")].map((node) => node.nodeName) + ":" + document.body;
+                console.log("head", seen, document.getElementById("later"));
+                customElements.define("x-tag", class extends HTMLElement {
+                    connectedCallback() { console.log("made", this.childNodes.length); }
+                });
+                new MutationObserver((records) => console.log(document.readyState, records
+                    .flatMap((record) => [...record.addedNodes].map((node) => node.nodeName))
+                    .join()))
+                    .observe(document, { childList: true, subtree: true });
+            </script></head><body><x-tag><i></i></x-tag><script>
+                const { scripts, currentScript } = document;
+                console.log(scripts[scripts.length - 1] === currentScript, currentScript.nextSibling);
+            </script><div id="gone"><script>
+                document.getElementById("gone").remove();
+            </script><script>console.log("never");</script></div><p id="later"></p><script>
+                console.log("last", document.getElementById("later").previousSibling.nodeName);
+            </script><style>p { width: 40px }</style></body></html>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(
+            browser.console_logs(),
+            [
+                "head HTML,HEAD,STYLE,SCRIPT:null null",
+                "made 0",
+                "loading BODY,X-TAG,I,SCRIPT,#text",
+                "true null",
+                "loading DIV,SCRIPT,#text",
+                "loading ",
+                "loading P,SCRIPT,#text",
+                "last SCRIPT",
+                "interactive STYLE,#text",
+            ]
+        );
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('later').offsetWidth")
+                .unwrap(),
+            "40"
         );
     }
 

@@ -629,6 +629,12 @@ impl ScriptRuntime {
             || self.slots.waiting()
     }
 
+    pub(super) fn observes_mutations(&self) -> bool {
+        self.observers
+            .values()
+            .any(|record| record.kind == ObserverKind::Mutation)
+    }
+
     fn observer_ids(&self) -> Vec<u32> {
         let mut ids = self.observers.keys().copied().collect::<Vec<_>>();
         ids.sort_unstable();

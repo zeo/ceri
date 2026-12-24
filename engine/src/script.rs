@@ -1824,6 +1824,9 @@ pub struct ScriptRuntime {
     next_link_generation: u64,
     // the classic script element running, which document.currentScript names
     current_script: Option<NodeId>,
+    // for each script that holds the parser up, the last one first, what stands between it
+    // and the next as a parent and the node to append
+    unparsed: Vec<Vec<(NodeId, NodeId)>>,
     media: media::MediaState,
     dialogs: HashMap<NodeId, dialogs::DialogState>,
     // modal dialogs in the order they were shown, closed or removed ones included
@@ -3199,6 +3202,7 @@ impl ScriptRuntime {
             link_loads: HashMap::default(),
             next_link_generation: 0,
             current_script: None,
+            unparsed: Vec::new(),
             media: media::MediaState::default(),
             dialogs: HashMap::default(),
             top_layer: Vec::new(),
@@ -18974,6 +18978,7 @@ impl ScriptRuntime {
             object_urls: _,
             image_loads: _,
             current_script: _,
+            unparsed: _,
             media: _,
             dialogs: _,
             top_layer: _,

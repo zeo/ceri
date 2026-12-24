@@ -14,6 +14,83 @@ impl ScriptRuntime {
         self.ready_state.set("loading");
     }
 
+    // takes what follows each script out of the document until the parser would get to it, so
+    // a script finds what stands before it and nothing else
+    pub(crate) fn hold_unparsed(&mut self, scripts: &[NodeId]) {
+        let mut document = self.document.borrow_mut();
+        // the last script goes first, which leaves an earlier one only what lies between them
+        for &script in scripts.iter().rev() {
+            let mut held = Vec::new();
+            let mut node = script;
+            while let Some(parent) = document
+                .parent(node)
+                .or_else(|| Some(document.shadow_host(node)?.0))
+            {
+                let siblings = document.children(parent);
+                if let Some(index) = siblings.iter().position(|&sibling| sibling == node) {
+                    let rest = siblings[index + 1..].to_vec();
+                    for &sibling in rest.iter().rev() {
+                        document.remove(sibling);
+                    }
+                    held.extend(rest.into_iter().map(|sibling| (parent, sibling)));
+                }
+                node = parent;
+            }
+            self.unparsed.push(held);
+        }
+        // these are on their way in and not left behind
+        document.take_orphans();
+    }
+
+    // puts back what the parser meets between a script that has run and the next one
+    pub(crate) fn parse_on(&mut self) {
+        let Some(held) = self.unparsed.pop() else {
+            return;
+        };
+        let _heap = heap::enter(self.heap_id);
+        let mut outcome = self.insert_parsed(&held);
+        // what follows the last script leads up to the end of parsing, which comes first
+        if outcome.is_ok() && !self.unparsed.is_empty() {
+            outcome = self.drain_microtasks();
+        }
+        if let Err(error) = outcome {
+            self.report(error.to_string());
+        }
+    }
+
+    fn insert_parsed(&mut self, held: &[(NodeId, NodeId)]) -> Result<(), ScriptError> {
+        // an observer or a custom element can tell that nodes come one at a time, each before
+        // what is inside it
+        let watched = self.has_custom_elements() || self.observes_mutations();
+        let mut pending = held.iter().rev().copied().collect::<Vec<_>>();
+        while let Some((parent, node)) = pending.pop() {
+            {
+                let mut document = self.document.borrow_mut();
+                if watched && !document.children(node).is_empty() {
+                    self.retained_orphans.extend(document.take_orphans());
+                    for child in document.children(node).to_vec().into_iter().rev() {
+                        document.remove(child);
+                        pending.push((node, child));
+                    }
+                    document.take_orphans();
+                }
+                // a script did away with the parent, and what was to be in it goes as well
+                if document.append_child(parent, node).is_err() {
+                    self.retained_orphans.push(node);
+                    continue;
+                }
+            }
+            if watched {
+                self.run_element_reactions()?;
+            }
+        }
+        if self.document.borrow().has_iframes {
+            let roots = held.iter().map(|&(_, node)| node).collect::<Vec<_>>();
+            self.prepare_frame_trees(&roots);
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_current_script(&mut self, node: Option<NodeId>) {
         self.current_script = node;
     }

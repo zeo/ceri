@@ -70,6 +70,10 @@ impl ScriptRuntime {
         self.custom_definitions[definition].internals_disabled
     }
 
+    pub(super) fn has_custom_elements(&self) -> bool {
+        !self.custom_definitions.is_empty()
+    }
+
     pub(super) fn has_form_associated(&self) -> bool {
         self.custom_definitions
             .iter()

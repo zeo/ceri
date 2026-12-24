@@ -605,6 +605,7 @@ mod tests {
             stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
             sheets: Vec::new(),
             sheets_version: document.borrow().version(),
+            unparsed_sheets: None,
             notes: Vec::new(),
             fonts: Rc::new(crate::font::FontSet::default()),
             fonts_stamp: 0,
