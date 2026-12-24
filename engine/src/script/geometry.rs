@@ -2111,7 +2111,7 @@ impl ScriptRuntime {
                     root_el,
                     pseudo,
                     false,
-                    true,
+                    crate::css::PointerEvents::Auto,
                     0,
                     parent.clone(),
                     &state,

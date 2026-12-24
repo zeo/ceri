@@ -5553,7 +5553,7 @@ fn make_vt_box(
         position: style.position,
         creates_stacking_context,
         visible: style.visibility == Visibility::Visible,
-        pointer_events: style.pointer_events,
+        pointer_events: style.pointer_events.any(),
         children,
         has_stacking_descendant: flags.has_stacking_descendant || creates_stacking_context,
         has_backdrop_filter,
@@ -5623,7 +5623,7 @@ fn append_view_transition_overlay(
         root_el,
         PseudoElement::ViewTransition,
         false,
-        true,
+        crate::css::PointerEvents::Auto,
         elapsed,
         parent_tuple.clone(),
         style_state,
@@ -7158,11 +7158,11 @@ impl LayoutDocument {
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         let hit = hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))?;
         if let Some(modal) = self.topmost_modal
-            && !self.is_hit_inside_modal_or_above(hit.layout.node, modal)
+            && !self.is_hit_inside_modal_or_above(hit.within.node, modal)
         {
             return None;
         }
-        Some(hit.layout.node)
+        Some(hit.node)
     }
 
     // whether user-select lets a press at the point begin a selection
@@ -7339,8 +7339,8 @@ impl LayoutDocument {
             return Cursor::Default;
         };
         let layout = hit.layout;
-        if layout.cursor != Cursor::Auto {
-            return layout.cursor;
+        if hit.cursor != Cursor::Auto {
+            return hit.cursor;
         }
         #[cfg(feature = "media")]
         if matches!(layout.control, Some(ControlPaint::Media(_))) {
@@ -7407,7 +7407,7 @@ impl LayoutDocument {
         let mut chain = Vec::new();
         match hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0)) {
             Some(hit) => {
-                box_path(&self.root, hit.layout, &mut chain);
+                box_path(&self.root, hit.within, &mut chain);
             }
             None => chain.push(&self.root),
         }
@@ -8915,8 +8915,58 @@ fn used_inset(layout: &LayoutBox, (absolute, fixed): (Rect, Rect)) -> ResolvedEd
 #[derive(Clone, Copy)]
 struct Hit<'a> {
     layout: &'a LayoutBox,
+    // the box in the page's own tree, which for what an svg holds is the svg's
+    within: &'a LayoutBox,
+    // the box's element, or the one inside an svg that drew what is there
+    node: NodeId,
+    cursor: Cursor,
     offset: (f32, f32),
     point: (f32, f32),
+}
+
+impl<'a> Hit<'a> {
+    fn on(layout: &'a LayoutBox, offset: (f32, f32), point: (f32, f32)) -> Self {
+        Self {
+            layout,
+            within: layout,
+            node: layout.node,
+            cursor: layout.cursor,
+            offset,
+            point,
+        }
+    }
+}
+
+// what an svg drew at a point; the html in a foreignObject answers for itself
+fn hit_test_drawing(layout: &LayoutBox, rect: Rect, x: f32, y: f32) -> Option<Hit<'_>> {
+    let scene = layout.svg.as_deref()?;
+    let point = (x - rect.x, y - rect.y);
+    let (left, top, width, height) = scene.viewport;
+    let viewport = Rect {
+        x: left,
+        y: top,
+        width,
+        height,
+    };
+    if scene.spill.is_none() && !contains_point(viewport, point.0, point.1) {
+        return None;
+    }
+    scene.parts_at(point).find_map(|part| {
+        if let Some(object) = &part.foreign {
+            let (x, y) = object.local(point)?;
+            let hit = hit_test_box(&object.layout, x, y, None, (0.0, 0.0))?;
+            return Some(Hit {
+                within: layout,
+                ..hit
+            });
+        }
+        let passed = HIT_PASSED_OVER.with(|passed| passed.borrow().contains(&part.node));
+        (!passed).then_some(Hit {
+            node: part.node,
+            cursor: part.cursor,
+            ..Hit::on(layout, (rect.x, rect.y), (x, y))
+        })
+    })
 }
 
 fn hit_test_box(
@@ -8956,11 +9006,11 @@ fn hit_test_context(
                     && contains_point(rect, lx, ly)
                     && hit_target(plane.layout, rect, lx, ly)
                 {
-                    return Some(Hit {
-                        layout: plane.layout,
-                        offset: visual_offset_for(plane.layout, plane.ancestor_offset),
-                        point: (lx, ly),
-                    });
+                    return Some(Hit::on(
+                        plane.layout,
+                        visual_offset_for(plane.layout, plane.ancestor_offset),
+                        (lx, ly),
+                    ));
                 }
             } else if let Some(hit) =
                 hit_test_context_in_local(plane.layout, lx, ly, None, plane.ancestor_offset)
@@ -8994,6 +9044,9 @@ fn hit_test_context_in_local(
     }
     let inside_layout = contains_point(rect, x, y);
     if inside_overflow_corners(layout, rect, x, y) {
+        if let Some(hit) = hit_test_drawing(layout, rect, x, y) {
+            return Some(hit);
+        }
         let mut contexts = stacking_context_entries(layout, clip, ancestor_offset);
         contexts.sort_by_key(|entry| (top_layer_order(entry.layout), entry.z_index, entry.order));
         for entry in contexts.iter().rev().filter(|entry| entry.z_index >= 0) {
@@ -9023,11 +9076,11 @@ fn hit_test_context_in_local(
             }
         }
     }
-    (inside_layout && hit_target(layout, rect, x, y)).then_some(Hit {
+    (inside_layout && hit_target(layout, rect, x, y)).then_some(Hit::on(
         layout,
-        offset: visual_offset,
-        point: (x, y),
-    })
+        visual_offset,
+        (x, y),
+    ))
 }
 
 pub(crate) struct Plane3d<'a> {
@@ -9342,15 +9395,16 @@ fn hit_test_non_context(
         return None;
     }
     if inside_overflow_corners(layout, rect, x, y)
-        && let Some(path) = hit_test_non_context_children(layout, x, y, clip, visual_offset)
+        && let Some(path) = hit_test_drawing(layout, rect, x, y)
+            .or_else(|| hit_test_non_context_children(layout, x, y, clip, visual_offset))
     {
         return Some(path);
     }
-    (contains_point(rect, x, y) && hit_target(layout, rect, x, y)).then_some(Hit {
+    (contains_point(rect, x, y) && hit_target(layout, rect, x, y)).then_some(Hit::on(
         layout,
-        offset: visual_offset,
-        point: (x, y),
-    })
+        visual_offset,
+        (x, y),
+    ))
 }
 
 pub(crate) struct StackingContextEntry<'a> {
@@ -12855,7 +12909,7 @@ fn layout_skipped_element_box(
         overflow,
         overflow_axes,
         visible: style.visibility == Visibility::Visible,
-        pointer_events: style.pointer_events,
+        pointer_events: style.pointer_events.any(),
         selectable: style.selectable,
         keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
@@ -13247,7 +13301,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         overflow,
         overflow_axes,
         visible: style.visibility == Visibility::Visible,
-        pointer_events: style.pointer_events,
+        pointer_events: style.pointer_events.any(),
         selectable: style.selectable,
         keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
@@ -15226,7 +15280,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
         visible: style.visibility == Visibility::Visible,
-        pointer_events: style.pointer_events,
+        pointer_events: style.pointer_events.any(),
         selectable: style.selectable,
         keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
@@ -16398,7 +16452,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
         visible: style.visibility == Visibility::Visible,
-        pointer_events: style.pointer_events,
+        pointer_events: style.pointer_events.any(),
         selectable: style.selectable,
         keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
@@ -17685,7 +17739,7 @@ fn layout_vertical_block_element(
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
         visible: style.visibility == Visibility::Visible,
-        pointer_events: style.pointer_events,
+        pointer_events: style.pointer_events.any(),
         selectable: style.selectable,
         keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
@@ -18331,7 +18385,7 @@ fn make_ruby_piece_box(piece: &RubyPiece, rect: Rect, text: Vec<TextRun>) -> Opt
         piece.font_size,
     );
     layout.visible = piece.style.visibility == Visibility::Visible;
-    layout.pointer_events = piece.style.pointer_events;
+    layout.pointer_events = piece.style.pointer_events.any();
     layout.selectable = piece.style.selectable;
     layout.text = text;
     Some(Rc::new(layout))
@@ -18775,7 +18829,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
         visible: style.visibility == Visibility::Visible,
-        pointer_events: style.pointer_events,
+        pointer_events: style.pointer_events.any(),
         selectable: style.selectable,
         keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
@@ -20725,7 +20779,7 @@ fn layout_multicol_element(
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
         visible: style.visibility == Visibility::Visible,
-        pointer_events: style.pointer_events,
+        pointer_events: style.pointer_events.any(),
         selectable: style.selectable,
         keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
@@ -21631,7 +21685,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
         visible: style.visibility == Visibility::Visible,
-        pointer_events: style.pointer_events,
+        pointer_events: style.pointer_events.any(),
         selectable: style.selectable,
         keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
@@ -23498,7 +23552,7 @@ fn finalize_subgrid(
         overflow,
         overflow_axes,
         visible: sub.style.visibility == Visibility::Visible,
-        pointer_events: sub.style.pointer_events,
+        pointer_events: sub.style.pointer_events.any(),
         selectable: sub.style.selectable,
         keeps_breaks: sub.style.space_collapse.keeps_breaks(),
         cursor: sub.style.cursor,
@@ -25498,7 +25552,7 @@ impl TableRowLayoutCtx<'_> {
         section.masks = section_style.mask_layers();
         section.background_clip_text = section_style.background_clip_text;
         section.visible = section_style.visibility == Visibility::Visible;
-        section.pointer_events = section_style.pointer_events;
+        section.pointer_events = section_style.pointer_events.any();
         section.selectable = section_style.selectable;
         section.mix_blend_mode = section_style.mix_blend_mode;
         section.creates_stacking_context =
@@ -26463,7 +26517,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         overflow: style.overflow,
         overflow_axes: style.overflow_axes(),
         visible: style.visibility == Visibility::Visible,
-        pointer_events: style.pointer_events,
+        pointer_events: style.pointer_events.any(),
         selectable: style.selectable,
         keeps_breaks: style.space_collapse.keeps_breaks(),
         cursor: style.cursor,
@@ -33376,7 +33430,7 @@ fn inline_fragment_box(
     fragment.inline = true;
     fragment.background_clip_text = style.background_clip_text;
     fragment.visible = style.visibility == Visibility::Visible;
-    fragment.pointer_events = style.pointer_events;
+    fragment.pointer_events = style.pointer_events.any();
     fragment.selectable = style.selectable;
     fragment.background = style.background;
     fragment.backgrounds = style.layers();
@@ -37705,6 +37759,107 @@ mod tests {
             "the blur fades out by its radius"
         );
         assert_eq!(pixel(130, 40), page, "nothing paints under the box");
+    }
+
+    // the id of what each point lands on, `-` for an element without one
+    fn landed(markup: &str, points: &[(f32, f32)]) -> String {
+        let document = Document::parse_markup(markup).unwrap();
+        let sheet = Stylesheet::parse(&document.style_text()).unwrap();
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let page = layout(&document, &sheet, viewport);
+        let id = |&(x, y): &(f32, f32)| {
+            let node = page.hit_test(x, y)?;
+            document.element(node)?.attr("id").map(str::to_owned)
+        };
+        let ids: Vec<_> = points
+            .iter()
+            .map(|at| id(at).unwrap_or("-".to_owned()))
+            .collect();
+        ids.join(" ")
+    }
+
+    #[test]
+    fn a_pointer_lands_on_the_svg_shape_drawn_under_it() {
+        let svg = |inner: &str| {
+            format!(
+                "<style>body {{ margin: 0 }} svg {{ display: block }}</style><body>\
+                 <svg id=\"s\" width=\"200\" height=\"100\">{inner}</svg></body>"
+            )
+        };
+        let shapes = svg("<circle id=\"c\" cx=\"20\" cy=\"20\" r=\"20\"/>\
+             <rect id=\"r\" x=\"50\" y=\"10\" width=\"30\" height=\"30\" fill=\"none\" \
+             stroke=\"red\" stroke-width=\"6\"/>\
+             <g transform=\"translate(100 0) scale(2)\"><rect id=\"t\" width=\"10\" height=\"10\"/>\
+             <rect id=\"over\" x=\"5\" width=\"10\" height=\"10\" fill-opacity=\"0\"/></g>");
+        assert_eq!(
+            landed(
+                &shapes,
+                &[
+                    (20.0, 20.0),
+                    (2.0, 2.0),
+                    (65.0, 25.0),
+                    (51.0, 25.0),
+                    (105.0, 15.0),
+                    (115.0, 15.0),
+                    (150.0, 90.0)
+                ]
+            ),
+            "c s s r t over s"
+        );
+        let events = svg(
+            "<g pointer-events=\"none\"><rect id=\"off\" width=\"20\" height=\"20\"/>\
+             <rect id=\"on\" x=\"30\" width=\"20\" height=\"20\" pointer-events=\"auto\"/></g>\
+             <rect id=\"all\" x=\"60\" width=\"20\" height=\"20\" fill=\"none\" pointer-events=\"all\"/>\
+             <rect id=\"hid\" x=\"90\" width=\"20\" height=\"20\" visibility=\"hidden\"/>\
+             <g id=\"box\" pointer-events=\"bounding-box\"><rect id=\"a\" x=\"120\" width=\"10\" \
+             height=\"10\"/><rect id=\"b\" x=\"150\" y=\"20\" width=\"10\" height=\"10\"/></g>",
+        );
+        assert_eq!(
+            landed(
+                &events,
+                &[
+                    (10.0, 10.0),
+                    (40.0, 10.0),
+                    (70.0, 10.0),
+                    (100.0, 10.0),
+                    (125.0, 5.0),
+                    (140.0, 15.0)
+                ]
+            ),
+            "s on all s a box"
+        );
+    }
+
+    #[test]
+    fn clips_uses_and_foreign_html_decide_what_a_pointer_lands_on_in_an_svg() {
+        let markup = "<style>body { margin: 0 } svg { display: block }</style><body>\
+             <svg id=\"s\" width=\"300\" height=\"100\" pointer-events=\"none\"><defs>\
+             <clipPath id=\"cp\"><rect width=\"10\" height=\"40\"/></clipPath>\
+             <rect id=\"d\" width=\"20\" height=\"20\"/></defs><g pointer-events=\"auto\">\
+             <rect id=\"cut\" width=\"40\" height=\"40\" clip-path=\"url(#cp)\"/>\
+             <use id=\"u\" href=\"#d\" x=\"50\"/>\
+             <svg id=\"n\" x=\"80\" width=\"20\" height=\"20\"><rect id=\"in\" width=\"40\" \
+             height=\"40\"/></svg>\
+             <foreignObject id=\"f\" x=\"140\" width=\"60\" height=\"60\">\
+             <div id=\"h\" style=\"width:30px;height:30px\"></div></foreignObject></g></svg></body>";
+        assert_eq!(
+            landed(
+                markup,
+                &[
+                    (5.0, 20.0),
+                    (20.0, 20.0),
+                    (60.0, 10.0),
+                    (90.0, 10.0),
+                    (110.0, 10.0),
+                    (150.0, 10.0),
+                    (190.0, 50.0)
+                ]
+            ),
+            "cut - u in - h f"
+        );
     }
 
     #[test]

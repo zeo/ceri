@@ -1,4 +1,6 @@
-use crate::css::{Color, Display, Length, SharedText, Style, Visibility};
+use crate::css::{
+    Color, Cursor as PointerCursor, Display, Length, PointerEvents, SharedText, Style, Visibility,
+};
 use crate::dom::{Document, Element, Namespace, NodeId};
 use crate::hashing::HashMap;
 use crate::image::{Image, Picture};
@@ -1176,6 +1178,7 @@ fn measured_box(
         walk.outlines.len(),
         walk.characters.len(),
         walk.foreign_objects.len(),
+        walk.hits.len(),
     );
     let budget = walk.budget;
     let outer = walk.measuring.replace(node);
@@ -1191,6 +1194,7 @@ fn measured_box(
     walk.outlines.truncate(lengths.2);
     walk.characters.truncate(lengths.3);
     walk.foreign_objects.truncate(lengths.4);
+    walk.hits.truncate(lengths.5);
     walk.boxes.insert(node, found);
     found
 }
@@ -2098,15 +2102,22 @@ pub(crate) fn stroke_contains(
     point: Point,
 ) -> bool {
     let stroke = stroke_of(style, viewport, font_size, FillPaint::Solid(Color::BLACK));
+    stroke_covers(flatten(path, STROKE_DETAIL), &stroke, point)
+}
+
+// the scale curves are flattened for when a point is tested against their stroke
+const STROKE_DETAIL: Affine = [10.0, 0.0, 0.0, 10.0, 0.0, 0.0];
+
+fn stroke_covers(subpaths: Vec<(Vec<Point>, bool)>, stroke: &Stroke, point: Point) -> bool {
+    let steps = disc_steps(stroke.width * 5.0);
     let mut polygons = Vec::new();
-    for (points, closed) in flatten(path, [10.0, 0.0, 0.0, 10.0, 0.0, 0.0]) {
-        let steps = disc_steps(stroke.width * 5.0);
+    for (points, closed) in subpaths {
         if stroke.dash.is_empty() {
-            stroke_polygons(&points, closed, &stroke, steps, &mut polygons);
+            stroke_polygons(&points, closed, stroke, steps, &mut polygons);
             continue;
         }
         for piece in dashed(&points, closed, &stroke.dash, stroke.dash_offset) {
-            stroke_polygons(&piece, false, &stroke, steps, &mut polygons);
+            stroke_polygons(&piece, false, stroke, steps, &mut polygons);
         }
     }
     polygons
@@ -2296,6 +2307,89 @@ struct ClipRegion {
     nested: Option<Box<ClipRegion>>,
 }
 
+impl ClipRegion {
+    fn contains(&self, point: Point) -> bool {
+        self.shapes.iter().any(|(path, matrix, even_odd)| {
+            invert(*matrix).is_some_and(|into| path_contains(path, *even_odd, map(into, point)))
+        }) && self
+            .nested
+            .as_ref()
+            .is_none_or(|nested| nested.contains(point))
+    }
+}
+
+// a part of the drawing that takes the pointer
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HitPart {
+    pub(crate) node: NodeId,
+    pub(crate) cursor: PointerCursor,
+    pub(crate) foreign: Option<ForeignObjectItem>,
+    path: Rc<[Segment]>,
+    matrix: Affine,
+    // the even-odd rule of an inside that takes it
+    fill: Option<bool>,
+    stroke: Option<Box<Stroke>>,
+    clips: Vec<Rc<ClipRegion>>,
+}
+
+impl HitPart {
+    fn contains(&self, point: Point) -> bool {
+        let shows_past_its_box = self.foreign.as_ref().is_some_and(|object| !object.clip);
+        (shows_past_its_box || self.covers(point))
+            && self.clips.iter().all(|clip| clip.contains(point))
+    }
+
+    fn covers(&self, point: Point) -> bool {
+        let Some(local) = invert(self.matrix).map(|into| map(into, point)) else {
+            return false;
+        };
+        let Some([left, top, right, bottom]) = extent(&self.path, IDENTITY) else {
+            return false;
+        };
+        let near = |pad: f32| {
+            (left - pad..=right + pad).contains(&local.0)
+                && (top - pad..=bottom + pad).contains(&local.1)
+        };
+        if let Some(even_odd) = self.fill
+            && near(0.0)
+            && path_contains(&self.path, even_odd, local)
+        {
+            return true;
+        }
+        self.stroke.as_ref().is_some_and(|stroke| {
+            if stroke.non_scaling {
+                let mut landed = flatten(&self.path, self.matrix);
+                for (points, _) in &mut landed {
+                    for at in points {
+                        *at = map(self.matrix, *at);
+                    }
+                }
+                return stroke_covers(landed, stroke, point);
+            }
+            near(stroke.width * stroke.miter_limit.max(std::f32::consts::SQRT_2) / 2.0)
+                && stroke_covers(flatten(&self.path, STROKE_DETAIL), stroke, local)
+        })
+    }
+}
+
+// whether the inside and the stroke of a shape take the pointer
+fn takes_pointer(style: &Style) -> (bool, bool) {
+    let visible = style.visibility == Visibility::Visible;
+    let fill = style.svg.fill != Paint::None;
+    let stroke = style.svg.stroke != Paint::None;
+    match style.pointer_events {
+        PointerEvents::None => (false, false),
+        PointerEvents::Auto | PointerEvents::VisiblePainted => (visible && fill, visible && stroke),
+        PointerEvents::VisibleFill | PointerEvents::BoundingBox => (visible, false),
+        PointerEvents::VisibleStroke => (false, visible),
+        PointerEvents::Visible => (visible, visible),
+        PointerEvents::Painted => (fill, stroke),
+        PointerEvents::Fill => (true, false),
+        PointerEvents::Stroke => (false, true),
+        PointerEvents::All => (true, true),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompositeOp {
     Over,
@@ -2402,6 +2496,13 @@ pub(crate) struct ForeignObjectItem {
     pub(crate) layout: Rc<crate::layout::LayoutBox>,
 }
 
+impl ForeignObjectItem {
+    // a point from the svg's border box corner, from the corner of the object's own box
+    pub(crate) fn local(&self, point: Point) -> Option<Point> {
+        Some(map(invert(self.transform)?, point))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MaskScene {
     pub(crate) alpha_mode: bool,
@@ -2504,6 +2605,8 @@ pub(crate) struct Scene {
     characters: Vec<(NodeId, Character)>,
     // embedded foreignObject layout subtrees for dom box geometry queries
     foreign_objects: Vec<ForeignObjectItem>,
+    // what takes the pointer, in the order it paints
+    hits: Vec<HitPart>,
     // what draws outside the viewport, from the border box corner, when the outer svg lets
     // its overflow show
     pub(crate) spill: Option<Extent>,
@@ -2525,6 +2628,14 @@ pub(crate) fn invert(matrix: Affine) -> Option<Affine> {
 }
 
 impl Scene {
+    // what takes the pointer at a point from the border box corner, from the top down
+    pub(crate) fn parts_at(&self, point: Point) -> impl Iterator<Item = &HitPart> {
+        self.hits
+            .iter()
+            .rev()
+            .filter(move |part| part.contains(point))
+    }
+
     // getBBox: the box around what an element and those inside it draw, in its own user
     // space, stroke left out; none for an element that draws nothing
     pub(crate) fn bounding_box(&self, document: &Document, node: NodeId) -> Option<Extent> {
@@ -2736,6 +2847,7 @@ struct Walk<'a> {
     outlines: Vec<(NodeId, Rc<[Segment]>, Affine)>,
     characters: Vec<(NodeId, Character)>,
     foreign_objects: Vec<ForeignObjectItem>,
+    hits: Vec<HitPart>,
     // the use element whose copy is being drawn, which owns the copied outlines
     use_owner: Option<NodeId>,
     // the element whose reference box is being found, which leaves its own transform out
@@ -2894,6 +3006,7 @@ pub(crate) fn build_with_foreign(
     let mut outlines = Vec::new();
     let mut characters = Vec::new();
     let mut foreign_objects = Vec::new();
+    let mut hits = Vec::new();
     let mut spill = None;
     if let Some(element) = document.element(root)
         && let Some(view) = viewport_transform(element, (viewport.2, viewport.3))
@@ -2921,6 +3034,7 @@ pub(crate) fn build_with_foreign(
             outlines: Vec::new(),
             characters: Vec::new(),
             foreign_objects: Vec::new(),
+            hits: Vec::new(),
             use_owner: None,
             measuring: None,
             boxes: Default::default(),
@@ -2945,6 +3059,7 @@ pub(crate) fn build_with_foreign(
         outlines = walk.outlines;
         characters = walk.characters;
         foreign_objects = walk.foreign_objects;
+        hits = walk.hits;
     }
     Scene {
         viewport,
@@ -2954,6 +3069,7 @@ pub(crate) fn build_with_foreign(
         outlines,
         characters,
         foreign_objects,
+        hits,
         spill,
     }
 }
@@ -3085,6 +3201,7 @@ fn render(
     let has_effects = filter_url != 0 || clip_path_url != 0 || mask_url != 0 || has_css_masks;
     let needs_own = has_effects || style.opacity < 1.0;
     let outlines_start = walk.outlines.len();
+    let hits_start = walk.hits.len();
     let mut own = Vec::new();
     let target = if needs_own { &mut own } else { &mut *items };
     let mut local_bbox: Option<Extent> = None;
@@ -3186,6 +3303,12 @@ fn render(
                             rounded_rect(x, y, width, height, 0.0, 0.0).into(),
                             frame.transform,
                         ));
+                        walk.take_box(node, box_path(fo_local), frame.transform, style.cursor);
+                        if walk.use_owner.is_none()
+                            && let Some(part) = walk.hits.last_mut()
+                        {
+                            part.foreign = Some(item.clone());
+                        }
                     }
                     if walk.using.is_empty() {
                         walk.foreign_objects.push(item);
@@ -3235,6 +3358,17 @@ fn render(
                 {
                     target.push(Item::Picture(item));
                 }
+                let takes = match style.pointer_events {
+                    PointerEvents::None => false,
+                    PointerEvents::Painted
+                    | PointerEvents::Fill
+                    | PointerEvents::Stroke
+                    | PointerEvents::All => true,
+                    _ => style.visibility == Visibility::Visible,
+                };
+                if takes {
+                    walk.take_box(node, path.clone(), frame.transform, style.cursor);
+                }
                 let extent = extent(&path, frame.transform);
                 walk.outlines
                     .push((walk.use_owner.unwrap_or(node), path, frame.transform));
@@ -3260,6 +3394,7 @@ fn render(
                 path.clone(),
                 frame.transform,
             ));
+            walk.take_shape(node, &path, frame, &style, font_size);
             if style.visibility == Visibility::Visible {
                 target.push(Item::Shape(painted(
                     walk,
@@ -3304,20 +3439,37 @@ fn render(
             walk.extents.push((node, extent));
         }
     }
-    if needs_own && !own.is_empty() {
+    if style.pointer_events == PointerEvents::BoundingBox
+        && style.visibility == Visibility::Visible
+        && matches!(
+            element.name.as_str(),
+            "g" | "a" | "switch" | "svg" | "use" | "text"
+        )
+        && let Some(bounds) = walk.drawn_since(outlines_start, frame.transform)
+    {
+        walk.take_box(node, box_path(bounds), frame.transform, style.cursor);
+        walk.hits[hits_start..].rotate_right(1);
+    }
+    // what takes the pointer without being painted is clipped all the same
+    let takes_pointer = walk.hits.len() > hits_start;
+    if needs_own && (!own.is_empty() || takes_pointer && clip_path_url != 0) {
         let bbox = if has_effects {
-            local_bbox.or_else(|| {
-                let into = invert(frame.transform)?;
-                walk.outlines[outlines_start..]
-                    .iter()
-                    .fold(None, |all, (_, path, matrix)| {
-                        union(all, self::extent(path, multiply(into, *matrix)))
-                    })
-            })
+            local_bbox.or_else(|| walk.drawn_since(outlines_start, frame.transform))
         } else {
             None
         };
         let own_text = has_effects.then(|| parent.1.child(&style));
+        let clip = own_text.as_ref().filter(|_| clip_path_url != 0);
+        let clip = clip.and_then(|own_text| {
+            let around = (&*style, own_text, font_size);
+            build_clip_region(walk, clip_path_url, frame, bbox, around)
+        });
+        if let Some(region) = &clip {
+            walk.clip_hits(hits_start, region);
+        }
+        if own.is_empty() {
+            return extent;
+        }
         if filter_url != 0
             && let Some(ref own_text) = own_text
             && let Some((primitives, region)) =
@@ -3330,16 +3482,7 @@ fn render(
                 children: own,
             }];
         }
-        if clip_path_url != 0
-            && let Some(ref own_text) = own_text
-            && let Some(region) = build_clip_region(
-                walk,
-                clip_path_url,
-                frame,
-                bbox,
-                (&style, own_text, font_size),
-            )
-        {
+        if let Some(region) = clip {
             own = vec![Item::Clip {
                 region,
                 children: own,
@@ -3378,6 +3521,99 @@ fn render(
     extent
 }
 
+impl Walk<'_> {
+    // a box that takes the pointer all over: a picture, a run of text or an element's bounds
+    fn take_box(
+        &mut self,
+        node: NodeId,
+        path: Rc<[Segment]>,
+        matrix: Affine,
+        cursor: PointerCursor,
+    ) {
+        self.hits.push(HitPart {
+            node: self.use_owner.unwrap_or(node),
+            cursor,
+            foreign: None,
+            path,
+            matrix,
+            fill: Some(false),
+            stroke: None,
+            clips: Vec::new(),
+        });
+    }
+
+    fn take_text(&mut self, node: NodeId, cell: Rc<[Segment]>, matrix: Affine, style: &Style) {
+        if matches!(takes_pointer(style), (false, false)) {
+            return;
+        }
+        let cursor = match style.cursor {
+            PointerCursor::Auto if style.selectable => PointerCursor::Text,
+            cursor => cursor,
+        };
+        self.take_box(node, cell, matrix, cursor);
+    }
+
+    fn take_shape(
+        &mut self,
+        node: NodeId,
+        path: &Rc<[Segment]>,
+        frame: Frame,
+        style: &Style,
+        font_size: f32,
+    ) {
+        if style.pointer_events == PointerEvents::BoundingBox {
+            if style.visibility == Visibility::Visible
+                && let Some(bounds) = extent(path, IDENTITY)
+            {
+                self.take_box(node, box_path(bounds), frame.transform, style.cursor);
+            }
+            return;
+        }
+        let (fill, stroke) = takes_pointer(style);
+        let stroke = stroke
+            .then(|| {
+                let paint = FillPaint::Solid(Color::BLACK);
+                Box::new(stroke_of(style, frame.size, font_size, paint))
+            })
+            .filter(|stroke| stroke.width > 0.0);
+        if fill || stroke.is_some() {
+            self.hits.push(HitPart {
+                node: self.use_owner.unwrap_or(node),
+                cursor: style.cursor,
+                foreign: None,
+                path: path.clone(),
+                matrix: frame.transform,
+                fill: fill.then_some(style.svg.even_odd),
+                stroke,
+                clips: Vec::new(),
+            });
+        }
+    }
+
+    // the box around what was drawn since `start`, in the space `matrix` maps from
+    fn drawn_since(&self, start: usize, matrix: Affine) -> Option<Extent> {
+        let into = invert(matrix)?;
+        self.outlines[start..]
+            .iter()
+            .fold(None, |all, (_, path, matrix)| {
+                union(all, extent(path, multiply(into, *matrix)))
+            })
+    }
+
+    fn clip_hits(&mut self, start: usize, region: &ClipRegion) {
+        if self.hits.len() > start {
+            let region = Rc::new(region.clone());
+            for part in &mut self.hits[start..] {
+                part.clips.push(region.clone());
+            }
+        }
+    }
+}
+
+fn box_path([left, top, right, bottom]: Extent) -> Rc<[Segment]> {
+    rounded_rect(left, top, right - left, bottom - top, 0.0, 0.0).into()
+}
+
 // a nested svg or a referenced symbol establishes a new viewport at x y with this size
 fn nested_viewport(
     walk: &mut Walk<'_>,
@@ -3391,12 +3627,30 @@ fn nested_viewport(
         return None;
     }
     let view = viewport_transform(element, size)?;
+    let outer = frame.transform;
     let frame = Frame {
-        transform: multiply(frame.transform, multiply(translation(x, y), view)),
+        transform: multiply(outer, multiply(translation(x, y), view)),
         size: view_box(element).map_or(size, |view| (view.2, view.3)),
         ..frame
     };
-    render_children(walk, node, style, frame, items)
+    if !style.0.overflow.clips() {
+        return render_children(walk, node, style, frame, items);
+    }
+    let hits_start = walk.hits.len();
+    let mut own = Vec::new();
+    let extent = render_children(walk, node, style, frame, &mut own);
+    let region = ClipRegion {
+        shapes: vec![(box_path([x, y, x + size.0, y + size.1]), outer, false)],
+        nested: None,
+    };
+    walk.clip_hits(hits_start, &region);
+    if !own.is_empty() {
+        items.push(Item::Clip {
+            region,
+            children: own,
+        });
+    }
+    extent
 }
 
 // the x, y, dx and dy the lists around a character give it
@@ -3667,6 +3921,7 @@ fn render_text(
             walk.characters
                 .extend(characters.into_iter().map(|character| (node, character)));
         }
+        walk.take_text(node, cell.clone(), frame.transform, style);
         walk.outlines
             .push((walk.use_owner.unwrap_or(node), cell, frame.transform));
         if style.visibility == Visibility::Visible && !path.is_empty() {
@@ -3839,6 +4094,7 @@ fn render_text(
             let mut run_extent = None;
             for (cell, transform) in cells {
                 run_extent = union(run_extent, extent(&cell, transform));
+                walk.take_text(span.node, cell.clone(), transform, &span.style);
                 walk.outlines
                     .push((walk.use_owner.unwrap_or(span.node), cell, transform));
             }
@@ -4157,6 +4413,7 @@ fn render_single_marker(
     let extents_len = walk.extents.len();
     let frames_len = walk.frames.len();
     let outlines_len = walk.outlines.len();
+    let hits_len = walk.hits.len();
     let characters_len = walk.characters.len();
     let saved_owner = walk.use_owner;
     walk.use_owner = None;
@@ -4179,6 +4436,7 @@ fn render_single_marker(
     walk.extents.truncate(extents_len);
     walk.frames.truncate(frames_len);
     walk.outlines.truncate(outlines_len);
+    walk.hits.truncate(hits_len);
     walk.characters.truncate(characters_len);
     if marker_items.is_empty() {
         return;
@@ -4282,16 +4540,15 @@ fn render_use(
                     (extras.filter_url, extras.clip_path_url, extras.mask_url)
                 };
                 let has_css_masks = symbol_style.masks.is_some();
-                let clip_viewport = symbol_style.overflow.clips();
                 let needs_own = filter_url != 0
                     || clip_path_url != 0
                     || mask_url != 0
                     || has_css_masks
-                    || symbol_style.opacity < 1.0
-                    || clip_viewport;
+                    || symbol_style.opacity < 1.0;
                 let mut own = Vec::new();
                 let dst = if needs_own { &mut own } else { &mut *items };
                 let outlines_start = walk.outlines.len();
+                let hits_start = walk.hits.len();
                 let ext = nested_viewport(
                     walk,
                     (target, symbol),
@@ -4301,35 +4558,12 @@ fn render_use(
                     dst,
                 );
                 if needs_own && !own.is_empty() {
-                    if clip_viewport && size.0 > 0.0 && size.1 > 0.0 {
-                        let vp_path: Rc<[Segment]> = Rc::from([
-                            Segment::Move((sym_x, sym_y)),
-                            Segment::Line((sym_x + size.0, sym_y)),
-                            Segment::Line((sym_x + size.0, sym_y + size.1)),
-                            Segment::Line((sym_x, sym_y + size.1)),
-                            Segment::Close,
-                        ]);
-                        own = vec![Item::Clip {
-                            region: ClipRegion {
-                                shapes: vec![(vp_path, sym_frame.transform, false)],
-                                nested: None,
-                            },
-                            children: own,
-                        }];
-                    }
                     let bbox = if filter_url != 0
                         || clip_path_url != 0
                         || mask_url != 0
                         || has_css_masks
                     {
-                        invert(sym_frame.transform).and_then(|into| {
-                            walk.outlines[outlines_start..].iter().fold(
-                                None,
-                                |all, (_, path, matrix)| {
-                                    union(all, self::extent(path, multiply(into, *matrix)))
-                                },
-                            )
-                        })
+                        walk.drawn_since(outlines_start, sym_frame.transform)
                     } else {
                         None
                     };
@@ -4358,6 +4592,7 @@ fn render_use(
                             (&symbol_style, &sym_text, font_size),
                         )
                     {
+                        walk.clip_hits(hits_start, &region);
                         own = vec![Item::Clip {
                             region,
                             children: own,
@@ -4701,6 +4936,7 @@ fn resolve_pattern(
     let extents_len = walk.extents.len();
     let frames_len = walk.frames.len();
     let outlines_len = walk.outlines.len();
+    let hits_len = walk.hits.len();
     let characters_len = walk.characters.len();
     let saved_owner = walk.use_owner;
     walk.use_owner = None;
@@ -4723,6 +4959,7 @@ fn resolve_pattern(
     walk.extents.truncate(extents_len);
     walk.frames.truncate(frames_len);
     walk.outlines.truncate(outlines_len);
+    walk.hits.truncate(hits_len);
     walk.characters.truncate(characters_len);
     if tile_items.is_empty() {
         return None;
@@ -5203,6 +5440,7 @@ fn build_mask_parts(
         depth: frame.depth + 1,
     };
     walk.using.push(mask_node);
+    let hits_len = walk.hits.len();
     let mut mask_items = Vec::new();
     render_children(
         walk,
@@ -5212,6 +5450,7 @@ fn build_mask_parts(
         &mut mask_items,
     );
     walk.using.pop();
+    walk.hits.truncate(hits_len);
     Some((mask_style.svg.extras().mask_type_alpha, region, mask_items))
 }
 
@@ -5377,6 +5616,7 @@ pub(crate) fn build_html_mask(
         outlines: Vec::new(),
         characters: Vec::new(),
         foreign_objects: Vec::new(),
+        hits: Vec::new(),
         use_owner: None,
         measuring: None,
         boxes: Default::default(),

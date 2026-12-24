@@ -1431,6 +1431,45 @@ impl Overflow {
     }
 }
 
+// which parts of an svg shape take the pointer; any other box asks only whether something does
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PointerEvents {
+    Auto,
+    None,
+    VisiblePainted,
+    VisibleFill,
+    VisibleStroke,
+    Visible,
+    Painted,
+    Fill,
+    Stroke,
+    All,
+    BoundingBox,
+}
+
+impl PointerEvents {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "none" => Self::None,
+            "visiblepainted" => Self::VisiblePainted,
+            "visiblefill" => Self::VisibleFill,
+            "visiblestroke" => Self::VisibleStroke,
+            "visible" => Self::Visible,
+            "painted" => Self::Painted,
+            "fill" => Self::Fill,
+            "stroke" => Self::Stroke,
+            "all" => Self::All,
+            "bounding-box" => Self::BoundingBox,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn any(self) -> bool {
+        self != Self::None
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Visibility {
     Visible,
@@ -3852,7 +3891,7 @@ pub(crate) struct InheritedText {
     pub(crate) visibility: Visibility,
     pub(crate) cursor: Cursor,
     pub(crate) drag_region: bool,
-    pub(crate) pointer_events: bool,
+    pub(crate) pointer_events: PointerEvents,
     pub(crate) selectable: bool,
     // forced-color-adjust: none, under which forced colours leave the author's standing
     pub(crate) keep_colors: bool,
@@ -3913,7 +3952,7 @@ impl Default for InheritedText {
             visibility: Visibility::Visible,
             cursor: Cursor::Auto,
             drag_region: false,
-            pointer_events: true,
+            pointer_events: PointerEvents::Auto,
             selectable: true,
             keep_colors: false,
             pixelated: false,
@@ -4191,7 +4230,7 @@ impl InheritedText {
             | ((self.text_orientation as u64) << 28)
             | ((self.list_style_type.hash_key() & 0x7f) << 31)
             | (u64::from(self.drag_region) << 38)
-            | (u64::from(self.pointer_events) << 39)
+            | (u64::from(self.pointer_events.any()) << 39)
             | (u64::from(self.selectable) << 40)
             | (u64::from(self.keep_colors) << 41)
             | (u64::from(self.list_inside) << 42)
@@ -4210,6 +4249,7 @@ impl InheritedText {
             | ((self.ruby_position as u64) << 59)
             | ((self.ruby_align as u64) << 62);
         (packed ^ ((self.color_scheme as u64) << 15)).hash(&mut h);
+        self.pointer_events.hash(&mut h);
         self.pixelated.hash(&mut h);
         self.empty_cells_hide.hash(&mut h);
         if matches!(
@@ -7628,7 +7668,7 @@ pub(crate) struct Style {
     pub(crate) drag_region: bool,
     pub(crate) svg: crate::svg::Presentation,
     // pointer-events other than none, and user-select other than none
-    pub(crate) pointer_events: bool,
+    pub(crate) pointer_events: PointerEvents,
     pub(crate) selectable: bool,
     pub(crate) keep_colors: bool,
     // image-rendering: pixelated or crisp-edges, which scale a picture from its nearest texel
@@ -15008,7 +15048,7 @@ impl Stylesheet {
         root_node: NodeId,
         pseudo: PseudoElement,
         only_child: bool,
-        parent_pointer_events: bool,
+        parent_pointer_events: PointerEvents,
         elapsed_ms: u64,
         parent: (f32, Color, FontWeight, SharedText),
         state: &StyleState,
@@ -15129,7 +15169,7 @@ impl Stylesheet {
         root_node: NodeId,
         pseudo: PseudoElement,
         only_child: bool,
-        parent_pointer_events: bool,
+        parent_pointer_events: PointerEvents,
         elapsed_ms: u64,
         parent: (f32, Color, FontWeight, SharedText),
         state: &StyleState,
@@ -15193,7 +15233,7 @@ impl Stylesheet {
                 root_el,
                 PseudoElement::ViewTransitionGroup(target),
                 false,
-                false,
+                PointerEvents::None,
                 0,
                 parent.clone(),
                 &state,
@@ -15207,7 +15247,7 @@ impl Stylesheet {
                 root_el,
                 PseudoElement::ViewTransitionImagePair(target),
                 false,
-                false,
+                PointerEvents::None,
                 0,
                 parent.clone(),
                 &state,
@@ -15223,7 +15263,7 @@ impl Stylesheet {
                     root_el,
                     PseudoElement::ViewTransitionOld(target),
                     !new_present,
-                    false,
+                    PointerEvents::None,
                     0,
                     parent.clone(),
                     &state,
@@ -15239,7 +15279,7 @@ impl Stylesheet {
                     root_el,
                     PseudoElement::ViewTransitionNew(target),
                     !old_present,
-                    false,
+                    PointerEvents::None,
                     0,
                     parent.clone(),
                     &state,
@@ -28269,7 +28309,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             "no-drag" => style.drag_region = false,
             _ => {}
         },
-        "pointer-events" => style.pointer_events = !value.trim().eq_ignore_ascii_case("none"),
+        "pointer-events" => {
+            style.pointer_events = PointerEvents::parse(value).unwrap_or(style.pointer_events);
+        }
         "user-select" => {
             style.selectable = !value.trim().eq_ignore_ascii_case("none");
         }
