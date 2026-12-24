@@ -4,7 +4,6 @@
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::realm::{Builder, Native};
 use super::*;
-use crate::dom::NodeKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WalkMember {
@@ -214,13 +213,7 @@ impl ScriptRuntime {
 
     // what the filter and whatToShow make of a node
     fn judge(&mut self, state: &Rc<RefCell<WalkState>>, node: NodeId) -> Result<u8, ScriptError> {
-        let kind = match self.document.borrow().kind(node) {
-            Some(NodeKind::Text(_)) => 3,
-            Some(NodeKind::Comment(_)) => 8,
-            Some(NodeKind::Document) => 9,
-            Some(NodeKind::Fragment) => 11,
-            _ => 1,
-        };
+        let kind = self.node_type(node);
         let (shown, filter) = {
             let state = state.borrow();
             (

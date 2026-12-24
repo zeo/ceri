@@ -165,6 +165,7 @@ mod webgpu;
 mod websocket;
 mod workers;
 mod xhr;
+mod xml;
 mod xpath;
 
 use events::{HostEventFields, ListenerTarget};
@@ -752,7 +753,8 @@ fn controls_of(document: &crate::dom::Document, owner: NodeId) -> Vec<NodeId> {
 }
 
 impl LiveQuery {
-    fn nodes(&self, document: &crate::dom::Document) -> Vec<NodeId> {
+    fn nodes(&self, view: xml::XmlView<'_>) -> Vec<NodeId> {
+        let document = view.document;
         let elements_under = |root: NodeId, keep: &dyn Fn(&crate::dom::Element) -> bool| {
             document
                 .descendants(root)
@@ -763,7 +765,20 @@ impl LiveQuery {
             Self::Children(parent, true) => document.element_children(*parent).collect(),
             Self::Children(parent, false) => document.children(*parent).to_vec(),
             Self::TagName(root, name) => {
-                elements_under(*root, &|element| name == "*" || element.name == *name)
+                let lower = name.to_ascii_lowercase();
+                document
+                    .descendants(*root)
+                    .filter(|&candidate| {
+                        document.element(candidate).is_some_and(|element| {
+                            name == "*"
+                                || if view.nodes.contains_key(&candidate) {
+                                    view.matches_name(candidate, name)
+                                } else {
+                                    element.name == lower
+                                }
+                        })
+                    })
+                    .collect()
             }
             Self::ClassNames(root, classes) => elements_under(*root, &|element| {
                 !classes.is_empty() && classes.iter().all(|class| element.has_class(class))
@@ -1885,6 +1900,9 @@ pub struct ScriptRuntime {
     // nonces a script set through the property, each with the attribute it then had, since
     // the property keeps its own value until the attribute changes
     nonces: HashMap<NodeId, (String, Option<String>)>,
+    // the documents and nodes an XML parser or an XML document's methods made
+    xml_documents: xml::XmlDocuments,
+    xml_nodes: xml::XmlNodes,
     // image URLs loaded for a crossorigin element, and whether the response let this origin in
     cors_images: HashMap<String, bool>,
     // what has been written to each document a script made and opened, until it is closed
@@ -3224,6 +3242,8 @@ impl ScriptRuntime {
             kept_lists: RefCell::default(),
             design_documents: HashSet::default(),
             nonces: HashMap::default(),
+            xml_documents: HashMap::default(),
+            xml_nodes: HashMap::default(),
             cors_images: HashMap::default(),
             document_writes: HashMap::default(),
             frame_script: None,
@@ -3661,6 +3681,8 @@ impl ScriptRuntime {
         self.form_reported.retain(|node, _| !gone(*node));
         self.design_documents.retain(|node| !gone(*node));
         self.nonces.retain(|node, _| !gone(*node));
+        self.xml_documents.retain(|node, _| !gone(*node));
+        self.xml_nodes.retain(|node, _| !gone(*node));
         self.attribute_objects
             .get_mut()
             .retain(|node, _| !gone(*node));
@@ -5306,7 +5328,11 @@ impl ScriptRuntime {
         state: &StyleState,
     ) -> Option<Vec<NodeId>> {
         let document = self.document.borrow();
-        let select = || document.select_within(node, selector, state);
+        let select = || {
+            crate::css::with_exact_names(self.is_xml(node), || {
+                document.select_within(node, selector, state)
+            })
+        };
         if document.element(node).is_some() {
             crate::css::with_scope_root(node, select)
         } else {
@@ -6868,13 +6894,7 @@ impl ScriptRuntime {
                 .is_some_and(|element| element.name == name)
         };
         let value = match property {
-            "nodeType" => Value::Number(match self.document.borrow().kind(node) {
-                Some(NodeKind::Text(_)) => 3.0,
-                Some(NodeKind::Comment(_)) => 8.0,
-                Some(NodeKind::Fragment) => 11.0,
-                Some(NodeKind::Document) => 9.0,
-                _ => 1.0,
-            }),
+            "nodeType" => Value::Number(self.node_type(node).into()),
             "nodeName" => Value::String(self.element_node_name(&handle).into()),
             "nodeValue" | "data" => self.element_node_value(&handle),
             "splitText" if self.is_text_node(&handle) => bound(Builtin::ElementSplitText),
@@ -6906,6 +6926,12 @@ impl ScriptRuntime {
                     .unwrap_or_default()
                     .into(),
             ),
+            "innerHTML" if self.is_xml(node) => {
+                Value::String(self.with_xml(|view| view.serialize_children(node)).into())
+            }
+            "outerHTML" if self.is_xml(node) => {
+                Value::String(self.with_xml(|view| view.serialize(node)).into())
+            }
             "innerHTML" if is_element() => {
                 Value::String(self.document.borrow().inner_html(node).into())
             }
@@ -7873,6 +7899,9 @@ impl ScriptRuntime {
     }
 
     fn element_node_name_js(&self, handle: &ElementHandle) -> JsStr {
+        if let Some(name) = self.xml_node_name(handle.id) {
+            return name.into();
+        }
         const COMMON: &[(&str, &str)] = &[
             ("div", "DIV"),
             ("span", "SPAN"),
@@ -7974,6 +8003,9 @@ impl ScriptRuntime {
     }
 
     fn element_node_name(&self, handle: &ElementHandle) -> String {
+        if let Some(name) = self.xml_node_name(handle.id) {
+            return name;
+        }
         let document = self.document.borrow();
         match document.kind(handle.id) {
             Some(NodeKind::Element(element)) => element.tag_name(),
@@ -8085,7 +8117,7 @@ impl ScriptRuntime {
                 _ => all,
             };
         }
-        query.nodes(&self.document.borrow())
+        self.with_xml(|view| query.nodes(view))
     }
 
     // a form's control by its id or name, which reads as a member of the form, or every one
@@ -9637,6 +9669,8 @@ impl ScriptRuntime {
             || !self.dirty_checked_controls.is_empty()
             || !self.indeterminate.is_empty()
             || self.has_clonable_shadows()
+            || !self.xml_nodes.is_empty()
+            || !self.xml_documents.is_empty()
         {
             let pairs: Vec<_> = {
                 let document = self.document.borrow();
@@ -9648,6 +9682,12 @@ impl ScriptRuntime {
             };
             for (from, to) in pairs {
                 self.clone_shadow(from, to);
+                if let Some(extra) = self.xml_nodes.get(&from).cloned() {
+                    self.xml_nodes.insert(to, extra);
+                }
+                if let Some(facts) = self.xml_documents.get(&from).cloned() {
+                    self.xml_documents.insert(to, facts);
+                }
                 if self.dirty_controls.contains(&from)
                     && let Some(value) = self.control_values.get(&from).cloned()
                     && self.input_value_mode(from) != Some(ValueMode::Filename)
@@ -9909,6 +9949,9 @@ impl ScriptRuntime {
     // parses markup as the children of context would hold it: inside svg, path and the like
     // are svg elements, so the markup is read within an svg and then taken out of it
     fn parse_fragment_in(&mut self, context: NodeId, source: &str) -> Result<NodeId, ScriptError> {
+        if self.is_xml(context) {
+            return self.parse_xml_fragment(context, source);
+        }
         let in_svg = self.is_svg(context)
             && self
                 .document
@@ -9950,6 +9993,7 @@ impl ScriptRuntime {
         // these hold text alone: nothing in the string is a tag, and only a textarea and a
         // title read character references
         let fragment = match &*name {
+            _ if self.is_xml(node) => self.parse_xml_fragment(node, &source)?,
             "script" | "style" => {
                 let text =
                     (!source.is_empty()).then(|| self.document.borrow_mut().create_text(source));
@@ -19008,6 +19052,8 @@ impl ScriptRuntime {
             kept_lists: _,
             design_documents: _,
             nonces: _,
+            xml_documents: _,
+            xml_nodes: _,
             cors_images: _,
             document_writes: _,
             frame_script: _,

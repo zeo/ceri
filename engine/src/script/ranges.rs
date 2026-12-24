@@ -1379,7 +1379,19 @@ impl ScriptRuntime {
             "createContextualFragment" => {
                 let source =
                     self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
-                let fragment = self.parse_fragment(&source)?;
+                let start = live.start.node;
+                let context = {
+                    let document = self.document.borrow();
+                    match document.element(start) {
+                        Some(_) => start,
+                        None => document.parent(start).unwrap_or(start),
+                    }
+                };
+                let fragment = if self.is_xml(context) {
+                    self.parse_xml_fragment(context, &source)?
+                } else {
+                    self.parse_fragment(&source)?
+                };
                 self.node_value(fragment)
             }
             _ => Value::String(self.range_text(live).into()),

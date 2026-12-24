@@ -1043,7 +1043,7 @@ impl ScriptRuntime {
             if document.shadow_including_root(node) != root {
                 continue;
             }
-            let interface = interfaces::interface_of(&document, node);
+            let interface = self.node_interface(node);
             let mut wrapper = handle.object.borrow_mut();
             let old = self.intrinsics_of(from).dom.prototype(interface);
             if wrapper.prototype_or(self.intrinsics_of(from)) == Some(old) {
@@ -1392,6 +1392,13 @@ impl ScriptRuntime {
     }
 
     pub(super) fn parsed_document_url(&self, root: NodeId) -> Value {
+        let known = self
+            .xml_documents
+            .get(&root)
+            .and_then(|facts| facts.url.clone());
+        if let Some(url) = known {
+            return Value::String(url.into());
+        }
         let url = self.frame_owner(root).map_or_else(
             || self.location.borrow().to_string(),
             |owner| self.frame_windows[&owner].address(),

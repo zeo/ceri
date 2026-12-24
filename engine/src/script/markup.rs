@@ -96,15 +96,12 @@ impl ScriptRuntime {
                         )));
                     }
                 };
-                let parsed = self.document.borrow_mut().parse_document(&source, html);
-                // markup that does not parse yields a document holding a parsererror element
-                let root = match parsed {
-                    Ok(root) => root,
-                    Err(error) => {
-                        let report = format!("<parsererror>{}</parsererror>", error.message);
-                        let reparsed = self.document.borrow_mut().parse_document(&report, false);
-                        reparsed.map_err(|error| self.type_error(error.message))?
-                    }
+                let root = if html {
+                    let parsed = self.document.borrow_mut().parse_document(&source, true);
+                    parsed.map_err(|error| self.type_error(error.message))?
+                } else {
+                    let parsed = self.parse_xml(&source, &kind)?;
+                    self.hold_xml(parsed, None)
                 };
                 Ok(self.node_value(root))
             }
@@ -119,7 +116,7 @@ impl ScriptRuntime {
                     }
                 };
                 Ok(Value::String(
-                    self.document.borrow().outer_html(node).into(),
+                    self.with_xml(|view| view.serialize(node)).into(),
                 ))
             }
             MarkupMember::CreateHtmlDocument => {
@@ -156,33 +153,44 @@ impl ScriptRuntime {
                     Value::Undefined | Value::Null => String::new(),
                     other => self.coerce_string(other)?,
                 };
-                if qname
-                    .chars()
-                    .any(|ch| ch.is_whitespace() || "<>&\"'".contains(ch))
-                {
-                    return Err(self.throw_value(dom_exception(
-                        "InvalidCharacterError",
-                        "Failed to execute 'createDocument' on 'DOMImplementation': invalid qualified name",
-                    )));
+                let (prefix, local) = super::xml::split_name(&qname);
+                if !qname.is_empty() {
+                    self.check_qualified_name(
+                        "Failed to execute 'createDocument' on 'DOMImplementation'",
+                        Some(ns.as_str()).filter(|ns| !ns.is_empty()),
+                        &qname,
+                    )?;
                 }
-                let source = if qname.is_empty() {
-                    String::new()
-                } else if ns.is_empty() {
-                    format!("<{qname}/>")
-                } else {
-                    let escaped_ns = ns
-                        .replace('&', "&amp;")
-                        .replace('"', "&quot;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;");
-                    if let Some((prefix, _)) = qname.split_once(':') {
-                        format!("<{qname} xmlns:{prefix}=\"{escaped_ns}\"/>")
-                    } else {
-                        format!("<{qname} xmlns=\"{escaped_ns}\"/>")
-                    }
+                let mut doctype = None;
+                if let Some(given @ Value::Object(_)) = arguments.get(2) {
+                    let mut read = |name| {
+                        let value = self.get_property(given, name)?;
+                        self.coerce_string(value)
+                    };
+                    doctype = Some(super::xml::Doctype {
+                        name: read("name")?,
+                        public: read("publicId")?,
+                        system: read("systemId")?,
+                    });
+                }
+                let mime = match ns.as_str() {
+                    super::xml::XHTML => "application/xhtml+xml",
+                    "http://www.w3.org/2000/svg" => "image/svg+xml",
+                    _ => "application/xml",
                 };
-                let parsed = self.document.borrow_mut().parse_document(&source, false);
-                let root = parsed.map_err(|error| self.type_error(error.message))?;
+                let made = self.document.borrow_mut().parse_document("", false);
+                let root = made.map_err(|error| self.type_error(error.message))?;
+                let facts = super::xml::XmlDocument {
+                    mime: mime.to_string(),
+                    doctype,
+                    ..Default::default()
+                };
+                self.xml_documents.insert(root, facts);
+                if !qname.is_empty() {
+                    let element = self.create_xml_element(Some(&ns), prefix, local);
+                    let placed = self.document.borrow_mut().append_child(root, element);
+                    placed.map_err(|error| self.dom_error(error))?;
+                }
                 Ok(self.node_value(root))
             }
             MarkupMember::CreateDocumentType => {
@@ -370,7 +378,7 @@ mod tests {
                 .element(out)
                 .and_then(|element| element.attr("data-seen")),
             Some(
-                "true|Notes|2|one|2|HTML|TITLE|true|true|svg|2|<p id=\"a\" class=\"x\">one</p>|TypeError"
+                "true|Notes|2|one|2|HTML|TITLE|true|true|svg|2|<p xmlns=\"http://www.w3.org/1999/xhtml\" id=\"a\" class=\"x\">one</p>|TypeError"
             )
         );
         assert_eq!(

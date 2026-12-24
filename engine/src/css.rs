@@ -20380,7 +20380,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                 skip_selector_whitespace(source, cursor);
                 let name = parse_selector_name(source, cursor)?;
                 skip_selector_whitespace(source, cursor);
-                let name = name.to_ascii_lowercase();
+                let name = selector_case(name);
                 let attribute = if *cursor < source.len() && source.as_bytes()[*cursor] == b']' {
                     *cursor += 1;
                     AttributeSelector::Exists(name)
@@ -20433,6 +20433,15 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                     ));
                 }
                 *cursor += 1;
+                // *|name takes the name in any namespace, as a bare name does
+                if source.as_bytes().get(*cursor) == Some(&b'|') && *cursor == start + 1 {
+                    *cursor += 1;
+                    if source.as_bytes().get(*cursor) == Some(&b'*') {
+                        *cursor += 1;
+                    } else {
+                        selector.tag = Some(selector_case(parse_selector_name(source, cursor)?));
+                    }
+                }
             }
             byte if byte.is_ascii_whitespace() || matches!(byte, b'>' | b'+' | b'~') => break,
             _ => {
@@ -20444,7 +20453,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                 {
                     return Err(format!("invalid compound selector: {source}"));
                 }
-                selector.tag = Some(parse_selector_name(source, cursor)?.to_ascii_lowercase());
+                selector.tag = Some(selector_case(parse_selector_name(source, cursor)?));
             }
         }
     }
@@ -21087,6 +21096,26 @@ struct ScopeBlock {
 
 thread_local! {
     static ACTIVE_SCOPE_ROOT: std::cell::Cell<Option<NodeId>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    static EXACT_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// selectors read during the work keep the case of element and attribute names, as XML asks
+pub(crate) fn with_exact_names<R>(exact: bool, work: impl FnOnce() -> R) -> R {
+    let before = EXACT_NAMES.replace(exact);
+    let result = work();
+    EXACT_NAMES.set(before);
+    result
+}
+
+fn selector_case(name: String) -> String {
+    if EXACT_NAMES.get() {
+        name
+    } else {
+        name.to_ascii_lowercase()
+    }
 }
 
 struct ScopeRootGuard(Option<NodeId>);

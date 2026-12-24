@@ -240,7 +240,7 @@ const WINDOW_INTERFACES: &str = "\
     StylePropertyMap StylePropertyMapReadOnly StyleSheet StyleSheetList SubmitEvent Text \
     TextTrack TextTrackCue TextTrackCueList TextTrackList ToggleEvent TransitionEvent \
     TreeWalker UIEvent VTTCue ValidityState ViewTransition VisualViewport WaveShaperNode \
-    WheelEvent Window XMLSerializer XPathEvaluator XPathExpression XPathResult";
+    WheelEvent Window XMLDocument XMLSerializer XPathEvaluator XPathExpression XPathResult";
 
 // what a window answers by name and a worker does not have
 pub(super) fn is_window_member(name: &str) -> bool {

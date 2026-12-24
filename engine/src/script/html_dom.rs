@@ -528,7 +528,10 @@ impl ScriptRuntime {
                     position(&table_collection(&document, owner, member), node)
                 })
             }
-            "prefix" => Value::Null,
+            "prefix" => self.with_xml(|view| {
+                view.prefix(node)
+                    .map_or(Value::Null, |prefix| Value::String(prefix.into()))
+            }),
             "position" => {
                 let max = self.progress_max(node);
                 let value = self.attribute_number(node, "value");

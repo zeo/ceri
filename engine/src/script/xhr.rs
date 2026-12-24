@@ -412,11 +412,16 @@ impl ScriptRuntime {
             matches!(kind.as_str(), "" | "text/xml" | "application/xml") || kind.ends_with("+xml")
         };
         let text = readable.then(|| self.response_text(xhr));
-        let parsed = text.and_then(|text| {
-            let mut document = self.document.borrow_mut();
-            document.parse_document(&text, html).ok()
+        let url = response.url.clone();
+        let root = text.and_then(|text| {
+            if html {
+                return self.document.borrow_mut().parse_document(&text, true).ok();
+            }
+            let mime = if kind.is_empty() { "text/xml" } else { &kind };
+            let parsed = self.parse_xml(&text, mime).ok()?;
+            (!parsed.malformed).then(|| self.hold_xml(parsed, Some(url)))
         });
-        let document = parsed.map_or(Value::Null, |root| self.node_value(root));
+        let document = root.map_or(Value::Null, |root| self.node_value(root));
         if let Some(response) = self.xhr.get_mut(&id).and_then(|xhr| xhr.response.as_mut()) {
             response.document = Some(document.clone());
         }

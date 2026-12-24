@@ -752,6 +752,8 @@ static INTERFACES: &[Interface] = &[
             ("createElementNS", Method(2)),
             ("createTextNode", Method(1)),
             ("createComment", Method(1)),
+            ("createCDATASection", Method(1)),
+            ("createProcessingInstruction", Method(2)),
             ("createDocumentFragment", Method(0)),
             ("importNode", Method(1)),
             ("adoptNode", Method(1)),
@@ -814,6 +816,11 @@ static INTERFACES: &[Interface] = &[
     },
     Interface {
         name: "HTMLDocument",
+        parent: "Document",
+        members: &[],
+    },
+    Interface {
+        name: "XMLDocument",
         parent: "Document",
         members: &[],
     },
@@ -2604,7 +2611,7 @@ impl ScriptRuntime {
     }
 
     pub(super) fn new_node_wrapper(&self, node: NodeId) -> ObjectHandle {
-        let interface = interface_of(&self.document.borrow(), node);
+        let interface = self.node_interface(node);
         let mut wrapper = JsObject::with_prototype(
             Some(self.intrinsics.dom.prototype(interface)),
             ObjectClass::Ordinary,
@@ -2670,21 +2677,22 @@ impl ScriptRuntime {
                 self.document.borrow_mut().create_element(name.as_str())
             }
             "createElementNS" => {
-                let namespace = match arguments.first() {
-                    None | Some(Value::Null | Value::Undefined) => None,
-                    Some(Value::String(uri)) => Namespace::from_uri(uri.as_str()),
-                    Some(_) => return None,
+                let Some(Value::String(uri)) = arguments.first() else {
+                    return None;
                 };
                 let Some(Value::String(qualified)) = arguments.get(1) else {
                     return None;
                 };
-                let local = qualified
-                    .split_once(':')
-                    .map_or(qualified.as_str(), |(_, local)| local);
-                match namespace {
-                    Some(ns) => self.document.borrow_mut().create_element_ns(ns, local),
-                    None => self.document.borrow_mut().create_element(local),
+                let namespace = Namespace::from_uri(uri.as_str())?;
+                if !super::valid_element_local_name(qualified.as_str())
+                    || qualified.as_str() == "xmlns"
+                    || !self.plain_element(self.document_node(), namespace, qualified.as_str())
+                {
+                    return None;
                 }
+                self.document
+                    .borrow_mut()
+                    .create_element_ns(namespace, qualified.as_str())
             }
             "createTextNode" => {
                 let text = match arguments.first() {
@@ -3047,15 +3055,9 @@ impl ScriptRuntime {
                 let found = self.document.borrow().parent(handle.id);
                 Ok(Some(self.optional_node(found)))
             }
-            (Value::Element(handle), "nodeType", Access::Get) => Ok(Some(Value::Number(
-                match self.document.borrow().kind(handle.id) {
-                    Some(NodeKind::Text(_)) => 3.0,
-                    Some(NodeKind::Comment(_)) => 8.0,
-                    Some(NodeKind::Fragment) => 11.0,
-                    Some(NodeKind::Document) => 9.0,
-                    _ => 1.0,
-                },
-            ))),
+            (Value::Element(handle), "nodeType", Access::Get) => {
+                Ok(Some(Value::Number(self.node_type(handle.id).into())))
+            }
             (Value::Element(handle), "nodeName", Access::Get) => {
                 Ok(Some(Value::String(self.element_node_name_js(handle))))
             }
@@ -3428,6 +3430,9 @@ impl ScriptRuntime {
     ) -> Result<Option<Value>, ScriptError> {
         let node = handle.id;
         let value = match (member.name(), member.access) {
+            ("tagName", Access::Get) if self.xml_nodes.contains_key(&node) => self
+                .xml_node_name(node)
+                .map_or(Value::Null, |name| Value::String(name.into())),
             ("tagName", Access::Get) | ("localName", Access::Get) => {
                 let document = self.document.borrow();
                 document.element(node).map_or(Value::Null, |element| {
@@ -3441,13 +3446,10 @@ impl ScriptRuntime {
                     )
                 })
             }
-            ("namespaceURI", Access::Get) => self
-                .document
-                .borrow()
-                .element(node)
-                .map_or(Value::Null, |element| {
-                    Value::String(element.namespace.uri().into())
-                }),
+            ("namespaceURI", Access::Get) => self.with_xml(|view| {
+                view.namespace(node)
+                    .map_or(Value::Null, |uri| Value::String(uri.into()))
+            }),
             ("ownerDocument", Access::Get) => {
                 if on_document {
                     Value::Null
@@ -3519,8 +3521,11 @@ impl ScriptRuntime {
                 if !on_document {
                     return Err(self.type_error("Illegal invocation"));
                 }
-                // the parser discards doctype declarations
-                Value::Null
+                // the HTML parser discards doctype declarations
+                self.xml_documents
+                    .get(&node)
+                    .and_then(|facts| facts.doctype.as_ref())
+                    .map_or(Value::Null, |doctype| self.doctype_value(doctype))
             }
             ("getSelection", Access::Call) if parsed_document => self
                 .frame_of_node(node)
@@ -3897,7 +3902,9 @@ impl ScriptRuntime {
             }
             ("matches" | "webkitMatchesSelector", Access::Call) => {
                 let source = self.coerce_string(first.clone())?;
-                let selectors = self.selector_list(&source)?;
+                let selectors = crate::css::with_exact_names(self.is_xml(node), || {
+                    self.selector_list(&source)
+                })?;
                 let state = self.selector_state(self.hovered_node);
                 Value::Bool(crate::css::with_scope_root(node, || {
                     self.document
@@ -3907,7 +3914,9 @@ impl ScriptRuntime {
             }
             ("closest", Access::Call) => {
                 let source = self.coerce_string(first.clone())?;
-                let selectors = self.selector_list(&source)?;
+                let selectors = crate::css::with_exact_names(self.is_xml(node), || {
+                    self.selector_list(&source)
+                })?;
                 let state = self.selector_state(self.hovered_node);
                 let found = crate::css::with_scope_root(node, || {
                     let document = self.document.borrow();
@@ -3920,7 +3929,7 @@ impl ScriptRuntime {
                 self.optional_node(found)
             }
             ("getElementsByTagName", Access::Call) => {
-                let name = self.coerce_string(first.clone())?.to_ascii_lowercase();
+                let name = self.coerce_string(first.clone())?;
                 Value::NodeList(NodeListData::live(LiveQuery::TagName(node, name)))
             }
             ("getElementsByTagNameNS", Access::Call) => {
@@ -3929,14 +3938,15 @@ impl ScriptRuntime {
                     value => self.coerce_string(value.clone())?,
                 };
                 let local = self.coerce_string(second.clone())?;
-                let found = {
-                    let document = self.document.borrow();
+                let found = self.with_xml(|view| {
+                    let document = view.document;
                     document
                         .descendants(node)
                         .filter(|&candidate| {
                             // the parser keeps svg names such as linearGradient in lowercase
                             document.element(candidate).is_some_and(|element| {
-                                (namespace == "*" || element.namespace.uri() == namespace)
+                                (namespace == "*"
+                                    || view.namespace(candidate).unwrap_or_default() == namespace)
                                     && (local == "*"
                                         || element.name == local
                                         || (element.namespace == Namespace::Svg
@@ -3944,7 +3954,7 @@ impl ScriptRuntime {
                             })
                         })
                         .collect()
-                };
+                });
                 self.node_list(found)
             }
             ("getElementsByClassName", Access::Call) => {
@@ -4005,7 +4015,7 @@ impl ScriptRuntime {
             )?,
             ("createNSResolver", Access::Call) if on_document => first.clone(),
             ("isEqualNode", Access::Call) => match self.node_object_id(first) {
-                Some(other) => Value::Bool(equal_nodes(&self.document.borrow(), node, other)),
+                Some(other) => Value::Bool(self.with_xml(|view| equal_nodes(view, node, other))),
                 None => Value::Bool(false),
             },
             _ => return Ok(None),
@@ -4126,36 +4136,83 @@ impl ScriptRuntime {
                     None => Value::Null,
                 }
             }
+            ("createElement", Access::Call) if self.xml_documents.contains_key(&node) => {
+                let name = self.coerce_string(first.clone())?;
+                if !super::valid_element_local_name(&name) {
+                    return Err(self.throw_value(dom_exception(
+                        "InvalidCharacterError",
+                        &format!("Failed to execute 'createElement' on 'Document': The tag name provided ('{name}') is not a valid name."),
+                    )));
+                }
+                let namespace = (self.xml_documents[&node].mime == "application/xhtml+xml")
+                    .then_some(super::xml::XHTML);
+                let created = self.create_xml_element(namespace, None, &name);
+                self.node_value(created)
+            }
             ("createElementNS", Access::Call) => {
-                let ns_owned;
                 let namespace = match first {
                     Value::Null | Value::Undefined => None,
-                    Value::String(uri) => Namespace::from_uri(uri.as_str()),
-                    uri => {
-                        ns_owned = self.coerce_string(uri.clone())?;
-                        Namespace::from_uri(&ns_owned)
+                    uri => Some(self.coerce_string(uri.clone())?).filter(|uri| !uri.is_empty()),
+                };
+                let qualified = self.coerce_string(second.clone())?;
+                let (prefix, local) = super::xml::split_name(&qualified);
+                self.check_qualified_name(
+                    "Failed to execute 'createElementNS' on 'Document'",
+                    namespace.as_deref(),
+                    &qualified,
+                )?;
+                let created = match namespace.as_deref().and_then(Namespace::from_uri) {
+                    Some(known) if self.plain_element(node, known, &qualified) => {
+                        let created = self.document.borrow_mut().create_element_ns(known, local);
+                        self.note_created(created);
+                        created
                     }
+                    _ => self.create_xml_element(namespace.as_deref(), prefix, local),
                 };
-                let qual_owned;
-                let qualified: &str = match second {
-                    Value::String(q) => q.as_str(),
-                    other => {
-                        qual_owned = self.coerce_string(other.clone())?;
-                        &qual_owned
-                    }
-                };
-                let local = qualified
-                    .split_once(':')
-                    .map_or(qualified, |(_, local)| local);
-                let created = match namespace {
-                    Some(namespace) => self
-                        .document
-                        .borrow_mut()
-                        .create_element_ns(namespace, local),
-                    None => self.document.borrow_mut().create_element(local),
-                };
-                self.note_created(created);
                 self.node_value(created)
+            }
+            ("createCDATASection", Access::Call) => {
+                if !self.xml_documents.contains_key(&node) {
+                    return Err(self.throw_value(dom_exception(
+                        "NotSupportedError",
+                        "Failed to execute 'createCDATASection' on 'Document': This operation is not supported for HTML documents.",
+                    )));
+                }
+                let data = self.coerce_string(first.clone())?;
+                if data.contains("]]>") {
+                    return Err(self.throw_value(dom_exception(
+                        "InvalidCharacterError",
+                        "Failed to execute 'createCDATASection' on 'Document': String cannot contain ']]>' since that is the end delimiter of a CData section.",
+                    )));
+                }
+                self.create_marked(data, super::xml::XmlNode::Cdata)
+            }
+            ("createProcessingInstruction", Access::Call) => {
+                let target = self.coerce_string(first.clone())?;
+                let data = self.coerce_string(second.clone())?;
+                let reason = if !super::xml::is_name(&target) {
+                    format!("The target provided ('{target}') is not a valid name.")
+                } else if data.contains("?>") {
+                    format!("The data provided ('{data}') contains '?>'.")
+                } else {
+                    let extra = super::xml::XmlNode::Instruction(target);
+                    return Ok(Some(self.create_marked(data, extra)));
+                };
+                return Err(self.throw_value(dom_exception(
+                    "InvalidCharacterError",
+                    &format!(
+                        "Failed to execute 'createProcessingInstruction' on 'Document': {reason}"
+                    ),
+                )));
+            }
+            ("target", Access::Get)
+                if matches!(
+                    self.xml_nodes.get(&node),
+                    Some(super::xml::XmlNode::Instruction(_))
+                ) =>
+            {
+                self.xml_node_name(node)
+                    .map_or(Value::Null, |target| Value::String(target.into()))
             }
             ("createComment", Access::Call) => {
                 let data = self.coerce_string(first.clone())?;
@@ -4252,15 +4309,34 @@ impl ScriptRuntime {
             ("characterSet" | "charset" | "inputEncoding", Access::Get) => {
                 Value::String("UTF-8".into())
             }
-            ("contentType", Access::Get) => Value::String("text/html".into()),
+            ("contentType", Access::Get) => Value::String(
+                self.xml_documents
+                    .get(&node)
+                    .map_or("text/html", |facts| facts.mime.as_str())
+                    .into(),
+            ),
             ("compatMode", Access::Get) => Value::String("CSS1Compat".into()),
             ("implementation", Access::Get) => self.dom_implementation_object(),
             ("referrer", Access::Get) => Value::String(self.referrer_text(node).into()),
             ("lastModified", Access::Get) => {
                 Value::String(self.last_modified_text(node == self.document_node()).into())
             }
-            ("prerendering" | "wasDiscarded" | "xmlStandalone", Access::Get) => Value::Bool(false),
-            ("xmlEncoding" | "xmlVersion", Access::Get) => Value::Null,
+            ("prerendering" | "wasDiscarded", Access::Get) => Value::Bool(false),
+            ("xmlStandalone", Access::Get) => Value::Bool(
+                self.xml_documents
+                    .get(&node)
+                    .is_some_and(|facts| facts.standalone == Some(true)),
+            ),
+            ("xmlEncoding", Access::Get) => self
+                .xml_documents
+                .get(&node)
+                .and_then(|facts| facts.encoding.as_deref())
+                .map_or(Value::Null, |encoding| Value::String(encoding.into())),
+            ("xmlVersion", Access::Get) => {
+                self.xml_documents.get(&node).map_or(Value::Null, |facts| {
+                    Value::String(facts.version.as_deref().unwrap_or("1.0").into())
+                })
+            }
             ("rootElement", Access::Get) => {
                 let root = self
                     .document
@@ -5022,14 +5098,16 @@ pub(super) fn input_type(attribute: Option<&str>) -> &'static str {
         .unwrap_or(&"text")
 }
 
-fn equal_nodes(document: &Document, left: NodeId, right: NodeId) -> bool {
+fn equal_nodes(view: super::xml::XmlView<'_>, left: NodeId, right: NodeId) -> bool {
+    let document = view.document;
     document.kind(left) == document.kind(right)
+        && view.nodes.get(&left) == view.nodes.get(&right)
         && document.children(left).len() == document.children(right).len()
         && document
             .children(left)
             .iter()
             .zip(document.children(right))
-            .all(|(&left, &right)| equal_nodes(document, left, right))
+            .all(|(&left, &right)| equal_nodes(view, left, right))
 }
 
 // compareDocumentPosition's bit mask

@@ -5,10 +5,6 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, ObjectWeak, new_object}
 use super::realm::{Builder, Native};
 use super::*;
 
-const XLINK: &str = "http://www.w3.org/1999/xlink";
-const XML: &str = "http://www.w3.org/XML/1998/namespace";
-const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
-
 pub(super) struct AttrRecord {
     name: String,
     namespace: Option<String>,
@@ -148,18 +144,8 @@ impl ScriptRuntime {
     }
 
     // the namespace the parser gives foreign attributes, which elements store by name alone
-    fn attribute_namespace(&self, node: NodeId, name: &str) -> Option<&'static str> {
-        let document = self.document.borrow();
-        if document.element(node)?.namespace == crate::dom::Namespace::Html {
-            return None;
-        }
-        match name.split_once(':') {
-            Some(("xlink", _)) => Some(XLINK),
-            Some(("xml", _)) => Some(XML),
-            Some(("xmlns", _)) => Some(XMLNS),
-            None if name == "xmlns" => Some(XMLNS),
-            _ => None,
-        }
+    fn attribute_namespace(&self, node: NodeId, name: &str) -> Option<String> {
+        self.with_xml(|view| view.attribute_namespace(node, name).map(str::to_string))
     }
 
     pub(super) fn attribute_object(&self, node: NodeId, name: &str) -> Value {
@@ -176,7 +162,7 @@ impl ScriptRuntime {
         };
         let object = self.new_attr(AttrRecord {
             name: name.to_string(),
-            namespace: self.attribute_namespace(node, name).map(str::to_string),
+            namespace: self.attribute_namespace(node, name),
             owner: RefCell::new(Some(self.node_handle(node))),
             value: RefCell::new(value),
         });
@@ -290,7 +276,9 @@ impl ScriptRuntime {
         Ok(self.attribute_names(node).into_iter().find(|name| {
             let tail = name.rsplit_once(':').map(|(_, tail)| tail);
             match self.attribute_namespace(node, name) {
-                Some(known) => namespace.as_deref() == Some(known) && tail.unwrap_or(name) == local,
+                Some(known) => {
+                    namespace.as_deref() == Some(known.as_str()) && tail.unwrap_or(name) == local
+                }
                 None => *name == local || tail == Some(&local),
             }
         }))
@@ -322,30 +310,15 @@ impl ScriptRuntime {
             name.make_ascii_lowercase();
             None
         };
-        if !valid_element_local_name(&name) {
+        if with_namespace {
+            self.check_qualified_name(&failed, namespace.as_deref(), &name)?;
+        } else if !valid_element_local_name(&name) {
             return Err(self.throw_value(dom_exception(
                 "InvalidCharacterError",
                 &format!(
                     "{failed}: The localName provided ('{name}') contains an invalid character."
                 ),
             )));
-        }
-        if with_namespace {
-            let prefix = name.split_once(':').map(|(prefix, _)| prefix);
-            let is_xmlns = prefix.unwrap_or(&name) == "xmlns";
-            let given = namespace.as_deref();
-            if (prefix.is_some() && given.is_none())
-                || (prefix == Some("xml") && given != Some(XML))
-                || is_xmlns != (given == Some(XMLNS))
-            {
-                return Err(self.throw_value(dom_exception(
-                    "NamespaceError",
-                    &format!(
-                        "{failed}: The namespace URI provided ('{}') is not valid for the qualified name provided ('{name}').",
-                        given.unwrap_or_default()
-                    ),
-                )));
-            }
         }
         Ok(Value::Object(self.new_attr(AttrRecord {
             name,

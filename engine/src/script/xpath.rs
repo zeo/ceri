@@ -868,6 +868,7 @@ struct NotNodes;
 
 struct Evaluation<'a> {
     document: &'a Document,
+    xml: super::xml::XmlView<'a>,
     order: HashMap<NodeId, usize>,
     counted: usize,
 }
@@ -949,9 +950,10 @@ fn is_xml_space(character: char) -> bool {
 }
 
 impl<'a> Evaluation<'a> {
-    fn new(document: &'a Document) -> Self {
+    fn new(xml: super::xml::XmlView<'a>) -> Self {
         Evaluation {
-            document,
+            document: xml.document,
+            xml,
             order: HashMap::default(),
             counted: 0,
         }
@@ -1187,22 +1189,29 @@ impl<'a> Evaluation<'a> {
                 let kind = self.document.kind(node);
                 match test {
                     Test::Text => matches!(kind, Some(NodeKind::Text(_))),
-                    Test::Comment => matches!(kind, Some(NodeKind::Comment(_))),
-                    Test::ProcessingInstruction => false,
+                    Test::Comment => {
+                        matches!(kind, Some(NodeKind::Comment(_))) && !self.is_instruction(node)
+                    }
+                    Test::ProcessingInstruction => self.is_instruction(node),
                     Test::Node => true,
                     Test::AnyName(namespace) => {
                         axis != Axis::Attribute
-                            && matches!(kind, Some(NodeKind::Element(element))
-                                if namespace.as_ref().is_none_or(|uri| element.namespace.uri() == uri))
+                            && matches!(kind, Some(NodeKind::Element(_))
+                                if namespace.as_deref().is_none_or(|uri| self.xml.namespace(node) == Some(uri)))
                     }
                     Test::Name(namespace, name) => {
                         axis != Axis::Attribute
                             && matches!(kind, Some(NodeKind::Element(element)) if match namespace {
                                 // HTML elements match names without a prefix in any case;
                                 // other elements have a namespace such a name cannot match
+                                None if self.xml.nodes.contains_key(&node) => {
+                                    self.xml.namespace(node).is_none() && element.name == *name
+                                }
                                 None => element.namespace == Namespace::Html
                                     && element.name == name.to_ascii_lowercase(),
-                                Some(uri) => element.namespace.uri() == uri && element.name == *name,
+                                Some(uri) => {
+                                    self.xml.namespace(node) == Some(uri) && element.name == *name
+                                }
                             })
                     }
                 }
@@ -1572,6 +1581,13 @@ impl<'a> Evaluation<'a> {
         })
     }
 
+    fn is_instruction(&self, node: NodeId) -> bool {
+        matches!(
+            self.xml.nodes.get(&node),
+            Some(super::xml::XmlNode::Instruction(_))
+        )
+    }
+
     fn node_name(&self, node: XNode, function: &str) -> String {
         match node {
             XNode::Attribute(element, index) => match function {
@@ -1584,8 +1600,13 @@ impl<'a> Evaluation<'a> {
                     .unwrap_or_default(),
             },
             XNode::Node(node) => match self.document.element(node) {
-                Some(element) if function == "namespace-uri" => element.namespace.uri().to_string(),
-                Some(element) => element.name.clone(),
+                Some(_) if function == "namespace-uri" => {
+                    self.xml.namespace(node).unwrap_or_default().to_string()
+                }
+                Some(element) => match self.xml.prefix(node) {
+                    Some(prefix) if function == "name" => format!("{prefix}:{}", element.name),
+                    _ => element.name.clone(),
+                },
                 None => String::new(),
             },
         }
@@ -1705,7 +1726,11 @@ impl ScriptRuntime {
         };
         let evaluated = {
             let document = self.document.borrow();
-            let mut evaluation = Evaluation::new(&document);
+            let mut evaluation = Evaluation::new(super::xml::XmlView {
+                document: &document,
+                nodes: &self.xml_nodes,
+                documents: &self.xml_documents,
+            });
             let start = Context {
                 node: XNode::Node(context),
                 position: 1,
@@ -1739,7 +1764,11 @@ impl ScriptRuntime {
             Ok(Err(nodes)) => match kind {
                 1..=3 => {
                     let document = self.document.borrow();
-                    let evaluation = Evaluation::new(&document);
+                    let evaluation = Evaluation::new(super::xml::XmlView {
+                        document: &document,
+                        nodes: &self.xml_nodes,
+                        documents: &self.xml_documents,
+                    });
                     let set = XValue::Nodes(nodes);
                     match kind {
                         1 => ResultValue::Number(evaluation.to_number(&set)),
@@ -1981,6 +2010,16 @@ impl ScriptRuntime {
             _ => document.parent_element(node),
         };
         while let Some(element_id) = at {
+            let own = match self.xml_nodes.get(&element_id) {
+                Some(super::xml::XmlNode::Element {
+                    prefix,
+                    namespace: Some(uri),
+                }) if **uri == *namespace => prefix.as_deref(),
+                _ => None,
+            };
+            if let Some(prefix) = own {
+                return Value::String(prefix.into());
+            }
             let declared = document.element(element_id).and_then(|element| {
                 element.attrs.iter().find_map(|(name, value)| {
                     name.strip_prefix("xmlns:")
@@ -1997,43 +2036,21 @@ impl ScriptRuntime {
 
     // Node.lookupNamespaceURI: the namespace a prefix names where the node sits
     pub(super) fn lookup_namespace(&self, node: NodeId, prefix: Option<&str>) -> Value {
-        match prefix {
-            Some("xml") => return Value::String("http://www.w3.org/XML/1998/namespace".into()),
-            Some("xmlns") => return Value::String("http://www.w3.org/2000/xmlns/".into()),
-            _ => {}
-        }
-        let document = self.document.borrow();
-        let mut at = match document.kind(node) {
-            Some(NodeKind::Document) => document
-                .children(node)
-                .iter()
-                .copied()
-                .find(|&child| document.element(child).is_some()),
-            Some(NodeKind::Element(_)) => Some(node),
-            Some(NodeKind::Fragment) => None,
-            _ => document.parent(node),
-        };
-        while let Some(element_id) = at {
-            let Some(element) = document.element(element_id) else {
-                at = document.parent(element_id);
-                continue;
-            };
-            let declared = match prefix {
-                None => {
-                    return Value::String(element.namespace.uri().into());
-                }
-                Some(prefix) => element.attrs.get(&format!("xmlns:{prefix}")),
-            };
-            if let Some(uri) = declared {
-                return if uri.is_empty() {
-                    Value::Null
-                } else {
-                    Value::String(uri.as_str().into())
-                };
+        let start = {
+            let document = self.document.borrow();
+            match document.kind(node) {
+                Some(NodeKind::Document) => document
+                    .children(node)
+                    .iter()
+                    .copied()
+                    .find(|&child| document.element(child).is_some()),
+                Some(NodeKind::Fragment) => None,
+                _ => Some(node),
             }
-            at = document.parent(element_id);
-        }
-        Value::Null
+        };
+        start
+            .and_then(|start| self.with_xml(|view| view.lookup(start, prefix).map(JsStr::new)))
+            .map_or(Value::Null, Value::String)
     }
 }
 
