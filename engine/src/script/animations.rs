@@ -9,6 +9,7 @@ use crate::css::Timing;
 use crate::keyframes::{
     Composite, Direction, Effect, EffectClock, EffectTiming, Stop, Track, Underlying, track,
 };
+use crate::motion::Moving;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AnimMember {
@@ -37,6 +38,9 @@ pub(crate) enum AnimMember {
     Reverse,
     Persist,
     CommitStyles,
+    // of the animations css makes
+    TransitionProperty,
+    AnimationName,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +66,8 @@ enum Pending {
 
 pub(super) struct AnimInterfaces {
     prototype: ObjectHandle,
+    transition_prototype: ObjectHandle,
+    css_prototype: ObjectHandle,
     effect_prototype: ObjectHandle,
     timeline: ObjectHandle,
 }
@@ -83,6 +89,20 @@ struct AnimState {
     id: String,
     order: u64,
     replace: &'static str,
+    // the property of a css transition or the keyframes of a css animation
+    name: Option<String>,
+    // the transition or css animation in play it stands for
+    styled: Option<Styled>,
+}
+
+#[derive(Clone, Copy)]
+struct Styled {
+    id: u64,
+    transition: bool,
+    // the clock both last agreed on
+    clock: EffectClock,
+    // script changed the effect, which is drawn from here since
+    released: bool,
 }
 
 // one keyframe as script gave it
@@ -220,6 +240,14 @@ impl AnimState {
         self.hold.or_else(|| self.running(now))
     }
 
+    fn effect_clock(&self) -> EffectClock {
+        EffectClock {
+            start: self.start.unwrap_or(0.0),
+            rate: self.rate,
+            held: self.hold,
+        }
+    }
+
     fn take_next_rate(&mut self) {
         if let Some(rate) = self.next_rate.take() {
             self.rate = rate;
@@ -322,6 +350,20 @@ pub(super) fn create(
         animation.method(name, Native::Anim(member), length);
     }
 
+    let [transition, styled] = [
+        (
+            "CSSTransition",
+            "transitionProperty",
+            AnimMember::TransitionProperty,
+        ),
+        ("CSSAnimation", "animationName", AnimMember::AnimationName),
+    ]
+    .map(|(name, property, member)| {
+        let members = interface(name, &animation.target, Native::IllegalConstructor, 0);
+        members.accessor(property, Native::Anim(member), None);
+        members.target
+    });
+
     let effect = interface(
         "AnimationEffect",
         object_prototype,
@@ -373,6 +415,8 @@ pub(super) fn create(
         0,
     );
     AnimInterfaces {
+        transition_prototype: transition,
+        css_prototype: styled,
         prototype: animation.target,
         effect_prototype: keyframes.target,
         timeline: new_object(JsObject::with_prototype(
@@ -472,7 +516,9 @@ impl ScriptRuntime {
             .animations
             .states
             .values()
-            .filter(|state| state.replace != "removed")
+            .filter(|state| {
+                state.replace != "removed" && state.styled.is_none_or(|styled| styled.released)
+            })
             .filter_map(|state| {
                 let current = state.current(now)?;
                 let effect = self.animations.effect(state)?;
@@ -481,12 +527,7 @@ impl ScriptRuntime {
                 if state.hold.is_some() && effect.timing.moment(current, state.rate).is_none() {
                     return None;
                 }
-                let clock = EffectClock {
-                    start: state.start.unwrap_or(0.0),
-                    rate: state.rate,
-                    held: state.hold,
-                };
-                Some((state.order, node, effect.sampled(clock)))
+                Some((state.order, node, effect.sampled(state.effect_clock())))
             })
             .collect();
         live.sort_by_key(|(order, _, _)| *order);
@@ -814,7 +855,15 @@ impl ScriptRuntime {
     }
 
     fn new_animation(&mut self, effect: Option<(u32, ObjectHandle)>) -> (u32, ObjectHandle) {
-        let object = self.new_event_target(self.intrinsics.animations.prototype.clone());
+        self.new_animation_of(self.intrinsics.animations.prototype.clone(), effect)
+    }
+
+    fn new_animation_of(
+        &mut self,
+        prototype: ObjectHandle,
+        effect: Option<(u32, ObjectHandle)>,
+    ) -> (u32, ObjectHandle) {
+        let object = self.new_event_target(prototype);
         let id = self.next_event_target;
         let ready = Self::pending_promise();
         self.settle_promise(
@@ -838,6 +887,8 @@ impl ScriptRuntime {
                 id: String::new(),
                 order: self.animations.next_order,
                 replace: "active",
+                name: None,
+                styled: None,
             },
         );
         self.attach_effect(id, effect);
@@ -936,8 +987,292 @@ impl ScriptRuntime {
         Ok(Value::Object(object))
     }
 
-    // the animations on an element, on it and everything under it, or on the whole page,
-    // oldest first
+    fn motion(&self) -> Option<std::cell::RefMut<'_, LayoutInputs>> {
+        let inputs = self.layout_inputs.as_ref();
+        Some(inputs.filter(|_| !self.in_frame_view)?.borrow_mut())
+    }
+
+    // brings the objects script holds for transitions and css animations up to what styles
+    // have made of those since
+    pub(crate) fn follow_motion(&mut self) {
+        let _heap = heap::enter(self.heap_id);
+        let mut followed: Vec<(u64, u32, Styled)> = (self.animations.states.iter())
+            .filter_map(|(handle, state)| state.styled.map(|styled| (state.order, *handle, styled)))
+            .collect();
+        if followed.is_empty() {
+            return;
+        }
+        followed.sort_unstable_by_key(|(order, ..)| *order);
+        let moving: HashMap<u64, Moving> = self.motion().map_or_else(HashMap::default, |inputs| {
+            inputs.motion.moving().map(|one| (one.id, one)).collect()
+        });
+        for (_, handle, styled) in followed {
+            match moving.get(&styled.id) {
+                Some(moving) => self.follow(handle, styled, moving),
+                None => self.leave_motion(handle, styled),
+            }
+        }
+    }
+
+    // follows the one a caller is about to look at
+    fn follow_styled(&mut self, handle: u32) {
+        let state = self.animations.states.get(&handle);
+        if state.is_some_and(|state| state.styled.is_some()) {
+            self.refresh_stylesheet();
+            self.settle_motion_for_read();
+            self.follow_motion();
+        }
+    }
+
+    fn follow(&mut self, handle: u32, styled: Styled, moving: &Moving) {
+        if moving.idle {
+            return;
+        }
+        // its style paused or resumed it
+        if moving.clock != styled.clock {
+            let state = self.animation_mut(handle);
+            state.styled = Some(Styled {
+                clock: moving.clock,
+                ..styled
+            });
+            let now = self.timeline_time();
+            if moving.clock.held.is_some() {
+                self.animation_mut(handle).hold = moving.clock.held;
+                self.expect(handle, Pending::Pause);
+            } else {
+                self.take_clock(handle, moving.clock.local(now));
+                self.expect(handle, Pending::Play);
+            }
+            self.update_finished(handle, false, false);
+        }
+        let effect = self.animations.states[&handle].effect.as_ref();
+        if !moving.retimed
+            && let Some(effect) = effect.and_then(|(id, _)| self.animations.effects.get_mut(id))
+            && effect.timing != moving.timing
+        {
+            effect.timing = moving.timing;
+            self.update_finished(handle, false, false);
+            self.steer_motion(handle, false);
+        }
+    }
+
+    fn take_clock(&mut self, handle: u32, held: f64) {
+        let state = self.animation_mut(handle);
+        state.hold = Some(held);
+        state.start = None;
+    }
+
+    // its style no longer has it: a transition that ran to its end keeps its time
+    fn leave_motion(&mut self, handle: u32, styled: Styled) {
+        let now = self.timeline_time();
+        let state = self.play_state_of(handle, now);
+        self.animation_mut(handle).styled = None;
+        if state != "idle" && !(styled.transition && state == "finished") {
+            self.cancel_animation(handle);
+            self.schedule_animation_event(handle, "cancel", None);
+        }
+    }
+
+    fn play_state_of(&self, handle: u32, now: f64) -> &'static str {
+        self.animations
+            .play_state(&self.animations.states[&handle], now)
+    }
+
+    // has styles draw a transition or css animation by the clock script left it
+    fn steer_motion(&mut self, handle: u32, pinned: bool) {
+        let state = &self.animations.states[&handle];
+        let Some(styled) = state.styled else {
+            return;
+        };
+        let clock = state.effect_clock();
+        let current = state.current(self.timeline_time());
+        if let Some(mut inputs) = self.motion() {
+            match current {
+                Some(_) => inputs.motion.steer(styled.id, clock, pinned),
+                None => inputs.motion.stop(styled.id, self.clock),
+            }
+            inputs.show_motion();
+        }
+        self.animation_mut(handle).styled = Some(Styled { clock, ..styled });
+    }
+
+    // script draws a css animation whose effect it changed, with the timing it gave
+    fn release_motion(&mut self, handle: u32, retimed: bool) {
+        let state = &self.animations.states[&handle];
+        let Some(styled) = state.styled else {
+            return;
+        };
+        let effect = self.animations.effect(state);
+        if let Some(mut inputs) = self.motion() {
+            match effect.filter(|_| retimed) {
+                Some(effect) => inputs
+                    .motion
+                    .retime(styled.id, effect.timing, &effect.easing),
+                None => inputs.motion.release(styled.id),
+            }
+            inputs.show_motion();
+        }
+        // a transition's new timing is its own
+        let released = styled.released || !(styled.transition && retimed);
+        self.animation_mut(handle).styled = Some(Styled { released, ..styled });
+    }
+
+    // an object for a transition or css animation script has not seen yet
+    fn stand_for(&mut self, moving: Moving) -> u32 {
+        let transition = moving.between.is_some();
+        let (frames, easing) = match moving.between {
+            Some((from, to)) => {
+                let mut end = |value: String, time: f64| {
+                    let mut values = self.values_drawn(moving.node, |extras| {
+                        let drawn = extras.transitions.make_mut();
+                        for (_, one) in drawn.iter_mut().filter(|((node, property), _)| {
+                            *node == moving.node && property.name() == moving.name
+                        }) {
+                            one.easing = Timing::Linear;
+                            one.clock = EffectClock::held(time);
+                        }
+                    });
+                    values.remove(&moving.name).unwrap_or(value)
+                };
+                let start = moving.timing.delay;
+                let from = end(from, start);
+                let to = end(to, start + moving.timing.duration);
+                let name = if moving.name.starts_with("--") {
+                    moving.name.clone()
+                } else {
+                    super::geometry::camel_case(&moving.name)
+                };
+                let frame = |(offset, value)| Frame {
+                    offset: Some(offset),
+                    values: vec![(name.clone(), moving.name.clone(), value)],
+                    ..Frame::at(offset)
+                };
+                (vec![frame((0.0, from)), frame((1.0, to))], moving.easing)
+            }
+            None => (
+                self.styled_frames(moving.node, &moving.name, &moving.easing),
+                Timing::Linear,
+            ),
+        };
+        let effect = self.register_effect(EffectState {
+            target: Some(moving.node),
+            pseudo: None,
+            tracks: tracks_of(&frames),
+            frames,
+            timing: moving.timing,
+            auto_duration: false,
+            auto_fill: false,
+            easing_text: crate::css::timing_name(&easing),
+            easing,
+            composite: moving.composite,
+            animation: None,
+        });
+        let interfaces = &self.intrinsics.animations;
+        let prototype = if transition {
+            interfaces.transition_prototype.clone()
+        } else {
+            interfaces.css_prototype.clone()
+        };
+        // held here until it is known to be in play
+        let (handle, _object) = self.new_animation_of(prototype, Some(effect));
+        let now = self.timeline_time();
+        let clock = moving.clock;
+        let state = self.animation_mut(handle);
+        state.name = Some(moving.name);
+        state.styled = Some(Styled {
+            id: moving.id,
+            transition,
+            clock,
+            released: false,
+        });
+        state.rate = clock.rate;
+        state.hold = clock.held;
+        state.start = clock.held.is_none().then_some(clock.start);
+        // one that began just now has yet to be shown
+        if state.start == Some(now) {
+            self.take_clock(handle, 0.0);
+            self.expect(handle, Pending::Play);
+        }
+        self.update_finished(handle, false, false);
+        handle
+    }
+
+    // the keyframes of a css animation, with the element's own values where a property has
+    // none at an end
+    fn styled_frames(&mut self, node: NodeId, name: &str, easing: &Timing) -> Vec<Frame> {
+        let tracks = self
+            .motion()
+            .and_then(|inputs| inputs.stylesheet.keyframes_tracks(name))
+            .unwrap_or_default();
+        let missing = |offset: f64| {
+            let lacks = move |track: &&Track| track.stops.iter().all(|stop| stop.offset != offset);
+            tracks.iter().filter(lacks).map(|track| &track.property)
+        };
+        let own = if missing(0.0).chain(missing(1.0)).next().is_some() {
+            self.values_drawn(node, |_| {})
+        } else {
+            BTreeMap::new()
+        };
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut place = |offset: f64, easing: &Timing, composite, property: &str, value: &str| {
+            let at = frames.partition_point(|frame| frame.computed < offset);
+            if frames.get(at).is_none_or(|frame| frame.computed != offset) {
+                let frame = Frame {
+                    offset: Some(offset),
+                    easing: easing.clone(),
+                    easing_text: crate::css::timing_name(easing),
+                    composite,
+                    ..Frame::at(offset)
+                };
+                frames.insert(at, frame);
+            }
+            let script = if property.starts_with("--") {
+                property.to_string()
+            } else {
+                super::geometry::camel_case(property)
+            };
+            let value = (script, property.to_string(), value.to_string());
+            frames[at].values.push(value);
+        };
+        for track in tracks.iter() {
+            for stop in &track.stops {
+                let easing = stop.easing.as_ref().unwrap_or(easing);
+                let value = &stop.value;
+                place(stop.offset, easing, stop.composite, &track.property, value);
+            }
+        }
+        for offset in [0.0, 1.0] {
+            for property in missing(offset) {
+                if let Some(value) = own.get(property) {
+                    let composite = Some(Composite::Replace);
+                    place(offset, easing, composite, property, value);
+                }
+            }
+        }
+        frames
+    }
+
+    // an element's computed values without its css animations, and with its transitions as
+    // told
+    fn values_drawn(
+        &mut self,
+        node: NodeId,
+        redraw: impl FnOnce(&mut crate::css::StyleState),
+    ) -> BTreeMap<String, String> {
+        if let Some(mut inputs) = self.motion() {
+            let extras = &mut inputs.extras;
+            extras.animation_clocks.make_mut().insert(node, Vec::new());
+            redraw(extras);
+        }
+        let values = self.computed_values(node, None, true);
+        if let Some(mut inputs) = self.motion() {
+            inputs.show_motion();
+        }
+        values
+    }
+
+    // the animations on an element, on it and everything under it, or on the whole page:
+    // transitions, then css animations, both in tree order, then the rest, oldest first
     pub(super) fn animations_of(
         &mut self,
         node: Option<NodeId>,
@@ -947,33 +1282,72 @@ impl ScriptRuntime {
             Some(options @ Value::Object(_)) => self.get_property(&options, "subtree")?.truthy(),
             _ => false,
         };
-        let now = self.timeline_time();
-        let mut found: Vec<(u64, u32)> = {
+        self.refresh_stylesheet();
+        self.settle_motion_for_read();
+        self.follow_motion();
+        let moving: Vec<Moving> = self
+            .motion()
+            .map_or_else(Vec::new, |inputs| inputs.motion.moving().collect());
+        let places: HashMap<NodeId, usize> = if moving.is_empty() {
+            HashMap::default()
+        } else {
             let document = self.document.borrow();
-            let within = |effect: &EffectState| match (effect.target, node) {
-                (None, _) => false,
-                (Some(target), None) => document.is_connected(target),
-                (Some(target), Some(node)) if subtree => {
-                    std::iter::successors(Some(target), |at| document.parent(*at))
-                        .any(|at| at == node)
-                }
-                (Some(target), Some(node)) => target == node && effect.pseudo.is_none(),
+            let elements = document.connected_elements().enumerate();
+            elements.map(|(place, (id, _))| (id, place)).collect()
+        };
+        let within = |document: &Document, target: NodeId| match node {
+            None => document.is_connected(target),
+            Some(node) if subtree => {
+                std::iter::successors(Some(target), |at| document.parent(*at)).any(|at| at == node)
+            }
+            Some(node) => target == node,
+        };
+        let known: HashMap<u64, u32> = (self.animations.states.iter())
+            .filter_map(|(handle, state)| Some((state.styled?.id, *handle)))
+            .collect();
+        let mut ranks: HashMap<u32, _> = HashMap::default();
+        for (index, moving) in moving.into_iter().enumerate() {
+            if moving.idle || !within(&self.document.borrow(), moving.node) {
+                continue;
+            }
+            let place = places.get(&moving.node).copied().unwrap_or(usize::MAX);
+            let rank = match &moving.between {
+                Some(_) => (0, place, moving.name.clone(), index),
+                None => (1, place, String::new(), index),
+            };
+            let handle = match known.get(&moving.id) {
+                Some(handle) => *handle,
+                None => self.stand_for(moving),
+            };
+            ranks.insert(handle, rank);
+        }
+        let now = self.timeline_time();
+        let mut found: Vec<_> = {
+            let document = self.document.borrow();
+            let listed = |effect: &EffectState| {
+                effect
+                    .target
+                    .is_some_and(|target| within(&document, target))
+                    && (node.is_none() || subtree || effect.pseudo.is_none())
             };
             self.animations
                 .states
                 .iter()
                 .filter(|(_, state)| {
                     state.replace != "removed"
-                        && self.animations.effect(state).is_some_and(within)
+                        && self.animations.effect(state).is_some_and(listed)
                         && self.animations.is_relevant(state, now)
                 })
-                .map(|(id, state)| (state.order, *id))
+                .map(|(id, state)| {
+                    let rank = ranks.remove(id).unwrap_or((2, 0, String::new(), 0));
+                    (rank, state.order, *id)
+                })
                 .collect()
         };
         found.sort_unstable();
         let objects = found
             .into_iter()
-            .filter_map(|(_, id)| self.animation_object(id))
+            .filter_map(|(.., id)| self.animation_object(id))
             .map(Value::Object)
             .collect();
         Ok(Self::new_array(objects))
@@ -1198,6 +1572,7 @@ impl ScriptRuntime {
         {
             self.carry_out(handle);
             self.update_finished(handle, false, false);
+            self.steer_motion(handle, false);
         }
     }
 
@@ -1328,6 +1703,7 @@ impl ScriptRuntime {
         let Some(handle) = handle else {
             return Err(self.type_error("Illegal invocation"));
         };
+        self.follow_styled(handle);
         let first = arguments.into_iter().next().unwrap_or(Value::Undefined);
         let now = self.timeline_time();
         let time = |time: Option<f64>| time.map_or(Value::Null, Value::Number);
@@ -1363,6 +1739,12 @@ impl ScriptRuntime {
                     .as_ref()
                     .map_or(Value::Null, |(_, effect)| Value::Object(effect.clone())));
             }
+            AnimMember::TransitionProperty | AnimMember::AnimationName => {
+                return match &state.name {
+                    Some(name) => Ok(Value::String(name.clone().into())),
+                    None => Err(self.type_error("Illegal invocation")),
+                };
+            }
             AnimMember::SetId => {
                 self.animation_mut(handle).id = self.coerce_string(first)?;
             }
@@ -1374,6 +1756,7 @@ impl ScriptRuntime {
                     ));
                 }
                 self.attach_effect(handle, effect);
+                self.release_motion(handle, false);
                 self.update_finished(handle, false, false);
             }
             AnimMember::SetCurrentTime => {
@@ -1526,6 +1909,15 @@ impl ScriptRuntime {
                 }
             }
         }
+        let pinned = matches!(
+            member,
+            AnimMember::Play
+                | AnimMember::Pause
+                | AnimMember::Reverse
+                | AnimMember::Finish
+                | AnimMember::SetStartTime
+        );
+        self.steer_motion(handle, pinned);
         Ok(Value::Undefined)
     }
 
@@ -1570,6 +1962,9 @@ impl ScriptRuntime {
             return Err(self.type_error("Illegal invocation"));
         };
         let first = arguments.into_iter().next().unwrap_or(Value::Undefined);
+        if let Some(animation) = self.animations.effects[&handle].animation {
+            self.follow_styled(animation);
+        }
         let effect = &self.animations.effects[&handle];
         let text = |text: &str| Value::String(text.into());
         Ok(match member {
@@ -1594,12 +1989,10 @@ impl ScriptRuntime {
                             ("easing".to_string(), text(&frame.easing_text)),
                             ("composite".to_string(), text(composite)),
                         ];
-                        let values = &frame.values;
-                        entries.extend(
-                            values
-                                .iter()
-                                .map(|(name, _, value)| (name.clone(), text(value))),
-                        );
+                        entries.extend(frame.values.iter().map(|(name, property, value)| {
+                            let value = crate::css::specified_text(property, value);
+                            (name.clone(), text(&value))
+                        }));
                         entries.push(("computedOffset".to_string(), Value::Number(frame.computed)));
                         plain_object(entries)
                     })
@@ -1612,6 +2005,9 @@ impl ScriptRuntime {
                 if let Some(effect) = self.animations.effects.get_mut(&handle) {
                     effect.tracks = tracks_of(&frames);
                     effect.frames = frames;
+                    if let Some(animation) = effect.animation {
+                        self.release_motion(animation, false);
+                    }
                 }
                 Value::Undefined
             }
@@ -1657,7 +2053,9 @@ impl ScriptRuntime {
                 let animation = updated.animation;
                 self.animations.effects.insert(handle, updated);
                 if let Some(animation) = animation {
+                    self.release_motion(animation, true);
                     self.update_finished(animation, false, false);
+                    self.steer_motion(animation, false);
                 }
                 Value::Undefined
             }

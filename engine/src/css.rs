@@ -4645,6 +4645,10 @@ pub(crate) enum AlignItems {
     Baseline,
 }
 
+// an element's css animations by name in the order it lists them, none for one that styles do
+// not draw
+pub(crate) type RunClocks = Vec<(String, Option<EffectClock>)>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TransitionState {
     pub(crate) from: String,
@@ -4893,7 +4897,7 @@ impl_empty_shared!(
     BTreeMap<NodeId, crate::image::Natural>,
     BTreeMap<NodeId, u64>,
     BTreeMap<NodeId, Vec<Effect>>,
-    BTreeMap<NodeId, Vec<(String, EffectClock)>>,
+    BTreeMap<NodeId, RunClocks>,
     BTreeMap<NodeId, crate::media::ContainerSize>,
     Vec<NodeId>,
     BTreeMap<NodeId, BTreeSet<&'static str>>,
@@ -4959,7 +4963,7 @@ pub(crate) struct StyleState {
     pub(crate) marker_images:
         Shared<BTreeMap<crate::image::ImageSource, Option<crate::image::Natural>>>,
     // when each element's current animation began, on the page clock
-    pub(crate) animation_clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
+    pub(crate) animation_clocks: Shared<BTreeMap<NodeId, RunClocks>>,
     // the animations script made with Element.animate, oldest first, on each element
     pub(crate) script_animations: Shared<BTreeMap<NodeId, Vec<Effect>>>,
     // query containers and their content sizes from the last layout
@@ -9993,6 +9997,14 @@ fn timing_text(written: &str, timing: Timing) -> String {
     }
 }
 
+// the text of a timing function whose declaration is not at hand
+pub(crate) fn timing_name(timing: &Timing) -> String {
+    let keyword = ["ease", "ease-in", "ease-out", "ease-in-out"]
+        .into_iter()
+        .find(|keyword| parse_timing(keyword).as_ref() == Some(timing));
+    timing_text(keyword.unwrap_or_default(), timing.clone())
+}
+
 pub(crate) fn parse_timing(value: &str) -> Option<Timing> {
     let lowered = value.trim().to_ascii_lowercase();
     let arguments = |name: &str| {
@@ -11605,13 +11617,18 @@ impl Stylesheet {
         self.keyframes.iter().rfind(|frames| frames.name == name)
     }
 
+    // the values a @keyframes rule gives each property
+    pub(crate) fn keyframes_tracks(&self, name: &str) -> Option<Rc<Vec<Track>>> {
+        Some(self.keyframes_named(name)?.tracks.clone())
+    }
+
     // an element's css animations as effects to sample: each on the clock it runs by, on its
     // scroll timeline, or counting from `start` where nothing keeps clocks for it. One without
     // a box has no clock to run by
     fn css_effects(
         &self,
         animations: &[Animation],
-        clocks: Option<&Vec<(String, EffectClock)>>,
+        clocks: Option<&RunClocks>,
         timeline: Option<f32>,
         start: f64,
         now: u64,
@@ -11627,18 +11644,22 @@ impl Stylesheet {
                     .iter()
                     .filter(|other| named(&other.name))
                     .count();
-                let mut clock = match clocks {
-                    Some(clocks) if clocks.is_empty() => return None,
-                    clocks => clocks
-                        .into_iter()
-                        .flatten()
-                        .filter(|(name, _)| named(name))
-                        .nth(earlier)
-                        .map_or_else(|| EffectClock::from(start), |(_, clock)| *clock),
+                let kept = clocks
+                    .into_iter()
+                    .flatten()
+                    .filter(|(name, _)| named(name))
+                    .nth(earlier);
+                let clock = match kept {
+                    Some((_, clock)) => (*clock)?,
+                    None if clocks.is_some_and(Vec::is_empty) => return None,
+                    None => {
+                        let mut clock = EffectClock::from(start);
+                        if animation.paused {
+                            clock.pause(now as f64);
+                        }
+                        clock
+                    }
                 };
-                if animation.paused && clock.held.is_none() {
-                    clock.pause(now as f64);
-                }
                 let mut effect = Effect {
                     tracks: frames.tracks(mode, rtl),
                     timing: animation.timing,
@@ -27346,7 +27367,7 @@ pub(crate) fn descriptor_declarations(text: &str) -> Vec<Declaration> {
 // a value as cssom gives it back: one space between words and after a comma, none inside
 // brackets, and a zero before a bare decimal point; strings, url() bodies and custom
 // properties stay as written
-fn specified_text(property: &str, value: &str) -> String {
+pub(crate) fn specified_text(property: &str, value: &str) -> String {
     if property.starts_with("--") {
         return value.to_string();
     }
@@ -37889,7 +37910,7 @@ mod tests {
 
     // an element alone in its document at a time, running an animation since the page began
     fn animating(element: &Element, name: &str, clock: u64) -> StyleState {
-        let runs = vec![(name.to_string(), EffectClock::from(0.0))];
+        let runs = vec![(name.to_string(), Some(EffectClock::from(0.0)))];
         StyleState {
             clock,
             animation_clocks: Shared::new([(placed(element, &[]).1, runs)].into_iter().collect()),

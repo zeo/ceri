@@ -19,7 +19,6 @@ use crate::font::{FontStack, FontStyle};
 use crate::grid::{Breadth, GridLine, GridPlacement, TrackList, TrackSize, Tracks};
 use crate::hashing::HashMap;
 use crate::image::{Image, Natural};
-use crate::keyframes::EffectClock;
 use crate::linebreak::{
     WordBreak, break_opportunities, grapheme_boundaries, hyphenation_points, strip_soft_hyphens,
 };
@@ -10102,7 +10101,7 @@ struct KeptAnswers {
     under: Option<(KeptUnder, Rc<crate::font::FontSet>)>,
     hovered: Option<NodeId>,
     transitions: Shared<BTreeMap<(NodeId, AnimatableProperty), TransitionState>>,
-    animation_clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
+    animation_clocks: Shared<BTreeMap<NodeId, crate::css::RunClocks>>,
     passes: u64,
     // the number of the pass in progress and the document's change stamp at its start
     pass: Option<(u64, u64)>,
@@ -38720,7 +38719,7 @@ mod tests {
                 badge,
                 vec![(
                     "pulse".to_string(),
-                    crate::keyframes::EffectClock::from(0.0),
+                    Some(crate::keyframes::EffectClock::from(0.0)),
                 )],
             )]
             .into_iter()

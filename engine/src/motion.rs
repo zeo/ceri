@@ -3,12 +3,12 @@
 // they call for wait for the next frame
 
 use crate::css::{
-    AnimatableProperty, Animation, CascadeIdentity, SelectorReach, Shared, StyleContext,
-    StyleState, Stylesheet, Transition, TransitionState,
+    AnimatableProperty, Animation, CascadeIdentity, RunClocks, SelectorReach, Shared, StyleContext,
+    StyleState, Stylesheet, Timing, Transition, TransitionState,
 };
 use crate::dom::{Document, NodeId};
 use crate::hashing::{HashMap, HashSet};
-use crate::keyframes::{EffectClock, Phase};
+use crate::keyframes::{Composite, EffectClock, EffectTiming, Phase};
 use crate::navigation::SheetIdentity;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -18,12 +18,16 @@ type Moved = (NodeId, AnimatableProperty);
 #[derive(Default)]
 pub(crate) struct Motion {
     transitions: Shared<BTreeMap<Moved, TransitionState>>,
-    // where the last look found each transition
-    phases: BTreeMap<Moved, Phase>,
+    // the number of each transition and where the last look found it
+    phases: BTreeMap<Moved, (u64, Phase)>,
     // each element's css animations in the order it lists them, so they play from when they
     // were applied
     animations: BTreeMap<NodeId, Vec<AnimationRun>>,
-    clocks: Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>>,
+    clocks: Shared<BTreeMap<NodeId, RunClocks>>,
+    // how many transitions and animations have begun, which numbers them
+    begun: u64,
+    // script moved, stopped or changed one since the last frame
+    steered: bool,
     // what the last look read: the document identity, its rules version, the sum of its
     // selector and inline style versions, the sheet and the state without the clock
     read: Option<(u64, u64, u64, SheetIdentity, StyleState)>,
@@ -46,11 +50,37 @@ struct MotionNode {
 }
 
 struct AnimationRun {
+    id: u64,
     animation: Animation,
     clock: EffectClock,
+    // script played or paused it, so its style no longer does
+    pinned: bool,
+    // script set its timing
+    retimed: bool,
+    // script changed its effect and draws it
+    released: bool,
+    // script cancelled it
+    idle: bool,
     // where the last look found it, none before the first
     phase: Option<Phase>,
     iteration: f64,
+}
+
+// a transition or css animation in play, as script sees it
+pub(crate) struct Moving {
+    pub(crate) id: u64,
+    pub(crate) node: NodeId,
+    // the property that transitions or the name of the keyframes
+    pub(crate) name: String,
+    pub(crate) clock: EffectClock,
+    pub(crate) timing: EffectTiming,
+    // of the whole transition, or between an animation's keyframes
+    pub(crate) easing: Timing,
+    pub(crate) composite: Composite,
+    // the values a transition goes between
+    pub(crate) between: Option<(String, String)>,
+    pub(crate) retimed: bool,
+    pub(crate) idle: bool,
 }
 
 pub(crate) struct MotionEvent {
@@ -73,14 +103,19 @@ impl MotionEvent {
 }
 
 impl AnimationRun {
-    fn new(animation: Animation, now: f64) -> Self {
+    fn new(id: u64, animation: Animation, now: f64) -> Self {
         let mut clock = EffectClock::from(now);
         if animation.paused {
             clock.pause(now);
         }
         Self {
+            id,
             animation,
             clock,
+            pinned: false,
+            retimed: false,
+            released: false,
+            idle: false,
             phase: None,
             iteration: 0.0,
         }
@@ -89,23 +124,33 @@ impl AnimationRun {
     // the same entry of the element's list as it is declared now
     fn update(&mut self, animation: Animation, now: f64) {
         match (self.animation.paused, animation.paused) {
-            (false, true) => self.clock.pause(now),
-            (true, false) => self.clock.resume(now),
+            (false, true) if !self.pinned => self.clock.pause(now),
+            (true, false) if !self.pinned => self.clock.resume(now),
             _ => {}
         }
+        let timing = self.animation.timing;
         self.animation = animation;
+        if self.retimed {
+            self.animation.timing = timing;
+        }
+    }
+
+    // the clock styles draw it by
+    fn drawn(&self) -> Option<EffectClock> {
+        (!self.idle && !self.released).then_some(self.clock)
     }
 
     fn in_effect(&self, clock: u64) -> bool {
         let local = self.clock.local(clock as f64);
-        self.animation
-            .timing
-            .moment(local, self.clock.rate)
-            .is_some()
+        let timing = &self.animation.timing;
+        !self.idle && timing.moment(local, self.clock.rate).is_some()
     }
 
     // the starts, iterations and ends it has passed by the clock time
     fn advance(&mut self, node: NodeId, clock: u64, events: &mut Vec<MotionEvent>) {
+        if self.idle {
+            return;
+        }
         let timing = &self.animation.timing;
         let local = self.clock.local(clock as f64);
         let phase = timing.phase(local, self.clock.rate);
@@ -142,7 +187,7 @@ impl AnimationRun {
     }
 
     fn cancel(&self, node: NodeId, clock: u64, events: &mut Vec<MotionEvent>) {
-        if self.phase != Some(Phase::After) {
+        if matches!(self.phase, Some(Phase::Before | Phase::Active)) {
             let elapsed = self.clock.local(clock as f64) - self.animation.timing.delay;
             events.push(MotionEvent::new(
                 node,
@@ -161,6 +206,7 @@ fn update_runs(
     animations: Vec<Animation>,
     node: NodeId,
     clock: u64,
+    begun: &mut u64,
     events: &mut Vec<MotionEvent>,
 ) {
     let mut earlier = std::mem::take(runs);
@@ -174,15 +220,15 @@ fn update_runs(
                 run.update(animation, clock as f64);
                 run
             }
-            None => AnimationRun::new(animation, clock as f64),
+            None => {
+                *begun += 1;
+                AnimationRun::new(*begun, animation, clock as f64)
+            }
         });
     }
     runs.reverse();
     for run in &earlier {
         run.cancel(node, clock, events);
-    }
-    for run in runs {
-        run.advance(node, clock, events);
     }
 }
 
@@ -191,12 +237,120 @@ impl Motion {
         &self.transitions
     }
 
-    pub(crate) fn clocks(&self) -> &Shared<BTreeMap<NodeId, Vec<(String, EffectClock)>>> {
+    pub(crate) fn clocks(&self) -> &Shared<BTreeMap<NodeId, RunClocks>> {
         &self.clocks
+    }
+
+    pub(crate) fn take_steered(&mut self) -> bool {
+        std::mem::take(&mut self.steered)
     }
 
     pub(crate) fn take_events(&mut self) -> Vec<MotionEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    // everything in play, an element's transitions and then its animations as it lists them
+    pub(crate) fn moving(&self) -> impl Iterator<Item = Moving> {
+        let transitions = self.transitions.iter().map(|(key, active)| Moving {
+            id: self.phases.get(key).map_or(0, |(id, _)| *id),
+            node: key.0,
+            name: key.1.name().to_string(),
+            clock: active.clock,
+            timing: EffectTiming {
+                fill_backwards: true,
+                ..active.timing
+            },
+            easing: active.easing.clone(),
+            composite: Composite::Replace,
+            between: Some((active.from.clone(), active.to.clone())),
+            retimed: false,
+            idle: false,
+        });
+        let runs = (self.animations.iter()).flat_map(|(node, runs)| {
+            runs.iter().map(|run| Moving {
+                id: run.id,
+                node: *node,
+                name: run.animation.name.clone(),
+                clock: run.clock,
+                timing: run.animation.timing,
+                easing: run.animation.easing.clone(),
+                composite: run.animation.composite,
+                between: None,
+                retimed: run.retimed,
+                idle: run.idle,
+            })
+        });
+        transitions.chain(runs)
+    }
+
+    fn run(&mut self, id: u64) -> Option<(NodeId, &mut AnimationRun)> {
+        self.animations
+            .iter_mut()
+            .flat_map(|(node, runs)| runs.iter_mut().map(|run| (*node, run)))
+            .find(|(_, run)| run.id == id)
+    }
+
+    fn transition(&self, id: u64) -> Option<Moved> {
+        let mut phases = self.phases.iter();
+        phases.find(|(_, (own, _))| *own == id).map(|(key, _)| *key)
+    }
+
+    // script moved the clock, and with pinned it plays or pauses from now on
+    pub(crate) fn steer(&mut self, id: u64, clock: EffectClock, pinned: bool) {
+        self.steered = true;
+        if let Some(key) = self.transition(id) {
+            if self.transitions[&key].clock != clock
+                && let Some(active) = self.transitions.make_mut().get_mut(&key)
+            {
+                active.clock = clock;
+            }
+        } else if let Some((_, run)) = self.run(id) {
+            run.clock = clock;
+            run.pinned |= pinned;
+            run.idle = false;
+        }
+        self.share_clocks();
+    }
+
+    // script cancelled it
+    pub(crate) fn stop(&mut self, id: u64, clock: u64) {
+        self.steered = true;
+        if let Some(key) = self.transition(id) {
+            self.cancel_transition(key, clock);
+            return;
+        }
+        let mut events = Vec::new();
+        if let Some((node, run)) = self.run(id) {
+            run.cancel(node, clock, &mut events);
+            run.idle = true;
+            run.phase = None;
+            run.iteration = 0.0;
+        }
+        self.events.append(&mut events);
+        self.share_clocks();
+    }
+
+    // script changed the timing of its effect
+    pub(crate) fn retime(&mut self, id: u64, timing: EffectTiming, easing: &Timing) {
+        if let Some(key) = self.transition(id) {
+            if let Some(active) = self.transitions.make_mut().get_mut(&key) {
+                active.timing = timing;
+                active.easing = easing.clone();
+            }
+        } else if let Some((_, run)) = self.run(id) {
+            run.animation.timing = timing;
+            run.retimed = true;
+        }
+        self.release(id);
+    }
+
+    // script draws an animation from now on
+    pub(crate) fn release(&mut self, id: u64) {
+        self.steered = true;
+        if let Some((_, run)) = self.run(id) {
+            run.released = true;
+        }
+        self.share_clocks();
     }
 
     // goes on over a new copy of the same document, whose nodes have other ids
@@ -243,7 +397,10 @@ impl Motion {
     ) -> bool {
         if state.reduced_motion {
             let moving = !self.transitions.is_empty() || !self.animations.is_empty();
-            *self = Self::default();
+            *self = Self {
+                begun: self.begun,
+                ..Self::default()
+            };
             return moving;
         }
         let clock = state.clock;
@@ -449,6 +606,7 @@ impl Motion {
                 animations,
                 node,
                 clock,
+                &mut self.begun,
                 &mut self.events,
             );
         }
@@ -560,7 +718,8 @@ impl Motion {
             self.events
                 .push(MotionEvent::new(node, "transitionstart", name, first));
         }
-        self.phases.insert(key, phase);
+        self.begun += 1;
+        self.phases.insert(key, (self.begun, phase));
         self.transitions.make_mut().insert(key, begun);
         pass.changed = true;
     }
@@ -597,7 +756,7 @@ impl Motion {
         if self.transitions.is_empty() {
             self.transitions = Shared::default();
         }
-        if self.phases.remove(&key) != Some(Phase::After) {
+        if !matches!(self.phases.remove(&key), Some((_, Phase::After))) {
             let elapsed = active.clock.local(clock as f64) - active.timing.delay;
             self.events.push(MotionEvent::new(
                 key.0,
@@ -611,6 +770,10 @@ impl Motion {
     // the starts, turns and ends the clock has passed; a finished transition goes, so the page
     // stops asking for frames
     fn advance(&mut self, clock: u64) -> bool {
+        // where script moves something to and away from between two frames never happened
+        if self.steered {
+            return false;
+        }
         for (node, runs) in &mut self.animations {
             for run in runs {
                 run.advance(*node, clock, &mut self.events);
@@ -624,7 +787,8 @@ impl Motion {
         running.sort_by_key(|((node, property), _)| (*node, property.name()));
         for (key, active) in running {
             let phase = active.phase(clock);
-            let last = self.phases.insert(*key, phase).unwrap_or(Phase::Before);
+            let looked = self.phases.entry(*key).or_insert((0, Phase::Before));
+            let last = std::mem::replace(&mut looked.1, phase);
             let mut event = |kind, elapsed| {
                 self.events
                     .push(MotionEvent::new(key.0, kind, key.1.name(), elapsed));
@@ -634,6 +798,9 @@ impl Motion {
             }
             if phase == Phase::After {
                 event("transitionend", active.timing.duration);
+                over.push(*key);
+            } else if active.clock.rate < 0.0 && active.clock.local(clock as f64) <= 0.0 {
+                event("transitionend", 0.0);
                 over.push(*key);
             }
         }
@@ -659,8 +826,8 @@ impl Motion {
                 self.clocks.get(node).is_some_and(|clocks| {
                     clocks
                         .iter()
-                        .map(|(name, clock)| (name, clock))
-                        .eq(runs.iter().map(|run| (&run.animation.name, &run.clock)))
+                        .map(|(name, clock)| (name, *clock))
+                        .eq(runs.iter().map(|run| (&run.animation.name, run.drawn())))
                 })
             });
         if !same {
@@ -670,7 +837,7 @@ impl Motion {
                     .map(|(node, runs)| {
                         let clocks = runs
                             .iter()
-                            .map(|run| (run.animation.name.clone(), run.clock))
+                            .map(|run| (run.animation.name.clone(), run.drawn()))
                             .collect();
                         (*node, clocks)
                     })

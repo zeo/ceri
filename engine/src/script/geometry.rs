@@ -34,6 +34,12 @@ pub(crate) struct LayoutInputs {
 }
 
 impl LayoutInputs {
+    // has styles draw what is in motion as it now stands
+    pub(crate) fn show_motion(&mut self) {
+        self.extras.transitions = self.motion.transitions().clone();
+        self.extras.animation_clocks = self.motion.clocks().clone();
+    }
+
     // a frame starts with no sheet of its own and the page's fonts
     pub(crate) fn for_frame(page: &Self) -> Self {
         let fonts = page
@@ -1730,7 +1736,7 @@ pub(super) fn color_text(color: crate::Color) -> String {
     }
 }
 
-fn camel_case(property: &str) -> String {
+pub(super) fn camel_case(property: &str) -> String {
     let mut result = String::new();
     let mut upper = false;
     for character in property.chars() {
@@ -1837,8 +1843,7 @@ impl ScriptRuntime {
         let changed = inputs
             .motion
             .settle(&self.document.borrow(), &inputs.stylesheet, state);
-        inputs.extras.transitions = inputs.motion.transitions().clone();
-        inputs.extras.animation_clocks = inputs.motion.clocks().clone();
+        inputs.show_motion();
         changed
     }
 
@@ -3473,6 +3478,15 @@ impl ScriptRuntime {
                 match declared(property).map(|value| value.trim().to_ascii_lowercase()) {
                     Some(value) if value.ends_with('%') || value == "auto" => {
                         values.insert(property.to_string(), value);
+                    }
+                    // the box laid out last can be another size, as while a transition runs
+                    Some(value) => {
+                        if let Some(length) = crate::css::parse_length(&value)
+                            .filter(|length| !length.has_percent())
+                            .and_then(|length| length.resolve(0.0, font_size))
+                        {
+                            values.insert(property.to_string(), px(length));
+                        }
                     }
                     None if matches!(
                         property,

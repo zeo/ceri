@@ -3318,7 +3318,12 @@ impl Browser {
             extras.hovered_part = self.hovered_part();
             extras.container_sizes = self.container_sizes.borrow().clone();
         }
-        let mut changed = page.runtime.settle_motion(viewport);
+        let Some(page) = self.page.as_mut() else {
+            return Ok(false);
+        };
+        let mut changed = page.layout_inputs.borrow_mut().motion.take_steered();
+        changed |= page.runtime.settle_motion(viewport);
+        page.runtime.follow_motion();
         let mut events = page.layout_inputs.borrow_mut().motion.take_events();
         let framed = page.document.borrow().has_iframes;
         if let Some(page) = self.page.as_mut().filter(|_| framed) {
@@ -18905,6 +18910,81 @@ b</code></pre>
             .expect("the page loads");
         browser.evaluate_script(source).expect("the script runs");
         logs(&browser)
+    }
+
+    #[test]
+    fn script_reads_and_steers_transitions_and_css_animations() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+            #t { color: black; left: 0; position: absolute }
+            #t.on { color: rgb(10,20,30); left: 100px; transition: left 1000s linear, color 1000s }
+            @keyframes fade { from { opacity: .5 } to { opacity: 1 } }
+            @keyframes grow { to { width: 200px } }
+            #a { width: 10px; animation: fade 1000s linear both, grow 1000s linear infinite }
+            </style><div id=a>a</div><div id=t>t</div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("the page loads");
+        let view = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+        let mut step = |script: &str| {
+            browser.evaluate_script(script).expect("the script runs");
+            for _ in 0..2 {
+                browser.advance_time(16).expect("time passes");
+                browser.paint(view).expect("the page paints");
+                browser.sample_transitions(view).expect("a frame passes");
+            }
+        };
+        step(
+            "var style = (e, name) => getComputedStyle(e)[name];
+            var heard = [];
+            for (const type of ['transitionend', 'transitioncancel', 'animationstart', 'animationend', 'animationcancel'])
+                document.addEventListener(type, e => heard.push(type + ' ' + (e.propertyName || e.animationName)));
+            var say = (...all) => console.log(JSON.stringify(all));
+            style(t, 'left'); t.className = 'on';
+            say(document.getAnimations().map(x => x.constructor.name + ' ' + (x.transitionProperty || x.animationName)));
+            var [color, left] = t.getAnimations(), [fade, grow] = a.getAnimations();
+            say(t.getAnimations()[1] === left, left.pending, left.currentTime);
+            say(color.effect.getKeyframes().map(x => x.color), left.effect.getKeyframes().map(x => x.left));
+            say(fade.effect.getKeyframes().map(x => x.opacity), grow.effect.getKeyframes().map(x => x.width));",
+        );
+        step(
+            "left.pause(); left.currentTime = 250000; say(style(t, 'left'), left.playState);
+            fade.pause(); fade.currentTime = 500000; say(style(a, 'opacity'));
+            a.style.animationPlayState = 'running, paused'; say(fade.playState, grow.playState);
+            color.cancel(); say(style(t, 'color'), t.getAnimations().length);",
+        );
+        step(
+            "say(heard.splice(0));
+            left.finish(); say(left.playState, style(t, 'left'), t.getAnimations().length);
+            fade.finish(); fade.currentTime = 0; fade.play();
+            left.finished.then(x => say('finished', x === left));
+            grow.finished.catch(e => say(e.name));
+            a.style.animationName = 'fade'; say(grow.playState, a.getAnimations().length);",
+        );
+        step("say(heard.splice(0));");
+        assert_eq!(
+            logs(&browser),
+            [
+                r#"[["CSSTransition color","CSSTransition left","CSSAnimation fade","CSSAnimation grow"]]"#,
+                "[true,true,0]",
+                r#"[["rgb(0, 0, 0)","rgb(10, 20, 30)"],["0px","100px"]]"#,
+                r#"[["0.5","1"],["10px","200px"]]"#,
+                r#"["25px","paused"]"#,
+                r#"["0.75"]"#,
+                r#"["paused","paused"]"#,
+                r#"["rgb(10, 20, 30)",1]"#,
+                r#"[["animationstart fade","animationstart grow","transitioncancel color"]]"#,
+                r#"["finished","100px",0]"#,
+                r#"["idle",1]"#,
+                r#"["finished",true]"#,
+                r#"["AbortError"]"#,
+                r#"[["animationcancel grow","transitionend left"]]"#,
+            ]
+        );
     }
 
     #[test]
