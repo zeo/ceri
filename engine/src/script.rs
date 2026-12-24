@@ -131,6 +131,7 @@ mod referrer;
 mod reflect;
 mod regexp;
 mod rsa;
+mod scheduler;
 mod script_elements;
 mod segmenter;
 mod select;
@@ -1429,7 +1430,6 @@ enum Builtin {
     ResponseBlob(ResponseHandle),
     ResponseFormData(ResponseHandle),
     AbortControllerAbort(AbortControllerHandle),
-    AbortSignalAddEventListener(AbortSignalHandle),
     AbortSignalThrowIfAborted(AbortSignalHandle),
     CanvasGradientAddColorStop(canvas::GradientHandle),
     CanvasPatternSetTransform(canvas::PatternHandle),
@@ -1440,16 +1440,10 @@ enum Builtin {
     // one promised piece of a clipboard write arrives, or fails
     ClipboardWriteStep(Box<(clipboard::WriteHandle, usize)>),
     ClipboardWriteFailed(clipboard::WriteHandle),
-    AbortSignalRemoveEventListener(AbortSignalHandle),
     // the statics: a signal already aborted, one a timer aborts, one that follows others
     AbortSignalAbort,
     AbortSignalTimeout,
     AbortSignalAny,
-    AbortSignalHasInstance,
-    // aborts the second signal with the first one's reason
-    AbortSignalFollow(Box<(AbortSignalHandle, AbortSignalHandle)>),
-    // detaches a registered listener when its option guard signal aborts first
-    AbortSignalUnregister(Box<(AbortSignalHandle, Value)>),
     // aborts the signal with the reason it is called with
     AbortSignalAbortWith(AbortSignalHandle),
     WorkerGlobalImportScripts,
@@ -1804,6 +1798,8 @@ pub struct ScriptRuntime {
     event_targets: HashMap<u32, object::ObjectWeak>,
     // the live attribute maps and attributes script holds of each element
     attribute_objects: RefCell<HashMap<NodeId, Vec<object::ObjectWeak>>>,
+    // the signal each event target of a signal belongs to
+    signals: HashMap<u32, std::rc::Weak<RefCell<AbortSignalData>>>,
     next_event_target: u32,
     // event target objects with listeners stay alive for as long as the listeners do
     held_targets: HashMap<u32, ObjectHandle>,
@@ -1968,6 +1964,8 @@ pub struct ScriptRuntime {
     pointer_lock: pointer_lock::PointerLock,
     wake_locks: wake_lock::WakeLocks,
     media_session: media_session::MediaSession,
+    // what the running task, or the task that began the running reaction, was posted with
+    posting: Option<Rc<scheduler::Posting>>,
     microphones: microphone::MicrophoneState,
     gamepads: gamepad::PageGamepads,
     // document.fonts and the faces it holds
@@ -2594,8 +2592,15 @@ struct ErrorData {
 struct AbortSignalData {
     aborted: bool,
     reason: Option<Value>,
-    listeners: Vec<Value>,
-    onabort: Option<Value>,
+    // the engine's own steps on an abort, which run before the event
+    steps: Vec<Value>,
+    // the signals AbortSignal.any made from this one, and the signals one was made from
+    dependents: Vec<AbortSignalHandle>,
+    sources: Vec<std::rc::Weak<RefCell<AbortSignalData>>>,
+    // the event target script sees
+    object: ObjectHandle,
+    // only a TaskSignal has one
+    priority: Option<Box<scheduler::SignalPriority>>,
 }
 
 struct AbortControllerData {
@@ -2789,6 +2794,7 @@ struct Microtask {
     this: Value,
     arguments: Vec<Value>,
     kind: MicrotaskKind,
+    posting: Option<Rc<scheduler::Posting>>,
 }
 
 // where the async function a microtask was about to resume is written, for a message
@@ -2832,11 +2838,13 @@ struct PromiseReaction {
     fulfilled: Option<Value>,
     rejected: Option<Value>,
     next: PromiseHandle,
+    // of the task that asked, so a yield after an await still goes by it
+    posting: Option<Rc<scheduler::Posting>>,
 }
 
-#[derive(Clone, Copy)]
 enum TaskKind {
     Timeout,
+    Posted(Rc<scheduler::Posting>),
     Interval(u64),
     AnimationFrame,
     Idle,
@@ -3170,6 +3178,7 @@ impl ScriptRuntime {
             perf_observers: Vec::new(),
             event_targets: HashMap::default(),
             attribute_objects: RefCell::default(),
+            signals: HashMap::default(),
             next_event_target: 0,
             held_targets: HashMap::default(),
             observers: HashMap::default(),
@@ -3288,6 +3297,7 @@ impl ScriptRuntime {
             pointer_lock: pointer_lock::PointerLock::default(),
             wake_locks: wake_lock::WakeLocks::default(),
             media_session: media_session::MediaSession::default(),
+            posting: None,
             microphones: microphone::MicrophoneState::default(),
             gamepads: gamepad::PageGamepads::default(),
             font_set: RefCell::new(None),
@@ -6569,12 +6579,15 @@ impl ScriptRuntime {
                 continue;
             }
             let arguments = match task.kind {
-                TaskKind::Timeout | TaskKind::Interval(_) => task.arguments.clone(),
+                TaskKind::Timeout | TaskKind::Posted(_) | TaskKind::Interval(_) => {
+                    task.arguments.clone()
+                }
                 TaskKind::AnimationFrame => vec![Value::Number(self.clock as f64)],
                 TaskKind::Idle => vec![self.idle_deadline()],
                 TaskKind::Scroll | TaskKind::SmoothScroll => Vec::new(),
             };
             let callback = task.callback.clone();
+            let idle = matches!(task.kind, TaskKind::Idle);
             if let TaskKind::Interval(period) = task.kind {
                 let period = period.max(1);
                 let mut due = task.due.saturating_add(period);
@@ -6592,7 +6605,7 @@ impl ScriptRuntime {
             let _profile = crate::profile::scope("script: callback");
             let prev_gc = self.gc_safepoint_allowed;
             self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
-            self.in_idle_callback = matches!(task.kind, TaskKind::Idle);
+            self.in_idle_callback = idle;
             let outcome = self.call(callback, arguments);
             self.gc_safepoint_allowed = prev_gc;
             if let Err(error) = outcome {
@@ -7325,6 +7338,9 @@ impl ScriptRuntime {
             Value::AbortController(controller) => match property {
                 "signal" => Ok(Value::AbortSignal(controller.borrow().signal.clone())),
                 "abort" => Ok(Value::builtin(Builtin::AbortControllerAbort(controller))),
+                "setPriority" => Ok(Value::builtin(Builtin::native(navigator_apis::native(
+                    navigator_apis::NavFunction::SetPriority,
+                )))),
                 _ => Err(runtime_error(format!(
                     "AbortController has no property {property}"
                 ))),
@@ -7332,14 +7348,7 @@ impl ScriptRuntime {
             Value::AbortSignal(signal) => match property {
                 "aborted" => Ok(Value::Bool(signal.borrow().aborted)),
                 "reason" => Ok(signal.borrow().reason.clone().unwrap_or(Value::Undefined)),
-                "addEventListener" => {
-                    Ok(Value::builtin(Builtin::AbortSignalAddEventListener(signal)))
-                }
                 "throwIfAborted" => Ok(Value::builtin(Builtin::AbortSignalThrowIfAborted(signal))),
-                "removeEventListener" => Ok(Value::builtin(
-                    Builtin::AbortSignalRemoveEventListener(signal),
-                )),
-                "onabort" => Ok(signal.borrow().onabort.clone().unwrap_or(Value::Null)),
                 _ => Err(runtime_error(format!(
                     "AbortSignal has no property {property}"
                 ))),
@@ -7769,10 +7778,6 @@ impl ScriptRuntime {
             }
             Value::AnimatedClass(handle) if property == "baseVal" => {
                 self.set_element_attribute(&handle, "class", value_string)
-            }
-            Value::AbortSignal(signal) if property == "onabort" => {
-                signal.borrow_mut().onabort = is_callable(&value).then_some(value);
-                true
             }
             Value::Style(handle) => {
                 let text = if matches!(value, Value::Null) {
@@ -10186,6 +10191,7 @@ impl ScriptRuntime {
                 runtime_error(format!("Failed to construct 'Request': {}", error.message))
             }),
             "Response" => self.construct_response(arguments),
+            "TaskController" => self.construct_task_controller(&arguments),
             _ => Ok(self.construct_abort_controller()),
         }
     }
@@ -10655,32 +10661,91 @@ impl ScriptRuntime {
         ))))
     }
 
-    fn construct_abort_controller(&self) -> Value {
-        let signal = new_abort_signal();
+    fn new_abort_signal(&mut self) -> AbortSignalHandle {
+        self.new_signal(None)
+    }
+
+    fn new_signal(
+        &mut self,
+        priority: Option<Box<scheduler::SignalPriority>>,
+    ) -> AbortSignalHandle {
+        let interface = match priority {
+            Some(_) => "TaskSignal",
+            None => "AbortSignal",
+        };
+        let prototype = self.intrinsics.dom.prototype(interface);
+        let object = self.new_event_target(prototype);
+        let id = events::object_target(&object).expect("a signal is an event target");
+        let signal = Rc::new(RefCell::new(AbortSignalData {
+            aborted: false,
+            reason: None,
+            steps: Vec::new(),
+            dependents: Vec::new(),
+            sources: Vec::new(),
+            object,
+            priority,
+        }));
+        self.signals.insert(id, Rc::downgrade(&signal));
+        signal
+    }
+
+    fn construct_abort_controller(&mut self) -> Value {
+        let signal = self.new_abort_signal();
         Value::AbortController(Rc::new(RefCell::new(AbortControllerData { signal })))
     }
 
-    // the first abort wins: it sets the reason, drops what was registered with the signal and
-    // tells the handler and the listeners
+    // the first abort wins: the signal and those that depend on it are all aborted before
+    // any script hears of it
     fn abort_signal(
         &mut self,
         signal: AbortSignalHandle,
         reason: Value,
     ) -> Result<(), ScriptError> {
-        let listeners = {
+        if signal.borrow().aborted {
+            return Ok(());
+        }
+        let mut aborting = vec![signal.clone()];
+        let dependents = std::mem::take(&mut signal.borrow_mut().dependents);
+        aborting.extend(dependents.into_iter().filter(|it| !it.borrow().aborted));
+        for signal in &aborting {
             let mut signal = signal.borrow_mut();
-            if signal.aborted {
-                return Ok(());
-            }
             signal.aborted = true;
-            signal.reason = Some(reason);
-            let mut listeners: Vec<Value> = signal.onabort.clone().into_iter().collect();
-            listeners.append(&mut signal.listeners);
-            listeners
-        };
-        self.remove_event_listeners_for_signal(&signal);
-        let event = self.host_event("abort", HostEventFields::default());
-        self.deliver(&event, Value::AbortSignal(signal), listeners)
+            signal.reason = Some(reason.clone());
+        }
+        let roots = self.temp_roots.len();
+        self.temp_roots
+            .extend(aborting.iter().cloned().map(Value::AbortSignal));
+        let outcome = aborting
+            .iter()
+            .try_for_each(|signal| self.announce_abort(signal));
+        self.temp_roots.truncate(roots);
+        outcome
+    }
+
+    fn follow_signal(&self, source: &AbortSignalHandle, signal: &AbortSignalHandle) {
+        let mut data = source.borrow_mut();
+        if !data.dependents.iter().any(|it| Rc::ptr_eq(it, signal)) {
+            data.dependents.push(signal.clone());
+            signal.borrow_mut().sources.push(Rc::downgrade(source));
+        }
+    }
+
+    fn announce_abort(&mut self, signal: &AbortSignalHandle) -> Result<(), ScriptError> {
+        let steps = std::mem::take(&mut signal.borrow_mut().steps);
+        let roots = self.temp_roots.len();
+        self.temp_roots.extend(steps.iter().cloned());
+        for step in steps {
+            if let Err(error) = self.call_function(step, Value::Undefined, Vec::new()) {
+                self.report_exception(error);
+            }
+        }
+        self.temp_roots.truncate(roots);
+        self.remove_event_listeners_for_signal(signal);
+        let target = self.listener_target(&Value::AbortSignal(signal.clone()));
+        if let Some(target) = target {
+            self.fire(target, "abort", HostEventFields::default())?;
+        }
+        Ok(())
     }
 
     fn submit_form(&mut self, node: NodeId, submitter: Option<NodeId>) -> Result<(), ScriptError> {
@@ -11017,14 +11082,9 @@ impl ScriptRuntime {
             | Builtin::CanvasGradientAddColorStop(_)
             | Builtin::CanvasPatternSetTransform(_)
             | Builtin::AbortSignalAbortWith(_)
-            | Builtin::AbortSignalFollow(_)
-            | Builtin::AbortSignalUnregister(_)
             | Builtin::AbortSignalAbort
             | Builtin::AbortSignalTimeout
             | Builtin::AbortSignalAny
-            | Builtin::AbortSignalHasInstance
-            | Builtin::AbortSignalRemoveEventListener(_)
-            | Builtin::AbortSignalAddEventListener(_)
             | Builtin::AbortSignalThrowIfAborted(_)
             | Builtin::SetTimeout
             | Builtin::SetInterval
@@ -12638,22 +12698,8 @@ impl ScriptRuntime {
                 self.abort_signal(signal, reason)?;
                 Ok(Value::Undefined)
             }
-            Builtin::AbortSignalFollow(follow) => {
-                let (source, signal) = *follow;
-                let reason = source.borrow().reason.clone();
-                self.abort_signal(signal, reason.unwrap_or_else(abort_error_value))?;
-                Ok(Value::Undefined)
-            }
-            Builtin::AbortSignalUnregister(pair) => {
-                let (target, callback) = *pair;
-                target
-                    .borrow_mut()
-                    .listeners
-                    .retain(|listener| !values_equal(listener, &callback));
-                Ok(Value::Undefined)
-            }
             Builtin::AbortSignalAbort => {
-                let signal = new_abort_signal();
+                let signal = self.new_abort_signal();
                 let reason = match arguments.first() {
                     None | Some(Value::Undefined) => abort_error_value(),
                     Some(v) => v.clone(),
@@ -12673,7 +12719,7 @@ impl ScriptRuntime {
                         "Failed to execute 'timeout' on 'AbortSignal': Value is outside the 'unsigned long long' value range.",
                     ));
                 }
-                let signal = new_abort_signal();
+                let signal = self.new_abort_signal();
                 self.schedule_task(
                     vec![
                         Value::builtin(Builtin::AbortSignalAbortWith(signal.clone())),
@@ -12684,98 +12730,7 @@ impl ScriptRuntime {
                 )?;
                 Ok(Value::AbortSignal(signal))
             }
-            Builtin::AbortSignalAny => {
-                let Some(sources) = arguments.first().cloned() else {
-                    return Err(self.type_error(
-                        "Failed to execute 'any' on 'AbortSignal': 1 argument required, but only 0 present.",
-                    ));
-                };
-                let items = self.iterate_to_vec(sources)?;
-                let mut valid: Vec<AbortSignalHandle> = Vec::with_capacity(items.len());
-                for item in items {
-                    let Value::AbortSignal(source) = item else {
-                        return Err(self.type_error(
-                            "Failed to execute 'any' on 'AbortSignal': Failed to convert value to 'AbortSignal'.",
-                        ));
-                    };
-                    if !valid.iter().any(|seen| Rc::ptr_eq(seen, &source)) {
-                        valid.push(source);
-                    }
-                }
-                let signal = new_abort_signal();
-                if let Some(aborted) = valid.iter().find(|s| s.borrow().aborted) {
-                    let reason = aborted
-                        .borrow()
-                        .reason
-                        .clone()
-                        .unwrap_or_else(abort_error_value);
-                    self.abort_signal(signal.clone(), reason)?;
-                    return Ok(Value::AbortSignal(signal));
-                }
-                for source in valid {
-                    let follow =
-                        Builtin::AbortSignalFollow(Box::new((source.clone(), signal.clone())));
-                    source.borrow_mut().listeners.push(Value::builtin(follow));
-                }
-                Ok(Value::AbortSignal(signal))
-            }
-            Builtin::AbortSignalHasInstance => Ok(Value::Bool(matches!(
-                arguments.first(),
-                Some(Value::AbortSignal(_))
-            ))),
-            Builtin::AbortSignalRemoveEventListener(signal) => {
-                if let Some(callback) = arguments.get(1) {
-                    signal
-                        .borrow_mut()
-                        .listeners
-                        .retain(|listener| !values_equal(listener, callback));
-                }
-                Ok(Value::Undefined)
-            }
-            Builtin::AbortSignalAddEventListener(signal) => {
-                let event = arguments
-                    .first()
-                    .map(|value| self.coerce_string(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let callback = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                if matches!(callback, Value::Null | Value::Undefined) {
-                    return Ok(Value::Undefined);
-                }
-                if !is_callable(&callback) {
-                    return Err(self.type_error("AbortSignal listener must be a function"));
-                }
-                let guard = if let Some(opts) = arguments.get(2)
-                    && !operations::is_primitive(opts)
-                {
-                    match self.get_property(opts, "signal")? {
-                        Value::Undefined => None,
-                        Value::AbortSignal(s) => Some(s),
-                        _ => {
-                            return Err(self.type_error(
-                                "Failed to execute 'addEventListener' on 'AbortSignal': member signal is not of type 'AbortSignal'.",
-                            ));
-                        }
-                    }
-                } else {
-                    None
-                };
-                if event != "abort"
-                    || signal.borrow().aborted
-                    || guard.as_ref().is_some_and(|g| g.borrow().aborted)
-                {
-                    return Ok(Value::Undefined);
-                }
-                signal.borrow_mut().listeners.push(callback.clone());
-                if let Some(guard) = guard {
-                    // detach this listener if the option's guard signal fires first
-                    let cleanup = Value::builtin(Builtin::AbortSignalUnregister(Box::new((
-                        signal, callback,
-                    ))));
-                    guard.borrow_mut().listeners.push(cleanup);
-                }
-                Ok(Value::Undefined)
-            }
+            Builtin::AbortSignalAny => self.any_signal("AbortSignal", &arguments),
             Builtin::AbortSignalThrowIfAborted(signal) => {
                 let reason = signal.borrow().reason.clone();
                 if let Some(reason) = reason {
@@ -13420,6 +13375,7 @@ impl ScriptRuntime {
                         this: value.clone(),
                         arguments: vec![resolve, reject],
                         kind: MicrotaskKind::Adopt(rejecting),
+                        posting: self.posting.clone(),
                     });
                 } else {
                     self.settle_promise(promise, PromiseOutcome::Fulfilled(value.clone()));
@@ -13451,6 +13407,7 @@ impl ScriptRuntime {
             fulfilled: fulfilled.filter(|callback| is_callable(callback)).cloned(),
             rejected: rejected.filter(|callback| is_callable(callback)).cloned(),
             next: next.clone(),
+            posting: self.posting.clone(),
         };
         let outcome = {
             let mut promise = promise.borrow_mut();
@@ -13480,6 +13437,7 @@ impl ScriptRuntime {
                 this: Value::Undefined,
                 arguments: vec![argument],
                 kind: MicrotaskKind::Reaction(reaction.next),
+                posting: reaction.posting,
             });
         } else {
             self.microtasks.push_back(Microtask {
@@ -13487,6 +13445,7 @@ impl ScriptRuntime {
                 this: Value::Undefined,
                 arguments: Vec::new(),
                 kind: MicrotaskKind::Settle(reaction.next, outcome),
+                posting: None,
             });
         }
     }
@@ -13497,6 +13456,7 @@ impl ScriptRuntime {
             this: Value::Undefined,
             arguments: vec![Value::Undefined],
             kind: MicrotaskKind::Plain,
+            posting: self.posting.clone(),
         });
     }
 
@@ -13604,7 +13564,9 @@ impl ScriptRuntime {
                 self.active_microtasks.push(task.kind);
                 let prev_gc = self.gc_safepoint_allowed;
                 self.gc_safepoint_allowed = self.gc_inhibit == 0;
+                let outer = std::mem::replace(&mut self.posting, task.posting);
                 let outcome = self.call_function(task.callback, task.this, task.arguments);
+                self.posting = outer;
                 self.gc_safepoint_allowed = prev_gc;
                 let kind = self.active_microtasks.pop().expect("active microtask");
                 match (kind, outcome) {
@@ -14029,14 +13991,14 @@ impl ScriptRuntime {
                 .map_or(0, delay_milliseconds),
             TaskKind::AnimationFrame => self.frame_interval,
             TaskKind::Idle if self.in_idle_callback => self.frame_interval,
-            TaskKind::Idle | TaskKind::Scroll | TaskKind::SmoothScroll => 0,
+            TaskKind::Idle | TaskKind::Scroll | TaskKind::SmoothScroll | TaskKind::Posted(_) => 0,
         };
         let kind = match kind {
             TaskKind::Interval(_) => TaskKind::Interval(delay),
             kind => kind,
         };
         let from = match kind {
-            TaskKind::Timeout | TaskKind::Interval(_) => self.timers_from(),
+            TaskKind::Timeout | TaskKind::Interval(_) | TaskKind::Posted(_) => self.timers_from(),
             TaskKind::AnimationFrame
             | TaskKind::Idle
             | TaskKind::Scroll
@@ -14057,7 +14019,11 @@ impl ScriptRuntime {
     // a page may cancel any id, zero among them, which is no task of its own
     pub(super) fn cancel_task(&mut self, id: u64) {
         self.tasks.retain(|task| {
-            task.id != id || matches!(task.kind, TaskKind::Scroll | TaskKind::SmoothScroll)
+            task.id != id
+                || matches!(
+                    task.kind,
+                    TaskKind::Scroll | TaskKind::SmoothScroll | TaskKind::Posted(_)
+                )
         });
     }
 
@@ -14068,16 +14034,27 @@ impl ScriptRuntime {
         next_frame: Option<u64>,
         next_idle: Option<u64>,
     ) -> Option<usize> {
-        self.tasks
-            .iter()
-            .enumerate()
-            .filter(|(_, task)| task.due <= until && self.runs(task))
-            .filter(|(_, task)| match task.kind {
-                TaskKind::AnimationFrame => next_frame.is_none_or(|first| task.id < first),
-                TaskKind::Idle => next_idle.is_none_or(|first| task.id < first),
-                _ => true,
+        let ready = || {
+            (self.tasks.iter().enumerate())
+                .filter(|(_, task)| task.due <= until && self.runs(task))
+                .filter(|(_, task)| match task.kind {
+                    TaskKind::AnimationFrame => next_frame.is_none_or(|first| task.id < first),
+                    TaskKind::Idle => next_idle.is_none_or(|first| task.id < first),
+                    _ => true,
+                })
+        };
+        let (index, first) = ready().min_by_key(|(_, task)| (task.due, task.id))?;
+        if !(self.tasks.iter()).any(|task| matches!(task.kind, TaskKind::Posted(_))) {
+            return Some(index);
+        }
+        // of what is due by then a posted task's priority counts before its age
+        let now = first.due.max(self.clock);
+        ready()
+            .filter(|(_, task)| task.due <= now)
+            .min_by_key(|(_, task)| match &task.kind {
+                TaskKind::Posted(posting) => (posting.rank(), task.due, true, task.id),
+                _ => (3, task.due, false, task.id),
             })
-            .min_by_key(|(_, task)| (task.due, task.id))
             .map(|(index, _)| index)
     }
 
@@ -15691,15 +15668,6 @@ impl CloneValue {
             other => into_leaf_clone_value(other, shells)?,
         })
     }
-}
-
-fn new_abort_signal() -> AbortSignalHandle {
-    Rc::new(RefCell::new(AbortSignalData {
-        aborted: false,
-        reason: None,
-        listeners: Vec::new(),
-        onabort: None,
-    }))
 }
 
 fn abort_error_value() -> Value {
@@ -18984,6 +18952,7 @@ impl ScriptRuntime {
             perf_observers: _,
             event_targets: _,
             attribute_objects: _,
+            signals: _,
             next_event_target: _,
             held_targets: _,
             observers: _,
@@ -19101,6 +19070,7 @@ impl ScriptRuntime {
             pointer_lock: _,
             wake_locks: _,
             media_session: _,
+            posting: _,
             microphones: _,
             gamepads: _,
             font_set: _,
@@ -19228,13 +19198,22 @@ impl ScriptRuntime {
         for template in self.bound_templates.values() {
             tracer.trace_object_template(template);
         }
+        if let Some(posting) = &self.posting {
+            posting.trace(tracer);
+        }
         for task in &self.tasks {
+            if let TaskKind::Posted(posting) = &task.kind {
+                posting.trace(tracer);
+            }
             tracer.trace_value(&task.callback);
             for arg in &task.arguments {
                 tracer.trace_value(arg);
             }
         }
         for task in &self.microtasks {
+            if let Some(posting) = &task.posting {
+                posting.trace(tracer);
+            }
             tracer.trace_value(&task.callback);
             tracer.trace_value(&task.this);
             for arg in &task.arguments {

@@ -64,7 +64,7 @@ impl ScriptRuntime {
         self.next_fetch_id.set(id.wrapping_add(1));
         if let Some(signal) = &signal {
             let listener = self.native_function(Native::FetchAbort(id), "", 1);
-            signal.borrow_mut().listeners.push(listener);
+            signal.borrow_mut().steps.push(listener);
         }
         self.fetches.borrow_mut().push(PendingFetch {
             id,

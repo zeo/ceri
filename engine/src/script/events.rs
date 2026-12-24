@@ -327,6 +327,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         members: &[("navigationType", Any), ("from", Any)],
     },
     EventInterface {
+        name: "TaskPriorityChangeEvent",
+        parent: "Event",
+        members: &[("previousPriority", Text)],
+    },
+    EventInterface {
         name: "CookieChangeEvent",
         parent: "Event",
         members: &[("changed", Any), ("deleted", Any)],
@@ -512,7 +517,9 @@ pub(super) fn create(
         );
         let (construct, length) = match interface.name {
             "BeforeUnloadEvent" => (Native::IllegalConstructor, 0),
-            name @ "AudioProcessingEvent" => (Native::EventConstructor(name), 2),
+            name @ ("AudioProcessingEvent" | "TaskPriorityChangeEvent") => {
+                (Native::EventConstructor(name), 2)
+            }
             name => (Native::EventConstructor(name), 1),
         };
         let constructor = build.constructor(construct, interface.name, length, &prototype);
@@ -570,6 +577,13 @@ pub(super) struct Listener {
     passive: bool,
     pub(super) signal: Option<AbortSignalHandle>,
     removed: Rc<Cell<bool>>,
+}
+
+pub(super) fn object_target(object: &ObjectHandle) -> Option<u32> {
+    match object.borrow().class {
+        ObjectClass::EventTarget(id) => Some(id),
+        _ => None,
+    }
 }
 
 impl Listener {
@@ -703,6 +717,7 @@ fn event_defaults(event_type: &str) -> (&'static str, bool, bool) {
         "invalid" => ("Event", false, true),
         "copy" | "cut" | "paste" => ("ClipboardEvent", true, true),
         "popstate" => ("PopStateEvent", false, false),
+        "prioritychange" => ("TaskPriorityChangeEvent", false, false),
         "beforeunload" => ("BeforeUnloadEvent", false, true),
         "pagehide" | "pageshow" => ("PageTransitionEvent", true, true),
         "visibilitychange" => ("Event", true, false),
@@ -1166,6 +1181,9 @@ impl ScriptRuntime {
             Value::Element(handle) => Some(ListenerTarget::Node(handle.id)),
             Value::Document => Some(ListenerTarget::Node(self.document_node())),
             Value::Window => Some(ListenerTarget::Window),
+            Value::AbortSignal(signal) => {
+                object_target(&signal.borrow().object).map(ListenerTarget::Object)
+            }
             Value::Object(object) => match object.borrow().class {
                 ObjectClass::EventTarget(id) => Some(ListenerTarget::Object(id)),
                 ObjectClass::WebCodecs(ref inner) => {
@@ -1197,6 +1215,11 @@ impl ScriptRuntime {
         match target {
             ListenerTarget::Node(node) => self.node_value(node),
             ListenerTarget::Window => Value::Window,
+            ListenerTarget::Object(id)
+                if let Some(signal) = self.signals.get(&id).and_then(std::rc::Weak::upgrade) =>
+            {
+                Value::AbortSignal(signal)
+            }
             ListenerTarget::Object(id) => self
                 .frame_by_target(id)
                 .map(|frame| frame.window.clone())
@@ -1246,6 +1269,7 @@ impl ScriptRuntime {
         };
         self.event_listeners.retain(|target, _| alive(target));
         self.event_handlers.retain(|(target, _), _| alive(target));
+        self.signals.retain(|id, _| live.contains_key(id));
         self.xhr.retain(|id, _| live.contains_key(id));
         self.sockets.states.retain(|id, _| live.contains_key(id));
         self.notices.retain(|id| live.contains_key(id));
@@ -1358,20 +1382,26 @@ impl ScriptRuntime {
         }
     }
 
+    fn listener_arguments(
+        &mut self,
+        method: &str,
+        arguments: &[Value],
+    ) -> Result<(String, Value), ScriptError> {
+        let [event, callback, ..] = arguments else {
+            return Err(self.type_error(format!(
+                "Failed to execute '{method}' on 'EventTarget': 2 arguments required, but only {} present.",
+                arguments.len()
+            )));
+        };
+        Ok((self.coerce_string(event.clone())?, callback.resolve()))
+    }
+
     pub(super) fn add_event_listener(
         &mut self,
         target: ListenerTarget,
         arguments: &[Value],
     ) -> Result<(), ScriptError> {
-        let event = match arguments.first() {
-            Some(value) => self.coerce_string(value.clone())?,
-            None => {
-                return Err(self.type_error(
-                    "Failed to execute 'addEventListener' on 'EventTarget': 2 arguments required, but only 0 present.",
-                ));
-            }
-        };
-        let callback = arguments.get(1).map(Value::resolve).unwrap_or(Value::Null);
+        let (event, callback) = self.listener_arguments("addEventListener", arguments)?;
         if matches!(callback, Value::Null | Value::Undefined) {
             return Ok(());
         }
@@ -1400,6 +1430,7 @@ impl ScriptRuntime {
                     .is_some_and(|existing| values_equal(existing, &callback))
         });
         if let ListenerTarget::Object(id) = target
+            && !self.signals.contains_key(&id)
             && let Some(object) = self
                 .event_targets
                 .get(&id)
@@ -1454,11 +1485,7 @@ impl ScriptRuntime {
         target: ListenerTarget,
         arguments: &[Value],
     ) -> Result<(), ScriptError> {
-        let event = match arguments.first() {
-            Some(value) => self.coerce_string(value.clone())?,
-            None => return Ok(()),
-        };
-        let callback = arguments.get(1).map(Value::resolve).unwrap_or(Value::Null);
+        let (event, callback) = self.listener_arguments("removeEventListener", arguments)?;
         let capture = match arguments.get(2).map(Value::resolve) {
             Some(options) if !is_primitive(&options) => {
                 self.get_property(&options, "capture")?.truthy()
@@ -2464,10 +2491,9 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
         new_target: Value,
     ) -> Result<Value, ScriptError> {
-        let needed = if interface == "AudioProcessingEvent" {
-            2
-        } else {
-            1
+        let needed = match interface {
+            "AudioProcessingEvent" | "TaskPriorityChangeEvent" => 2,
+            _ => 1,
         };
         let (Some(event_type), true) = (arguments.first().cloned(), arguments.len() >= needed)
         else {
@@ -2495,6 +2521,11 @@ impl ScriptRuntime {
                 ("outputBuffer", "AudioProcessingEventInit", "AudioBuffer"),
                 ("playbackTime", "AudioProcessingEventInit", "double"),
             ],
+            "TaskPriorityChangeEvent" => &[(
+                "previousPriority",
+                "TaskPriorityChangeEventInit",
+                "TaskPriority",
+            )],
             "NavigateEvent" => &[
                 ("destination", "NavigateEventInit", "NavigationDestination"),
                 ("signal", "NavigateEventInit", "AbortSignal"),
@@ -2511,6 +2542,10 @@ impl ScriptRuntime {
             if !self.navigation_value_is(class, &value) {
                 let reason = match value {
                     Value::Undefined => "Required member is undefined.".to_string(),
+                    value if *class == "TaskPriority" => format!(
+                        "The provided value '{}' is not a valid enum value of type TaskPriority.",
+                        self.coerce_string(value)?
+                    ),
                     _ => format!("Failed to convert value to '{class}'."),
                 };
                 return Err(self.type_error(format!(
@@ -2693,36 +2728,6 @@ impl ScriptRuntime {
         let dispatch = self.fire(target, "error", fields);
         self.reporting_error = false;
         dispatch.is_ok_and(|dispatch| dispatch.default_prevented)
-    }
-
-    // an event at a target outside the node tree, such as an AbortSignal, which keeps
-    // its own callbacks
-    pub(super) fn deliver(
-        &mut self,
-        event: &Rc<EventRecord>,
-        target: Value,
-        callbacks: Vec<Value>,
-    ) -> Result<(), ScriptError> {
-        {
-            let mut state = event.state.borrow_mut();
-            state.dispatching = true;
-            state.phase = 2;
-            state.target = Some(target.clone());
-            state.current_target = Some(target.clone());
-            state.path = vec![target.clone()];
-        }
-        for callback in callbacks {
-            self.call_listener(event, &callback, &target, CallbackKind::Listener)?;
-            if event.state.borrow().stop_immediate {
-                break;
-            }
-        }
-        let mut state = event.state.borrow_mut();
-        state.dispatching = false;
-        state.phase = 0;
-        state.current_target = None;
-        state.path.clear();
-        Ok(())
     }
 
     // blur then focusout, or focus then focusin, with the other element as relatedTarget

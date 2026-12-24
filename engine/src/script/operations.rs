@@ -433,6 +433,7 @@ impl ScriptRuntime {
             | Value::Blob(_)
             | Value::File(_)
             | Value::AbortController(_)
+            | Value::AbortSignal(_)
             | Value::Promise(_) => {
                 let exotic = self.get_property(&value, "@@toPrimitive")?;
                 if !matches!(exotic, Value::Undefined | Value::Null) {
@@ -1184,6 +1185,7 @@ impl ScriptRuntime {
             | Value::Event(_)
             | Value::Range(_)
             | Value::Selection(_)
+            | Value::AbortSignal(_)
             | Value::Promise(_) => {
                 let object = self
                     .wrapper_object(value)
@@ -1249,7 +1251,6 @@ impl ScriptRuntime {
             Value::Dataset(_) => intrinsics.hosts["DOMStringMap"].clone(),
             Value::AnimatedClass(_) => intrinsics.hosts["SVGAnimatedString"].clone(),
             Value::Style(_) => intrinsics.hosts["CSSStyleDeclaration"].clone(),
-            Value::AbortSignal(_) => intrinsics.dom.prototype("AbortSignal"),
             Value::FileList(_) => intrinsics.hosts["FileList"].clone(),
             value if let Some((interface, held)) = value.host_interface() => {
                 match self.existing_host_object(&held) {
@@ -1270,6 +1271,7 @@ impl ScriptRuntime {
             | Value::Event(_)
             | Value::Range(_)
             | Value::Selection(_)
+            | Value::AbortSignal(_)
             | Value::Promise(_) => {
                 if let Value::Element(handle) = value
                     && let Some(control) = self.form_named_control(handle.id, key)
@@ -1481,6 +1483,7 @@ impl ScriptRuntime {
             | Value::Event(_)
             | Value::Range(_)
             | Value::Selection(_)
+            | Value::AbortSignal(_)
             | Value::Promise(_) => {
                 if let Value::Element(handle) = value
                     && let Some(control) = self.form_named_control(handle.id, key)
@@ -1767,6 +1770,7 @@ impl ScriptRuntime {
             | Value::Blob(_)
             | Value::File(_)
             | Value::AbortController(_)
+            | Value::AbortSignal(_)
             | Value::Bytes(_) => {
                 let object = self
                     .wrapper_object(target)

@@ -454,6 +454,11 @@ static INTERFACES: &[Interface] = &[
         ],
     },
     Interface {
+        name: "TaskSignal",
+        parent: "AbortSignal",
+        members: &[("priority", ReadOnly), ("onprioritychange", Handler)],
+    },
+    Interface {
         name: "Node",
         parent: "EventTarget",
         members: &[
@@ -2312,12 +2317,15 @@ pub(super) fn create(
                 ("abort", Builtin::AbortSignalAbort),
                 ("timeout", Builtin::AbortSignalTimeout),
                 ("any", Builtin::AbortSignalAny),
-                ("@@hasInstance", Builtin::AbortSignalHasInstance),
             ] {
                 constructor
                     .borrow_mut()
                     .define(name.to_string(), Property::hidden(Value::builtin(builtin)));
             }
+        }
+        if interface.name == "TaskSignal" {
+            let any = navigator_apis::native(navigator_apis::NavFunction::AnyTaskSignal);
+            build.method(&constructor, "any", any, 1);
         }
         globals.push((interface.name, Value::Object(constructor)));
         prototypes.insert(interface.name, prototype);
@@ -2573,6 +2581,7 @@ impl ScriptRuntime {
             Value::Event(event) => Some(event.object.clone()),
             Value::Range(range) => Some(range.object.clone()),
             Value::Selection(selection) => Some(selection.object.clone()),
+            Value::AbortSignal(signal) => Some(signal.borrow().object.clone()),
             Value::Promise(promise) => Some(super::promise_object(promise)),
             Value::Bytes(bytes) => Some(self.buffer_object(bytes)),
             Value::Document => Some(self.node_handle(self.document_node()).object.clone()),
@@ -3134,6 +3143,10 @@ impl ScriptRuntime {
                         return Err(self.throw_value(reason));
                     }
                     Ok(Value::Undefined)
+                }
+                ("priority", Access::Get) if signal.borrow().priority.is_some() => {
+                    let priority = scheduler::signal_priority(&signal);
+                    Ok(priority.map_or(Value::Undefined, |it| Value::String(it.name().into())))
                 }
                 _ => Err(self.type_error("Illegal invocation")),
             };
@@ -5030,7 +5043,7 @@ impl ScriptRuntime {
         if interface == "ImageData" {
             return self.construct_image_data(&arguments);
         }
-        if interface == "AbortSignal" {
+        if matches!(interface, "AbortSignal" | "TaskSignal") {
             return Err(self.type_error(format!(
                 "Failed to construct '{interface}': Illegal constructor"
             )));

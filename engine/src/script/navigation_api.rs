@@ -409,6 +409,9 @@ impl ScriptRuntime {
         match (class, value) {
             ("AbortSignal", Value::AbortSignal(_)) => true,
             ("AudioBuffer", value) => self.is_audio_buffer(value),
+            ("TaskPriority", value) => {
+                scheduler::TaskPriority::parse(&value.string_value()).is_some()
+            }
             ("double", value) => !matches!(value, Value::Undefined),
             ("NavigationDestination", Value::Object(object)) => matches!(
                 &object.borrow().class,
@@ -704,7 +707,7 @@ impl ScriptRuntime {
                 ("state".to_string(), state.into_value()?),
             ],
         );
-        let signal = new_abort_signal();
+        let signal = self.new_abort_signal();
         let event = self.new_event(
             "NavigateEvent",
             "navigate".to_string(),

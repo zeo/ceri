@@ -2209,7 +2209,12 @@ pub(super) enum PairKind {
     Decompression,
 }
 
-fn write_state(sink: Sink, high_water_mark: f64, size: Option<Value>) -> Writable {
+fn write_state(
+    signal: AbortSignalHandle,
+    sink: Sink,
+    high_water_mark: f64,
+    size: Option<Value>,
+) -> Writable {
     Writable {
         state: WriteState::Writable,
         queue: VecDeque::new(),
@@ -2224,7 +2229,7 @@ fn write_state(sink: Sink, high_water_mark: f64, size: Option<Value>) -> Writabl
         writer: None,
         backpressure: false,
         controller: None,
-        signal: new_abort_signal(),
+        signal,
     }
 }
 
@@ -2362,6 +2367,7 @@ impl ScriptRuntime {
         }
         let (high_water_mark, size) = self.queuing_strategy(strategy, 1.0)?;
         let state = write_state(
+            self.new_abort_signal(),
             Sink::Script {
                 object: sink.clone(),
                 write,
@@ -2929,8 +2935,14 @@ impl ScriptRuntime {
             readable_state(Source::Transform(state.clone()), readable.0, readable.1),
             None,
         );
+        let signal = self.new_abort_signal();
         let (writable_value, writable_stream) = self.new_writable(
-            write_state(Sink::Transform(state.clone()), writable.0, writable.1),
+            write_state(
+                signal,
+                Sink::Transform(state.clone()),
+                writable.0,
+                writable.1,
+            ),
             None,
         );
         *state.readable.borrow_mut() = Some(readable_stream);
@@ -3279,7 +3291,7 @@ impl ScriptRuntime {
             }
             let listener =
                 self.stream_step(StreamFunction::PipeSignal(pipe.clone(), signal.clone()));
-            signal.borrow_mut().listeners.push(listener);
+            signal.borrow_mut().steps.push(listener);
         }
         self.pipe_step(&pipe)?;
         Ok(pipe.result.clone())

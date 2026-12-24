@@ -4792,6 +4792,7 @@ impl ScriptRuntime {
                     this: Value::Undefined,
                     arguments: Vec::new(),
                     kind: MicrotaskKind::Plain,
+                    posting: None,
                 });
                 Ok(Value::Promise(promise))
             }

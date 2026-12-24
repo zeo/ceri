@@ -1449,6 +1449,9 @@ pub(super) struct Tracer {
     weak_maps: Vec<Rc<RefCell<super::collections::Collection>>>,
     seen_rc: RcSet,
     host_objects: super::HostObjectMap,
+    // listeners of abort signals live as long as the signal does, so one that closes over
+    // its own controller can be collected
+    signal_listeners: super::HashMap<u32, Vec<events::Listener>>,
 }
 
 pub(super) fn held_address(held: &Rc<dyn std::any::Any>) -> usize {
@@ -1466,7 +1469,15 @@ impl Value {
             Value::FormData(held) => ("FormData", held.clone()),
             Value::Blob(held) => ("Blob", held.clone()),
             Value::File(held) => ("File", held.clone()),
-            Value::AbortController(held) => ("AbortController", held.clone()),
+            Value::AbortController(held) => {
+                let tasks = held.borrow().signal.borrow().priority.is_some();
+                let name = if tasks {
+                    "TaskController"
+                } else {
+                    "AbortController"
+                };
+                (name, held.clone())
+            }
             _ => return None,
         })
     }
@@ -1544,6 +1555,7 @@ impl Tracer {
             scopes: Vec::with_capacity(scope_cap),
             weak_maps: Vec::new(),
             host_objects: HashMap::default(),
+            signal_listeners: HashMap::default(),
             seen_rc: RcSet::default(),
         }
     }
@@ -1671,6 +1683,9 @@ impl Tracer {
             if let Some(rejected) = &reaction.rejected {
                 self.trace_value(rejected);
             }
+            if let Some(posting) = &reaction.posting {
+                posting.trace(self);
+            }
             self.trace_promise(&reaction.next);
         }
         if let Some(object) = &data.object {
@@ -1686,11 +1701,20 @@ impl Tracer {
         if let Some(reason) = &data.reason {
             self.trace_value(reason);
         }
-        for listener in &data.listeners {
-            self.trace_value(listener);
+        for step in &data.steps {
+            self.trace_value(step);
         }
-        if let Some(onabort) = &data.onabort {
-            self.trace_value(onabort);
+        let followers = data.priority.iter().flat_map(|it| &it.dependents);
+        for dependent in data.dependents.iter().chain(followers) {
+            self.trace_abort_signal(dependent);
+        }
+        self.mark_object(data.object.clone());
+        let id = events::object_target(&data.object);
+        if let Some((id, listeners)) = id.and_then(|id| self.signal_listeners.remove_entry(&id)) {
+            for listener in &listeners {
+                listener.trace(self);
+            }
+            self.signal_listeners.insert(id, listeners);
         }
     }
 
@@ -1965,7 +1989,6 @@ impl Tracer {
             | Builtin::AbortSignalAbort
             | Builtin::AbortSignalTimeout
             | Builtin::AbortSignalAny
-            | Builtin::AbortSignalHasInstance
             | Builtin::WorkerGlobalImportScripts
             | Builtin::WorkerGlobalPostMessage
             | Builtin::WorkerGlobalClose
@@ -2048,17 +2071,8 @@ impl Tracer {
                 }
             }
             Builtin::AbortControllerAbort(ctrl) => self.trace_abort_signal(&ctrl.borrow().signal),
-            Builtin::AbortSignalAddEventListener(s)
-            | Builtin::AbortSignalRemoveEventListener(s)
-            | Builtin::AbortSignalThrowIfAborted(s)
-            | Builtin::AbortSignalAbortWith(s) => self.trace_abort_signal(s),
-            Builtin::AbortSignalFollow(pair) => {
-                self.trace_abort_signal(&pair.0);
-                self.trace_abort_signal(&pair.1);
-            }
-            Builtin::AbortSignalUnregister(pair) => {
-                self.trace_abort_signal(&pair.0);
-                self.trace_value(&pair.1);
+            Builtin::AbortSignalThrowIfAborted(s) | Builtin::AbortSignalAbortWith(s) => {
+                self.trace_abort_signal(s);
             }
             Builtin::ClipboardWriteStep(boxed) => {
                 if self.visit_rc(&boxed.0) {
@@ -2476,6 +2490,12 @@ impl ScriptRuntime {
         let function_proto_raw = self.intrinsics.function_prototype.raw_bits();
         let mut tracer = Tracer::new(heap_ptr, self.heap_id, object_proto_raw, function_proto_raw);
         tracer.host_objects = self.host_objects.take();
+        for id in self.signals.keys() {
+            let target = events::ListenerTarget::Object(*id);
+            if let Some(listeners) = self.event_listeners.remove(&target) {
+                tracer.signal_listeners.insert(*id, listeners);
+            }
+        }
         // pinned intrinsics are roots and their outgoing edges (e.g. properties added to
         // Object.prototype or global constructors) must be traced too
         heap.objects.push_pinned(&mut tracer.objects);
@@ -2509,6 +2529,10 @@ impl ScriptRuntime {
         tracer.mark_reachable();
         let released = self.unreached_realms(&mut tracer);
         let weak_maps = std::mem::take(&mut tracer.weak_maps);
+        for (id, listeners) in std::mem::take(&mut tracer.signal_listeners) {
+            self.event_listeners
+                .insert(events::ListenerTarget::Object(id), listeners);
+        }
         let mut host_objects = std::mem::take(&mut tracer.host_objects);
         host_objects.retain(|_, (_, object)| tracer.is_object_marked(object.downgrade()));
         self.host_objects.replace(host_objects);

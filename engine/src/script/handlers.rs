@@ -7,6 +7,7 @@ pub(super) type HandlerPrototypes = HashMap<&'static str, ObjectHandle>;
 
 const HANDLERS: &[(&str, &[&str])] = &[
     ("AbortSignal", &["onabort"]),
+    ("TaskSignal", &["onprioritychange"]),
     ("Animation", &["onfinish", "oncancel", "onremove"]),
     ("AudioContext", &["onerror", "onsinkchange"]),
     ("AudioDecoder", &["ondequeue"]),
@@ -318,6 +319,47 @@ mod tests {
         assert_eq!(
             logs,
             ["null|true|0|null|true|0|before new after before after|false|true|wrapped|timeout"]
+        );
+    }
+
+    #[test]
+    fn an_abort_signal_is_an_event_target_like_any_other() {
+        assert_eq!(
+            run(r#"
+                const controller = new AbortController(), signal = controller.signal, said = [];
+                const both = () => said.push("both");
+                signal.addEventListener("abort", () => said.push("first"));
+                signal.onabort = event => said.push(event.target === signal, event.isTrusted);
+                signal.addEventListener("abort", both);
+                signal.addEventListener("abort", both);
+                signal.addEventListener("abort", { handleEvent() { said.push(this !== signal); } });
+                signal.addEventListener("tick", event => said.push(event.type), { once: true });
+                signal.dispatchEvent(new Event("tick"));
+                signal.dispatchEvent(new Event("tick"));
+                const nested = AbortSignal.any([AbortSignal.any([signal])]);
+                signal.addEventListener("abort", () => said.push(nested.aborted, nested.reason));
+                nested.onabort = () => said.push("nested");
+                controller.abort("why");
+                controller.abort("again");
+                signal.mine = 1;
+                console.log(said.join(), signal.mine, signal instanceof EventTarget);
+            "#),
+            ["tick,first,true,true,both,true,true,why,nested 1 true"]
+        );
+    }
+
+    #[test]
+    fn listener_methods_need_a_callback_argument() {
+        assert_eq!(
+            run(r#"
+                for (const method of ["addEventListener", "removeEventListener"]) {
+                    try { new EventTarget()[method]("x"); } catch (error) { console.log(error.message); }
+                    new EventTarget()[method]("x", undefined);
+                }
+            "#),
+            ["addEventListener", "removeEventListener"].map(|method| format!(
+                "Failed to execute '{method}' on 'EventTarget': 2 arguments required, but only 1 present."
+            ))
         );
     }
 

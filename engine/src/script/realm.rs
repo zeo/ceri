@@ -589,6 +589,7 @@ const HOST_CLASSES: &[(&str, Option<&str>)] = &[
     ("Blob", None),
     ("File", Some("Blob")),
     ("AbortController", None),
+    ("TaskController", Some("AbortController")),
 ];
 
 // what the language itself defines, whose members no loop over an object sees
@@ -694,6 +695,7 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
         ],
     ),
     ("AbortController", &[("abort", 0)]),
+    ("TaskController", &[("setPriority", 1)]),
     (
         "Request",
         &[

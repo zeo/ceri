@@ -11,6 +11,7 @@ use super::object::{
 };
 use super::operations::{is_callable, is_primitive, plain_object};
 use super::realm::{Builder, Native, fixed};
+use super::scheduler::PostedTask;
 use super::wake_lock::WakeLockMember;
 use super::*;
 
@@ -46,6 +47,8 @@ pub(super) enum NavFunction {
     BarVisible,
     PostTask,
     Yield,
+    SetPriority,
+    AnyTaskSignal,
     // ceri reaches no camera or screen capture, as the permissions answer
     EnumerateDevices,
     GetUserMedia,
@@ -61,8 +64,6 @@ pub(super) enum NavFunction {
     LockSettled(Rc<LockRequest>, bool),
     // a posted task's delay is over
     RunTask(Rc<PostedTask>),
-    // the yield promise settles in a task of its own
-    Resume(PromiseHandle),
     WakeLock(WakeLockMember),
     Gamepad(GamepadMember),
     CryptoKey(&'static str),
@@ -90,32 +91,11 @@ impl LockRequest {
     }
 }
 
-pub(super) struct PostedTask {
-    callback: Value,
-    result: PromiseHandle,
-    done: Cell<bool>,
-    signal: Option<AbortSignalHandle>,
-}
-
-impl PostedTask {
-    pub(super) fn trace(self: &Rc<Self>, tracer: &mut super::heap::Tracer) {
-        if !tracer.visit_rc(self) {
-            return;
-        }
-        tracer.trace_value(&self.callback);
-        tracer.trace_promise(&self.result);
-        if let Some(signal) = &self.signal {
-            tracer.trace_abort_signal(signal);
-        }
-    }
-}
-
 impl NavFunction {
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         match self {
             Self::GrantLock(req) | Self::LockSettled(req, _) => req.trace(tracer),
             Self::RunTask(task) | Self::Aborted(task) => task.trace(tracer),
-            Self::Resume(promise) => tracer.trace_promise(promise),
             _ => {}
         }
     }
@@ -151,7 +131,7 @@ pub(super) struct NavigatorInterfaces {
 
 use std::cell::Cell;
 
-fn native(function: NavFunction) -> Native {
+pub(super) fn native(function: NavFunction) -> Native {
     Native::Nav(Rc::new(function))
 }
 
@@ -227,7 +207,10 @@ pub(super) fn create(
     let scheduler = plain(object_prototype, "Scheduler");
     method(&scheduler, "postTask", NavFunction::PostTask, 1);
     method(&scheduler, "yield", NavFunction::Yield, 0);
-    globals.push(("scheduler", Value::Object(scheduler)));
+    globals.push((
+        "scheduler",
+        Value::Object(super::wake_lock::instance(&scheduler)),
+    ));
     let bar = plain(object_prototype, "BarProp");
     build.getter(&bar, "visible", native(NavFunction::BarVisible), None);
     for name in WINDOW_BARS {
@@ -457,6 +440,7 @@ pub(super) fn create(
         (&gamepad_button, "GamepadButton"),
         (&gamepad_haptics, "GamepadHapticActuator"),
         (&media_session, "MediaSession"),
+        (&scheduler, "Scheduler"),
         (&wake_lock, "WakeLock"),
         (&wake_lock_sentinel, "WakeLockSentinel"),
         (&media_devices, "MediaDevices"),
@@ -1088,99 +1072,23 @@ impl ScriptRuntime {
                 Ok(Value::Bool(true))
             }
             NavFunction::BarVisible => Ok(Value::Bool(true)),
-            NavFunction::PostTask => {
-                if !is_callable(&first) {
-                    return Err(self.type_error("Failed to execute 'postTask' on 'Scheduler': The callback provided as parameter 1 is not a function."));
-                }
-                let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                let (delay, signal) = if is_primitive(&options) {
-                    (0.0, Value::Undefined)
-                } else {
-                    let delay = match self.get_property(&options, "delay")? {
-                        Value::Undefined => 0.0,
-                        value => self.coerce_number(value)?,
-                    };
-                    (delay, self.get_property(&options, "signal")?)
-                };
-                let signal = match signal {
-                    Value::AbortSignal(signal) => Some(signal),
-                    _ => None,
-                };
-                let task = Rc::new(PostedTask {
-                    callback: first,
-                    result: Self::pending_promise(),
-                    done: Cell::new(false),
-                    signal: signal.clone(),
-                });
-                if let Some(signal) = &signal {
-                    if signal.borrow().aborted {
-                        let reason = signal
-                            .borrow()
-                            .reason
-                            .clone()
-                            .unwrap_or_else(abort_error_value);
-                        return Ok(Value::Promise(self.rejected_promise_value(reason)));
-                    }
-                    let listener =
-                        self.native_function(native(NavFunction::Aborted(task.clone())), "", 1);
-                    signal.borrow_mut().listeners.push(listener);
-                }
-                let delay = if delay.is_finite() && delay > 0.0 {
-                    delay as u64
-                } else {
-                    0
-                };
-                let id = self.next_task_id;
-                self.next_task_id = self.next_task_id.saturating_add(1);
-                self.tasks.push(ScheduledTask {
-                    id,
-                    due: self.timers_from().saturating_add(delay),
-                    callback: Value::builtin(Builtin::native(native(NavFunction::RunTask(
-                        task.clone(),
-                    )))),
-                    arguments: Vec::new(),
-                    kind: TaskKind::Timeout,
-                });
-                Ok(Value::Promise(task.result.clone()))
-            }
+            NavFunction::PostTask => Ok(self.post_task(&arguments)),
+            NavFunction::Yield => Ok(self.yield_task()),
+            NavFunction::SetPriority => self.set_task_priority(&this, &arguments),
+            NavFunction::AnyTaskSignal => self.any_signal("TaskSignal", &arguments),
             NavFunction::RunTask(task) => {
-                if task.done.replace(true) {
-                    return Ok(Value::Undefined);
-                }
-                match self.call_function(task.callback.clone(), Value::Undefined, Vec::new()) {
-                    Ok(value) => self.resolve_promise(&task.result, value)?,
-                    Err(error) => {
-                        let reason = self.take_thrown(error);
-                        self.settle_promise(&task.result, PromiseOutcome::Rejected(reason));
-                    }
-                }
+                self.run_posted(&task)?;
                 Ok(Value::Undefined)
             }
             NavFunction::Aborted(task) => {
-                if !task.done.replace(true) {
-                    let reason = task
-                        .signal
-                        .as_ref()
-                        .and_then(|signal| signal.borrow().reason.clone())
-                        .unwrap_or_else(abort_error_value);
-                    self.settle_promise(&task.result, PromiseOutcome::Rejected(reason));
-                }
+                self.abort_posted(&task);
                 Ok(Value::Undefined)
-            }
-            NavFunction::Yield => {
-                let promise = Self::pending_promise();
-                self.schedule_native_task(native(NavFunction::Resume(promise.clone())));
-                Ok(Value::Promise(promise))
             }
             NavFunction::WakeLock(member) => self.call_wake_lock(member, &this, &first),
             NavFunction::Cookies(member) => self.call_cookie_store(member, &this, &arguments),
             NavFunction::CryptoKey(member) => self.crypto_key_member(member, &this),
             NavFunction::Gamepad(member) => self.call_gamepad(member, &this, &arguments),
             NavFunction::MediaSession(member) => self.call_media_session(member, &this, &arguments),
-            NavFunction::Resume(promise) => {
-                self.settle_promise(&promise, PromiseOutcome::Fulfilled(Value::Undefined));
-                Ok(Value::Undefined)
-            }
         }
     }
 }
