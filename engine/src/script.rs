@@ -5664,6 +5664,17 @@ impl ScriptRuntime {
         settled_scroll(asked, self.scroll_range(node))
     }
 
+    // where a scroll by some distance ends, given where it would without snapping
+    pub(super) fn step_scroll_end(&mut self, node: NodeId, to: (f32, f32)) -> (f32, f32) {
+        if let Some(end) = self.in_frame(node, |runtime, copy| runtime.step_scroll_end(copy, to)) {
+            return end;
+        }
+        let from = self.scroll_position(node);
+        let node = self.scroller_of(node);
+        self.measure_layout()
+            .map_or(to, |layout| layout.settle_scroll_step(node, from, to))
+    }
+
     // script scrolls an element in its own pixels, and the page in the viewport's
     pub(super) fn scroll_zoom(&mut self, node: NodeId) -> f32 {
         if let Some(found) = self.in_frame(node, Self::scroll_zoom) {
@@ -10925,8 +10936,11 @@ impl ScriptRuntime {
         arguments: &[Value],
         relative: bool,
     ) -> Result<(), ScriptError> {
-        let (offset, smooth) =
+        let (mut offset, smooth) =
             Self::scroll_target(self.scroll_position(root), arguments, relative)?;
+        if relative {
+            offset = self.step_scroll_end(root, offset);
+        }
         self.scroll_element(root, offset, smooth);
         Ok(())
     }

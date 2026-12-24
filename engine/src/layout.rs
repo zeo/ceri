@@ -7508,6 +7508,16 @@ impl LayoutDocument {
         Some((target.node, settled))
     }
 
+    // where a scroll by script from one offset towards another leaves an element
+    pub(crate) fn settle_scroll_step(
+        &self,
+        node: NodeId,
+        from: (f32, f32),
+        to: (f32, f32),
+    ) -> (f32, f32) {
+        find_node_box(&self.root, node).map_or(to, |layout| settle_step_snap(layout, from, to))
+    }
+
     // the element whose resize grip is under a point, and the axes it resizes
     pub(crate) fn resize_grip_at(&self, x: f32, y: f32) -> Option<(NodeId, Resize)> {
         resize_grip_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
@@ -9843,9 +9853,48 @@ fn settle_container_scroll_snap(
     from: Option<(f32, f32)>,
 ) -> (f32, f32) {
     let req = span.clamp(requested);
-    let Some(snap) = layout.scroll_snap.as_deref() else {
-        return req;
+    match layout.scroll_snap.as_deref() {
+        Some(snap) => settle_snap(snap, req, from),
+        None => req,
+    }
+}
+
+// a step stops only at what lies ahead of it, and stays where it is with nothing there
+fn settle_step_snap(layout: &LayoutBox, from: (f32, f32), to: (f32, f32)) -> (f32, f32) {
+    let mut to = scroll_span(layout).clamp(to);
+    let Some(mut snap) = layout.scroll_snap.as_deref().cloned() else {
+        return to;
     };
+    let mandatory = snap.snap_type.strictness == crate::css::ScrollSnapStrictness::Mandatory;
+    let ahead = |step: f32, from: f32, (start, end): (f32, f32)| {
+        if step > 0.0 {
+            end - from >= 1.0
+        } else {
+            from - start >= 1.0
+        }
+    };
+    let [snap_x, snap_y] = snap.snap_type.axis.axes(snap.writing_mode);
+    let step = (to.0 - from.0, to.1 - from.1);
+    if snap_x && step.0 != 0.0 {
+        let reached = |t: &SnapTargetPoint| t.x.is_some() && ahead(step.0, from.0, t.x_range);
+        if snap.targets.iter().any(reached) {
+            snap.targets.retain(|t| t.x.is_none() || reached(t));
+        } else if mandatory {
+            to.0 = from.0;
+        }
+    }
+    if snap_y && step.1 != 0.0 {
+        let reached = |t: &SnapTargetPoint| t.y.is_some() && ahead(step.1, from.1, t.y_range);
+        if snap.targets.iter().any(reached) {
+            snap.targets.retain(|t| t.y.is_none() || reached(t));
+        } else if mandatory {
+            to.1 = from.1;
+        }
+    }
+    settle_snap(&snap, to, Some(from))
+}
+
+fn settle_snap(snap: &ScrollSnapBox, req: (f32, f32), from: Option<(f32, f32)>) -> (f32, f32) {
     let [snap_x, snap_y] = snap.snap_type.axis.axes(snap.writing_mode);
     if (!snap_x && !snap_y) || snap.targets.is_empty() {
         return req;
@@ -11212,7 +11261,7 @@ fn layout_element_with_clamp(
         used_line_height(style, font_size),
     );
     let mut margin = resolve_margins(style.margin, containing_width, font_size);
-    let padding = resolve_edges(style.padding, containing_width, font_size);
+    let padding = resolve_edges(style.used_padding(), containing_width, font_size);
     let border = used_border(style);
     let horizontal_inner = padding.left + padding.right + border.left + border.right;
     let vertical_inner = padding.top + padding.bottom + border.top + border.bottom;
@@ -13511,7 +13560,7 @@ fn slider_parts(
     (font_size, cursor): (f32, Cursor),
 ) -> (LayoutBox, f32, (f32, f32)) {
     let inset = |style: &Style| {
-        let padding = resolve_edges(style.padding, content.width, font_size);
+        let padding = resolve_edges(style.used_padding(), content.width, font_size);
         let border = used_border(style);
         ResolvedEdges {
             top: padding.top + border.top,
@@ -14249,7 +14298,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             .unwrap_or(font_size)
             .max(0.0);
         let child_margin = resolve_margins(child_style.margin, content_width, child_font_size);
-        let child_padding = resolve_edges(child_style.padding, content_width, child_font_size);
+        let child_padding =
+            resolve_edges(child_style.used_padding(), content_width, child_font_size);
         let child_border = used_border(&child_style);
         let auto = |length: Length| length == Length::Auto;
         let edges = child_style.margin;
@@ -15404,7 +15454,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             .unwrap_or(font_size)
             .max(0.0);
         let margin = resolve_margins(child_style.margin, content_width, child_font_size);
-        let padding = resolve_edges(child_style.padding, content_width, child_font_size);
+        let padding = resolve_edges(child_style.used_padding(), content_width, child_font_size);
         let border = used_border(&child_style);
         GridItem {
             source,
@@ -17098,7 +17148,7 @@ fn layout_vertical_block_element(
         };
         let generated = inline_node.generated_content(stylesheet, style_state);
         let inline_margin = resolve_margins(inline_style.margin, inline_limit, inline_font_size);
-        let inline_pad = resolve_edges(inline_style.padding, inline_limit, inline_font_size);
+        let inline_pad = resolve_edges(inline_style.used_padding(), inline_limit, inline_font_size);
         let inline_border = used_border(inline_style);
         let lead_edge = inline_margin.top + inline_border.top + inline_pad.top;
         let trail_edge = inline_margin.bottom + inline_border.bottom + inline_pad.bottom;
@@ -21112,7 +21162,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 child_font,
             );
             let p = resolve_edges(
-                child_style.padding,
+                child_style.used_padding(),
                 explicit_width.unwrap_or(content_width),
                 child_font,
             );
@@ -22272,7 +22322,11 @@ fn prepare_subgrid_item<'a>(
                 .unwrap_or(font_size)
                 .max(0.0);
             let margin = resolve_margins(child_style.margin, containing_width, child_font_size);
-            let padding = resolve_edges(child_style.padding, containing_width, child_font_size);
+            let padding = resolve_edges(
+                child_style.used_padding(),
+                containing_width,
+                child_font_size,
+            );
             let border = used_border(&child_style);
             GridItem {
                 source,
@@ -26767,7 +26821,7 @@ fn control_content_size(
             (Some(0.0), Some(0.0))
         }
         ControlType::Checkbox | ControlType::Radio => {
-            let padding = resolve_edges(style.padding, 0.0, font_size);
+            let padding = resolve_edges(style.used_padding(), 0.0, font_size);
             let border = used_border(style);
             (
                 Some(
@@ -26817,7 +26871,7 @@ fn control_baseline(
         _ if last_baseline(layout).is_some() => return None,
         "select" => line_baseline(height, style, font_size),
         "button" => {
-            let padding = resolve_edges(style.padding, layout.rect.width, font_size);
+            let padding = resolve_edges(style.used_padding(), layout.rect.width, font_size);
             height - layout.border.widths.bottom - padding.bottom
         }
         _ => return None,
@@ -27157,7 +27211,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
     }
     let margin = resolve_margins(style.margin, containing_width, font_size);
-    let padding = resolve_edges(style.padding, containing_width, font_size);
+    let padding = resolve_edges(style.used_padding(), containing_width, font_size);
     let extras = margin.left
         + margin.right
         + padding.left
@@ -27747,7 +27801,11 @@ fn measure_grid_intrinsic_width(
                 .unwrap_or(font_size)
                 .max(0.0);
             let margin = resolve_margins(child_style.margin, containing_width, child_font_size);
-            let padding = resolve_edges(child_style.padding, containing_width, child_font_size);
+            let padding = resolve_edges(
+                child_style.used_padding(),
+                containing_width,
+                child_font_size,
+            );
             let border = used_border(&child_style);
             GridItem {
                 source,
@@ -29002,7 +29060,7 @@ fn resolve_box_clip(
 // resolves the transform properties and clip-path against the box geometry
 fn apply_transform(layout: &mut LayoutBox, style: &Style, font_size: f32) {
     let (width, height) = (layout.rect.width, layout.rect.height);
-    let pad = resolve_edges(style.padding, width, font_size);
+    let pad = resolve_edges(style.used_padding(), width, font_size);
     let b = layout.border.widths;
     let m = layout.margin;
     layout.clip_path = resolve_box_clip(
@@ -29074,7 +29132,7 @@ fn motion_box_of(
     style: &Style,
     font_size: f32,
 ) -> crate::transform::MotionContainerBox {
-    let pad = resolve_edges(style.padding, layout.rect.width, font_size);
+    let pad = resolve_edges(style.used_padding(), layout.rect.width, font_size);
     let b = layout.border.widths;
     let m = layout.margin;
     crate::transform::MotionContainerBox {
@@ -30982,7 +31040,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         return;
     }
     let margin = resolve_margins(style.margin, context.content_width, font_size);
-    let padding = resolve_edges(style.padding, context.content_width, font_size);
+    let padding = resolve_edges(style.used_padding(), context.content_width, font_size);
     let border = used_border(&style);
     let decoration = line.decorations.len();
     let inline_opacity = style.opacity * parent.opacity;
@@ -34082,7 +34140,7 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
         let data = spec.data();
         let shape_path = data.shape?;
         let bw = laid_out.border.widths;
-        let pad = resolve_edges(style.padding, containing_width, laid_out.font_size);
+        let pad = resolve_edges(style.used_padding(), containing_width, laid_out.font_size);
         let region = shape_path.resolve_in_boxes(
             crate::clip_path::ClipBoxes {
                 width: laid_out.rect.width,

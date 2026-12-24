@@ -7813,6 +7813,15 @@ impl Style {
         self.rtl && self.writing_mode.is_horizontal()
     }
 
+    // a table with collapsed borders has no padding, though its computed style still names it
+    pub(crate) fn used_padding(&self) -> Edges {
+        if self.border_collapse && matches!(self.display, Display::Table | Display::InlineTable) {
+            Edges::zero()
+        } else {
+            self.padding
+        }
+    }
+
     #[inline]
     pub(crate) fn clear_cached_text(&mut self) {
         self.cached_text = CachedTextId(None);
@@ -25957,10 +25966,11 @@ fn stretched_size(style: &Style, axis: usize) -> Option<Length> {
         LengthTerms::default()
     };
     if style.box_sizing == BoxSizing::ContentBox {
+        let padding = style.used_padding();
         let (padding_start, padding_end) = if axis == 0 {
-            (style.padding.left, style.padding.right)
+            (padding.left, padding.right)
         } else {
-            (style.padding.top, style.padding.bottom)
+            (padding.top, padding.bottom)
         };
         taken = taken.plus(terms(padding_start)?).plus(terms(padding_end)?);
         taken.px += border_start.used_width() + border_end.used_width();

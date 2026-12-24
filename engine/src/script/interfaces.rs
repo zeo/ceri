@@ -4742,13 +4742,15 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("scroll" | "scrollTo" | "scrollBy", Access::Call) => {
-                let ((left, top), smooth) = Self::scroll_target(
-                    self.unzoomed_scroll_position(node),
-                    arguments,
-                    member.name() == "scrollBy",
-                )?;
+                let relative = member.name() == "scrollBy";
+                let ((left, top), smooth) =
+                    Self::scroll_target(self.unzoomed_scroll_position(node), arguments, relative)?;
                 let zoom = self.scroll_zoom(node);
-                self.scroll_element(node, (left * zoom, top * zoom), smooth);
+                let mut offset = (left * zoom, top * zoom);
+                if relative {
+                    offset = self.step_scroll_end(node, offset);
+                }
+                self.scroll_element(node, offset, smooth);
                 Value::Undefined
             }
             ("elementFromPoint", Access::Call) => {

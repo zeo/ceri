@@ -19025,6 +19025,39 @@ b</code></pre>
     }
 
     #[test]
+    fn a_scroll_step_snaps_only_to_what_lies_ahead_of_it() {
+        let logs = logged(
+            "<style>div{width:100px;height:100px;overflow:auto;scrollbar-width:none} \
+             i{display:block;height:80px;scroll-snap-align:start}</style>\
+             <div id=a style='scroll-snap-type:y mandatory'><i></i><i></i><i></i><i></i><i></i></div>",
+            "const at = []; \
+             for (const step of [10, 30, -10, 100, 0, 150, 1000, 10, 0, -20, -90, .4, 0, -1000, -5]) { \
+             a.scrollBy(0, step); at.push(a.scrollTop) } console.log(at.join())",
+        );
+        assert_eq!(
+            logs,
+            ["80,160,80,160,160,300,300,300,300,240,160,240,240,0,0"]
+        );
+    }
+
+    #[test]
+    fn a_table_with_collapsed_borders_has_no_padding_but_still_names_it() {
+        let logs = logged(
+            "<style>table{border-collapse:collapse;padding:5px 7px}td{width:30px;height:20px;\
+             padding:0;border:2px solid}</style><table id=a><td></table>\
+             <table id=b style='width:120px'><td></table>",
+            "for (const table of [a, b]) { const box = table.getBoundingClientRect(), \
+             style = getComputedStyle(table); \
+             console.log(box.width, box.height, table.clientWidth, style.width, style.height, \
+             style.paddingLeft) }",
+        );
+        assert_eq!(
+            logs,
+            ["34 24 34 34px 24px 7px", "120 24 120 120px 24px 7px"]
+        );
+    }
+
+    #[test]
     fn script_reads_and_steers_transitions_and_css_animations() {
         let mut browser = Browser::new(bundle(
             r#"<style>

@@ -2719,7 +2719,7 @@ impl ScriptRuntime {
             .and_then(|parent| self.node_boxes(parent).first().copied())
             .map_or(self.viewport.width, |parent| parent.rect.width);
         let padding = self.with_style(node, |style, font_size| {
-            resolve_edges(style.padding, parent_width, font_size)
+            resolve_edges(style.used_padding(), parent_width, font_size)
         })?;
         let zoom = geometry.zoom;
         let BoxGeometry { rect, border, .. } = geometry.unzoomed();
@@ -2949,7 +2949,19 @@ impl ScriptRuntime {
                 };
                 let geometry = geometry.unzoomed();
                 let (border, (left, right)) = (geometry.border, geometry.client_insets);
+                // a table element counts its borders in
+                let table = matches!(name, "clientWidth" | "clientHeight")
+                    && (self.document.borrow().element(node))
+                        .is_some_and(|element| element.name == "table")
+                    && self.with_style(node, |style, _| {
+                        matches!(
+                            style.display,
+                            crate::Display::Table | crate::Display::InlineTable
+                        )
+                    }) == Some(true);
                 number(match name {
+                    "clientWidth" if table => geometry.scrollport.width,
+                    "clientHeight" if table => geometry.scrollport.height,
                     "clientWidth" => (geometry.scrollport.width - left - right).max(0.0),
                     "clientHeight" => {
                         (geometry.scrollport.height - border.top - border.bottom).max(0.0)
@@ -5021,6 +5033,11 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             .map_or_else(|| "normal".to_string(), px),
         "width" | "height" => match geometry.filter(|_| sized) {
             Some(geometry) => {
+                let padding = if style.used_padding() == style.padding {
+                    padding
+                } else {
+                    crate::layout::ResolvedEdges::default()
+                };
                 let (extent, edges) = if property == "width" {
                     (
                         geometry.rect.width,
