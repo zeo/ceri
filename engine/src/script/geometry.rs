@@ -2218,7 +2218,11 @@ impl ScriptRuntime {
         // an inline element has no box of its own: it is the text and boxes inside it, one
         // rectangle per line
         let document = self.document.borrow();
-        if document.element(node).is_none() {
+        // but a part of a drawing that draws nothing has no size, whatever is in it
+        if document
+            .element(node)
+            .is_none_or(|element| element.namespace == crate::dom::Namespace::Svg)
+        {
             return Vec::new();
         }
         let index = measured.boxes();

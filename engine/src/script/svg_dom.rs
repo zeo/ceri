@@ -1469,9 +1469,7 @@ impl ScriptRuntime {
             "getComputedTextLength" => return Ok(advance(&characters)),
             "getCharNumAtPosition" => {
                 let (x, y) = self.svg_point(&first)?;
-                let hit = characters.iter().rposition(|c| {
-                    (c.x..=c.x + c.advance).contains(&x) && (c.top..=c.top + c.height).contains(&y)
-                });
+                let hit = characters.iter().rposition(|c| c.contains((x, y)));
                 return Ok(Value::Number(hit.map_or(-1.0, |index| index as f64)));
             }
             _ => {}
@@ -1493,18 +1491,13 @@ impl ScriptRuntime {
                 let end = index.saturating_add(count).min(characters.len());
                 advance(&characters[index..end])
             }
-            "getStartPositionOfChar" => self.svg_point_value((character.x, character.baseline)),
-            "getEndPositionOfChar" => {
-                self.svg_point_value((character.x + character.advance, character.baseline))
+            "getStartPositionOfChar" => self.svg_point_value(character.point(0.0)),
+            "getEndPositionOfChar" => self.svg_point_value(character.point(character.advance)),
+            "getExtentOfChar" => {
+                let [left, top, right, bottom] = character.extent();
+                self.svg_rect_value([left, top, right - left, bottom - top])
             }
-            "getExtentOfChar" => self.svg_rect_value([
-                character.x,
-                character.top,
-                character.advance,
-                character.height,
-            ]),
-            // glyphs are always drawn upright
-            _ => Value::Number(0.0),
+            _ => Value::Number(f64::from(character.degrees())),
         })
     }
 }

@@ -38175,7 +38175,8 @@ mod tests {
         assert!((end.width - start.width).abs() < 0.5);
         assert!(end.x + end.width <= 200.5 && end.x + end.width > 195.0);
         assert!((middle.x + middle.width / 2.0 - 100.0).abs() < 3.0);
-        assert!(measured("empty").is_none());
+        let empty = measured("empty").expect("an empty text has a box of no size");
+        assert_eq!((empty.width, empty.height), (0.0, 0.0));
     }
 
     #[test]

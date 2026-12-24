@@ -1810,9 +1810,17 @@ fn append_shaped_run(
     font_size: f32,
     features: crate::font::FontFeatures,
     origin: Point,
+    track: Option<&Track>,
 ) {
     let offsets = svg_glyph_offsets(&run.glyphs, font_size, features);
     for (index, glyph) in run.glyphs.iter().enumerate() {
+        let turn = match track {
+            Some(track) => match track.turn(origin.0 + glyph.x, glyph.advance) {
+                Some(turn) => turn,
+                None => continue,
+            },
+            None => IDENTITY,
+        };
         let Some(chosen) = &glyph.face else {
             continue;
         };
@@ -1825,7 +1833,7 @@ fn append_shaped_run(
         let base_y = origin.1 - oy;
         // font units grow upwards and user space grows downwards
         append_glyph(path, &outline.contours, |gx, gy| {
-            (left + gx * scale, base_y - gy * scale)
+            map(turn, (left + gx * scale, base_y - gy * scale))
         });
     }
 }
@@ -1895,7 +1903,7 @@ fn text_path(
         _ => x,
     };
     let mut path = Vec::new();
-    append_shaped_run(&mut path, &run, font_size, font.features, (start, y));
+    append_shaped_run(&mut path, &run, font_size, font.features, (start, y), None);
     let cell = text_cell(style.font_family, font_size, (start, y), run.width);
     let characters = run_characters(&text, &run, style, font_size, (start, y));
     Some((Rc::from(path), cell, characters))
@@ -1909,6 +1917,43 @@ pub(crate) struct Character {
     pub(crate) top: f32,
     pub(crate) advance: f32,
     pub(crate) height: f32,
+    // moves it from the straight line it is measured on to the path its text follows
+    pub(crate) turn: Affine,
+}
+
+impl Character {
+    pub(crate) fn point(&self, along: f32) -> Point {
+        map(self.turn, (self.x + along, self.baseline))
+    }
+
+    pub(crate) fn contains(&self, point: Point) -> bool {
+        invert(self.turn).is_some_and(|back| {
+            let (x, y) = map(back, point);
+            (self.x..=self.x + self.advance).contains(&x)
+                && (self.top..=self.top + self.height).contains(&y)
+        })
+    }
+
+    pub(crate) fn extent(&self) -> Extent {
+        let (right, bottom) = (self.x + self.advance, self.top + self.height);
+        let corners = [
+            (self.x, self.top),
+            (right, self.top),
+            (right, bottom),
+            (self.x, bottom),
+        ]
+        .map(|corner| map(self.turn, corner));
+        corners.iter().fold(
+            [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
+            |[left, top, right, bottom], &(x, y)| {
+                [left.min(x), top.min(y), right.max(x), bottom.max(y)]
+            },
+        )
+    }
+
+    pub(crate) fn degrees(&self) -> f32 {
+        self.turn[1].atan2(self.turn[0]).to_degrees()
+    }
 }
 
 fn run_characters(
@@ -1942,6 +1987,7 @@ fn run_characters(
                 top,
                 advance: if second { 0.0 } else { right - at },
                 height,
+                turn: IDENTITY,
             });
         }
     }
@@ -1953,37 +1999,89 @@ pub(crate) fn outline(element: &Element, viewport: Point, font_size: f32) -> Opt
     shape_path(element, viewport, font_size).map(|(path, ..)| path)
 }
 
-// the length of a path, and the point at a distance along it
-pub(crate) fn point_along(path: &[Segment], distance: f32) -> (f32, Point) {
-    // cut finely enough for the length of a curve to hold to a hundredth
-    let subpaths = flatten(path, [100.0, 0.0, 0.0, 100.0, 0.0, 0.0]);
-    let mut total = 0.0_f64;
-    let mut found = None;
-    let mut last = (0.0, 0.0);
-    let distance = f64::from(distance.max(0.0));
-    for (mut points, closed) in subpaths {
-        if closed {
-            points.push(points[0]);
-        }
-        for edge in points.windows(2) {
-            let (from, to) = (edge[0], edge[1]);
-            let length = f64::from(to.0 - from.0).hypot(f64::from(to.1 - from.1));
-            if found.is_none() && total + length >= distance {
-                let part = if length > 0.0 {
-                    ((distance - total) / length) as f32
-                } else {
-                    0.0
-                };
-                found = Some((
-                    from.0 + (to.0 - from.0) * part,
-                    from.1 + (to.1 - from.1) * part,
-                ));
+// a path cut into straight edges, each with the distance along the path it starts at
+#[derive(Debug)]
+struct Track {
+    edges: Vec<(f64, Point, Point)>,
+    length: f64,
+    // where a text following the path starts
+    offset: f32,
+}
+
+impl Track {
+    fn of(path: &[Segment]) -> Self {
+        let mut edges = Vec::new();
+        let mut length = 0.0_f64;
+        // cut finely enough for the length of a curve to hold to a hundredth
+        for (mut points, closed) in flatten(path, [100.0, 0.0, 0.0, 100.0, 0.0, 0.0]) {
+            if closed {
+                points.push(points[0]);
             }
-            total += length;
-            last = to;
+            for edge in points.windows(2) {
+                edges.push((length, edge[0], edge[1]));
+                length += f64::from(edge[1].0 - edge[0].0).hypot(f64::from(edge[1].1 - edge[0].1));
+            }
+        }
+        Self {
+            edges,
+            length,
+            offset: 0.0,
         }
     }
-    (total as f32, found.unwrap_or(last))
+
+    fn reversed(mut self) -> Self {
+        self.edges.reverse();
+        let mut start = 0.0;
+        for (at, from, to) in &mut self.edges {
+            std::mem::swap(from, to);
+            *at = start;
+            start += f64::from(to.0 - from.0).hypot(f64::from(to.1 - from.1));
+        }
+        self
+    }
+
+    // the point at a distance along the path, held to its ends, and the way it heads there
+    fn at(&self, distance: f32) -> (Point, Point) {
+        let distance = f64::from(distance).clamp(0.0, self.length);
+        let after = self.edges.partition_point(|edge| edge.0 < distance);
+        let Some(&(start, from, to)) = self.edges.get(after.saturating_sub(1)) else {
+            return ((0.0, 0.0), (1.0, 0.0));
+        };
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = dx.hypot(dy);
+        if length == 0.0 {
+            return (to, (1.0, 0.0));
+        }
+        let part = (((distance - start) as f32) / length).min(1.0);
+        (
+            (from.0 + dx * part, from.1 + dy * part),
+            (dx / length, dy / length),
+        )
+    }
+
+    // what moves a glyph from a straight line onto the path; none for one past either end
+    fn turn(&self, x: f32, advance: f32) -> Option<Affine> {
+        let middle = x + advance / 2.0;
+        let distance = middle + self.offset;
+        if distance < 0.0 || f64::from(distance) > self.length {
+            return None;
+        }
+        let (point, (cos, sin)) = self.at(distance);
+        Some([
+            cos,
+            sin,
+            -sin,
+            cos,
+            point.0 - cos * middle,
+            point.1 - sin * middle,
+        ])
+    }
+}
+
+// the length of a path, and the point at a distance along it
+pub(crate) fn point_along(path: &[Segment], distance: f32) -> (f32, Point) {
+    let track = Track::of(path);
+    (track.length as f32, track.at(distance).0)
 }
 
 // whether a point in the path's own coordinate space lies on its stroke, painted or not
@@ -2755,6 +2853,46 @@ fn render_children(
     })
 }
 
+// an element that draws nothing still has a box, of no size
+fn empty_extent(transform: Affine, origin: Point) -> Extent {
+    let (x, y) = map(transform, origin);
+    [x, y, x, y]
+}
+
+thread_local! {
+    static SYSTEM_LANGUAGE: RefCell<String> = RefCell::new("en-US".to_owned());
+}
+
+pub(crate) fn set_system_language(language: &str) {
+    SYSTEM_LANGUAGE.with(|held| language.clone_into(&mut held.borrow_mut()));
+}
+
+// whether the user's language is listed and no unknown extension is asked for
+fn conditions_hold(element: &Element) -> bool {
+    let extensions = svg_attr(element, "requiredExtensions").is_none_or(|listed| {
+        !listed.trim().is_empty()
+            && listed.split_ascii_whitespace().all(|extension| {
+                matches!(
+                    extension,
+                    "http://www.w3.org/1999/xhtml" | "http://www.w3.org/1998/Math/MathML"
+                )
+            })
+    });
+    extensions
+        && svg_attr(element, "systemLanguage").is_none_or(|listed| {
+            SYSTEM_LANGUAGE.with(|held| {
+                let held = held.borrow();
+                listed.split(',').map(str::trim).any(|language| {
+                    !language.is_empty()
+                        && held
+                            .get(..language.len())
+                            .is_some_and(|start| start.eq_ignore_ascii_case(language))
+                        && matches!(held.as_bytes().get(language.len()), None | Some(b'-'))
+                })
+            })
+        })
+}
+
 fn is_non_rendering_tag(name: &str) -> bool {
     matches!(
         name,
@@ -2798,6 +2936,9 @@ fn render(
     if is_non_rendering_tag(element.name.as_str()) {
         return None;
     }
+    if !conditions_hold(element) {
+        return None;
+    }
     let (style, font_size) = (walk.style_of)(node, parent.0, parent.1, parent.2);
     if style.display == Display::None {
         return None;
@@ -2833,6 +2974,17 @@ fn render(
         "g" | "a" => {
             let child_text = parent.1.child(&style);
             render_children(walk, node, (&style, &child_text, font_size), frame, target)
+        }
+        "switch" => {
+            let chosen = document.element_children(node).find(|&child| {
+                document.element(child).is_some_and(|child| {
+                    child.namespace == Namespace::Svg && conditions_hold(child)
+                })
+            });
+            let child_text = parent.1.child(&style);
+            chosen.and_then(|child| {
+                render(walk, child, (&style, &child_text, font_size), frame, target)
+            })
         }
         "svg" => {
             let x = length_attribute(element, "x", frame.size.0, font_size).unwrap_or(0.0);
@@ -2910,6 +3062,13 @@ fn render(
                     {
                         target.push(Item::ForeignObject(item.clone()));
                     }
+                    if drawn {
+                        walk.outlines.push((
+                            walk.use_owner.unwrap_or(node),
+                            rounded_rect(x, y, width, height, 0.0, 0.0).into(),
+                            frame.transform,
+                        ));
+                    }
                     if walk.using.is_empty() {
                         walk.foreign_objects.push(item);
                     }
@@ -2985,10 +3144,22 @@ fn render(
         }),
     };
     // what a use draws belongs to the use, not to the element it copies
-    if let Some(extent) = extent
-        && walk.using.is_empty()
-    {
-        walk.extents.push((node, extent));
+    if walk.using.is_empty() {
+        let origin = || {
+            let at = |name, reference| {
+                length_attribute(element, name, reference, font_size).unwrap_or(0.0)
+            };
+            let origin = match element.name.as_str() {
+                "svg" | "use" => (at("x", frame.size.0), at("y", frame.size.1)),
+                "g" | "a" | "switch" | "text" | "image" | "path" | "rect" | "circle"
+                | "ellipse" | "line" | "polyline" | "polygon" => (0.0, 0.0),
+                _ => return None,
+            };
+            Some(empty_extent(frame.transform, origin))
+        };
+        if let Some(extent) = extent.or_else(origin) {
+            walk.extents.push((node, extent));
+        }
     }
     if needs_own && !own.is_empty() {
         let bbox = if has_effects {
@@ -3140,6 +3311,59 @@ struct TextSpan {
     anchor: u8,
     baseline: u8,
     from_tspan: bool,
+    follows: Option<Rc<Following>>,
+}
+
+// the path a textPath's text follows, none when it refers to no path and draws nothing
+struct Following(Option<Track>);
+
+fn followed_path(document: &Document, element: &Element, font_size: f32) -> Following {
+    note_reference_read();
+    let path = svg_attr(element, "href")
+        .or_else(|| svg_attr(element, "xlink:href"))
+        .and_then(|href| href.trim().strip_prefix('#'))
+        .and_then(|id| document.find_element_by_id(id))
+        .and_then(|id| document.element(id))
+        .filter(|path| path.namespace == Namespace::Svg && path.name == "path");
+    let Some(path) = path else {
+        return Following(None);
+    };
+    let (segments, _) = parse_path_cached(path.attr("d").unwrap_or_default());
+    let transform = path.attr("transform").and_then(parse_transform);
+    let transform = transform.unwrap_or(IDENTITY);
+    let moved: Vec<Segment> = segments
+        .iter()
+        .map(|&segment| match segment {
+            Segment::Move(to) => Segment::Move(map(transform, to)),
+            Segment::Line(to) => Segment::Line(map(transform, to)),
+            Segment::Cubic(a, b, to) => {
+                Segment::Cubic(map(transform, a), map(transform, b), map(transform, to))
+            }
+            Segment::Close => Segment::Close,
+        })
+        .collect();
+    let mut track = Track::of(&moved);
+    if track.edges.is_empty() {
+        return Following(None);
+    }
+    if svg_attr(element, "side") == Some("right") {
+        track = track.reversed();
+    }
+    let length = track.length as f32;
+    let start = svg_attr(element, "startOffset").unwrap_or_default().trim();
+    let offset = parse_number(start)
+        .or_else(|| crate::css::parse_length(start)?.resolve(length, font_size))
+        .filter(|offset| offset.is_finite())
+        .unwrap_or(0.0);
+    let scale = path
+        .attrs
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("pathLength"))
+        .and_then(|(_, value)| parse_number(value.trim()))
+        .filter(|&authored| authored > 0.0 && !start.ends_with('%'))
+        .map_or(1.0, |authored| length / authored);
+    track.offset = offset * scale;
+    Following(Some(track))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3154,7 +3378,9 @@ fn collect_text_spans(
     places: &mut TextPlaces,
     prev_space: &mut bool,
     spans: &mut Vec<TextSpan>,
+    parts: &mut Vec<NodeId>,
     from_tspan: bool,
+    follows: Option<&Rc<Following>>,
     depth: usize,
 ) {
     if depth >= MAX_DEPTH {
@@ -3205,23 +3431,35 @@ fn collect_text_spans(
                     anchor: inherited_anchor,
                     baseline,
                     from_tspan,
+                    follows: follows.cloned(),
                 });
             }
             continue;
         }
         let Some(el) = document
             .element(child)
-            .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("tspan"))
+            .filter(|el| el.namespace == Namespace::Svg)
         else {
             continue;
         };
+        let is_path = el.name.eq_ignore_ascii_case("textpath");
+        let is_tspan = el.name.eq_ignore_ascii_case("tspan");
+        // a path inside a path has no box
+        if !(is_tspan || el.name == "a" || is_path && follows.is_none()) || !conditions_hold(el) {
+            continue;
+        }
         let child_text = parent_text.child(style);
         let (span_style, span_font) = (walk.style_of)(child, style, &child_text, font_size);
         if span_style.display == Display::None {
             continue;
         }
+        parts.push(child);
         let before = places.places.clone();
-        places.enter(el, viewport, span_font);
+        if is_tspan {
+            places.enter(el, viewport, span_font);
+        }
+        let own_path = is_path.then(|| Rc::new(followed_path(document, el, span_font)));
+        let first_span = spans.len();
         let span_anchor = if span_style.svg.extras != 0 && span_style.svg.extras().text_anchor != 0
         {
             span_style.svg.extras().text_anchor
@@ -3245,10 +3483,17 @@ fn collect_text_spans(
             places,
             prev_space,
             spans,
+            parts,
             true,
+            own_path.as_ref().or(follows),
             depth + 1,
         );
         places.leave(before);
+        // a text on a path is placed from the start of the path
+        if is_path && let Some(first) = spans.get_mut(first_span) {
+            first.explicit_x.get_or_insert(0.0);
+            first.explicit_y.get_or_insert(0.0);
+        }
     }
 }
 
@@ -3261,14 +3506,10 @@ fn render_text(
     target: &mut Vec<Item>,
 ) -> Option<Extent> {
     let document = walk.document;
-    let has_tspan = document.element_children(node).any(|child| {
-        document.element(child).is_some_and(|el| {
-            el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("tspan")
-        })
-    });
+    let has_parts = document.element_children(node).next().is_some();
     let mut places = TextPlaces::default();
     places.enter(element, frame.size, font_size);
-    if !has_tspan && places.places.len() <= 1 {
+    if !has_parts && places.places.len() <= 1 {
         let (path, cell, characters) =
             text_path(document, node, element, style, font_size, frame.size)?;
         let shape_bbox = if matches!(style.svg.fill, Paint::Server(_))
@@ -3303,6 +3544,7 @@ fn render_text(
     // leading whitespace in svg text is trimmed
     let mut prev_space = true;
     let mut spans = Vec::new();
+    let mut parts = Vec::new();
     collect_text_spans(
         walk,
         node,
@@ -3314,7 +3556,9 @@ fn render_text(
         &mut places,
         &mut prev_space,
         &mut spans,
+        &mut parts,
         false,
+        None,
         frame.depth,
     );
     // trim trailing whitespace across the final span
@@ -3327,14 +3571,12 @@ fn render_text(
             break;
         }
     }
-    if spans.is_empty() {
-        return None;
-    }
-
+    let mut part_extents: HashMap<NodeId, Option<Extent>> = HashMap::default();
     let fonts = crate::font::active_fonts();
     let mut total_extent: Option<Extent> = None;
     let mut cursor_x = 0.0_f32;
     let mut cursor_y = 0.0_f32;
+    let mut drawn_to = (0.0, 0.0);
     let mut idx = 0;
     while idx < spans.len() {
         // group spans into one text chunk until the next span with an explicit x or y
@@ -3368,8 +3610,29 @@ fn render_text(
         };
         cursor_x = cx + anchor_shift;
         cursor_y = cy;
-
+        // what follows a text on a path goes on from the end of the path, or from the
+        // last letter drawn when there is no path
+        let mut moved = (0.0, 0.0);
+        let mut left: Option<Point> = None;
         for (span, run, features, span_x, span_y) in shaped_runs {
+            let track = match span.follows.as_deref() {
+                Some(Following(track)) => {
+                    let end = track
+                        .as_ref()
+                        .map_or(drawn_to, |track| track.at(track.length as f32).0);
+                    left = Some(end);
+                    moved = (0.0, 0.0);
+                    track.as_ref()
+                }
+                None => {
+                    if let Some(end) = left.take() {
+                        moved = (end.0 - span_x - anchor_shift, end.1 - span_y);
+                    }
+                    None
+                }
+            };
+            let hidden = span.follows.is_some() && track.is_none();
+            let (span_x, span_y) = (span_x + moved.0, span_y + moved.1);
             let base_y = span_y
                 + svg_baseline_shift(
                     span.baseline,
@@ -3384,30 +3647,65 @@ fn render_text(
                 span.font_size,
                 features,
                 (span_x + anchor_shift, base_y),
+                track,
             );
             if walk.use_owner.is_none() {
-                let characters = run_characters(
+                let mut characters = run_characters(
                     &span.text,
                     &run,
                     &span.style,
                     span.font_size,
                     (span_x + anchor_shift, base_y),
                 );
+                if span.follows.is_some() {
+                    for character in &mut characters {
+                        // a letter off the path has no place at all
+                        character.turn = track
+                            .and_then(|track| track.turn(character.x, character.advance))
+                            .unwrap_or_default();
+                    }
+                }
                 walk.characters.extend(
                     characters
                         .into_iter()
                         .map(|character| (span.node, character)),
                 );
             }
-            let cell = text_cell(
-                span.style.font_family,
-                span.font_size,
-                (span_x + anchor_shift, base_y),
-                run.width,
-            );
-            total_extent = union(total_extent, extent(&cell, frame.transform));
-            walk.outlines
-                .push((walk.use_owner.unwrap_or(node), cell, frame.transform));
+            if hidden {
+                continue;
+            }
+            if track.is_none() {
+                drawn_to = (span_x + anchor_shift + run.width, span_y);
+            }
+            let mut cells = Vec::new();
+            let mut add_cell = |x: f32, width: f32, transform: Affine| {
+                let baseline = (span_x + anchor_shift + x, base_y);
+                let cell = text_cell(span.style.font_family, span.font_size, baseline, width);
+                cells.push((cell, transform));
+            };
+            if let Some(track) = track {
+                for glyph in &run.glyphs {
+                    let x = span_x + anchor_shift + glyph.x;
+                    if let Some(turn) = track.turn(x, glyph.advance) {
+                        add_cell(glyph.x, glyph.advance, multiply(frame.transform, turn));
+                    }
+                }
+            } else {
+                add_cell(0.0, run.width, frame.transform);
+            }
+            let mut run_extent = None;
+            for (cell, transform) in cells {
+                run_extent = union(run_extent, extent(&cell, transform));
+                walk.outlines
+                    .push((walk.use_owner.unwrap_or(span.node), cell, transform));
+            }
+            total_extent = union(total_extent, run_extent);
+            let around =
+                std::iter::successors(document.parent(span.node), |&id| document.parent(id));
+            for part in around.take_while(|&part| part != node) {
+                let held = part_extents.entry(part).or_default();
+                *held = union(*held, run_extent);
+            }
             if segs.is_empty() {
                 continue;
             }
@@ -3435,6 +3733,14 @@ fn render_text(
                     target.push(shape_item);
                 }
             }
+        }
+    }
+    if walk.using.is_empty() {
+        for part in parts {
+            walk.frames.push((part, frame.transform));
+            let extent = part_extents.get(&part).copied().flatten();
+            let extent = extent.unwrap_or_else(|| empty_extent(frame.transform, (0.0, 0.0)));
+            walk.extents.push((part, extent));
         }
     }
     total_extent

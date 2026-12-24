@@ -973,6 +973,26 @@ static INTERFACES: &[Interface] = &[
         ],
     },
     Interface {
+        name: "SVGTextPathElement",
+        parent: "SVGTextContentElement",
+        members: &[
+            ("startOffset", Animated("startOffset", Length, "0")),
+            (
+                "method",
+                Animated("method", Enumeration(&["align", "stretch"]), "align"),
+            ),
+            (
+                "spacing",
+                Animated("spacing", Enumeration(&["auto", "exact"]), "exact"),
+            ),
+            ("href", SVG_HREF),
+            (
+                "side",
+                Animated("side", Enumeration(&["left", "right"]), "left"),
+            ),
+        ],
+    },
+    Interface {
         name: "SVGGradientElement",
         parent: "SVGElement",
         members: &[
@@ -2294,6 +2314,17 @@ pub(super) fn create(
                 ("LENGTHADJUST_SPACING", 1.0),
                 ("LENGTHADJUST_SPACINGANDGLYPHS", 2.0),
             ],
+            "SVGTextPathElement" => &[
+                ("TEXTPATH_METHODTYPE_UNKNOWN", 0.0),
+                ("TEXTPATH_METHODTYPE_ALIGN", 1.0),
+                ("TEXTPATH_METHODTYPE_STRETCH", 2.0),
+                ("TEXTPATH_SPACINGTYPE_UNKNOWN", 0.0),
+                ("TEXTPATH_SPACINGTYPE_AUTO", 1.0),
+                ("TEXTPATH_SPACINGTYPE_EXACT", 2.0),
+                ("TEXTPATH_SIDETYPE_UNKNOWN", 0.0),
+                ("TEXTPATH_SIDETYPE_LEFT", 1.0),
+                ("TEXTPATH_SIDETYPE_RIGHT", 2.0),
+            ],
             _ => &[],
         };
         for &(name, value) in constants {
@@ -2398,6 +2429,7 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "symbol" => "SVGSymbolElement",
                 "text" => "SVGTextElement",
                 "tspan" => "SVGTSpanElement",
+                "textPath" | "textpath" => "SVGTextPathElement",
                 "linearGradient" | "lineargradient" => "SVGLinearGradientElement",
                 "radialGradient" | "radialgradient" => "SVGRadialGradientElement",
                 "stop" => "SVGStopElement",

@@ -2337,6 +2337,7 @@ impl Browser {
 
     // the default locale for Intl and navigator.language; without one, en-US
     pub fn with_locale(mut self, locale: String) -> Self {
+        crate::svg::set_system_language(&locale);
         self.locale = Some(locale);
         self
     }
@@ -19037,6 +19038,86 @@ b</code></pre>
         assert_eq!(
             logs,
             ["80,160,80,160,160,300,300,300,300,240,160,240,240,0,0"]
+        );
+    }
+
+    #[test]
+    fn a_group_is_as_large_as_the_foreign_objects_it_draws() {
+        let found = logged(
+            r#"<style>*{margin:0}p{width:60px;height:30px}</style>
+            <svg width=200 height=100>
+            <g id=a><foreignObject x=5 y=2 width=0 height=0><p>h</p></foreignObject></g>
+            <g id=b><foreignObject x=5 y=2 width=20 height=10><p>h</p></foreignObject></g>
+            <g id=c><foreignObject x=5 y=2 width=20 height=0><p>h</p></foreignObject>
+            <rect x=50 y=50 width=10 height=10></rect></g>
+            <g id=d transform="translate(10 10)">
+            <foreignObject x=5 y=2 width=20 height=10><p>h</p></foreignObject></g></svg>"#,
+            "for (const g of document.querySelectorAll('g')) {
+                const r = g.getBoundingClientRect(), b = g.getBBox();
+                console.log([g.id, r.x, r.y, r.width, r.height, b.x, b.y, b.width, b.height].join());
+            }",
+        );
+        assert_eq!(
+            found,
+            [
+                "a,0,0,0,0,0,0,0,0",
+                "b,5,2,20,10,5,2,20,10",
+                "c,50,50,10,10,50,50,10,10",
+                "d,15,12,20,10,5,2,20,10",
+            ]
+        );
+    }
+
+    #[test]
+    fn parts_of_an_svg_text_and_empty_elements_have_boxes_of_their_own() {
+        let found = logged(
+            r##"<style>*{margin:0}svg{font:20px monospace}</style>
+            <svg width=300 height=200><path id=p d="M100 50V150"></path>
+            <text x=10 y=40>ab<tspan id=a>cd<a id=b>e</a></tspan><tspan id=c></tspan></text>
+            <text>x<textPath id=d href=#p startOffset="50%">hi</textPath>z</text>
+            <text>x<textPath id=e href=#none>hi</textPath><tspan id=o>z</tspan></text>
+            <g id=f transform="translate(10 20)"></g><rect id=g></rect><foo id=h></foo>
+            <use id=i x=4 y=5></use>
+            <switch id=j><g id=k systemLanguage=xx></g><g id=l requiredExtensions="u:v"></g>
+            <rect id=m width=5 height=6></rect><rect id=n width=50 height=60></rect></switch>
+            </svg>"##,
+            "const round = value => Math.round(value * 10) / 10;
+            const box = id => { const e = document.getElementById(id), r = e.getBoundingClientRect();
+                return [r.width, r.height].map(round) + ' ' + e.getClientRects().length; };
+            const [a, b, d] = ['a', 'b', 'd'].map(id => document.getElementById(id));
+            const letter = b.getBoundingClientRect(), run = d.getBoundingClientRect();
+            console.log(round(a.getBoundingClientRect().width / letter.width),
+                round(letter.x - a.getBoundingClientRect().x - 2 * letter.width));
+            console.log(round(run.height / letter.width), round(run.width / letter.height),
+                round(run.y), d.getRotationOfChar(1), d.getStartPositionOfChar(0).x,
+                round(d.getStartPositionOfChar(0).y));
+            for (const id of 'cefghijklmn') console.log(id, box(id));
+            const f = document.getElementById('f').getBoundingClientRect();
+            console.log(f.x, f.y);
+            const e = document.getElementById('e'), o = document.getElementById('o');
+            console.log(e.getNumberOfChars(), e.getExtentOfChar(1).width,
+                round(o.getBoundingClientRect().x / letter.width), e instanceof SVGTextPathElement,
+                d.startOffset.baseVal.valueAsString, e.side.baseVal);",
+        );
+        assert_eq!(
+            found,
+            [
+                "3 0",
+                "2 1 100 90 100 100",
+                "c 0,0 1",
+                "e 0,0 1",
+                "f 0,0 1",
+                "g 0,0 1",
+                "h 0,0 0",
+                "i 0,0 1",
+                "j 5,6 1",
+                "k 0,0 0",
+                "l 0,0 0",
+                "m 5,6 1",
+                "n 0,0 0",
+                "10 20",
+                "2 0 1 true 50% 1",
+            ]
         );
     }
 
