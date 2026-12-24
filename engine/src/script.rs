@@ -103,6 +103,11 @@ mod mediarecorder;
 #[cfg(not(feature = "media"))]
 #[path = "script/off/mediarecorder.rs"]
 mod mediarecorder;
+#[cfg(feature = "media")]
+mod microphone;
+#[cfg(not(feature = "media"))]
+#[path = "script/off/microphone.rs"]
+mod microphone;
 mod modules;
 mod nist_curves;
 mod notifications;
@@ -1942,6 +1947,7 @@ pub struct ScriptRuntime {
     pointer_lock: pointer_lock::PointerLock,
     wake_locks: wake_lock::WakeLocks,
     media_session: media_session::MediaSession,
+    microphones: microphone::MicrophoneState,
     gamepads: gamepad::PageGamepads,
     // document.fonts and the faces it holds
     font_set: RefCell<Option<object::ObjectHandle>>,
@@ -3259,6 +3265,7 @@ impl ScriptRuntime {
             pointer_lock: pointer_lock::PointerLock::default(),
             wake_locks: wake_lock::WakeLocks::default(),
             media_session: media_session::MediaSession::default(),
+            microphones: microphone::MicrophoneState::default(),
             gamepads: gamepad::PageGamepads::default(),
             font_set: RefCell::new(None),
             font_set_faces: RefCell::new(Vec::new()),
@@ -6572,6 +6579,7 @@ impl ScriptRuntime {
         self.pump_view_transition()?;
         self.pump_gamepads()?;
         self.pump_media_session()?;
+        self.pump_microphones()?;
         {
             let _profile = crate::profile::scope("script: cycles");
             self.collect_if_due();
@@ -19036,6 +19044,7 @@ impl ScriptRuntime {
             pointer_lock: _,
             wake_locks: _,
             media_session: _,
+            microphones: _,
             gamepads: _,
             font_set: _,
             font_set_faces: _,
@@ -19318,6 +19327,7 @@ impl ScriptRuntime {
         }
         self.wake_locks.trace(tracer);
         self.media_session.trace(tracer);
+        self.microphones.trace(tracer);
         self.gamepads.trace(tracer);
         for req in self.lock_queue.borrow().iter() {
             req.trace(tracer);

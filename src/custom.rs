@@ -1172,6 +1172,8 @@ fn attach_browser_devices(browser: Box<Browser>) -> Box<Browser> {
 
 #[cfg(feature = "media")]
 pub fn with_desktop_media(browser: Browser) -> Browser {
+    #[cfg(windows)]
+    let browser = browser.with_microphones(Arc::new(crate::microphones::DesktopMicrophones));
     browser
         .with_audio_device(Rc::new(DesktopAudio))
         .with_media_decoder(Arc::new(DesktopVideo))

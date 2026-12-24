@@ -29,11 +29,14 @@ pub(super) enum NavFunction {
     SendBeacon,
     JavaEnabled,
     MediaError(&'static str),
+    DeviceField(&'static str),
+    DeviceJson,
+    DeviceCapabilities,
     // a member of navigator.plugins or navigator.mimeTypes, which are empty as ceri has none
     NoPlugins(&'static str),
     PostTask,
     Yield,
-    // ceri reaches no camera, microphone or screen capture, as the permissions answer
+    // ceri reaches no camera or screen capture, as the permissions answer
     EnumerateDevices,
     GetUserMedia,
     GetDisplayMedia,
@@ -117,6 +120,9 @@ pub(super) struct NavigatorInterfaces {
     pub(super) user_activation: ObjectHandle,
     permission_status: ObjectHandle,
     pub(super) media_devices: ObjectHandle,
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
+    input_device_info: ObjectHandle,
+    pub(super) overconstrained_error: ObjectHandle,
     pub(super) cookie_store: ObjectHandle,
     pub(super) service_workers: ObjectHandle,
     pub(super) media_session: ObjectHandle,
@@ -399,7 +405,30 @@ pub(super) fn create(
         let get = native(NavFunction::MediaError(name));
         build.getter(&media_error, name, get, None);
     }
+    let media_device_info = plain(object_prototype, "MediaDeviceInfo");
+    for name in DEVICE_FIELDS {
+        let get = native(NavFunction::DeviceField(name));
+        build.getter(&media_device_info, name, get, None);
+    }
+    method(&media_device_info, "toJSON", NavFunction::DeviceJson, 0);
+    let input_device_info = plain(&media_device_info, "InputDeviceInfo");
+    method(
+        &input_device_info,
+        "getCapabilities",
+        NavFunction::DeviceCapabilities,
+        0,
+    );
+    let overconstrained_error = plain(object_prototype, "OverconstrainedError");
+    let constructor = build.constructor(
+        Native::OverconstrainedError,
+        "OverconstrainedError",
+        1,
+        &overconstrained_error,
+    );
+    globals.push(("OverconstrainedError", Value::Object(constructor)));
     for (prototype, name) in [
+        (&media_device_info, "MediaDeviceInfo"),
+        (&input_device_info, "InputDeviceInfo"),
         (&clipboard, "Clipboard"),
         (&custom_elements, "CustomElementRegistry"),
         (&media_error, "MediaError"),
@@ -447,6 +476,8 @@ pub(super) fn create(
         user_activation,
         permission_status,
         media_devices,
+        input_device_info,
+        overconstrained_error,
         cookie_store,
         service_workers,
         media_session: super::wake_lock::instance(&media_session),
@@ -463,6 +494,8 @@ pub(super) fn create(
     }
 }
 
+const DEVICE_FIELDS: [&str; 4] = ["deviceId", "kind", "label", "groupId"];
+
 fn media_error_slot(name: &str) -> String {
     format!("{PRIVATE_PREFIX}{name}")
 }
@@ -472,6 +505,7 @@ fn permission_state(
     name: &str,
     notifications: &str,
     wake_lock: &'static str,
+    microphone: &'static str,
 ) -> Option<&'static str> {
     Some(match name {
         "notifications" | "push" => match notifications {
@@ -480,10 +514,10 @@ fn permission_state(
             _ => "prompt",
         },
         "screen-wake-lock" => wake_lock,
+        "microphone" => microphone,
         "clipboard-read" | "clipboard-write" | "persistent-storage" => "granted",
         "geolocation"
         | "camera"
-        | "microphone"
         | "midi"
         | "background-sync"
         | "background-fetch"
@@ -505,6 +539,96 @@ fn permission_state(
 }
 
 impl ScriptRuntime {
+    fn get_user_media(&mut self, constraints: &Value) -> Result<PromiseHandle, ScriptError> {
+        const FAILED: &str = "Failed to execute 'getUserMedia' on 'MediaDevices': ";
+        let [audio, video] = if matches!(constraints, Value::Undefined | Value::Null) {
+            [Value::Undefined, Value::Undefined]
+        } else if is_primitive(constraints) {
+            return Err(self.type_error(format!(
+                "{FAILED}The provided value is not of type 'UserMediaStreamConstraints'."
+            )));
+        } else {
+            [
+                self.get_property(constraints, "audio")?,
+                self.get_property(constraints, "video")?,
+            ]
+        };
+        if !audio.truthy() && !video.truthy() {
+            return Err(self.type_error(format!(
+                "{FAILED}At least one of audio and video must be requested"
+            )));
+        }
+        let refusal = if !video.truthy() {
+            if let Some(opening) = self.open_microphone(&audio)? {
+                return Ok(opening);
+            }
+            dom_exception("NotAllowedError", "Permission denied")
+        } else if self.microphone_permission() == "granted" {
+            dom_exception("NotFoundError", "Requested device not found")
+        } else {
+            dom_exception("NotAllowedError", "Permission denied")
+        };
+        Ok(self.rejected_promise_value(refusal))
+    }
+
+    fn device_field(&mut self, this: &Value, name: &str) -> Result<Value, ScriptError> {
+        if let Value::Object(info) = this
+            && let Some(Slot::Data(value)) = info
+                .borrow()
+                .property(&media_error_slot(name))
+                .map(|property| property.slot.clone())
+        {
+            return Ok(value);
+        }
+        Err(self.type_error("Illegal invocation"))
+    }
+
+    #[cfg(feature = "media")]
+    pub(super) fn device_info(&self, fields: [String; 4]) -> Value {
+        let info = super::wake_lock::instance(&self.intrinsics.navigator_apis.input_device_info);
+        for (name, value) in DEVICE_FIELDS.into_iter().zip(fields) {
+            info.borrow_mut().define(
+                media_error_slot(name),
+                Property::hidden(Value::String(value.into())),
+            );
+        }
+        Value::Object(info)
+    }
+
+    pub(super) fn overconstrained(&self, constraint: &str, message: &str) -> Value {
+        let error =
+            super::wake_lock::instance(&self.intrinsics.navigator_apis.overconstrained_error);
+        for (name, value) in [
+            ("name", Value::String("OverconstrainedError".into())),
+            ("message", Value::String(message.into())),
+            ("code", Value::Number(0.0)),
+            ("constraint", Value::String(constraint.into())),
+        ] {
+            error
+                .borrow_mut()
+                .define(name.to_string(), Property::hidden(value));
+        }
+        Value::Object(error)
+    }
+
+    pub(super) fn construct_overconstrained(
+        &mut self,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let [constraint, message] = [0, 1].map(|index| arguments.get(index).cloned());
+        let Some(constraint) = constraint else {
+            return Err(self.type_error(
+                "Failed to construct 'OverconstrainedError': 1 argument required, but only 0 present.",
+            ));
+        };
+        let constraint = self.coerce_string(constraint)?;
+        let message = match message {
+            None | Some(Value::Undefined) => String::new(),
+            Some(message) => self.coerce_string(message)?,
+        };
+        Ok(self.overconstrained(&constraint, &message))
+    }
+
     // a trusted press or key marks the page as activated by its user
     pub(crate) fn note_activation(&mut self) {
         self.activated_at = Some(self.clock);
@@ -741,9 +865,12 @@ impl ScriptRuntime {
                 }
                 let name = self.get_property(&first, "name")?;
                 let name = self.coerce_string(name)?;
-                let Some(state) =
-                    permission_state(&name, self.notice_permission(), self.wake_lock_permission())
-                else {
+                let Some(state) = permission_state(
+                    &name,
+                    self.notice_permission(),
+                    self.wake_lock_permission(),
+                    self.microphone_permission(),
+                ) else {
                     return Ok(Value::Promise(self.rejected_promise(format!("Failed to execute 'query' on 'Permissions': The provided value '{name}' is not a valid enum value of type PermissionName."))));
                 };
                 let prototype = self.intrinsics.navigator_apis.permission_status.clone();
@@ -783,29 +910,45 @@ impl ScriptRuntime {
                 Ok(Value::Promise(self.fulfilled_promise(Value::Bool(true))))
             }
             NavFunction::LocksRequest => self.request_lock(arguments),
-            NavFunction::EnumerateDevices => Ok(Value::Promise(
-                self.fulfilled_promise(Self::new_array(Vec::new())),
-            )),
-            NavFunction::GetUserMedia | NavFunction::GetDisplayMedia => {
-                let constraints = arguments.first().cloned().unwrap_or(Value::Undefined);
-                let mut wants = false;
-                for kind in ["audio", "video"] {
-                    if !is_primitive(&constraints) {
-                        let wanted = self.get_property(&constraints, kind)?;
-                        wants |= wanted.truthy();
-                    }
-                }
-                let rejection = if matches!(function, NavFunction::GetUserMedia) && !wants {
-                    self.make_error(
-                        "TypeError",
-                        "Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested",
-                    )
-                } else {
-                    dom_exception("NotAllowedError", "Permission denied")
-                };
-                Ok(Value::Promise(self.rejected_promise_value(rejection)))
+            NavFunction::EnumerateDevices => {
+                let listed = self.list_microphones();
+                Ok(Value::Promise(listed.unwrap_or_else(|| {
+                    self.fulfilled_promise(Self::new_array(Vec::new()))
+                })))
             }
-            NavFunction::SupportedConstraints => Ok(plain_object(Vec::new())),
+            NavFunction::GetUserMedia => {
+                let constraints = arguments.first().cloned().unwrap_or(Value::Undefined);
+                Ok(Value::Promise(match self.get_user_media(&constraints) {
+                    Ok(opening) => opening,
+                    Err(error) => {
+                        let reason = self.take_thrown(error);
+                        self.rejected_promise_value(reason)
+                    }
+                }))
+            }
+            NavFunction::GetDisplayMedia => Ok(Value::Promise(
+                self.rejected_promise_value(dom_exception("NotAllowedError", "Permission denied")),
+            )),
+            NavFunction::DeviceField(name) => self.device_field(&this, name),
+            NavFunction::DeviceJson => {
+                let mut fields = Vec::with_capacity(DEVICE_FIELDS.len());
+                for name in DEVICE_FIELDS {
+                    fields.push((name.to_string(), self.device_field(&this, name)?));
+                }
+                Ok(plain_object(fields))
+            }
+            NavFunction::DeviceCapabilities => {
+                let mut fields = Vec::new();
+                for name in ["deviceId", "groupId"] {
+                    fields.push((name.to_string(), self.device_field(&this, name)?));
+                }
+                Ok(plain_object(fields))
+            }
+            NavFunction::SupportedConstraints => Ok(plain_object(
+                super::microphone::CONSTRAINTS
+                    .iter()
+                    .map(|name| ((*name).to_string(), Value::Bool(true))),
+            )),
             NavFunction::RegisterWorker => {
                 Ok(Value::Promise(self.rejected_promise_value(dom_exception(
                     "NotSupportedError",

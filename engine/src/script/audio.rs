@@ -46,6 +46,7 @@ pub(crate) enum AudioClass {
     WaveShaper,
     MediaStreamDestination,
     MediaElementSource,
+    MediaStreamSource,
     Worklet,
     WorkletNode,
     WorkletPort,
@@ -139,6 +140,12 @@ const INTERFACES: &[(AudioClass, &str, Option<AudioClass>, u32)] = &[
         Some(AudioClass::Node),
         2,
     ),
+    (
+        AudioClass::MediaStreamSource,
+        "MediaStreamAudioSourceNode",
+        Some(AudioClass::Node),
+        2,
+    ),
     (AudioClass::Worklet, "AudioWorklet", None, 0),
     (
         AudioClass::WorkletNode,
@@ -210,6 +217,7 @@ pub(crate) enum AudioMember {
     CreateWaveShaper,
     CreateMediaStreamDestination,
     CreateMediaElementSource,
+    CreateMediaStreamSource,
     CreateBuffer,
     DecodeAudioData,
     Resume,
@@ -259,6 +267,7 @@ pub(crate) enum AudioMember {
     SetWaveShaperOversample,
     MediaStreamDestStream,
     MediaElement,
+    MediaStream,
     WorkletAddModule,
     WorkletParameters,
     WorkletPort,
@@ -423,6 +432,12 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             C::Context,
             "createMediaElementSource",
             M::CreateMediaElementSource,
+            Method(1),
+        ),
+        (
+            C::Context,
+            "createMediaStreamSource",
+            M::CreateMediaStreamSource,
             Method(1),
         ),
         (C::BaseContext, "createBuffer", M::CreateBuffer, Method(3)),
@@ -749,6 +764,12 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
             C::MediaElementSource,
             "mediaElement",
             M::MediaElement,
+            Accessor(None),
+        ),
+        (
+            C::MediaStreamSource,
+            "mediaStream",
+            M::MediaStream,
             Accessor(None),
         ),
         (
@@ -1697,6 +1718,10 @@ impl AudioState {
                     }
                     match &node.kind {
                         NodeKind::Plain | NodeKind::Analyser(_) | NodeKind::MediaElement(_) => {}
+                        NodeKind::StreamSource { stream, track } => {
+                            tracer.mark_object(stream.clone());
+                            tracer.mark_object(track.clone());
+                        }
                         NodeKind::Source(SourceState { buffer, .. })
                         | NodeKind::Convolver { buffer, .. } => {
                             if let Some(buffer) = buffer {
@@ -1891,6 +1916,10 @@ enum NodeKind {
     },
     StreamDestination(ObjectHandle),
     MediaElement(ElementHandle),
+    StreamSource {
+        stream: ObjectHandle,
+        track: ObjectHandle,
+    },
     Worklet(WorkletNodeState),
 }
 
@@ -2848,6 +2877,7 @@ impl ScriptRuntime {
             | AudioClass::ChannelMerger
             | AudioClass::MediaStreamDestination
             | AudioClass::MediaElementSource
+            | AudioClass::MediaStreamSource
             | AudioClass::WorkletNode => {
                 let context = self.context_argument(class, &argument(0))?;
                 let options = argument(if class == AudioClass::WorkletNode {
@@ -2886,6 +2916,24 @@ impl ScriptRuntime {
                     AudioClass::MediaElementSource => {
                         let element = self.option(&options, "mediaElement")?;
                         self.new_media_element_source(context, prototype, element)?
+                    }
+                    AudioClass::MediaStreamSource => {
+                        const FAILED: &str = "Failed to construct 'MediaStreamAudioSourceNode': ";
+                        if arguments.len() < 2 {
+                            return Err(self.type_error(format!(
+                                "{FAILED}2 arguments required, but only 1 present."
+                            )));
+                        }
+                        let stream = self.option(&options, "mediaStream")?;
+                        let source = self.media_stream(&stream);
+                        let Some(source) = source else {
+                            return Err(self.type_error(if matches!(stream, Value::Undefined) {
+                                format!("{FAILED}Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Required member is undefined.")
+                            } else {
+                                format!("{FAILED}Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Failed to convert value to 'MediaStream'.")
+                            }));
+                        };
+                        self.new_media_stream_source(context, prototype, source, FAILED)?
                     }
                     AudioClass::WorkletNode => {
                         let name = argument(1);
@@ -3163,9 +3211,9 @@ impl ScriptRuntime {
 
     fn context_argument(&mut self, class: AudioClass, value: &Value) -> Result<u32, ScriptError> {
         let wanted = match class {
-            AudioClass::MediaStreamDestination | AudioClass::MediaElementSource => {
-                AudioClass::Context
-            }
+            AudioClass::MediaStreamDestination
+            | AudioClass::MediaElementSource
+            | AudioClass::MediaStreamSource => AudioClass::Context,
             _ => AudioClass::BaseContext,
         };
         audio_id(value)
@@ -3504,6 +3552,7 @@ impl ScriptRuntime {
             }
             self.held_targets.remove(&source);
         }
+        self.release_stream_sources();
         self.held_targets.remove(&id);
     }
 
@@ -4028,6 +4077,74 @@ impl ScriptRuntime {
         Ok(object)
     }
 
+    fn new_media_stream_source(
+        &mut self,
+        context: u32,
+        prototype: ObjectHandle,
+        stream: ObjectHandle,
+        failed: &str,
+    ) -> Result<ObjectHandle, ScriptError> {
+        let Some(sound) = self.stream_sound(&stream) else {
+            return Err(self.audio_error(
+                "InvalidStateError",
+                &format!("{failed}MediaStream has no audio track"),
+            ));
+        };
+        let rate = self.audio.context(context).rate;
+        let voice = std::sync::Mutex::new(super::media::live::Voice::new(&sound.heard, sound.rate));
+        let sounding = sound.sounding;
+        let render = AudioRender::default();
+        render.set_sample_rate(rate);
+        render.set_feed(Arc::new(move |out: &mut [f32], channels: usize| {
+            let gain = f32::from(u8::from(
+                sounding.load(std::sync::atomic::Ordering::Acquire),
+            ));
+            lock(&voice).add_to(out, channels, rate, gain);
+        }));
+        render.set_running(true);
+        let object = self.add_node(
+            prototype,
+            context,
+            AudioClass::MediaStreamSource,
+            Unit::new(Dsp::Media(Some(render)), Vec::new()),
+            NodeKind::StreamSource {
+                stream,
+                track: sound.track,
+            },
+        );
+        // a node with sound still to come outlives the page's last reference to it
+        let id = object_id(&object).expect("audio nodes are event targets");
+        self.held_targets.insert(id, object.clone());
+        self.release_stream_sources();
+        Ok(object)
+    }
+
+    // lets go of the nodes whose track has ended or whose context has closed
+    pub(super) fn release_stream_sources(&mut self) {
+        let done: Vec<u32> = self
+            .audio
+            .objects
+            .iter()
+            .filter_map(|(id, object)| {
+                let AudioObject::Node(node) = object else {
+                    return None;
+                };
+                let NodeKind::StreamSource { track, .. } = &node.kind else {
+                    return None;
+                };
+                let ended = object_id(track).is_none_or(|track| !self.track_is_live(track));
+                let open = matches!(
+                    self.audio.get(node.context),
+                    Some(AudioObject::Context(context)) if context.state != "closed"
+                );
+                (ended || !open).then_some(*id)
+            })
+            .collect();
+        for id in done {
+            self.held_targets.remove(&id);
+        }
+    }
+
     fn new_media_stream_destination_node(
         &mut self,
         context: u32,
@@ -4035,7 +4152,8 @@ impl ScriptRuntime {
     ) -> ObjectHandle {
         let rate = self.audio.context(context).rate;
         let heard = Heard::default();
-        let stream = self.new_audio_media_stream(heard.clone(), rate);
+        let label = "AudioContext Destination".to_string();
+        let stream = self.new_audio_media_stream(heard.clone(), rate, label, None);
         let mut unit = Unit::new(Dsp::Capture(heard), Vec::new());
         unit.mixing.mode = CountMode::Explicit;
         self.add_node(
@@ -4185,13 +4303,15 @@ impl ScriptRuntime {
                 }
                 Ok(Value::Undefined)
             }
-            AudioMember::MediaStreamDestStream | AudioMember::MediaElement => {
-                Ok(match &self.audio.node(id).kind {
-                    NodeKind::StreamDestination(stream) => Value::Object(stream.clone()),
-                    NodeKind::MediaElement(element) => Value::Element(element.clone()),
-                    _ => unreachable!("checked against the member's interface"),
-                })
-            }
+            AudioMember::MediaStreamDestStream
+            | AudioMember::MediaElement
+            | AudioMember::MediaStream => Ok(match &self.audio.node(id).kind {
+                NodeKind::StreamDestination(stream) | NodeKind::StreamSource { stream, .. } => {
+                    Value::Object(stream.clone())
+                }
+                NodeKind::MediaElement(element) => Value::Element(element.clone()),
+                _ => unreachable!("checked against the member's interface"),
+            }),
             _ => unreachable!(),
         }
     }
@@ -5238,6 +5358,7 @@ impl ScriptRuntime {
             AudioMember::CreateChannelMerger => AudioClass::ChannelMerger,
             AudioMember::CreatePeriodicWave => AudioClass::PeriodicWave,
             AudioMember::CreateMediaStreamDestination => AudioClass::MediaStreamDestination,
+            AudioMember::CreateMediaStreamSource => AudioClass::MediaStreamSource,
             _ => AudioClass::MediaElementSource,
         };
         let prototype = self.intrinsics.audio.prototype(class);
@@ -5266,6 +5387,15 @@ impl ScriptRuntime {
             }
             AudioClass::MediaElementSource => {
                 self.new_media_element_source(context, prototype, argument(0))?
+            }
+            AudioClass::MediaStreamSource => {
+                const FAILED: &str =
+                    "Failed to execute 'createMediaStreamSource' on 'AudioContext': ";
+                let Some(stream) = self.media_stream(&argument(0)) else {
+                    return Err(self
+                        .type_error(format!("{FAILED}parameter 1 is not of type 'MediaStream'.")));
+                };
+                self.new_media_stream_source(context, prototype, stream, FAILED)?
             }
             _ => self.new_node(context, class, prototype),
         };
@@ -5315,7 +5445,8 @@ impl ScriptRuntime {
             | AudioMember::CreateChannelMerger
             | AudioMember::CreatePeriodicWave
             | AudioMember::CreateMediaStreamDestination
-            | AudioMember::CreateMediaElementSource => {
+            | AudioMember::CreateMediaElementSource
+            | AudioMember::CreateMediaStreamSource => {
                 self.create_audio_node(id, member, &arguments)
             }
             AudioMember::CreateBuffer => {
@@ -5397,9 +5528,8 @@ impl ScriptRuntime {
             | AudioMember::WaveShaperOversample
             | AudioMember::SetWaveShaperOversample
             | AudioMember::MediaStreamDestStream
-            | AudioMember::MediaElement => {
-                self.call_audio_convolver_shaper(id, member, argument(0))
-            }
+            | AudioMember::MediaElement
+            | AudioMember::MediaStream => self.call_audio_convolver_shaper(id, member, argument(0)),
             AudioMember::WorkletAddModule
             | AudioMember::WorkletParameters
             | AudioMember::WorkletPort

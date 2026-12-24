@@ -227,6 +227,7 @@ const WINDOW_INTERFACES: &str = "\
     IIRFilterNode IdleDeadline Image InputEvent IntersectionObserver IntersectionObserverEntry \
     KeyboardEvent KeyframeEffect Location MediaDevices MediaElementAudioSourceNode MediaError \
     MediaQueryList MediaQueryListEvent MediaRecorder MediaStream MimeTypeArray PluginArray \
+    InputDeviceInfo MediaDeviceInfo MediaStreamAudioSourceNode OverconstrainedError \
     MediaStreamAudioDestinationNode MediaStreamTrack MouseEvent MutationObserver \
     MutationRecord NamedNodeMap NavigateEvent Navigation NavigationActivation \
     NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry \

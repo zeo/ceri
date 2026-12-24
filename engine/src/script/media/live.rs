@@ -31,7 +31,7 @@ struct Mix {
     gain: f32,
 }
 
-struct Voice {
+pub(in crate::script) struct Voice {
     heard: Heard,
     rate: u32,
     at: u64,
@@ -46,7 +46,7 @@ fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Voice {
-    fn new(heard: &Heard, rate: u32) -> Self {
+    pub(in crate::script) fn new(heard: &Heard, rate: u32) -> Self {
         Self {
             heard: heard.clone(),
             rate,
@@ -57,7 +57,13 @@ impl Voice {
         }
     }
 
-    fn add_to(&mut self, out: &mut [f32], channels: usize, rate: u32, gain: f32) {
+    pub(in crate::script) fn add_to(
+        &mut self,
+        out: &mut [f32],
+        channels: usize,
+        rate: u32,
+        gain: f32,
+    ) {
         {
             let tape = lock(&self.heard);
             let mut fresh = vec![0.0; (tape.end() - self.at) as usize];

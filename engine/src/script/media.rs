@@ -19,7 +19,7 @@ use crate::video::{
 };
 
 mod hls;
-mod live;
+pub(super) mod live;
 pub(super) mod mse;
 mod vtt;
 

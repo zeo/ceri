@@ -337,6 +337,8 @@ mod linebreak;
 mod media;
 #[cfg(feature = "media")]
 mod media_controls;
+#[cfg(feature = "media")]
+mod microphone;
 mod motion;
 #[cfg(feature = "native-http")]
 mod native_http;
@@ -419,6 +421,10 @@ pub use host::{
     encode_pdf,
 };
 pub use image::{decode_rgba, icon_png, rasterize_icon};
+#[cfg(feature = "media")]
+pub use microphone::{
+    MicrophoneError, MicrophoneInfo, MicrophoneInput, MicrophoneSound, Microphones,
+};
 
 // eight bit RGBA pixels, row after row, as a PNG file
 pub fn png_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {

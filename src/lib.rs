@@ -34,6 +34,8 @@ mod instance;
 #[cfg(windows)]
 mod media_controls;
 mod menu;
+#[cfg(all(windows, feature = "media"))]
+mod microphones;
 mod notification;
 #[cfg(target_os = "macos")]
 mod objc;

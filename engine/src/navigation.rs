@@ -1776,6 +1776,8 @@ pub struct Browser {
     media_controls: Option<Rc<dyn MediaControls>>,
     link_opener: Option<Rc<dyn LinkOpener>>,
     audio_device: Option<Rc<dyn crate::AudioDevice>>,
+    #[cfg(feature = "media")]
+    microphones: Option<Arc<dyn crate::Microphones>>,
     media_decoder: Option<Arc<dyn crate::MediaDecoder>>,
     media_encoder: Option<Arc<dyn crate::MediaEncoder>>,
     time_zone: Option<Rc<dyn crate::TimeZone>>,
@@ -2074,6 +2076,8 @@ impl Browser {
         runtime.set_clipboard_provider(self.clipboard_provider.clone());
         runtime.set_script_dialogs(self.script_dialogs.clone());
         runtime.set_audio(self.audio_device.clone(), self.waker.clone());
+        #[cfg(feature = "media")]
+        runtime.set_microphones(self.microphones.clone());
         runtime.set_host_muted(self.muted);
         runtime.allow_pointer_lock(self.pointer_lock);
         runtime.set_screen_wake(self.screen_wake.clone());
@@ -2160,6 +2164,8 @@ impl Browser {
             media_controls: None,
             link_opener: None,
             audio_device: None,
+            #[cfg(feature = "media")]
+            microphones: None,
             media_decoder: None,
             media_encoder: None,
             time_zone: None,
@@ -2303,6 +2309,13 @@ impl Browser {
 
     pub fn with_media_decoder(mut self, decoder: Arc<dyn crate::MediaDecoder>) -> Self {
         self.media_decoder = Some(decoder);
+        self
+    }
+
+    #[cfg(feature = "media")]
+    // what a page granted microphone:capture records from
+    pub fn with_microphones(mut self, microphones: Arc<dyn crate::Microphones>) -> Self {
+        self.microphones = Some(microphones);
         self
     }
 

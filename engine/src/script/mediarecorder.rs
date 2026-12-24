@@ -2,8 +2,9 @@
 
 use super::canvas::Bitmap;
 use super::events::{EventRecord, ListenerTarget};
+use super::microphone::Microphone;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
-use super::operations::is_primitive;
+use super::operations::{is_primitive, plain_object};
 use super::realm::{Builder, Native};
 use super::*;
 use crate::video::{
@@ -11,6 +12,7 @@ use crate::video::{
     MediaRecorderHost, VideoEncodeOptions, VideoEncoderConfig, VideoEncoderHost, VideoFrame,
 };
 use crate::web_audio::{Heard, lock};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaRecorderMember {
@@ -34,6 +36,12 @@ pub(crate) enum MediaRecorderMember {
     TrackReadyState,
     TrackStop,
     TrackClone,
+    TrackSettings,
+    TrackCapabilities,
+    TrackConstraints,
+    TrackApply,
+    TrackHint,
+    SetTrackHint,
     BlobEventCtor,
     BlobEventData,
     BlobEventTimecode,
@@ -102,7 +110,11 @@ impl MediaRecorderInterfaces {
 #[derive(Clone)]
 enum TrackSource {
     Canvas(NodeId),
-    Audio { heard: Heard, sample_rate: u32 },
+    Audio {
+        heard: Heard,
+        sample_rate: u32,
+        microphone: Option<Box<Microphone>>,
+    },
 }
 
 // what a media element plays of a stream
@@ -118,6 +130,14 @@ pub(super) struct StreamSources {
     pub(super) sounds: Vec<(Heard, u32)>,
 }
 
+pub(super) struct StreamSound {
+    pub(super) track: ObjectHandle,
+    pub(super) heard: Heard,
+    pub(super) rate: u32,
+    pub(super) sounding: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
 struct MediaStreamTrackState {
     track_id: String,
     kind: &'static str,
@@ -126,6 +146,9 @@ struct MediaStreamTrackState {
     muted: bool,
     ended: bool,
     source: TrackSource,
+    // enabled and live, for the threads that play it
+    sounding: Arc<AtomicBool>,
+    hint: &'static str,
 }
 
 struct MediaStreamState {
@@ -545,6 +568,21 @@ pub(super) fn create(
     );
     define_method(build, &media_stream_track, "stop", M::TrackStop, 0);
     define_method(build, &media_stream_track, "clone", M::TrackClone, 0);
+    for (name, member) in [
+        ("getSettings", M::TrackSettings),
+        ("getCapabilities", M::TrackCapabilities),
+        ("getConstraints", M::TrackConstraints),
+        ("applyConstraints", M::TrackApply),
+    ] {
+        define_method(build, &media_stream_track, name, member, 0);
+    }
+    define_accessor(
+        build,
+        &media_stream_track,
+        "contentHint",
+        M::TrackHint,
+        Some(M::SetTrackHint),
+    );
     media_stream_track.borrow_mut().define(
         "@@toStringTag".to_string(),
         Property::hidden(Value::String("MediaStreamTrack".into())),
@@ -892,6 +930,8 @@ impl ScriptRuntime {
                 muted: false,
                 ended: false,
                 source: TrackSource::Canvas(canvas_node),
+                sounding: Arc::new(AtomicBool::new(true)),
+                hint: "",
             },
         );
         self.new_media_stream_with_tracks(vec![(track_id, track_obj)])
@@ -901,6 +941,8 @@ impl ScriptRuntime {
         &mut self,
         heard: Heard,
         sample_rate: u32,
+        label: String,
+        microphone: Option<Microphone>,
     ) -> ObjectHandle {
         let track_proto = self.intrinsics.media_recorder.media_stream_track.clone();
         let track_obj = self.new_event_target(track_proto);
@@ -911,14 +953,100 @@ impl ScriptRuntime {
             MediaStreamTrackState {
                 track_id: uuid,
                 kind: "audio",
-                label: "AudioContext Destination".to_string(),
+                label,
                 enabled: true,
                 muted: false,
                 ended: false,
-                source: TrackSource::Audio { heard, sample_rate },
+                source: TrackSource::Audio {
+                    heard,
+                    sample_rate,
+                    microphone: microphone.map(Box::new),
+                },
+                sounding: Arc::new(AtomicBool::new(true)),
+                hint: "",
             },
         );
         self.new_media_stream_with_tracks(vec![(track_id, track_obj)])
+    }
+
+    fn clone_track(&mut self, track: u32) -> (u32, ObjectHandle) {
+        let track_id = self.media_recorder.next_id("track");
+        let original = &self.media_recorder.tracks[&track];
+        let copy = MediaStreamTrackState {
+            track_id,
+            sounding: Arc::new(AtomicBool::new(original.sounding.load(Ordering::Acquire))),
+            ..original.clone()
+        };
+        let object =
+            self.new_event_target(self.intrinsics.media_recorder.media_stream_track.clone());
+        let id = target_id(&Value::Object(object.clone())).expect("track id");
+        self.media_recorder.tracks.insert(id, copy);
+        (id, object)
+    }
+
+    fn track_microphone(&self, track: u32) -> Option<Microphone> {
+        match &self.media_recorder.tracks[&track].source {
+            TrackSource::Audio { microphone, .. } => microphone.as_deref().cloned(),
+            TrackSource::Canvas(_) => None,
+        }
+    }
+
+    fn end_track(&mut self, track: u32) {
+        if let Some(state) = self.media_recorder.tracks.get_mut(&track) {
+            state.ended = true;
+            state.sounding.store(false, Ordering::Release);
+            if let TrackSource::Audio {
+                microphone: Some(microphone),
+                ..
+            } = &mut state.source
+            {
+                microphone.close();
+            }
+        }
+        self.media.streams_changed = true;
+        self.release_stream_sources();
+    }
+
+    pub(super) fn end_lost_tracks(&mut self) -> Result<(), ScriptError> {
+        let mut lost: Vec<u32> = self
+            .media_recorder
+            .tracks
+            .iter()
+            .filter(|(_, track)| {
+                !track.ended
+                    && matches!(&track.source, TrackSource::Audio { microphone: Some(microphone), .. } if microphone.is_lost())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        lost.sort_unstable();
+        for track in &lost {
+            self.end_track(*track);
+        }
+        for track in lost {
+            let ended = self.new_event("Event", "ended".to_string(), false, false, false, true);
+            self.dispatch(&ended, events::ListenerTarget::Object(track))?;
+        }
+        Ok(())
+    }
+
+    // the first sounding track of a stream, for the node that plays it into a graph
+    pub(super) fn stream_sound(&self, stream: &ObjectHandle) -> Option<StreamSound> {
+        let id = target_id(&Value::Object(stream.clone()))?;
+        let stream = self.media_recorder.streams.get(&id)?;
+        stream.tracks.iter().find_map(|(id, object)| {
+            let track = &self.media_recorder.tracks[id];
+            match &track.source {
+                TrackSource::Audio {
+                    heard, sample_rate, ..
+                } => Some(StreamSound {
+                    track: object.clone(),
+                    heard: heard.clone(),
+                    rate: *sample_rate,
+                    sounding: track.sounding.clone(),
+                }),
+                TrackSource::Canvas(_) => None,
+            }
+        })
     }
 
     fn new_media_stream_with_tracks(&mut self, tracks: Vec<(u32, ObjectHandle)>) -> ObjectHandle {
@@ -975,7 +1103,9 @@ impl ScriptRuntime {
                         sources.canvas = sources.canvas.or(Some((*node, track.enabled)));
                     }
                 }
-                TrackSource::Audio { heard, sample_rate } if track.enabled && !track.ended => {
+                TrackSource::Audio {
+                    heard, sample_rate, ..
+                } if track.enabled && !track.ended => {
                     sources.sounds.push((heard.clone(), *sample_rate));
                 }
                 TrackSource::Audio { .. } => {}
@@ -984,7 +1114,7 @@ impl ScriptRuntime {
         sources
     }
 
-    fn track_is_live(&self, track: u32) -> bool {
+    pub(super) fn track_is_live(&self, track: u32) -> bool {
         self.media_recorder
             .tracks
             .get(&track)
@@ -1009,7 +1139,9 @@ impl ScriptRuntime {
             match self.media_recorder.tracks.get(track) {
                 Some(state) if !state.ended => match &state.source {
                     TrackSource::Canvas(node) => canvas = canvas.or(Some((*track, *node))),
-                    TrackSource::Audio { heard, sample_rate } => {
+                    TrackSource::Audio {
+                        heard, sample_rate, ..
+                    } => {
                         sound = sound.or_else(|| Some((*track, heard.clone(), *sample_rate)));
                     }
                 },
@@ -1502,6 +1634,12 @@ impl ScriptRuntime {
             | MediaRecorderMember::TrackMuted
             | MediaRecorderMember::TrackReadyState
             | MediaRecorderMember::TrackStop
+            | MediaRecorderMember::TrackSettings
+            | MediaRecorderMember::TrackCapabilities
+            | MediaRecorderMember::TrackConstraints
+            | MediaRecorderMember::TrackApply
+            | MediaRecorderMember::TrackHint
+            | MediaRecorderMember::SetTrackHint
             | MediaRecorderMember::TrackClone => self.call_media_track(member, this, &arguments),
             _ => self.call_recorder_instance(member, this, &arguments),
         }
@@ -1613,34 +1751,11 @@ impl ScriptRuntime {
             MediaRecorderMember::MediaStreamClone => {
                 let orig_tracks = self.media_recorder.streams[&id].tracks.clone();
                 let mut cloned = Vec::with_capacity(orig_tracks.len());
-                for (tid, _) in orig_tracks {
-                    let copied = self.media_recorder.tracks.get(&tid).map(|t| {
-                        (
-                            t.kind,
-                            t.label.clone(),
-                            t.enabled,
-                            t.muted,
-                            t.ended,
-                            t.source.clone(),
-                        )
-                    });
-                    if let Some((kind, label, enabled, muted, ended, source)) = copied {
-                        let new_state = MediaStreamTrackState {
-                            track_id: self.media_recorder.next_id("track"),
-                            kind,
-                            label,
-                            enabled,
-                            muted,
-                            ended,
-                            source,
-                        };
-                        let proto = self.intrinsics.media_recorder.media_stream_track.clone();
-                        let obj = self.new_event_target(proto);
-                        let new_tid = target_id(&Value::Object(obj.clone())).expect("track id");
-                        self.media_recorder.tracks.insert(new_tid, new_state);
-                        cloned.push((new_tid, obj));
-                    }
-                }
+                cloned.extend(
+                    orig_tracks
+                        .iter()
+                        .map(|(track, _)| self.clone_track(*track)),
+                );
                 Ok(Value::Object(self.new_media_stream_with_tracks(cloned)))
             }
             _ => unreachable!(),
@@ -1676,6 +1791,7 @@ impl ScriptRuntime {
                 let enabled = arg(0).truthy();
                 if let Some(t) = self.media_recorder.tracks.get_mut(&id) {
                     t.enabled = enabled;
+                    t.sounding.store(enabled && !t.ended, Ordering::Release);
                 }
                 Ok(Value::Undefined)
             }
@@ -1691,41 +1807,79 @@ impl ScriptRuntime {
                 .into(),
             )),
             MediaRecorderMember::TrackStop => {
-                if let Some(t) = self.media_recorder.tracks.get_mut(&id) {
-                    t.ended = true;
-                }
-                self.media.streams_changed = true;
+                self.end_track(id);
                 Ok(Value::Undefined)
             }
-            MediaRecorderMember::TrackClone => {
-                let (kind, label, enabled, muted, ended, source) = {
-                    let t = &self.media_recorder.tracks[&id];
-                    (
-                        t.kind,
-                        t.label.clone(),
-                        t.enabled,
-                        t.muted,
-                        t.ended,
-                        t.source.clone(),
-                    )
-                };
-                let proto = self.intrinsics.media_recorder.media_stream_track.clone();
-                let obj = self.new_event_target(proto);
-                let new_tid = target_id(&Value::Object(obj.clone())).expect("track id");
-                let track_id = self.media_recorder.next_id("track");
-                self.media_recorder.tracks.insert(
-                    new_tid,
-                    MediaStreamTrackState {
-                        track_id,
-                        kind,
-                        label,
-                        enabled,
-                        muted,
-                        ended,
-                        source,
-                    },
-                );
-                Ok(Value::Object(obj))
+            MediaRecorderMember::TrackClone => Ok(Value::Object(self.clone_track(id).1)),
+            MediaRecorderMember::TrackSettings => {
+                Ok(match &self.media_recorder.tracks[&id].source {
+                    TrackSource::Audio {
+                        microphone: Some(microphone),
+                        ..
+                    } => Self::microphone_settings(microphone),
+                    TrackSource::Audio { sample_rate, .. } => plain_object([
+                        ("channelCount".to_string(), Value::Number(2.0)),
+                        (
+                            "sampleRate".to_string(),
+                            Value::Number(f64::from(*sample_rate)),
+                        ),
+                    ]),
+                    TrackSource::Canvas(_) => plain_object([]),
+                })
+            }
+            MediaRecorderMember::TrackCapabilities => Ok(match self.track_microphone(id) {
+                Some(microphone) => Self::microphone_capabilities(&microphone),
+                None => plain_object([]),
+            }),
+            MediaRecorderMember::TrackConstraints => match self.track_microphone(id) {
+                Some(microphone) => self.microphone_constraints(&microphone),
+                None => Ok(plain_object([])),
+            },
+            MediaRecorderMember::TrackApply => {
+                if !self.media_recorder.tracks[&id].ended
+                    && let Some(current) = self.track_microphone(id)
+                {
+                    let constrained = match self.constrain_microphone(&current, &arg(0)) {
+                        Ok(constrained) => constrained,
+                        Err(error) => {
+                            let reason = self.take_thrown(error);
+                            return Ok(Value::Promise(self.rejected_promise_value(reason)));
+                        }
+                    };
+                    match constrained {
+                        Ok(constrained) => {
+                            if let Some(MediaStreamTrackState {
+                                source: TrackSource::Audio { microphone, .. },
+                                ..
+                            }) = self.media_recorder.tracks.get_mut(&id)
+                            {
+                                *microphone = Some(Box::new(constrained));
+                            }
+                        }
+                        Err(name) => {
+                            let error = self.overconstrained(name, "Cannot satisfy constraints");
+                            return Ok(Value::Promise(self.rejected_promise_value(error)));
+                        }
+                    }
+                }
+                Ok(Value::Promise(self.fulfilled_promise(Value::Undefined)))
+            }
+            MediaRecorderMember::TrackHint => {
+                Ok(Value::String(self.media_recorder.tracks[&id].hint.into()))
+            }
+            MediaRecorderMember::SetTrackHint => {
+                let hint = self.coerce_string(arg(0))?;
+                if let Some(track) = self.media_recorder.tracks.get_mut(&id) {
+                    let known: &[&str] = if track.kind == "audio" {
+                        &["", "speech", "speech-recognition", "music"]
+                    } else {
+                        &["", "motion", "detail", "text"]
+                    };
+                    if let Some(known) = known.iter().find(|known| **known == hint) {
+                        track.hint = known;
+                    }
+                }
+                Ok(Value::Undefined)
             }
             _ => unreachable!(),
         }
