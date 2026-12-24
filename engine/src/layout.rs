@@ -25850,18 +25850,18 @@ fn layout_table_rows_and_sections<'a>(
             y += row_heights[row_index] + row_gaps.get(row_index).copied().unwrap_or(0.0);
             continue;
         }
-        for index in row_start..row_end {
-            let cell_x = ctx.cell_x(&grid.cells[index]);
-            let laid = ctx.lay_out_cell(&grid.cells[index], cell_x, y);
+        let row_cells = grid.cells.iter_mut().enumerate();
+        for (index, cell) in row_cells.take(row_end).skip(row_start) {
+            let laid = ctx.lay_out_cell(cell, ctx.cell_x(cell), y);
             let height = laid.as_ref().map_or(0.0, |layout| layout.rect.height);
-            grid.cells[index].layout = laid;
-            if grid.cells[index].rows == 1 {
+            cell.layout = laid;
+            if cell.rows == 1 {
                 row_heights[row_index] = row_heights[row_index].max(height);
             } else {
                 if spanning.is_empty() {
                     span_block = (row_index, row_index);
                 }
-                span_block.1 = span_block.1.max(row_index + grid.cells[index].rows - 1);
+                span_block.1 = span_block.1.max(row_index + cell.rows - 1);
                 spanning.push(index);
             }
         }
