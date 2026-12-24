@@ -1863,6 +1863,44 @@ impl Default for FontSet {
     }
 }
 
+// blink's list, matched against the first family as the page wrote it
+const FAMILIES_WITHOUT_AVERAGE: [&str; 34] = [
+    "American Typewriter",
+    "Arial Hebrew",
+    "Chalkboard",
+    "Cochin",
+    "Corsiva Hebrew",
+    "Courier",
+    "Euphemia UCAS",
+    "Geneva",
+    "Gill Sans",
+    "Hei",
+    "Helvetica",
+    "Hoefler Text",
+    "InaiMathi",
+    "Kai",
+    "Lucida Grande",
+    "Marker Felt",
+    "Monaco",
+    "Mshtakan",
+    "New Peninim MT",
+    "Osaka",
+    "Raanana",
+    "STHeiti",
+    "Symbol",
+    "Times",
+    "Apple Braille",
+    "Apple LiGothic",
+    "Apple LiSung",
+    "Apple Symbols",
+    "AppleGothic",
+    "AppleMyungjo",
+    "#GungSeo",
+    "#HeadLineA",
+    "#PCMyungjo",
+    "#PilGi",
+];
+
 impl FontSet {
     // the bitmap fallback keeps deterministic metrics when no font file is supplied
     pub fn builtin() -> Self {
@@ -2029,16 +2067,24 @@ impl FontSet {
         }
     }
 
-    // the average and the widest character a text field is sized by
+    // the average and the widest character a text field is sized by; blink takes the width of a
+    // zero for both where it distrusts the average a font states
     pub(crate) fn field_widths(&self, stack: FontStack, style: FontStyle, size: f32) -> (f32, f32) {
         let average = self.measure("x", stack, size, style);
-        match self.primary(stack, style) {
-            Some(face) => (
-                average.max(round_to_device(average)),
-                round_to_device(face.widest_glyph(size)),
-            ),
-            None => (average, average),
+        let Some(face) = self.primary(stack, style) else {
+            return (average, average);
+        };
+        let zero = self.measure("0", stack, size, style);
+        let first = font_stack_names(stack).and_then(|names| names.first().cloned());
+        if average > zero * 1.7
+            || first.is_some_and(|name| FAMILIES_WITHOUT_AVERAGE.contains(&name.as_str()))
+        {
+            return (zero, zero);
         }
+        (
+            average.max(round_to_device(average)),
+            round_to_device(face.widest_glyph(drawn_size(size))),
+        )
     }
 
     pub fn measure(&self, text: &str, stack: FontStack, size: f32, style: FontStyle) -> f32 {
@@ -2058,6 +2104,7 @@ impl FontSet {
         style: FontStyle,
         ligatures: bool,
     ) -> Rc<ShapedRun> {
+        let size = drawn_size(size);
         let key = (text.to_string(), stack, size.to_bits(), style, ligatures);
         if let Some(cached) = self.shaped.borrow().get(&key) {
             return cached.clone();
@@ -2157,7 +2204,9 @@ impl FontSet {
 
     pub fn advance(&self, character: char, stack: FontStack, size: f32, style: FontStyle) -> f32 {
         match self.face_for(character, stack, style) {
-            Some(chosen) => chosen.face.advance(chosen.face.glyph_for(character), size),
+            Some(chosen) => chosen
+                .face
+                .advance(chosen.face.glyph_for(character), drawn_size(size)),
             None => builtin_advance(size),
         }
     }
@@ -2165,28 +2214,28 @@ impl FontSet {
     // the primary face's ascent in whole device pixels, as blink rounds it for html text
     pub fn ascent(&self, stack: FontStack, size: f32) -> f32 {
         match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => round_to_device(face.ascent(size)),
+            Some(face) => round_to_device(face.ascent(drawn_size(size))),
             None => size,
         }
     }
 
     pub fn descent(&self, stack: FontStack, size: f32) -> f32 {
         match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => face.descent(size),
+            Some(face) => face.descent(drawn_size(size)),
             None => size * 0.2,
         }
     }
 
     pub fn x_height(&self, stack: FontStack, size: f32) -> f32 {
         match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => face.x_height(size),
+            Some(face) => face.x_height(drawn_size(size)),
             None => size / 2.0,
         }
     }
 
     pub fn cap_height(&self, stack: FontStack, size: f32) -> f32 {
         match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => face.cap_height(size),
+            Some(face) => face.cap_height(drawn_size(size)),
             None => size,
         }
     }
@@ -2194,14 +2243,17 @@ impl FontSet {
     // the height of a glyph box, ascent plus descent, which half-leading centres in a line
     pub fn content_height(&self, stack: FontStack, size: f32) -> f32 {
         match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => round_to_device(face.ascent(size)) + round_to_device(face.descent(size)),
+            Some(face) => {
+                let size = drawn_size(size);
+                round_to_device(face.ascent(size)) + round_to_device(face.descent(size))
+            }
             None => size,
         }
     }
 
     pub fn line_height(&self, stack: FontStack, size: f32) -> f32 {
         match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => face.line_height(size),
+            Some(face) => face.line_height(drawn_size(size)),
             None => size * 1.25,
         }
     }
@@ -2613,6 +2665,12 @@ pub(crate) fn device_scale() -> f32 {
 pub(crate) fn round_to_device(length: f32) -> f32 {
     let scale = device_scale();
     (length * scale).round() / scale
+}
+
+// blink draws and measures text at its size cut to a hundredth of a device pixel
+fn drawn_size(size: f32) -> f32 {
+    let scale = device_scale();
+    (size * scale * 100.0).trunc() / 100.0 / scale
 }
 
 pub(crate) fn clear_active_fonts() {
@@ -3674,6 +3732,16 @@ pub(crate) mod tests {
         let _ = fonts.line_height(stack, 16.0);
         assert_eq!(latin_loads.get(), 1);
         assert_eq!(cyrillic_loads.get(), 0);
+    }
+
+    #[test]
+    fn text_is_measured_at_a_hundredth_of_a_device_pixel() {
+        for (size, drawn) in [(13.3333, 13.33), (18.72, 18.71), (16.1, 16.1), (16.0, 16.0)] {
+            assert_eq!(super::drawn_size(size), drawn);
+        }
+        let _scale = super::use_fonts(super::active_fonts(), 2.0);
+        assert!((super::drawn_size(13.3333) - 13.33).abs() < 0.0001);
+        assert!((super::drawn_size(13.337) - 13.335).abs() < 0.0001);
     }
 
     #[test]
