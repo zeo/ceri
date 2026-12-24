@@ -468,6 +468,8 @@ pub(crate) enum BoxFlowMeta {
     #[default]
     None,
     RowBaseline(f32),
+    // a table on a line of its own, which has a first baseline but no last one
+    TableBaseline(f32),
     BottomMarginNeg(f32),
     SelfCollapsing(f32),
     // the height of a table cell's content, which its row may stretch the cell past
@@ -13664,6 +13666,9 @@ fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
 }
 
 fn last_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
+    if matches!(layout.flow_meta, BoxFlowMeta::TableBaseline(_)) {
+        return None;
+    }
     if let Some(offset) = layout.row_baseline() {
         return Some(layout.rect.y + shift_y + offset);
     }
@@ -23248,7 +23253,7 @@ fn cell_content_shift(
     if style.display != Display::TableCell {
         return 0.0;
     }
-    if let (Some(row), Some(own)) = (row_baseline, cell_baseline(cell, style, padding)) {
+    if let (Some(row), Some(own)) = (row_baseline, cell_baseline(cell, style)) {
         return row - own;
     }
     let (top, content) = cell_content_extent(cell, padding);
@@ -23263,9 +23268,9 @@ fn cell_content_shift(
 }
 
 // how far below its top a cell aligned to its row's baseline has its first baseline; with no
-// text, a box such as an image stands on the baseline and an empty cell's content bottom is it;
-// none for a cell aligned to the top, middle or bottom
-fn cell_baseline(cell: &LayoutBox, style: &Style, padding: ResolvedEdges) -> Option<f32> {
+// text, a box such as an image stands on the baseline; none for an empty cell or one aligned to
+// the top, middle or bottom
+fn cell_baseline(cell: &LayoutBox, style: &Style) -> Option<f32> {
     if style.display != Display::TableCell
         || matches!(
             style.vertical_align,
@@ -23274,18 +23279,13 @@ fn cell_baseline(cell: &LayoutBox, style: &Style, padding: ResolvedEdges) -> Opt
     {
         return None;
     }
-    let baseline = first_baseline(cell)
-        .or_else(|| {
-            cell.children
-                .iter()
-                .filter(|child| !child.inline && !child.position.is_out_of_flow())
-                .map(|child| child.rect.bottom() + child.margin.bottom + cell.child_shift.1)
-                .reduce(f32::max)
-        })
-        .unwrap_or_else(|| {
-            let (top, content) = cell_content_extent(cell, padding);
-            top + content
-        });
+    let baseline = first_baseline(cell).or_else(|| {
+        cell.children
+            .iter()
+            .filter(|child| !child.inline && !child.position.is_out_of_flow())
+            .map(|child| child.rect.bottom() + child.margin.bottom + cell.child_shift.1)
+            .reduce(f32::max)
+    })?;
     Some(baseline - cell.rect.y)
 }
 
@@ -23296,15 +23296,180 @@ fn row_baseline<'a>(
 ) -> Option<(f32, f32)> {
     let row = cells
         .clone()
-        .filter_map(|(cell, style, padding, _)| cell_baseline(cell, style, padding))
+        .filter_map(|(cell, style, ..)| cell_baseline(cell, style))
         .reduce(f32::max)?;
     let height = cells
         .filter(|&(.., spans)| !spans)
         .filter_map(|(cell, style, padding, _)| {
-            cell_baseline(cell, style, padding).map(|own| row - own + cell.rect.height)
+            let own = cell_baseline(cell, style)?;
+            let (top, content) = cell_content_extent(cell, padding);
+            let bottom = top + content + padding.bottom + cell.border.widths.bottom;
+            Some(row - own + bottom - cell.rect.y)
         })
         .fold(0.0, f32::max);
     Some((row, height))
+}
+
+// how far below its top a row has its baseline: the one its cells share, or else the lowest
+// content edge of its cells
+fn row_box_baseline<'a>(
+    shared: Option<f32>,
+    height: f32,
+    cells: impl Iterator<Item = (&'a LayoutBox, ResolvedEdges)>,
+) -> f32 {
+    shared.unwrap_or_else(|| {
+        cells
+            .map(|(cell, padding)| cell.border.widths.bottom + padding.bottom)
+            .reduce(f32::min)
+            .map_or(0.0, |below| (height - below).max(0.0))
+    })
+}
+
+// what a row or a section says about its own height, which decides who takes the height that a
+// spanning cell or a table has to spare
+#[derive(Clone, Copy, Default)]
+struct HeightWish {
+    fixed: bool,
+    percent: Option<f32>,
+    starts_span: bool,
+}
+
+impl HeightWish {
+    fn add(&mut self, height: Length, font_size: f32) {
+        if let Length::Percent(share) = height {
+            self.percent = Some(self.percent.map_or(share, |known| known.max(share)));
+        } else {
+            self.fixed |= resolve_height(height, None, font_size).is_some();
+        }
+    }
+
+    // how much taller the percentage of a known height makes it
+    fn missing(&self, height: f32, whole: Option<f32>) -> f32 {
+        self.percent.zip(whole).map_or(0.0, |(share, whole)| {
+            (share * whole / 100.0 - height).max(0.0)
+        })
+    }
+}
+
+// hands out height by weight in steps of 1/64 px, what the steps leave going to the last
+fn hand_out(heights: &mut [f32], amount: f32, shares: &[(usize, f32)]) {
+    let total = shares.iter().map(|share| share.1).sum::<f32>();
+    let mut left = amount;
+    for &(index, weight) in shares {
+        let part = if total > 0.0 {
+            amount * weight / total
+        } else {
+            amount / shares.len() as f32
+        };
+        let part = (part * 64.0).floor() / 64.0;
+        heights[index] += part;
+        left -= part;
+    }
+    if let Some(&(last, _)) = shares.last() {
+        heights[last] += left;
+    }
+}
+
+// makes rows as tall together as asked; percentages count against `whole`, where that is known
+fn grow_rows(
+    heights: &mut [f32],
+    wishes: &[HeightWish],
+    asked: f32,
+    whole: Option<f32>,
+    for_span: bool,
+) {
+    let mut free = asked - heights.iter().sum::<f32>();
+    if free <= 0.0 {
+        return;
+    }
+    let rows = heights.iter().copied().zip(wishes).enumerate();
+    let mut short = Vec::new();
+    let mut spanning = Vec::new();
+    let mut open = Vec::new();
+    let mut filled = Vec::new();
+    let mut empty = Vec::new();
+    let mut open_empty = Vec::new();
+    for (index, (height, wish)) in rows {
+        let missing = wish.missing(height, whole);
+        if missing > 0.0 {
+            short.push((index, missing));
+        }
+        if for_span && index > 0 && wish.starts_span {
+            spanning.push((index, 1.0));
+        }
+        let bound = match wish.percent {
+            Some(_) => whole.is_some(),
+            None => wish.fixed,
+        };
+        if height == 0.0 && missing == 0.0 {
+            empty.push((index, 1.0));
+            if !bound {
+                open_empty.push((index, 1.0));
+            }
+        } else {
+            filled.push(index);
+            if !bound {
+                open.push((index, height));
+            }
+        }
+    }
+    if !short.is_empty() {
+        let taken = short.iter().map(|row| row.1).sum::<f32>().min(free);
+        hand_out(heights, taken, &short);
+        free -= taken;
+        if free <= 0.0 {
+            return;
+        }
+    }
+    if !spanning.is_empty() {
+        hand_out(heights, free, &spanning);
+    } else if !open.is_empty() {
+        hand_out(heights, free, &open);
+    } else if for_span && filled.is_empty() {
+        hand_out(heights, free, &empty[empty.len() - 1..]);
+    } else if !for_span && !empty.is_empty() {
+        let shares = if open_empty.is_empty() {
+            &empty
+        } else {
+            &open_empty
+        };
+        hand_out(heights, free, shares);
+    } else {
+        let shares: Vec<_> = filled.iter().map(|&row| (row, heights[row])).collect();
+        hand_out(heights, free, &shares);
+    }
+}
+
+// makes a table's sections as tall together as asked, its bodies before its head and foot
+fn grow_sections(heights: &mut [f32], sections: &[(HeightWish, bool)], asked: f32) {
+    let mut free = asked - heights.iter().sum::<f32>();
+    if free <= 0.0 {
+        return;
+    }
+    let short = (heights.iter().zip(sections).enumerate())
+        .map(|(index, (&height, (wish, _)))| (index, wish.missing(height, Some(asked))))
+        .filter(|section| section.1 > 0.0)
+        .collect::<Vec<_>>();
+    if !short.is_empty() {
+        let taken = short.iter().map(|section| section.1).sum::<f32>().min(free);
+        hand_out(heights, taken, &short);
+        free -= taken;
+        if free <= 0.0 {
+            return;
+        }
+    }
+    let has_body = sections.iter().any(|section| section.1);
+    let rank = |wish: &HeightWish| match (wish.percent, wish.fixed) {
+        (Some(_), _) => 2,
+        (None, fixed) => u8::from(fixed),
+    };
+    let able = || (sections.iter().enumerate()).filter(|(_, (_, body))| *body || !has_body);
+    let first = able().map(|(_, (wish, _))| rank(wish)).min();
+    let shares = able()
+        .filter(|(_, (wish, _))| Some(rank(wish)) == first)
+        .map(|(index, _)| (index, heights[index]))
+        .collect::<Vec<_>>();
+    hand_out(heights, free, &shares);
 }
 
 // the top of a cell's content and how tall it is
@@ -25204,6 +25369,13 @@ fn layout_cached_table_row<'a>(
         if let Some((_, needed)) = baseline {
             height = height.max(needed);
         }
+        let own_baseline = row_box_baseline(
+            baseline.map(|(row, _)| row),
+            height,
+            laid.iter()
+                .zip(&paddings)
+                .filter_map(|(cell, &padding)| Some((cell.as_deref()?, padding))),
+        );
         let mut finished = Vec::with_capacity(laid.len());
         for ((cell, cell_box), cell_padding) in active_cells.iter().zip(laid).zip(paddings) {
             let Some(mut laid_out) = cell_box else {
@@ -25239,6 +25411,7 @@ fn layout_cached_table_row<'a>(
             finished.push(laid_out);
         }
         let mut row_box = ctx.section_box(row_node, row_style, row_top, height);
+        row_box.flow_meta = BoxFlowMeta::RowBaseline(own_baseline);
         row_box.children = finished;
         let flags = child_flags(&row_box.children);
         row_box.has_child_shift = false;
@@ -25356,10 +25529,10 @@ fn layout_table_rows_and_sections<'a>(
     row_gaps: &[f32],
     top_edge_y: f32,
     bottom_edge_y: f32,
-    content_height: Option<f32>,
+    keeps_heights: bool,
     effective_content_height: Option<f32>,
     table_y_origin: f32,
-) -> (Vec<Rc<LayoutBox>>, f32) {
+) -> (Vec<Rc<LayoutBox>>, f32, Option<f32>) {
     let row_count = structure.rows.len();
     let gaps = |rows: std::ops::Range<usize>| {
         row_gaps[rows.start.min(row_gaps.len())..(rows.end.max(1) - 1).min(row_gaps.len())]
@@ -25387,9 +25560,65 @@ fn layout_table_rows_and_sections<'a>(
                 .unwrap_or(0.0)
         })
         .collect::<Vec<_>>();
+    let mut wishes = vec![HeightWish::default(); row_count];
+    for (wish, row) in wishes.iter_mut().zip(&structure.rows) {
+        if let Some((_, row_style)) = &row.node {
+            wish.add(row_style.height, ctx.font_size);
+        }
+    }
+    for cell in &grid.cells {
+        let wish = &mut wishes[cell.row];
+        if cell.rows > 1 {
+            wish.starts_span = true;
+        } else if cell.style.display == Display::TableCell {
+            wish.add(cell.style.height, ctx.font_size);
+        }
+    }
+    let mut percent_left = 100.0_f32;
+    for (index, wish) in wishes.iter_mut().enumerate() {
+        if index > 0 && structure.rows[index].group != structure.rows[index - 1].group {
+            percent_left = 100.0;
+        }
+        if let Some(share) = &mut wish.percent {
+            *share = share.min(percent_left);
+            percent_left -= *share;
+        }
+    }
+    // the halves of the collapsed borders around it that a row counts as its own
+    let line_halves = match &grid.collapsed_grid {
+        Some(cgrid) => (0..row_count)
+            .map(|row| {
+                if structure.rows[row].cells.is_empty() {
+                    0.0
+                } else {
+                    (cgrid.h_widths[row] + cgrid.h_widths[row + 1]) / 2.0
+                }
+            })
+            .collect(),
+        None => vec![0.0; row_count],
+    };
+    // rows grown to `asked`, the gaps between them included
+    let grow = |heights: &mut [f32],
+                rows: std::ops::Range<usize>,
+                asked: f32,
+                whole: Option<f32>,
+                for_span: bool| {
+        let halves = &line_halves[rows.clone()];
+        let asked = asked - gaps(rows.clone()) + halves.iter().sum::<f32>();
+        let heights = &mut heights[rows.clone()];
+        for (height, half) in heights.iter_mut().zip(halves) {
+            *height += half;
+        }
+        grow_rows(heights, &wishes[rows], asked, whole, for_span);
+        for (height, half) in heights.iter_mut().zip(halves) {
+            *height -= half;
+        }
+    };
     let mut row_y = Vec::with_capacity(row_count);
     let mut row_baselines = vec![None; row_count];
-    let mut spans_ending: Vec<Vec<usize>> = Vec::new();
+    // the cells spanning rows since the last row that no cell crosses the bottom of
+    let mut spanning: Vec<usize> = Vec::new();
+    let mut span_block = (0, 0);
     let mut built_rows: Vec<Option<Rc<LayoutBox>>> = vec![None; row_count];
     let columns_bits = SharedColumns(ctx.column_widths.iter().map(|w| w.to_bits()).collect());
     let mut cell_cursor = 0;
@@ -25402,7 +25631,7 @@ fn layout_table_rows_and_sections<'a>(
         }
         let row_end = cell_cursor;
         if !ctx.use_collapsed_grid
-            && content_height.is_none()
+            && keeps_heights
             && !grid.row_has_rowspan[row_index]
             && let Some((row_node, ref row_style)) = structure.rows[row_index].node
         {
@@ -25432,11 +25661,11 @@ fn layout_table_rows_and_sections<'a>(
             if grid.cells[index].rows == 1 {
                 row_heights[row_index] = row_heights[row_index].max(height);
             } else {
-                if spans_ending.is_empty() {
-                    spans_ending = vec![Vec::new(); row_count];
+                if spanning.is_empty() {
+                    span_block = (row_index, row_index);
                 }
-                let end_row = grid.cells[index].row + grid.cells[index].rows - 1;
-                spans_ending[end_row].push(index);
+                span_block.1 = span_block.1.max(row_index + grid.cells[index].rows - 1);
+                spanning.push(index);
             }
         }
         let paddings = grid.cells[row_start..row_end]
@@ -25459,32 +25688,65 @@ fn layout_table_rows_and_sections<'a>(
             row_baselines[row_index] = Some(row);
             row_heights[row_index] = row_heights[row_index].max(needed);
         }
-        if !spans_ending.is_empty() && !spans_ending[row_index].is_empty() {
-            spans_ending[row_index].sort_by_key(|index| grid.cells[*index].rows);
-            for &index in &spans_ending[row_index] {
-                let cell = &grid.cells[index];
-                let height = cell
-                    .layout
-                    .as_ref()
-                    .map_or(0.0, |layout| layout.rect.height);
-                let range = cell.row..cell.row + cell.rows;
-                let have = row_heights[range.clone()].iter().sum::<f32>() + gaps(range.clone());
-                if height > have {
-                    row_heights[row_index] += height - have;
-                }
+        if !spanning.is_empty() && span_block.1 == row_index {
+            // the cells inside another's rows first, and the taller of those with the same rows
+            let height_of = |index: usize| {
+                let layout = grid.cells[index].layout.as_ref();
+                layout.map_or(0.0, |layout| layout.rect.height)
+            };
+            spanning.sort_by(|&one, &other| {
+                let (a, b) = (&grid.cells[one], &grid.cells[other]);
+                (a.rows.cmp(&b.rows))
+                    .then(a.row.cmp(&b.row))
+                    .then(height_of(other).total_cmp(&height_of(one)))
+            });
+            for index in spanning.drain(..) {
+                let rows = grid.cells[index].row..grid.cells[index].row + grid.cells[index].rows;
+                grow(&mut row_heights, rows, height_of(index), None, true);
             }
+            y = row_y[span_block.0];
+            for row in span_block.0..row_index {
+                row_y[row] = y;
+                y += row_heights[row] + row_gaps.get(row).copied().unwrap_or(0.0);
+            }
+            row_y[row_index] = y;
         }
         y += row_heights[row_index] + row_gaps.get(row_index).copied().unwrap_or(0.0);
     }
-    let rows_total =
-        row_heights.iter().sum::<f32>() + top_edge_y + bottom_edge_y + gaps(0..row_count);
-    if let Some(height) = effective_content_height
-        && height > rows_total
-        && row_count > 0
-    {
-        let extra = (height - rows_total) / row_count as f32;
-        for row_height in &mut row_heights {
-            *row_height += extra;
+    if !keeps_heights && row_count > 0 {
+        let mut sections: Vec<std::ops::Range<usize>> = Vec::new();
+        for (index, row) in structure.rows.iter().enumerate() {
+            match sections.last_mut() {
+                Some(last) if structure.rows[last.start].group == row.group => last.end = index + 1,
+                _ => sections.push(index..index + 1),
+            }
+        }
+        let (section_wishes, mut heights): (Vec<_>, Vec<_>) = sections
+            .iter()
+            .map(|rows| {
+                let mut wish = HeightWish::default();
+                let (node, kind) = &structure.groups[structure.rows[rows.start].group];
+                if let Some((_, group_style)) = node {
+                    wish.add(group_style.height, ctx.font_size);
+                    if let Some(height) = resolve_height(group_style.height, None, ctx.font_size) {
+                        grow(&mut row_heights, rows.clone(), height, Some(height), false);
+                    }
+                }
+                let height = row_heights[rows.clone()].iter().sum::<f32>() + gaps(rows.clone());
+                ((wish, *kind == 1), height)
+            })
+            .unzip();
+        if let Some(height) = effective_content_height {
+            let between =
+                gaps(0..row_count) - sections.iter().map(|rows| gaps(rows.clone())).sum::<f32>();
+            let least = heights.clone();
+            let asked = height - top_edge_y - bottom_edge_y - between;
+            grow_sections(&mut heights, &section_wishes, asked);
+            for ((rows, &height), least) in sections.iter().zip(&heights).zip(least) {
+                if height > least {
+                    grow(&mut row_heights, rows.clone(), height, Some(height), false);
+                }
+            }
         }
         row_y.clear();
         y = grid_top + top_edge_y;
@@ -25509,6 +25771,25 @@ fn layout_table_rows_and_sections<'a>(
         Vec::new()
     };
 
+    let mut own_baselines = Vec::with_capacity(row_count);
+    let mut cells_left = grid.cells.as_slice();
+    for (row, &shared) in row_baselines.iter().enumerate() {
+        let (cells, rest) = cells_left.split_at(cells_left.partition_point(|cell| cell.row <= row));
+        cells_left = rest;
+        if let Some(built) = &built_rows[row] {
+            own_baselines.push(built.row_baseline().unwrap_or(0.0));
+            continue;
+        }
+        own_baselines.push(row_box_baseline(
+            shared,
+            row_heights[row],
+            cells.iter().filter_map(|cell| {
+                let padding =
+                    resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size);
+                Some((cell.layout.as_deref()?, padding))
+            }),
+        ));
+    }
     let mut cell_boxes: Vec<Vec<Rc<LayoutBox>>> = vec![Vec::new(); row_count];
     for cell in &mut grid.cells {
         let Some(mut laid_out) = cell.layout.take() else {
@@ -25624,6 +25905,8 @@ fn layout_table_rows_and_sections<'a>(
                         height: (line_y(index + 1) - top).max(0.0),
                     };
                 }
+                row_box.flow_meta =
+                    BoxFlowMeta::RowBaseline(row_y[index] + own_baselines[index] - row_box.rect.y);
                 row_box.children = cells_here;
                 let flags = child_flags(&row_box.children);
                 row_box.has_child_shift = flags.has_child_shift;
@@ -25635,7 +25918,6 @@ fn layout_table_rows_and_sections<'a>(
                     || flags.has_blend_subtree;
                 row_box.has_auto_visibility = flags.has_auto_visibility;
                 row_box.has_anchor_data |= flags.has_anchor_data;
-                row_box.has_motion_path |= flags.has_motion_path;
                 row_box.has_motion_path |= flags.has_motion_path;
                 grouped_rows[row.group].push(Rc::new(row_box));
             }
@@ -25710,14 +25992,15 @@ fn layout_table_rows_and_sections<'a>(
             }
         }
     }
-    (children, cursor_y)
+    let baseline = row_y.first().zip(own_baselines.first());
+    (children, cursor_y, baseline.map(|(top, own)| top + own))
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
 fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let GridLayoutInput {
         content_height,
-        height_bounds: _,
+        height_bounds: (least_height, _),
         explicit_width,
         width_bounds: (least_width, _),
         parent_opacity,
@@ -25753,8 +26036,17 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let item_block = containing_block;
     let mut structure =
         collect_table_structure(node, stylesheet, style_state, &child_parent, font_size);
-    let kept_pass = content_height
-        .is_none()
+    let content_height = if least_height > 0.0 {
+        Some(content_height.unwrap_or(0.0).max(least_height))
+    } else {
+        content_height
+    };
+    let keeps_heights = content_height.is_none()
+        && !structure.groups.iter().any(|(node, _)| {
+            (node.as_ref())
+                .is_some_and(|(_, style)| resolve_height(style.height, None, font_size).is_some())
+        });
+    let kept_pass = keeps_heights
         .then(|| {
             KEPT.with(|kept| {
                 let kept = kept.borrow();
@@ -25915,14 +26207,14 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         zero_font,
         environment,
     };
-    let (children, cursor_y) = layout_table_rows_and_sections(
+    let (children, cursor_y, baseline) = layout_table_rows_and_sections(
         &row_ctx,
         &structure,
         &mut grid,
         &row_gaps,
         top_edge_y,
         bottom_edge_y,
-        content_height,
+        keeps_heights,
         effective_content_height,
         table_y_origin,
     );
@@ -26030,7 +26322,13 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
-        flow_meta: BoxFlowMeta::None,
+        flow_meta: baseline.map_or(BoxFlowMeta::None, |baseline| {
+            if style.display == Display::InlineTable {
+                BoxFlowMeta::RowBaseline(baseline - rect.y)
+            } else {
+                BoxFlowMeta::TableBaseline(baseline - rect.y)
+            }
+        }),
         scrollbar: scrollbar_for(
             stylesheet,
             (node.document, node.node),
@@ -33678,7 +33976,7 @@ impl LayoutBox {
     #[inline]
     fn row_baseline(&self) -> Option<f32> {
         match self.flow_meta {
-            BoxFlowMeta::RowBaseline(offset) => Some(offset),
+            BoxFlowMeta::RowBaseline(offset) | BoxFlowMeta::TableBaseline(offset) => Some(offset),
             _ => None,
         }
     }
@@ -37768,6 +38066,93 @@ mod tests {
                 .width
         };
         assert_eq!([width("clip"), width("fixed")], [200.0, 100.0]);
+    }
+
+    #[test]
+    fn a_table_row_without_baseline_cells_stands_on_its_lowest_content_edge() {
+        let markup = "<style>* { margin: 0; padding: 0; } @font-face { font-family: 'Ceri Web'; src: url('ceri-web.woff2'); } body { font: 16px/20px 'Ceri Web'; } #low, #under { display: inline-block; width: 5px; height: 10px; } table { display: inline-table; border-spacing: 0; } td { height: 40px; padding: 3px 0 5px; vertical-align: bottom; } td + td { padding-bottom: 2px; vertical-align: top; } #under { height: 90px; }</style><div><i id='low'></i><table><tr><td>a<b id='under'></b></td><td>b</td></tr></table></div>";
+        let document = Document::parse_markup(markup).expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 800.0,
+                height: 300.0,
+            },
+        );
+        let index = result.box_index();
+        let low = index[&document.find_element_by_id("low").expect("box")][0].rect;
+        let row = find_box(&result.root, "tr").expect("row").rect;
+        assert!((low.bottom() - (row.bottom() - 2.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn spare_table_height_goes_to_the_rows_that_may_grow() {
+        let rows = |table: &str| {
+            let markup = format!(
+                "<style>* {{ margin: 0; padding: 0; }} table {{ border-spacing: 0; }} i {{ display: block; width: 5px; height: 20px; }} i + i {{ height: 40px; }}</style>{table}</table>"
+            );
+            let document = Document::parse_markup(&markup).expect("document should parse");
+            let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+            let size = Size {
+                width: 800.0,
+                height: 600.0,
+            };
+            let result = layout(&document, &stylesheet, size);
+            let index = result.box_index();
+            document
+                .descendants(document.root())
+                .filter(|&node| document.element(node).is_some_and(|row| row.name == "tr"))
+                .map(|node| index[&node][0].rect.height.round() as i32)
+                .collect::<Vec<_>>()
+        };
+        let one = "<td><i></i>";
+        let two = "<td><i></i><i></i>";
+        for (table, heights) in [
+            (
+                format!("<table style='height:240px'><tr>{one}<tr>{two}"),
+                vec![60, 180],
+            ),
+            (
+                format!("<table style='min-height:240px'><tr>{one}<tr>{two}"),
+                vec![60, 180],
+            ),
+            (
+                format!("<table style='height:200px'><tr style='height:50px'>{one}<tr>{one}"),
+                vec![50, 150],
+            ),
+            (
+                format!("<table style='height:200px'><tr style='height:50%'>{one}<tr>{one}"),
+                vec![100, 100],
+            ),
+            (
+                format!("<table style='height:200px'><tr><tr>{one}"),
+                vec![0, 200],
+            ),
+            (
+                format!(
+                    "<table style='height:200px'><thead><tr>{one}<tbody><tr>{one}<tfoot><tr>{one}"
+                ),
+                vec![20, 160, 20],
+            ),
+            (
+                format!("<table><tbody style='height:120px'><tr>{one}<tr>{one}"),
+                vec![60, 60],
+            ),
+            (
+                format!("<table><tr><td rowspan=2 style='height:120px'>{one}<tr>{one}<tr>{one}"),
+                vec![60, 60, 20],
+            ),
+            (
+                format!(
+                    "<table><tr><td rowspan=2 style='height:120px'><td style='height:30px'><tr>{one}"
+                ),
+                vec![30, 90],
+            ),
+        ] {
+            assert_eq!(rows(&table), heights, "{table}");
+        }
     }
 
     #[test]
