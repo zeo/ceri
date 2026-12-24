@@ -13737,6 +13737,15 @@ impl Stylesheet {
                 display => display,
             };
         }
+        // a table clips what overflows it or shows it, and never scrolls
+        if matches!(style.display, Display::Table | Display::InlineTable)
+            && style.overflow_axes() != [Overflow::Hidden; 2]
+            && matches!(style.overflow, Overflow::Auto | Overflow::Hidden)
+        {
+            style.overflow = Overflow::Visible;
+            style.overflow_x = Overflow::Visible;
+            style.overflow_y = Overflow::Visible;
+        }
         for axis in 0..2 {
             style.stretched[axis] = style.content_size[axis] == ContentSize::Stretch;
             if style.stretched[axis] {

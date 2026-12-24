@@ -2805,6 +2805,20 @@ pub fn layout_with_state(
     viewport: Size,
     style_state: &StyleState,
 ) -> LayoutDocument {
+    let layout = lay_out_document(document, stylesheet, viewport, style_state);
+    // a box as wide as its content widens by the scrollbar it turned out to need
+    if remeasure_scrollers(document, viewport) {
+        return lay_out_document(document, stylesheet, viewport, style_state);
+    }
+    layout
+}
+
+fn lay_out_document(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    viewport: Size,
+    style_state: &StyleState,
+) -> LayoutDocument {
     let _profile = crate::profile::scope("layout");
     CONTAINERS.with(|containers| containers.borrow_mut().clear());
     let overlay_top = crate::css::Stylesheet::active_overlay_transitions(style_state);
@@ -10910,10 +10924,15 @@ pub(crate) fn forget_kept_answers() {
         }
     });
     REMEMBERED_SIZES.with(|sizes| sizes.borrow_mut().clear());
-    GUTTERS.with(|gutters| {
-        let mut gutters = gutters.borrow_mut();
-        gutters.clear();
-        gutters.shrink_to_fit();
+    SCROLLBARS.with(|rooms| {
+        let mut rooms = rooms.borrow_mut();
+        rooms.clear();
+        rooms.shrink_to_fit();
+    });
+    MEASURED_BARS.with(|bars| {
+        let mut bars = bars.borrow_mut();
+        bars.clear();
+        bars.shrink_to_fit();
     });
     SVG_SCENE_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -11320,22 +11339,24 @@ fn lay_out_styled_element(input: ElementLayoutInput<'_, '_>, style: &Style) -> O
                     .get(&id)
                     .is_some_and(|&(x, y)| x != 0.0 || y != 0.0)
             }));
-    if !style.overflow_axes()[1].scrolls() {
+    if !style.overflow_axes().iter().any(|axis| axis.scrolls()) {
+        let bars = ScrollbarRoom::default();
         if !may_clamp_scroll {
-            return layout_element_with_gutter(input, style, 0.0, None);
+            return layout_element_with_bars(input, style, bars, None);
         }
-        let layout = layout_element_with_gutter(input.clone(), style, 0.0, None)?;
-        return settle_clamped_scroll(input, style, layout, 0.0);
+        let layout = layout_element_with_bars(input.clone(), style, bars, None)?;
+        return settle_clamped_scroll(input, style, layout, bars);
     }
-    // a vertical scrollbar sits between the border and the padding, so the content box gives
-    // up its width and the content lays out again. a box lays out first with the scrollbar it
-    // had last time, as chromium keeps a scroller's bars from one layout to the next, so a
-    // scroller that still overflows is laid out once instead of twice
+    // a scrollbar sits between the border and the padding, so a vertical one takes its width
+    // from the content box, a horizontal one makes a box as high as its content taller, and the
+    // content lays out again. a box lays out first with the scrollbars it had last time, as
+    // chromium keeps a scroller's bars from one layout to the next, so a scroller that still
+    // overflows is laid out once instead of twice
     let node = (input.node.document.identity(), input.node.node);
-    let last = GUTTERS.with(|gutters| gutters.borrow().get(&node).copied());
+    let last = SCROLLBARS.with(|rooms| rooms.borrow().get(&node).copied());
     if let Some(last) = last {
-        let layout = layout_element_with_gutter(input.clone(), style, last, None)?;
-        if wanted_gutter(&layout) == Some(last) {
+        let layout = layout_element_with_bars(input.clone(), style, last, None)?;
+        if ScrollbarRoom::shown(&layout) == last {
             return if may_clamp_scroll {
                 settle_clamped_scroll(input, style, layout, last)
             } else {
@@ -11343,31 +11364,31 @@ fn lay_out_styled_element(input: ElementLayoutInput<'_, '_>, style: &Style) -> O
             };
         }
     }
-    let layout = layout_element_with_gutter(input.clone(), style, 0.0, None)?;
-    let (gutter, layout) = match wanted_gutter(&layout) {
-        Some(gutter) => (
-            Some(gutter),
-            layout_element_with_gutter(input.clone(), style, gutter, None)?,
-        ),
-        None => (None, layout),
-    };
-    GUTTERS.with(|gutters| {
-        let mut gutters = gutters.borrow_mut();
-        match gutter {
-            Some(gutter) => {
-                // a page holds a handful of scrollers, so a map grown past that is stale
-                if gutters.len() >= 4096 {
-                    gutters.clear();
-                }
-                gutters.insert(node, gutter);
-            }
-            None => {
-                gutters.remove(&node);
-            }
+    let mut bars = ScrollbarRoom::default();
+    let mut layout = layout_element_with_bars(input.clone(), style, bars, None)?;
+    // the room of one bar can make the content need the other
+    for _ in 0..2 {
+        let wanted = bars.with_wanted(&layout);
+        if wanted == bars {
+            break;
         }
+        bars = wanted;
+        layout = layout_element_with_bars(input.clone(), style, bars, None)?;
+    }
+    SCROLLBARS.with(|rooms| {
+        let mut rooms = rooms.borrow_mut();
+        if bars == ScrollbarRoom::default() {
+            rooms.remove(&node);
+            return;
+        }
+        // a page holds a handful of scrollers, so a map grown past that is stale
+        if rooms.len() >= 4096 {
+            rooms.clear();
+        }
+        rooms.insert(node, bars);
     });
     if may_clamp_scroll {
-        settle_clamped_scroll(input, style, layout, gutter.unwrap_or(0.0))
+        settle_clamped_scroll(input, style, layout, bars)
     } else {
         Some(layout)
     }
@@ -11377,7 +11398,7 @@ fn settle_clamped_scroll(
     input: ElementLayoutInput<'_, '_>,
     style: &Style,
     layout: LayoutBox,
-    gutter: f32,
+    bars: ScrollbarRoom,
 ) -> Option<LayoutBox> {
     if !layout.has_auto_visibility || !matches!(layout.overflow, Overflow::Auto | Overflow::Hidden)
     {
@@ -11391,53 +11412,194 @@ fn settle_clamped_scroll(
     if (layout.scroll_offset.0 - requested.0).abs() > 0.5
         || (layout.scroll_offset.1 - requested.1).abs() > 0.5
     {
-        layout_element_with_gutter(input, style, gutter, Some(layout.scroll_offset))
+        layout_element_with_bars(input, style, bars, Some(layout.scroll_offset))
     } else {
         Some(layout)
     }
 }
 
 thread_local! {
-    // the scrollbar each scroller was last laid out with
-    static GUTTERS: std::cell::RefCell<HashMap<(u64, NodeId), f32>> = std::cell::RefCell::new(HashMap::default());
+    // the scrollbars each scroller was last laid out with
+    static SCROLLBARS: std::cell::RefCell<HashMap<(u64, NodeId), ScrollbarRoom>> = std::cell::RefCell::new(HashMap::default());
+    // the scrollers with bars as needed whose content was measured. these stay the same through
+    // a layout, so that every measurement in it agrees
+    static MEASURED_BARS: std::cell::RefCell<HashMap<(u64, NodeId), MeasuredBar>> = std::cell::RefCell::new(HashMap::default());
 }
 
-// the scrollbar gutter a laid out box asks for, if it scrolls vertically and has room for one
-fn wanted_gutter(layout: &LayoutBox) -> Option<f32> {
-    let gutter = scrollbar_metrics(layout).vertical_track.map_or_else(
-        || {
-            (layout.stable_gutter && layout.overflow == Overflow::Auto)
-                .then(|| layout.scrollbar.thickness().0)
-        },
-        |bar| Some(bar.width),
-    )?;
-    (user_scroll_axes(layout)[1] && gutter > 0.0 && layout.rect.width > gutter).then_some(gutter)
+// the vertical scrollbar's width a scroller is measured with, and when that was settled
+#[derive(Clone, Copy)]
+struct MeasuredBar {
+    width: f32,
+    stamp: u64,
+    viewport: Size,
 }
 
-fn layout_element_with_gutter(
+// takes over the scrollbars the last layout ended up with and drops the answers measured with
+// others, and tells whether there were any
+fn remeasure_scrollers(document: &Document, viewport: Size) -> bool {
+    let mut stale = crate::hashing::HashSet::default();
+    MEASURED_BARS.with(|bars| {
+        let mut bars = bars.borrow_mut();
+        if bars.len() >= 4096 {
+            bars.retain(|&(owner, node), _| {
+                owner == document.identity() && document.contains(node)
+            });
+        }
+        SCROLLBARS.with(|rooms| {
+            let rooms = rooms.borrow();
+            for (key, bar) in bars.iter_mut() {
+                let (owner, node) = *key;
+                if owner != document.identity() || !document.contains(node) {
+                    continue;
+                }
+                let width = rooms.get(key).map_or(0.0, |room| room.width);
+                // content that no longer overflows beside the room made for its bar would
+                // overflow again without it, so the room stays until something changes
+                let changed =
+                    bar.viewport != viewport || !document.unwritten_since(node, bar.stamp);
+                if width > bar.width || (width < bar.width && changed) {
+                    *bar = MeasuredBar {
+                        width,
+                        stamp: document.change_stamp(),
+                        viewport,
+                    };
+                    stale.insert(node);
+                    stale.extend(document.ancestors(node));
+                }
+            }
+        });
+    });
+    if stale.is_empty() {
+        return false;
+    }
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        // the answers of a document this one is laid out inside of are not about it
+        if kept.pass.is_none() {
+            kept.boxes.retain(|(node, _), _| !stale.contains(node));
+            kept.widths.retain(|(node, ..), _| !stale.contains(node));
+            kept.table_rows.retain(|node, _| !stale.contains(node));
+            kept.table_auto_rows.retain(|node, _| !stale.contains(node));
+        }
+    });
+    true
+}
+
+// the room a scroller's vertical scrollbar takes beside its content
+fn measured_scrollbar(
+    node: Subject<'_>,
+    stylesheet: &Stylesheet,
+    style: &Style,
+    font_size: f32,
+    state: &StyleState,
+) -> f32 {
+    let scrolls = style.overflow_axes()[1];
+    let boxless = matches!(style.display, Display::Inline | Display::TableRow)
+        && style.float == crate::css::Float::None;
+    if !scrolls.scrolls() || boxless {
+        return 0.0;
+    }
+    if scrolls == Overflow::Scroll || style.scrollbar_gutter {
+        let place = (node.document, node.node);
+        return scrollbar_for(stylesheet, place, style, font_size, state)
+            .thickness()
+            .0;
+    }
+    MEASURED_BARS.with(|bars| {
+        bars.borrow_mut()
+            .entry((node.document.identity(), node.node))
+            .or_insert(MeasuredBar {
+                width: 0.0,
+                stamp: 0,
+                viewport: Size::default(),
+            })
+            .width
+    })
+}
+
+// the vertical scrollbar's width and the horizontal one's height a box is laid out with
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ScrollbarRoom {
+    width: f32,
+    height: f32,
+}
+
+impl ScrollbarRoom {
+    // the bars a laid out box shows, and the gutter it keeps, where it has room for them
+    fn shown(layout: &LayoutBox) -> Self {
+        let metrics = scrollbar_metrics(layout);
+        let [scrolls_x, scrolls_y] = user_scroll_axes(layout);
+        let width = metrics.vertical_track.map_or_else(
+            || {
+                if layout.stable_gutter && layout.overflow == Overflow::Auto {
+                    layout.scrollbar.thickness().0
+                } else {
+                    0.0
+                }
+            },
+            |bar| bar.width,
+        );
+        Self {
+            width: if scrolls_y && layout.rect.width > width {
+                width
+            } else {
+                0.0
+            },
+            height: metrics
+                .horizontal_track
+                .filter(|_| scrolls_x)
+                .map_or(0.0, |_| layout.scrollbar.thickness().1),
+        }
+    }
+
+    // these bars and those the content overflows for beside them. a bar shown only because the
+    // other has no room yet is left out
+    fn with_wanted(self, layout: &LayoutBox) -> Self {
+        let shown = Self::shown(layout);
+        let [always_x, always_y] = layout.overflow_axes.map(|axis| axis == Overflow::Scroll);
+        let content = layout.scroll_content;
+        let wide = always_x || content.width > layout.rect.width - self.width;
+        let tall =
+            always_y || layout.stable_gutter || content.height > layout.rect.height - self.height;
+        Self {
+            width: if tall {
+                self.width.max(shown.width)
+            } else {
+                self.width
+            },
+            height: if wide {
+                self.height.max(shown.height)
+            } else {
+                self.height
+            },
+        }
+    }
+}
+
+fn layout_element_with_bars(
     input: ElementLayoutInput<'_, '_>,
     style: &Style,
-    gutter: f32,
+    bars: ScrollbarRoom,
     scroll_override: Option<(f32, f32)>,
 ) -> Option<LayoutBox> {
     let Some(lines) = style.clamped_lines() else {
-        return layout_element_with_clamp(input, style, gutter, scroll_override, None);
+        return layout_element_with_clamp(input, style, bars, scroll_override, None);
     };
     // the last line shown ends in an ellipsis only where something comes after it
     let clamp = LineClamp::new(lines, false);
     let whole = Some(clamp.clone());
-    let layout = layout_element_with_clamp(input.clone(), style, gutter, scroll_override, whole)?;
+    let layout = layout_element_with_clamp(input.clone(), style, bars, scroll_override, whole)?;
     if !clamp.followed.get() {
         return Some(layout);
     }
     let cut = Some(LineClamp::new(lines, true));
-    layout_element_with_clamp(input, style, gutter, scroll_override, cut)
+    layout_element_with_clamp(input, style, bars, scroll_override, cut)
 }
 
 fn layout_element_with_clamp(
     input: ElementLayoutInput<'_, '_>,
     style: &Style,
-    gutter: f32,
+    bars: ScrollbarRoom,
     scroll_override: Option<(f32, f32)>,
     own_clamp: Option<Rc<LineClamp>>,
 ) -> Option<LayoutBox> {
@@ -11786,6 +11948,15 @@ fn layout_element_with_clamp(
             .or_else(|| style.aspect_ratio.map(|ratio| content_width / ratio))
             .map(|height| height.min(max_height).max(min_height)),
     };
+    let gutter = bars.width;
+    let vertical_inner = vertical_inner + bars.height;
+    let explicit_height = explicit_height.map(|height| (height - bars.height).max(0.0));
+    let min_height = (min_height - bars.height).max(0.0);
+    let max_height = (max_height - bars.height).max(0.0);
+    let border = ResolvedEdges {
+        bottom: border.bottom + bars.height,
+        ..border
+    };
     let content_width = (content_width - gutter).max(0.0);
     let explicit_width = explicit_width.map(|width| (width - gutter).max(0.0));
     let border_box_width = content_width + horizontal_inner + gutter;
@@ -11921,6 +12092,7 @@ fn layout_element_with_clamp(
             if !deferred.is_empty() {
                 let mut positioned_block = padding_block(&layout);
                 positioned_block.width = (positioned_block.width - gutter).max(0.0);
+                positioned_block.height = (positioned_block.height - bars.height).max(0.0);
                 positioned_block.x += bar_before;
                 if positioned_block.height > 0.0 {
                     let shift = layout.child_shift;
@@ -26984,10 +27156,9 @@ fn control_content_size(
         );
         (average * characters, widest - average)
     };
-    let bar = match style.overflow_axes()[1] {
-        Overflow::Auto | Overflow::Scroll => crate::font::round_to_device(SCROLLBAR_THICKNESS),
-        _ => 0.0,
-    };
+    let thickness = crate::font::round_to_device(SCROLLBAR_THICKNESS);
+    let [across, down] = style.overflow_axes();
+    let bar = if down.scrolls() { thickness } else { 0.0 };
     // the widest line of the value, or of the placeholder while it is empty, with room for
     // the caret when there is neither; a textarea is then as tall as its wrapped lines, and
     // keeps no room for a scrollbar it does not need
@@ -27039,7 +27210,14 @@ fn control_content_size(
             let (width, _) = text_width(attribute("cols", 20.0).floor());
             (
                 Some(whole(width) + bar),
-                Some(attribute("rows", 2.0).floor() * line_height),
+                Some(
+                    attribute("rows", 2.0).floor() * line_height
+                        + if across == Overflow::Scroll {
+                            thickness
+                        } else {
+                            0.0
+                        },
+                ),
             )
         }
         ControlType::Button(label) => (Some(measure(&label)), Some(line_height)),
@@ -27499,6 +27677,9 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             width
         }
     };
+    let beside_bar = |width: f32| {
+        bounded(width + measured_scrollbar(node, stylesheet, &style, font_size, style_state))
+    };
     if minimum
         && !definite
         && node.replaced(&style)
@@ -27512,7 +27693,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     if style.content_visibility == ContentVisibility::Hidden {
         let intrinsic = resolve_contain_intrinsic(&style, 0, node.document, node.own(), font_size)
             .unwrap_or(0.0);
-        return extras + bounded(intrinsic);
+        return extras + beside_bar(intrinsic);
     }
     let aspect_ratio_width = style
         .aspect_ratio
@@ -27648,7 +27829,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         && style.alt_box.is_none()
         && !matches!(style.display, Display::Grid | Display::InlineGrid)
     {
-        return extras + bounded(aspect_ratio_width.unwrap_or(0.0));
+        return extras + aspect_ratio_width.map_or_else(|| beside_bar(0.0), bounded);
     }
     // a row of flex items, or of table cells, sits side by side as inline content does
     let row_flex = (matches!(style.display, Display::Flex | Display::InlineFlex)
@@ -27731,7 +27912,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     }
     if matches!(style.display, Display::Grid | Display::InlineGrid) {
         return extras
-            + bounded(measure_grid_intrinsic_width(
+            + beside_bar(measure_grid_intrinsic_width(
                 &style,
                 stylesheet,
                 style_state,
@@ -27977,7 +28158,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         let gap = style.gap.resolve(0.0, font_size).unwrap_or(0.0).max(0.0);
         inline += gap * (flex_items - 1) as f32;
     }
-    extras + bounded(inline.max(widest_block))
+    extras + beside_bar(inline.max(widest_block))
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -39196,6 +39377,87 @@ mod tests {
                 (60.0, 50.0 - SCROLLBAR_THICKNESS, true, false),
                 "{display}"
             );
+        }
+    }
+
+    #[test]
+    fn a_horizontal_scrollbar_adds_its_height_below_the_content() {
+        let bar = SCROLLBAR_THICKNESS;
+        let port = |style: &str, child: &str| {
+            let boxes = placed(&format!(
+                "{PLAIN}<div id='port' style='width: 100px; {style}'><i id='child' style='{child}'></i></div>"
+            ));
+            boxes[0].clone()
+        };
+        let high = |height: f32| format!("port 0,0,100,{height}");
+        assert_eq!(port("overflow: scroll", ""), high(20.0 + bar));
+        assert_eq!(port("overflow-x: scroll", ""), high(20.0 + bar));
+        assert_eq!(port("overflow: auto", "width: 200px"), high(20.0 + bar));
+        assert_eq!(port("overflow: auto", ""), high(20.0));
+        assert_eq!(port("overflow: hidden", "width: 200px"), high(20.0));
+        for sized in [
+            "height: 50px",
+            "min-height: 50px",
+            "max-height: 50px; height: 80px",
+        ] {
+            assert_eq!(port(&format!("overflow: scroll; {sized}"), ""), high(50.0));
+        }
+        assert_eq!(port("overflow: scroll; max-height: 20px", ""), high(20.0));
+    }
+
+    #[test]
+    fn a_box_as_wide_as_its_content_has_room_for_its_vertical_scrollbar() {
+        let bar = SCROLLBAR_THICKNESS;
+        let across = |style: &str, child: &str| {
+            let boxes = placed(&format!(
+                "{PLAIN}<div id='port' style='float: left; {style}'><i id='child' style='{child}'></i></div>"
+            ));
+            let sides = boxes[0].split(',').collect::<Vec<_>>();
+            sides[2].parse::<f32>().unwrap()
+        };
+        assert_eq!(across("overflow: scroll", ""), 30.0 + bar);
+        assert_eq!(
+            across("scrollbar-gutter: stable; overflow: auto", ""),
+            30.0 + bar
+        );
+        assert_eq!(across("overflow: auto", ""), 30.0);
+        assert_eq!(across("overflow: auto; max-height: 10px", ""), 30.0 + bar);
+        assert_eq!(across("overflow: hidden; max-height: 10px", ""), 30.0);
+        assert_eq!(across("overflow: scroll; max-width: 35px", ""), 35.0);
+        assert_eq!(across("overflow: scroll; scrollbar-width: none", ""), 30.0);
+        assert_eq!(across("overflow: scroll; display: table", ""), 30.0);
+    }
+
+    #[test]
+    fn a_measured_scrollbar_comes_and_goes_with_the_content() {
+        let mut document = Document::parse_markup(
+            "<div id='outer' style='float: left'><div style='overflow: auto; max-height: 40px'>\
+             <i id='child' style='display: block; width: 30px; height: 20px'></i></div></div>",
+        )
+        .unwrap();
+        let stylesheet = Stylesheet::parse("").unwrap();
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let outer = document.find_element_by_id("outer").unwrap();
+        let child = document.find_element_by_id("child").unwrap();
+        for (height, width) in [
+            ("20px", 30.0),
+            ("80px", 30.0 + SCROLLBAR_THICKNESS),
+            ("90px", 30.0 + SCROLLBAR_THICKNESS),
+            ("30px", 30.0),
+        ] {
+            document.set_attribute(
+                child,
+                "style",
+                format!("display: block; width: 30px; height: {height}"),
+            );
+            for _ in 0..2 {
+                let result = layout(&document, &stylesheet, viewport);
+                let rect = result.box_index()[&outer][0].rect;
+                assert_eq!(rect.width, width, "{height}");
+            }
         }
     }
 
