@@ -60,6 +60,33 @@ mod tests {
     }
 
     #[test]
+    fn macros_hold_from_the_line_that_defines_them() {
+        assert_eq!(
+            fragment(
+                "#define A 0.25\n#ifdef GL_ES // es\n#define in varying\n#endif\nin float unused;\n#if(__VERSION__ == 100)\nfloat a() { return A; }\n#endif\n#undef A\n#define A 0.5\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nvoid main() { gl_FragColor = vec4(a(), A, 0.0, 1.0); }\n#endif"
+            ),
+            [0.25, 0.5, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn modf_splits_a_number_into_its_whole_part_and_fraction() {
+        let module = compile(
+            "#version 300 es\nprecision highp float; out vec4 color; void main() { vec3 whole; vec2 part = modf(vec2(2.75, -1.5), whole.zx); color = vec4(part, whole.zx); }",
+            Stage::Fragment,
+            &[],
+        )
+        .unwrap_or_else(|log| panic!("{log}"));
+        let textures = NoTextures;
+        let mut machine = module.machine(&textures);
+        module.run(&mut machine, ALL);
+        assert_eq!(
+            floats(&machine, module.outputs[0].slot, 4, 2),
+            [0.75, -0.5, 2.0, -1.0]
+        );
+    }
+
+    #[test]
     fn shaders_compile_and_run_on_four_lanes() {
         let vertex = compile(
             "attribute vec2 position; uniform mat2 scale; varying vec2 uv; void main() { uv = position * 0.5 + 0.5; gl_Position = vec4(scale * position, 0.0, 1.0); }",

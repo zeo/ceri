@@ -671,6 +671,33 @@ impl Compiler {
         }
     }
 
+    // the fraction of x, with its whole part stored in the second argument
+    pub(super) fn modf(&mut self, mut values: Vec<Value>, whole: super::Place) -> Result<Value> {
+        self.check(
+            values.len() == 2 && is_gen_float(&values[0].ty) && values[1].ty == values[0].ty,
+            "modf",
+        )?;
+        let size = values[0].ty.slots();
+        let kept = self.allocate(size);
+        let store = Self::store(whole, kept);
+        let target = values.pop().and_then(|value| value.code);
+        let source = values[0].slot;
+        let mut fraction = self.float_map(values, |x| x[0] - x[0].trunc());
+        let code = fraction.code.take();
+        fraction.constant = false;
+        fraction.code = Some(Box::new(move |m: &mut Machine| {
+            run(&target, m);
+            run(&code, m);
+            for index in 0..size {
+                for lane in 0..LANES {
+                    m.set_float(kept + index, lane, m.float(source + index, lane).trunc());
+                }
+            }
+            store(m);
+        }));
+        Ok(fraction)
+    }
+
     fn geometric(&mut self, name: &str, values: Vec<Value>) -> Result<Value> {
         let types: Vec<Ty> = values.iter().map(|value| value.ty.clone()).collect();
         let all_same = types.iter().all(|ty| *ty == types[0]) && is_gen_float(&types[0]);

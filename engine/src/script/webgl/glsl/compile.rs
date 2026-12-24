@@ -1445,12 +1445,14 @@ impl Compiler {
         let mut places = Vec::new();
         let user = self.functions.get(name).cloned();
         for (index, argument) in arguments.iter().enumerate() {
-            let out_parameter = user.as_ref().is_some_and(|overloads| {
-                overloads.iter().any(|function| {
-                    function.parameters.len() == arguments.len()
-                        && matches!(function.parameters[index].1, Storage::Out | Storage::InOut)
-                })
-            });
+            let modf = user.is_none() && name == "modf" && self.version >= 300 && index == 1;
+            let out_parameter = modf
+                || user.as_ref().is_some_and(|overloads| {
+                    overloads.iter().any(|function| {
+                        function.parameters.len() == arguments.len()
+                            && matches!(function.parameters[index].1, Storage::Out | Storage::InOut)
+                    })
+                });
             if out_parameter {
                 let place = self.place(argument)?;
                 if let Some(name) = &place.readonly {
@@ -1500,6 +1502,9 @@ impl Compiler {
                 }
             }
             return Ok(self.user_call(function, values, places));
+        }
+        if let Some(whole) = places.pop().flatten() {
+            return self.modf(values, whole);
         }
         self.builtin(name, values)
     }

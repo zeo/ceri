@@ -204,8 +204,20 @@ pub(crate) fn preprocess(
     let stripped = strip_comments(source)?;
     // a backslash before a line end joins the lines, counted as two for line numbers
     let joined = stripped.replace("\\\r\n", "\u{1}").replace("\\\n", "\u{1}");
+    let number = |value: u32| Macro {
+        parameters: None,
+        body: vec![Token {
+            tok: Tok::Int(value, false),
+            line: 0,
+        }],
+    };
     let mut macros: HashMap<String, Macro> = HashMap::default();
+    macros.insert("GL_ES".into(), number(1));
+    macros.insert("GL_FRAGMENT_PRECISION_HIGH".into(), number(1));
+    macros.insert("__VERSION__".into(), number(100));
     let mut output = Vec::new();
+    // tokens read since the macros last changed, which expand with the macros of that place
+    let mut pending = Vec::new();
     let mut version = 100;
     let mut extensions = Vec::new();
     // per nesting level: whether this branch is live, and whether a live branch was taken
@@ -219,8 +231,8 @@ pub(crate) fn preprocess(
         if let Some(directive) = trimmed.strip_prefix('#') {
             let directive = directive.trim_start();
             let (name, rest) = directive
-                .split_once(|c: char| c.is_whitespace())
-                .unwrap_or((directive, ""));
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .map_or((directive, ""), |end| directive.split_at(end));
             let rest = rest.trim();
             match name {
                 "if" | "ifdef" | "ifndef" => {
@@ -261,7 +273,7 @@ pub(crate) fn preprocess(
                 _ if !live => {}
                 "" => {}
                 "version" => {
-                    if seen_code || !output.is_empty() {
+                    if seen_code {
                         return Err(format!("{line_number}: #version must come first"));
                     }
                     version = match rest {
@@ -269,6 +281,7 @@ pub(crate) fn preprocess(
                         "300 es" => 300,
                         _ => return Err(format!("{line_number}: unsupported #version {rest}")),
                     };
+                    macros.insert("__VERSION__".into(), number(version));
                 }
                 "define" => {
                     let name_end = rest
@@ -296,9 +309,19 @@ pub(crate) fn preprocess(
                         (None, after)
                     };
                     let body = tokens_of(body, line_number)?;
+                    output.extend(expand(
+                        std::mem::take(&mut pending),
+                        &macros,
+                        &mut Vec::new(),
+                    )?);
                     macros.insert(name.to_string(), Macro { parameters, body });
                 }
                 "undef" => {
+                    output.extend(expand(
+                        std::mem::take(&mut pending),
+                        &macros,
+                        &mut Vec::new(),
+                    )?);
                     macros.remove(rest);
                 }
                 "error" => return Err(format!("{line_number}: #error {rest}")),
@@ -329,45 +352,14 @@ pub(crate) fn preprocess(
         if !tokens.is_empty() {
             seen_code = true;
         }
-        output.extend(tokens);
+        pending.extend(tokens);
     }
     if !stack.is_empty() {
         return Err("unterminated #if".into());
     }
-    let mut builtins = macros;
-    builtins.insert(
-        "GL_ES".into(),
-        Macro {
-            parameters: None,
-            body: vec![Token {
-                tok: Tok::Int(1, false),
-                line: 0,
-            }],
-        },
-    );
-    builtins.insert(
-        "GL_FRAGMENT_PRECISION_HIGH".into(),
-        Macro {
-            parameters: None,
-            body: vec![Token {
-                tok: Tok::Int(1, false),
-                line: 0,
-            }],
-        },
-    );
-    builtins.insert(
-        "__VERSION__".into(),
-        Macro {
-            parameters: None,
-            body: vec![Token {
-                tok: Tok::Int(version, false),
-                line: 0,
-            }],
-        },
-    );
-    let tokens = expand(output, &builtins, &mut Vec::new())?;
+    output.extend(expand(pending, &macros, &mut Vec::new())?);
     Ok(Preprocessed {
-        tokens,
+        tokens: output,
         version,
         extensions,
     })
@@ -509,10 +501,7 @@ fn evaluate_condition(
                 _ => return Err(format!("{line}: malformed defined()")),
             };
             resolved.push(Token {
-                tok: Tok::Int(
-                    u32::from(macros.contains_key(&name) || name == "GL_ES"),
-                    false,
-                ),
+                tok: Tok::Int(u32::from(macros.contains_key(&name)), false),
                 line,
             });
             index += skip;
@@ -521,18 +510,7 @@ fn evaluate_condition(
         resolved.push(raw[index].clone());
         index += 1;
     }
-    let mut with_builtins = macros.clone();
-    with_builtins.insert(
-        "GL_ES".into(),
-        Macro {
-            parameters: None,
-            body: vec![Token {
-                tok: Tok::Int(1, false),
-                line: 0,
-            }],
-        },
-    );
-    let expanded = expand(resolved, &with_builtins, &mut Vec::new())?;
+    let expanded = expand(resolved, macros, &mut Vec::new())?;
     let mut parser = Condition {
         tokens: &expanded,
         at: 0,
