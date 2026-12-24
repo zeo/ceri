@@ -465,6 +465,7 @@ const NAVIGATOR_GETTERS: &[&str] = &[
     #[cfg(feature = "webgpu")]
     "gpu",
     "locks",
+    "mediaCapabilities",
     "mediaDevices",
     "mediaSession",
     "mimeTypes",

@@ -65,6 +65,7 @@ pub(super) enum NavFunction {
     // a posted task's delay is over
     RunTask(Rc<PostedTask>),
     WakeLock(WakeLockMember),
+    MediaInfo { encoding: bool },
     Gamepad(GamepadMember),
     CryptoKey(&'static str),
     MediaSession(SessionMember),
@@ -115,6 +116,7 @@ pub(super) struct NavigatorInterfaces {
     pub(super) overconstrained_error: ObjectHandle,
     pub(super) cookie_store: ObjectHandle,
     pub(super) service_workers: ObjectHandle,
+    pub(super) media_capabilities: ObjectHandle,
     pub(super) media_session: ObjectHandle,
     pub(super) media_metadata: ObjectHandle,
     pub(super) wake_lock: ObjectHandle,
@@ -264,6 +266,15 @@ pub(super) fn create(
         NavFunction::GetRegistrations,
         0,
     );
+    let media_capabilities = plain(object_prototype, "MediaCapabilities");
+    for (name, encoding) in [("decodingInfo", false), ("encodingInfo", true)] {
+        method(
+            &media_capabilities,
+            name,
+            NavFunction::MediaInfo { encoding },
+            1,
+        );
+    }
     let media_session = plain(object_prototype, "MediaSession");
     for (name, get, set) in [
         (
@@ -439,6 +450,7 @@ pub(super) fn create(
         (&gamepad, "Gamepad"),
         (&gamepad_button, "GamepadButton"),
         (&gamepad_haptics, "GamepadHapticActuator"),
+        (&media_capabilities, "MediaCapabilities"),
         (&media_session, "MediaSession"),
         (&scheduler, "Scheduler"),
         (&wake_lock, "WakeLock"),
@@ -484,6 +496,7 @@ pub(super) fn create(
         overconstrained_error,
         cookie_store,
         service_workers,
+        media_capabilities: super::wake_lock::instance(&media_capabilities),
         media_session: super::wake_lock::instance(&media_session),
         media_metadata,
         wake_lock: super::wake_lock::instance(&wake_lock),
@@ -1083,6 +1096,9 @@ impl ScriptRuntime {
             NavFunction::Aborted(task) => {
                 self.abort_posted(&task);
                 Ok(Value::Undefined)
+            }
+            NavFunction::MediaInfo { encoding } => {
+                Ok(self.media_capabilities_info(encoding, &this, &first))
             }
             NavFunction::WakeLock(member) => self.call_wake_lock(member, &this, &first),
             NavFunction::Cookies(member) => self.call_cookie_store(member, &this, &arguments),

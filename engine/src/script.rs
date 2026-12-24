@@ -97,6 +97,7 @@ mod media;
 #[cfg(not(feature = "media"))]
 #[path = "script/off/media.rs"]
 mod media;
+mod media_capabilities;
 mod media_session;
 #[cfg(feature = "media")]
 mod mediarecorder;
@@ -6868,6 +6869,9 @@ impl ScriptRuntime {
             "serviceWorker" => Value::Object(self.service_workers.clone()?),
             #[cfg(feature = "webgpu")]
             "gpu" => Value::Object(self.intrinsics.webgpu.gpu_instance.clone()),
+            "mediaCapabilities" => {
+                Value::Object(self.intrinsics.navigator_apis.media_capabilities.clone())
+            }
             "mediaSession" => Value::Object(self.intrinsics.navigator_apis.media_session.clone()),
             "wakeLock" => Value::Object(self.intrinsics.navigator_apis.wake_lock.clone()),
             "userActivation" => {

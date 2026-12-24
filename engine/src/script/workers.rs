@@ -307,6 +307,7 @@ const NAVIGATOR_MEMBERS: &[&str] = &[
     "permissions",
     "storage",
     "locks",
+    "mediaCapabilities",
     #[cfg(feature = "webgpu")]
     "gpu",
 ];

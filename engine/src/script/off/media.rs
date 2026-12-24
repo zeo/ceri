@@ -41,6 +41,14 @@ pub(super) fn create_text_tracks(
 }
 
 impl ScriptRuntime {
+    pub(super) fn can_play_type(&self, _mime: &str) -> &'static str {
+        ""
+    }
+
+    pub(super) fn stream_type_supported(&self, _mime: &str) -> bool {
+        false
+    }
+
     pub(crate) fn set_media_decoder(
         &mut self,
         _decoder: Option<Arc<dyn MediaDecoder>>,

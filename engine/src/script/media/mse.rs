@@ -477,7 +477,7 @@ impl ScriptRuntime {
         }
     }
 
-    fn stream_type_supported(&self, mime: &str) -> bool {
+    pub(in crate::script) fn stream_type_supported(&self, mime: &str) -> bool {
         let essence = mime.split(';').next().unwrap_or_default().trim();
         ["video/mp4", "audio/mp4", "video/webm", "audio/webm"]
             .iter()

@@ -10562,6 +10562,48 @@ mod tests {
     }
 
     #[test]
+    fn desktop_media_capabilities_agree_with_what_the_elements_play() {
+        let mut resources = ceri_engine::ResourceBundle::default();
+        resources
+            .insert(
+                "/index.html",
+                "text/html",
+                br#"
+            <script>
+                (async () => {
+                    const element = document.createElement('video');
+                    for (const [kind, contentType] of [
+                        ['video', 'video/mp4; codecs="avc1.42E01E"'],
+                        ['video', 'video/webm; codecs="vp8"'],
+                        ['video', 'video/mp4; codecs="mp4v.20.9"'],
+                        ['audio', 'audio/mp4; codecs="mp4a.40.2"'],
+                        ['audio', 'audio/webm; codecs="opus"'],
+                        ['audio', 'audio/mpeg'],
+                    ]) {
+                        const track = { contentType, width: 64, height: 32, bitrate: 1e5, framerate: 30 };
+                        const ask = async (type) => (await navigator.mediaCapabilities
+                            .decodingInfo({ type, [kind]: track })).supported;
+                        const file = element.canPlayType(contentType) !== '';
+                        const streamed = MediaSource.isTypeSupported(contentType);
+                        console.log([contentType, await ask('file') === file,
+                            await ask('media-source') === streamed].join());
+                    }
+                })();
+            </script>"#
+                    .to_vec(),
+            )
+            .unwrap();
+        let mut browser = crate::with_desktop_media(ceri_engine::Browser::new(resources));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let logs = browser.console_logs();
+        assert_eq!(logs.len(), 6, "{logs:?}");
+        assert!(
+            logs.iter().all(|line| line.ends_with(",true,true")),
+            "{logs:?}"
+        );
+    }
+
+    #[test]
     fn desktop_media_presents_the_sought_frame_to_the_page() {
         let mut resources = ceri_engine::ResourceBundle::default();
         let mime = if cfg!(target_os = "windows") {

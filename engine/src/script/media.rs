@@ -1407,7 +1407,7 @@ impl ScriptRuntime {
         }
     }
 
-    fn can_play_type(&self, mime: &str) -> &'static str {
+    pub(super) fn can_play_type(&self, mime: &str) -> &'static str {
         let essence = mime.split(';').next().unwrap_or_default().trim();
         if ["audio/wav", "audio/x-wav"]
             .iter()
