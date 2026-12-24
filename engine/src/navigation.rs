@@ -1039,6 +1039,48 @@ pub trait ScreenWake {
     fn keep_awake(&self) -> Result<Box<dyn std::any::Any>, String>;
 }
 
+// the system's media controls and media keys
+pub trait MediaControls {
+    // they show the page until what this returns is dropped; report may be called from any thread
+    fn open(&self, report: MediaReport) -> Result<Box<dyn MediaPanel>, String>;
+}
+
+pub trait MediaPanel {
+    fn show(&self, status: &MediaStatus);
+}
+
+pub type MediaReport = Arc<dyn Fn(MediaCommand) + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaStatus {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    // a png
+    pub artwork: Option<Arc<[u8]>>,
+    pub playing: bool,
+    // seconds, infinite for a live stream and NaN when it is not known
+    pub duration: f64,
+    pub position: f64,
+    pub rate: f64,
+    // the page has another track that way
+    pub next: bool,
+    pub previous: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MediaCommand {
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+    SeekBackward,
+    SeekForward,
+    // seconds from the start
+    SeekTo(f64),
+}
+
 // the gamepads a page sees; without one it sees none
 pub trait Gamepads {
     // what is plugged in, by the place each gamepad keeps until it is unplugged
@@ -1662,6 +1704,7 @@ pub struct Browser {
     script_dialogs: Option<Rc<dyn ScriptDialogs>>,
     screen_wake: Option<Rc<dyn ScreenWake>>,
     gamepads: Option<Rc<dyn Gamepads>>,
+    media_controls: Option<Rc<dyn MediaControls>>,
     link_opener: Option<Rc<dyn LinkOpener>>,
     audio_device: Option<Rc<dyn crate::AudioDevice>>,
     media_decoder: Option<Arc<dyn crate::MediaDecoder>>,
@@ -1966,6 +2009,7 @@ impl Browser {
         runtime.allow_pointer_lock(self.pointer_lock);
         runtime.set_screen_wake(self.screen_wake.clone());
         runtime.set_gamepads(self.gamepads.clone());
+        runtime.set_media_controls(self.media_controls.clone());
         runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
         runtime.set_media_encoder(self.media_encoder.clone());
         runtime.set_socket_waker(self.waker.clone());
@@ -2044,6 +2088,7 @@ impl Browser {
             script_dialogs: None,
             screen_wake: None,
             gamepads: None,
+            media_controls: None,
             link_opener: None,
             audio_device: None,
             media_decoder: None,
@@ -2164,6 +2209,11 @@ impl Browser {
 
     pub fn with_gamepads(mut self, gamepads: Rc<dyn Gamepads>) -> Self {
         self.gamepads = Some(gamepads);
+        self
+    }
+
+    pub fn with_media_controls(mut self, controls: Rc<dyn MediaControls>) -> Self {
+        self.media_controls = Some(controls);
         self
     }
 

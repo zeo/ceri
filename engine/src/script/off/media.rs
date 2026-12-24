@@ -75,6 +75,18 @@ impl ScriptRuntime {
         false
     }
 
+    pub(super) fn audible_media(&self) -> Vec<NodeId> {
+        Vec::new()
+    }
+
+    pub(super) fn media_moment(&self, _node: NodeId) -> Option<media_session::MediaMoment> {
+        None
+    }
+
+    pub(super) fn steer_media(&mut self, _node: NodeId, _play: bool) {}
+
+    pub(super) fn move_media(&mut self, _node: NodeId, _time: f64) {}
+
     pub(super) fn sync_media_mute(&mut self) {}
 
     pub(crate) fn video_layers(&self) -> Vec<ImageLayer> {

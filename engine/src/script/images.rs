@@ -345,7 +345,12 @@ impl ScriptRuntime {
 
     // decodes once per document; a failure is tried again on the next request for it, and a
     // cors load fetches again when the picture was only fetched without one
-    fn decoded_image(&mut self, node: NodeId, url: &str, cors: bool) -> Option<Arc<Image>> {
+    pub(super) fn decoded_image(
+        &mut self,
+        node: NodeId,
+        url: &str,
+        cors: bool,
+    ) -> Option<Arc<Image>> {
         let checked = !cors || self.cors_images.contains_key(url);
         if let (true, Some(Some(image))) = (checked, self.images.borrow().get(url)) {
             return Some(image.clone());

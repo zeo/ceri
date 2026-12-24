@@ -31,6 +31,8 @@ mod fonts;
 mod gamepads;
 mod http;
 mod instance;
+#[cfg(windows)]
+mod media_controls;
 mod menu;
 mod notification;
 #[cfg(target_os = "macos")]

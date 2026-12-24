@@ -3,6 +3,7 @@
 // HTMLMediaElement around what those threads hand back
 
 use super::audio::{AudioState, Capture};
+use super::media_session::MediaMoment;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::realm::{Builder, Native};
 use super::*;
@@ -992,6 +993,54 @@ impl ScriptRuntime {
                     .muted
                     .unwrap_or_else(|| document.attribute(*node, "muted").is_some())
         })
+    }
+
+    // the elements whose sound can be heard, but for short effects
+    pub(super) fn audible_media(&self) -> Vec<NodeId> {
+        let document = self.document.borrow();
+        self.media
+            .elements
+            .iter()
+            .filter(|(node, element)| {
+                element.anchor.is_some()
+                    && element.sound.is_some()
+                    && element.volume > 0.0
+                    && Self::is_long_media(element.duration())
+                    && !element
+                        .muted
+                        .unwrap_or_else(|| document.attribute(**node, "muted").is_some())
+            })
+            .map(|(node, _)| *node)
+            .collect()
+    }
+
+    // none once the element has nothing to play
+    pub(super) fn media_moment(&self, node: NodeId) -> Option<MediaMoment> {
+        let element = self.media.elements.get(&node)?;
+        let plays = element.error.is_none() && element.network != NETWORK_EMPTY && !element.dormant;
+        plays.then(|| MediaMoment {
+            playing: !element.paused && !element.ended,
+            duration: element.duration(),
+            position: element.current_time(self.clock),
+            rate: element.rate,
+        })
+    }
+
+    pub(super) fn steer_media(&mut self, node: NodeId, play: bool) {
+        match play {
+            true => {
+                self.play_media(node).borrow_mut().handled = true;
+            }
+            false => self.pause_media(node),
+        }
+    }
+
+    pub(super) fn move_media(&mut self, node: NodeId, time: f64) {
+        let now = self.clock;
+        if let Some(element) = self.media.elements.get_mut(&node) {
+            let cues = element.begin_seek(now, time);
+            self.queue_cues(node, cues);
+        }
     }
 
     pub(super) fn sync_media_mute(&mut self) {

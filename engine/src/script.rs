@@ -95,6 +95,7 @@ mod media;
 #[cfg(not(feature = "media"))]
 #[path = "script/off/media.rs"]
 mod media;
+mod media_session;
 #[cfg(feature = "media")]
 mod mediarecorder;
 #[cfg(not(feature = "media"))]
@@ -1933,6 +1934,7 @@ pub struct ScriptRuntime {
     fullscreen_element: Option<NodeId>,
     pointer_lock: pointer_lock::PointerLock,
     wake_locks: wake_lock::WakeLocks,
+    media_session: media_session::MediaSession,
     gamepads: gamepad::PageGamepads,
     // document.fonts and the faces it holds
     font_set: RefCell<Option<object::ObjectHandle>>,
@@ -3250,6 +3252,7 @@ impl ScriptRuntime {
             fullscreen_element: None,
             pointer_lock: pointer_lock::PointerLock::default(),
             wake_locks: wake_lock::WakeLocks::default(),
+            media_session: media_session::MediaSession::default(),
             gamepads: gamepad::PageGamepads::default(),
             font_set: RefCell::new(None),
             font_set_faces: RefCell::new(Vec::new()),
@@ -6555,6 +6558,7 @@ impl ScriptRuntime {
         self.page_time.reached = target;
         self.pump_view_transition()?;
         self.pump_gamepads()?;
+        self.pump_media_session()?;
         {
             let _profile = crate::profile::scope("script: cycles");
             self.collect_if_due();
@@ -6801,6 +6805,7 @@ impl ScriptRuntime {
             "serviceWorker" => Value::Object(self.service_workers.clone()?),
             #[cfg(feature = "webgpu")]
             "gpu" => Value::Object(self.intrinsics.webgpu.gpu_instance.clone()),
+            "mediaSession" => Value::Object(self.intrinsics.navigator_apis.media_session.clone()),
             "wakeLock" => Value::Object(self.intrinsics.navigator_apis.wake_lock.clone()),
             "userActivation" => {
                 Value::Object(self.intrinsics.navigator_apis.user_activation.clone())
@@ -19062,6 +19067,7 @@ impl ScriptRuntime {
             fullscreen_element: _,
             pointer_lock: _,
             wake_locks: _,
+            media_session: _,
             gamepads: _,
             font_set: _,
             font_set_faces: _,
@@ -19346,6 +19352,7 @@ impl ScriptRuntime {
             }
         }
         self.wake_locks.trace(tracer);
+        self.media_session.trace(tracer);
         self.gamepads.trace(tracer);
         for req in self.lock_queue.borrow().iter() {
             req.trace(tracer);

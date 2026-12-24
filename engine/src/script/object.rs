@@ -328,6 +328,7 @@ pub(super) enum ObjectClass {
     // a Typed OM value, variable reference, numeric array or style property map
     StyleOm(Rc<super::typed_om::StyleOm>),
     Gamepad(Rc<super::gamepad::GamepadObject>),
+    MediaMetadata(Rc<super::media_session::Metadata>),
     // a NavigationDestination, NavigationTransition or NavigationActivation and its fields
     Navigation(Rc<(super::navigation_api::NavigationShape, ObjectHandle)>),
     // a WebGL context, one of its objects, or an extension, active info or precision format

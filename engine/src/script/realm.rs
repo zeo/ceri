@@ -258,6 +258,7 @@ pub(super) enum Native {
     Internals(super::internals::InternalsMember),
     States(super::internals::StatesMember),
     UrlPattern(super::urlpattern::PatternMember),
+    MediaMetadata,
     XPath(super::xpath::XPathMember),
     StyleOm(super::typed_om::StyleMember),
     WebGl(super::webgl::GlMember),
@@ -397,6 +398,7 @@ impl Native {
                 | Native::DurationFormat(super::durationformat::DurationMember::Constructor)
                 | Native::Offscreen(super::offscreen::OffscreenMember::Constructor)
                 | Native::UrlPattern(super::urlpattern::PatternMember::Constructor)
+                | Native::MediaMetadata
                 | Native::XPath(super::xpath::XPathMember::Constructor)
                 | Native::StyleOm(super::typed_om::StyleMember::Construct(_))
                 | Native::Temporal(super::temporal::TemporalMember::Construct(_))
@@ -456,6 +458,7 @@ const NAVIGATOR_GETTERS: &[&str] = &[
     "gpu",
     "locks",
     "mediaDevices",
+    "mediaSession",
     "mimeTypes",
     "permissions",
     "plugins",
@@ -5315,6 +5318,9 @@ impl ScriptRuntime {
             Native::Internals(member) => self.call_internals(*member, &this, &arguments),
             Native::States(member) => self.call_states(*member, &this, &arguments),
             Native::UrlPattern(member) => self.call_url_pattern(*member, this, arguments),
+            Native::MediaMetadata => Err(self.type_error(
+                "Failed to construct 'MediaMetadata': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            )),
             Native::XPath(member) => self.call_xpath(*member, this, arguments),
             Native::StyleOm(member) => self.call_style_om(*member, this, arguments),
             Native::Navigation(member) => self.call_navigation(*member, this, arguments),
@@ -7769,6 +7775,7 @@ impl ScriptRuntime {
             Native::DurationFormat(_) => self.construct_duration_format(arguments, new_target),
             Native::Offscreen(_) => self.construct_offscreen(arguments, new_target),
             Native::UrlPattern(_) => self.construct_url_pattern(arguments, new_target),
+            Native::MediaMetadata => self.construct_media_metadata(&arguments, &new_target),
             Native::XPath(_) => self.construct_xpath_evaluator(new_target),
             Native::Temporal(super::temporal::TemporalMember::Construct(kind)) => {
                 self.construct_temporal(kind, arguments, new_target)

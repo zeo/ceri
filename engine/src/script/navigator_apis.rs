@@ -5,6 +5,7 @@
 use super::cookies::CookieMember;
 use super::custom::RegistryMethod;
 use super::gamepad::GamepadMember;
+use super::media_session::SessionMember;
 use super::object::{
     JsObject, ObjectClass, ObjectHandle, PRIVATE_PREFIX, Property, Slot, new_object,
 };
@@ -51,6 +52,7 @@ pub(super) enum NavFunction {
     Resume(PromiseHandle),
     WakeLock(WakeLockMember),
     Gamepad(GamepadMember),
+    MediaSession(SessionMember),
     Cookies(CookieMember),
     // the signal a posted task or lock request was given aborted
     Aborted(Rc<PostedTask>),
@@ -116,6 +118,8 @@ pub(super) struct NavigatorInterfaces {
     pub(super) media_devices: ObjectHandle,
     pub(super) cookie_store: ObjectHandle,
     pub(super) service_workers: ObjectHandle,
+    pub(super) media_session: ObjectHandle,
+    pub(super) media_metadata: ObjectHandle,
     pub(super) wake_lock: ObjectHandle,
     pub(super) wake_lock_sentinel: ObjectHandle,
     pub(super) clipboard: ObjectHandle,
@@ -250,6 +254,57 @@ pub(super) fn create(
         NavFunction::GetRegistrations,
         0,
     );
+    let media_session = plain(object_prototype, "MediaSession");
+    for (name, get, set) in [
+        (
+            "metadata",
+            SessionMember::Metadata,
+            SessionMember::SetMetadata,
+        ),
+        (
+            "playbackState",
+            SessionMember::PlaybackState,
+            SessionMember::SetPlaybackState,
+        ),
+    ] {
+        let get = native(NavFunction::MediaSession(get));
+        let set = native(NavFunction::MediaSession(set));
+        build.getter(&media_session, name, get, Some(set));
+    }
+    for (name, member, length) in [
+        ("setActionHandler", SessionMember::SetActionHandler, 2),
+        (
+            "setCameraActive",
+            SessionMember::SetActive("setCameraActive"),
+            1,
+        ),
+        (
+            "setMicrophoneActive",
+            SessionMember::SetActive("setMicrophoneActive"),
+            1,
+        ),
+        ("setPositionState", SessionMember::SetPositionState, 0),
+    ] {
+        method(
+            &media_session,
+            name,
+            NavFunction::MediaSession(member),
+            length,
+        );
+    }
+    let media_metadata = plain(object_prototype, "MediaMetadata");
+    for (index, name) in super::media_session::TEXTS.into_iter().enumerate() {
+        let get = native(NavFunction::MediaSession(SessionMember::Text(index)));
+        let set = native(NavFunction::MediaSession(SessionMember::SetText(index)));
+        build.getter(&media_metadata, name, get, Some(set));
+    }
+    let get = native(NavFunction::MediaSession(SessionMember::Artwork));
+    let set = native(NavFunction::MediaSession(SessionMember::SetArtwork));
+    build.getter(&media_metadata, "artwork", get, Some(set));
+    let get = native(NavFunction::MediaSession(SessionMember::ChapterInfo));
+    build.getter(&media_metadata, "chapterInfo", get, None);
+    let constructor = build.constructor(Native::MediaMetadata, "MediaMetadata", 0, &media_metadata);
+    globals.push(("MediaMetadata", Value::Object(constructor)));
     let wake_lock = plain(object_prototype, "WakeLock");
     method(
         &wake_lock,
@@ -339,6 +394,7 @@ pub(super) fn create(
         (&gamepad, "Gamepad"),
         (&gamepad_button, "GamepadButton"),
         (&gamepad_haptics, "GamepadHapticActuator"),
+        (&media_session, "MediaSession"),
         (&wake_lock, "WakeLock"),
         (&wake_lock_sentinel, "WakeLockSentinel"),
         (&media_devices, "MediaDevices"),
@@ -380,6 +436,8 @@ pub(super) fn create(
         media_devices,
         cookie_store,
         service_workers,
+        media_session: super::wake_lock::instance(&media_session),
+        media_metadata,
         wake_lock: super::wake_lock::instance(&wake_lock),
         wake_lock_sentinel,
         clipboard,
@@ -939,6 +997,7 @@ impl ScriptRuntime {
             NavFunction::WakeLock(member) => self.call_wake_lock(member, &this, &first),
             NavFunction::Cookies(member) => self.call_cookie_store(member, &this, &arguments),
             NavFunction::Gamepad(member) => self.call_gamepad(member, &this, &arguments),
+            NavFunction::MediaSession(member) => self.call_media_session(member, &this, &arguments),
             NavFunction::Resume(promise) => {
                 self.settle_promise(&promise, PromiseOutcome::Fulfilled(Value::Undefined));
                 Ok(Value::Undefined)

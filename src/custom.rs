@@ -933,6 +933,9 @@ fn run_app(
                 bridge.dev.clone(),
             )
             .map(|browser| {
+                #[cfg(windows)]
+                let browser = browser
+                    .with_media_controls(Rc::new(crate::media_controls::DesktopMediaControls));
                 browser
                     .with_script_dialogs(Rc::new(DesktopDialogs))
                     .with_link_opener(Rc::new(DesktopLinks))
