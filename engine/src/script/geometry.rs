@@ -4915,7 +4915,20 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         undisplayed,
         sized,
     } = *inputs;
-    let border = geometry.map_or_else(|| used_border(style), |geometry| geometry.border);
+    // a table's collapsed borders are laid out as halves, and computed as they were asked for
+    let border = match geometry {
+        Some(geometry)
+            if !(style.display.is_table_part()
+                || style.border_collapse
+                    && matches!(
+                        style.display,
+                        crate::Display::Table | crate::Display::InlineTable
+                    )) =>
+        {
+            geometry.border
+        }
+        _ => used_border(style),
+    };
     let border_widths = [border.top, border.right, border.bottom, border.left];
     let side_index = |name: &str| {
         ["top", "right", "bottom", "left"].iter().position(|side| {
@@ -5011,12 +5024,12 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 let (extent, edges) = if property == "width" {
                     (
                         geometry.rect.width,
-                        padding.left + padding.right + border.left + border.right,
+                        padding.left + padding.right + geometry.border.left + geometry.border.right,
                     )
                 } else {
                     (
                         geometry.rect.height,
-                        padding.top + padding.bottom + border.top + border.bottom,
+                        padding.top + padding.bottom + geometry.border.top + geometry.border.bottom,
                     )
                 };
                 // the resolved value is the size box-sizing names: the border box or the content

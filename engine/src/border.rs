@@ -20,6 +20,8 @@ pub enum BorderStyle {
     Field,
     Button,
     Line,
+    // a cell's half of the collapsed border on a side, which its table draws
+    Shared,
 }
 
 impl BorderStyle {
@@ -48,13 +50,14 @@ impl BorderStyle {
             Self::Field => Self::Inset,
             Self::Button => Self::Outset,
             Self::Line => Self::Solid,
+            Self::Shared => Self::None,
             style => style,
         }
     }
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::None => "none",
+            Self::None | Self::Shared => "none",
             Self::Hidden => "hidden",
             Self::Solid | Self::Line => "solid",
             Self::Dashed => "dashed",
@@ -83,11 +86,22 @@ impl BorderSide {
         color: None,
     };
 
+    pub(crate) fn shared(width: f32) -> Self {
+        Self {
+            width,
+            style: BorderStyle::Shared,
+            color: None,
+        }
+    }
+
     // a side with no style takes no space, and a width snaps to whole device pixels, never
     // under one, as css values 4 snaps a border width
     pub(crate) fn used_width(self) -> f32 {
         if matches!(self.style, BorderStyle::None | BorderStyle::Hidden) || self.width <= 0.0 {
             return 0.0;
+        }
+        if self.style == BorderStyle::Shared {
+            return self.width;
         }
         let scale = crate::font::device_scale();
         (self.width * scale).floor().max(1.0) / scale
