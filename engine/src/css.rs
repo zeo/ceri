@@ -3696,6 +3696,12 @@ pub(crate) struct Edges {
 }
 
 impl Edges {
+    pub(crate) fn has_percent(self) -> bool {
+        [self.top, self.right, self.bottom, self.left]
+            .into_iter()
+            .any(Length::has_percent)
+    }
+
     pub(crate) const fn zero() -> Self {
         Self {
             top: Length::px(0.0),
@@ -7865,6 +7871,15 @@ impl Style {
     }
 
     // a table with collapsed borders has no padding, though its computed style still names it
+    // a table's cells and the boxes that hold them have no margins
+    pub(crate) fn used_margin(&self) -> Edges {
+        if self.display.is_table_part() && self.display != Display::TableCaption {
+            Edges::zero()
+        } else {
+            self.margin
+        }
+    }
+
     pub(crate) fn used_padding(&self) -> Edges {
         if self.border_collapse && matches!(self.display, Display::Table | Display::InlineTable) {
             Edges::zero()

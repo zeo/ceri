@@ -13679,6 +13679,56 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
     }
 
     #[test]
+    fn computed_percentage_edges_are_taken_of_the_containing_block() {
+        let logged = logged(
+            "<style>.p { width: 300px; padding: 20px } .q { padding: 10%; margin: 5%; height: 20px }</style>
+             <div class=p><div class=q></div></div>
+             <div class=p style='position:relative'><div class=q style='position:absolute;width:50%'></div></div>
+             <div class=p style='display:grid;grid-template-columns:100px'><div class=q></div></div>
+             <div class=p><span class=q>x</span></div>
+             <div class=p style='display:none'><div class=q></div></div>",
+            "for (const box of document.querySelectorAll('.q')) {
+                 const { width, paddingLeft, marginTop } = getComputedStyle(box);
+                 console.log(width, paddingLeft, marginTop);
+             }",
+        );
+        assert_eq!(
+            logged,
+            [
+                "210px 30px 15px",
+                "170px 34px 17px",
+                "70px 10px 5px",
+                "auto 10% 5%",
+                "auto 10% 5%",
+            ]
+        );
+    }
+
+    #[test]
+    fn boxes_shrunk_to_their_content_take_percentages_of_the_containing_block() {
+        let logged = logged(
+            "<style>.p { width: 300px } .q { padding: 10%; margin: 5%; height: 20px } .q b { display: block; width: 40px }</style>
+             <div class=p><div class=q style='float:left;max-width:10%'><b></b></div></div>
+             <div class=p><span class=q style='display:inline-block'><b></b></span></div>
+             <div class=p><fieldset style='border:0'><legend class=q><b></b></legend></fieldset></div>
+             <table class=p style='border-spacing:0;table-layout:fixed'><td class=q><b></b><td></table>",
+            "for (const box of document.querySelectorAll('.q')) {
+                 const { width, paddingLeft, marginTop } = getComputedStyle(box);
+                 console.log(width, paddingLeft, marginTop);
+             }",
+        );
+        assert_eq!(
+            logged,
+            [
+                "30px 30px 15px",
+                "40px 30px 15px",
+                "40px 27.2px 13.6px",
+                "90px 30px 0px",
+            ]
+        );
+    }
+
+    #[test]
     fn a_container_resized_by_script_restyles_what_it_holds() {
         let mut browser = Browser::new(bundle(
             r#"<style>.box { container-type: inline-size; width: 300px } .inner { color: rgb(0, 0, 255) }

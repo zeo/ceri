@@ -2271,6 +2271,7 @@ impl ScriptRuntime {
                     inset: Default::default(),
                     moved: part.moved,
                     contains_absolute: false,
+                    edge_base: None,
                     inline: true,
                     zoom: part.zoom,
                 }),
@@ -2727,14 +2728,12 @@ impl ScriptRuntime {
     // ResizeObserver reports it
     pub(super) fn box_sizes(&self, node: NodeId) -> Option<(Rect, Rect)> {
         let geometry = *self.node_boxes(node).first()?;
-        let parent_width = self
-            .document
-            .borrow()
-            .parent_element(node)
-            .and_then(|parent| self.node_boxes(parent).first().copied())
-            .map_or(self.viewport.width, |parent| parent.rect.width);
         let padding = self.with_style(node, |style, font_size| {
-            resolve_edges(style.used_padding(), parent_width, font_size)
+            resolve_edges(
+                style.used_padding(),
+                geometry.edge_base.unwrap_or(0.0),
+                font_size,
+            )
         })?;
         let zoom = geometry.zoom;
         let BoxGeometry { rect, border, .. } = geometry.unzoomed();
@@ -3406,19 +3405,10 @@ impl ScriptRuntime {
         };
         let zoom = geometry.map_or(1.0, |geometry| geometry.zoom);
         let geometry = geometry.map(BoxGeometry::unzoomed);
-        let parent = match pseudo {
-            Some(_) => Some(node),
-            None => self.document.borrow().parent_element(node),
-        };
-        let parent_width = parent
-            .and_then(|parent| self.node_boxes(parent).first().copied())
-            .map_or(self.viewport.width, |parent| parent.rect.width)
-            / zoom;
         let _environment = self.use_viewport_environment(self.kept_root());
         let _containers = self.use_container_environment(node);
         let _unit_font = use_unit_font(&style, font_size);
-        let padding = resolve_edges(style.padding, parent_width, font_size);
-        let margin = resolve_margins(style.margin, parent_width, font_size);
+        let (padding, margin) = used_edges(&style, geometry, font_size);
         let computed = ComputedInputs {
             style: &style,
             font_size,
@@ -3794,23 +3784,12 @@ impl ScriptRuntime {
             let geometry = needs_geometry
                 .then(|| self.node_boxes(node).first().copied())
                 .flatten();
-            let zoom = geometry.map_or(1.0, |geometry| geometry.zoom);
             let geometry = geometry.map(BoxGeometry::unzoomed);
             let _environment = self.use_viewport_environment(self.kept_root());
             let _containers = self.use_container_environment(node);
             let _unit_font = use_unit_font(&style, font_size);
             let (padding, margin) = if needs_edges {
-                let parent_width = self
-                    .document
-                    .borrow()
-                    .parent_element(node)
-                    .and_then(|parent| self.node_boxes(parent).first().copied())
-                    .map_or(self.viewport.width, |parent| parent.rect.width)
-                    / zoom;
-                (
-                    resolve_edges(style.padding, parent_width, font_size),
-                    resolve_margins(style.margin, parent_width, font_size),
-                )
+                used_edges(&style, geometry, font_size)
             } else {
                 (Default::default(), Default::default())
             };
@@ -4933,6 +4912,26 @@ fn edge_values(edges: crate::layout::ResolvedEdges) -> [f32; 4] {
     [edges.top, edges.right, edges.bottom, edges.left]
 }
 
+// the used paddings and margins of a box, percentages taken of what layout took them of
+fn used_edges(
+    style: &Style,
+    geometry: Option<BoxGeometry>,
+    font_size: f32,
+) -> (crate::layout::ResolvedEdges, crate::layout::ResolvedEdges) {
+    let base = geometry
+        .and_then(|geometry| geometry.edge_base)
+        .unwrap_or(0.0);
+    let margin_base = if style.used_margin() == style.margin {
+        base
+    } else {
+        0.0
+    };
+    (
+        resolve_edges(style.padding, base, font_size),
+        resolve_margins(style.margin, margin_base, font_size),
+    )
+}
+
 // a length as computed, where a percentage stays one, alone or in a calc() with the rest
 fn computed_length(length: crate::css::Length, font_size: f32) -> String {
     match length {
@@ -4990,6 +4989,14 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         _ => used_border(style),
     };
     let border_widths = [border.top, border.right, border.bottom, border.left];
+    // a percentage stays one where no box gives it a width to be taken of
+    let edge = |length: crate::css::Length, used: f32| {
+        if length.has_percent() && geometry.and_then(|geometry| geometry.edge_base).is_none() {
+            computed_length(length, font_size)
+        } else {
+            px(used)
+        }
+    };
     let side_index = |name: &str| {
         ["top", "right", "bottom", "left"].iter().position(|side| {
             name.strip_prefix("border-")
@@ -5150,17 +5157,19 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             let declared = style.margin;
             let declared = [declared.top, declared.right, declared.bottom, declared.left];
             match geometry {
-                _ if declared[index] != crate::css::Length::Auto => px(edge_values(margin)[index]),
+                _ if declared[index] != crate::css::Length::Auto => {
+                    edge(declared[index], edge_values(margin)[index])
+                }
                 // a grid item's auto margins align it without being kept as margins
                 Some(_) if grid_item => px(0.0),
                 Some(geometry) => px(edge_values(geometry.margin)[index]),
                 None => "auto".to_string(),
             }
         }
-        "padding-top" => px(padding.top),
-        "padding-right" => px(padding.right),
-        "padding-bottom" => px(padding.bottom),
-        "padding-left" => px(padding.left),
+        "padding-top" => edge(style.padding.top, padding.top),
+        "padding-right" => edge(style.padding.right, padding.right),
+        "padding-bottom" => edge(style.padding.bottom, padding.bottom),
+        "padding-left" => edge(style.padding.left, padding.left),
         corner if corner.ends_with("-radius") => {
             let index = match corner {
                 "border-top-left-radius" => 0,

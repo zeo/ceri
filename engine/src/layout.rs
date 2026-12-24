@@ -299,6 +299,8 @@ pub struct LayoutBox {
 // its turn to paint apart from its place among its parent's children
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Placement {
+    // the width its percentage margins and paddings were taken of, when it has any
+    edge_base: Option<f32>,
     // for a box out of the flow, which is kept after the children in flow: the index of the
     // first positioned one among them that comes after it in the document
     paints_before: Option<usize>,
@@ -361,6 +363,10 @@ impl LayoutBox {
         self.placement
             .as_ref()
             .map_or((0.0, 0.0), |placement| placement.translated)
+    }
+
+    fn edge_base(&self) -> Option<f32> {
+        self.placement.as_ref()?.edge_base
     }
 
     fn paints_before(&self) -> Option<usize> {
@@ -2708,6 +2714,9 @@ struct ElementLayoutInput<'node, 'style> {
     containing_x: f32,
     containing_y: f32,
     containing_width: f32,
+    // the containing block's own width, which percentages are taken of, when containing_width
+    // is what a box shrunk to its content or a cell is given of it
+    percent_width: Option<f32>,
     // the containing block's height when it is definite, for percentage heights
     containing_height: Option<f32>,
     // a content-box width and height a flex container has already decided
@@ -4099,6 +4108,7 @@ fn layout_anchor_candidate(
         containing_y: 0.0,
         containing_width: layout_cb.width,
         containing_height: (layout_cb.height > 0.0).then_some(layout_cb.height),
+        percent_width: None,
         size_override: (None, None),
         open_height: false,
         floats: None,
@@ -5337,6 +5347,7 @@ fn layout_document_children(
             containing_y: cursor_y,
             containing_width: viewport.width,
             containing_height: Some(viewport.height),
+            percent_width: None,
             size_override: (None, None),
             open_height: false,
             floats: Some(root_floats.clone()),
@@ -7020,6 +7031,8 @@ pub(crate) struct BoxGeometry {
     pub(crate) moved: (f32, f32),
     // whether absolute boxes inside are placed against it
     pub(crate) contains_absolute: bool,
+    // the width its percentage margins and paddings were taken of, when it has any
+    pub(crate) edge_base: Option<f32>,
     // part of a line, which has no client or scroll size
     pub(crate) inline: bool,
     pub(crate) zoom: f32,
@@ -7044,6 +7057,7 @@ impl BoxGeometry {
             inset: ResolvedEdges::default(),
             moved: place.moved,
             contains_absolute: false,
+            edge_base: None,
             inline: true,
             zoom,
         }
@@ -7086,6 +7100,7 @@ impl BoxGeometry {
                 height: self.scroll_size.height / zoom,
             },
             margin: edges(self.margin),
+            edge_base: self.edge_base.map(|width| width / zoom),
             inset: edges(self.inset),
             moved: (self.moved.0 / zoom, self.moved.1 / zoom),
             zoom: 1.0,
@@ -8507,6 +8522,7 @@ fn resolve_deferred_abspos(
                     containing_y: 0.0,
                     containing_width: positioned_block.width,
                     containing_height: Some(positioned_block.height),
+                    percent_width: None,
                     size_override: (None, None),
                     open_height: false,
                     floats: None,
@@ -8621,6 +8637,7 @@ fn append_positioned_nodes_with_static(
             containing_y: 0.0,
             containing_width: block.width,
             containing_height: (block.height > 0.0).then_some(block.height),
+            percent_width: None,
             size_override: (None, None),
             open_height: false,
             floats: None,
@@ -8790,6 +8807,7 @@ fn walk_boxes(
                 inset: used_inset(layout, place.blocks),
                 moved: place.moved,
                 contains_absolute,
+                edge_base: layout.edge_base(),
                 inline: layout.inline,
                 zoom: layout.zoom,
             },
@@ -8893,6 +8911,7 @@ fn find_pseudo_box(
             inset: ResolvedEdges::default(),
             moved: (0.0, 0.0),
             contains_absolute: layout.position != Position::Static,
+            edge_base: layout.edge_base(),
             inline: layout.inline,
             zoom: layout.zoom,
         });
@@ -10308,6 +10327,7 @@ const ANY_DIM: u32 = u32::MAX;
 #[derive(Clone, PartialEq)]
 struct BoxInputs {
     numbers: [u32; 11],
+    percent_width: Option<u32>,
     heights: (Option<u32>, Option<u32>, Option<u32>),
     open_height: bool,
     list_ordinal: i32,
@@ -10338,7 +10358,8 @@ impl BoxInputs {
         (self.heights.0 == query.heights.0 || self.heights.0 == Some(ANY_DIM))
             && self.heights.1 == query.heights.1
             && self.heights.2 == query.heights.2
-            && (self.numbers[2] == query.numbers[2] || self.numbers[2] == ANY_DIM)
+            && (self.numbers[2] == ANY_DIM
+                || self.numbers[2] == query.numbers[2] && self.percent_width == query.percent_width)
             && self.numbers[3..7] == query.numbers[3..7]
             && self.numbers[9..] == query.numbers[9..]
             && self.list_ordinal == query.list_ordinal
@@ -11059,6 +11080,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             block.height,
         ]
         .map(bits),
+        percent_width: input.percent_width.map(bits),
         heights: (
             input.containing_height.map(bits),
             input.size_override.0.map(bits),
@@ -11332,7 +11354,11 @@ fn layout_element_fresh_with_style(
     input: ElementLayoutInput<'_, '_>,
     style: &Style,
 ) -> Option<LayoutBox> {
+    let edge_base = input.percent_width.unwrap_or(input.containing_width);
     let mut layout = lay_out_styled_element(input, style)?;
+    if style.margin.has_percent() || style.padding.has_percent() {
+        layout.placement.get_or_insert_default().edge_base = Some(edge_base);
+    }
     layout.anchoring = layout
         .anchoring
         .with_contains_absolute(!passes_containing_block(style));
@@ -11629,6 +11655,7 @@ fn layout_element_with_clamp(
         containing_x,
         containing_y,
         containing_width,
+        percent_width,
         containing_height,
         size_override,
         open_height,
@@ -11669,8 +11696,9 @@ fn layout_element_with_clamp(
         font_style(style, font_size),
         used_line_height(style, font_size),
     );
-    let mut margin = resolve_margins(style.margin, containing_width, font_size);
-    let padding = resolve_edges(style.used_padding(), containing_width, font_size);
+    let percent_width = percent_width.unwrap_or(containing_width);
+    let mut margin = resolve_margins(style.used_margin(), percent_width, font_size);
+    let padding = resolve_edges(style.used_padding(), percent_width, font_size);
     let border = used_border(style);
     let horizontal_inner = padding.left + padding.right + border.left + border.right;
     let vertical_inner = padding.top + padding.bottom + border.top + border.bottom;
@@ -11715,12 +11743,12 @@ fn layout_element_with_clamp(
         .or(control_size.1);
     let min_width = style
         .min_width
-        .resolve(containing_width, font_size)
+        .resolve(percent_width, font_size)
         .map(inner_width)
         .unwrap_or(0.0);
     let max_width = style
         .max_width
-        .resolve(containing_width, font_size)
+        .resolve(percent_width, font_size)
         .map(inner_width)
         .unwrap_or(f32::INFINITY);
     let min_height = resolve_height(style.min_height, containing_height, font_size)
@@ -12057,7 +12085,7 @@ fn layout_element_with_clamp(
                 has_auto_visibility,
             ),
             (margin, padding),
-            (mode, position_block, (containing_width, containing_height)),
+            (mode, position_block, (percent_width, containing_height)),
             (stylesheet, style_state),
         );
     }
@@ -12268,7 +12296,7 @@ fn layout_element_with_clamp(
                 viewport,
                 descendant_block,
                 containing_block,
-                (containing_width, containing_height),
+                (percent_width, containing_height),
                 mode,
                 track_viewport,
             ),
@@ -13125,7 +13153,7 @@ fn layout_element_with_clamp(
         mode,
         position_block,
         containing_block,
-        relative_basis: (containing_width, containing_height),
+        relative_basis: (percent_width, containing_height),
         viewport,
         track_viewport,
     });
@@ -14904,6 +14932,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             } else {
                 available_main.filter(|_| !open_height)
             },
+            percent_width: None,
             size_override,
             open_height: item.open_main,
             floats: None,
@@ -16339,6 +16368,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 containing_y: origin.1,
                 containing_width: cell_width,
                 containing_height: cell_height,
+                percent_width: None,
                 size_override: (item.width, height),
                 open_height: false,
                 floats: None,
@@ -17638,6 +17668,7 @@ fn layout_vertical_block_element(
                         containing_y: content_y,
                         containing_width: viewport.width,
                         containing_height: Some(inline_limit),
+                        percent_width: None,
                         size_override: (None, None),
                         open_height: false,
                         floats: None,
@@ -17748,6 +17779,7 @@ fn layout_vertical_block_element(
                         containing_y: content_y,
                         containing_width: explicit_width.unwrap_or(content_width),
                         containing_height: Some(inline_limit),
+                        percent_width: None,
                         size_override: (None, None),
                         open_height: false,
                         floats: None,
@@ -17841,6 +17873,7 @@ fn layout_vertical_block_element(
                         containing_y: content_y,
                         containing_width: explicit_width.unwrap_or(content_width),
                         containing_height: Some(inline_limit),
+                        percent_width: None,
                         size_override: (None, None),
                         open_height: false,
                         floats: None,
@@ -17912,6 +17945,7 @@ fn layout_vertical_block_element(
                         containing_y: content_y,
                         containing_width: explicit_width.unwrap_or(content_width),
                         containing_height: Some(inline_limit),
+                        percent_width: None,
                         size_override: (None, None),
                         open_height: false,
                         floats: None,
@@ -20998,6 +21032,7 @@ fn layout_multicol_element(
                         containing_y: cur_y,
                         containing_width: content_width,
                         containing_height: explicit_height,
+                        percent_width: None,
                         size_override: (None, None),
                         open_height: false,
                         floats: None,
@@ -21713,6 +21748,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 containing_y: 0.0,
                 containing_width: cell_width.unwrap_or(explicit_width.unwrap_or(content_width)),
                 containing_height: cell_height.or(content_height),
+                percent_width: None,
                 size_override: override_size,
                 open_height: false,
                 floats: None,
@@ -23370,6 +23406,7 @@ fn prepare_subgrid_for_rows(
                 containing_y: 0.0,
                 containing_width: cell_width,
                 containing_height: None,
+                percent_width: None,
                 size_override: (item.width, None),
                 open_height: false,
                 floats: None,
@@ -23536,6 +23573,7 @@ fn finalize_subgrid(
                     containing_y: cy,
                     containing_width: cell_width,
                     containing_height: None,
+                    percent_width: None,
                     size_override: (item.width, None),
                     open_height: false,
                     floats: None,
@@ -23786,6 +23824,7 @@ fn finalize_subgrid(
                     containing_y: cell_y,
                     containing_width: cell_width,
                     containing_height: Some(cell_height),
+                    percent_width: None,
                     size_override: (item.width, height),
                     open_height: false,
                     floats: None,
@@ -25901,6 +25940,16 @@ impl TableRowLayoutCtx<'_> {
         self.table_x + self.column_x[leftmost]
     }
 
+    // what percentages of a cell are taken of: the room its row has inside the table's edges
+    fn percent_width(&self) -> f32 {
+        self.columns_rect(0..self.column_widths.len(), (0.0, 0.0))
+            .width
+    }
+
+    fn cell_padding(&self, cell: &TableCellSlot<'_>) -> ResolvedEdges {
+        resolve_edges(cell.style.padding, self.percent_width(), self.font_size)
+    }
+
     fn span_width(&self, cell: &TableCellSlot<'_>) -> f32 {
         self.column_widths[cell.column..cell.column + cell.columns]
             .iter()
@@ -26071,7 +26120,7 @@ impl TableRowLayoutCtx<'_> {
             && self.height_shares(cell) == Some(true);
         let mut laid_out = self.lay_out_cell(cell, (cell_x, cell_y), collapses.then_some(0.0))?;
         if collapses && let BoxFlowMeta::CellContent(content) = laid_out.flow_meta {
-            let padding = resolve_edges(cell.style.padding, self.span_width(cell), self.font_size);
+            let padding = self.cell_padding(cell);
             let border = laid_out.border.widths;
             let around = padding.top + padding.bottom + border.top + border.bottom;
             let least = asked.map_or(0.0, |height| match cell.style.box_sizing {
@@ -26109,7 +26158,7 @@ impl TableRowLayoutCtx<'_> {
         height: Option<f32>,
     ) -> Option<Rc<LayoutBox>> {
         let width = self.span_width(cell);
-        let inner_padding = resolve_edges(cell.style.padding, width, self.font_size);
+        let inner_padding = self.cell_padding(cell);
         let edges = used_border(&cell.style);
         let vertical = inner_padding.top + inner_padding.bottom + edges.top + edges.bottom;
         let mut laid_out = layout_element_rc(ElementLayoutInput {
@@ -26118,6 +26167,7 @@ impl TableRowLayoutCtx<'_> {
             containing_y: cell_y,
             containing_width: width,
             containing_height: None,
+            percent_width: Some(self.percent_width()),
             size_override: (
                 Some(
                     (width - inner_padding.left - inner_padding.right - edges.left - edges.right)
@@ -26173,6 +26223,7 @@ impl TableRowLayoutCtx<'_> {
             containing_y: y,
             containing_width: self.table_width,
             containing_height: None,
+            percent_width: None,
             size_override: (None, None),
             open_height: false,
             floats: None,
@@ -26258,7 +26309,7 @@ fn layout_cached_table_row<'a>(
         }
         let paddings = active_cells
             .iter()
-            .map(|cell| resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size))
+            .map(|cell| ctx.cell_padding(cell))
             .collect::<Vec<_>>();
         let baseline = row_baseline(active_cells.iter().zip(&laid).zip(&paddings).filter_map(
             |((cell, laid), &padding)| Some((laid.as_deref()?, &*cell.style, padding, false)),
@@ -26560,7 +26611,7 @@ fn layout_table_rows_and_sections<'a>(
         }
         let paddings = grid.cells[row_start..row_end]
             .iter()
-            .map(|cell| resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size))
+            .map(|cell| ctx.cell_padding(cell))
             .collect::<Vec<_>>();
         if let Some((row, needed)) = row_baseline(
             grid.cells[row_start..row_end]
@@ -26663,8 +26714,7 @@ fn layout_table_rows_and_sections<'a>(
             shared,
             row_heights[row],
             cells.iter().filter_map(|cell| {
-                let padding =
-                    resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size);
+                let padding = ctx.cell_padding(cell);
                 Some((cell.layout.as_deref()?, padding))
             }),
         ));
@@ -26679,7 +26729,7 @@ fn layout_table_rows_and_sections<'a>(
             .sum::<f32>()
             + gaps(cell.row..cell.row + cell.rows);
         let mut laid_out = ctx.fill_cell(cell, laid_out, (row_y[cell.row], height));
-        let cell_padding = resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size);
+        let cell_padding = ctx.cell_padding(cell);
         let own_cell = cell.style.display == Display::TableCell;
         let grow_height = own_cell && height > laid_out.rect.height;
         let baseline = row_baselines[cell.row];
@@ -27691,11 +27741,6 @@ struct MaxContentInput<'a> {
     pre_style: Option<(Rc<Style>, bool)>,
 }
 
-// the widest the element can be before wrapping, used for auto grid tracks
-fn max_content_width(input: MaxContentInput<'_>) -> f32 {
-    intrinsic_width(input, false)
-}
-
 // what an intrinsic width was measured under, beyond the element and which width it was
 #[derive(Clone, PartialEq)]
 struct IntrinsicInputs {
@@ -27859,8 +27904,14 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     {
         PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
     }
-    let margin = resolve_margins(style.margin, containing_width, font_size);
-    let padding = resolve_edges(style.used_padding(), containing_width, font_size);
+    // the columns that percentages of a cell are taken of are not sized yet
+    let edge_base = if style.display == Display::TableCell {
+        0.0
+    } else {
+        containing_width
+    };
+    let margin = resolve_margins(style.used_margin(), edge_base, font_size);
+    let padding = resolve_edges(style.used_padding(), edge_base, font_size);
     let extras = margin.left
         + margin.right
         + padding.left
@@ -27994,6 +28045,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             containing_y: 0.0,
             containing_width,
             containing_height,
+            percent_width: None,
             size_override: (None, None),
             open_height: false,
             floats: None,
@@ -31280,6 +31332,7 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             containing_y: child_y,
             containing_width: child_width,
             containing_height: self.explicit_height,
+            percent_width: None,
             size_override: (None, None),
             open_height: false,
             floats: Some(self.float_area.clone()),
@@ -31409,6 +31462,7 @@ impl<'r, 'doc> ColumnsBlockHost<'r, 'doc> {
             containing_y: 0.0,
             containing_width: self.col_width,
             containing_height: self.explicit_height,
+            percent_width: None,
             size_override: (None, None),
             open_height: false,
             floats: None,
@@ -33108,6 +33162,37 @@ fn has_out_of_flow_descendant(layout_box: &LayoutBox) -> bool {
 }
 
 // lays out an inline-block or replaced element as a block, then places it on the line
+// the outer width of a box as wide as its content, unless that is more than the room it has
+fn shrink_to_fit(
+    node: Subject<'_>,
+    (stylesheet, style_state): (&Stylesheet, &StyleState),
+    parent: &ParentStyle,
+    available: f32,
+) -> f32 {
+    let measure = |minimum: bool| {
+        intrinsic_width(
+            MaxContentInput {
+                node,
+                stylesheet,
+                style_state,
+                parent: parent.clone(),
+                containing_width: available,
+                containing_height: None,
+                own_width: true,
+                definite: true,
+                pre_style: None,
+            },
+            minimum,
+        )
+    };
+    let widest = measure(false);
+    if widest <= available {
+        widest
+    } else {
+        available.max(measure(true))
+    }
+}
+
 fn append_atomic(
     input: InlineElementInput<'_>,
     style: &Style,
@@ -33132,18 +33217,12 @@ fn append_atomic(
     // an auto width shrinks to the content, as inline-block sizing requires
     let containing_width =
         if style.width == crate::css::Length::Auto && style.aspect_ratio.is_none() {
-            max_content_width(MaxContentInput {
+            shrink_to_fit(
                 node,
-                stylesheet,
-                style_state,
-                parent: parent.clone(),
-                containing_width: context.content_width,
-                containing_height: None,
-                own_width: true,
-                definite: true,
-                pre_style: None,
-            })
-            .min(context.content_width)
+                (stylesheet, style_state),
+                &parent,
+                context.content_width,
+            )
         } else {
             context.content_width
         };
@@ -33158,6 +33237,7 @@ fn append_atomic(
         containing_y: if use_flow_origin { line.y } else { 0.0 },
         containing_width,
         containing_height: context.content_height,
+        percent_width: Some(context.content_width),
         size_override: (None, None),
         open_height: false,
         floats: None,
@@ -34655,23 +34735,7 @@ fn rendered_legend(
         .then_some((child, style))
     })?;
     let width = if style.width == Length::Auto {
-        let measure = |minimum: bool| {
-            intrinsic_width(
-                MaxContentInput {
-                    node: legend,
-                    stylesheet,
-                    style_state,
-                    parent: parent.clone(),
-                    containing_width: content_width,
-                    containing_height: None,
-                    own_width: true,
-                    definite: true,
-                    pre_style: None,
-                },
-                minimum,
-            )
-        };
-        measure(false).min(content_width.max(measure(true)))
+        shrink_to_fit(legend, (stylesheet, style_state), parent, content_width)
     } else {
         content_width
     };
@@ -34681,6 +34745,7 @@ fn rendered_legend(
         containing_y: 0.0,
         containing_width: width,
         containing_height: None,
+        percent_width: Some(content_width),
         size_override: (None, None),
         open_height: false,
         floats: None,
@@ -34716,23 +34781,7 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
     let (content_x, content_width) = (context.content_x, context.content_width);
     // an auto width shrinks to fit, as for inline-blocks
     let containing_width = if style.width == Length::Auto && style.aspect_ratio.is_none() {
-        let measure = |minimum: bool| {
-            intrinsic_width(
-                MaxContentInput {
-                    node,
-                    stylesheet,
-                    style_state,
-                    parent: parent.clone(),
-                    containing_width: content_width,
-                    containing_height: None,
-                    own_width: true,
-                    definite: true,
-                    pre_style: None,
-                },
-                minimum,
-            )
-        };
-        measure(false).min(content_width.max(measure(true)))
+        shrink_to_fit(node, (stylesheet, style_state), &parent, content_width)
     } else {
         content_width
     };
@@ -34742,6 +34791,7 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
         containing_y: 0.0,
         containing_width,
         containing_height: context.content_height,
+        percent_width: Some(content_width),
         size_override: (None, None),
         open_height: false,
         floats: None,
@@ -35958,6 +36008,7 @@ fn layout_foreign_object_subtree(
         containing_y: 0.0,
         containing_width: width,
         containing_height: Some(height),
+        percent_width: None,
         size_override: (None, None),
         open_height: false,
         floats: None,
