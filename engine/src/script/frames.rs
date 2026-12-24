@@ -1829,11 +1829,18 @@ mod tests {
 
     #[test]
     fn a_script_that_writes_itself_ends() {
-        let (_, logs) = page(
-            "<iframe id=f srcdoc=\"<script>parent.n = (parent.n || 0) + 1; document.write(document.currentScript.outerHTML)</script>\"></iframe>",
-            "f.onload = () => console.log(n)",
-        );
-        assert_eq!(logs, ["21"]);
+        std::thread::Builder::new()
+            .stack_size(crate::host::ENGINE_STACK)
+            .spawn(|| {
+                let (_, logs) = page(
+                    "<iframe id=f srcdoc=\"<script>parent.n = (parent.n || 0) + 1; document.write(document.currentScript.outerHTML)</script>\"></iframe>",
+                    "f.onload = () => console.log(n)",
+                );
+                assert_eq!(logs, ["21"]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
