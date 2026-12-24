@@ -232,7 +232,7 @@ const WINDOW_INTERFACES: &str = "\
     NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry \
     NavigationTransition Navigator Node NodeFilter NodeIterator NodeList \
     OfflineAudioCompletionEvent OfflineAudioContext Option OscillatorNode PageTransitionEvent \
-    PannerNode PerformanceNavigation PerformanceNavigationTiming PerformanceTiming \
+    PannerNode PerformanceNavigation PerformanceNavigationTiming PerformancePaintTiming PerformanceTiming \
     PeriodicWave PointerEvent PopStateEvent ProcessingInstruction RadioNodeList Range \
     ResizeObserver ResizeObserverEntry Screen ScreenOrientation Selection \
     ServiceWorkerContainer ShadowRoot StaticRange StereoPannerNode Storage StorageEvent \
@@ -556,7 +556,11 @@ impl ScriptRuntime {
                     page,
                     referral: self.fetch_referral(&cors::RequestPolicy::default()),
                     web_mode: self.web_mode,
-                    resources: self.resources.clone().unwrap_or_default(),
+                    resources: self
+                        .resources
+                        .clone()
+                        .map(crate::navigation::ResourceBundle::with_new_loads)
+                        .unwrap_or_default(),
                     provider,
                     files: self.files.clone(),
                     caches: self.caches.clone(),
@@ -709,13 +713,16 @@ impl ScriptRuntime {
                 .map_err(|error| runtime_error(error.to_string()))?;
             let resources = self.resources.clone().unwrap_or_default();
             let provider = self.resource_provider.clone();
-            let resource = resolve_runtime_resource(&resources, provider.as_deref(), &url)?
-                .ok_or_else(|| {
-                    runtime_error(format!(
-                        "imported worker script {} was not found",
-                        url.path()
-                    ))
-                })?;
+            let started = Instant::now();
+            let found = resolve_runtime_resource(&resources, provider.as_deref(), &url);
+            let seen = found.as_ref().map(Option::as_ref);
+            resources.note_found(started, self.cors_page().as_deref(), &url, "script", seen);
+            let resource = found?.ok_or_else(|| {
+                runtime_error(format!(
+                    "imported worker script {} was not found",
+                    url.path()
+                ))
+            })?;
             if !is_javascript(&resource) {
                 return Err(runtime_error(format!(
                     "imported worker script {} has unsupported MIME type {}",

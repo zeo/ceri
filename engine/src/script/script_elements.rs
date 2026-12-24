@@ -176,7 +176,7 @@ impl ScriptRuntime {
         let provider = self.resource_provider.clone();
         let policies = self.script_policies(node);
         let page = self.cors_page();
-        let asks = cors::ElementLoad::of(&self.document.borrow(), node);
+        let asks = cors::ElementLoad::of(&self.document.borrow(), node).added_later();
         let load = |reference: &str,
                     asks: &cors::ElementLoad,
                     runtime: &mut Self|

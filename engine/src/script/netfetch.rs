@@ -1,12 +1,14 @@
 // fetches to outside origins that the host runs off the page's thread: the promise settles
 // when the head arrives, and the body streams in as the host reports its chunks
 
+use super::perf_entries::{initiator_of, timing_allowed};
 use super::realm::Native;
 use super::streams::Readable;
 use super::*;
 use crate::navigation::{ExternalEvent, ExternalReport, ExternalRequest};
 use std::cell::Cell;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::Instant;
 
 // a response body as it streams in, and the flag its cancel sets
 pub(super) type ArrivingBody = (Rc<RefCell<Readable>>, Rc<Cell<bool>>);
@@ -19,6 +21,7 @@ pub(super) struct PendingFetch {
     // the response's body once the head has come
     body: Option<ArrivingBody>,
     signal: Option<AbortSignalHandle>,
+    load: Load,
 }
 
 impl PendingFetch {
@@ -41,7 +44,10 @@ impl ScriptRuntime {
         url: String,
         external: &ExternalRequest,
         signal: Option<AbortSignalHandle>,
+        kind: &'static str,
     ) -> Option<PromiseHandle> {
+        let mut load = Load::begun(Instant::now(), url.clone(), initiator_of(kind));
+        load.readable = true;
         let (sender, events) = channel();
         let waker = self.socket_waker();
         let report: ExternalReport = Box::new(move |event| {
@@ -67,6 +73,7 @@ impl ScriptRuntime {
             promise: promise.clone(),
             body: None,
             signal,
+            load,
         });
         Some(promise)
     }
@@ -96,6 +103,13 @@ impl ScriptRuntime {
                         mime_type,
                         headers,
                     } => {
+                        fetch.load.answered = Instant::now();
+                        fetch.load.status = status;
+                        fetch.load.mime_type.clone_from(&mime_type);
+                        fetch.load.timed = timing_allowed(
+                            headers.get("timing-allow-origin").map(String::as_str),
+                            Some(self.location.borrow().origin()),
+                        );
                         let response = Rc::new(response_data(
                             fetch.url.clone(),
                             status,
@@ -119,6 +133,7 @@ impl ScriptRuntime {
                         );
                     }
                     ExternalEvent::Chunk(bytes) => {
+                        fetch.load.size += bytes.len();
                         if let Some((readable, canceled)) = &fetch.body {
                             if canceled.get() {
                                 finished = true;
@@ -128,6 +143,8 @@ impl ScriptRuntime {
                         }
                     }
                     ExternalEvent::Done => {
+                        fetch.load.ended = Instant::now();
+                        self.note_load(fetch.load.clone());
                         if let Some((readable, _)) = &fetch.body {
                             self.network_done(readable);
                         }
@@ -135,6 +152,8 @@ impl ScriptRuntime {
                         break;
                     }
                     ExternalEvent::Failed(message) => {
+                        fetch.load.ended = Instant::now();
+                        self.note_load(fetch.load.clone());
                         let reason =
                             self.make_error("TypeError", &format!("Failed to fetch: {message}"));
                         match &fetch.body {

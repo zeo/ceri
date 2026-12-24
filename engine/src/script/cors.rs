@@ -375,6 +375,24 @@ pub(super) fn integrity_holds(metadata: &str, bytes: &[u8]) -> bool {
     })
 }
 
+fn holds_up_drawing(document: &Document, node: NodeId) -> bool {
+    let waits = document
+        .element(node)
+        .is_some_and(|element| match &*element.name {
+            "script" => {
+                let is_module = |kind: &str| kind.trim().eq_ignore_ascii_case("module");
+                document.attribute(node, "async").is_none()
+                    && document.attribute(node, "defer").is_none()
+                    && !document.attribute(node, "type").is_some_and(is_module)
+            }
+            name => name == "link",
+        });
+    let named = |at: &NodeId| document.element(*at).is_some_and(|e| &*e.name == "head");
+    waits
+        && std::iter::successors(document.parent(node), |at| document.parent(*at))
+            .any(|at| named(&at))
+}
+
 // what an element asks of the answer to its load: that the server lets the page read it, with
 // the credentials mode its crossorigin names, and that it has a digest its integrity lists
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -382,6 +400,8 @@ pub(crate) struct ElementLoad {
     credentials: Option<&'static str>,
     integrity: String,
     referral: Referral,
+    // whether drawing the page waits for it
+    blocking: bool,
 }
 
 impl ElementLoad {
@@ -399,7 +419,18 @@ impl ElementLoad {
                 .trim()
                 .to_string(),
             referral: (None, asked_policy(document, node)),
+            blocking: holds_up_drawing(document, node),
         }
+    }
+
+    pub(crate) fn blocking(&self) -> bool {
+        self.blocking
+    }
+
+    // a script that another script put in the page holds nothing up
+    pub(crate) fn added_later(mut self) -> Self {
+        self.blocking = false;
+        self
     }
 
     pub(crate) fn imported_by(mut self, module: &AppUrl) -> Self {

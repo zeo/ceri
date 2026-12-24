@@ -265,6 +265,10 @@ pub(super) enum Native {
     Temporal(super::temporal::TemporalMember),
     PerfObserver(super::perf_observers::ObserverMember),
     PerfDeliver(Rc<super::perf_observers::PerfObserver>),
+    PerfField(super::perf_entries::EntryInterface, &'static str),
+    PerfJson(super::perf_entries::EntryInterface),
+    PerfMark,
+    PerfBufferFull,
     DataTransferConstructor,
     MessageChannelConstructor,
     // the messages posted to ports and the window since the last task arrive
@@ -406,6 +410,7 @@ impl Native {
                     super::perf_observers::ObserverMember::Constructor
                         | super::perf_observers::ObserverMember::ReportingConstructor
                 )
+                | Native::PerfMark
                 | Native::DataTransferConstructor
                 | Native::MessageChannelConstructor
                 | Native::UrlConstructor
@@ -878,7 +883,6 @@ const HOST_INTERFACES: &[&str] = &[
     "Performance",
     "PerformanceTiming",
     "PerformanceNavigation",
-    "PerformanceNavigationTiming",
     "Storage",
     "DOMImplementation",
     "DocumentType",
@@ -5328,6 +5332,13 @@ impl ScriptRuntime {
             Native::Temporal(member) => self.call_temporal(*member, this, arguments),
             Native::PerfObserver(member) => self.call_perf_observer(*member, this, arguments),
             Native::PerfDeliver(observer) => self.deliver_perf_entries(observer),
+            Native::PerfField(interface, field) => self.entry_field(&this, *interface, field),
+            Native::PerfJson(interface) => self.entry_json(&this, *interface),
+            Native::PerfBufferFull => self.resource_buffer_full(),
+            Native::PerfMark => Err(self.type_error(
+                "Failed to construct 'PerformanceMark': Please use the 'new' operator, this DOM \
+                 object constructor cannot be called as a function.",
+            )),
             Native::ViewTransition(transition, which) => {
                 self.step_view_transition(transition, *which, argument(&arguments, 0))
             }
@@ -7786,6 +7797,7 @@ impl ScriptRuntime {
             Native::PerfObserver(member) => {
                 self.construct_perf_observer(member, arguments, new_target)
             }
+            Native::PerfMark => self.construct_performance_mark(&arguments, &new_target),
             Native::PortConstructor | Native::IllegalConstructor => {
                 Err(self.illegal_constructor(active))
             }

@@ -1,15 +1,15 @@
-// PerformanceObserver over the marks and measures the page makes, delivered in a task of their
+// PerformanceObserver over the entries of the performance timeline, delivered in a task of their
 // own, and ReportingObserver, which ceri never has a report for
 
-use super::geometry::PerformanceEntry;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, new_object};
-use super::operations::{is_callable, is_primitive};
+use super::operations::{is_callable, is_primitive, plain_object};
+use super::perf_entries::{PerformanceEntry, entry_values};
 use super::realm::{Builder, Native};
 use super::*;
 use std::cell::Cell;
 
 // the entry types ceri records
-pub(super) const ENTRY_TYPES: [&str; 3] = ["mark", "measure", "navigation"];
+pub(super) const ENTRY_TYPES: [&str; 5] = ["mark", "measure", "navigation", "paint", "resource"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ObserverMember {
@@ -39,6 +39,9 @@ impl PerfObserver {
             return;
         }
         tracer.trace_value(&self.callback);
+        for entry in self.buffer.borrow().iter() {
+            entry.trace(tracer);
+        }
     }
 }
 
@@ -46,6 +49,8 @@ pub(super) struct PerfInterfaces {
     observer: ObjectHandle,
     list: ObjectHandle,
     reporting: ObjectHandle,
+    // by EntryInterface
+    pub(super) entries: Vec<ObjectHandle>,
 }
 
 pub(super) fn create(
@@ -74,8 +79,8 @@ pub(super) fn create(
             .define(name.to_string(), Property::hidden(Value::Object(function)));
     };
     let observer = plain("PerformanceObserver");
-    method(&observer, "observe", ObserverMember::Observe, 0);
     method(&observer, "disconnect", ObserverMember::Disconnect, 0);
+    method(&observer, "observe", ObserverMember::Observe, 0);
     method(&observer, "takeRecords", ObserverMember::TakeRecords, 0);
     let constructor = build.constructor(
         Native::PerfObserver(ObserverMember::Constructor),
@@ -99,8 +104,8 @@ pub(super) fn create(
     globals.push(("PerformanceObserver", Value::Object(constructor)));
     let list = plain("PerformanceObserverEntryList");
     method(&list, "getEntries", ObserverMember::ListEntries, 0);
-    method(&list, "getEntriesByType", ObserverMember::ListByType, 1);
     method(&list, "getEntriesByName", ObserverMember::ListByName, 1);
+    method(&list, "getEntriesByType", ObserverMember::ListByType, 1);
     let list_constructor = build.constructor(
         Native::IllegalConstructor,
         "PerformanceObserverEntryList",
@@ -135,6 +140,7 @@ pub(super) fn create(
     PerfInterfaces {
         observer,
         list,
+        entries: super::perf_entries::create(build, object_prototype, globals),
         reporting,
     }
 }
@@ -192,11 +198,12 @@ impl ScriptRuntime {
             return Ok(Value::Undefined);
         }
         let list = self.entry_list(entries);
+        let dropped = plain_object([("droppedEntriesCount".to_string(), Value::Number(0.0))]);
         let object = Value::Object(object);
         self.call_function(
             observer.callback.clone(),
             object.clone(),
-            vec![list, object],
+            vec![list, object, dropped],
         )?;
         Ok(Value::Undefined)
     }
@@ -210,14 +217,15 @@ impl ScriptRuntime {
         let callback = arguments.first().cloned().unwrap_or(Value::Undefined);
         let reporting = member == ObserverMember::ReportingConstructor;
         if !is_callable(&callback) {
-            return Err(self.type_error(format!(
-                "Failed to construct '{}': The callback provided as parameter 1 is not a function.",
-                if reporting {
-                    "ReportingObserver"
-                } else {
-                    "PerformanceObserver"
-                }
-            )));
+            let name = match reporting {
+                true => "ReportingObserver",
+                false => "PerformanceObserver",
+            };
+            let problem = match arguments.is_empty() {
+                true => "1 argument required, but only 0 present.",
+                false => "The callback provided as parameter 1 is not a function.",
+            };
+            return Err(self.type_error(format!("Failed to construct '{name}': {problem}")));
         }
         let fallback = if reporting {
             self.intrinsics.perf_observers.reporting.clone()
@@ -258,7 +266,14 @@ impl ScriptRuntime {
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         match member {
             ObserverMember::Constructor | ObserverMember::ReportingConstructor => {
-                return Err(self.type_error("Constructor requires 'new'"));
+                let name = match member {
+                    ObserverMember::Constructor => "PerformanceObserver",
+                    _ => "ReportingObserver",
+                };
+                return Err(self.type_error(format!(
+                    "Failed to construct '{name}': Please use the 'new' operator, this DOM object \
+                     constructor cannot be called as a function."
+                )));
             }
             // ceri makes no deprecation, intervention or crash reports
             ObserverMember::ReportingObserve | ObserverMember::ReportingDisconnect => {
@@ -288,19 +303,14 @@ impl ScriptRuntime {
                     }
                     _ => None,
                 };
-                let picked: Vec<Value> = entries
-                    .iter()
-                    .filter(|entry| match (member, &wanted) {
-                        (ObserverMember::ListByType, Some(wanted)) => entry.kind() == wanted,
-                        (ObserverMember::ListByName, Some(wanted)) => {
-                            entry.name() == wanted
-                                && kind.as_deref().is_none_or(|kind| entry.kind() == kind)
-                        }
-                        _ => true,
-                    })
-                    .map(|entry| self.performance_entry(entry))
-                    .collect();
-                return Ok(Self::new_array(picked));
+                return Ok(entry_values(&entries, |entry| match (member, &wanted) {
+                    (ObserverMember::ListByType, Some(wanted)) => entry.kind() == wanted,
+                    (ObserverMember::ListByName, Some(wanted)) => {
+                        entry.name() == wanted
+                            && kind.as_deref().is_none_or(|kind| entry.kind() == kind)
+                    }
+                    _ => true,
+                }));
             }
             _ => {}
         }
@@ -383,10 +393,7 @@ impl ScriptRuntime {
             _ => {
                 let entries = std::mem::take(&mut *observer.buffer.borrow_mut());
                 Ok(Self::new_array(
-                    entries
-                        .iter()
-                        .map(|entry| self.performance_entry(entry))
-                        .collect(),
+                    entries.iter().map(PerformanceEntry::value).collect(),
                 ))
             }
         }
@@ -428,7 +435,9 @@ mod tests {
         let out = document.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("5|10|test|mark,measure,navigation|2|TypeError|0|true|mark:after|0|0")
+            Some(
+                "5|10|test|mark,measure,navigation,paint,resource|2|TypeError|0|true|mark:after|0|0"
+            )
         );
     }
 }

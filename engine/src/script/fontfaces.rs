@@ -7,6 +7,7 @@ use super::realm::{Builder, Native};
 use super::*;
 use crate::css::FontFaceSource;
 use std::cell::Cell;
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FontMember {
@@ -372,6 +373,7 @@ impl ScriptRuntime {
             Source::Listed(source) => {
                 let resources = self.resources.clone().unwrap_or_default();
                 let provider = self.resource_provider.clone();
+                let page = self.cors_page();
                 let base = self.base_url.clone();
                 let installed = self.canvas_fonts().source();
                 crate::css::parse_font_sources(source)
@@ -385,10 +387,21 @@ impl ScriptRuntime {
                                 Some((_, bytes)) => bytes,
                                 None => {
                                     let url = base.as_ref()?.resolve(&url).ok()?;
-                                    resolve_runtime_resource(&resources, provider.as_deref(), &url)
-                                        .ok()??
-                                        .body()
-                                        .to_vec()
+                                    let started = Instant::now();
+                                    let found = resolve_runtime_resource(
+                                        &resources,
+                                        provider.as_deref(),
+                                        &url,
+                                    );
+                                    let seen = found.as_ref().map(Option::as_ref);
+                                    resources.note_found(
+                                        started,
+                                        page.as_deref(),
+                                        &url,
+                                        "css",
+                                        seen,
+                                    );
+                                    found.ok()??.body().to_vec()
                                 }
                             },
                         };

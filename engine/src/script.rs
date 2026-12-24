@@ -59,6 +59,7 @@ mod matrices;
 mod messaging;
 mod navigation_api;
 pub(crate) use navigation_api::EntryRecord;
+pub(crate) use perf_entries::{Load, LoadLog};
 pub(crate) use referrer::{asked_policy, redirected_referrer};
 mod navigator_apis;
 mod netfetch;
@@ -115,6 +116,7 @@ mod path2d;
 mod pattern;
 mod pattern_binary;
 mod pattern_unicode;
+mod perf_entries;
 mod perf_observers;
 mod pointer_lock;
 mod promises;
@@ -189,6 +191,7 @@ use crate::navigation::{
 };
 use crate::shared_bytes::SharedBytes;
 use crate::wasm;
+use perf_entries::{initiator_of, timing_allowed};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -201,6 +204,7 @@ use std::rc::Weak;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Instant;
 
 type ElementHandle = Rc<NodeHandle>;
 type ValidityHandle = ElementHandle;
@@ -1768,7 +1772,7 @@ pub struct ScriptRuntime {
     view_transition: Option<(Value, Rc<viewtransitions::ViewTransition>)>,
     // the viewport size the last resize steps saw, so a change fires resize
     reported_viewport: Option<(f32, f32)>,
-    performance_entries: Vec<geometry::PerformanceEntry>,
+    timeline: perf_entries::Timeline,
     // PerformanceObservers that observe, kept alive while they do
     perf_observers: Vec<(ObjectHandle, Rc<perf_observers::PerfObserver>)>,
     event_targets: HashMap<u32, object::ObjectWeak>,
@@ -3133,7 +3137,7 @@ impl ScriptRuntime {
             service_workers: None,
             view_transition: None,
             reported_viewport: None,
-            performance_entries: Vec::new(),
+            timeline: perf_entries::Timeline::default(),
             perf_observers: Vec::new(),
             event_targets: HashMap::default(),
             attribute_objects: RefCell::default(),
@@ -4402,7 +4406,7 @@ impl ScriptRuntime {
     }
 
     // the origin cors checks run for, which pages of an app have none of
-    fn cors_page(&self) -> Option<String> {
+    pub(crate) fn cors_page(&self) -> Option<String> {
         self.web_mode
             .then(|| self.location.borrow().origin().to_string())
     }
@@ -4639,15 +4643,22 @@ impl ScriptRuntime {
         }
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
-        let (_, resource) = load_as_page(
+        let page = self.cors_page();
+        let started = Instant::now();
+        let loaded = load_as_page(
             &resources,
             provider.as_deref(),
             &ResourceRequest::get(url.clone()).referred_by((Some(Box::new(base_url)), "")),
-            self.cors_page().as_deref(),
+            page.as_deref(),
             "cors",
             "same-origin",
-        )?
-        .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
+        );
+        let found = loaded
+            .as_ref()
+            .map(|found| found.as_ref().map(|(_, found)| found));
+        resources.note_found(started, page.as_deref(), &url, "script", found);
+        let (_, resource) =
+            loaded?.ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
         match import_type {
             None => {
                 if !is_javascript(&resource) {
@@ -6467,6 +6478,7 @@ impl ScriptRuntime {
         let _heap = heap::enter(self.heap_id);
         let _profile = crate::profile::scope("script: tick");
         self.wake_indexed_db();
+        self.gather_entries();
         let start = self.clock;
         let target = self.page_time.step(self.clock, milliseconds, one_frame);
         // a window whose scripts read the clock past this step was busy until the end of it,
@@ -13688,6 +13700,7 @@ impl ScriptRuntime {
             .map(|page| cors::WebFetch::new(page, &options.policy, self.preflights.clone()));
         let resources = self.resources.clone().unwrap_or_default();
         let sent = crate::netlog::send();
+        let started = Instant::now();
         let resolved = resolve_runtime_response_with_redirects(
             &resources,
             self.resource_provider.as_deref(),
@@ -13703,6 +13716,28 @@ impl ScriptRuntime {
             Ok(None) => Ok(crate::netlog::Reply::status(request.url(), 404)),
             Err(error) => Err(error.message.clone()),
         });
+        let mut load = Load::begun(started, request.url().to_string(), initiator_of(kind));
+        let shared = match &resolved {
+            Ok(Some(found)) => {
+                let response = &found.response;
+                load.status = response.status();
+                load.mime_type = response.mime_type().to_string();
+                load.size = response.body().len();
+                response.headers().get("timing-allow-origin").cloned()
+            }
+            Ok(None) => {
+                load.status = 404;
+                None
+            }
+            Err(_) => None,
+        };
+        let page = self.cors_page();
+        let own = page
+            .as_deref()
+            .is_none_or(|page| page == request.url().origin());
+        load.readable = own || options.policy.mode != "no-cors";
+        load.timed = own || timing_allowed(shared.as_deref(), page.as_deref());
+        self.note_load(load);
         let response = match resolved {
             Ok(Some(response)) => response,
             Ok(None) => {
@@ -13806,10 +13841,11 @@ impl ScriptRuntime {
             Ok(external) => external,
             Err(error) => return self.rejected_promise(error.to_string()),
         };
-        if let Some(promise) = self.spawn_fetch(provider, target.clone(), &external, signal) {
+        if let Some(promise) = self.spawn_fetch(provider, target.clone(), &external, signal, kind) {
             return promise;
         }
         let sent = crate::netlog::send();
+        let mut load = Load::begun(Instant::now(), target.clone(), initiator_of(kind));
         let provided = {
             let _profile = crate::profile::scope(FETCH_IN_PLACE);
             provider.provide_external(&external)
@@ -13828,6 +13864,22 @@ impl ScriptRuntime {
                 Err(error) => Err(error.to_string()),
             },
         );
+        if let Ok(Some(response)) = &provided {
+            load.status = response.status();
+            load.mime_type = response.mime_type().to_string();
+            load.size = response.body().len();
+            load.timed = timing_allowed(
+                response
+                    .headers()
+                    .get("timing-allow-origin")
+                    .map(String::as_str),
+                Some(self.location.borrow().origin()),
+            );
+        }
+        load.readable = true;
+        load.ended = Instant::now();
+        load.answered = load.ended;
+        self.note_load(load);
         match provided {
             Ok(Some(response)) => self.fulfilled_promise(Value::Response(Rc::new(response_data(
                 target,
@@ -18949,7 +19001,7 @@ impl ScriptRuntime {
             service_workers: _,
             view_transition: _,
             reported_viewport: _,
-            performance_entries: _,
+            timeline: _,
             perf_observers: _,
             event_targets: _,
             attribute_objects: _,
@@ -19271,9 +19323,7 @@ impl ScriptRuntime {
             tracer.trace_value(value);
             vt.trace(tracer);
         }
-        for entry in &self.performance_entries {
-            tracer.trace_value(&entry.detail);
-        }
+        self.timeline.trace(tracer);
         for (object, observer) in &self.perf_observers {
             tracer.mark_object(object.clone());
             observer.trace(tracer);

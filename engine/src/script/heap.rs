@@ -2250,9 +2250,10 @@ impl Tracer {
             ObjectClass::PerfObserver(observer) => observer.trace(self),
             ObjectClass::PerfEntries(entries) => {
                 for entry in entries.iter() {
-                    self.trace_value(&entry.detail);
+                    entry.trace(self);
                 }
             }
+            ObjectClass::PerfEntry(entry) => entry.trace(self),
             ObjectClass::Generator(generator) => {
                 if self.visit_rc(generator) {
                     generator.borrow().trace(self);

@@ -398,8 +398,9 @@ impl ScriptRuntime {
         if !self.permits(allowed(request.url())) || request.url().origin() != parent.origin() {
             return None;
         }
+        let resources = self.resources.clone().unwrap_or_default();
         let loaded = crate::navigation::load_frame_page(
-            &self.resources.clone().unwrap_or_default(),
+            &resources,
             self.resource_provider.clone().as_deref(),
             self.web_mode,
             request,

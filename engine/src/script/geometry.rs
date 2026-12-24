@@ -162,7 +162,6 @@ pub(crate) enum WindowMethod {
     RequestIdleCallback,
     CancelIdleCallback,
     IdleTimeRemaining,
-    NavigationTimingJson,
 }
 
 pub(super) struct MediaQueryRecord {
@@ -171,25 +170,6 @@ pub(super) struct MediaQueryRecord {
     matches: bool,
     // the frame whose code asked, which answers for its own size
     frame: Option<NodeId>,
-}
-
-#[derive(Clone)]
-pub(super) struct PerformanceEntry {
-    name: String,
-    kind: &'static str,
-    start: f64,
-    duration: f64,
-    pub(super) detail: Value,
-}
-
-impl PerformanceEntry {
-    pub(super) fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub(super) fn kind(&self) -> &'static str {
-        self.kind
-    }
 }
 
 // longhand properties getComputedStyle reports, with the value used when nothing sets them;
@@ -1801,33 +1781,6 @@ fn is_grid(display: Option<crate::Display>) -> bool {
     )
 }
 
-fn is_navigation_timing_mark(name: &str) -> bool {
-    matches!(
-        name,
-        "navigationStart"
-            | "unloadEventStart"
-            | "unloadEventEnd"
-            | "redirectStart"
-            | "redirectEnd"
-            | "fetchStart"
-            | "domainLookupStart"
-            | "domainLookupEnd"
-            | "connectStart"
-            | "connectEnd"
-            | "secureConnectionStart"
-            | "requestStart"
-            | "responseStart"
-            | "responseEnd"
-            | "domLoading"
-            | "domInteractive"
-            | "domContentLoadedEventStart"
-            | "domContentLoadedEventEnd"
-            | "domComplete"
-            | "loadEventStart"
-            | "loadEventEnd"
-    )
-}
-
 // when a page's document reached each part of its loading, zero until it does
 #[derive(Default)]
 pub(super) struct LoadTimes {
@@ -1840,7 +1793,7 @@ pub(super) struct LoadTimes {
 }
 
 impl LoadTimes {
-    fn named(&self) -> impl Iterator<Item = (&'static str, f64)> + use<> {
+    pub(super) fn named(&self) -> impl Iterator<Item = (&'static str, f64)> + use<> {
         [
             ("domInteractive", self.interactive),
             ("domContentLoadedEventStart", self.content_start),
@@ -4365,138 +4318,6 @@ impl ScriptRuntime {
         self.drain_microtasks()
     }
 
-    pub(super) fn performance_entry(&self, entry: &PerformanceEntry) -> Value {
-        if entry.kind == "navigation" {
-            return self.navigation_timing();
-        }
-        plain_object([
-            ("name".to_string(), Value::String(entry.name.clone().into())),
-            ("entryType".to_string(), Value::String(entry.kind.into())),
-            ("startTime".to_string(), Value::Number(entry.start)),
-            ("duration".to_string(), Value::Number(entry.duration)),
-            ("detail".to_string(), entry.detail.clone()),
-        ])
-    }
-
-    pub(super) fn performance_entry_list(&self) -> Vec<PerformanceEntry> {
-        self.navigation_entry()
-            .into_iter()
-            .chain(self.performance_entries.iter().cloned())
-            .collect()
-    }
-
-    // a document has one navigation entry from its start, its times filled in as loading goes
-    pub(super) fn navigation_entry(&self) -> Option<PerformanceEntry> {
-        self.worker_sender.is_none().then(|| PerformanceEntry {
-            name: self.location.borrow().to_string(),
-            kind: "navigation",
-            start: 0.0,
-            duration: self.load_times.load_end,
-            detail: Value::Null,
-        })
-    }
-
-    // the network part is not measured, so it reads as the instant the page timing reports
-    fn navigation_timing(&self) -> Value {
-        let entry = self.navigation_timing_json();
-        if let Value::Object(object) = &entry {
-            object.borrow_mut().define(
-                "toJSON".to_string(),
-                Property::hidden(self.native_function(
-                    Native::Window(WindowMethod::NavigationTimingJson),
-                    "toJSON",
-                    0,
-                )),
-            );
-        }
-        self.host_object(entry, "PerformanceNavigationTiming")
-    }
-
-    fn navigation_timing_json(&self) -> Value {
-        let size = self.arrival.size as f64;
-        let numbers = [
-            ("startTime", 0.0),
-            ("duration", self.load_times.load_end),
-            ("unloadEventStart", 0.0),
-            ("unloadEventEnd", 0.0),
-            ("redirectStart", 0.0),
-            ("redirectEnd", 0.0),
-            ("workerStart", 0.0),
-            ("fetchStart", 0.0),
-            ("domainLookupStart", 0.0),
-            ("domainLookupEnd", 0.0),
-            ("connectStart", 0.0),
-            ("connectEnd", 0.0),
-            ("secureConnectionStart", 0.0),
-            ("requestStart", 0.0),
-            ("responseStart", 1.0),
-            ("responseEnd", 2.0),
-            ("redirectCount", self.arrival.redirects as f64),
-            // browsers count 300 bytes for the headers of any response
-            ("transferSize", size + 300.0),
-            ("encodedBodySize", size),
-            ("decodedBodySize", size),
-            ("responseStatus", f64::from(self.arrival.status)),
-        ]
-        .into_iter()
-        .chain(self.load_times.named())
-        .map(|(name, ms)| (name.to_string(), Value::Number(ms)));
-        let words = [
-            ("name", self.location.borrow().to_string()),
-            ("entryType", "navigation".to_string()),
-            ("initiatorType", "navigation".to_string()),
-            ("nextHopProtocol", String::new()),
-            ("type", self.arrival.kind.to_string()),
-        ]
-        .into_iter()
-        .map(|(name, word)| (name.to_string(), Value::String(word.into())));
-        plain_object(
-            words
-                .chain(numbers)
-                .chain([("serverTiming".to_string(), Self::new_array(Vec::new()))]),
-        )
-    }
-
-    fn record_performance_entry(&mut self, entry: PerformanceEntry) -> Value {
-        self.performance_entries.push(entry.clone());
-        self.notify_perf_observers(&entry);
-        self.performance_entry(&entry)
-    }
-
-    fn performance_entries(&self, filter: impl Fn(&PerformanceEntry) -> bool) -> Value {
-        Self::new_array(
-            self.performance_entry_list()
-                .iter()
-                .filter(|entry| filter(entry))
-                .map(|entry| self.performance_entry(entry))
-                .collect(),
-        )
-    }
-
-    // a mark's time by name, or a number given directly
-    fn performance_time(&mut self, value: Option<&Value>) -> Result<Option<f64>, ScriptError> {
-        match value.map(Value::resolve) {
-            None | Some(Value::Undefined) => Ok(None),
-            Some(Value::Number(time)) => Ok(Some(time)),
-            Some(other) => {
-                let name = self.coerce_string(other)?;
-                match self
-                    .performance_entries
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.kind == "mark" && entry.name == name)
-                {
-                    Some(entry) => Ok(Some(entry.start)),
-                    None if is_navigation_timing_mark(&name) => Ok(Some(0.0)),
-                    None => Err(self.throw_value(dom_exception(
-                        "SyntaxError",
-                        &format!("The mark '{name}' does not exist."),
-                    ))),
-                }
-            }
-        }
-    }
-
     pub(crate) fn set_arrival(&mut self, arrival: Arrival) {
         let kind = match arrival.kind {
             "reload" => 1.0,
@@ -4782,17 +4603,16 @@ impl ScriptRuntime {
                     _ => 0.0,
                 }))
             }
-            // no resource timings are recorded, so there is no buffer to empty or to size
             WindowMethod::PerformanceClearResourceTimings
-            | WindowMethod::PerformanceSetResourceTimingBufferSize => Value::Undefined,
-            WindowMethod::PerformanceMark
+            | WindowMethod::PerformanceSetResourceTimingBufferSize
+            | WindowMethod::PerformanceMark
             | WindowMethod::PerformanceMeasure
             | WindowMethod::PerformanceEntries
             | WindowMethod::PerformanceEntriesByName
             | WindowMethod::PerformanceEntriesByType
             | WindowMethod::PerformanceClearMarks
             | WindowMethod::PerformanceClearMeasures => {
-                self.call_performance_method(method, first, self.page_time.now(), &arguments)?
+                self.call_performance_method(method, &arguments)?
             }
             WindowMethod::RequestIdleCallback => {
                 if !is_callable(&first) {
@@ -4810,7 +4630,6 @@ impl ScriptRuntime {
             WindowMethod::IdleTimeRemaining => {
                 Value::Number((IDLE_PERIOD - self.page_time.gone()).max(0.0))
             }
-            WindowMethod::NavigationTimingJson => self.navigation_timing_json(),
         })
     }
 
@@ -4949,120 +4768,6 @@ impl ScriptRuntime {
                     None => Value::Undefined,
                 }
             }
-        })
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn call_performance_method(
-        &mut self,
-        method: WindowMethod,
-        first: Value,
-        now: f64,
-        arguments: &[Value],
-    ) -> Result<Value, ScriptError> {
-        Ok(match method {
-            WindowMethod::PerformanceMark => {
-                let name = self.coerce_string(first)?;
-                let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                let (mut start, mut detail) = (now, Value::Null);
-                if let Value::Object(_) = &options {
-                    let given = self.get_property(&options, "startTime")?;
-                    if let Some(time) = self.performance_time(Some(&given))? {
-                        if time < 0.0 {
-                            return Err(self.type_error("Failed to execute 'mark' on 'Performance': 'startTime' cannot be negative."));
-                        }
-                        start = time;
-                    }
-                    detail = match self.get_property(&options, "detail")? {
-                        Value::Undefined => Value::Null,
-                        value => clone_payload(&value, MAX_CLONE_BYTES)
-                            .and_then(CloneValue::into_value)?,
-                    };
-                }
-                self.record_performance_entry(PerformanceEntry {
-                    name,
-                    kind: "mark",
-                    start,
-                    duration: 0.0,
-                    detail,
-                })
-            }
-            WindowMethod::PerformanceMeasure => {
-                let name = self.coerce_string(first)?;
-                let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                // a measure takes a start mark and an end mark, or one options object
-                let (start, end, duration, detail) = if let Value::Object(_) = &options {
-                    let start = self.get_property(&options, "start")?;
-                    let end = self.get_property(&options, "end")?;
-                    let duration = match self.get_property(&options, "duration")? {
-                        Value::Undefined => None,
-                        value => Some(self.coerce_number(value)?),
-                    };
-                    let detail = self.get_property(&options, "detail")?;
-                    (
-                        self.performance_time(Some(&start))?,
-                        self.performance_time(Some(&end))?,
-                        duration,
-                        detail,
-                    )
-                } else {
-                    (
-                        self.performance_time(arguments.get(1))?,
-                        self.performance_time(arguments.get(2))?,
-                        None,
-                        Value::Undefined,
-                    )
-                };
-                let (start, end) = match (start, end, duration) {
-                    (Some(start), None, Some(duration)) => (start, start + duration),
-                    (None, Some(end), Some(duration)) => (end - duration, end),
-                    (start, end, _) => (start.unwrap_or(0.0), end.unwrap_or(now)),
-                };
-                let detail = match detail {
-                    Value::Undefined => Value::Null,
-                    value => {
-                        clone_payload(&value, MAX_CLONE_BYTES).and_then(CloneValue::into_value)?
-                    }
-                };
-                self.record_performance_entry(PerformanceEntry {
-                    name,
-                    kind: "measure",
-                    start,
-                    duration: end - start,
-                    detail,
-                })
-            }
-            WindowMethod::PerformanceEntries => self.performance_entries(|_| true),
-            WindowMethod::PerformanceEntriesByName => {
-                let name = self.coerce_string(first)?;
-                let kind = match arguments.get(1).map(Value::resolve) {
-                    Some(Value::Undefined) | None => None,
-                    Some(kind) => Some(self.coerce_string(kind)?),
-                };
-                self.performance_entries(|entry| {
-                    entry.name == name && kind.as_deref().is_none_or(|kind| entry.kind == kind)
-                })
-            }
-            WindowMethod::PerformanceEntriesByType => {
-                let kind = self.coerce_string(first)?;
-                self.performance_entries(|entry| entry.kind == kind)
-            }
-            WindowMethod::PerformanceClearMarks | WindowMethod::PerformanceClearMeasures => {
-                let kind = if method == WindowMethod::PerformanceClearMarks {
-                    "mark"
-                } else {
-                    "measure"
-                };
-                let name = match first.resolve() {
-                    Value::Undefined => None,
-                    other => Some(self.coerce_string(other)?),
-                };
-                self.performance_entries.retain(|entry| {
-                    entry.kind != kind || name.as_ref().is_some_and(|name| *name != entry.name)
-                });
-                Value::Undefined
-            }
-            _ => unreachable!(),
         })
     }
 

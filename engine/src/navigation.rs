@@ -10,8 +10,8 @@ use crate::paint::Canvas;
 use crate::script::cors::ElementLoad;
 use crate::script::{
     Arrival, EntryRecord, FrameNodes, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers,
-    LayoutInputs, ModuleSourceLoader, NavigationRequest, ScriptRuntime, StorageData, StorageHandle,
-    ViewportMetrics, runtime_error,
+    LayoutInputs, Load, LoadLog, ModuleSourceLoader, NavigationRequest, ScriptRuntime, StorageData,
+    StorageHandle, ViewportMetrics, runtime_error,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -1117,9 +1117,71 @@ pub trait ScriptDialogs {
 pub struct ResourceBundle {
     // shared, as the bundle is every asset of the app and is handed to whatever loads one
     resources: Arc<BTreeMap<String, Resource>>,
+    // what the page these assets are for has asked for
+    loads: LoadLog,
+}
+
+fn has_text(shown: &crate::layout::LayoutBox) -> bool {
+    shown.text.iter().any(|run| !run.text.trim().is_empty())
+        || shown.children.iter().any(|child| has_text(child))
+}
+
+fn load_status(error: &NavigationError) -> u16 {
+    match error {
+        NavigationError::ResourceNotFound(_) => 404,
+        NavigationError::HttpStatus { status, .. } => *status,
+        _ => 0,
+    }
 }
 
 impl ResourceBundle {
+    pub(crate) fn loads(&self) -> &LoadLog {
+        &self.loads
+    }
+
+    // the same assets for another page or worker, which has loads of its own
+    pub(crate) fn with_new_loads(mut self) -> Self {
+        self.loads = LoadLog::default();
+        self
+    }
+
+    // notes a load for the page's performance timeline; `page` is its origin on the open web,
+    // where an answer from elsewhere is only told of as far as it was shared
+    fn note_load(
+        &self,
+        mut load: Load,
+        page: Option<&str>,
+        url: &AppUrl,
+        shared: bool,
+        answer: Result<&Resource, u16>,
+    ) {
+        match answer {
+            Ok(resource) => {
+                load.status = 200;
+                load.mime_type.clone_from(&resource.mime_type);
+                load.size = resource.body.len();
+            }
+            Err(status) => load.status = status,
+        }
+        load.timed = page.is_none_or(|page| page == url.origin());
+        load.readable = load.timed || shared;
+        self.loads.note(load);
+    }
+
+    // a load script made in place, which is absent when nothing answers to the address
+    pub(crate) fn note_found<E>(
+        &self,
+        started: std::time::Instant,
+        page: Option<&str>,
+        url: &AppUrl,
+        initiator: &'static str,
+        found: Result<Option<&Resource>, E>,
+    ) {
+        let answer = found.map_or(Err(0), |found| found.ok_or(404));
+        let load = Load::begun(started, url.to_string(), initiator);
+        self.note_load(load, page, url, true, answer);
+    }
+
     pub fn from_directory(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
         if !fs::metadata(&root)?.is_dir() {
@@ -1468,8 +1530,15 @@ pub(crate) fn load_frame_page(
     request: &ResourceRequest,
 ) -> Result<FramePage, NavigationError> {
     let sent = crate::netlog::send();
+    let started = std::time::Instant::now();
     let mut served = DocumentResponse::default();
     let loaded = load_document(resources, provider, web_mode, request, &mut served);
+    let answer = loaded
+        .as_ref()
+        .map(|loaded| &loaded.resource)
+        .map_err(load_status);
+    let load = Load::begun(started, request.url().to_string(), "iframe");
+    resources.note_load(load, None, request.url(), true, answer);
     crate::netlog::record(sent, request, None, || {
         let mut reply = recorded(request.url(), &loaded)?;
         if loaded.is_ok() {
@@ -2662,8 +2731,20 @@ impl Browser {
     fn load_picture(&self, page: &Page, request: &ResourceRequest) -> Option<Resource> {
         let sent = crate::netlog::send();
         let provider = page.runtime.resource_provider();
+        let started = std::time::Instant::now();
         let loaded = find_subresource_in(&self.resources, provider.as_deref(), request);
         crate::netlog::record(sent, request, None, || recorded(request.url(), &loaded));
+        let origin = self
+            .current_url
+            .as_ref()
+            .and_then(|url| self.web_origin(url));
+        let answer = loaded
+            .as_ref()
+            .map(|loaded| &loaded.resource)
+            .map_err(load_status);
+        let load = Load::begun(started, request.url().to_string(), "img");
+        self.resources
+            .note_load(load, origin.as_deref(), request.url(), false, answer);
         loaded.ok().map(|loaded| loaded.resource)
     }
 
@@ -2671,6 +2752,7 @@ impl Browser {
         let resources = self.resources.clone();
         let provider = runtime.resource_provider();
         let web_mode = self.web_mode;
+        let page = runtime.cors_page();
         Rc::new(move |url: &str| {
             let parsed = if web_mode {
                 AppUrl::parse_web(url).ok()?
@@ -2679,8 +2761,15 @@ impl Browser {
             };
             let sent = crate::netlog::send();
             let request = ResourceRequest::get(parsed.clone());
+            let started = std::time::Instant::now();
             let loaded = find_subresource_in(&resources, provider.as_deref(), &request);
             crate::netlog::record(sent, &request, None, || recorded(&parsed, &loaded));
+            let answer = loaded
+                .as_ref()
+                .map(|loaded| &loaded.resource)
+                .map_err(load_status);
+            let load = Load::begun(started, parsed.to_string(), "css");
+            resources.note_load(load, page.as_deref(), &parsed, true, answer);
             loaded.ok().map(|loaded| loaded.resource.body)
         })
     }
@@ -2845,6 +2934,7 @@ impl Browser {
                 (scripts, blocking),
             )
         };
+        self.resources = std::mem::take(&mut self.resources).with_new_loads();
         let mut runtime = self.alloc_page_runtime(document.clone(), url.clone());
         let inspecting = crate::devtools_serving() || self.inspection.attached();
         self.configure_page_runtime(&mut runtime, true, true, inspecting);
@@ -5631,6 +5721,17 @@ impl Browser {
                 layers
             })
             .unwrap_or_default();
+        if let Some(page) = &self.page
+            && page.runtime.awaits_content()
+        {
+            let content =
+                !canvases.is_empty() || !layout.images.is_empty() || has_text(&layout.root);
+            if content
+                || layout.canvas_base.alpha != 0 && layout.canvas_base != crate::css::Color::WHITE
+            {
+                page.runtime.note_paint(content);
+            }
+        }
         let _fonts = crate::font::use_fonts(self.fonts.clone(), device_pixel_ratio);
         let generation = self
             .layout_cache
@@ -6577,8 +6678,32 @@ pub(crate) fn load_for_element(
     asks: &ElementLoad,
     kind: Option<&'static str>,
 ) -> Result<(AppUrl, Resource), NavigationError> {
+    let started = std::time::Instant::now();
+    let loaded = fetch_for_element(resources, provider, page, url, asks, kind);
+    let initiator = if kind.is_some() { "script" } else { "link" };
+    let mut load = Load::begun(started, url.to_string(), initiator);
+    load.blocking = asks.blocking();
+    let answer = loaded
+        .as_ref()
+        .map(|(_, resource)| resource)
+        .map_err(load_status);
+    resources.note_load(load, page, url, asks.request().is_some(), answer);
+    let (url, resource) = loaded?;
+    asks.admit(&url, resource.body())
+        .map_err(NavigationError::Refused)?;
+    Ok((url, resource))
+}
+
+fn fetch_for_element(
+    resources: &ResourceBundle,
+    provider: Option<&dyn ResourceProvider>,
+    page: Option<&str>,
+    url: &AppUrl,
+    asks: &ElementLoad,
+    kind: Option<&'static str>,
+) -> Result<(AppUrl, Resource), NavigationError> {
     let request = ResourceRequest::get(url.clone()).referred_by(asks.referral().clone());
-    let (url, resource) = match page.zip(asks.request()) {
+    match page.zip(asks.request()) {
         Some((page, (mode, credentials))) => {
             if mode == "same-origin" && url.origin() != page {
                 return Err(NavigationError::Refused(format!(
@@ -6596,19 +6721,15 @@ pub(crate) fn load_for_element(
                 credentials,
             )
             .map_err(|error| NavigationError::Refused(error.message))?
-            .ok_or_else(|| NavigationError::ResourceNotFound(url.path().to_string()))?
+            .ok_or_else(|| NavigationError::ResourceNotFound(url.path().to_string()))
         }
         None => {
             let sent = crate::netlog::send();
             let loaded = find_subresource_in(resources, provider, &request);
             crate::netlog::record(sent, &request, kind, || recorded(url, &loaded));
-            let LoadedResource { url, resource } = loaded?;
-            (url, resource)
+            loaded.map(|loaded| (loaded.url, loaded.resource))
         }
-    };
-    asks.admit(&url, resource.body())
-        .map_err(NavigationError::Refused)?;
-    Ok((url, resource))
+    }
 }
 
 pub(crate) struct ModuleLoader<'a> {
@@ -18784,6 +18905,72 @@ b</code></pre>
             .expect("the page loads");
         browser.evaluate_script(source).expect("the script runs");
         logs(&browser)
+    }
+
+    #[test]
+    fn the_performance_timeline_lists_loads_and_paints() {
+        let mut resources = bundle(
+            r#"<head><link rel=stylesheet href="/a.css"><script src="/a.js"></script></head>
+            <p>text</p><script src="/late.js"></script>"#,
+        );
+        for (path, mime_type, body) in [
+            ("/a.css", "text/css", "p { color: red }"),
+            ("/a.js", "text/javascript", "window.a = 1"),
+            ("/late.js", "text/javascript", "window.b = 1"),
+        ] {
+            resources
+                .insert(path, mime_type, body.as_bytes().to_vec())
+                .expect("the asset is added");
+        }
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("the page loads");
+        browser
+            .evaluate_script(
+                "new PerformanceObserver((list, observer, more) => console.log(
+                    'heard', list.getEntries().map(entry => entry.name).join(), more.droppedEntriesCount
+                )).observe({ type: 'paint', buffered: true });
+                fetch('/none.txt');",
+            )
+            .expect("the script runs");
+        browser
+            .paint(Size {
+                width: 200.0,
+                height: 100.0,
+            })
+            .expect("the page paints");
+        browser.advance_time(20).expect("time passes");
+        browser.advance_time(20).expect("time passes");
+        browser
+            .evaluate_script(
+                "for (const entry of performance.getEntriesByType('resource')) console.log(
+                    new URL(entry.name).pathname, entry.initiatorType, entry.renderBlockingStatus,
+                    entry.responseStatus, entry.decodedBodySize, entry.contentType,
+                    entry instanceof PerformanceResourceTiming,
+                    entry.startTime > 0 && entry.startTime + entry.duration === entry.responseEnd
+                );
+                performance.clearResourceTimings();
+                console.log(performance.getEntriesByType('resource').length,
+                    performance.getEntriesByType('paint').length);",
+            )
+            .expect("the script runs");
+        assert_eq!(
+            logs(&browser),
+            [
+                "heard first-paint,first-contentful-paint 0",
+                "/a.css link blocking 200 16 text/css true true",
+                "/a.js script blocking 200 12 text/javascript true true",
+                "/late.js script non-blocking 200 12 text/javascript true true",
+                "/none.txt fetch non-blocking 404 0  true true",
+                "0 2",
+            ]
+        );
+        browser.reload().expect("the page reloads");
+        browser
+            .evaluate_script("console.log(performance.getEntriesByType('resource').length)")
+            .expect("the script runs");
+        assert_eq!(logs(&browser).last().map(String::as_str), Some("3"));
     }
 
     // a site whose pages are html, with a policy header for some of them

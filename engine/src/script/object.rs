@@ -337,7 +337,8 @@ pub(super) enum ObjectClass {
     Temporal(Rc<super::temporal::Temporal>),
     PerfObserver(Rc<super::perf_observers::PerfObserver>),
     // the entries a PerformanceObserver callback is handed
-    PerfEntries(Rc<Vec<super::geometry::PerformanceEntry>>),
+    PerfEntries(Rc<Vec<super::perf_entries::PerformanceEntry>>),
+    PerfEntry(Rc<super::perf_entries::EntryData>),
     Boolean(bool),
     Number(f64),
     String(super::JsStr),
