@@ -211,7 +211,7 @@ const WINDOW_INTERFACES: &str = "\
     AudioDestinationNode AudioListener AudioNode AudioParam AudioParamMap \
     AudioScheduledSourceNode AudioWorklet AudioWorkletNode BaseAudioContext \
     BeforeUnloadEvent BiquadFilterNode \
-    BlobEvent CDATASection CSS CSSCharsetRule CSSConditionRule CSSContainerRule \
+    BlobEvent CDATASection CookieChangeEvent CookieStore CSS CSSCharsetRule CSSConditionRule CSSContainerRule \
     CSSFontFaceRule CSSGroupingRule CSSImageValue CSSImportRule CSSKeyframeRule \
     CSSKeyframesRule CSSNestedDeclarations CSSRuleList MediaList \
     CSSLayerBlockRule CSSLayerStatementRule CSSMatrixComponent CSSMediaRule CSSNamespaceRule \
@@ -252,6 +252,7 @@ pub(super) fn is_window_member(name: &str) -> bool {
             | "history"
             | "navigation"
             | "visualViewport"
+            | "cookieStore"
             | "customElements"
             | "getComputedStyle"
             | "matchMedia"

@@ -2,6 +2,7 @@
 // navigator.permissions, navigator.storage, navigator.locks, navigator.userActivation,
 // navigator.sendBeacon, and the scheduler with postTask and yield
 
+use super::cookies::CookieMember;
 use super::custom::RegistryMethod;
 use super::gamepad::GamepadMember;
 use super::object::{
@@ -50,6 +51,7 @@ pub(super) enum NavFunction {
     Resume(PromiseHandle),
     WakeLock(WakeLockMember),
     Gamepad(GamepadMember),
+    Cookies(CookieMember),
     // the signal a posted task or lock request was given aborted
     Aborted(Rc<PostedTask>),
 }
@@ -112,6 +114,7 @@ pub(super) struct NavigatorInterfaces {
     pub(super) user_activation: ObjectHandle,
     permission_status: ObjectHandle,
     pub(super) media_devices: ObjectHandle,
+    pub(super) cookie_store: ObjectHandle,
     pub(super) service_workers: ObjectHandle,
     pub(super) wake_lock: ObjectHandle,
     pub(super) wake_lock_sentinel: ObjectHandle,
@@ -224,6 +227,15 @@ pub(super) fn create(
         NavFunction::SupportedConstraints,
         0,
     );
+    let cookie_store = plain(event_target, "CookieStore");
+    for (name, member, length) in [
+        ("delete", CookieMember::Delete, 1),
+        ("get", CookieMember::Get, 0),
+        ("getAll", CookieMember::GetAll, 0),
+        ("set", CookieMember::Set, 1),
+    ] {
+        method(&cookie_store, name, NavFunction::Cookies(member), length);
+    }
     let service_workers = plain(event_target, "ServiceWorkerContainer");
     method(&service_workers, "register", NavFunction::RegisterWorker, 1);
     method(
@@ -330,6 +342,7 @@ pub(super) fn create(
         (&wake_lock, "WakeLock"),
         (&wake_lock_sentinel, "WakeLockSentinel"),
         (&media_devices, "MediaDevices"),
+        (&cookie_store, "CookieStore"),
         (&service_workers, "ServiceWorkerContainer"),
         (&permission_status, "PermissionStatus"),
         (&plugins, "PluginArray"),
@@ -365,6 +378,7 @@ pub(super) fn create(
         user_activation,
         permission_status,
         media_devices,
+        cookie_store,
         service_workers,
         wake_lock: super::wake_lock::instance(&wake_lock),
         wake_lock_sentinel,
@@ -923,6 +937,7 @@ impl ScriptRuntime {
                 Ok(Value::Promise(promise))
             }
             NavFunction::WakeLock(member) => self.call_wake_lock(member, &this, &first),
+            NavFunction::Cookies(member) => self.call_cookie_store(member, &this, &arguments),
             NavFunction::Gamepad(member) => self.call_gamepad(member, &this, &arguments),
             NavFunction::Resume(promise) => {
                 self.settle_promise(&promise, PromiseOutcome::Fulfilled(Value::Undefined));

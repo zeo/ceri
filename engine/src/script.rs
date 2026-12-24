@@ -22,6 +22,7 @@ mod close_watchers;
 mod collections;
 mod compiler;
 mod console;
+mod cookies;
 pub(crate) use ast::ImportKind;
 pub(crate) mod cors;
 mod cssom;
@@ -1879,8 +1880,10 @@ pub struct ScriptRuntime {
     smooth_scrolls: HashMap<NodeId, SmoothScroll>,
     // scrolled by script to where it was going, told of it after the frame's scroll events
     scroll_ended: Vec<NodeId>,
-    // document.cookie's name, value and expiry time, kept for the page's lifetime
-    cookies: Vec<(String, String, Option<f64>)>,
+    cookies: Rc<RefCell<cookies::CookieJar>>,
+    // changes the page's cookieStore has yet to tell of
+    cookie_changes: VecDeque<cookies::CookieChange>,
+    cookie_store: Option<ObjectHandle>,
     viewport: ViewportMetrics,
     canvas_contexts: HashMap<NodeId, CanvasContextHandle>,
     canvas_links: offscreen::CanvasLinks,
@@ -2307,6 +2310,7 @@ pub fn seed_local_storage(
 pub(crate) struct StorageData {
     values: BTreeMap<String, String>,
     caches: Arc<caches::CacheStore>,
+    cookies: Rc<RefCell<cookies::CookieJar>>,
     databases: indexeddb::Databases,
     files: Arc<filesystem::OriginFiles>,
     persistence_path: Option<PathBuf>,
@@ -2332,6 +2336,7 @@ impl StorageData {
         Self {
             values: BTreeMap::new(),
             caches: Arc::default(),
+            cookies: Rc::default(),
             databases: indexeddb::Databases::default(),
             files: Arc::new(filesystem::OriginFiles::temporary()),
             persistence_path: None,
@@ -2368,6 +2373,7 @@ impl StorageData {
         let caches = caches::CacheStore::under(&directory)?;
         caches.adopt(&storage.caches)?;
         storage.caches = caches;
+        storage.cookies = Rc::new(RefCell::new(cookies::CookieJar::under(&directory)));
         storage.files = Arc::new(filesystem::OriginFiles::under(&directory));
         storage.persistence_path = Some(path);
         Ok(storage)
@@ -2381,6 +2387,7 @@ impl StorageData {
             self.databases.persist(directory)?;
         }
         self.caches.persist()?;
+        self.cookies.borrow_mut().persist()?;
         let bytes = encode_storage(self)?;
         if *self.persisted.borrow() == bytes {
             return Ok(());
@@ -3175,6 +3182,9 @@ impl ScriptRuntime {
             file_picker: None,
             files: filesystem::FileAccess::new(local_storage.borrow().files.clone()),
             caches: local_storage.borrow().caches.clone(),
+            cookies: local_storage.borrow().cookies.clone(),
+            cookie_changes: VecDeque::new(),
+            cookie_store: None,
             clipboard_provider: None,
             drag: None,
             script_dialogs: None,
@@ -3205,7 +3215,6 @@ impl ScriptRuntime {
             scrolled: Vec::new(),
             smooth_scrolls: HashMap::default(),
             scroll_ended: Vec::new(),
-            cookies: Vec::new(),
             canvas_contexts: HashMap::default(),
             canvas_links: offscreen::CanvasLinks::default(),
             bitmap_renderers: HashMap::default(),
@@ -3363,6 +3372,8 @@ impl ScriptRuntime {
         self.clipboard = Some(self.new_event_target(prototype));
         let prototype = self.intrinsics.navigator_apis.media_devices.clone();
         self.media_devices = Some(self.new_event_target(prototype));
+        let prototype = self.intrinsics.navigator_apis.cookie_store.clone();
+        self.cookie_store = Some(self.new_event_target(prototype));
         let prototype = self.intrinsics.navigator_apis.service_workers.clone();
         let service_workers = self.new_event_target(prototype);
         service_workers.borrow_mut().define(
@@ -6590,6 +6601,7 @@ impl ScriptRuntime {
                 .clone()
                 .map_or(Value::Null, Value::Object)),
             "customElements" => Ok(self.custom_registry.clone()),
+            "cookieStore" => Ok(self.cookie_store.clone().map_or(Value::Null, Value::Object)),
             "getComputedStyle" => Ok(self.native_function(
                 Native::Window(geometry::WindowMethod::GetComputedStyle),
                 "getComputedStyle",
@@ -8078,7 +8090,6 @@ impl ScriptRuntime {
         // members of a browser's window this one lacks, which in a browser win over an id
         const UNNAMED: &[&str] = &[
             "chrome",
-            "cookieStore",
             "crashReport",
             "credentialless",
             "documentPictureInPicture",
@@ -8269,47 +8280,6 @@ impl ScriptRuntime {
                 -1
             },
         )
-    }
-
-    // one document.cookie assignment: a name=value pair whose max-age or expires may
-    // remove it at once or later
-    fn set_cookie(&mut self, text: &str) {
-        let mut parts = text.split(';');
-        let pair = parts.next().unwrap_or_default().trim();
-        let (name, value) = pair
-            .split_once('=')
-            .map_or(("", pair), |(name, value)| (name.trim(), value.trim()));
-        let now = self.now_milliseconds();
-        let (mut max_age, mut expires) = (None, None);
-        for attribute in parts {
-            let (key, argument) = attribute.split_once('=').unwrap_or((attribute, ""));
-            match key.trim().to_ascii_lowercase().as_str() {
-                "max-age" => {
-                    if let Ok(seconds) = argument.trim().parse::<f64>() {
-                        max_age = Some(now + seconds * 1000.0);
-                    }
-                }
-                "expires" => {
-                    let time = self.parse_date(argument.trim());
-                    if time.is_finite() {
-                        expires = Some(time);
-                    }
-                }
-                _ => {}
-            }
-        }
-        // max-age wins over expires wherever each one comes
-        let expires = max_age.or(expires);
-        let cookie = (name.to_string(), value.to_string(), expires);
-        let existing = self.cookies.iter().position(|cookie| cookie.0 == name);
-        match (existing, expires.is_some_and(|expires| expires <= now)) {
-            (Some(index), true) => {
-                self.cookies.remove(index);
-            }
-            (Some(index), false) => self.cookies[index] = cookie,
-            (None, true) => {}
-            (None, false) => self.cookies.push(cookie),
-        }
     }
 
     fn is_text_control(&self, node: NodeId) -> bool {
@@ -19054,6 +19024,8 @@ impl ScriptRuntime {
             smooth_scrolls: _,
             scroll_ended: _,
             cookies: _,
+            cookie_changes: _,
+            cookie_store: _,
             viewport: _,
             canvas_contexts: _,
             canvas_links: _,
@@ -19281,6 +19253,9 @@ impl ScriptRuntime {
             tracer.mark_object(obj.clone());
         }
         if let Some(obj) = &self.media_devices {
+            tracer.mark_object(obj.clone());
+        }
+        if let Some(obj) = &self.cookie_store {
             tracer.mark_object(obj.clone());
         }
         if let Some(obj) = &self.service_workers {

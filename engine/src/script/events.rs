@@ -325,6 +325,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         members: &[("navigationType", Any), ("from", Any)],
     },
     EventInterface {
+        name: "CookieChangeEvent",
+        parent: "Event",
+        members: &[("changed", Any), ("deleted", Any)],
+    },
+    EventInterface {
         name: "GamepadEvent",
         parent: "Event",
         members: &[("gamepad", Any)],
@@ -2392,11 +2397,13 @@ impl ScriptRuntime {
                     event.field(field).is_some_and(|value| value.truthy()),
                 ))
             }
-            ("ports", EventAccess::Get) => Ok(event.field(name).unwrap_or_else(|| {
-                let ports = Self::frozen_array(Vec::new());
-                event.set_field(name, ports.clone());
-                ports
-            })),
+            ("ports" | "changed" | "deleted", EventAccess::Get) => {
+                Ok(event.field(name).unwrap_or_else(|| {
+                    let none = Self::frozen_array(Vec::new());
+                    event.set_field(name, none.clone());
+                    none
+                }))
+            }
             (_, EventAccess::Get) => Ok(match field {
                 Core | CoreWritable => {
                     let meta = event.meta.borrow();
@@ -2502,6 +2509,9 @@ impl ScriptRuntime {
                             ));
                         }
                         Self::frozen_array(ports)
+                    }
+                    _ if matches!(name, "changed" | "deleted") => {
+                        Self::frozen_array(self.iterate_to_vec(value)?)
                     }
                     _ if name == "gamepad" => {
                         if !matches!(value, Value::Null) && !gamepad::is_gamepad(&value) {

@@ -805,6 +805,7 @@ pub(super) const WINDOW_MEMBERS: &[&str] = &[
     "scrollY",
     "pageYOffset",
     "visualViewport",
+    "cookieStore",
     "screenX",
     "screenY",
     "outerWidth",

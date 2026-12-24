@@ -4292,28 +4292,10 @@ impl ScriptRuntime {
                     _ => Value::String("".into()),
                 }
             }
-            ("cookie", Access::Get) => {
-                let now = self.now_milliseconds();
-                self.cookies
-                    .retain(|cookie| cookie.2.is_none_or(|expires| expires > now));
-                Value::String(
-                    self.cookies
-                        .iter()
-                        .map(|(name, value, _)| {
-                            if name.is_empty() {
-                                value.clone()
-                            } else {
-                                format!("{name}={value}")
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                        .into(),
-                )
-            }
+            ("cookie", Access::Get) => Value::String(self.document_cookie().into()),
             ("cookie", Access::Set) => {
                 let text = self.coerce_string(first.clone())?;
-                self.set_cookie(&text);
+                self.set_document_cookie(&text);
                 Value::Undefined
             }
             (

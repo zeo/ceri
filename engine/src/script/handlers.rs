@@ -15,6 +15,7 @@ const HANDLERS: &[(&str, &[&str])] = &[
     ("BaseAudioContext", &["onstatechange"]),
     ("BroadcastChannel", &["onmessage", "onmessageerror"]),
     ("CloseWatcher", &["oncancel", "onclose"]),
+    ("CookieStore", &["onchange"]),
     ("EventSource", &["onopen", "onmessage", "onerror"]),
     (
         "FileReader",
