@@ -5894,8 +5894,8 @@ mod table_border_collapse_and_columns {
                 <td style="border-left: 8px solid #0000ff"></td>
             </tr></table>
             <table id="t_rtl"><tr>
-                <td style="border-right: 8px solid #0000ff"></td>
                 <td style="border-left: 8px solid #ff0000"></td>
+                <td style="border-right: 8px solid #0000ff"></td>
             </tr></table>
             <table id="t_ver">
                 <tr><td style="border-bottom: 8px solid #ff0000"></td></tr>
@@ -17914,14 +17914,14 @@ mod css_scroll_snap_and_overscroll {
             },
         );
         let s_r = doc.find_element_by_id("s").expect("#s");
-        // card edge in rtl snaps right-to-right (start -> right): card 2 occupies [80..160], aligning right edge 160 to 100 at x=60
+        // the cards run leftward from the right edge, so card 2 starts one card along at x=-80
         let settled = laid_r
-            .settle_scroll_delta(50.0, 40.0, 75.0, 0.0)
+            .settle_scroll_delta(50.0, 40.0, -75.0, 0.0)
             .expect("settled");
         assert_eq!(settled.0, s_r);
         assert!(
-            (settled.1.0 - 60.0).abs() < 1.0,
-            "expected rtl inline snap x=60, got {:?}",
+            (settled.1.0 + 80.0).abs() < 1.0,
+            "expected rtl inline snap x=-80, got {:?}",
             settled.1
         );
     }

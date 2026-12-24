@@ -7,10 +7,10 @@ use crate::css::{
 use crate::image::Image;
 use crate::layout::{
     BoxBorder, ControlPaint, CornerRadii, ImageLayer, LayoutBox, LayoutDocument, PaintDiff,
-    ProseSpan, Rect, ResolvedEdges, SQUARE_CORNERS, Scrollbar, StackingContextEntry, TextRun,
-    ThumbPlacement, collect_3d_planes, for_each_paint_order, overflow_clip_rect, part_box,
+    ProseSpan, Rect, ResolvedEdges, SQUARE_CORNERS, ScrollSpan, Scrollbar, StackingContextEntry,
+    TextRun, ThumbPlacement, collect_3d_planes, for_each_paint_order, overflow_clip_rect, part_box,
     scrollbar_metrics, stacking_context_entries, thumb_placement, top_layer_order, translate_rect,
-    user_scroll_range, visual_offset_for, visual_rect_for,
+    user_scroll_span, visual_offset_for, visual_rect_for,
 };
 use crate::png::encode_png;
 use std::cell::RefCell;
@@ -8645,8 +8645,8 @@ fn changed_area(
                 && old.filters.own().is_empty()
                 && offsets.0 == offsets.1
                 && overflow_clip_rect(old) == overflow_clip_rect(new)
-                && (user_scroll_range(old) != (0.0, 0.0))
-                    == (user_scroll_range(new) != (0.0, 0.0)) =>
+                && (user_scroll_span(old) != ScrollSpan::default())
+                    == (user_scroll_span(new) != ScrollSpan::default()) =>
         {
             let inner = (
                 visual_offset_for(old, offsets.0),
@@ -11587,11 +11587,10 @@ fn paint_context_contents(
 // from a device scale of 1.5 chromium composites any scroller that can scroll, opaque
 // background or not, and text in a layer that is not opaque loses subpixel blending
 fn scrolls_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
-    let (x, y) = user_scroll_range(layout_box);
     canvas.scale >= 1.5
         && !layout_box.is_document()
         && layout_box.background.alpha < 255
-        && (x > 0.0 || y > 0.0)
+        && user_scroll_span(layout_box) != ScrollSpan::default()
 }
 
 // chromium gives a box in the top layer a layer of its own, and a fixed box too, and text in a
@@ -12971,7 +12970,11 @@ fn attached_origin(
                 Shape::from_rect(layout_box.rect, layout_box.radii).inset(layout_box.border.widths),
             );
             Some(Shape::square(Rect {
-                x: padding.x - layout_box.scroll_offset.0,
+                x: if layout_box.from_right {
+                    padding.right() - padding.width.max(layout_box.scroll_content.width)
+                } else {
+                    padding.x
+                } - layout_box.scroll_offset.0,
                 y: padding.y - layout_box.scroll_offset.1,
                 width: padding.width.max(layout_box.scroll_content.width),
                 height: padding.height.max(layout_box.scroll_content.height),
@@ -14026,8 +14029,8 @@ fn paint_bars(
     }
     .map(|corner| translate_rect(corner, offset));
     // a bar with nothing to scroll, as overflow: scroll shows, has no thumb
-    let range = user_scroll_range(layout_box);
-    let movable = |vertical: bool| if vertical { range.1 } else { range.0 } > 0.0;
+    let span = user_scroll_span(layout_box);
+    let movable = |vertical: bool| if vertical { span.y } else { span.x } != (0.0, 0.0);
     let placed = |vertical: bool| {
         thumb_placement(layout_box, &metrics, vertical).map(|placement| ThumbPlacement {
             region: translate_rect(placement.region, offset),
@@ -18295,6 +18298,7 @@ mod tests {
                 svg: None,
                 scrollbar: Default::default(),
                 stable_gutter: false,
+                from_right: false,
                 flow_meta: crate::layout::BoxFlowMeta::None,
                 margin: Default::default(),
                 child_shift: (0.0, 0.0),
@@ -19263,6 +19267,7 @@ mod tests {
                 svg: None,
                 scrollbar: Default::default(),
                 stable_gutter: false,
+                from_right: false,
                 flow_meta: crate::layout::BoxFlowMeta::None,
                 margin: Default::default(),
                 child_shift: (0.0, 0.0),
@@ -19470,6 +19475,7 @@ mod tests {
                 svg: None,
                 scrollbar: Default::default(),
                 stable_gutter: false,
+                from_right: false,
                 flow_meta: crate::layout::BoxFlowMeta::None,
                 margin: Default::default(),
                 child_shift: (0.0, 0.0),

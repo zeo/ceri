@@ -132,6 +132,21 @@ impl Display {
         }
     }
 
+    // boxes that only stand inside a table
+    pub(crate) fn is_table_part(self) -> bool {
+        matches!(
+            self,
+            Self::TableRowGroup
+                | Self::TableHeaderGroup
+                | Self::TableFooterGroup
+                | Self::TableRow
+                | Self::TableCell
+                | Self::TableCaption
+                | Self::TableColumn
+                | Self::TableColumnGroup
+        )
+    }
+
     // boxes that sit on a line like a word, rather than stacking as blocks
     pub(crate) fn is_inline_level(self) -> bool {
         matches!(
@@ -4475,6 +4490,14 @@ impl TextAlign {
         }
     }
 
+    // true when the value places block children as well, whichever way the lines run
+    pub(crate) fn moves_blocks(self) -> bool {
+        matches!(
+            self,
+            Self::WebkitLeft | Self::WebkitCenter | Self::WebkitRight
+        )
+    }
+
     // the share of the leftover width a block child with set margins moves by
     pub(crate) fn block_share(self) -> f32 {
         match self {
@@ -7785,6 +7808,11 @@ pub(crate) struct Style {
 }
 
 impl Style {
+    // whether lines start at the right, and with them what a box holds
+    pub(crate) const fn runs_from_right(&self) -> bool {
+        self.rtl && self.writing_mode.is_horizontal()
+    }
+
     #[inline]
     pub(crate) fn clear_cached_text(&mut self) {
         self.cached_text = CachedTextId(None);
@@ -12757,6 +12785,20 @@ impl Stylesheet {
             });
             return Rc::new(picture_style(&inherited, image, state));
         }
+        let anonymous = match context.pseudo {
+            Some(PseudoElement::AnonymousTable(_)) => Some(Display::Table),
+            Some(PseudoElement::AnonymousInlineTable(_)) => Some(Display::InlineTable),
+            Some(PseudoElement::AnonymousCell(_)) => Some(Display::TableCell),
+            _ => None,
+        };
+        if let Some(display) = anonymous {
+            let mut style = *self.style_for_rc(StyleContext {
+                pseudo: Some(PseudoElement::Unstyled),
+                ..context
+            });
+            style.display = display;
+            return Rc::new(style);
+        }
         if let Some(part @ (PseudoElement::AltText | PseudoElement::BrokenIcon)) = context.pseudo {
             let (document, node) = (context.document, context.node);
             let image = self.style_for_rc(StyleContext {
@@ -17720,6 +17762,11 @@ pub(crate) enum PseudoElement {
     // what an image without a picture shows, which no selector names either
     AltText,
     BrokenIcon,
+    // the table around table parts that have none, and the cell around content a table or a row
+    // holds without one; both start at the node they name and no selector names them
+    AnonymousTable(NodeId),
+    AnonymousInlineTable(NodeId),
+    AnonymousCell(Option<NodeId>),
     // the parts of an input type=range, which draw only under appearance: none
     SliderTrack,
     SliderThumb,
@@ -17786,6 +17833,10 @@ impl PseudoElement {
             Self::FirstLetter => 23,
             Self::AltText => 24,
             Self::BrokenIcon => 25,
+            // these look the same wherever they start
+            Self::AnonymousTable(_) => 26,
+            Self::AnonymousCell(_) => 27,
+            Self::AnonymousInlineTable(_) => 28,
             Self::Picture(image) => (19 << 27) | image.0,
             Self::Highlight(name) => (20 << 27) | name.0.get(),
         }
@@ -17821,6 +17872,8 @@ impl PseudoElement {
             Self::Picture(_) => "::picture",
             Self::AltText => "::alt-text",
             Self::BrokenIcon => "::broken-icon",
+            Self::AnonymousTable(_) | Self::AnonymousInlineTable(_) => "::table",
+            Self::AnonymousCell(_) => "::table-cell",
             Self::SliderTrack => "::-webkit-slider-runnable-track",
             Self::SliderThumb => "::-webkit-slider-thumb",
             Self::Scrollbar | Self::HorizontalScrollbar => "::-webkit-scrollbar",

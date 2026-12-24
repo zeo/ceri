@@ -2925,7 +2925,7 @@ fn list_elements(document: &Document) -> [Vec<NodeId>; 6] {
 }
 
 // how far a scroller goes, and how far it is
-type ScrollRange = ((f32, f32), (f32, f32));
+type ScrollRange = (crate::layout::ScrollSpan, (f32, f32));
 
 fn settled_scroll(asked: (f32, f32), range: Option<Option<ScrollRange>>) -> (f32, f32) {
     range.map_or(asked, |range| {
@@ -5612,11 +5612,8 @@ impl ScriptRuntime {
 
     pub(crate) fn set_scroll_offset(&mut self, node: NodeId, offset: (f32, f32)) -> bool {
         let offset = (
-            if offset.0.is_finite() {
-                offset.0.max(0.0)
-            } else {
-                0.0
-            },
+            // negative in what scrolls from the right
+            if offset.0.is_finite() { offset.0 } else { 0.0 },
             if offset.1.is_finite() {
                 offset.1.max(0.0)
             } else {
@@ -5701,13 +5698,12 @@ impl ScriptRuntime {
         let offset = match self.scroll_range(node) {
             None => offset,
             Some(None) => return,
-            Some(Some((max, _))) => {
+            Some(Some((span, _))) => {
                 let scale = self.viewport.device_pixel_ratio;
-                let settle = |to: f32, max: f32| {
-                    let to = if to.is_nan() { 0.0 } else { to.clamp(0.0, max) };
-                    ((to * scale).round() / scale).min(max)
-                };
-                (settle(offset.0, max.0), settle(offset.1, max.1))
+                let whole = |to: f32| (to * scale).round() / scale;
+                let number = |to: f32| if to.is_nan() { 0.0 } else { to };
+                let asked = span.clamp((number(offset.0), number(offset.1)));
+                span.clamp((whole(asked.0), whole(asked.1)))
             }
         };
         if offset != self.scroll_offset(node)

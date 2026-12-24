@@ -3267,7 +3267,7 @@ impl Browser {
             return;
         }
         let mut target = (
-            if x.is_finite() { x.max(0.0) } else { 0.0 },
+            if x.is_finite() { x } else { 0.0 },
             if y.is_finite() { y.max(0.0) } else { 0.0 },
         );
         if self.viewport.width > 0.0 && self.viewport.height > 0.0 {
@@ -3276,9 +3276,7 @@ impl Browser {
                 height: self.viewport.height,
             };
             if let Ok(layout) = self.layout(viewport) {
-                let (max_x, max_y) = crate::layout::scroll_limits(&layout.root);
-                target.0 = target.0.clamp(0.0, max_x);
-                target.1 = target.1.clamp(0.0, max_y);
+                target = crate::layout::scroll_span(&layout.root).clamp(target);
             }
         }
         if let Some(page) = self.page.as_mut()
@@ -3682,10 +3680,9 @@ impl Browser {
         };
         let delta_x = if delta_x.is_finite() { delta_x } else { 0.0 };
         let delta_y = if delta_y.is_finite() { delta_y } else { 0.0 };
-        let offset = (
-            (target.offset.0 + delta_x).clamp(0.0, target.max_x),
-            (target.offset.1 + delta_y).clamp(0.0, target.max_y),
-        );
+        let offset = target
+            .span
+            .clamp((target.offset.0 + delta_x, target.offset.1 + delta_y));
         if offset == target.offset {
             return Ok(false);
         }
@@ -4034,8 +4031,9 @@ impl Browser {
                 drag.track.x
             }
             - drag.grab;
-        let offset_along = if travel > 0.0 && drag.max_offset > 0.0 {
-            (pointer_along / travel).clamp(0.0, 1.0) * drag.max_offset
+        let (min, max) = drag.range;
+        let offset_along = if travel > 0.0 && max > min {
+            min + (pointer_along / travel).clamp(0.0, 1.0) * (max - min)
         } else if drag.vertical {
             drag.offset.1
         } else {
@@ -4051,7 +4049,7 @@ impl Browser {
         } else {
             drag.offset.0
         };
-        self.scroll_from_bar(drag, (along + drag.page).clamp(0.0, drag.max_offset))
+        self.scroll_from_bar(drag, (along + drag.page).clamp(drag.range.0, drag.range.1))
     }
 
     fn scroll_from_bar(&mut self, drag: &ThumbDrag, along: f32) -> Result<bool, NavigationError> {
@@ -19007,6 +19005,23 @@ b</code></pre>
             .expect("the page loads");
         browser.evaluate_script(source).expect("the script runs");
         logs(&browser)
+    }
+
+    #[test]
+    fn a_page_and_a_box_filled_from_the_right_scroll_to_negative_offsets() {
+        let logs = logged(
+            "<style>body{direction:rtl;margin:0} #a{width:100px;height:40px;overflow:auto} \
+             #a>div{width:240px;height:10px} #w{width:9000px;height:10px}</style>\
+             <div id=a><div></div></div><div id=w></div>",
+            "const wide = document.documentElement.scrollWidth, seen = innerWidth; \
+             scrollTo(-50, 0); console.log(scrollX, w.getBoundingClientRect().right - seen); \
+             scrollTo(-99999, 0); console.log(wide, scrollX === seen - 9000); \
+             scrollTo(40, 0); console.log(scrollX); \
+             a.scrollLeft = -50; console.log(a.scrollWidth, a.scrollLeft); \
+             a.scrollLeft = -999; console.log(a.scrollLeft); \
+             a.scrollLeft = 30; console.log(a.scrollLeft)",
+        );
+        assert_eq!(logs, ["-50 50", "9000 true", "0", "240 -50", "-140", "0"]);
     }
 
     #[test]

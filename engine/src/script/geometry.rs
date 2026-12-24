@@ -2530,10 +2530,9 @@ impl ScriptRuntime {
         for (target, port) in boxes {
             let x = align_delta(rect.x, rect.width, port.x, port.width, inline);
             let y = align_delta(rect.y, rect.height, port.y, port.height, block);
-            let offset = (
-                (target.offset.0 + x).clamp(0.0, target.max_x),
-                (target.offset.1 + y).clamp(0.0, target.max_y),
-            );
+            let offset = target
+                .span
+                .clamp((target.offset.0 + x, target.offset.1 + y));
             rect.x -= offset.0 - target.offset.0;
             rect.y -= offset.1 - target.offset.1;
             self.scroll_element(target.node, offset, smooth);
@@ -2956,7 +2955,7 @@ impl ScriptRuntime {
                         (geometry.scrollport.height - border.top - border.bottom).max(0.0)
                     }
                     "clientTop" => border.top,
-                    _ => left,
+                    _ => left + geometry.scrollport.x - geometry.rect.x,
                 })
             }
             "scrollWidth" | "scrollHeight" => {

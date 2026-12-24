@@ -273,6 +273,8 @@ pub struct LayoutBox {
     pub(crate) scrollbar: Scrollbar,
     // scrollbar-gutter: stable, which keeps the room of a vertical bar that is not showing
     pub(crate) stable_gutter: bool,
+    // content starts at the right, and scrolls to negative offsets from there
+    pub(crate) from_right: bool,
     // mutually exclusive flow metadata: flex row baseline or block margin collapse state
     pub(crate) flow_meta: BoxFlowMeta,
     pub(crate) margin: ResolvedEdges,
@@ -444,6 +446,7 @@ impl Clone for LayoutBox {
             svg: self.svg.clone(),
             scrollbar: self.scrollbar.clone(),
             stable_gutter: self.stable_gutter,
+            from_right: self.from_right,
             flow_meta: self.flow_meta,
             margin: self.margin,
             child_shift: self.child_shift,
@@ -2030,6 +2033,48 @@ impl<'a> Subject<'a> {
         )
     }
 
+    // the siblings an anonymous table or cell holds, from the one it starts at
+    fn anonymous_children(
+        self,
+        stylesheet: &Stylesheet,
+        parent: &ParentStyle,
+        state: &StyleState,
+    ) -> Option<Vec<Child<'a>>> {
+        let (start, table) = match self.generated? {
+            (
+                PseudoElement::AnonymousTable(start) | PseudoElement::AnonymousInlineTable(start),
+                _,
+            ) => (start, true),
+            (PseudoElement::AnonymousCell(Some(start)), _) => (start, false),
+            _ => return None,
+        };
+        let holder = Subject::new(self.document, self.node);
+        let siblings = holder.children(&NO_GENERATED_CONTENT, stylesheet, parent, state);
+        let mut held = Vec::new();
+        for child in siblings.into_iter().skip_while(|child| match child {
+            Child::Text(node, _) => *node != Some(start),
+            Child::Element(child) => child.node != start || child.generated.is_some(),
+        }) {
+            match child {
+                Child::Text(..) if !table => held.push(child),
+                Child::Text(_, value) if value.trim_ascii().is_empty() => {}
+                Child::Text(..) => break,
+                Child::Element(element) => {
+                    let style = stylesheet.style_for_rc(element.style_context(parent, state));
+                    if style.display == Display::None || (!table && style.position.is_out_of_flow())
+                    {
+                        continue;
+                    }
+                    if is_loose_table_part(&style) != table {
+                        break;
+                    }
+                    held.push(child);
+                }
+            }
+        }
+        Some(held)
+    }
+
     // text and element children in order, with generated boxes first and last
     fn children(
         self,
@@ -2038,6 +2083,9 @@ impl<'a> Subject<'a> {
         parent: &ParentStyle,
         state: &StyleState,
     ) -> Vec<Child<'a>> {
+        if let Some(held) = self.anonymous_children(stylesheet, parent, state) {
+            return held;
+        }
         let mut items = Vec::new();
         if let Some((_, content)) = self.generated {
             items.extend(self.content_children(None, content));
@@ -2108,6 +2156,10 @@ impl<'a> Subject<'a> {
         state: &StyleState,
         mut visit: impl FnMut(Child<'a>),
     ) {
+        if let Some(held) = self.anonymous_children(stylesheet, parent, state) {
+            held.into_iter().for_each(visit);
+            return;
+        }
         if let Some((pseudo, content)) = self.generated {
             // a first letter is still the text of its node, for ranges and selection
             let node = (pseudo == PseudoElement::FirstLetter)
@@ -2172,24 +2224,26 @@ impl<'a> Subject<'a> {
     }
 }
 
+fn flat_parent(document: &Document, node: NodeId) -> Option<NodeId> {
+    document.assigned_slot(node).or_else(|| {
+        let parent = document.parent(node)?;
+        Some(
+            document
+                .shadow_host(parent)
+                .map_or(parent, |(host, _)| host),
+        )
+    })
+}
+
 // the order boxes are built in, where a slotted node sits in its slot and a shadow tree stands
 // in for its host's children
 fn flat_tree_order(document: &Document, left: NodeId, right: NodeId) -> std::cmp::Ordering {
     if !document.has_shadow_roots() {
         return document.tree_order(left, right);
     }
-    let parent = |node: NodeId| {
-        document.assigned_slot(node).or_else(|| {
-            let parent = document.parent(node)?;
-            Some(
-                document
-                    .shadow_host(parent)
-                    .map_or(parent, |(host, _)| host),
-            )
-        })
-    };
     let chain = |node: NodeId| {
-        let mut chain = std::iter::successors(Some(node), |&node| parent(node)).collect::<Vec<_>>();
+        let mut chain = std::iter::successors(Some(node), |&node| flat_parent(document, node))
+            .collect::<Vec<_>>();
         chain.reverse();
         chain
     };
@@ -2267,6 +2321,8 @@ fn push_flat_children<'a>(
 
 const NO_GENERATED_CONTENT: [Option<String>; 2] = [None, None];
 
+const MAX_CONTENTS_DEPTH: usize = 32;
+
 fn for_each_display_child<'a>(
     node: Subject<'a>,
     generated: &'a [Option<String>; 2],
@@ -2285,7 +2341,7 @@ fn for_each_display_child<'a>(
             if el_style.display == Display::None {
                 return;
             }
-            if el_style.display == Display::Contents && depth < 32 {
+            if el_style.display == Display::Contents && depth < MAX_CONTENTS_DEPTH {
                 let el_font = el_style
                     .font_size
                     .resolve(parent.font_size, parent.font_size)
@@ -2304,6 +2360,142 @@ fn for_each_display_child<'a>(
                 return;
             }
             visit(Child::Element(el), Some((el_style, el_momentary)), parent);
+        }
+    });
+}
+
+fn flow_children<'a>(
+    node: Subject<'a>,
+    generated: &'a [Option<String>; 2],
+    stylesheet: &Stylesheet,
+    parent: &ParentStyle,
+    state: &StyleState,
+    table: fn(NodeId) -> PseudoElement,
+) -> Vec<Child<'a>> {
+    let mut children = Vec::new();
+    for_each_flow_child(
+        node,
+        generated,
+        stylesheet,
+        parent,
+        state,
+        false,
+        table,
+        &mut |child, _, _| children.push(child),
+    );
+    children
+}
+
+fn is_loose_table_part(style: &Style) -> bool {
+    style.display.is_table_part() && style.float == Float::None && !style.position.is_out_of_flow()
+}
+
+// the children of a block or an inline, with a table around each run of table parts among them;
+// an element that shows its contents in its place is one child unless flattened
+#[allow(clippy::too_many_arguments)]
+fn for_each_flow_child<'a>(
+    node: Subject<'a>,
+    generated: &'a [Option<String>; 2],
+    stylesheet: &Stylesheet,
+    parent: &ParentStyle,
+    state: &StyleState,
+    flatten: bool,
+    table: fn(NodeId) -> PseudoElement,
+    visit: &mut impl FnMut(Child<'a>, Option<(Rc<Style>, bool)>, &ParentStyle),
+) {
+    let mut table_in: Option<NodeId> = None;
+    let mut spaces: Vec<(Child<'a>, ParentStyle)> = Vec::new();
+    for_each_display_child(
+        node,
+        generated,
+        stylesheet,
+        parent,
+        state,
+        if flatten { 0 } else { MAX_CONTENTS_DEPTH },
+        &mut |child, pre_style, parent| {
+            match (child, &pre_style) {
+                (Child::Text(_, value), _)
+                    if table_in.is_some() && value.trim_ascii().is_empty() =>
+                {
+                    spaces.push((child, parent.clone()));
+                    return;
+                }
+                (Child::Element(part), Some((style, _)))
+                    if part.generated.is_none() && is_loose_table_part(style) =>
+                {
+                    let holder = flat_parent(part.document, part.node);
+                    if holder.is_some() && table_in == holder {
+                        spaces.clear();
+                        return;
+                    }
+                    for (space, parent) in spaces.drain(..) {
+                        visit(space, None, &parent);
+                    }
+                    table_in = holder;
+                    if let Some(holder) = holder {
+                        let table = Subject {
+                            document: part.document,
+                            node: holder,
+                            generated: Some((table(part.node), "")),
+                        };
+                        let style = stylesheet.style_for_rc(table.style_context(parent, state));
+                        visit(Child::Element(table), Some((style, false)), parent);
+                        return;
+                    }
+                }
+                _ => {
+                    table_in = None;
+                    for (space, parent) in spaces.drain(..) {
+                        visit(space, None, &parent);
+                    }
+                }
+            }
+            visit(child, pre_style, parent);
+        },
+    );
+    for (space, parent) in spaces {
+        visit(space, None, &parent);
+    }
+}
+
+// the children of a table, a row group or a row, with a cell around each run of content that
+// is no part of a table
+fn for_each_table_child<'a>(
+    node: Subject<'a>,
+    stylesheet: &Stylesheet,
+    parent: &ParentStyle,
+    state: &StyleState,
+    mut visit: impl FnMut(Subject<'a>, Rc<Style>, bool),
+) {
+    let mut in_cell = false;
+    node.for_each_child(&NO_GENERATED_CONTENT, stylesheet, parent, state, |child| {
+        let start = match child {
+            Child::Text(_, value) if value.trim_ascii().is_empty() => return,
+            Child::Text(text_node, _) => text_node,
+            Child::Element(child) => {
+                let before = crate::css::moment_reports();
+                let style = stylesheet.style_for_rc(child.style_context(parent, state));
+                let momentary = crate::css::moment_reports() != before;
+                if style.display == Display::None {
+                    return;
+                }
+                let out_of_flow = style.position.is_out_of_flow();
+                if out_of_flow || is_loose_table_part(&style) {
+                    in_cell &= out_of_flow;
+                    visit(child, style, momentary);
+                    return;
+                }
+                child.generated.is_none().then_some(child.node)
+            }
+        };
+        if !std::mem::replace(&mut in_cell, true) {
+            let content = node.generated.map_or("", |(_, content)| content);
+            let cell = Subject {
+                generated: Some((PseudoElement::AnonymousCell(start), content)),
+                ..node
+            };
+            let style = stylesheet.style_for_rc(cell.style_context(parent, state));
+            visit(cell, style, false);
         }
     });
 }
@@ -2554,9 +2746,13 @@ fn positioned_block_of(
 ) -> ContainingBlock {
     let mut block = padding_block(layout);
     if style.overflow_axes()[1].scrolls() {
-        block.width = block
+        let width = block
             .width
             .min((content_width + padding.left + padding.right).max(0.0));
+        if style.runs_from_right() {
+            block.x += block.width - width;
+        }
+        block.width = width;
     }
     block
 }
@@ -2709,6 +2905,7 @@ pub fn layout_with_state(
         svg: None,
         scrollbar: Scrollbar::default(),
         stable_gutter: false,
+        from_right: false,
         flow_meta: BoxFlowMeta::None,
         margin: ResolvedEdges::default(),
         child_shift: (0.0, 0.0),
@@ -2774,6 +2971,12 @@ pub fn layout_with_state(
     root.has_anchor_data = flags.has_anchor_data;
     root.has_motion_path = flags.has_motion_path;
     flush_child_shifts(&mut root, (0.0, 0.0));
+    // the viewport takes its direction from the body
+    let html = root.children.iter().find(|child| child.tag == "html");
+    root.from_right = html.is_some_and(|html| {
+        let body = html.children.iter().find(|child| child.tag == "body");
+        body.unwrap_or(html).from_right
+    });
     finalize_scroll(&mut root, ResolvedEdges::default(), true, 0.0, style_state);
     // a classic vertical scrollbar takes its width from the initial and fixed containing
     // blocks; vw keeps the whole viewport unless the root always holds the bar's gutter, as
@@ -3125,7 +3328,8 @@ fn collect_anchors_and_targets(
     let vis_rect = visual_rect_for(layout, ancestor_offset);
     let generated = pseudo_from_tag(&layout.tag);
     if !layout.is_document()
-        && (generated.is_some() || ctx.document.element(layout.node).is_some())
+        && (generated.is_some()
+            || (!layout.tag.starts_with("::") && ctx.document.element(layout.node).is_some()))
         && let Some((style, _)) = style_of_box(
             ctx.document,
             ctx.stylesheet,
@@ -4290,6 +4494,7 @@ struct ScrollerRecord {
     scrollport: Rect,
     scroll_content: Size,
     scroll_offset: (f32, f32),
+    from_right: bool,
     writing_mode: crate::css::WritingMode,
 }
 
@@ -4401,6 +4606,7 @@ fn collect_scroll_timelines(
         scratch.scrollers.push(ScrollerRecord {
             scrollport,
             scroll_content: layout.scroll_content,
+            from_right: layout.from_right,
             scroll_offset: layout.scroll_offset,
             writing_mode: box_wm,
         });
@@ -4482,7 +4688,7 @@ fn eval_scroll_progress(
         (
             scroller.scrollport.width,
             scroller.scroll_content.width,
-            scroller.scroll_offset.0,
+            scroller.scroll_offset.0.abs(),
         )
     } else {
         (
@@ -4524,8 +4730,13 @@ fn eval_view_progress(
         (
             scroller.scrollport.x,
             scroller.scrollport.width,
-            scroller.scroll_offset.0,
-            subject_rect.x,
+            scroller.scroll_offset.0.abs(),
+            // measured from the side the scroller starts at
+            if scroller.from_right {
+                scroller.scrollport.x + scroller.scrollport.right() - subject_rect.right()
+            } else {
+                subject_rect.x
+            },
             subject_rect.width,
         )
     } else {
@@ -5687,12 +5898,12 @@ impl LayoutDocument {
         let border = field.border.widths;
         let across = (field.rect.x + left, field.rect.right() - right);
         let down = (port.y + border.top, port.bottom() - border.bottom);
-        let (max_x, max_y) = scroll_limits(field);
+        let span = scroll_span(field);
         let (at_x, at_y) = field.scroll_offset;
-        Some((
-            (at_x + toward((x, x), across)).clamp(0.0, max_x),
-            (at_y + toward((run.y, bottom), down)).clamp(0.0, max_y),
-        ))
+        Some(span.clamp((
+            at_x + toward((x, x), across),
+            at_y + toward((run.y, bottom), down),
+        )))
     }
 
     // the offset a line above or below a caret in a text area, as near an x as that line gets;
@@ -7201,17 +7412,16 @@ impl LayoutDocument {
             None => chain.push(&self.root),
         }
         chain.retain(|layout| layout.is_document() || layout.overflow == Overflow::Auto);
-        let moves = |delta: f32, offset: f32, max: f32| {
-            (delta > 0.0 && offset < max - 0.01) || (delta < 0.0 && offset > 0.01)
+        let moves = |delta: f32, offset: f32, (min, max): (f32, f32)| {
+            (delta > 0.0 && offset < max - 0.01) || (delta < 0.0 && offset > min + 0.01)
         };
         for layout in chain.into_iter().rev() {
-            let (max_x, max_y) = user_scroll_range(layout);
+            let span = user_scroll_span(layout);
             let offset = layout.scroll_offset;
-            if moves(delta_x, offset.0, max_x) || moves(delta_y, offset.1, max_y) {
+            if moves(delta_x, offset.0, span.x) || moves(delta_y, offset.1, span.y) {
                 let target = ScrollTarget {
                     node: layout.node,
-                    max_x,
-                    max_y,
+                    span,
                     offset,
                 };
                 return Some((target, (delta_x, delta_y)));
@@ -7245,12 +7455,12 @@ impl LayoutDocument {
     }
 
     // how far script may scroll an element and how far it is, none for one that is no scroller
-    pub(crate) fn scroll_range(&self, node: NodeId) -> Option<((f32, f32), (f32, f32))> {
+    pub(crate) fn scroll_range(&self, node: NodeId) -> Option<(ScrollSpan, (f32, f32))> {
         let layout = find_node_box(&self.root, node)?;
         if !matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) && !layout.is_document() {
             return None;
         }
-        Some((scroll_limits(layout), layout.scroll_offset))
+        Some((scroll_span(layout), layout.scroll_offset))
     }
 
     pub(crate) fn grid_tracks(&self, node: NodeId) -> Option<Rc<GridTracks>> {
@@ -7293,13 +7503,8 @@ impl LayoutDocument {
     ) -> Option<(NodeId, (f32, f32))> {
         let (target, (delta_x, delta_y)) = self.scroll_target(x, y, (delta_x, delta_y))?;
         let layout = find_node_box(&self.root, target.node)?;
-        let (max_x, max_y) = (target.max_x, target.max_y);
-        let moved = (
-            (target.offset.0 + delta_x).clamp(0.0, max_x),
-            (target.offset.1 + delta_y).clamp(0.0, max_y),
-        );
-        let settled =
-            settle_container_scroll_snap(layout, moved, max_x, max_y, Some(target.offset));
+        let moved = (target.offset.0 + delta_x, target.offset.1 + delta_y);
+        let settled = settle_container_scroll_snap(layout, moved, target.span, Some(target.offset));
         Some((target.node, settled))
     }
 
@@ -7440,8 +7645,7 @@ fn range_drag_box(
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ScrollTarget {
     pub(crate) node: NodeId,
-    pub(crate) max_x: f32,
-    pub(crate) max_y: f32,
+    pub(crate) span: ScrollSpan,
     pub(crate) offset: (f32, f32),
 }
 
@@ -7455,7 +7659,8 @@ pub struct ThumbDrag {
     // pointer position along the track minus the thumb's own start
     pub grab: f32,
     pub(crate) offset: (f32, f32),
-    pub(crate) max_offset: f32,
+    // the least and greatest offset the bar goes to
+    pub(crate) range: (f32, f32),
     // a press off the thumb scrolls by this much instead of dragging: a page of 0.875 of the
     // visible length on the track, or a 40px line on an arrow button
     pub(crate) page: f32,
@@ -7678,8 +7883,11 @@ pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
     } else {
         0.0
     };
+    // a page keeps its bar at the right whichever way it runs
+    let bar_on_left = layout.from_right && !layout.is_document();
+    let before = if bar_on_left { vertical_width } else { 0.0 };
     let scrollport = Rect {
-        x: rect.x,
+        x: rect.x + before,
         y: rect.y,
         width: (rect.width - vertical_width).max(0.0),
         height: (rect.height - horizontal_height).max(0.0),
@@ -7690,13 +7898,17 @@ pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
         _ => other.max(across),
     };
     let vertical_track = vertical.then_some(Rect {
-        x: inner.x + inner.width - vertical_width,
+        x: if bar_on_left {
+            inner.x
+        } else {
+            inner.x + inner.width - vertical_width
+        },
         y: inner.y,
         width: vertical_width,
         height: (inner.height - corner(vertical_width, horizontal_height)).max(0.0),
     });
     let horizontal_track = horizontal.then_some(Rect {
-        x: inner.x,
+        x: inner.x + before,
         y: inner.y + inner.height - horizontal_height,
         width: (inner.width - corner(horizontal_height, vertical_width)).max(0.0),
         height: horizontal_height,
@@ -7714,7 +7926,8 @@ pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
 pub(crate) struct ThumbPlacement {
     pub(crate) region: Rect,
     pub(crate) thumb: Rect,
-    pub(crate) max_offset: f32,
+    // the least and greatest offset the bar goes to
+    pub(crate) range: (f32, f32),
     // the padding box's visible length along the bar, less the other bar
     pub(crate) visible: f32,
     // the length of the arrow button at each end of a native bar
@@ -7748,6 +7961,11 @@ pub(crate) fn thumb_placement(
         )
     };
     let max_offset = (content - client).max(0.0);
+    let range = if layout.from_right && !vertical {
+        (-max_offset, 0.0)
+    } else {
+        (0.0, max_offset)
+    };
     // the native bar keeps a square arrow button at each end, and its thumb slides between them
     // inset as far as it is from the bar's sides
     let mut button = 0.0;
@@ -7793,7 +8011,7 @@ pub(crate) fn thumb_placement(
         length
     };
     let progress = if max_offset > 0.0 {
-        (offset / max_offset).clamp(0.0, 1.0)
+        ((offset - range.0) / max_offset).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -7814,7 +8032,7 @@ pub(crate) fn thumb_placement(
     Some(ThumbPlacement {
         region,
         thumb,
-        max_offset,
+        range,
         visible,
         button,
     })
@@ -7828,28 +8046,46 @@ fn user_scroll_axes(layout: &LayoutBox) -> [bool; 2] {
         .map(|axis| axis.scrolls() || is_document && axis == Overflow::Visible)
 }
 
-// how far a user can scroll a box on each axis, zero for boxes that are not scroll containers
-pub(crate) fn user_scroll_range(layout: &LayoutBox) -> (f32, f32) {
+// the least and greatest offset a scroller goes to on each axis
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ScrollSpan {
+    pub(crate) x: (f32, f32),
+    pub(crate) y: (f32, f32),
+}
+
+impl ScrollSpan {
+    pub(crate) fn clamp(self, (x, y): (f32, f32)) -> (f32, f32) {
+        (x.clamp(self.x.0, self.x.1), y.clamp(self.y.0, self.y.1))
+    }
+}
+
+// how far a user can scroll a box on each axis, nowhere for boxes that are not scroll containers
+pub(crate) fn user_scroll_span(layout: &LayoutBox) -> ScrollSpan {
     if layout.overflow != Overflow::Auto && !layout.is_document() {
-        return (0.0, 0.0);
+        return ScrollSpan::default();
     }
     let [user_x, user_y] = user_scroll_axes(layout);
-    let (max_x, max_y) = scroll_limits(layout);
-    (
-        if user_x { max_x } else { 0.0 },
-        if user_y { max_y } else { 0.0 },
-    )
+    let span = scroll_span(layout);
+    ScrollSpan {
+        x: if user_x { span.x } else { (0.0, 0.0) },
+        y: if user_y { span.y } else { (0.0, 0.0) },
+    }
 }
 
 // how far a scroller's content goes past its scrollport, in whole device pixels
-pub(crate) fn scroll_limits(layout: &LayoutBox) -> (f32, f32) {
+pub(crate) fn scroll_span(layout: &LayoutBox) -> ScrollSpan {
     let scrollport = scrollbar_metrics(layout).scrollport;
     let snap = crate::font::round_to_device;
     let past = |content: f32, port: f32| (snap(content) - snap(port)).max(0.0);
-    (
-        past(layout.scroll_content.width, scrollport.width),
-        past(layout.scroll_content.height, scrollport.height),
-    )
+    let across = past(layout.scroll_content.width, scrollport.width);
+    ScrollSpan {
+        x: if layout.from_right {
+            (-across, 0.0)
+        } else {
+            (0.0, across)
+        },
+        y: (0.0, past(layout.scroll_content.height, scrollport.height)),
+    }
 }
 
 // what an overflow container clips its content to: the padding box, less any scrollbar, on
@@ -7867,7 +8103,7 @@ pub(crate) fn overflow_clip_rect(layout: &LayoutBox) -> Rect {
     };
     let (left, right) = if clip_x {
         (
-            rect.x + border.left,
+            scrollport.x + border.left,
             scrollport.x + scrollport.width - border.right,
         )
     } else {
@@ -9412,7 +9648,7 @@ fn resolve_snap_axis(
     area_len: f32,
     port_start: f32,
     port_len: f32,
-    max_scroll: f32,
+    (min_scroll, max_scroll): (f32, f32),
 ) -> Option<(f32, (f32, f32))> {
     use crate::css::ScrollSnapAlign;
     let effective = match (align, start_is_low) {
@@ -9427,10 +9663,10 @@ fn resolve_snap_axis(
         ScrollSnapAlign::End => area_start + area_len - (port_start + port_len),
         ScrollSnapAlign::Center => area_start + area_len * 0.5 - (port_start + port_len * 0.5),
     };
-    let point = raw.clamp(0.0, max_scroll);
+    let point = raw.clamp(min_scroll, max_scroll);
     let range = if area_len > port_len + 0.5 {
-        let low = (area_start - port_start).clamp(0.0, max_scroll);
-        let high = (area_start + area_len - (port_start + port_len)).clamp(0.0, max_scroll);
+        let low = (area_start - port_start).clamp(min_scroll, max_scroll);
+        let high = (area_start + area_len - (port_start + port_len)).clamp(min_scroll, max_scroll);
         (low.min(high), low.max(high))
     } else {
         (point, point)
@@ -9444,8 +9680,7 @@ struct SnapCollectContext {
     snap_x: bool,
     snap_y: bool,
     snapport: Rect,
-    max_x: f32,
-    max_y: f32,
+    span: ScrollSpan,
 }
 
 fn collect_snap_targets(
@@ -9488,7 +9723,7 @@ fn collect_snap_targets(
                         area.width,
                         ctx.snapport.x,
                         ctx.snapport.width,
-                        ctx.max_x,
+                        ctx.span.x,
                     )
                 })
                 .flatten();
@@ -9502,7 +9737,7 @@ fn collect_snap_targets(
                         area.height,
                         ctx.snapport.y,
                         ctx.snapport.height,
-                        ctx.max_y,
+                        ctx.span.y,
                     )
                 })
                 .flatten();
@@ -9604,11 +9839,10 @@ fn pick_1d_snap(
 fn settle_container_scroll_snap(
     layout: &LayoutBox,
     requested: (f32, f32),
-    max_x: f32,
-    max_y: f32,
+    span: ScrollSpan,
     from: Option<(f32, f32)>,
 ) -> (f32, f32) {
-    let req = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
+    let req = span.clamp(requested);
     let Some(snap) = layout.scroll_snap.as_deref() else {
         return req;
     };
@@ -9749,12 +9983,11 @@ fn find_scroll_box(
 ) -> Option<(ScrollTarget, Rect)> {
     let visual_offset = visual_offset_for(layout, ancestor_offset);
     if layout.node == node {
-        let (max_x, max_y) = user_scroll_range(layout);
-        if max_x > 0.0 || max_y > 0.0 {
+        let span = user_scroll_span(layout);
+        if span != ScrollSpan::default() {
             let target = ScrollTarget {
                 node,
-                max_x,
-                max_y,
+                span,
                 offset: layout.scroll_offset,
             };
             let port = translate_rect(overflow_clip_rect(layout), visual_offset);
@@ -9903,7 +10136,7 @@ fn thumb_drag_box(
             // where the pointer sits inside the thumb, kept through the drag
             grab: pointer - thumb_start,
             offset: layout_box.scroll_offset,
-            max_offset: placement.max_offset,
+            range: placement.range,
             page,
         });
     }
@@ -10614,7 +10847,9 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     .any(Length::has_percent)
         || relative && (style.inset.left.has_percent() || style.inset.right.has_percent())
         || (input.context.mode == LayoutMode::Flow
-            && (style.margin.left == Length::Auto || style.margin.right == Length::Auto))
+            && (input.parent.text.rtl
+                || style.margin.left == Length::Auto
+                || style.margin.right == Length::Auto))
         || style.display == Display::Table
         || (input.size_override.0.is_none()
             && (style.width == Length::Auto || style.width.has_percent()));
@@ -11207,6 +11442,7 @@ fn layout_element_with_clamp(
         width => width.unwrap_or(content_width).min(max_width).max(min_width),
     };
     // auto margins share the width a block leaves over, which centers it
+    let mut start_shift = 0.0;
     if mode == LayoutMode::Flow {
         let free = containing_width - content_width - horizontal_inner - margin.left - margin.right;
         match (
@@ -11223,6 +11459,15 @@ fn layout_element_with_clamp(
                 margin.left += (free * parent.text.text_align.block_share()).max(0.0);
             }
             (false, false) => {}
+        }
+        // a line that runs from the right starts its blocks there, past the left edge when wide
+        if parent.text.rtl
+            && !style.display.is_inline_level()
+            && style.float == Float::None
+            && !parent.text.text_align.moves_blocks()
+        {
+            start_shift =
+                containing_width - content_width - horizontal_inner - margin.left - margin.right;
         }
     }
     let unclamped_height = explicit_height;
@@ -11286,7 +11531,7 @@ fn layout_element_with_clamp(
     }
     let rect = Rect {
         x: if mode == LayoutMode::Flow {
-            containing_x + margin.left
+            containing_x + margin.left + start_shift
         } else {
             position_block.x
         },
@@ -11316,8 +11561,9 @@ fn layout_element_with_clamp(
             (stylesheet, style_state),
         );
     }
+    let bar_before = if style.runs_from_right() { gutter } else { 0.0 };
     let local_containing_block = ContainingBlock {
-        x: rect.x + border.left,
+        x: rect.x + border.left + bar_before,
         y: rect.y + border.top,
         width: (border_box_width - border.left - border.right - gutter).max(0.0),
         height: explicit_height
@@ -11344,7 +11590,7 @@ fn layout_element_with_clamp(
     } else {
         None
     };
-    let content_x = rect.x + border.left + padding.left;
+    let content_x = rect.x + border.left + padding.left + bar_before;
     let content_y = rect.y + border.top + padding.top;
     // size containment keeps a container's size from depending on its content, so its
     // width, and a size container's explicit height, are known here
@@ -11374,6 +11620,7 @@ fn layout_element_with_clamp(
             if !deferred.is_empty() {
                 let mut positioned_block = padding_block(&layout);
                 positioned_block.width = (positioned_block.width - gutter).max(0.0);
+                positioned_block.x += bar_before;
                 if positioned_block.height > 0.0 {
                     let shift = layout.child_shift;
                     resolve_deferred_abspos(
@@ -11445,6 +11692,7 @@ fn layout_element_with_clamp(
         ) {
             (true, true) => free / 2.0,
             (true, false) => free,
+            (false, false) if style.rtl => free,
             _ => 0.0,
         };
         // the top margin is left out, as browsers do
@@ -12180,13 +12428,14 @@ fn layout_element_with_clamp(
     if own_children {
         if doc_may_bidi {
             let mut entries = Vec::new();
-            for_each_display_child(
+            for_each_flow_child(
                 node,
                 &generated,
                 stylesheet,
                 &child_parent,
                 style_state,
-                0,
+                true,
+                PseudoElement::AnonymousTable,
                 &mut |child, pre_style, effective_parent| {
                     entries.push((child, pre_style, effective_parent.clone()));
                 },
@@ -12203,13 +12452,14 @@ fn layout_element_with_clamp(
                 );
             }
         } else {
-            for_each_display_child(
+            for_each_flow_child(
                 node,
                 &generated,
                 stylesheet,
                 &child_parent,
                 style_state,
-                0,
+                true,
+                PseudoElement::AnonymousTable,
                 &mut |child, pre_style, effective_parent| {
                     visit(child, pre_style, effective_parent, None);
                 },
@@ -12542,6 +12792,7 @@ fn layout_skipped_element_box(
         scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
+        from_right: style.runs_from_right(),
         flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
@@ -12933,6 +13184,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         scroll_snap: scroll_snap_for(style, font_size),
         svg,
         stable_gutter: style.scrollbar_gutter,
+        from_right: style.runs_from_right(),
         flow_meta: if style.display == Display::TableCell {
             BoxFlowMeta::CellContent(flow_height)
         } else if self_collapsing {
@@ -13171,6 +13423,7 @@ fn anonymous_box(
         svg: None,
         scrollbar: Scrollbar::default(),
         stable_gutter: false,
+        from_right: false,
         flow_meta: BoxFlowMeta::None,
         margin: ResolvedEdges::default(),
         child_shift: (0.0, 0.0),
@@ -14912,6 +15165,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
+        from_right: style.runs_from_right(),
         flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
@@ -16083,6 +16337,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
+        from_right: style.runs_from_right(),
         flow_meta: grid_flow_meta,
         scrollbar: scrollbar_for(
             stylesheet,
@@ -16825,7 +17080,14 @@ fn layout_vertical_block_element(
             state.items.push(VerticalItem::Space(lead_edge));
             state.used_inline += lead_edge;
         }
-        for child in inline_node.children(&generated, stylesheet, &inline_parent, style_state) {
+        for child in flow_children(
+            inline_node,
+            &generated,
+            stylesheet,
+            &inline_parent,
+            style_state,
+            PseudoElement::AnonymousInlineTable,
+        ) {
             match child {
                 Child::Text(text_node, value) => {
                     push_vertical_text(
@@ -16930,7 +17192,14 @@ fn layout_vertical_block_element(
         }
     }
 
-    for child in node.children(&generated, stylesheet, &child_parent, style_state) {
+    for child in flow_children(
+        node,
+        &generated,
+        stylesheet,
+        &child_parent,
+        style_state,
+        PseudoElement::AnonymousTable,
+    ) {
         match child {
             Child::Text(text_node, value) => {
                 if !value.trim().is_empty()
@@ -17352,6 +17621,7 @@ fn layout_vertical_block_element(
         scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
+        from_right: style.runs_from_right(),
         flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
@@ -18444,6 +18714,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
+        from_right: style.runs_from_right(),
         flow_meta: baseline_offset.map_or(BoxFlowMeta::None, BoxFlowMeta::RowBaseline),
         scrollbar: Scrollbar::Native,
         margin,
@@ -20156,7 +20427,14 @@ fn layout_multicol_element(
         direct_orphans,
         direct_widows,
     };
-    let raw_children = node.children(&generated, stylesheet, &child_parent, style_state);
+    let raw_children = flow_children(
+        node,
+        &generated,
+        stylesheet,
+        &child_parent,
+        style_state,
+        PseudoElement::AnonymousTable,
+    );
     let block_bidi_active = style.rtl || bidi_reorders_block(style) || element_dir_auto(node);
     let block_may_bidi = slice_may_need_bidi(&raw_children, block_bidi_active, stylesheet);
     for (child_idx, child) in raw_children.iter().copied().enumerate() {
@@ -20383,6 +20661,7 @@ fn layout_multicol_element(
         scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
+        from_right: style.runs_from_right(),
         flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
@@ -21291,6 +21570,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
+        from_right: style.runs_from_right(),
         flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
@@ -23153,6 +23433,7 @@ fn finalize_subgrid(
         scroll_snap: scroll_snap_for(&sub.style, sub.font_size),
         svg: None,
         stable_gutter: sub.style.scrollbar_gutter,
+        from_right: sub.style.runs_from_right(),
         flow_meta: sub_flow_meta,
         scrollbar: scrollbar_for(
             env.stylesheet,
@@ -23647,7 +23928,7 @@ fn resolve_collapsed_borders(
     let mut v_edges = vec![CollapsedEdge::NONE; row_count * (column_count + 1)];
     let mut interior_h = vec![false; (row_count + 1) * column_count];
     let mut interior_v = vec![false; row_count * (column_count + 1)];
-    let rtl = table_style.rtl;
+    let (start_side, end_side) = if table_style.rtl { (1, 3) } else { (3, 1) };
 
     let apply_h = |h: &mut [CollapsedEdge], r: usize, c: usize, edge: CollapsedEdge| {
         if r <= row_count && c < column_count {
@@ -23694,37 +23975,19 @@ fn resolve_collapsed_borders(
         }
     }
     // vertical cell edges: inline-start neighbor before inline-end neighbor
-    if !rtl {
-        for cell in cells {
-            let right = CollapsedEdge::from_side(cell.style.border[1], cell.style.color, 6);
-            let r_end = (cell.row + cell.rows).min(row_count);
-            let c_end = (cell.column + cell.columns).min(column_count);
-            for r in cell.row..r_end {
-                apply_v(&mut v_edges, r, c_end, right);
-            }
+    for cell in cells {
+        let end = CollapsedEdge::from_side(cell.style.border[end_side], cell.style.color, 6);
+        let r_end = (cell.row + cell.rows).min(row_count);
+        let c_end = (cell.column + cell.columns).min(column_count);
+        for r in cell.row..r_end {
+            apply_v(&mut v_edges, r, c_end, end);
         }
-        for cell in cells {
-            let left = CollapsedEdge::from_side(cell.style.border[3], cell.style.color, 6);
-            let r_end = (cell.row + cell.rows).min(row_count);
-            for r in cell.row..r_end {
-                apply_v(&mut v_edges, r, cell.column, left);
-            }
-        }
-    } else {
-        for cell in cells {
-            let left = CollapsedEdge::from_side(cell.style.border[3], cell.style.color, 6);
-            let r_end = (cell.row + cell.rows).min(row_count);
-            for r in cell.row..r_end {
-                apply_v(&mut v_edges, r, cell.column, left);
-            }
-        }
-        for cell in cells {
-            let right = CollapsedEdge::from_side(cell.style.border[1], cell.style.color, 6);
-            let r_end = (cell.row + cell.rows).min(row_count);
-            let c_end = (cell.column + cell.columns).min(column_count);
-            for r in cell.row..r_end {
-                apply_v(&mut v_edges, r, c_end, right);
-            }
+    }
+    for cell in cells {
+        let start = CollapsedEdge::from_side(cell.style.border[start_side], cell.style.color, 6);
+        let r_end = (cell.row + cell.rows).min(row_count);
+        for r in cell.row..r_end {
+            apply_v(&mut v_edges, r, cell.column, start);
         }
     }
 
@@ -23737,10 +24000,10 @@ fn resolve_collapsed_borders(
         for c in 0..column_count {
             apply_h(&mut h_edges, r + 1, c, bottom);
         }
-        let left = CollapsedEdge::from_side(row_style.border[3], row_style.color, 5);
-        let right = CollapsedEdge::from_side(row_style.border[1], row_style.color, 5);
-        apply_v(&mut v_edges, r, 0, left);
-        apply_v(&mut v_edges, r, column_count, right);
+        let start = CollapsedEdge::from_side(row_style.border[start_side], row_style.color, 5);
+        let end = CollapsedEdge::from_side(row_style.border[end_side], row_style.color, 5);
+        apply_v(&mut v_edges, r, 0, start);
+        apply_v(&mut v_edges, r, column_count, end);
     }
     for (r, row) in rows.iter().enumerate() {
         let Some((_, ref row_style)) = row.node else {
@@ -23795,43 +24058,22 @@ fn resolve_collapsed_borders(
         apply_h(&mut h_edges, 0, c, top);
         apply_h(&mut h_edges, row_count, c, bottom);
     }
-    if !rtl {
-        for (c, slot) in table_columns[..col_limit].iter().enumerate() {
-            let Some(ref col_style) = slot.col_style else {
-                continue;
-            };
-            let right = CollapsedEdge::from_side(col_style.border[1], col_style.color, 3);
-            for row_idx in 0..row_count {
-                apply_v(&mut v_edges, row_idx, c + 1, right);
-            }
+    for (c, slot) in table_columns[..col_limit].iter().enumerate() {
+        let Some(ref col_style) = slot.col_style else {
+            continue;
+        };
+        let end = CollapsedEdge::from_side(col_style.border[end_side], col_style.color, 3);
+        for row_idx in 0..row_count {
+            apply_v(&mut v_edges, row_idx, c + 1, end);
         }
-        for (c, slot) in table_columns[..col_limit].iter().enumerate() {
-            let Some(ref col_style) = slot.col_style else {
-                continue;
-            };
-            let left = CollapsedEdge::from_side(col_style.border[3], col_style.color, 3);
-            for row_idx in 0..row_count {
-                apply_v(&mut v_edges, row_idx, c, left);
-            }
-        }
-    } else {
-        for (c, slot) in table_columns[..col_limit].iter().enumerate() {
-            let Some(ref col_style) = slot.col_style else {
-                continue;
-            };
-            let left = CollapsedEdge::from_side(col_style.border[3], col_style.color, 3);
-            for row_idx in 0..row_count {
-                apply_v(&mut v_edges, row_idx, c, left);
-            }
-        }
-        for (c, slot) in table_columns[..col_limit].iter().enumerate() {
-            let Some(ref col_style) = slot.col_style else {
-                continue;
-            };
-            let right = CollapsedEdge::from_side(col_style.border[1], col_style.color, 3);
-            for row_idx in 0..row_count {
-                apply_v(&mut v_edges, row_idx, c + 1, right);
-            }
+    }
+    for (c, slot) in table_columns[..col_limit].iter().enumerate() {
+        let Some(ref col_style) = slot.col_style else {
+            continue;
+        };
+        let start = CollapsedEdge::from_side(col_style.border[start_side], col_style.color, 3);
+        for row_idx in 0..row_count {
+            apply_v(&mut v_edges, row_idx, c, start);
         }
     }
 
@@ -23849,66 +24091,41 @@ fn resolve_collapsed_borders(
             apply_h(&mut h_edges, row_count, c, bottom);
         }
     }
-    if !rtl {
-        for (cg_style, span) in col_groups {
-            let start = span.start.min(column_count);
-            let end = span.end.min(column_count);
-            if start >= end {
-                continue;
-            }
-            let right = CollapsedEdge::from_side(cg_style.border[1], cg_style.color, 2);
-            for row_idx in 0..row_count {
-                apply_v(&mut v_edges, row_idx, end, right);
-            }
+    for (cg_style, span) in col_groups {
+        let start = span.start.min(column_count);
+        let end = span.end.min(column_count);
+        if start >= end {
+            continue;
         }
-        for (cg_style, span) in col_groups {
-            let start = span.start.min(column_count);
-            let end = span.end.min(column_count);
-            if start >= end {
-                continue;
-            }
-            let left = CollapsedEdge::from_side(cg_style.border[3], cg_style.color, 2);
-            for row_idx in 0..row_count {
-                apply_v(&mut v_edges, row_idx, start, left);
-            }
+        let edge = CollapsedEdge::from_side(cg_style.border[end_side], cg_style.color, 2);
+        for row_idx in 0..row_count {
+            apply_v(&mut v_edges, row_idx, end, edge);
         }
-    } else {
-        for (cg_style, span) in col_groups {
-            let start = span.start.min(column_count);
-            let end = span.end.min(column_count);
-            if start >= end {
-                continue;
-            }
-            let left = CollapsedEdge::from_side(cg_style.border[3], cg_style.color, 2);
-            for row_idx in 0..row_count {
-                apply_v(&mut v_edges, row_idx, start, left);
-            }
+    }
+    for (cg_style, span) in col_groups {
+        let start = span.start.min(column_count);
+        let end = span.end.min(column_count);
+        if start >= end {
+            continue;
         }
-        for (cg_style, span) in col_groups {
-            let start = span.start.min(column_count);
-            let end = span.end.min(column_count);
-            if start >= end {
-                continue;
-            }
-            let right = CollapsedEdge::from_side(cg_style.border[1], cg_style.color, 2);
-            for row_idx in 0..row_count {
-                apply_v(&mut v_edges, row_idx, end, right);
-            }
+        let edge = CollapsedEdge::from_side(cg_style.border[start_side], cg_style.color, 2);
+        for row_idx in 0..row_count {
+            apply_v(&mut v_edges, row_idx, start, edge);
         }
     }
 
     // table outer borders (rank 1)
     let t_top = CollapsedEdge::from_side(table_style.border[0], table_style.color, 1);
-    let t_right = CollapsedEdge::from_side(table_style.border[1], table_style.color, 1);
+    let t_end = CollapsedEdge::from_side(table_style.border[end_side], table_style.color, 1);
     let t_bottom = CollapsedEdge::from_side(table_style.border[2], table_style.color, 1);
-    let t_left = CollapsedEdge::from_side(table_style.border[3], table_style.color, 1);
+    let t_start = CollapsedEdge::from_side(table_style.border[start_side], table_style.color, 1);
     for c in 0..column_count {
         apply_h(&mut h_edges, 0, c, t_top);
         apply_h(&mut h_edges, row_count, c, t_bottom);
     }
     for row_idx in 0..row_count {
-        apply_v(&mut v_edges, row_idx, 0, t_left);
-        apply_v(&mut v_edges, row_idx, column_count, t_right);
+        apply_v(&mut v_edges, row_idx, 0, t_start);
+        apply_v(&mut v_edges, row_idx, column_count, t_end);
     }
 
     // clear interior edges crossed by spanning cells
@@ -23989,8 +24206,8 @@ fn collapsed_border_strips(
                     break;
                 }
             }
-            let x = table_x + vx[start];
-            let right = table_x + vx[c] + grid.v_widths[c];
+            let x = table_x + vx[start].min(vx[c]);
+            let right = table_x + (vx[start] + grid.v_widths[start]).max(vx[c] + grid.v_widths[c]);
             let y = row_y + (grid.h_widths[r] - w) * 0.5;
             strips.push(Strip {
                 rect: Rect {
@@ -24192,21 +24409,12 @@ fn collect_table_structure<'a>(
         }
         groups.len() - 1
     };
-    node.for_each_child(
-        &NO_GENERATED_CONTENT,
+    for_each_table_child(
+        node,
         stylesheet,
         child_parent,
         style_state,
-        |child| {
-            let Child::Element(child) = child else {
-                return;
-            };
-            let before_child = crate::css::moment_reports();
-            let child_style = style_of(child, child_parent);
-            let child_momentary = crate::css::moment_reports() != before_child;
-            if child_style.display == Display::None {
-                return;
-            }
+        |child, child_style, child_momentary| {
             if child_style.position.is_out_of_flow() {
                 positioned.push(child);
                 return;
@@ -24272,22 +24480,13 @@ fn collect_table_structure<'a>(
                     groups.push((Some((child, child_style)), kind));
                     let group = groups.len() - 1;
                     let mut loose: Option<usize> = None;
-                    child.for_each_child(
-                        &NO_GENERATED_CONTENT,
+                    for_each_table_child(
+                        child,
                         stylesheet,
                         &group_parent,
                         style_state,
-                        |grandchild| {
-                            let Child::Element(grandchild) = grandchild else {
-                                return;
-                            };
-                            let before_grandchild = crate::css::moment_reports();
-                            let grandchild_style = style_of(grandchild, &group_parent);
-                            let row_momentary = child_momentary
-                                || crate::css::moment_reports() != before_grandchild;
-                            if grandchild_style.display == Display::None {
-                                return;
-                            }
+                        |grandchild, grandchild_style, grandchild_momentary| {
+                            let row_momentary = child_momentary || grandchild_momentary;
                             if grandchild_style.display == Display::TableRow {
                                 loose = None;
                                 rows.push(TableRow {
@@ -24373,9 +24572,6 @@ fn collect_table_cells<'a>(
     environment: crate::css::LayoutEnvironment,
     structure: &mut TableStructure<'a>,
 ) -> TableCellGrid<'a> {
-    let style_of = |child: Subject<'a>, parent: &ParentStyle| {
-        stylesheet.style_for_rc(child.style_context(parent, style_state))
-    };
     let font_size_bits = font_size.to_bits();
     let has_side_border = |s: &Style| s.border.iter().any(|side| side.style != BorderStyle::None);
     let non_cell_border = style.border_collapse
@@ -24536,18 +24732,13 @@ fn collect_table_cells<'a>(
             let before_cells = crate::css::moment_reports();
             let before_refers = crate::svg::reference_reads();
             let row_parent = table_child_parent(row_style, child_parent, font_size);
-            row_node.for_each_child(
-                &NO_GENERATED_CONTENT,
+            for_each_table_child(
+                row_node,
                 stylesheet,
                 &row_parent,
                 style_state,
-                |cell| {
-                    let Child::Element(cell) = cell else {
-                        return;
-                    };
-                    let cell_style = style_of(cell, &row_parent);
-                    if cell_style.display != Display::None && !cell_style.position.is_out_of_flow()
-                    {
+                |cell, cell_style, _| {
+                    if !cell_style.position.is_out_of_flow() {
                         row.cells.push((cell, cell_style));
                     }
                 },
@@ -24676,38 +24867,35 @@ fn collect_table_cells<'a>(
                 if let Some((row_node, ref row_style)) = structure.rows[row_index].node {
                     let row_parent = table_child_parent(row_style, child_parent, font_size);
                     let mut column = 0;
-                    for cell in row_node.children(
-                        &NO_GENERATED_CONTENT,
+                    for_each_table_child(
+                        row_node,
                         stylesheet,
                         &row_parent,
                         style_state,
-                    ) {
-                        let Child::Element(cell) = cell else {
-                            continue;
-                        };
-                        let cell_style = style_of(cell, &row_parent);
-                        if cell_style.display == Display::None
-                            || cell_style.position.is_out_of_flow()
-                        {
-                            continue;
-                        }
-                        let spans = cell_style.display == Display::TableCell;
-                        let columns = if spans {
-                            table_span(cell, "colspan", 1000)
-                        } else {
-                            1
-                        };
-                        rebuilt_cells.push(TableCellSlot {
-                            node: cell,
-                            style: cell_style,
-                            row: row_index,
-                            column,
-                            rows: 1,
-                            columns,
-                            layout: None,
-                        });
-                        column += columns;
-                    }
+                        |cell, cell_style, _| {
+                            if cell_style.display == Display::None
+                                || cell_style.position.is_out_of_flow()
+                            {
+                                return;
+                            }
+                            let spans = cell_style.display == Display::TableCell;
+                            let columns = if spans {
+                                table_span(cell, "colspan", 1000)
+                            } else {
+                                1
+                            };
+                            rebuilt_cells.push(TableCellSlot {
+                                node: cell,
+                                style: cell_style,
+                                row: row_index,
+                                column,
+                                rows: 1,
+                                columns,
+                                layout: None,
+                            });
+                            column += columns;
+                        },
+                    );
                 }
                 skipped_cells[row_index] = false;
             } else {
@@ -25122,9 +25310,24 @@ struct TableRowLayoutCtx<'a> {
 }
 
 impl TableRowLayoutCtx<'_> {
+    // the columns of a table that runs from the right are placed in that order
+    fn cell_x(&self, cell: &TableCellSlot<'_>) -> f32 {
+        let leftmost = if self.style.rtl {
+            cell.column + cell.columns - 1
+        } else {
+            cell.column
+        };
+        self.table_x + self.column_x[leftmost]
+    }
+
     fn span_width(&self, cell: &TableCellSlot<'_>) -> f32 {
         if self.use_collapsed_grid {
-            (self.vx[cell.column + cell.columns] - self.column_x[cell.column]).max(0.0)
+            let right = if self.style.rtl {
+                cell.column
+            } else {
+                cell.column + cell.columns
+            };
+            (self.table_x + self.vx[right] - self.cell_x(cell)).max(0.0)
         } else {
             self.column_widths[cell.column..cell.column + cell.columns]
                 .iter()
@@ -25311,19 +25514,13 @@ fn layout_cached_table_row<'a>(
             let row_parent = table_child_parent(row_style, ctx.child_parent, ctx.font_size);
             let mut column = 0;
             let mut built_cells = Vec::new();
-            row_node.for_each_child(
-                &NO_GENERATED_CONTENT,
+            for_each_table_child(
+                row_node,
                 ctx.stylesheet,
                 &row_parent,
                 ctx.style_state,
-                |cell| {
-                    let Child::Element(cell) = cell else {
-                        return;
-                    };
-                    let cell_style = ctx
-                        .stylesheet
-                        .style_for_rc(cell.style_context(&row_parent, ctx.style_state));
-                    if cell_style.display == Display::None || cell_style.position.is_out_of_flow() {
+                |cell, cell_style, _| {
+                    if cell_style.position.is_out_of_flow() {
                         return;
                     }
                     let spans = cell_style.display == Display::TableCell;
@@ -25352,7 +25549,7 @@ fn layout_cached_table_row<'a>(
         let mut height = base_height;
         let mut laid = Vec::with_capacity(active_cells.len());
         for cell in active_cells {
-            let cell_x = ctx.table_x + ctx.column_x[cell.column];
+            let cell_x = ctx.cell_x(cell);
             let cell_box = ctx.lay_out_cell(cell, cell_x, row_top);
             if let Some(ref layout) = cell_box {
                 height = height.max(layout.rect.height);
@@ -25654,7 +25851,7 @@ fn layout_table_rows_and_sections<'a>(
             continue;
         }
         for index in row_start..row_end {
-            let cell_x = ctx.table_x + ctx.column_x[grid.cells[index].column];
+            let cell_x = ctx.cell_x(&grid.cells[index]);
             let laid = ctx.lay_out_cell(&grid.cells[index], cell_x, y);
             let height = laid.as_ref().map_or(0.0, |layout| layout.rect.height);
             grid.cells[index].layout = laid;
@@ -25805,7 +26002,7 @@ fn layout_table_rows_and_sections<'a>(
         let baseline = row_baselines[cell.row];
         let vertical_shift =
             cell_content_shift(&laid_out, &cell.style, cell_padding, (height, baseline));
-        let target = (ctx.table_x + ctx.column_x[cell.column], row_y[cell.row]);
+        let target = (ctx.cell_x(cell), row_y[cell.row]);
         let offset = (target.0 - laid_out.rect.x, target.1 - laid_out.rect.y);
         if grow_height || vertical_shift != 0.0 || offset != (0.0, 0.0) {
             let laid = Rc::make_mut(&mut laid_out);
@@ -25847,18 +26044,23 @@ fn layout_table_rows_and_sections<'a>(
                     / 2.0
             };
             let laid = Rc::make_mut(&mut laid_out);
-            let (left, top) = (line_x(columns.start), line_y(rows.start));
+            let (left, right) = if ctx.style.rtl {
+                (columns.end, columns.start)
+            } else {
+                (columns.start, columns.end)
+            };
+            let top = line_y(rows.start);
             laid.rect = Rect {
-                x: left,
+                x: line_x(left),
                 y: top,
-                width: (line_x(columns.end) - left).max(0.0),
+                width: (line_x(right) - line_x(left)).max(0.0),
                 height: (line_y(rows.end) - top).max(0.0),
             };
             laid.border.widths = ResolvedEdges {
                 top: across(rows.start),
-                right: down(columns.end),
+                right: down(right),
                 bottom: across(rows.end),
-                left: down(columns.start),
+                left: down(left),
             };
         }
         cell_boxes[cell.row].push(laid_out);
@@ -25897,11 +26099,12 @@ fn layout_table_rows_and_sections<'a>(
                     let line_x =
                         |line: usize| ctx.table_x + ctx.vx[line] + cgrid.v_widths[line] / 2.0;
                     let line_y = |line: usize| hy[line] + cgrid.h_widths[line] / 2.0;
-                    let (left, top) = (line_x(0), line_y(index));
+                    let (start, end) = (line_x(0), line_x(cgrid.columns));
+                    let top = line_y(index);
                     row_box.rect = Rect {
-                        x: left,
+                        x: start.min(end),
                         y: top,
-                        width: (line_x(cgrid.columns) - left).max(0.0),
+                        width: (end - start).abs(),
                         height: (line_y(index + 1) - top).max(0.0),
                     };
                 }
@@ -26157,15 +26360,30 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             x += width + spacing_x;
         }
     }
+    if style.rtl {
+        for (x, width) in column_x.iter_mut().zip(&column_widths) {
+            *x = table_width - *x - width;
+        }
+        if let Some(ref cgrid) = grid.collapsed_grid {
+            for (x, width) in vx.iter_mut().zip(&cgrid.v_widths) {
+                *x = table_width - *x - width;
+            }
+        }
+    }
 
     let free = effective_content_width - table_width;
-    let margin_shift = if mode == LayoutMode::Flow && free > 0.0 {
+    let from_right = parent_text.rtl
+        && style.display == Display::Table
+        && style.float == Float::None
+        && !parent_text.text_align.moves_blocks();
+    let margin_shift = if mode == LayoutMode::Flow && (free > 0.0 || from_right) {
         match (
             style.margin.left == Length::Auto,
             style.margin.right == Length::Auto,
         ) {
-            (true, true) => free / 2.0,
+            (true, true) if free > 0.0 => free / 2.0,
             (true, false) => free,
+            (false, false) if from_right => free,
             (false, false) if style.display == Display::Table => {
                 free * parent_text.text_align.block_share()
             }
@@ -26322,6 +26540,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_snap: scroll_snap_for(style, font_size),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
+        from_right: style.runs_from_right(),
         flow_meta: baseline.map_or(BoxFlowMeta::None, |baseline| {
             if style.display == Display::InlineTable {
                 BoxFlowMeta::RowBaseline(baseline - rect.y)
@@ -27265,15 +27484,46 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         );
     let wraps_to_min = minimum && !one_line;
     let mut children = Vec::new();
-    for_each_display_child(
-        node,
-        &generated,
-        stylesheet,
-        &child_parent,
-        style_state,
-        0,
-        &mut |child, _, _| children.push(child),
-    );
+    match style.display {
+        Display::TableRow => for_each_table_child(
+            node,
+            stylesheet,
+            &child_parent,
+            style_state,
+            |child, _, _| children.push(Child::Element(child)),
+        ),
+        Display::Flex
+        | Display::InlineFlex
+        | Display::Grid
+        | Display::InlineGrid
+        | Display::Table
+        | Display::InlineTable
+        | Display::TableHeaderGroup
+        | Display::TableRowGroup
+        | Display::TableFooterGroup => for_each_display_child(
+            node,
+            &generated,
+            stylesheet,
+            &child_parent,
+            style_state,
+            0,
+            &mut |child, _, _| children.push(child),
+        ),
+        _ => for_each_flow_child(
+            node,
+            &generated,
+            stylesheet,
+            &child_parent,
+            style_state,
+            true,
+            if style.display == Display::Inline {
+                PseudoElement::AnonymousInlineTable
+            } else {
+                PseudoElement::AnonymousTable
+            },
+            &mut |child, _, _| children.push(child),
+        ),
+    }
     if matches!(style.display, Display::Grid | Display::InlineGrid) {
         return extras
             + bounded(measure_grid_intrinsic_width(
@@ -27424,14 +27674,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     },
                     minimum,
                 );
-                let width = if matches!(
-                    child_display,
-                    Display::Inline
-                        | Display::InlineBlock
-                        | Display::InlineFlex
-                        | Display::InlineGrid
-                ) && keeps_lines
-                {
+                let width = if child_display.is_inline_level() && keeps_lines {
                     width + std::mem::take(&mut indent)
                 } else {
                     width
@@ -27451,15 +27694,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 }
                 // a block after floats ends their line, and one that keeps clear of them sits
                 // beside them
-                if std::mem::take(&mut floats_on_line)
-                    && !matches!(
-                        child_display,
-                        Display::Inline
-                            | Display::InlineBlock
-                            | Display::InlineFlex
-                            | Display::InlineGrid
-                    )
-                {
+                if std::mem::take(&mut floats_on_line) && !child_display.is_inline_level() {
                     let beside = if keeps_clear {
                         inline + width
                     } else {
@@ -27472,23 +27707,18 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     continue;
                 }
                 let side_by_side = if wraps_to_min {
-                    nowrap_row
+                    nowrap_row || child_display == Display::TableCell
                 } else {
                     // a flex column or a grid makes blocks of its inline children, which stack
                     row_flex
+                        || child_display == Display::TableCell
                         || (!matches!(
                             style.display,
                             Display::Flex
                                 | Display::InlineFlex
                                 | Display::Grid
                                 | Display::InlineGrid
-                        ) && matches!(
-                            child_display,
-                            Display::Inline
-                                | Display::InlineBlock
-                                | Display::InlineFlex
-                                | Display::InlineGrid
-                        ))
+                        ) && child_display.is_inline_level())
                 };
                 // an inline child's own text may begin or end with a space, which collapses
                 // with those around the child and takes width only between content
@@ -29226,26 +29456,30 @@ fn finalize_scroll(
         width: layout.rect.width,
         height: layout.rect.height,
     };
-    let (raw_right, raw_bottom) =
-        raw_scroll_extent(layout, padding, contains_absolute, flow_height);
-    layout.scroll_content = scroll_content_from_raw(layout.rect, raw_right, raw_bottom, size);
+    let raw = raw_scroll_extent(
+        layout,
+        padding,
+        contains_absolute,
+        flow_height,
+        layout.from_right,
+    );
+    layout.scroll_content = scroll_content_from_raw(layout, raw, size);
     let is_document = layout.is_document();
     // clip never scrolls; hidden scrolls only when script asks
     if !matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) && !is_document {
         return;
     }
     // measured from the scrollport, the gutter one scrollbar takes cannot read as overflow
-    // on the other axis
-    let gutter = scrollbar_metrics(layout).scrollport;
-    let floor = Size {
-        width: gutter.width,
-        height: gutter.height,
-    };
-    layout.scroll_content = scroll_content_from_raw(layout.rect, raw_right, raw_bottom, floor);
-    let scrollport = scrollbar_metrics(layout).scrollport;
-    layout.scroll_content.width = layout.scroll_content.width.max(scrollport.width);
-    layout.scroll_content.height = layout.scroll_content.height.max(scrollport.height);
-    let (max_x, max_y) = scroll_limits(layout);
+    // on the other axis, and the second time without a bar that turned out not to show
+    for _ in 0..2 {
+        let port = scrollbar_metrics(layout).scrollport;
+        let floor = Size {
+            width: port.width,
+            height: port.height,
+        };
+        layout.scroll_content = scroll_content_from_raw(layout, raw, floor);
+    }
+    let span = scroll_span(layout);
     let has_snap = layout
         .scroll_snap
         .as_deref()
@@ -29262,8 +29496,7 @@ fn finalize_scroll(
                 snap_x,
                 snap_y,
                 snapport,
-                max_x,
-                max_y,
+                span,
             };
             collect_snap_targets(
                 &layout.children,
@@ -29284,14 +29517,17 @@ fn finalize_scroll(
         .get(&layout.node)
         .copied()
         .unwrap_or_default();
-    let clamped = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
-    let offset = settle_container_scroll_snap(layout, clamped, max_x, max_y, None);
+    let offset = settle_container_scroll_snap(layout, requested, span, None);
     layout.scroll_offset = offset;
     let scrollport = scrollbar_metrics(layout).scrollport;
     let border = layout.border.widths;
     let scroll_area = inner_rect(
         Rect {
-            x: scrollport.x - offset.0,
+            x: if layout.from_right {
+                scrollport.right() - layout.scroll_content.width
+            } else {
+                scrollport.x
+            } - offset.0,
             y: scrollport.y - offset.1,
             width: layout.scroll_content.width,
             height: layout.scroll_content.height,
@@ -29349,14 +29585,11 @@ pub(crate) fn rescroll(
         offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
     ) -> bool {
         if matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document() {
-            let (max_x, max_y) = scroll_limits(layout);
             let requested = offsets.get(&layout.node).copied().unwrap_or_default();
-            let clamped = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
             let offset = settle_container_scroll_snap(
                 layout,
-                clamped,
-                max_x,
-                max_y,
+                requested,
+                scroll_span(layout),
                 Some(layout.scroll_offset),
             );
             if offset != layout.scroll_offset {
@@ -29373,14 +29606,11 @@ pub(crate) fn rescroll(
         offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
     ) -> bool {
         if matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document() {
-            let (max_x, max_y) = scroll_limits(layout);
             let requested = offsets.get(&layout.node).copied().unwrap_or_default();
-            let clamped = (requested.0.clamp(0.0, max_x), requested.1.clamp(0.0, max_y));
             let offset = settle_container_scroll_snap(
                 layout,
-                clamped,
-                max_x,
-                max_y,
+                requested,
+                scroll_span(layout),
                 Some(layout.scroll_offset),
             );
             if offset != layout.scroll_offset {
@@ -29476,8 +29706,8 @@ fn inner_rect(rect: Rect, edges: ResolvedEdges) -> Rect {
     }
 }
 
-// how far right and down a box reaches as drawn, with what it lets overflow
-fn overflow_reach(layout: &LayoutBox, shift: (f32, f32)) -> (f32, f32) {
+// a box as drawn, with what it lets overflow at the bottom and at one side
+fn overflow_reach(layout: &LayoutBox, shift: (f32, f32), from_right: bool) -> Rect {
     let border = layout.border.widths;
     let is_control = layout.control.is_some() || layout.control_value.is_some();
     let reach = |axis: Overflow, size: f32, content: f32| match axis {
@@ -29486,15 +29716,42 @@ fn overflow_reach(layout: &LayoutBox, shift: (f32, f32)) -> (f32, f32) {
     };
     let [x, y] = layout.overflow_axes;
     let content = layout.scroll_content;
+    // the kept extent is of the side the box itself runs to
+    let extent = if layout.from_right == from_right || x != Overflow::Visible || is_control {
+        content.width
+    } else {
+        let contains_absolute =
+            layout.position != Position::Static || layout.anchoring.contains_absolute();
+        let padding = ResolvedEdges::default();
+        let (far, _) = raw_scroll_extent(layout, padding, contains_absolute, 0.0, from_right);
+        if from_right {
+            layout.rect.right() - far
+        } else {
+            far - layout.rect.x
+        }
+    };
+    let end = if from_right {
+        border.left
+    } else {
+        border.right
+    };
+    let width = reach(x, layout.rect.width, extent - end);
+    let past_left = if from_right {
+        width - layout.rect.width
+    } else {
+        0.0
+    };
     let rect = Rect {
-        x: layout.rect.x + shift.0 + layout.visual_offset.0,
+        x: layout.rect.x + shift.0 + layout.visual_offset.0 - past_left,
         y: layout.rect.y + shift.1 + layout.visual_offset.1,
-        width: reach(x, layout.rect.width, content.width - border.right),
+        width,
         height: reach(y, layout.rect.height, content.height - border.bottom),
     };
     let transform = layout.transform.as_deref();
-    let drawn = transformed_client_rect(rect, transform.map(|own| own.about(rect.x, rect.y)));
-    (drawn.right(), drawn.bottom())
+    transformed_client_rect(
+        rect,
+        transform.map(|own| own.about(rect.x + past_left, rect.y)),
+    )
 }
 
 // the absolute boxes inside static ones, which the nearest box to contain them reaches around
@@ -29520,12 +29777,14 @@ fn for_each_outlying_box(
     }
 }
 
-// in border box coordinates, so the extent counts both borders as the scrollport does
+// how far down a box's content goes, and how far away from the side it starts at, in border box
+// coordinates, so the extent counts both borders as the scrollport does
 fn raw_scroll_extent(
     layout: &LayoutBox,
     padding: ResolvedEdges,
     contains_absolute: bool,
     flow_height: f32,
+    from_right: bool,
 ) -> (f32, f32) {
     let border = layout.border.widths;
     // as in chromium, what is in a scroller's flow carries the end padding with it, margins
@@ -29533,17 +29792,37 @@ fn raw_scroll_extent(
     let scrolls =
         matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document();
     let end = match scrolls {
+        true if from_right => (padding.left, padding.bottom),
         true => (padding.right, padding.bottom),
         false => (0.0, 0.0),
     };
-    let mut right = layout.rect.x;
+    let further = |far: f32, (left, right): (f32, f32)| {
+        if from_right {
+            far.min(left - end.0)
+        } else {
+            far.max(right + end.0)
+        }
+    };
     let mut bottom = layout.rect.y;
+    let mut far = if from_right {
+        layout.rect.right()
+    } else {
+        layout.rect.x
+    };
     for run in &layout.text {
-        right = right.max(run.x + run.width + end.0);
+        far = further(far, (run.x, run.x + run.width));
     }
     if !layout.text.is_empty() {
         bottom = bottom.max(layout.rect.y + border.top + padding.top + flow_height + end.1);
     }
+    let drawn = |far: f32, bottom: f32, reach: Rect| {
+        let far = if from_right {
+            far.min(reach.x)
+        } else {
+            far.max(reach.right())
+        };
+        (far, bottom.max(reach.bottom()))
+    };
     let shift = layout.child_shift;
     for child in &layout.children {
         if child.position == Position::Fixed
@@ -29551,37 +29830,50 @@ fn raw_scroll_extent(
         {
             continue;
         }
-        let reach = overflow_reach(child, shift);
-        (right, bottom) = (right.max(reach.0), bottom.max(reach.1));
+        (far, bottom) = drawn(far, bottom, overflow_reach(child, shift, from_right));
         if scrolls && child.position != Position::Absolute && !child.inline {
             let (rect, margin, offset) = (child.rect, child.margin, child.visual_offset);
-            right = right.max(rect.right() + shift.0 + offset.0 + margin.right + end.0);
+            let left = rect.x + shift.0 + offset.0 - margin.left;
+            let right = rect.right() + shift.0 + offset.0 + margin.right;
+            far = further(far, (left, right));
             bottom = bottom.max(rect.bottom() + shift.1 + offset.1 + margin.bottom + end.1);
         }
     }
     if contains_absolute {
         for_each_outlying_box(&layout.children, shift, &mut |child, shift| {
-            let reach = overflow_reach(child, shift);
-            (right, bottom) = (right.max(reach.0), bottom.max(reach.1));
+            (far, bottom) = drawn(far, bottom, overflow_reach(child, shift, from_right));
         });
     }
-    (right + border.right, bottom + border.bottom)
+    let far = if from_right {
+        far - border.left
+    } else {
+        far + border.right
+    };
+    (far, bottom + border.bottom)
 }
 
-fn scroll_content_from_raw(rect: Rect, raw_right: f32, raw_bottom: f32, floor: Size) -> Size {
+fn scroll_content_from_raw(layout: &LayoutBox, (far, bottom): (f32, f32), floor: Size) -> Size {
     // rounding in the sums below must not read as overflow
     const SLACK: f32 = 0.01;
-    let extent = |far: f32, start: f32, size: f32| {
-        let measured = far.max(start + size) - start;
+    let extent = |measured: f32, size: f32| {
         if measured > size + SLACK {
             measured
         } else {
             size
         }
     };
+    let rect = layout.rect;
+    let across = if !layout.from_right {
+        far - rect.x
+    } else if layout.is_document() {
+        // the page's bar is at the right, where its content starts beside it
+        rect.x + floor.width - far
+    } else {
+        rect.right() - far
+    };
     Size {
-        width: extent(raw_right, rect.x, floor.width),
-        height: extent(raw_bottom, rect.y, floor.height),
+        width: extent(across, floor.width),
+        height: extent(bottom - rect.y, floor.height),
     }
 }
 
@@ -29720,8 +30012,13 @@ fn dom_subtree_may_need_bidi(subject: Subject<'_>, depth: usize) -> bool {
     if depth > 64 {
         return true;
     }
-    if let Some((_, content)) = subject.generated {
-        return text_may_need_bidi(content);
+    if let Some((pseudo, content)) = subject.generated {
+        return matches!(
+            pseudo,
+            PseudoElement::AnonymousTable(_)
+                | PseudoElement::AnonymousInlineTable(_)
+                | PseudoElement::AnonymousCell(_)
+        ) || text_may_need_bidi(content);
     }
     if let Some(element) = subject.element() {
         if matches!(element.name.as_str(), "bdo" | "bdi") || element.attr("dir").is_some() {
@@ -30087,7 +30384,14 @@ impl BidiBuilder {
 
         if depth < 64 {
             let generated = node.generated_content(stylesheet, style_state);
-            for child in node.children(&generated, stylesheet, &child_parent, style_state) {
+            for child in flow_children(
+                node,
+                &generated,
+                stylesheet,
+                &child_parent,
+                style_state,
+                PseudoElement::AnonymousInlineTable,
+            ) {
                 match child {
                     Child::Text(_, value) => self.push_text(value, style.space_collapse),
                     Child::Element(child) => {
@@ -30749,12 +31053,15 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     };
     if style.display == Display::Contents {
         let generated = node.generated_content(stylesheet, style_state);
-        node.for_each_child(
+        for_each_flow_child(
+            node,
             &generated,
             stylesheet,
             &child_parent,
             style_state,
-            |child| match child {
+            false,
+            PseudoElement::AnonymousInlineTable,
+            &mut |child, _, _| match child {
                 Child::Text(text_node, value) => {
                     let source = source_in(node.document, text_node, value);
                     append_inline_text(value, child_context, source, text, line)
@@ -30815,12 +31122,15 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     line.push_edge(decoration, true, side_widths.0);
     line.nesting.push(decoration);
     let generated = node.generated_content(stylesheet, style_state);
-    node.for_each_child(
+    for_each_flow_child(
+        node,
         &generated,
         stylesheet,
         &child_parent,
         style_state,
-        |child| match child {
+        false,
+        PseudoElement::AnonymousInlineTable,
+        &mut |child, _, _| match child {
             Child::Text(text_node, value) => {
                 let source = source_in(node.document, text_node, value);
                 append_inline_text(value, child_context, source, text, line)
@@ -32874,7 +33184,8 @@ fn flush_line_inner(
     let clamp = line.clamp();
     let truncated = line.ellipsis && line.used > available + 0.5;
     // a line that a clamp cuts keeps the place it had without the ellipsis, as in chromium
-    let end = (available - line.used).max(0.0);
+    let used = line.used;
+    let end = (available - used).max(0.0);
     if truncated || clamp.as_ref().is_some_and(|clamp| clamp.cuts_this_line()) {
         truncate_with_ellipsis(line, available);
     } else if align == TextAlign::Justify {
@@ -32886,7 +33197,13 @@ fn flush_line_inner(
     } else {
         line.aligned_offset(align, end)
     };
-    let offset = if line.rtl { end - start } else { start };
+    let offset = match (line.rtl, truncated) {
+        (true, true) => (available - line.used).max(0.0),
+        // a line too long for its block runs out of it at the left
+        (true, false) if used > available => available - used,
+        (true, false) => end - start,
+        (false, _) => start,
+    };
     let mut x = content_x + line.left + offset;
     let line_start = x;
     let (mut above, mut below) = match line.strut {
@@ -34798,6 +35115,7 @@ impl LayoutBox {
             svg,
             scrollbar,
             stable_gutter,
+            from_right,
             flow_meta: _,
             margin: _,
             child_shift: _,
@@ -34859,7 +35177,8 @@ impl LayoutBox {
             && *scroll_offset == other.scroll_offset
             && *svg == other.svg
             && *scrollbar == other.scrollbar
-            && *stable_gutter == other.stable_gutter;
+            && *stable_gutter == other.stable_gutter
+            && *from_right == other.from_right;
         if !style_same {
             return PaintDiff::Visual;
         }
@@ -37489,8 +37808,8 @@ mod tests {
             .scroll_target(10.0, 10.0, (0.0, 1.0))
             .expect("point should resolve to the scroll container");
         assert_eq!(target.node, document.node_at(&[1]));
-        assert_eq!(target.max_x, 55.0);
-        assert_eq!(target.max_y, 55.0);
+        assert_eq!(target.span.x, (0.0, 55.0));
+        assert_eq!(target.span.y, (0.0, 55.0));
         let canvas = result.paint();
         let inside = ((4 * canvas.width() + 10) * 4) as usize;
         let outside = ((4 * canvas.width() + 50) * 4) as usize;
@@ -38815,7 +39134,7 @@ mod tests {
             .scroll_target(10.0, 10.0, (0.0, 1.0))
             .expect("viewport should expose the document scroll target");
         assert_eq!(target.node, document.root());
-        assert_eq!(target.max_y, 60.0);
+        assert_eq!(target.span.y, (0.0, 60.0));
     }
 
     #[test]
@@ -40383,5 +40702,176 @@ mod tests {
             lbl.rect.x,
             ic.rect.x + ic.rect.width
         );
+    }
+
+    // the box of each element with an id, as "id x,y,w,h"
+    fn placed(markup: &str) -> Vec<String> {
+        let document = Document::parse_markup(markup).expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        let index = result.box_index();
+        document
+            .descendants(document.root())
+            .filter_map(|node| {
+                let id = document.attribute(node, "id")?;
+                let rect = index.get(&node)?.first()?.rect;
+                Some(format!(
+                    "{id} {},{},{},{}",
+                    rect.x, rect.y, rect.width, rect.height
+                ))
+            })
+            .collect()
+    }
+
+    const PLAIN: &str = "<style>* { margin: 0; padding: 0; } table { border-spacing: 0; } i { display: block; width: 30px; height: 20px; } .t { display: table; } .r { display: table-row; } .c { display: table-cell; }</style>";
+
+    #[test]
+    fn table_parts_without_a_table_get_one() {
+        let at = |body: &str| placed(&format!("{PLAIN}<div>{body}</div>"));
+        // neighbouring cells share a row, and a block between them ends it
+        assert_eq!(
+            at(
+                "<div id=a><div class=c id=b><i></i></div> <div class=c id=c><i></i></div><div id=d>x</div><div class=c id=e><i></i></div></div>"
+            )[1..3],
+            ["b 0,0,30,20", "c 30,0,30,20"]
+        );
+        // so do rows, which then line up their columns
+        assert_eq!(
+            at(
+                "<div class=r id=a><div class=c><i></i></div><div class=c id=b><i></i></div></div><div class=r id=c><div class=c id=d style='width: 50px'><i></i></div></div>"
+            ),
+            [
+                "a 0,0,80,20",
+                "b 50,0,30,20",
+                "c 0,20,80,20",
+                "d 0,20,50,20"
+            ]
+        );
+        // what is loose in a table or a row is put in a cell
+        assert_eq!(
+            at(
+                "<div class=t id=a><i id=b></i><div class=r id=c><i id=d></i><div class=c id=e><i></i></div></div></div>"
+            ),
+            [
+                "a 0,0,60,40",
+                "b 0,0,30,20",
+                "c 0,20,60,20",
+                "d 0,20,30,20",
+                "e 30,20,30,20"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_float_is_as_wide_as_the_line_with_its_cells() {
+        assert!(
+            placed(&format!(
+                "{PLAIN}<div id=a style='float: left'><span><span style='display: inline-block; width: 40px'></span><span class=c><i></i></span></span></div>"
+            ))[0]
+                .starts_with("a 0,0,70,")
+        );
+    }
+
+    #[test]
+    fn blocks_in_a_line_from_the_right_start_there() {
+        let at = |body: &str| placed(&format!("{PLAIN}<div dir=rtl>{body}</div>"));
+        assert_eq!(
+            at(
+                "<i id=a></i><i id=b style='margin-right: 10px'></i><i id=c style='width: 500px'></i>"
+            ),
+            ["a 370,0,30,20", "b 360,20,30,20", "c -100,40,500,20"]
+        );
+        // auto margins and the legacy alignments keep their say
+        assert_eq!(
+            at(
+                "<i id=a style='margin: 0 auto'></i><div align=left><i id=b></i></div><div dir=ltr id=c style='width: 100px'><i id=d></i></div>"
+            ),
+            [
+                "a 185,0,30,20",
+                "b 0,20,30,20",
+                "c 300,40,100,20",
+                "d 300,40,30,20"
+            ]
+        );
+    }
+
+    #[test]
+    fn tables_from_the_right_place_their_columns_there() {
+        let at = |body: &str| placed(&format!("{PLAIN}<div dir=rtl>{body}</div>"));
+        assert_eq!(
+            at(
+                "<table id=a><tr><td id=b><i></i><td id=c style='width: 50px'><i></i><tr><td id=d colspan=2><i></i></table>"
+            ),
+            [
+                "a 320,0,80,40",
+                "b 370,0,30,20",
+                "c 320,0,50,20",
+                "d 320,20,80,20"
+            ]
+        );
+        assert_eq!(
+            at(
+                "<table id=a style='border-collapse: collapse'><tr id=r><td id=b style='border: 2px solid'><i></i><td id=c style='border: 2px solid'><i></i></table>"
+            ),
+            [
+                "a 334,0,66,24",
+                "r 335,1,64,22",
+                "b 367,1,32,22",
+                "c 335,1,32,22"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_box_filled_from_the_right_scrolls_to_the_left() {
+        let document = Document::parse_markup(
+            r#"<html><head><style>
+                body { margin: 0 }
+                #a, #b { direction: rtl; width: 100px; height: 60px }
+                #a { overflow-x: auto; scrollbar-width: none }
+                #b { overflow-y: scroll }
+                #wide { width: 240px; height: 10px }
+                #tall { height: 200px }
+            </style></head><body>
+                <div id="a"><div id="wide"></div></div>
+                <div id="b"><div id="tall"></div></div>
+            </body></html>"#,
+        )
+        .unwrap();
+        let sheet = Stylesheet::parse(&document.style_text()).unwrap();
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let id = |name| document.find_element_by_id(name).unwrap();
+        let (a, b, wide, tall) = (id("a"), id("b"), id("wide"), id("tall"));
+        for (asked, at, x) in [
+            (0.0, 0.0, -140.0),
+            (-50.0, -50.0, -90.0),
+            (-1000.0, -140.0, 0.0),
+            (30.0, 0.0, -140.0),
+        ] {
+            let mut state = StyleState::default();
+            state.scroll_offsets.make_mut().insert(a, (asked, 0.0));
+            let result = layout_with_state(&document, &sheet, viewport, &state);
+            let index = result.box_index();
+            assert_eq!(
+                find_box_by_node(&result.root, a).unwrap().scroll_offset.0,
+                at
+            );
+            assert_eq!(index[&wide][0].rect.x, x);
+            let content = index[&tall][0].rect;
+            let scroller = scrollbar_metrics(find_box_by_node(&result.root, b).unwrap());
+            let track = scroller.vertical_track.unwrap();
+            assert_eq!(track.x, 0.0);
+            assert_eq!((content.x, content.right()), (track.width, 100.0));
+        }
     }
 }

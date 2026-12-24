@@ -2887,12 +2887,11 @@ fn render(
                 .resolve(frame.size.1, font_size)
                 .or_else(|| length_attribute(element, "height", frame.size.1, font_size))
                 .unwrap_or(0.0);
-            if width > 0.0
-                && height > 0.0
-                && let Some(layout_fn) = walk.foreign_layout
-            {
+            if let Some(layout_fn) = walk.foreign_layout {
+                // its content is laid out at any size, and is drawn when it has one
+                let drawn = width > 0.0 && height > 0.0;
                 let fo_local: Extent = [x, y, x + width, y + height];
-                local_bbox = Some(fo_local);
+                local_bbox = drawn.then_some(fo_local);
                 let child_text = parent.1.child(&style);
                 if let Some(layout) = layout_fn(node, width, height, &style, &child_text, font_size)
                 {
@@ -2905,8 +2904,9 @@ fn render(
                         clip: style.overflow != crate::css::Overflow::Visible,
                         layout,
                     };
-                    if style.visibility == Visibility::Visible
-                        || has_visible_descendant(&item.layout)
+                    if drawn
+                        && (style.visibility == Visibility::Visible
+                            || has_visible_descendant(&item.layout))
                     {
                         target.push(Item::ForeignObject(item.clone()));
                     }
@@ -2929,7 +2929,11 @@ fn render(
                         .iter()
                         .map(|p| p.1)
                         .fold(f32::NEG_INFINITY, f32::max);
-                    Some([min_x, min_y, max_x, max_y])
+                    let extent = [min_x, min_y, max_x, max_y];
+                    if !drawn && walk.using.is_empty() {
+                        walk.extents.push((node, extent));
+                    }
+                    drawn.then_some(extent)
                 } else {
                     None
                 }
