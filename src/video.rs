@@ -5540,7 +5540,7 @@ mod mp4 {
                 }
             }
         }
-        (end > 0).then(|| end as f64 / scale)
+        (end > 0).then_some(end as f64 / scale)
     }
 }
 
@@ -6058,10 +6058,10 @@ mod platform {
                             Err("gstreamer gave a sample it could not map".to_string())
                         } else {
                             let pts = (*buffer).pts;
-                            let time = (pts != CLOCK_TIME_NONE).then(|| pts as f64 / NANOSECONDS);
+                            let time = (pts != CLOCK_TIME_NONE).then_some(pts as f64 / NANOSECONDS);
                             let duration = (*buffer).duration;
                             let duration = (duration != CLOCK_TIME_NONE && duration > 0)
-                                .then(|| duration as f64 / NANOSECONDS);
+                                .then_some(duration as f64 / NANOSECONDS);
                             let bytes = match map.size {
                                 0 => &[][..],
                                 size => std::slice::from_raw_parts(map.data, size),

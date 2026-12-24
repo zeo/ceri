@@ -435,7 +435,7 @@ impl Gradient {
             let grows = |t: f32| self.from.2 + t * dr >= 0.0;
             if a.abs() < 1e-6 {
                 (b.abs() > 1e-6)
-                    .then(|| c / (2.0 * b))
+                    .then_some(c / (2.0 * b))
                     .filter(|&t| grows(t))?
             } else {
                 let root = b * b - a * c;
@@ -672,16 +672,14 @@ impl Default for DrawState {
 fn inverse(matrix: Affine) -> Option<Affine> {
     let [a, b, c, d, e, f] = matrix;
     let determinant = a * d - b * c;
-    (determinant.is_finite() && determinant.abs() > f32::EPSILON).then(|| {
-        [
-            d / determinant,
-            -b / determinant,
-            -c / determinant,
-            a / determinant,
-            (c * f - d * e) / determinant,
-            (b * e - a * f) / determinant,
-        ]
-    })
+    (determinant.is_finite() && determinant.abs() > f32::EPSILON).then_some([
+        d / determinant,
+        -b / determinant,
+        -c / determinant,
+        a / determinant,
+        (c * f - d * e) / determinant,
+        (b * e - a * f) / determinant,
+    ])
 }
 
 fn map_segment(matrix: Affine, segment: Segment) -> Segment {

@@ -782,7 +782,7 @@ impl<'a> Lexer<'a> {
             '0' if !self.peek_char().is_some_and(|next| next.is_ascii_digit()) => {
                 EscapedUnit::Char('\0')
             }
-            '1'..='7' | '0' => {
+            '0'..='7' => {
                 if template {
                     return Err(self.error(start, "octal escapes are not allowed in templates"));
                 }

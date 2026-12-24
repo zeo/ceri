@@ -7393,7 +7393,7 @@ impl LayoutDocument {
         let (a, b, c, d) = (a - left, b - top, c - left, d - top);
         let scale = a * d - b * c;
         let (x, y) = (x - left, y - top);
-        (scale != 0.0).then(|| ((x * d - y * c) / scale, (y * a - x * b) / scale))
+        (scale != 0.0).then_some(((x * d - y * c) / scale, (y * a - x * b) / scale))
     }
 
     // what scrolling at a point moves: the innermost scroller with somewhere left to go that
