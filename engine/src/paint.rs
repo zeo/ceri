@@ -12173,7 +12173,7 @@ thread_local! {
 // the scenes of the svg images drawn last, which a page of icons asks for again every frame
 const MOST_VECTOR_SCENES: usize = 256;
 
-fn vector_scene(
+pub(crate) fn vector_scene(
     vector: &std::sync::Arc<crate::image::Vector>,
     size: (f32, f32),
 ) -> Option<Rc<crate::svg::Scene>> {
@@ -14649,21 +14649,7 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
             })
         } else {
             let tap = Tap::at((pixel as f32 + 0.5 - origin) * step - 0.5, size, repeat);
-            // a sample halfway between two texels takes the lower one, as chromium does
-            Some(if nearest {
-                let at = if tap.fraction > 0.5 {
-                    tap.far
-                } else {
-                    tap.near
-                };
-                Tap {
-                    near: at,
-                    far: at,
-                    fraction: 0.0,
-                }
-            } else {
-                tap
-            })
+            Some(if nearest { tap.nearest() } else { tap })
         }
     };
     let shape = rounded.then_some(&area_device);
@@ -14790,14 +14776,14 @@ fn wrap_or_none(position: f32, size: u32, repeat: bool) -> Option<u32> {
 // the two texels either side of a sample position along one axis, and how far past the near
 // one it lies
 #[derive(Clone, Copy)]
-struct Tap {
+pub(crate) struct Tap {
     near: u32,
     far: u32,
     fraction: f32,
 }
 
 impl Tap {
-    fn at(position: f32, size: u32, repeat: bool) -> Self {
+    pub(crate) fn at(position: f32, size: u32, repeat: bool) -> Self {
         let floor = position.floor();
         let index = |position: f32| -> u32 {
             let position = position as i64;
@@ -14814,6 +14800,21 @@ impl Tap {
         }
     }
 
+    // the one texel a nearest sample takes: halfway between two it is the lower one, as
+    // chromium does
+    pub(crate) fn nearest(self) -> Self {
+        let at = if self.fraction > 0.5 {
+            self.far
+        } else {
+            self.near
+        };
+        Self {
+            near: at,
+            far: at,
+            fraction: 0.0,
+        }
+    }
+
     // the far texel's weight in 256ths, the subtexel precision of GPU texture filtering
     fn weight(self) -> u32 {
         (self.fraction * 256.0 + 0.5) as u32
@@ -14821,7 +14822,7 @@ impl Tap {
 }
 
 // interpolates in premultiplied alpha so transparent neighbours do not darken edges
-fn blend_taps(image: &Image, x: Tap, y: Tap) -> Color {
+pub(crate) fn blend_taps(image: &Image, x: Tap, y: Tap) -> Color {
     let texels = [
         (x.near, y.near),
         (x.far, y.near),

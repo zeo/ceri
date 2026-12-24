@@ -182,7 +182,7 @@ pub use dates::TimeZone;
 pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
 pub(crate) use frame_views::{FrameNodes, FramePaint};
 pub(crate) use geometry::LayoutInputs;
-pub(crate) use images::image_key;
+pub(crate) use images::{image_key, image_reference, is_drawn_image};
 pub(crate) use inspector::{Answer, NodeArgument, NodeCall, encoded_body, frame_id, set_frame_id};
 pub(crate) use interfaces::content_editable_state;
 pub(crate) use websocket::accept_key;
@@ -2917,6 +2917,7 @@ fn list_elements(document: &Document) -> [Vec<NodeId>; 6] {
             "canvas" => lists[2].push(node),
             "video" => lists[3].push(node),
             "img" => lists[4].push(node),
+            "image" if element.namespace == crate::dom::Namespace::Svg => lists[4].push(node),
             "iframe" if element.namespace == crate::dom::Namespace::Html => lists[5].push(node),
             _ => {}
         }

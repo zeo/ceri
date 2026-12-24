@@ -1915,7 +1915,7 @@ impl LayoutKey {
                 "frame: layout key moved by scroll",
             ),
             (
-                last.image_sizes != next.image_sizes,
+                last.image_sizes != next.image_sizes || last.pictures != next.pictures,
                 "frame: layout key moved by image sizes",
             ),
             (
@@ -5412,6 +5412,7 @@ impl Browser {
         let lists = page.runtime.element_lists();
         if !lists[2].is_empty() || !lists[3].is_empty() || !lists[4].is_empty() {
             let mut image_sizes = BTreeMap::new();
+            let mut pictures = BTreeMap::new();
             if let Some(base) = self.current_url.as_ref() {
                 let _profile = crate::profile::scope("frame: images");
                 for &node in &lists[4] {
@@ -5421,13 +5422,17 @@ impl Browser {
                     let (source, density) = page
                         .runtime
                         .chosen_image_source(node)
-                        .or_else(|| document.attribute(node, "src").map(|src| (src, 1.0)))
+                        .or_else(|| crate::script::image_reference(&document, node))
                         .unzip();
                     let image = source.and_then(|source| {
                         let policy = crate::script::asked_policy(&document, node);
                         self.image_for(page, base, source, policy)
                     });
-                    if let (Some(image), Some(density)) = (image, density) {
+                    if crate::script::is_drawn_image(&document, node) {
+                        if let Some(image) = image {
+                            pictures.insert(node, crate::image::Picture(image));
+                        }
+                    } else if let (Some(image), Some(density)) = (image, density) {
                         image_sizes.insert(node, image.natural(density));
                     } else if page.runtime.image_failed(node) {
                         image_sizes.insert(node, Natural::FAILED);
@@ -5442,6 +5447,7 @@ impl Browser {
                 image_sizes.insert(node, Natural::of(page.runtime.video_size(node)));
             }
             style_state.image_sizes = Shared::from_value(image_sizes);
+            style_state.pictures = Shared::from_value(pictures);
         }
         style_state.container_sizes = self.container_sizes.borrow().clone();
         let mut keyed_state = style_state.clone();
@@ -5621,6 +5627,7 @@ impl Browser {
             animation_clocks: style_state.animation_clocks.clone(),
             image_sizes: style_state.image_sizes.clone(),
             marker_images: style_state.marker_images.clone(),
+            pictures: style_state.pictures.clone(),
             container_sizes: style_state.container_sizes.clone(),
             ..StyleState::default()
         };
@@ -19064,6 +19071,90 @@ b</code></pre>
                 "b,5,2,20,10,5,2,20,10",
                 "c,50,50,10,10,50,50,10,10",
                 "d,15,12,20,10,5,2,20,10",
+            ]
+        );
+    }
+
+    // red on the left half and blue on the right, twice as wide as high
+    const HALVES: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='20' height='20' fill='red'/%3E%3Crect x='20' width='20' height='20' fill='blue'/%3E%3C/svg%3E";
+
+    #[test]
+    fn an_svg_image_draws_its_picture_fitted_into_its_rectangle() {
+        let source = format!(
+            r##"<style>*{{margin:0}}svg{{display:block}}</style><svg width=200 height=100>
+            <image href="{HALVES}" width=40 height=40></image>
+            <image xlink:href="{HALVES}" x=50 width=40 height=40 preserveAspectRatio=none></image>
+            <image href="{HALVES}" x=100 width=20 height=40 preserveAspectRatio="xMinYMin slice"></image>
+            <image href="{HALVES}" x=130 width=40 height=20 visibility=hidden></image>
+            <image href="/rgb8.png" y=50 width=130 height=70 preserveAspectRatio=none image-rendering=pixelated></image>
+            <g transform="translate(200 50) rotate(90)" opacity=0.5><image href="{HALVES}"></image></g>
+            </svg>"##
+        );
+        let (_, _, canvas) = image_page(&source, 200.0, 120.0);
+        let at = |x, y| {
+            let [red, green, blue, _] = pixel_at(&canvas, x, y);
+            (red, green, blue)
+        };
+        const WHITE: (u8, u8, u8) = (255, 255, 255);
+        const RED: (u8, u8, u8) = (255, 0, 0);
+        const BLUE: (u8, u8, u8) = (0, 0, 255);
+        assert_eq!(
+            [at(5, 5), at(5, 20), at(35, 20), at(5, 35)],
+            [WHITE, RED, BLUE, WHITE]
+        );
+        assert_eq!([at(55, 2), at(85, 38), at(95, 20)], [RED, BLUE, WHITE]);
+        assert_eq!([at(105, 2), at(118, 38), at(122, 20)], [RED, RED, WHITE]);
+        assert_eq!(at(140, 10), WHITE);
+        assert_eq!(
+            [at(5, 55), at(15, 55), at(25, 55)],
+            [(0, 0, 40), (19, 5, 51), (38, 10, 62)]
+        );
+        let (top, bottom) = (at(190, 60), at(190, 80));
+        assert!(top.0 == 255 && (126..=129).contains(&top.2), "{top:?}");
+        assert!(
+            bottom.2 == 255 && (126..=129).contains(&bottom.0),
+            "{bottom:?}"
+        );
+    }
+
+    #[test]
+    fn an_svg_image_loads_and_measures_as_the_picture_it_shows() {
+        let source = format!(
+            r##"<style>*{{margin:0}}</style><svg width=400 height=300>
+            <image id=a href="{HALVES}"></image><image id=b href="{HALVES}" width=80></image>
+            <image id=c href="{HALVES}" height=40></image><image id=d href="{HALVES}" width=0 height=20></image>
+            <image id=e href="{HALVES}" style="width:50%;height:10px"></image>
+            <image id=f href="/none.png" width=30 height=30></image><image id=g width=20 height=20></image>
+            </svg><script>const byId = id => document.getElementById(id);
+            const size = id => {{ const box = byId(id).getBBox(), style = getComputedStyle(byId(id));
+                return [box.width, box.height, style.width, style.height].join(); }};
+            const context = document.createElement('canvas').getContext('2d');
+            const draw = id => {{ try {{ context.drawImage(byId(id), 0, 0);
+                return context.getImageData(5, 5, 1, 1).data.join(); }} catch (e) {{ return e.name; }} }};
+            byId('a').addEventListener('load', e => {{
+                for (const id of 'abcdefg') console.log(id, size(id));
+                console.log(e.type, e.bubbles, draw('a'), draw('f'), draw('g'));
+                byId('a').onload = () => console.log('again', size('a'));
+                byId('a').setAttribute('href', '/rgb8.png');
+            }}, {{ once: true }});
+            byId('f').onerror = () => console.log('error');</script>"##
+        );
+        let (mut browser, _, _) = image_page(&source, 400.0, 300.0);
+        browser.advance_time(50).expect("time should pass");
+        let mut found = logs(&browser);
+        found.retain(|line| line != "error");
+        assert_eq!(
+            found,
+            [
+                "a 40,20,40px,20px",
+                "b 80,40,80px,40px",
+                "c 80,40,80px,40px",
+                "d 0,0,0px,20px",
+                "e 200,10,200px,10px",
+                "f 30,30,30px,30px",
+                "g 20,20,20px,20px",
+                "load false 255,0,0,255 InvalidStateError InvalidStateError",
+                "again 13,7,13px,7px",
             ]
         );
     }

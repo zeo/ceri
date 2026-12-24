@@ -1891,6 +1891,7 @@ impl ScriptRuntime {
         state.animation_clocks = extras.animation_clocks.clone();
         state.image_sizes = extras.image_sizes.clone();
         state.marker_images = extras.marker_images.clone();
+        state.pictures = extras.pictures.clone();
         // a canvas and a video know their own sizes before the page has first laid out
         let lists = self.element_lists();
         if !lists[2].is_empty() || !lists[3].is_empty() {
@@ -2809,6 +2810,29 @@ impl ScriptRuntime {
         self.svg_rect_value([left, top, right - left, bottom - top])
     }
 
+    // the size an svg image is drawn at, which its computed width and height give
+    fn drawn_picture_side(&self, node: NodeId, property: &str) -> Option<String> {
+        if !super::images::is_drawn_image(&self.document.borrow(), node) {
+            return None;
+        }
+        let reference = self.svg_viewport(node);
+        let picture = (self.layout_inputs.as_ref()?.borrow().extras.pictures)
+            .get(&node)
+            .cloned();
+        let [left, top, right, bottom] = self.with_style(node, |style, font_size| {
+            let document = self.document.borrow();
+            let element = document.element(node)?;
+            let shown = picture.as_ref().map(|picture| &*picture.0);
+            Some(crate::svg::picture_rect(
+                element, style, reference, font_size, shown,
+            ))
+        })??;
+        Some(px(match property {
+            "width" => right - left,
+            _ => bottom - top,
+        }))
+    }
+
     // the computed transform or transform-origin of a part of a drawing, against the box that
     // transform-box names
     fn drawn_transform(&self, node: NodeId, property: &str, value: &str) -> Option<String> {
@@ -3563,6 +3587,11 @@ impl ScriptRuntime {
                     values.insert(property.to_string(), text);
                 }
             }
+            for property in ["width", "height"] {
+                if let Some(text) = self.drawn_picture_side(node, property) {
+                    values.insert(property.to_string(), text);
+                }
+            }
         }
         if let Some(value) = values.get_mut("transform")
             && value != "none"
@@ -3911,6 +3940,11 @@ impl ScriptRuntime {
         }
         if matches!(property, "transform" | "transform-origin")
             && let Some(text) = self.drawn_transform(node, property, &value)
+        {
+            return Some(text);
+        }
+        if matches!(property, "width" | "height")
+            && let Some(text) = self.drawn_picture_side(node, property)
         {
             return Some(text);
         }

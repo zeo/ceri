@@ -1111,6 +1111,9 @@ static INTERFACES: &[Interface] = &[
                 Animated("preserveAspectRatio", AspectRatio, "xMidYMid meet"),
             ),
             ("href", SVG_HREF),
+            ("crossOrigin", ReadWrite),
+            ("decoding", ReadWrite),
+            ("decode", Method(0)),
         ],
     },
     Interface {

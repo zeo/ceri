@@ -359,6 +359,7 @@ impl ScriptRuntime {
             user_interacted: Shared::from_value(nodes.set(&page.user_interacted)),
             script_animations: Shared::from_value(animations),
             image_sizes: Shared::from_value(image_sizes),
+            pictures: Shared::from_value(self.pictures_in(nodes)),
             clock: self.clock.saturating_sub(opened),
             ..StyleState::default()
         }

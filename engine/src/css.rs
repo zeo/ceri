@@ -3376,6 +3376,7 @@ impl CustomPropertyPass {
             custom_properties: Shared::default(),
             image_sizes: Shared::default(),
             marker_images: Shared::default(),
+            pictures: Shared::default(),
             root: None,
             ..state.clone()
         }
@@ -4910,6 +4911,7 @@ macro_rules! impl_empty_shared {
 
 impl_empty_shared!(
     BTreeMap<crate::image::ImageSource, Option<crate::image::Natural>>,
+    BTreeMap<NodeId, crate::image::Picture>,
     BTreeSet<NodeId>,
     BTreeMap<NodeId, (f32, f32)>,
     BTreeMap<NodeId, String>,
@@ -4982,6 +4984,8 @@ pub(crate) struct StyleState {
     pub(crate) root: Option<NodeId>,
     // what decoded images, canvases and videos tell layout, keyed by their element
     pub(crate) image_sizes: Shared<BTreeMap<NodeId, crate::image::Natural>>,
+    // what each svg image element shows
+    pub(crate) pictures: Shared<BTreeMap<NodeId, crate::image::Picture>>,
     // the pictures list markers and content have asked for, none for one that failed to load
     pub(crate) marker_images:
         Shared<BTreeMap<crate::image::ImageSource, Option<crate::image::Natural>>>,
@@ -5070,6 +5074,7 @@ impl StyleState {
             && self.root == other.root
             && self.image_sizes == other.image_sizes
             && self.marker_images == other.marker_images
+            && self.pictures == other.pictures
             && self.animation_clocks == other.animation_clocks
             && self.script_animations == other.script_animations
             && self.container_sizes == other.container_sizes
@@ -5109,6 +5114,7 @@ impl StyleState {
             && self.root == other.root
             && self.image_sizes == other.image_sizes
             && self.marker_images == other.marker_images
+            && self.pictures == other.pictures
             && self.animation_clocks == other.animation_clocks
             && self.script_animations == other.script_animations
             && self.container_sizes == other.container_sizes
@@ -5147,6 +5153,7 @@ impl StyleState {
             && self.transitions == other.transitions
             && self.image_sizes == other.image_sizes
             && self.marker_images == other.marker_images
+            && self.pictures == other.pictures
             && self.animation_clocks == other.animation_clocks
             && self.script_animations == other.script_animations
             && self.container_sizes == other.container_sizes

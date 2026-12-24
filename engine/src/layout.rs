@@ -28976,6 +28976,7 @@ fn resolve_box_masks(
                 (rect.width, rect.height),
                 (style, ptext, font_size),
                 &style_of,
+                &|node| style_state.pictures.get(&node).cloned(),
             ) {
                 layer.image = crate::css::LayerImage::SvgMaskScene(Rc::new(scene));
             } else {
@@ -35343,6 +35344,7 @@ fn build_svg_scene_cached(
                 style_state,
             )
         };
+    let pictures = |node| style_state.pictures.get(&node).cloned();
     if !Stylesheet::in_style_pass() {
         return Rc::new(crate::svg::build_with_foreign(
             document,
@@ -35351,6 +35353,7 @@ fn build_svg_scene_cached(
             viewport,
             &style_of,
             Some(&foreign_layout),
+            &pictures,
         ));
     }
     const MAX_SVG_CACHE: usize = 512;
@@ -35399,6 +35402,7 @@ fn build_svg_scene_cached(
         viewport,
         &style_of,
         Some(&foreign_layout),
+        &pictures,
     ));
     let had_ref_reads = crate::svg::reference_reads() != reads_before;
     if crate::css::moment_reports() == moment_before {

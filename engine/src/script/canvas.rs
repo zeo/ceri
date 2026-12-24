@@ -3944,7 +3944,7 @@ impl ScriptRuntime {
             let node = handle.id;
             let document = self.document.borrow();
             let (image, video) = (
-                is_html(&document, node, "img"),
+                is_html(&document, node, "img") || super::images::is_drawn_image(&document, node),
                 is_html(&document, node, "video"),
             );
             drop(document);
@@ -4109,6 +4109,7 @@ impl ScriptRuntime {
             ["img", "canvas", "video"]
                 .into_iter()
                 .find(|&name| is_html(&document, node, name))
+                .or_else(|| super::images::is_drawn_image(&document, node).then_some("image"))
         });
         drop(document);
         let (Some(node), Some(kind)) = (node, kind) else {
@@ -4122,6 +4123,13 @@ impl ScriptRuntime {
                 Err(()) => Err(self.throw_value(dom_exception(
                     "InvalidStateError",
                     "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The HTMLImageElement provided is in the 'broken' state.",
+                ))),
+            },
+            "image" => match self.image_content(node) {
+                Ok(Some(image)) => Ok(Some(self.canvas_picture(node, &image))),
+                _ => Err(self.throw_value(dom_exception(
+                    "InvalidStateError",
+                    "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The SVGImageElement provided is in the 'broken' state.",
                 ))),
             },
             "canvas" => {

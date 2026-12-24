@@ -48,6 +48,16 @@ impl Natural {
     }
 }
 
+// a decoded picture, the same as another only when both are the one decode
+#[derive(Clone, Debug)]
+pub(crate) struct Picture(pub(crate) Arc<Image>);
+
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Vector {
     source: String,

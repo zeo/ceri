@@ -4,7 +4,7 @@
 use super::realm::Native;
 use super::*;
 use crate::dom::Namespace;
-use crate::image::{Image, Natural};
+use crate::image::{Image, Natural, Picture};
 
 pub(crate) type ImageCache = RefCell<HashMap<String, Option<Arc<Image>>>>;
 
@@ -78,12 +78,12 @@ impl ScriptRuntime {
             let mut media_nodes = Vec::new();
             let mut track_nodes = Vec::new();
             let mut visit = |node: NodeId| {
-                if let Some(el) = document.element(node)
+                if is_image(&document, node) {
+                    image_nodes.push(node);
+                } else if let Some(el) = document.element(node)
                     && el.namespace == Namespace::Html
                 {
-                    if el.name == "img" {
-                        image_nodes.push(node);
-                    } else if matches!(el.name.as_str(), "audio" | "video") {
+                    if matches!(el.name.as_str(), "audio" | "video") {
                         media_nodes.push(node);
                     } else if el.name == "track" {
                         track_nodes.push(node);
@@ -152,7 +152,7 @@ impl ScriptRuntime {
         load.url = url;
         load.chosen = chosen;
         if let Some(image) = &cached {
-            self.note_natural_size(node, image.natural(density));
+            self.note_image(node, image, density);
         } else {
             self.note_missing_image(node);
         }
@@ -178,8 +178,23 @@ impl ScriptRuntime {
         }
     }
 
+    fn note_image(&self, node: NodeId, image: &Arc<Image>, density: f32) {
+        if !is_drawn_image(&self.document.borrow(), node) {
+            self.note_natural_size(node, image.natural(density));
+        } else if let Some(inputs) = &self.layout_inputs {
+            let mut inputs = inputs.borrow_mut();
+            let pictures = inputs.extras.pictures.make_mut();
+            pictures.insert(node, Picture(image.clone()));
+        }
+    }
+
     fn note_missing_image(&self, node: NodeId) {
-        if self.image_failed(node) {
+        if is_drawn_image(&self.document.borrow(), node) {
+            if let Some(inputs) = &self.layout_inputs {
+                let mut inputs = inputs.borrow_mut();
+                inputs.extras.pictures.make_mut().remove(&node);
+            }
+        } else if self.image_failed(node) {
             self.note_natural_size(node, Natural::FAILED);
         } else if let Some(inputs) = &self.layout_inputs {
             let mut inputs = inputs.borrow_mut();
@@ -208,6 +223,22 @@ impl ScriptRuntime {
                     None => return None,
                 };
                 Some((nodes.copy(node)?, natural))
+            })
+            .collect()
+    }
+
+    pub(super) fn pictures_in(
+        &self,
+        nodes: &super::frame_views::FrameNodes,
+    ) -> std::collections::BTreeMap<NodeId, Picture> {
+        let document = self.document.borrow();
+        let images = self.images.borrow();
+        self.image_loads
+            .iter()
+            .filter(|&(&node, load)| load.natural.is_some() && is_drawn_image(&document, node))
+            .filter_map(|(&node, load)| {
+                let image = images.get(load.url.as_ref()?)?.clone()?;
+                Some((nodes.copy(node)?, Picture(image)))
             })
             .collect()
     }
@@ -327,7 +358,7 @@ impl ScriptRuntime {
         let loaded = load.natural.is_some();
         let waiters = std::mem::take(&mut load.waiters);
         match image {
-            Some(image) => self.note_natural_size(node, image.natural(density)),
+            Some(image) => self.note_image(node, &image, density),
             None => self.note_missing_image(node),
         }
         for waiter in waiters {
@@ -596,6 +627,9 @@ impl ScriptRuntime {
     // and the density it is drawn at
     pub(crate) fn select_image_source(&self, node: NodeId) -> Option<(String, f32)> {
         let document = self.document.borrow();
+        if is_drawn_image(&document, node) {
+            return image_reference(&document, node).map(|(href, _)| (href.to_string(), 1.0));
+        }
         let parent = document
             .parent(node)
             .filter(|&parent| is_html(&document, parent, "picture"));
@@ -742,6 +776,12 @@ impl ScriptRuntime {
             }
             return;
         }
+        if matches!(name, "href" | "xlink:href") {
+            if is_drawn_image(&self.document.borrow(), node) {
+                self.update_image(node);
+            }
+            return;
+        }
         if !matches!(name.len(), 4..=6) {
             return;
         }
@@ -770,10 +810,28 @@ impl ScriptRuntime {
     }
 }
 
-fn is_lazy(document: &Document, node: NodeId) -> bool {
+// an svg image, which draws its picture among the shapes around it
+pub(crate) fn is_drawn_image(document: &Document, node: NodeId) -> bool {
     document
-        .attribute(node, "loading")
-        .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"))
+        .element(node)
+        .is_some_and(|element| element.name == "image" && element.namespace == Namespace::Svg)
+}
+
+// the picture an element names itself, before anything is chosen for it
+pub(crate) fn image_reference(document: &Document, node: NodeId) -> Option<(&str, f32)> {
+    let element = document.element(node)?;
+    let reference = match element.namespace {
+        Namespace::Svg => crate::svg::href(element),
+        _ => element.attr("src"),
+    };
+    reference.map(|reference| (reference, 1.0))
+}
+
+fn is_lazy(document: &Document, node: NodeId) -> bool {
+    is_html(document, node, "img")
+        && document
+            .attribute(node, "loading")
+            .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"))
 }
 
 fn is_html(document: &Document, node: NodeId, name: &str) -> bool {
@@ -783,7 +841,5 @@ fn is_html(document: &Document, node: NodeId, name: &str) -> bool {
 }
 
 fn is_image(document: &Document, node: NodeId) -> bool {
-    document
-        .element(node)
-        .is_some_and(|element| element.name == "img" && element.namespace == Namespace::Html)
+    is_html(document, node, "img") || is_drawn_image(document, node)
 }

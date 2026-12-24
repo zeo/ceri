@@ -1,7 +1,7 @@
 use crate::css::{Color, Display, Length, SharedText, Style, Visibility};
 use crate::dom::{Document, Element, Namespace, NodeId};
 use crate::hashing::HashMap;
-use crate::image::Image;
+use crate::image::{Image, Picture};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -367,6 +367,11 @@ fn split_url_fragment(value: &str) -> Option<(&str, &str)> {
 }
 
 // case-insensitive attribute lookup so inline html5-lowercased svg and xml svg both work
+// what an element refers to, by the plain attribute ahead of the older xlink one
+pub(crate) fn href(element: &Element) -> Option<&str> {
+    svg_attr(element, "href").or_else(|| svg_attr(element, "xlink:href"))
+}
+
 fn svg_attr<'a>(element: &'a Element, name: &str) -> Option<&'a str> {
     element
         .attrs
@@ -2467,6 +2472,19 @@ enum Item {
     },
     // embedded html/css subtree laid out inside an svg <foreignObject>
     ForeignObject(ForeignObjectItem),
+    Picture(PictureItem),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PictureItem {
+    picture: Picture,
+    // the size the picture is fitted from, and how that maps to the element's user space
+    size: Point,
+    fitted: Affine,
+    // the part of the element's rectangle the picture covers
+    covered: Rc<[Segment]>,
+    transform: Affine,
+    pixelated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2589,7 +2607,7 @@ fn stroke_reach(items: &[Item]) -> Option<Extent> {
                     stroke.width * scale * stroke.miter_limit.max(std::f32::consts::SQRT_2) / 2.0;
                 [left - pad, top - pad, right + pad, bottom + pad]
             }),
-            Item::Shape(_) | Item::ForeignObject(_) => None,
+            Item::Shape(_) | Item::ForeignObject(_) | Item::Picture(_) => None,
             Item::Group(_, children)
             | Item::Clip { children, .. }
             | Item::Mask { children, .. }
@@ -2691,6 +2709,8 @@ pub(crate) type StyleOfRc<'a> = &'a dyn Fn(NodeId, &Style, &SharedText, f32) -> 
 pub(crate) type ForeignLayout<'a> =
     &'a dyn Fn(NodeId, f32, f32, &Style, &SharedText, f32) -> Option<Rc<crate::layout::LayoutBox>>;
 
+pub(crate) type Pictures<'a> = &'a dyn Fn(NodeId) -> Option<Picture>;
+
 #[derive(Clone, Copy)]
 struct Frame {
     transform: Affine,
@@ -2703,6 +2723,7 @@ struct Walk<'a> {
     document: &'a Document,
     style_of: StyleOfRc<'a>,
     foreign_layout: Option<ForeignLayout<'a>>,
+    pictures: Pictures<'a>,
     budget: usize,
     // use targets being expanded, so a reference back into itself stops
     using: Vec<NodeId>,
@@ -2720,6 +2741,100 @@ struct Walk<'a> {
     // the element whose reference box is being found, which leaves its own transform out
     measuring: Option<NodeId>,
     boxes: crate::hashing::HashMap<NodeId, Option<Extent>>,
+}
+
+// an svg drawn as an image fetches nothing, so it shows only the pictures its own source holds
+fn own_picture(document: &Document, node: NodeId) -> Option<Picture> {
+    // one may hold another in turn, which its size alone would let go on for a long way
+    const MAX_NESTED_PICTURES: u32 = 8;
+    thread_local! {
+        static NESTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let (mime_type, bytes) = crate::image::decode_data_url(href(document.element(node)?)?.trim())?;
+    let depth = NESTED.get();
+    if depth == MAX_NESTED_PICTURES {
+        return None;
+    }
+    NESTED.set(depth + 1);
+    let image = crate::image::decode_image(&bytes, &mime_type);
+    NESTED.set(depth);
+    Some(Picture(std::sync::Arc::new(image.ok()?)))
+}
+
+// the rectangle an image element fills: a side it leaves out follows from the other by the
+// picture's shape, or is the picture's own
+pub(crate) fn picture_rect(
+    element: &Element,
+    style: &Style,
+    reference: Point,
+    font_size: f32,
+    picture: Option<&Image>,
+) -> Extent {
+    let place = |name, reference| length_attribute(element, name, reference, font_size);
+    let side = |length: &Length, name, reference| {
+        length
+            .resolve(reference, font_size)
+            .or_else(|| place(name, reference))
+            .filter(|&side| side >= 0.0)
+    };
+    let natural = picture.map(|picture| picture.natural(1.0));
+    let ratio = natural.and_then(|natural| natural.ratio);
+    let own = natural.map_or((0.0, 0.0), |natural| {
+        natural.size.unwrap_or_else(|| {
+            picture.map_or((0.0, 0.0), |picture| {
+                (picture.width as f32, picture.height as f32)
+            })
+        })
+    });
+    let (width, height) = match (
+        side(&style.width, "width", reference.0),
+        side(&style.height, "height", reference.1),
+    ) {
+        (Some(width), Some(height)) => (width, height),
+        (Some(width), None) => (width, ratio.map_or(own.1, |ratio| width / ratio)),
+        (None, Some(height)) => (ratio.map_or(own.0, |ratio| height * ratio), height),
+        (None, None) => own,
+    };
+    let x = place("x", reference.0).unwrap_or(0.0);
+    let y = place("y", reference.1).unwrap_or(0.0);
+    [x, y, x + width, y + height]
+}
+
+fn fitted_picture(
+    picture: Picture,
+    [left, top, right, bottom]: Extent,
+    aspect: &str,
+    transform: Affine,
+    pixelated: bool,
+) -> Option<PictureItem> {
+    let room = (right - left, bottom - top);
+    let natural = picture.0.natural(1.0);
+    let size = natural
+        .size
+        .or_else(|| {
+            let ratio = natural.ratio?;
+            let width = room.0.min(room.1 * ratio);
+            Some((width, width / ratio))
+        })
+        .unwrap_or(room);
+    if size.0 <= 0.0 || size.1 <= 0.0 {
+        return None;
+    }
+    let fitted = multiply(
+        translation(left, top),
+        fit((0.0, 0.0, size.0, size.1), room, aspect),
+    );
+    let (near, far) = (map(fitted, (0.0, 0.0)), map(fitted, size));
+    let (x, y) = (near.0.max(left), near.1.max(top));
+    let (width, height) = (far.0.min(right) - x, far.1.min(bottom) - y);
+    Some(PictureItem {
+        picture,
+        size,
+        fitted,
+        covered: rounded_rect(x, y, width, height, 0.0, 0.0).into(),
+        transform,
+        pixelated,
+    })
 }
 
 // the shapes an outer svg element draws into its content box
@@ -2743,6 +2858,7 @@ pub(crate) fn build(
         viewport,
         &adapter,
         None,
+        &|node| own_picture(document, node),
     );
     // an image has no box of its own to fade or fill: its root fades what it draws, and gives
     // its background to the whole canvas
@@ -2770,6 +2886,7 @@ pub(crate) fn build_with_foreign(
     viewport: (f32, f32, f32, f32),
     style_of: StyleOfRc<'_>,
     foreign_layout: Option<ForeignLayout<'_>>,
+    pictures: Pictures<'_>,
 ) -> Scene {
     let mut items = Vec::new();
     let mut extents = Vec::new();
@@ -2794,6 +2911,7 @@ pub(crate) fn build_with_foreign(
             document,
             style_of,
             foreign_layout,
+            pictures,
             budget: MAX_SCENE_ELEMENTS,
             using: Vec::new(),
             patterns: Vec::new(),
@@ -3096,6 +3214,31 @@ fn render(
                 } else {
                     None
                 }
+            } else {
+                None
+            }
+        }
+        "image" => {
+            let picture = (walk.pictures)(node);
+            let shown = picture.as_ref().map(|picture| &*picture.0);
+            let rect = picture_rect(element, &style, frame.size, font_size, shown);
+            let [left, top, right, bottom] = rect;
+            if right > left && bottom > top {
+                local_bbox = Some(rect);
+                let path: Rc<[Segment]> =
+                    rounded_rect(left, top, right - left, bottom - top, 0.0, 0.0).into();
+                let aspect = svg_attr(element, "preserveAspectRatio").unwrap_or("xMidYMid meet");
+                if style.visibility == Visibility::Visible
+                    && let Some(picture) = picture
+                    && let Some(item) =
+                        fitted_picture(picture, rect, aspect, frame.transform, style.pixelated)
+                {
+                    target.push(Item::Picture(item));
+                }
+                let extent = extent(&path, frame.transform);
+                walk.outlines
+                    .push((walk.use_owner.unwrap_or(node), path, frame.transform));
+                extent
             } else {
                 None
             }
@@ -5184,6 +5327,7 @@ pub(crate) fn build_html_mask(
     box_size: (f32, f32),
     parent_style: (&Style, &SharedText, f32),
     style_of: StyleOfRc<'_>,
+    pictures: Pictures<'_>,
 ) -> Option<MaskScene> {
     let id = ref_name(handle)?;
     note_reference_read();
@@ -5223,6 +5367,7 @@ pub(crate) fn build_html_mask(
         document,
         style_of,
         foreign_layout: None,
+        pictures,
         budget: MAX_SCENE_ELEMENTS,
         using: vec![mask_node],
         patterns: Vec::new(),
@@ -5846,6 +5991,7 @@ fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, 
             Item::ForeignObject(fo) => {
                 paint_foreign_object(fo, image, transform, fade);
             }
+            Item::Picture(picture) => paint_picture(picture, image, transform, fade),
         }
     }
 }
@@ -5984,6 +6130,74 @@ fn has_visible_descendant(layout: &crate::layout::LayoutBox) -> bool {
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
+fn paint_picture(item: &PictureItem, image: &mut Image, transform: Affine, fade: f32) {
+    use crate::paint::Tap;
+    let full = multiply(transform, item.transform);
+    let shown = multiply(full, item.fitted);
+    let Some(coverage) = path_coverage(
+        &item.covered,
+        full,
+        None,
+        false,
+        (image.width, image.height),
+    ) else {
+        return;
+    };
+    let (left, top) = (coverage.left, coverage.top);
+    let mut blend = |sample: &dyn Fn(i32, i32) -> Color| {
+        for (y, row) in (top..).zip(coverage.values.chunks_exact(coverage.width)) {
+            for (x, &covered) in (left..).zip(row) {
+                if covered > 0 {
+                    let share = fade * f32::from(covered) / 255.0;
+                    image.blend_pixel(x, y, sample(x, y).scale_alpha(share));
+                }
+            }
+        }
+    };
+    let picture = &item.picture.0;
+    if let Some(vector) = &picture.vector {
+        let Some(scene) = crate::paint::vector_scene(vector, item.size) else {
+            return;
+        };
+        let rows = coverage.values.len() / coverage.width;
+        let mut layer = Image::new(coverage.width as u32, rows as u32);
+        let corner = translation(-left as f32, -top as f32);
+        rasterize(&scene, &mut layer, multiply(corner, shown));
+        blend(&|x, y| layer.pixel((x - left) as u32, (y - top) as u32));
+        return;
+    }
+    let Some(back) = invert(shown) else {
+        return;
+    };
+    let texels = (
+        picture.width as f32 / item.size.0,
+        picture.height as f32 / item.size.1,
+    );
+    // how many texels one device pixel spans each way, which past two asks for a smaller mip
+    let step = (back[0].hypot(back[2]) * texels.0).min(back[1].hypot(back[3]) * texels.1);
+    let level = step.log2().floor().max(0.0);
+    let mip = match item.pixelated {
+        true => picture,
+        false => picture.level(level as usize),
+    };
+    let scale = (
+        mip.width as f32 / item.size.0,
+        mip.height as f32 / item.size.1,
+    );
+    blend(&|x, y| {
+        let at = map(back, (x as f32 + 0.5, y as f32 + 0.5));
+        let taps = [
+            Tap::at(at.0 * scale.0 - 0.5, mip.width, false),
+            Tap::at(at.1 * scale.1 - 0.5, mip.height, false),
+        ];
+        let [across, down] = match item.pixelated {
+            true => taps.map(Tap::nearest),
+            false => taps,
+        };
+        crate::paint::blend_taps(mip, across, down)
+    });
+}
+
 fn paint_foreign_object(fo: &ForeignObjectItem, image: &mut Image, transform: Affine, fade: f32) {
     if image.width == 0 || image.height == 0 || fo.width <= 0.0 || fo.height <= 0.0 || fade <= 0.0 {
         return;
