@@ -13186,7 +13186,12 @@ impl Stylesheet {
         };
         if !reset_inherited_property(style, &from, property) {
             let from = match keyword {
-                "inherit" => self.parent_style(context).map(|parent| *parent),
+                "inherit" => {
+                    if names_a_size(property) {
+                        SIZES_INHERITED.with(|inherited| inherited.set(true));
+                    }
+                    self.parent_style(context).map(|parent| *parent)
+                }
                 "revert" | "revert-layer" => Some(from),
                 _ => Some(initial()),
             };
@@ -25484,6 +25489,23 @@ fn reset_scroll_snap_property(style: &mut Style, from: &Style, property: &str) {
         "overscroll-behavior-y" => style.overscroll_behavior[1] = from.overscroll_behavior[1],
         _ => {}
     }
+}
+
+thread_local! {
+    static SIZES_INHERITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// whether any element so far took a size or an edge from its parent by name
+pub(crate) fn sizes_inherited() -> bool {
+    SIZES_INHERITED.with(std::cell::Cell::get)
+}
+
+fn names_a_size(property: &str) -> bool {
+    property != "font-size"
+        && ["width", "height", "size", "margin", "padding", "inset"]
+            .iter()
+            .any(|part| property.contains(part))
+        || matches!(property, "all" | "top" | "right" | "bottom" | "left")
 }
 
 fn reset_property(style: &mut Style, from: &Style, property: &str) {

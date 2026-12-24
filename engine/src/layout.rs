@@ -10603,6 +10603,7 @@ struct KeptTableRow {
 // the box, none for an element without one, and what it is a moved copy of
 #[derive(Clone)]
 struct KeptBox {
+    style: Rc<Style>,
     layout: Option<Rc<LayoutBox>>,
     origin: Option<Origin>,
 }
@@ -10658,6 +10659,130 @@ struct KeptAnswers {
     widths: KeptMap<IntrinsicKey, IntrinsicInputs, (f32, bool)>,
     table_rows: KeptMap<NodeId, TableRowInputs, KeptTableRow>,
     table_auto_rows: KeptMap<NodeId, TableAutoRowInputs, TableAutoRowMeta>,
+    writes: Writes,
+}
+
+// what earlier passes found written, for telling an ancestor that only changed its own size
+// from one whose children may look different
+#[derive(Default)]
+struct Writes {
+    // the change stamp the record goes back to
+    base: u64,
+    // the document's selector and custom style versions, and the stamp they were first seen at
+    versions: (u64, u64),
+    restyled: u64,
+    nodes: crate::hashing::HashMap<NodeId, NodeWrites>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NodeWrites {
+    // the stamp of the pass that last found the node or something inside it written
+    within: u64,
+    // the same for a write to the node itself that its children may depend on
+    own: u64,
+    // what `own` was before the last write
+    before: u64,
+}
+
+impl Writes {
+    const MOST_NODES: usize = 16_384;
+
+    fn note(&mut self, document: &Document, written: &[NodeId]) {
+        let stamp = document.change_stamp();
+        let versions = (document.selector_version(), document.custom_style_version());
+        if self.versions != versions {
+            self.versions = versions;
+            self.restyled = stamp;
+        }
+        if self.nodes.len() + written.len() > Self::MOST_NODES {
+            self.forget(document);
+            return;
+        }
+        for &node in written {
+            let writes = self.nodes.entry(node).or_default();
+            writes.before = writes.own;
+            writes.own = stamp;
+            writes.within = stamp;
+            for above in document.ancestors(node) {
+                let writes = self.nodes.entry(above).or_default();
+                if std::mem::replace(&mut writes.within, stamp) == stamp {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn forget(&mut self, document: &Document) {
+        self.nodes.clear();
+        self.base = document.change_stamp();
+        self.versions = (document.selector_version(), document.custom_style_version());
+    }
+
+    // whether an answer for the node from the stamp still stands: nothing in its subtree was
+    // written since, nor any ancestor but for its own size
+    fn spare(&self, document: &Document, node: NodeId, stamp: u64) -> bool {
+        document.unwritten_since(node, stamp)
+            || stamp >= self.base.max(self.restyled)
+                && !crate::css::sizes_inherited()
+                && self
+                    .nodes
+                    .get(&node)
+                    .is_none_or(|writes| writes.within <= stamp)
+                && document
+                    .ancestors(node)
+                    .all(|above| self.nodes.get(&above).is_none_or(|w| w.own <= stamp))
+    }
+}
+
+// whether two styles are the same but for the box's own size, edges and offsets, which reach
+// its children only through the room they are laid out in
+fn same_but_for_size(style: &Style, other: &Style) -> bool {
+    let sized = Style {
+        width: other.width,
+        height: other.height,
+        min_width: other.min_width,
+        min_height: other.min_height,
+        max_width: other.max_width,
+        max_height: other.max_height,
+        margin: other.margin,
+        padding: other.padding,
+        inset: other.inset,
+        ..*style
+    };
+    sized == *other
+}
+
+// clears a written element whose style came out as before but for its size
+fn settle_write(node: NodeId, style: &Style) {
+    KEPT.with(|kept| {
+        let KeptAnswers {
+            boxes,
+            writes,
+            pass: Some((pass, stamp)),
+            ..
+        } = &mut *kept.borrow_mut()
+        else {
+            return;
+        };
+        let Some(written) = writes
+            .nodes
+            .get_mut(&node)
+            .filter(|writes| writes.own == *stamp && writes.before < *stamp)
+        else {
+            return;
+        };
+        let mut earlier = boxes
+            .get(&(node, None))
+            .into_iter()
+            .flatten()
+            .filter(|kept| kept.pass != *pass && kept.stamp >= written.before.max(writes.base))
+            .peekable();
+        if earlier.peek().is_some()
+            && earlier.all(|kept| same_but_for_size(&kept.answer.style, style))
+        {
+            written.own = written.before;
+        }
+    });
 }
 
 thread_local! {
@@ -10782,6 +10907,7 @@ fn changed_keys<'a, K: Ord + Copy, V: PartialEq>(
 
 // the document, stylesheet and state must stay unchanged while the guard lives
 fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState) -> KeptPass {
+    TEXT_WIDTH_CACHE.with(|cache| cache.borrow_mut().evicted = 0);
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         // a layout inside another has its own document, so the outer answers step aside
@@ -10879,9 +11005,11 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
         && kept.table_rows.is_empty()
         && kept.table_auto_rows.is_empty()
     {
+        kept.writes.forget(document);
         return;
     }
     let written = document.written_since(kept.since);
+    kept.writes.note(document, &written);
     if written.is_empty() {
         return;
     }
@@ -11041,6 +11169,7 @@ fn take_moved_box(
     inputs_here.numbers[..2].copy_from_slice(&inputs.numbers[..2]);
     inputs_here.numbers[7..9].copy_from_slice(&inputs.numbers[7..9]);
     let answer = KeptBox {
+        style: entry.answer.style.clone(),
         layout,
         origin: entry.answer.origin.clone(),
     };
@@ -11117,11 +11246,11 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     let (document, node) = (input.node.document, input.node.node);
     // probe the cache before computing style so hits skip style_for entirely
     let lookup = KEPT.with(|kept| {
-        let mut kept_map = kept.borrow_mut();
-        let (pass, stamp) = kept_map.pass?;
-        let works = kept_map.works;
-        let hit = kept_map
-            .boxes
+        let mut kept = kept.borrow_mut();
+        let (pass, stamp) = kept.pass?;
+        let works = kept.works;
+        let KeptAnswers { boxes, writes, .. } = &mut *kept;
+        let hit = boxes
             .get_mut(&key)
             .and_then(|entries| {
                 let at = match entries
@@ -11130,14 +11259,14 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
                 {
                     Some(at) => at,
                     None => take_moved_box(entries, &inputs, pass, |since| {
-                        document.unwritten_since(node, since)
+                        writes.spare(document, node, since)
                     })?,
                 };
                 Some(&mut entries[at])
             })
             .and_then(|entry| {
                 let earlier = entry.pass != pass;
-                if earlier && !document.unwritten_since(node, entry.stamp) {
+                if earlier && !writes.spare(document, node, entry.stamp) {
                     crate::profile::count("kept: answer written since");
                     return None;
                 }
@@ -11191,6 +11320,9 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         input.context.style_state,
         style,
     );
+    if input.node.generated.is_none() {
+        settle_write(node, &style);
+    }
     let relative = style.position == Position::Relative;
     let reads_height = [style.height, style.min_height, style.max_height]
         .into_iter()
@@ -11251,6 +11383,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             Kept {
                 inputs,
                 answer: KeptBox {
+                    style,
                     layout: layout.clone(),
                     origin,
                 },
@@ -28165,8 +28298,8 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         ..inputs.clone()
     };
     let known = KEPT.with(|kept| {
-        let widths = &mut kept.borrow_mut().widths;
-        let stands = |since| document.unwritten_since(node, since);
+        let KeptAnswers { widths, writes, .. } = &mut *kept.borrow_mut();
+        let stands = |since| writes.spare(document, node, since);
         kept_answer(widths, (&key, &inputs), (pass, works), stands)
             .or_else(|| kept_answer(widths, (&key, &anywhere), (pass, works), stands))
     });
@@ -32378,9 +32511,11 @@ impl TextPlacer {
         if !same_font || last.is_whitespace() {
             return (0.0, 0.0);
         }
-        let (last, first) = (last.to_string(), first.to_string());
-        let before = self.measure(&format!("{last} ")) - self.measure(&last) - self.space;
-        let after = self.measure(&format!(" {first}")) - self.space - self.measure(&first);
+        let around = format!("{last} {first}");
+        let space = last.len_utf8();
+        let before = self.measure(&around[..=space]) - self.measure(&around[..space]) - self.space;
+        let after =
+            self.measure(&around[space..]) - self.space - self.measure(&around[space + 1..]);
         (before, before + after)
     }
 
@@ -35931,19 +36066,50 @@ struct TextWidthCache {
     font: std::rc::Weak<crate::font::FontSet>,
     changes: u64,
     slots: Box<[TextWidthSlot]>,
+    // widths pushed out by others since the pass began
+    evicted: usize,
 }
 
 const TEXT_WIDTH_SLOTS: usize = 4096;
+const MAX_TEXT_WIDTH_SLOTS: usize = 65_536;
+
+impl TextWidthCache {
+    fn slot(&mut self, hash: u64) -> &mut TextWidthSlot {
+        let index = hash as usize & (self.slots.len() - 1);
+        &mut self.slots[index]
+    }
+
+    // a page with more texts than slots would shape them all again on every layout
+    fn make_room(&mut self, hash: u64) {
+        if !self.slot(hash).filled {
+            return;
+        }
+        self.evicted += 1;
+        if self.evicted < self.slots.len() / 4 || self.slots.len() >= MAX_TEXT_WIDTH_SLOTS {
+            return;
+        }
+        let slots = text_width_slots(self.slots.len() * 4);
+        for kept in std::mem::replace(&mut self.slots, slots) {
+            if kept.filled {
+                let hash = kept.hash;
+                *self.slot(hash) = kept;
+            }
+        }
+        self.evicted = 0;
+    }
+}
+
+fn text_width_slots(count: usize) -> Box<[TextWidthSlot]> {
+    (0..count).map(|_| TextWidthSlot::default()).collect()
+}
 
 thread_local! {
     static TEXT_WIDTH_CACHE: std::cell::RefCell<TextWidthCache> =
         std::cell::RefCell::new(TextWidthCache {
             font: std::rc::Weak::new(),
             changes: 0,
-            slots: (0..TEXT_WIDTH_SLOTS)
-                .map(|_| TextWidthSlot::default())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+            slots: text_width_slots(TEXT_WIDTH_SLOTS),
+            evicted: 0,
         });
 }
 
@@ -35981,7 +36147,6 @@ fn measure_text(
     spacing_bits.hash(&mut hasher);
     font.hash(&mut hasher);
     let hash = hasher.finish();
-    let slot_index = (hash as usize) & (TEXT_WIDTH_SLOTS - 1);
     let fonts_ptr = Rc::as_ptr(&fonts);
     let changes = fonts.web_face_changes();
     let cached = TEXT_WIDTH_CACHE.with(|cache| {
@@ -35997,7 +36162,7 @@ fn measure_text(
             }
             return None;
         }
-        let slot = &cache.slots[slot_index];
+        let slot = cache.slot(hash);
         (slot.filled
             && slot.hash == hash
             && slot.stack == stack
@@ -36015,7 +36180,8 @@ fn measure_text(
     let width = shaped.width + letter_spacing * shaped.glyphs.len() as f32;
     TEXT_WIDTH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let slot = &mut cache.slots[slot_index];
+        cache.make_room(hash);
+        let slot = cache.slot(hash);
         slot.hash = hash;
         slot.stack = stack;
         slot.size_bits = size_bits;
@@ -36898,6 +37064,102 @@ mod tests {
             assert!(
                 same_after_move(&fresh.root, &kept.root),
                 "after step {step}, {class}"
+            );
+        }
+    }
+
+    // a list that only changes its width lays its rows out again, but not what is in them
+    #[test]
+    fn a_width_written_on_a_list_keeps_what_its_rows_hold() {
+        let mut document = Document::parse_markup(
+            r#"<style>.row { display: flex }</style>
+            <div id="list" style="width: 300px"><div class="row"><span id="a">one</span></div><div class="row"><span>two</span></div></div>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let (list, a) = (
+            document.find_element_by_id("list").expect("list"),
+            document.find_element_by_id("a").expect("a"),
+        );
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let state = StyleState::default();
+        let stands = |document: &Document| {
+            let kept = layout_with_state(document, &stylesheet, viewport, &state);
+            assert!(kept.root == layout_afresh(document, &stylesheet, viewport, &state).root);
+            KEPT.with(|kept| {
+                kept.borrow().widths.iter().any(|((node, ..), kept)| {
+                    *node == a && kept.iter().any(|kept| kept.stamp < document.change_stamp())
+                })
+            })
+        };
+        stands(&document);
+        document.set_attribute(list, "style", "width: 200px".to_string());
+        assert!(stands(&document), "a new width measures the text again");
+        document.set_attribute(list, "style", "width: 200px; font-size: 30px".to_string());
+        stands(&document);
+        document.set_attribute(list, "style", "width: 100px; font-size: 30px".to_string());
+        assert!(stands(&document));
+    }
+
+    // sizes, inherited text and children's own sizes written at every level in turn
+    #[test]
+    fn styles_written_on_ancestors_lay_out_as_a_fresh_layout_does() {
+        let mut document = Document::parse_markup(
+            r#"<style>.row { display: flex } p { width: 50% } i { margin-left: 10% } b { float: left } .in { position: absolute; right: 0 }</style>
+            <div><div><div class="row"><span>one two</span><p>three four <i>five</i></p></div>
+            <div><b>float</b>words beside it<div><span class="in">six</span></div></div>
+            <table><tr><td>seven <i>eight</i></td><td><p>nine</p></td></tr></table></div></div>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let elements: Vec<NodeId> = document
+            .descendants(document.root())
+            .filter(|&node| {
+                document
+                    .element(node)
+                    .is_some_and(|element| element.name != "style")
+            })
+            .collect();
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let state = StyleState::default();
+        let mut seed = 7u64;
+        let mut pick = |below: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        let styles = [
+            "",
+            "width: 200px",
+            "width: 120px; padding: 5px",
+            "height: 90px; margin: 3px",
+            "width: 120px; font-size: 20px",
+            "position: relative; width: 150px",
+            "position: relative; left: 4px",
+            "max-width: 10%",
+            "color: red",
+            "display: none",
+            "direction: rtl; width: 200px",
+        ];
+        for step in 0..600 {
+            let element = elements[pick(elements.len())];
+            let style = styles[pick(styles.len())];
+            document.set_attribute(element, "style", style.to_string());
+            if pick(3) == 0 {
+                continue;
+            }
+            let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+            let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+            assert!(
+                same_after_move(&fresh.root, &kept.root),
+                "after step {step}, {style}"
             );
         }
     }
