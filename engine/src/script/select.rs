@@ -443,6 +443,53 @@ impl ScriptRuntime {
         Err(self.throw_value(dom_exception(name, message)))
     }
 
+    pub(super) fn open_file_picker(&mut self, node: NodeId) -> Result<(), ScriptError> {
+        // an input has no children, so this copy is a single element
+        let element = self.with_element(node, Element::clone);
+        if let Some(element) = element
+            && self.apply_file_picker(node, &element)?
+        {
+            self.fire_files_chosen(node)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn show_input_picker(&mut self, input: NodeId) -> Result<Value, ScriptError> {
+        let kind = self.input_type(input);
+        let kind = kind.as_deref().unwrap_or("text");
+        let readonly = !matches!(
+            kind,
+            "hidden"
+                | "range"
+                | "color"
+                | "checkbox"
+                | "radio"
+                | "file"
+                | "submit"
+                | "image"
+                | "reset"
+                | "button"
+        ) && self.with_element(input, |element| element.attr("readonly").is_some())
+            == Some(true);
+        let (name, message) = if self.is_disabled(input) || readonly {
+            (
+                "InvalidStateError",
+                "showPicker() cannot be used on immutable controls.",
+            )
+        } else if !self.transiently_active() {
+            ("NotAllowedError", "showPicker() requires user activation.")
+        } else {
+            if kind == "file" {
+                self.open_file_picker(input)?;
+            }
+            return Ok(Value::Undefined);
+        };
+        let message = format!(
+            "Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::{message}"
+        );
+        Err(self.throw_value(dom_exception(name, &message)))
+    }
+
     pub(crate) fn take_asked_menu(&mut self) -> Option<NodeId> {
         self.select_input.asked.take()
     }

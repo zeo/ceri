@@ -205,7 +205,7 @@ pub(super) fn is_worker_handler(name: &str) -> bool {
 
 // the interfaces only a window has, along with all of HTML* and SVG*
 const WINDOW_INTERFACES: &str = "\
-    Gamepad GamepadButton GamepadEvent GamepadHapticActuator MediaMetadata MediaSession WakeLock WakeLockSentinel \
+    BarProp TimeRanges Gamepad GamepadButton GamepadEvent GamepadHapticActuator MediaMetadata MediaSession WakeLock WakeLockSentinel \
     AbstractRange AnalyserNode Animation AnimationEffect AnimationEvent AnimationPlaybackEvent \
     AnimationTimeline Attr Audio AudioBuffer AudioBufferSourceNode AudioContext \
     AudioDestinationNode AudioListener AudioNode AudioParam AudioParamMap \
@@ -254,6 +254,12 @@ pub(super) fn is_window_member(name: &str) -> bool {
             | "navigation"
             | "visualViewport"
             | "cookieStore"
+            | "locationbar"
+            | "menubar"
+            | "personalbar"
+            | "scrollbars"
+            | "statusbar"
+            | "toolbar"
             | "customElements"
             | "getComputedStyle"
             | "matchMedia"

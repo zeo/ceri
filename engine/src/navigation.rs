@@ -12563,6 +12563,51 @@ r.join('|')"#
     }
 
     #[test]
+    fn xml_http_request_parses_a_document_it_loaded() {
+        let mut resources = bundle(
+            r#"<script>
+                const load = (address, type) => new Promise(done => {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open("GET", address);
+                    xhr.responseType = type;
+                    xhr.onload = () => {
+                        let found;
+                        try { found = xhr.responseXML; } catch (error) { return done(error.name); }
+                        done(found && [found.querySelector("b").textContent, found === xhr.responseXML, type && found === xhr.response].join("+"));
+                    };
+                    xhr.send();
+                });
+                (async () => {
+                    const seen = [new XMLHttpRequest().responseXML];
+                    for (const [address, type] of [["/a.xml", ""], ["/a.xml", "document"], ["/a.html", ""], ["/a.html", "document"], ["/a.txt", "document"], ["/a.xml", "text"]])
+                        seen.push(await load(address, type));
+                    console.log(seen.map(String).join(" "));
+                })();
+            </script>"#,
+        );
+        for (address, mime, body) in [
+            ("/a.xml", "text/xml", "<r><b>hi</b></r>"),
+            ("/a.html", "text/html", "<b>yo</b>"),
+            ("/a.txt", "text/plain", "<b>no</b>"),
+        ] {
+            resources
+                .insert(address, mime, body.as_bytes().to_vec())
+                .expect("the file should insert");
+        }
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        for _ in 0..50 {
+            browser.advance_time(1).expect("time should pass");
+        }
+        assert_eq!(
+            browser.console_logs().last().map(String::as_str),
+            Some("null hi+true+ hi+true+true null yo+true+true null InvalidStateError")
+        );
+    }
+
+    #[test]
     fn xml_http_request_loads_packaged_resources_from_a_task() {
         let mut resources = bundle(
             r#"<p id="status">idle</p><script>

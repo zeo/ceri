@@ -17,6 +17,15 @@ use super::*;
 // how long a press or key keeps the page transiently activated, as in Chromium
 const ACTIVATION_MILLISECONDS: u64 = 5000;
 
+const WINDOW_BARS: [&str; 6] = [
+    "locationbar",
+    "menubar",
+    "personalbar",
+    "scrollbars",
+    "statusbar",
+    "toolbar",
+];
+
 #[derive(Clone)]
 pub(super) enum NavFunction {
     PermissionsQuery,
@@ -34,6 +43,7 @@ pub(super) enum NavFunction {
     DeviceCapabilities,
     // a member of navigator.plugins or navigator.mimeTypes, which are empty as ceri has none
     NoPlugins(&'static str),
+    BarVisible,
     PostTask,
     Yield,
     // ceri reaches no camera or screen capture, as the permissions answer
@@ -218,6 +228,15 @@ pub(super) fn create(
     method(&scheduler, "postTask", NavFunction::PostTask, 1);
     method(&scheduler, "yield", NavFunction::Yield, 0);
     globals.push(("scheduler", Value::Object(scheduler)));
+    let bar = plain(object_prototype, "BarProp");
+    build.getter(&bar, "visible", native(NavFunction::BarVisible), None);
+    for name in WINDOW_BARS {
+        let own = new_object(JsObject::with_prototype(
+            Some(bar.clone()),
+            ObjectClass::Ordinary,
+        ));
+        globals.push((name, Value::Object(own)));
+    }
     let permission_status = plain(event_target, "PermissionStatus");
     let media_devices = plain(event_target, "MediaDevices");
     method(
@@ -432,6 +451,7 @@ pub(super) fn create(
         (&clipboard, "Clipboard"),
         (&custom_elements, "CustomElementRegistry"),
         (&media_error, "MediaError"),
+        (&bar, "BarProp"),
         (&crypto_key, "CryptoKey"),
         (&gamepad, "Gamepad"),
         (&gamepad_button, "GamepadButton"),
@@ -1067,6 +1087,7 @@ impl ScriptRuntime {
                 }
                 Ok(Value::Bool(true))
             }
+            NavFunction::BarVisible => Ok(Value::Bool(true)),
             NavFunction::PostTask => {
                 if !is_callable(&first) {
                     return Err(self.type_error("Failed to execute 'postTask' on 'Scheduler': The callback provided as parameter 1 is not a function."));

@@ -1195,6 +1195,7 @@ pub(super) enum TokenAttr {
     Sandbox,
     For,
     Sizes,
+    ControlsList,
 }
 
 // the elements whose rel is also a token list
@@ -1211,6 +1212,7 @@ impl TokenAttr {
             Self::Sandbox => "\u{10ffff}#sandbox",
             Self::For => "\u{10ffff}#htmlFor",
             Self::Sizes => "\u{10ffff}#sizes",
+            Self::ControlsList => "\u{10ffff}#controlsList",
         }
     }
 
@@ -1222,6 +1224,7 @@ impl TokenAttr {
             Self::Sandbox => "sandbox",
             Self::For => "for",
             Self::Sizes => "sizes",
+            Self::ControlsList => "controlslist",
         }
     }
 
@@ -13255,6 +13258,14 @@ impl ScriptRuntime {
                     .map(|element| element.name.clone())
                     .unwrap_or_default();
                 Ok(Value::Bool(rel_list_supports(&tag, &token)))
+            }
+            Builtin::TokenListSupports(_, TokenAttr::ControlsList) => {
+                let token =
+                    self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
+                Ok(Value::Bool(matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "nodownload" | "nofullscreen" | "noremoteplayback" | "noplaybackrate"
+                )))
             }
             Builtin::TokenListSupports(_, TokenAttr::Sandbox) => {
                 let token = arguments

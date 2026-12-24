@@ -399,6 +399,8 @@ struct MediaElement {
     // the playback position when the clock last stopped, and the clock time it started again
     position: f64,
     anchor: Option<u64>,
+    // the stretches played since the last load, in order and apart
+    played: Vec<(f64, f64)>,
     rate: f64,
     default_rate: f64,
     volume: f64,
@@ -449,6 +451,7 @@ impl MediaElement {
             start_at: None,
             position: 0.0,
             anchor: None,
+            played: Vec::new(),
             rate: 1.0,
             default_rate: 1.0,
             volume: 1.0,
@@ -504,11 +507,32 @@ impl MediaElement {
             && self.live.as_ref().is_none_or(|live| live.going)
     }
 
+    fn played(&self, now: u64) -> Vec<(f64, f64)> {
+        let mut played = self.played.clone();
+        if self.anchor.is_none() {
+            return played;
+        }
+        let (mut start, mut end) = (self.position, self.current_time(now));
+        if end > start {
+            played.retain(|&(from, to)| {
+                let apart = to < start || from > end;
+                if !apart {
+                    (start, end) = (start.min(from), end.max(to));
+                }
+                apart
+            });
+            let place = played.partition_point(|range| range.0 < start);
+            played.insert(place, (start, end));
+        }
+        played
+    }
+
     // starts or stops the clock to match the state; every change to that state ends here
     fn settle_clock(&mut self, now: u64) {
         match (self.should_run(), self.anchor) {
             (true, None) => self.anchor = Some(now),
             (false, Some(_)) => {
+                self.played = self.played(now);
                 self.position = self.current_time(now);
                 self.anchor = None;
             }
@@ -557,6 +581,7 @@ impl MediaElement {
             // the next sample at the live edge has not arrived yet
             end -= 0.001;
         }
+        self.played = self.played(now);
         self.anchor = None;
         self.position = target.min(end).max(start);
         self.seeking = true;
@@ -769,6 +794,7 @@ impl MediaElement {
             if at_end && looped {
                 step.cues.extend(self.begin_seek(now, 0.0));
             } else if at_end {
+                self.played = self.played(now);
                 self.position = time;
                 self.anchor = None;
                 self.paused = true;
@@ -2104,6 +2130,24 @@ impl ScriptRuntime {
         if access == Get && matches!(name, "buffered" | "seekable") {
             return Ok(Some(self.media_ranges(node, name == "seekable")));
         }
+        if access == Get && name == "played" {
+            return Ok(Some(self.played_ranges(node)));
+        }
+        if access == Get && name == "sinkId" {
+            return Ok(Some(Value::String("".into())));
+        }
+        if access == Call && name == "setSinkId" {
+            // the page is told of no speakers beside the default ones
+            let answer = if self.coerce_string(first)?.is_empty() {
+                self.fulfilled_promise(Value::Undefined)
+            } else {
+                self.rejected_promise_value(dom_exception(
+                    "NotFoundError",
+                    "Requested device not found",
+                ))
+            };
+            return Ok(Some(Value::Promise(answer)));
+        }
         if access == Call && name == "addTextTrack" {
             let kind = match arguments.first() {
                 Some(v) => self.coerce_string(v.clone())?,
@@ -2237,6 +2281,7 @@ impl ScriptRuntime {
                 };
                 if *current != rate {
                     if name == "playbackRate" {
+                        element.played = element.played(now);
                         element.position = element.current_time(now);
                         element.anchor = element.anchor.map(|_| now);
                         element.rate = rate;
@@ -3962,6 +4007,28 @@ mod tests {
              error bad,load m,load s\n\
              |0.25|9|first|auto|true|center / intro|0.5|2|Hello <b>there</b>|80|false|start / |3|4|later|auto|true|center"
         );
+    }
+
+    #[test]
+    fn played_lists_each_stretch_that_played_until_the_next_load() {
+        let mut runtime = audio_page("<audio id=m src=/clip.wav muted></audio>");
+        runtime
+            .execute(
+                "window.m = document.getElementById('m'); window.ended = 0; \
+                 m.onended = () => ended++; m.play();",
+            )
+            .expect("play the clip");
+        pump_until(&mut runtime, |runtime| {
+            runtime.evaluate_script("ended === 1").expect("ended") == "true"
+        });
+        let seen = runtime
+            .evaluate_script(
+                "(() => { const p = m.played, fail = run => { try { run() } catch (error) { return error.name } }; \
+                 const all = [String(p), p instanceof TimeRanges, p.length, p.start(0), p.end(0) === m.duration, fail(() => p.start(1))]; \
+                 m.load(); return all.concat(m.played.length, p.length).join() })()",
+            )
+            .expect("read what played");
+        assert_eq!(seen, "[object TimeRanges],true,1,0,true,IndexSizeError,0,1");
     }
 
     #[test]

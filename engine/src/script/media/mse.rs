@@ -1,3 +1,4 @@
+use super::super::object::{PRIVATE_PREFIX, Slot};
 use super::*;
 use crate::video::segments::{Ranges, Segments, Tracks, intersect};
 
@@ -18,7 +19,8 @@ pub(in crate::script) enum Member {
     Append,
     RemoveRange,
     Abort,
-    Boundary(Rc<[f64]>),
+    RangeCount,
+    Boundary(&'static str),
     Event(u32, &'static str),
     Process(u32, u64),
 }
@@ -31,11 +33,12 @@ pub(in crate::script) struct Interfaces {
     source: ObjectHandle,
     buffer: ObjectHandle,
     list: ObjectHandle,
+    ranges: ObjectHandle,
 }
 
 impl Interfaces {
-    fn prototypes(&self) -> [&ObjectHandle; 3] {
-        [&self.source, &self.buffer, &self.list]
+    fn prototypes(&self) -> [&ObjectHandle; 4] {
+        [&self.source, &self.buffer, &self.list, &self.ranges]
     }
 
     pub(in crate::script) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
@@ -57,6 +60,7 @@ impl Interfaces {
 pub(in crate::script) fn create(
     build: &Builder,
     target: &ObjectHandle,
+    object_prototype: &ObjectHandle,
     globals: &mut Vec<(&'static str, Value)>,
 ) -> Interfaces {
     use Member::*;
@@ -91,10 +95,21 @@ pub(in crate::script) fn create(
     build.method(&buffer, "appendBuffer", native(Append), 1);
     build.method(&buffer, "remove", native(RemoveRange), 2);
     build.method(&buffer, "abort", native(Abort), 0);
+    let ranges = new_object(JsObject::with_prototype(
+        Some(object_prototype.clone()),
+        ObjectClass::Ordinary,
+    ));
+    build.value(&ranges, "@@toStringTag", Value::String("TimeRanges".into()));
+    build.getter(&ranges, "length", native(RangeCount), None);
+    build.method(&ranges, "end", native(Boundary("end")), 1);
+    build.method(&ranges, "start", native(Boundary("start")), 1);
+    let constructor = build.constructor(Native::IllegalConstructor, "TimeRanges", 0, &ranges);
+    globals.push(("TimeRanges", Value::Object(constructor)));
     Interfaces {
         source,
         buffer,
         list,
+        ranges,
     }
 }
 
@@ -414,18 +429,29 @@ impl ScriptRuntime {
     }
 
     fn ranges(&self, ranges: &[(f64, f64)]) -> Value {
-        let method = |name, times| self.native_function(native(Member::Boundary(times)), name, 1);
-        self.object_from_entries(vec![
-            ("length".into(), Value::Number(ranges.len() as f64)),
+        let object = new_object(JsObject::with_prototype(
+            Some(self.intrinsics.mse.ranges.clone()),
+            ObjectClass::Ordinary,
+        ));
+        for (name, times) in [
+            ("start", ranges.iter().map(|range| range.0).collect()),
             (
-                "start".into(),
-                method("start", ranges.iter().map(|r| r.0).collect()),
+                "end",
+                ranges.iter().map(|range| range.1).collect::<Vec<_>>(),
             ),
-            (
-                "end".into(),
-                method("end", ranges.iter().map(|r| r.1).collect()),
-            ),
-        ])
+        ] {
+            let times = times.into_iter().map(Value::Number).collect();
+            object.borrow_mut().define(
+                format!("{PRIVATE_PREFIX}{name}"),
+                Property::hidden(Self::frozen_array(times)),
+            );
+        }
+        Value::Object(object)
+    }
+
+    pub(super) fn played_ranges(&self, node: NodeId) -> Value {
+        let played = (self.media.elements.get(&node)).map(|element| element.played(self.clock));
+        self.ranges(&played.unwrap_or_default())
     }
 
     pub(super) fn media_ranges(&self, node: NodeId, seekable: bool) -> Value {
@@ -678,15 +704,40 @@ impl ScriptRuntime {
                 self.process_update(buffer, revision);
                 return Ok(Value::Undefined);
             }
-            Boundary(times) => {
-                let index = self.coerce_number(first)?;
-                if index >= 0.0
-                    && index.fract() == 0.0
-                    && let Some(&time) = times.get(index as usize)
-                {
-                    return Ok(Value::Number(time));
+            RangeCount | Boundary(_) => {
+                let name = match member {
+                    Boundary(name) => name,
+                    _ => "start",
+                };
+                let times = match &this {
+                    Value::Object(object) => (object.borrow())
+                        .property(&format!("{PRIVATE_PREFIX}{name}"))
+                        .map(|property| property.slot.clone()),
+                    _ => None,
+                };
+                let Some(Slot::Data(times)) = times else {
+                    return Err(self.type_error("Illegal invocation"));
+                };
+                let times = self.iterate_to_vec(times)?;
+                if matches!(member, RangeCount) {
+                    return Ok(Value::Number(times.len() as f64));
                 }
-                return Err(self.stream_error("IndexSizeError"));
+                if arguments.is_empty() {
+                    return Err(self.type_error(format!(
+                        "Failed to execute '{name}' on 'TimeRanges': 1 argument required, but only 0 present."
+                    )));
+                }
+                let index = self.coerce_uint32(first)?;
+                if let Some(time) = times.get(index as usize) {
+                    return Ok(time.clone());
+                }
+                return Err(self.throw_value(dom_exception(
+                    "IndexSizeError",
+                    &format!(
+                        "Failed to execute '{name}' on 'TimeRanges': The index provided ({index}) is greater than or equal to the maximum bound ({}).",
+                        times.len()
+                    ),
+                )));
             }
             Supported => {
                 let mime = self.coerce_string(first)?;

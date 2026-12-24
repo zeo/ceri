@@ -690,6 +690,11 @@ static INTERFACES: &[Interface] = &[
             ("onslotchange", Handler),
             ("activeElement", ReadOnly),
             ("pointerLockElement", ReadOnly),
+            ("fullscreenElement", ReadOnly),
+            ("elementFromPoint", Method(2)),
+            ("elementsFromPoint", Method(2)),
+            ("getSelection", OwnCall(0)),
+            ("getAnimations", OwnCall(0)),
             ("innerHTML", ReadWrite),
             ("setHTMLUnsafe", Method(1)),
             ("getHTML", Method(0)),
@@ -1245,6 +1250,7 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLInputElement",
         parent: "HTMLElement",
         members: &[
+            ("showPicker", OwnCall(0)),
             ("formAction", OwnSet),
             ("formEnctype", FORM_ENCTYPE),
             ("formMethod", FORM_METHOD),
@@ -1490,6 +1496,7 @@ static INTERFACES: &[Interface] = &[
         parent: "HTMLElement",
         members: &[
             ("referrerPolicy", REFERRER),
+            ("toString", OwnCall(0)),
             ("rev", Attr("rev")),
             ("charset", Attr("charset")),
             ("coords", Attr("coords")),
@@ -1564,6 +1571,11 @@ static INTERFACES: &[Interface] = &[
             ("canPlayType", Method(1)),
             ("buffered", ReadOnly),
             ("seekable", ReadOnly),
+            ("played", ReadOnly),
+            ("sinkId", ReadOnly),
+            ("setSinkId", Method(1)),
+            ("controlsList", OwnSet),
+            ("disableRemotePlayback", Flag("disableremoteplayback")),
             ("readyState", ReadOnly),
             ("seeking", ReadOnly),
             ("currentTime", ReadWrite),
@@ -1610,6 +1622,7 @@ static INTERFACES: &[Interface] = &[
             ("videoWidth", ReadOnly),
             ("videoHeight", ReadOnly),
             ("poster", Url("poster")),
+            ("disablePictureInPicture", Flag("disablepictureinpicture")),
             ("playsInline", Flag("playsinline")),
             ("requestVideoFrameCallback", Method(1)),
             ("cancelVideoFrameCallback", Method(1)),
@@ -1883,6 +1896,7 @@ static INTERFACES: &[Interface] = &[
         name: "HTMLAreaElement",
         parent: "HTMLElement",
         members: &[
+            ("toString", OwnCall(0)),
             ("relList", ReadWrite),
             ("noHref", Flag("nohref")),
             ("referrerPolicy", REFERRER),
@@ -2282,6 +2296,9 @@ pub(super) fn create(
                     },
                 );
             }
+        }
+        if interface.name == "HTMLScriptElement" {
+            build.method(&constructor, "supports", Native::ScriptSupports, 1);
         }
         if interface.name == "AbortSignal" {
             for (name, builtin) in [
@@ -3483,8 +3500,9 @@ impl ScriptRuntime {
                 }
             }
             ("timeline", Access::Get) if on_document => self.document_timeline(),
-            ("fullscreenElement", Access::Get) if on_document => {
-                let element = self.fullscreen_element;
+            ("fullscreenElement", Access::Get) => {
+                let element =
+                    (self.fullscreen_element).and_then(|element| self.seen_from(node, element));
                 self.optional_node(element)
             }
             ("fullscreenEnabled", Access::Get) if on_document => Value::Bool(true),
@@ -4144,7 +4162,7 @@ impl ScriptRuntime {
                 let created = self.document.borrow_mut().create_comment(data);
                 self.node_value(created)
             }
-            ("elementsFromPoint", Access::Call) if on_document => {
+            ("elementsFromPoint", Access::Call) => {
                 let x = self.coerce_number(first.clone())?;
                 let y = self.coerce_number(second.clone())?;
                 let elements = match self.read_frame(node, |runtime, nodes| {
@@ -4644,7 +4662,7 @@ impl ScriptRuntime {
                 self.scroll_element(node, (left * zoom, top * zoom), smooth);
                 Value::Undefined
             }
-            ("elementFromPoint", Access::Call) if on_document => {
+            ("elementFromPoint", Access::Call) => {
                 let x = self.coerce_number(first.clone())?;
                 let y = self.coerce_number(second.clone())?;
                 let found = match self.read_frame(node, |runtime, nodes| {

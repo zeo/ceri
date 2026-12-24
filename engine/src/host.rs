@@ -7207,7 +7207,7 @@ b
         assert_eq!(
             said(
                 &mut host,
-                "s.disabled = true; document.createElement('input').showPicker"
+                "s.disabled = true; typeof document.createElement('div').showPicker"
             ),
             "undefined"
         );

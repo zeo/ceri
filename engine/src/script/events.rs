@@ -146,6 +146,8 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("button", Number(0.0)),
             ("buttons", Number(0.0)),
             ("relatedTarget", Any),
+            ("fromElement", Any),
+            ("toElement", Any),
             ("initMouseEvent", Method(1)),
             MODIFIERS[0],
             MODIFIERS[1],
@@ -2406,6 +2408,16 @@ impl ScriptRuntime {
                 Ok(Value::Bool(
                     event.field(field).is_some_and(|value| value.truthy()),
                 ))
+            }
+            ("fromElement" | "toElement", EventAccess::Get) => {
+                let leaving = matches!(
+                    event.meta.borrow().event_type.as_str(),
+                    "mouseout" | "mouseleave"
+                );
+                if leaving == (name == "toElement") {
+                    return Ok(event.field("relatedTarget").unwrap_or(Value::Null));
+                }
+                Ok(event.state.borrow().target.clone().unwrap_or(Value::Null))
             }
             ("ports" | "changed" | "deleted", EventAccess::Get) => {
                 Ok(event.field(name).unwrap_or_else(|| {

@@ -460,6 +460,13 @@ impl ScriptRuntime {
             "rows" | "tBodies" | "cells" => {
                 Value::NodeList(NodeListData::live(LiveQuery::Table(node, name)))
             }
+            "toString" => self.get_property(&Value::Element(handle.clone()), "href")?,
+            "getSelection" => Value::Selection(self.selection.clone()),
+            "getAnimations" => {
+                let subtree = plain_object([("subtree".to_string(), Value::Bool(true))]);
+                self.animations_of(Some(node), Some(&subtree))?
+            }
+            "showPicker" => self.show_input_picker(node)?,
             "areas" => Value::NodeList(NodeListData::live(LiveQuery::TagName(node, "area".into()))),
             "insertRow" | "insertCell" => {
                 let index = match first {
@@ -542,6 +549,7 @@ impl ScriptRuntime {
             "value" | "min" | "max" | "low" | "high" | "optimum" => {
                 Value::Number(self.meter_number(node, name))
             }
+            "controlsList" => TokenAttr::ControlsList.list_value(handle.clone()),
             "htmlFor" => TokenAttr::For.list_value(handle.clone()),
             "sizes" => TokenAttr::Sizes.list_value(handle.clone()),
             "control" => self.optional_node(self.labeled_control(node)),
@@ -767,6 +775,64 @@ mod tests {
         let status = document.borrow().find_element_by_id("seen").unwrap();
         let document = document.borrow();
         document.element_text_content(status).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_link_reads_as_its_address() {
+        assert_eq!(
+            seen(
+                "<a id=a href='https://b.test/x?y#z'>l</a><map><area id=r href='https://b.test/q'></map>",
+                r#"$("a"), $("a") + "!", `${$("r")}`, "." + document.createElement("a")"#,
+            ),
+            "https://b.test/x?y#z|https://b.test/x?y#z!|https://b.test/q|."
+        );
+    }
+
+    #[test]
+    fn a_shadow_root_finds_the_nodes_inside_it() {
+        assert_eq!(
+            seen(
+                "<div id=h></div>",
+                r#"(() => {
+                    const root = $("h").attachShadow({ mode: "open" });
+                    root.innerHTML = "<b>x</b>";
+                    const moving = root.firstChild.animate([{ opacity: 0 }, { opacity: 1 }], 1000);
+                    return [root.getAnimations()[0] === moving, $("h").getAnimations().length,
+                        root.fullscreenElement, String(root.getSelection() === getSelection())];
+                })()"#,
+            ),
+            "true,0,,true"
+        );
+    }
+
+    #[test]
+    fn an_input_shows_its_picker_only_for_a_person() {
+        assert_eq!(
+            seen(
+                "<input id=i type=date><input id=d disabled><input id=r readonly>\
+                 <input id=f type=file readonly>",
+                r#"fails(() => $("i").showPicker()), fails(() => $("d").showPicker()),
+                fails(() => $("r").showPicker()), fails(() => $("f").showPicker())"#,
+            ),
+            "NotAllowedError|InvalidStateError|InvalidStateError|NotAllowedError"
+        );
+    }
+
+    #[test]
+    fn script_kinds_window_bars_and_mouse_ends_are_told() {
+        assert_eq!(
+            seen(
+                "<a id=a>l</a><i id=i></i>",
+                r#"["module", "importmap", "Module"].map(HTMLScriptElement.supports),
+                menubar, toolbar.visible, menubar instanceof BarProp,
+                ...["mouseover", "mouseout"].map(kind => {
+                    const event = new MouseEvent(kind, { relatedTarget: $("a") });
+                    $("i").dispatchEvent(event);
+                    return [event.fromElement.id, event.toElement.id];
+                })"#,
+            ),
+            "true,true,false|[object BarProp]|true|true|a,i|i,a"
+        );
     }
 
     #[test]

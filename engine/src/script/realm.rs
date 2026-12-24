@@ -287,6 +287,7 @@ pub(super) enum Native {
     PageLoad,
     // an inserted script element's load and run, as a task
     ScriptElement(crate::dom::NodeId),
+    ScriptSupports,
     // an inserted or updated stylesheet link's fetch and load/error event, as a task
     LinkElement(crate::dom::NodeId, u64),
     ParsedLink(NodeId, bool),
@@ -3443,7 +3444,7 @@ fn init_platform_web_apis(
     let text_tracks =
         super::media::create_text_tracks(build, event_target_prototype, object_prototype, globals);
     #[cfg(feature = "media")]
-    let mse = super::media::mse::create(build, event_target_prototype, globals);
+    let mse = super::media::mse::create(build, event_target_prototype, object_prototype, globals);
     let wasm = super::wasm_api::create(build, object_prototype, error_prototype, error, globals);
     let webgpu = super::webgpu::create(build, object_prototype, globals);
     let webcodecs =
@@ -5381,6 +5382,18 @@ impl ScriptRuntime {
             Native::XhrDeliver(id, generation) => self.deliver_xhr(*id, *generation),
             Native::ImageDeliver(node, generation) => self.deliver_image(*node, *generation),
             Native::PageLoad => self.finish_loading(),
+            Native::ScriptSupports => {
+                let Some(kind) = arguments.first() else {
+                    return Err(self.type_error(
+                        "Failed to execute 'supports' on 'HTMLScriptElement': 1 argument required, but only 0 present.",
+                    ));
+                };
+                let kind = self.coerce_string(kind.clone())?;
+                Ok(Value::Bool(matches!(
+                    kind.as_str(),
+                    "classic" | "module" | "importmap"
+                )))
+            }
             Native::ScriptElement(node) => self.run_script_element(*node),
             Native::LinkElement(node, generation) => self.run_link_element(*node, *generation),
             Native::ParsedLink(node, loaded) => self.run_parsed_link(*node, *loaded),

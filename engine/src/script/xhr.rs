@@ -19,6 +19,7 @@ pub(crate) enum XhrMember {
     Status,
     StatusText,
     ResponseText,
+    ResponseXml,
     Response,
     ResponseUrl,
     ResponseType,
@@ -47,6 +48,7 @@ const ACCESSORS: &[(&str, XhrMember, Option<XhrMember>)] = &[
     ("responseText", XhrMember::ResponseText, None),
     ("response", XhrMember::Response, None),
     ("responseURL", XhrMember::ResponseUrl, None),
+    ("responseXML", XhrMember::ResponseXml, None),
     (
         "responseType",
         XhrMember::ResponseType,
@@ -171,6 +173,8 @@ struct XhrResponse {
     mime_type: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
+    // what the body parsed to, null for anything but a document, once the page asked
+    document: Option<Value>,
 }
 
 #[derive(Default)]
@@ -198,6 +202,13 @@ impl XhrState {
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         if let Some(upload) = &self.upload {
             tracer.mark_object(upload.clone());
+        }
+        if let Some(document) = self
+            .response
+            .as_ref()
+            .and_then(|answer| answer.document.as_ref())
+        {
+            tracer.trace_value(document);
         }
     }
 }
@@ -322,6 +333,7 @@ impl ScriptRuntime {
             mime_type: response.mime_type.clone(),
             headers,
             body,
+            document: None,
         })
     }
 
@@ -380,6 +392,35 @@ impl ScriptRuntime {
             .as_ref()
             .map(|response| String::from_utf8_lossy(&response.body).into_owned())
             .unwrap_or_default()
+    }
+
+    fn response_document(&mut self, id: u32) -> Value {
+        let xhr = &self.xhr[&id];
+        let Some(response) = xhr.response.as_ref().filter(|_| xhr.ready_state == 4) else {
+            return Value::Null;
+        };
+        if let Some(document) = &response.document {
+            return document.clone();
+        }
+        let kind = xhr.mime_override.as_ref().unwrap_or(&response.mime_type);
+        let kind = kind.split(';').next().unwrap_or_default().trim();
+        let kind = kind.to_ascii_lowercase();
+        let html = kind == "text/html";
+        let readable = if html {
+            xhr.response_type == "document"
+        } else {
+            matches!(kind.as_str(), "" | "text/xml" | "application/xml") || kind.ends_with("+xml")
+        };
+        let text = readable.then(|| self.response_text(xhr));
+        let parsed = text.and_then(|text| {
+            let mut document = self.document.borrow_mut();
+            document.parse_document(&text, html).ok()
+        });
+        let document = parsed.map_or(Value::Null, |root| self.node_value(root));
+        if let Some(response) = self.xhr.get_mut(&id).and_then(|xhr| xhr.response.as_mut()) {
+            response.document = Some(document.clone());
+        }
+        document
     }
 
     pub(super) fn call_xhr(
@@ -602,8 +643,20 @@ impl ScriptRuntime {
                         })),
                         None => Value::Null,
                     },
-                    _ => Value::Null,
+                    _ => self.response_document(id),
                 }
+            }
+            XhrMember::ResponseXml => {
+                let kind = self.xhr[&id].response_type.clone();
+                if !matches!(kind.as_str(), "" | "document") {
+                    return Err(self.xhr_failure(
+                        "InvalidStateError",
+                        &format!(
+                            "Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document' (was '{kind}')."
+                        ),
+                    ));
+                }
+                self.response_document(id)
             }
             XhrMember::ResponseType => Value::String(self.xhr[&id].response_type.clone().into()),
             XhrMember::SetResponseType => {

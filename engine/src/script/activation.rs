@@ -289,13 +289,7 @@ impl ScriptRuntime {
             return Ok(false);
         }
         if self.input_type(node).as_deref() == Some("file") {
-            // an input has no children, so this copy is a single element
-            let element = self.with_element(node, Element::clone);
-            if let Some(element) = element
-                && self.apply_file_picker(node, &element)?
-            {
-                self.fire_files_chosen(node)?;
-            }
+            self.open_file_picker(node)?;
             return Ok(false);
         }
         if let Some(details) = self.details_of_summary(node) {
