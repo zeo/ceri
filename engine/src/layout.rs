@@ -10290,12 +10290,22 @@ struct BoxInputs {
 
 impl BoxInputs {
     fn matches_query(&self, query: &Self) -> bool {
+        self.spot() == query.spot() && self.matches_elsewhere(query)
+    }
+
+    fn spot(&self) -> Spot {
+        let [x, y, .., block_x, block_y, _, _] = self.numbers;
+        Spot([x, y, block_x, block_y])
+    }
+
+    // the same but for where the box and its containing block are
+    fn matches_elsewhere(&self, query: &Self) -> bool {
         (self.heights.0 == query.heights.0 || self.heights.0 == Some(ANY_DIM))
             && self.heights.1 == query.heights.1
             && self.heights.2 == query.heights.2
             && (self.numbers[2] == query.numbers[2] || self.numbers[2] == ANY_DIM)
-            && self.numbers[..2] == query.numbers[..2]
-            && self.numbers[3..] == query.numbers[3..]
+            && self.numbers[3..7] == query.numbers[3..7]
+            && self.numbers[9..] == query.numbers[9..]
             && self.list_ordinal == query.list_ordinal
             && self.color == query.color
             && self.weight == query.weight
@@ -10307,6 +10317,96 @@ impl BoxInputs {
             && self.among_floats == query.among_floats
             && self.shared_border == query.shared_border
     }
+}
+
+// where a box was laid out and where the block its absolute boxes are placed in was, as bits
+#[derive(Clone, Copy, PartialEq)]
+struct Spot([u32; 4]);
+
+// a laid out box and where that was; its copies elsewhere are all made from the first, so
+// rounding does not add up from one move to the next
+#[derive(Clone)]
+struct Origin {
+    layout: Rc<LayoutBox>,
+    spot: Spot,
+}
+
+impl Origin {
+    // the box as it comes out at another place, none where something in it depends on more
+    // than how far it is from the box
+    fn moved_to(&self, spot: Spot) -> Option<Rc<LayoutBox>> {
+        let layout = &self.layout;
+        if self.spot == spot {
+            return Some(layout.clone());
+        }
+        let [x, y, block_x, block_y] =
+            std::array::from_fn(|i| f32::from_bits(spot.0[i]) - f32::from_bits(self.spot.0[i]));
+        if layout.has_sticky
+            || layout.has_anchor_data
+            || layout.has_motion_path
+            || holds_escaping_box(layout, (x, y) != (block_x, block_y))
+        {
+            return None;
+        }
+        let mut moved = LayoutBox::clone(layout);
+        flush_child_shifts(&mut moved, (x, y));
+        Some(Rc::new(moved))
+    }
+}
+
+// whether a box inside is placed against the viewport or, where asked for, against a containing
+// block around this one
+fn holds_escaping_box(layout: &LayoutBox, absolute: bool) -> bool {
+    let absolute = absolute && !layout.anchoring.contains_absolute();
+    layout.has_stacking_descendant
+        && layout.children.iter().any(|child| {
+            child.position == Position::Fixed
+                || (absolute && child.position == Position::Absolute)
+                || holds_escaping_box(child, absolute)
+        })
+}
+
+// whether two layouts of a box are the same but for the rounding of a move
+fn same_after_move(fresh: &LayoutBox, kept: &LayoutBox) -> bool {
+    fn settle(fresh: &mut LayoutBox, kept: &LayoutBox) {
+        let near = |a: &mut f32, b: f32| {
+            if (*a - b).abs() <= 0.01 {
+                *a = b;
+            }
+        };
+        near(&mut fresh.rect.x, kept.rect.x);
+        near(&mut fresh.rect.y, kept.rect.y);
+        near(&mut fresh.rect.width, kept.rect.width);
+        near(&mut fresh.rect.height, kept.rect.height);
+        near(&mut fresh.scroll_content.width, kept.scroll_content.width);
+        near(&mut fresh.scroll_content.height, kept.scroll_content.height);
+        if let (
+            BoxFlowMeta::RowBaseline(a) | BoxFlowMeta::TableBaseline(a),
+            BoxFlowMeta::RowBaseline(b) | BoxFlowMeta::TableBaseline(b),
+        )
+        | (BoxFlowMeta::BottomMarginNeg(a), BoxFlowMeta::BottomMarginNeg(b))
+        | (BoxFlowMeta::SelfCollapsing(a), BoxFlowMeta::SelfCollapsing(b))
+        | (BoxFlowMeta::CellContent(a), BoxFlowMeta::CellContent(b)) =
+            (&mut fresh.flow_meta, kept.flow_meta)
+        {
+            near(a, b);
+        }
+        for (run, kept) in fresh.text.iter_mut().zip(&kept.text) {
+            near(&mut run.x, kept.x);
+            near(&mut run.y, kept.y);
+        }
+        for (child, kept) in fresh.children.iter_mut().zip(&kept.children) {
+            settle(Rc::make_mut(child), kept);
+        }
+    }
+    if fresh == kept {
+        return true;
+    }
+    let (mut fresh, mut kept) = (fresh.clone(), kept.clone());
+    flush_child_shifts(&mut fresh, (0.0, 0.0));
+    flush_child_shifts(&mut kept, (0.0, 0.0));
+    settle(&mut fresh, &kept);
+    fresh == kept
 }
 
 // an answer worked out for a node under some inputs: a box or an intrinsic width
@@ -10372,6 +10472,10 @@ struct TableRowInputs {
 }
 
 impl TableRowInputs {
+    fn spot(&self) -> Spot {
+        Spot([0, 3, 9, 10].map(|i| self.numbers[i]))
+    }
+
     fn matches_meta(
         &self,
         font_size_bits: u32,
@@ -10425,6 +10529,14 @@ impl TableRowMeta {
 struct KeptTableRow {
     layout: Rc<LayoutBox>,
     meta: TableRowMeta,
+    origin: Origin,
+}
+
+// the box, none for an element without one, and what it is a moved copy of
+#[derive(Clone)]
+struct KeptBox {
+    layout: Option<Rc<LayoutBox>>,
+    origin: Option<Origin>,
 }
 
 // inputs that determine a single non-spanning table row's phase 1 metadata and cell widths
@@ -10473,7 +10585,7 @@ struct KeptAnswers {
     // how many passes have worked an answer out, and whether the one in progress has
     works: u64,
     worked: bool,
-    boxes: KeptMap<(NodeId, Option<PseudoElement>), BoxInputs, Option<Rc<LayoutBox>>>,
+    boxes: KeptMap<(NodeId, Option<PseudoElement>), BoxInputs, KeptBox>,
     // each width with whether it read the width it was measured within, through a percentage
     widths: KeptMap<IntrinsicKey, IntrinsicInputs, (f32, bool)>,
     table_rows: KeptMap<NodeId, TableRowInputs, KeptTableRow>,
@@ -10830,6 +10942,49 @@ fn layout_element(input: ElementLayoutInput<'_, '_>) -> Option<LayoutBox> {
     layout_element_rc(input).map(Rc::unwrap_or_clone)
 }
 
+// finds an answer that holds but for where the box is, and puts it there; one this pass has
+// used stays beside the moved one, as a container may measure in one place and lay out in another
+fn take_moved_box(
+    entries: &mut Vec<Kept<BoxInputs, KeptBox>>,
+    inputs: &BoxInputs,
+    pass: u64,
+    stands: impl Fn(u64) -> bool,
+) -> Option<usize> {
+    if inputs.mode != LayoutMode::Flow {
+        return None;
+    }
+    let at = entries
+        .iter()
+        .position(|entry| entry.inputs.matches_elsewhere(inputs))?;
+    let entry = &entries[at];
+    if entry.pass != pass && !stands(entry.stamp) {
+        return None;
+    }
+    let layout = match &entry.answer.origin {
+        Some(origin) => Some(origin.moved_to(inputs.spot())?),
+        None => None,
+    };
+    let mut inputs_here = entry.inputs.clone();
+    inputs_here.numbers[..2].copy_from_slice(&inputs.numbers[..2]);
+    inputs_here.numbers[7..9].copy_from_slice(&inputs.numbers[7..9]);
+    let answer = KeptBox {
+        layout,
+        origin: entry.answer.origin.clone(),
+    };
+    if entry.pass == pass {
+        let moved = Kept {
+            inputs: inputs_here,
+            answer,
+            ..*entry
+        };
+        entries.push(moved);
+        return Some(entries.len() - 1);
+    }
+    entries[at].inputs = inputs_here;
+    entries[at].answer = answer;
+    Some(at)
+}
+
 fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutBox>> {
     // floats are shared state the layout writes to, so a box that meets one is laid out each
     // time, and one that meets none keeps its answer only while it places none either
@@ -10895,9 +11050,16 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             .boxes
             .get_mut(&key)
             .and_then(|entries| {
-                entries
-                    .iter_mut()
-                    .find(|entry| entry.inputs.matches_query(&inputs))
+                let at = match entries
+                    .iter()
+                    .position(|entry| entry.inputs.matches_query(&inputs))
+                {
+                    Some(at) => at,
+                    None => take_moved_box(entries, &inputs, pass, |since| {
+                        document.unwritten_since(node, since)
+                    })?,
+                };
+                Some(&mut entries[at])
             })
             .and_then(|entry| {
                 let earlier = entry.pass != pass;
@@ -10911,7 +11073,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
                 entry.pass = pass;
                 entry.used = works;
                 entry.note_reads();
-                Some((entry.answer.clone(), earlier))
+                Some((entry.answer.layout.clone(), earlier))
             });
         Some((pass, stamp, works, hit))
     });
@@ -10923,7 +11085,10 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             let reported = crate::css::moment_reports();
             let fresh = layout_element_fresh(input);
             assert!(
-                fresh.as_ref() == layout.as_deref(),
+                match (&fresh, &layout) {
+                    (Some(fresh), Some(layout)) => same_after_move(fresh, layout),
+                    (fresh, layout) => fresh.is_none() && layout.is_none(),
+                },
                 "a kept box went stale: {node:?}"
             );
             // an answer for one moment stands within its own pass
@@ -10999,6 +11164,10 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     {
         return layout;
     }
+    let origin = layout.clone().map(|layout| Origin {
+        layout,
+        spot: inputs.spot(),
+    });
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         kept.worked = true;
@@ -11007,7 +11176,10 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             key,
             Kept {
                 inputs,
-                answer: layout.clone(),
+                answer: KeptBox {
+                    layout: layout.clone(),
+                    origin,
+                },
                 pass,
                 used: works,
                 stamp,
@@ -25652,6 +25824,27 @@ impl TableRowLayoutCtx<'_> {
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
+// puts a kept row that differs from the wanted one only in where it is there
+fn move_kept_row(entries: &mut [Kept<TableRowInputs, KeptTableRow>], wanted: &TableRowInputs) {
+    if entries.iter().any(|entry| entry.inputs == *wanted) {
+        return;
+    }
+    let spot = wanted.spot();
+    for entry in entries {
+        let mut inputs = entry.inputs.clone();
+        for (i, bits) in [0, 3, 9, 10].into_iter().zip(spot.0) {
+            inputs.numbers[i] = bits;
+        }
+        if inputs == *wanted {
+            if let Some(layout) = entry.answer.origin.moved_to(spot) {
+                entry.answer.layout = layout;
+                entry.inputs = inputs;
+            }
+            return;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_cached_table_row<'a>(
     ctx: &TableRowLayoutCtx<'a>,
@@ -25794,6 +25987,9 @@ fn layout_cached_table_row<'a>(
             None
         } else {
             KEPT.with(|kept| {
+                if let Some(entries) = kept.borrow_mut().table_rows.get_mut(&row_node.node) {
+                    move_kept_row(entries, &row_inputs);
+                }
                 kept_answer(
                     &mut kept.borrow_mut().table_rows,
                     (&row_node.node, &row_inputs),
@@ -25807,7 +26003,7 @@ fn layout_cached_table_row<'a>(
                 let reported = crate::css::moment_reports();
                 let fresh = build_row(y);
                 assert!(
-                    *fresh == *cached.layout,
+                    same_after_move(&fresh, &cached.layout),
                     "a kept table row went stale: {:?}",
                     row_node.node
                 );
@@ -25829,6 +26025,10 @@ fn layout_cached_table_row<'a>(
                 has_rowspan: true,
                 borders: None,
             });
+            let origin = Origin {
+                layout: built.clone(),
+                spot: row_inputs.spot(),
+            };
             KEPT.with(|kept| {
                 let mut kept = kept.borrow_mut();
                 kept.worked = true;
@@ -25840,6 +26040,7 @@ fn layout_cached_table_row<'a>(
                         answer: KeptTableRow {
                             layout: built.clone(),
                             meta,
+                            origin,
                         },
                         pass,
                         used: works,
@@ -35677,7 +35878,7 @@ mod tests {
             ("display", ["block", "flex", "none", "grid"]),
             ("font-size", ["10px", "20px", "1.5em", "80%"]),
             ("--gap", ["0px", "2px", "12px", "1em"]),
-            ("position", ["static", "absolute", "relative", "static"]),
+            ("position", ["static", "absolute", "relative", "fixed"]),
             ("left", ["auto", "5px", "30px", "10%"]),
             ("flex-grow", ["0", "1", "2", "0"]),
         ];
@@ -35756,14 +35957,66 @@ mod tests {
             let kept = layout_with_state(&document, &stylesheet, viewport, &state);
             let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
             assert!(
-                kept.root == fresh.root,
+                same_after_move(&fresh.root, &kept.root),
                 "after write {write} of step {step}"
             );
             // more layouts of the same document, as a script measures and a frame lays out
             for _ in 0..step % 4 {
                 let again = layout_with_state(&document, &stylesheet, viewport, &state);
-                assert!(again.root == fresh.root, "again after step {step}");
+                assert!(
+                    same_after_move(&fresh.root, &again.root),
+                    "again after step {step}"
+                );
             }
+        }
+    }
+
+    // what stands below or beside a change is moved, save where a box in it is placed against
+    // something that stayed
+    #[test]
+    fn a_box_that_only_moved_is_not_laid_out_again() {
+        let mut document = Document::parse_markup(
+            r#"<style>
+            #page { position: relative } #top { height: 10.3px }
+            .in { position: relative } .pin { position: absolute; top: 3px; left: 5px }
+            .fixed { position: fixed; top: 0 }
+            </style>
+            <div id="page">
+            <table><tr><td><div id="top"></div></td></tr><tr id="row"><td>cell</td></tr></table>
+            <div id="plain" class="in"><p>some words</p><i class="pin">x</i></div>
+            <div id="pinned"><p>some words</p><i class="pin">x</i></div>
+            <div id="stuck" class="in"><i class="fixed">x</i></div></div>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let state = StyleState::default();
+        let id = |document: &Document, id| document.find_element_by_id(id).expect("element");
+        let top = id(&document, "top");
+        let (plain, row) = (id(&document, "plain"), id(&document, "row"));
+        let origins = || {
+            KEPT.with(|kept| {
+                let kept = kept.borrow();
+                let plain = kept.boxes[&(plain, None)][0].answer.origin.as_ref();
+                (
+                    plain.expect("a box").layout.clone(),
+                    kept.table_rows[&row][0].answer.origin.layout.clone(),
+                )
+            })
+        };
+        layout_with_state(&document, &stylesheet, viewport, &state);
+        let before = origins();
+        for height in ["40.7px", "3px", "1000.1px", "10.3px"] {
+            document.set_attribute(top, "style", format!("height: {height}"));
+            let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+            let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+            assert!(same_after_move(&fresh.root, &kept.root), "{height}");
+            let after = origins();
+            assert!(Rc::ptr_eq(&after.0, &before.0), "{height}");
+            assert!(Rc::ptr_eq(&after.1, &before.1), "{height}");
         }
     }
 
@@ -35802,7 +36055,10 @@ mod tests {
             document.set_attribute(element, "class", class.to_string());
             let kept = layout_with_state(&document, &stylesheet, viewport, &state);
             let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
-            assert!(kept.root == fresh.root, "after step {step}, {class}");
+            assert!(
+                same_after_move(&fresh.root, &kept.root),
+                "after step {step}, {class}"
+            );
         }
     }
 
