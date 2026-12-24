@@ -579,6 +579,38 @@ impl RsaKeyMaterial {
         BigUint::from_be_bytes(&self.n).bit_len()
     }
 
+    // whether the private parts belong to the public ones
+    pub(super) fn is_valid_pair(&self) -> bool {
+        let number = |part: &Option<Vec<u8>>| part.as_deref().map(BigUint::from_be_bytes);
+        let Some(d) = number(&self.d) else {
+            return false;
+        };
+        let (Some(p), Some(q), Some(dp), Some(dq), Some(qi)) = (
+            number(&self.p),
+            number(&self.q),
+            number(&self.dp),
+            number(&self.dq),
+            number(&self.qi),
+        ) else {
+            return rsa_public_op(self, &[2])
+                .and_then(|value| rsa_private_op(self, &value.to_be_bytes()))
+                .is_ok_and(|value| value == BigUint::from_u64(2));
+        };
+        let one = BigUint::one();
+        let (n, e) = (
+            BigUint::from_be_bytes(&self.n),
+            BigUint::from_be_bytes(&self.e),
+        );
+        p.mul(&q) == n
+            && !p.is_one()
+            && !q.is_one()
+            && qi.mul(&q).rem(&p).is_one()
+            && [(&p, &dp), (&q, &dq)].into_iter().all(|(prime, exponent)| {
+                let order = prime.sub(&one);
+                d.rem(&order) == *exponent && e.mul(exponent).rem(&order).is_one()
+            })
+    }
+
     pub(super) fn public_only(&self) -> Self {
         Self {
             n: self.n.clone(),
@@ -655,6 +687,64 @@ fn normalize_be_unsigned(bytes: &[u8]) -> Result<Vec<u8>, String> {
         return Err("RSA integer component must be non-zero".to_string());
     }
     Ok(bytes[start..].to_vec())
+}
+
+fn digest_info(hash: &str) -> Result<&'static [u8], String> {
+    Ok(match hash {
+        "SHA-1" => &[
+            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04,
+            0x14,
+        ],
+        "SHA-256" => &[
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x01, 0x05, 0x00, 0x04, 0x20,
+        ],
+        "SHA-384" => &[
+            0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x02, 0x05, 0x00, 0x04, 0x30,
+        ],
+        "SHA-512" => &[
+            0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x03, 0x05, 0x00, 0x04, 0x40,
+        ],
+        _ => return Err(format!("{hash} is not supported for RSASSA-PKCS1-v1_5")),
+    })
+}
+
+fn pkcs1_encoded(key: &RsaKeyMaterial, hash: &str, message: &[u8]) -> Result<Vec<u8>, String> {
+    let digest = super::subtle_digest(hash, message)?;
+    let tail = [&[0], digest_info(hash)?, &digest].concat();
+    let length = key.modulus_bits().div_ceil(8);
+    if length < tail.len() + 10 {
+        return Err("The RSA key is too short for the hash".to_string());
+    }
+    let mut encoded = vec![0xff; length - tail.len()];
+    encoded[..2].copy_from_slice(&[0, 1]);
+    encoded.extend(tail);
+    Ok(encoded)
+}
+
+pub(super) fn pkcs1_sign(
+    key: &RsaKeyMaterial,
+    hash: &str,
+    message: &[u8],
+) -> Result<Vec<u8>, String> {
+    let encoded = pkcs1_encoded(key, hash, message)?;
+    rsa_private_op(key, &encoded)?.to_be_bytes_padded(encoded.len())
+}
+
+pub(super) fn pkcs1_verify(
+    key: &RsaKeyMaterial,
+    hash: &str,
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    pkcs1_encoded(key, hash, message).is_ok_and(|encoded| {
+        signature.len() == encoded.len()
+            && rsa_public_op(key, signature)
+                .and_then(|value| value.to_be_bytes_padded(encoded.len()))
+                .is_ok_and(|value| value == encoded)
+    })
 }
 
 pub(super) fn validate_public_components(
@@ -1371,5 +1461,37 @@ mod tests {
         );
         let sig2 = pss_sign_with_salt(&generated, "SHA-256", 32, b"hello-pss", None).unwrap();
         assert!(pss_verify(&generated, "SHA-256", 32, b"hello-pss", &sig2));
+    }
+
+    #[test]
+    fn mismatched_private_parts_are_refused() {
+        let key = generate_keypair(1024, &[1, 0, 1]).unwrap();
+        assert!(key.is_valid_pair());
+        assert!(!key.public_only().is_valid_pair());
+        let other = generate_keypair(1024, &[1, 0, 1]).unwrap();
+        let swapped = RsaKeyMaterial {
+            n: other.n.clone(),
+            e: other.e.clone(),
+            ..key.clone()
+        };
+        assert!(!swapped.is_valid_pair());
+        let mut skewed = key.clone();
+        skewed.dq = other.dq.clone();
+        assert!(!skewed.is_valid_pair());
+    }
+
+    #[test]
+    fn pkcs1_signatures_verify_only_for_their_message_hash_and_key() {
+        let key = generate_keypair(1024, &[1, 0, 1]).unwrap();
+        for hash in ["SHA-1", "SHA-256", "SHA-384", "SHA-512"] {
+            let mut signature = pkcs1_sign(&key, hash, b"message").unwrap();
+            assert_eq!(signature.len(), 128);
+            assert!(pkcs1_verify(&key, hash, b"message", &signature));
+            assert!(!pkcs1_verify(&key, hash, b"massage", &signature));
+            let other = if hash == "SHA-1" { "SHA-256" } else { "SHA-1" };
+            assert!(!pkcs1_verify(&key, other, b"message", &signature));
+            signature[60] ^= 1;
+            assert!(!pkcs1_verify(&key, hash, b"message", &signature));
+        }
     }
 }

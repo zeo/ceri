@@ -659,8 +659,10 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
             ("verify", 4),
             ("encrypt", 3),
             ("decrypt", 3),
-            ("deriveBits", 3),
+            ("deriveBits", 2),
             ("deriveKey", 5),
+            ("wrapKey", 4),
+            ("unwrapKey", 7),
         ],
     ),
     (

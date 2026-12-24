@@ -328,6 +328,7 @@ pub(super) enum ObjectClass {
     // a Typed OM value, variable reference, numeric array or style property map
     StyleOm(Rc<super::typed_om::StyleOm>),
     Gamepad(Rc<super::gamepad::GamepadObject>),
+    CryptoKey(Rc<super::crypto_keys::CryptoKey>),
     MediaMetadata(Rc<super::media_session::Metadata>),
     // a NavigationDestination, NavigationTransition or NavigationActivation and its fields
     Navigation(Rc<(super::navigation_api::NavigationShape, ObjectHandle)>),
@@ -3287,6 +3288,7 @@ impl JsObject {
             None if self.orphan => Some(match &self.class {
                 ObjectClass::FileSystem(object) => object.prototype(&intrinsics.file_system),
                 ObjectClass::Transfer(object) => intrinsics.hosts[object.interface()].clone(),
+                ObjectClass::CryptoKey(_) => intrinsics.navigator_apis.crypto_key.clone(),
                 ObjectClass::Map(_) => intrinsics.map_prototype.clone(),
                 ObjectClass::Set(_) => intrinsics.set_prototype.clone(),
                 ObjectClass::Date(_) => intrinsics.date_prototype.clone(),

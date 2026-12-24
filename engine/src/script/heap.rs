@@ -1952,6 +1952,8 @@ impl Tracer {
             | Builtin::SubtleDecrypt
             | Builtin::SubtleDeriveBits
             | Builtin::SubtleDeriveKey
+            | Builtin::SubtleWrapKey
+            | Builtin::SubtleUnwrapKey
             | Builtin::CryptoGetRandomValues
             | Builtin::CryptoRandomUuid
             | Builtin::CanvasGradientAddColorStop(_)
@@ -2228,6 +2230,7 @@ impl Tracer {
             ObjectClass::Offscreen(handle) => self.trace_element(handle),
             ObjectClass::Navigation(record) => self.mark_object(record.1.clone()),
             ObjectClass::Gamepad(record) => record.trace(self),
+            ObjectClass::CryptoKey(key) => key.trace(self),
             ObjectClass::MediaMetadata(metadata) => metadata.trace(self),
             ObjectClass::Transfer(object) => object.transfer().trace(self),
             ObjectClass::Svg(value) => {

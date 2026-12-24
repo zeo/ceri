@@ -52,6 +52,7 @@ pub(super) enum NavFunction {
     Resume(PromiseHandle),
     WakeLock(WakeLockMember),
     Gamepad(GamepadMember),
+    CryptoKey(&'static str),
     MediaSession(SessionMember),
     Cookies(CookieMember),
     // the signal a posted task or lock request was given aborted
@@ -126,6 +127,7 @@ pub(super) struct NavigatorInterfaces {
     pub(super) custom_elements: ObjectHandle,
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     media_error: ObjectHandle,
+    pub(super) crypto_key: ObjectHandle,
     pub(super) gamepad: ObjectHandle,
     pub(super) gamepad_button: ObjectHandle,
     pub(super) gamepad_haptics: ObjectHandle,
@@ -326,6 +328,16 @@ pub(super) fn create(
         NavFunction::WakeLock(WakeLockMember::Release),
         0,
     );
+    let crypto_key = plain(object_prototype, "CryptoKey");
+    for name in ["type", "extractable", "algorithm", "usages"] {
+        build.getter(
+            &crypto_key,
+            name,
+            native(NavFunction::CryptoKey(name)),
+            None,
+        );
+    }
+
     let gamepad = plain(object_prototype, "Gamepad");
     let gamepad_button = plain(object_prototype, "GamepadButton");
     let gamepad_haptics = plain(object_prototype, "GamepadHapticActuator");
@@ -391,6 +403,7 @@ pub(super) fn create(
         (&clipboard, "Clipboard"),
         (&custom_elements, "CustomElementRegistry"),
         (&media_error, "MediaError"),
+        (&crypto_key, "CryptoKey"),
         (&gamepad, "Gamepad"),
         (&gamepad_button, "GamepadButton"),
         (&gamepad_haptics, "GamepadHapticActuator"),
@@ -443,6 +456,7 @@ pub(super) fn create(
         clipboard,
         custom_elements,
         media_error,
+        crypto_key,
         gamepad,
         gamepad_button,
         gamepad_haptics,
@@ -996,6 +1010,7 @@ impl ScriptRuntime {
             }
             NavFunction::WakeLock(member) => self.call_wake_lock(member, &this, &first),
             NavFunction::Cookies(member) => self.call_cookie_store(member, &this, &arguments),
+            NavFunction::CryptoKey(member) => self.crypto_key_member(member, &this),
             NavFunction::Gamepad(member) => self.call_gamepad(member, &this, &arguments),
             NavFunction::MediaSession(member) => self.call_media_session(member, &this, &arguments),
             NavFunction::Resume(promise) => {

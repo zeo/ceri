@@ -23,6 +23,7 @@ mod collections;
 mod compiler;
 mod console;
 mod cookies;
+mod crypto_keys;
 pub(crate) use ast::ImportKind;
 pub(crate) mod cors;
 mod cssom;
@@ -103,14 +104,13 @@ mod mediarecorder;
 #[path = "script/off/mediarecorder.rs"]
 mod mediarecorder;
 mod modules;
+mod nist_curves;
 mod notifications;
 mod numbers;
 mod object;
 mod observers;
 mod offscreen;
 mod operations;
-mod p256;
-mod p384;
 mod parser;
 mod path2d;
 mod pattern;
@@ -1134,6 +1134,7 @@ enum CloneValue {
     BoxedBool(bool),
     BoxedNumber(f64),
     FileHandle(filesystem::Entry),
+    CryptoKey(Box<crypto_keys::KeyData>),
     // a port or canvas the message brings, by its place among them
     Handed(usize),
     BoxedString(String),
@@ -1386,6 +1387,8 @@ enum Builtin {
     SubtleDecrypt,
     SubtleDeriveBits,
     SubtleDeriveKey,
+    SubtleWrapKey,
+    SubtleUnwrapKey,
     CryptoGetRandomValues,
     CryptoRandomUuid,
     RequestClone(RequestHandle),
@@ -1971,7 +1974,6 @@ pub struct ScriptRuntime {
     resolved_module_urls: HashMap<String, AppUrl>,
     cyclic_modules: HashMap<String, modules::CyclicModule>,
     next_async_eval_order: u64,
-    crypto_keys: HashMap<usize, subtle::CryptoKeyData>,
     wasm_state: wasm_api::WasmRuntimeState,
     async_waits: Vec<atomics::AsyncWait>,
     media_recorder: mediarecorder::MediaRecorderRuntimeState,
@@ -3282,7 +3284,6 @@ impl ScriptRuntime {
             resolved_module_urls: HashMap::default(),
             cyclic_modules: HashMap::default(),
             next_async_eval_order: 0,
-            crypto_keys: HashMap::default(),
             wasm_state: wasm_api::WasmRuntimeState::default(),
             async_waits: Vec::new(),
             media_recorder: mediarecorder::MediaRecorderRuntimeState::default(),
@@ -7156,6 +7157,8 @@ impl ScriptRuntime {
                 "decrypt" => Ok(Value::builtin(Builtin::SubtleDecrypt)),
                 "deriveBits" => Ok(Value::builtin(Builtin::SubtleDeriveBits)),
                 "deriveKey" => Ok(Value::builtin(Builtin::SubtleDeriveKey)),
+                "wrapKey" => Ok(Value::builtin(Builtin::SubtleWrapKey)),
+                "unwrapKey" => Ok(Value::builtin(Builtin::SubtleUnwrapKey)),
                 _ => Err(runtime_error(format!(
                     "SubtleCrypto has no property {property}"
                 ))),
@@ -10926,7 +10929,9 @@ impl ScriptRuntime {
             | Builtin::SubtleEncrypt
             | Builtin::SubtleDecrypt
             | Builtin::SubtleDeriveBits
-            | Builtin::SubtleDeriveKey) => self.call_builtin_subtle(builtin, arguments),
+            | Builtin::SubtleDeriveKey
+            | Builtin::SubtleWrapKey
+            | Builtin::SubtleUnwrapKey) => self.call_builtin_subtle(builtin, arguments),
             builtin @ (Builtin::Fetch
             | Builtin::CryptoGetRandomValues
             | Builtin::CryptoRandomUuid
@@ -14980,6 +14985,7 @@ fn clone_object_class(
             Some(entry) => CloneValue::FileHandle(entry),
             None => return Err(data_clone_error("value is not cloneable")),
         },
+        ObjectClass::CryptoKey(key) => CloneValue::CryptoKey(Box::new(key.data().clone())),
         ObjectClass::Transfer(object) => {
             return Err(data_clone_error(format!(
                 "{} object could not be cloned.",
@@ -15266,6 +15272,7 @@ fn alloc_clone_shell(node: &CloneValue) -> Result<Value, ScriptError> {
             Value::Object(new_object(JsObject::with_class(ObjectClass::Number(*n))))
         }
         CloneValue::FileHandle(entry) => filesystem::new_handle(entry.clone()),
+        CloneValue::CryptoKey(key) => (**key).clone().into_value(),
         CloneValue::BoxedString(s) => Value::Object(new_object(JsObject::with_class(
             ObjectClass::String(s.clone().into()),
         ))),
@@ -15459,6 +15466,7 @@ fn into_leaf_clone_value(value: CloneValue, shells: &[Value]) -> Result<Value, S
             Value::Object(new_object(JsObject::with_class(ObjectClass::Number(n))))
         }
         CloneValue::FileHandle(entry) => filesystem::new_handle(entry),
+        CloneValue::CryptoKey(key) => key.into_value(),
         CloneValue::BoxedString(s) => Value::Object(new_object(JsObject::with_class(
             ObjectClass::String(s.into()),
         ))),
@@ -15633,15 +15641,6 @@ fn new_abort_signal() -> AbortSignalHandle {
 
 fn abort_error_value() -> Value {
     dom_exception("AbortError", "signal is aborted without reason")
-}
-
-fn subtle_error_value(name: &str, message: impl Into<String>) -> Value {
-    Value::Error(Rc::new(ErrorData {
-        name: name.to_string(),
-        message: message.into(),
-        code: None,
-        class_name: "Error".to_string(),
-    }))
 }
 
 const STORAGE_FILE_NAME: &str = "storage.bin";
@@ -16015,6 +16014,10 @@ fn write_clone_value(
             writer.write_u8(29);
             entry.write_clone(writer)?;
         }
+        CloneValue::CryptoKey(key) => {
+            writer.write_u8(30);
+            key.write_clone(writer)?;
+        }
         CloneValue::BoxedString(s) => {
             writer.write_u8(23);
             writer.write_string(s, MAX_CLONE_STRING_BYTES, "structured clone String object")?;
@@ -16270,6 +16273,9 @@ fn read_clone_value(
         29 => Ok(CloneValue::FileHandle(filesystem::Entry::read_clone(
             reader,
         )?)),
+        30 => Ok(CloneValue::CryptoKey(Box::new(
+            crypto_keys::KeyData::read_clone(reader)?,
+        ))),
         23 => Ok(CloneValue::BoxedString(read_clone_string(
             reader,
             context,
@@ -17990,25 +17996,6 @@ fn value_typeof(value: &Value) -> &'static str {
     }
 }
 
-fn subtle_algorithm_name(value: Option<&Value>) -> Result<String, ScriptError> {
-    let value = value.ok_or_else(|| runtime_error("SubtleCrypto.digest requires an algorithm"))?;
-    let name = match value.resolve() {
-        Value::String(name) => name.to_string(),
-        Value::Object(object) => object
-            .borrow()
-            .get("name")
-            .cloned()
-            .ok_or_else(|| runtime_error("SubtleCrypto.digest algorithm has no name"))?
-            .string_value(),
-        _ => {
-            return Err(runtime_error(
-                "SubtleCrypto.digest algorithm must be a string",
-            ));
-        }
-    };
-    Ok(name.to_ascii_uppercase())
-}
-
 fn subtle_buffer_bytes(value: Option<&Value>) -> Result<Vec<u8>, String> {
     match value.map(Value::resolve) {
         Some(Value::Bytes(bytes)) => {
@@ -18035,10 +18022,15 @@ fn subtle_buffer_bytes(value: Option<&Value>) -> Result<Vec<u8>, String> {
                 }
                 Ok(buf.slice(view.start..end).unwrap_or_default().into_owned())
             } else {
-                Err("SubtleCrypto.digest expects an ArrayBuffer or Uint8Array".to_string())
+                Err(
+                    "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'."
+                        .to_string(),
+                )
             }
         }
-        _ => Err("SubtleCrypto.digest expects an ArrayBuffer or Uint8Array".to_string()),
+        _ => {
+            Err("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.".to_string())
+        }
     }
 }
 
@@ -18047,16 +18039,6 @@ fn subtle_hash_block_size(hash: &str) -> Option<usize> {
         "SHA-1" | "SHA-256" => Some(64),
         "SHA-384" | "SHA-512" => Some(128),
         _ => None,
-    }
-}
-
-fn subtle_jwk_hmac_alg(hash: &str) -> &'static str {
-    match hash {
-        "SHA-1" => "HS1",
-        "SHA-256" => "HS256",
-        "SHA-384" => "HS384",
-        "SHA-512" => "HS512",
-        _ => "HS256",
     }
 }
 
@@ -18074,72 +18056,6 @@ fn subtle_base64url_decode(text: &str) -> Option<Vec<u8>> {
         standard.push('=');
     }
     crate::image::decode_base64(&standard)
-}
-
-fn subtle_jwk_hmac_bytes(
-    value: Option<&Value>,
-    hash: &str,
-    extractable: bool,
-) -> Result<Vec<u8>, (&'static str, String)> {
-    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
-        return Err(("TypeError", "JWK keyData must be an object".to_string()));
-    };
-    let obj = obj.borrow();
-    let kty = obj.get("kty").map(Value::string_value).unwrap_or_default();
-    if kty != "oct" {
-        return Err(("DataError", format!("HMAC JWK kty must be oct, got {kty}")));
-    }
-    if let Some(alg_val) = obj.get("alg") {
-        let alg = alg_val.string_value();
-        let expected = subtle_jwk_hmac_alg(hash);
-        if alg != expected {
-            return Err((
-                "DataError",
-                format!("HMAC JWK alg {alg} does not match {expected}"),
-            ));
-        }
-    }
-    if let Some(ext_val) = obj.get("ext")
-        && extractable
-        && !ext_val.truthy()
-    {
-        return Err((
-            "DataError",
-            "JWK ext is false for extractable key".to_string(),
-        ));
-    }
-    let Some(k_val) = obj.get("k") else {
-        return Err(("DataError", "HMAC JWK requires k".to_string()));
-    };
-    let k_str = k_val.string_value();
-    let bytes = subtle_base64url_decode(&k_str)
-        .ok_or_else(|| ("DataError", "HMAC JWK k is not valid base64url".to_string()))?;
-    if bytes.is_empty() {
-        return Err(("DataError", "HMAC JWK key must not be empty".to_string()));
-    }
-    Ok(bytes)
-}
-
-fn subtle_hmac_hash(value: Option<&Value>) -> Result<String, (&'static str, String)> {
-    let alg_name = subtle_algorithm_name(value).map_err(|e| ("TypeError", e.message))?;
-    if alg_name != "HMAC" {
-        return Err((
-            "NotSupportedError",
-            format!("SubtleCrypto does not support algorithm {alg_name}"),
-        ));
-    }
-    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
-        return Err(("TypeError", "HMAC algorithm requires a hash".to_string()));
-    };
-    let hash_val = obj.borrow().get("hash").cloned();
-    let hash = subtle_algorithm_name(hash_val.as_ref()).map_err(|e| ("TypeError", e.message))?;
-    if subtle_hash_block_size(&hash).is_none() {
-        return Err((
-            "NotSupportedError",
-            format!("HMAC does not support hash {hash}"),
-        ));
-    }
-    Ok(hash)
 }
 
 fn subtle_hmac(hash: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
@@ -19146,7 +19062,6 @@ impl ScriptRuntime {
             resolved_module_urls: _,
             cyclic_modules: _,
             next_async_eval_order: _,
-            crypto_keys: _,
             wasm_state: _,
             async_waits: _,
             media_recorder: _,
@@ -27607,7 +27522,9 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("true:true|20|32|48|64|SubtleCrypto.digest does not support algorithm MD5")
+            Some(
+                "true:true|20|32|48|64|Failed to execute 'digest' on 'SubtleCrypto': Algorithm: Unrecognized name"
+            )
         );
         runtime
             .execute(
@@ -27621,7 +27538,9 @@ mod tests {
             .expect("digest should reject non-ArrayBuffer input");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("SubtleCrypto.digest expects an ArrayBuffer or Uint8Array")
+            Some(
+                "Failed to execute 'digest' on 'SubtleCrypto': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'."
+            )
         );
     }
 
