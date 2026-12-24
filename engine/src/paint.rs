@@ -7702,10 +7702,10 @@ fn snap_span(start: f32, length: f32, limit: u32) -> (u32, u32) {
 
 // a fieldset paints its border and background from the middle of its legend down: the rect
 // that starts there, and the parts of it the border paints in, which leave out the top
-// border behind the legend
-fn legend_cut(layout_box: &LayoutBox, rect: Rect) -> (Rect, Option<[Rect; 3]>) {
+// border behind the legend; a table paints them without its captions
+fn border_area(layout_box: &LayoutBox, rect: Rect) -> (Rect, Option<[Rect; 3]>) {
     let Some((shift, left, right)) = layout_box.legend_gap() else {
-        return (rect, None);
+        return (layout_box.without_captions(rect), None);
     };
     let rect = Rect {
         y: rect.y + shift,
@@ -9746,7 +9746,7 @@ fn find_occluder_walk(
         && !layout_box.is_document()
         && !matches!(layout_box.tag.as_str(), "html" | "body")
     {
-        let (rect, _) = legend_cut(layout_box, rect);
+        let (rect, _) = border_area(layout_box, rect);
         let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
         let surface = outer.inset(layout_box.border.widths);
         if box_has_opaque_background(layout_box, surface) {
@@ -9948,7 +9948,7 @@ fn find_occluders_multi_walk(
         && !layout_box.is_document()
         && !matches!(layout_box.tag.as_str(), "html" | "body")
     {
-        let (rect, _) = legend_cut(layout_box, rect);
+        let (rect, _) = border_area(layout_box, rect);
         let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
         let surface = outer.inset(layout_box.border.widths);
         if box_has_opaque_background(layout_box, surface) {
@@ -11829,7 +11829,7 @@ fn paint_box_surface_with_runs(
     if !layout_box.visible {
         return content_clip;
     }
-    let (rect, border_parts) = legend_cut(layout_box, rect);
+    let (rect, border_parts) = border_area(layout_box, rect);
     let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
     let surface = outer.inset(layout_box.border.widths);
     for shadow in layout_box
@@ -12433,7 +12433,7 @@ fn paint_box_surface_multi(
         }
         return;
     }
-    let (rect, border_parts) = legend_cut(layout_box, rect);
+    let (rect, border_parts) = border_area(layout_box, rect);
     let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
     let surface = outer.inset(layout_box.border.widths);
     for shadow in layout_box

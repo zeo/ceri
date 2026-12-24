@@ -312,6 +312,8 @@ pub(crate) struct Placement {
     // runs through the legend's middle, and the left and right of the gap left in it there,
     // all from the border box corner
     legend: Option<(f32, f32, f32)>,
+    // the heights of a table's captions above and below its border
+    captions: (f32, f32),
 }
 
 // where the picture of a replaced element goes in its box
@@ -375,6 +377,16 @@ impl LayoutBox {
 
     pub(crate) fn legend_gap(&self) -> Option<(f32, f32, f32)> {
         self.placement.as_ref()?.legend
+    }
+
+    // the box that the border and background go around, which leaves out a table's captions
+    pub(crate) fn without_captions(&self, rect: Rect) -> Rect {
+        let (above, below) = (self.placement.as_ref()).map_or((0.0, 0.0), |place| place.captions);
+        Rect {
+            y: rect.y + above,
+            height: (rect.height - above - below).max(0.0),
+            ..rect
+        }
     }
 
     fn set_translated(&mut self, translated: (f32, f32)) {
@@ -25500,6 +25512,335 @@ fn collect_table_cells<'a>(
     }
 }
 
+// how narrow and how wide a table's column can be, and what sizes it
+#[derive(Clone, Copy, Debug, Default)]
+struct TableColumnLimits {
+    min: f32,
+    max: f32,
+    share: f32,
+    constrained: bool,
+    // a column that no cell begins and ends in and nothing sizes takes no room, nor a gap
+    merged: bool,
+}
+
+struct TableColumnSizes {
+    limits: Vec<TableColumnLimits>,
+    spacing_x: f32,
+    spacing_total: f32,
+}
+
+impl TableColumnSizes {
+    const MOST: f32 = 1_000_000.0;
+
+    fn spacing(&self) -> f32 {
+        let merged = self.limits.iter().filter(|column| column.merged).count();
+        self.spacing_total - self.spacing_x * merged as f32
+    }
+
+    fn least(&self) -> f32 {
+        self.limits.iter().map(|column| column.min).sum::<f32>() + self.spacing()
+    }
+
+    fn has_shares(&self) -> bool {
+        self.limits.iter().any(|column| column.share > 0.0)
+    }
+
+    // the width at which every column has its widest content, where a percentage column asks
+    // for a table that its content is that share of
+    fn most(&self, shares: bool) -> f32 {
+        let mut most = self.limits.iter().map(|column| column.max).sum::<f32>();
+        if shares {
+            let (sharing, others): (Vec<&TableColumnLimits>, Vec<_>) =
+                self.limits.iter().partition(|column| column.share > 0.0);
+            let left = 1.0 - sharing.iter().map(|column| column.share).sum::<f32>();
+            let others = others.iter().map(|column| column.max).sum::<f32>();
+            if !sharing.is_empty() && others > 0.0 {
+                most = most.max(if left > f32::EPSILON {
+                    others / left
+                } else {
+                    Self::MOST
+                });
+            }
+            for column in sharing {
+                most = most.max(column.max / column.share);
+            }
+        }
+        (most + self.spacing()).min(Self::MOST).max(self.least())
+    }
+
+    // a merged column's width takes back the gap that follows it
+    fn widths(&self, table_width: f32) -> Vec<f32> {
+        let mut widths = share_out(table_width - self.spacing(), &self.limits, true);
+        for (width, column) in widths.iter_mut().zip(&self.limits) {
+            if column.merged {
+                *width = -self.spacing_x;
+            }
+        }
+        widths
+    }
+}
+
+// hands a width out to columns: the narrowest first, then the percentages, the given widths
+// and the widest content, and what is left over goes to the columns that nothing sizes
+fn share_out(target: f32, columns: &[TableColumnLimits], grows_constrained: bool) -> Vec<f32> {
+    let target = target.max(columns.iter().map(|column| column.min).sum());
+    let guess = |column: &TableColumnLimits| {
+        let (min, max) = (column.min, column.max);
+        if column.merged {
+            [0.0; 4]
+        } else if column.share > 0.0 {
+            let share = min.max(target * column.share);
+            [min, share, share, share]
+        } else if column.constrained {
+            [min, min, max, max]
+        } else {
+            [min, min, min, max]
+        }
+    };
+    let guesses = columns.iter().map(guess).collect::<Vec<_>>();
+    let sum = |step: usize| guesses.iter().map(|guess| guess[step]).sum::<f32>();
+    if let Some(step) = (0..4).find(|&step| sum(step) >= target) {
+        let before = step.saturating_sub(1);
+        let (low, high) = (sum(before), sum(step));
+        let ratio = if high > low {
+            (target - low) / (high - low)
+        } else {
+            0.0
+        };
+        return guesses
+            .iter()
+            .map(|guess| guess[before] + (guess[step] - guess[before]) * ratio)
+            .collect();
+    }
+    let free =
+        |column: &TableColumnLimits| !column.merged && column.share <= 0.0 && !column.constrained;
+    let given =
+        |column: &TableColumnLimits| !column.merged && column.share <= 0.0 && column.constrained;
+    let weights: Vec<Option<f32>> = if columns.iter().any(free) {
+        let weigh = |column| free(column).then_some(column.max);
+        columns.iter().map(weigh).collect()
+    } else if grows_constrained && columns.iter().any(given) {
+        let weigh = |column| given(column).then_some(column.max);
+        columns.iter().map(weigh).collect()
+    } else {
+        let weigh = |column: &TableColumnLimits| (column.share > 0.0).then_some(column.share);
+        columns.iter().map(weigh).collect()
+    };
+    let whole = weights.iter().flatten().sum::<f32>();
+    let count = weights.iter().flatten().count() as f32;
+    let rest = target - sum(3);
+    guesses
+        .iter()
+        .zip(weights)
+        .map(|(guess, weight)| {
+            guess[3]
+                + match weight {
+                    Some(weight) if whole > 0.0 => rest * weight / whole,
+                    Some(_) => rest / count,
+                    None => 0.0,
+                }
+        })
+        .collect()
+}
+
+// the widths given to the columns of a table with a fixed layout, by the columns themselves
+// or else by the cells of the first row, and whether each is a percentage
+fn fixed_column_widths(
+    structure: &TableStructure<'_>,
+    grid: &TableCellGrid<'_>,
+    font_size: f32,
+    available: f32,
+) -> Vec<Option<(f32, bool)>> {
+    let mut widths = (0..grid.column_count)
+        .map(|column| {
+            let length = table_col_width_of(&structure.table_columns, column)?;
+            let width = length.resolve(available, font_size)?;
+            Some((width.max(0.0), length.has_percent()))
+        })
+        .collect::<Vec<_>>();
+    for cell in &grid.cells {
+        if cell.row > 0 || cell.columns > 1 || widths[cell.column].is_some() {
+            continue;
+        }
+        widths[cell.column] = cell.style.width.resolve(available, font_size).map(|width| {
+            let outer = if cell.style.box_sizing == crate::css::BoxSizing::BorderBox {
+                width
+            } else {
+                let inner = resolve_edges(cell.style.padding, available, font_size);
+                let edges = used_border(&cell.style);
+                width + inner.left + inner.right + edges.left + edges.right
+            };
+            (outer, cell.style.width.has_percent())
+        });
+    }
+    widths
+}
+
+fn given_lengths(widths: &[Option<(f32, bool)>]) -> f32 {
+    let lengths = widths.iter().flatten().filter(|(_, percent)| !percent);
+    lengths.map(|(width, _)| width).sum()
+}
+
+// a table is never narrower than its captions' narrowest content
+fn captions_least(
+    structure: &TableStructure<'_>,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    child_parent: &ParentStyle,
+) -> f32 {
+    let least = |caption: &(Subject<'_>, Rc<Style>)| {
+        intrinsic_width(
+            MaxContentInput {
+                node: caption.0,
+                stylesheet,
+                style_state,
+                parent: child_parent.clone(),
+                containing_width: 0.0,
+                containing_height: None,
+                own_width: true,
+                definite: false,
+                pre_style: None,
+            },
+            true,
+        )
+    };
+    structure.captions.iter().map(least).fold(0.0, f32::max)
+}
+
+// the collapsed borders around a table, the room beside its outer columns, and that room with
+// the gaps between the columns
+fn table_edges(
+    style: &Style,
+    structure: &TableStructure<'_>,
+    grid: &TableCellGrid<'_>,
+) -> (Option<ResolvedEdges>, ResolvedEdges, f32) {
+    let halves = (grid.collapsed_grid.as_ref())
+        .map(|cgrid| cgrid.halves(0..structure.rows.len(), 0..grid.column_count, style.rtl));
+    let (spacing_x, spacing_y) = table_spacing(style);
+    let outer = halves.unwrap_or(ResolvedEdges {
+        top: spacing_y,
+        right: spacing_x,
+        bottom: spacing_y,
+        left: spacing_x,
+    });
+    let gaps = spacing_x * grid.column_count.saturating_sub(1) as f32;
+    (halves, outer, outer.left + outer.right + gaps)
+}
+
+fn table_spacing(style: &Style) -> (f32, f32) {
+    if style.border_collapse {
+        (0.0, 0.0)
+    } else {
+        style.border_spacing
+    }
+}
+
+// whether percentage columns widen a table that is being measured: not inside a cell, or a
+// flex or grid container, whose own size is still open
+fn percent_columns_widen(
+    node: Subject<'_>,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+) -> bool {
+    let own = node.generated.is_some().then_some(node.node);
+    own.into_iter()
+        .chain(node.document.ancestors(node.node))
+        .filter_map(|above| stylesheet.computed_style(node.document, above, style_state))
+        .all(|(style, _)| {
+            !matches!(
+                style.display,
+                Display::TableCell
+                    | Display::Flex
+                    | Display::InlineFlex
+                    | Display::Grid
+                    | Display::InlineGrid
+            )
+        })
+}
+
+// the width of a table's border box at its narrowest or its widest content
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn table_intrinsic_width(
+    node: Subject<'_>,
+    style: &Style,
+    (stylesheet, style_state): (&Stylesheet, &StyleState),
+    child_parent: &ParentStyle,
+    font_size: f32,
+    containing_width: f32,
+    sized: impl Fn(Length) -> Option<f32>,
+    own_width: bool,
+    minimum: bool,
+) -> f32 {
+    let mut structure =
+        collect_table_structure(node, stylesheet, style_state, child_parent, font_size);
+    let grid = collect_table_cells(
+        style,
+        stylesheet,
+        style_state,
+        child_parent,
+        font_size,
+        containing_width,
+        None,
+        crate::css::zero_font(),
+        crate::css::layout_environment(),
+        &mut structure,
+    );
+    let (halves, outer, spacing_total) = table_edges(style, &structure, &grid);
+    let padding = resolve_edges(style.used_padding(), containing_width, font_size);
+    let frame = if halves.is_some() {
+        0.0
+    } else {
+        padding.left + padding.right + style.border[1].used_width() + style.border[3].used_width()
+    };
+    let given = |length: Length| {
+        sized(length).filter(|_| own_width).map(|width| {
+            if style.box_sizing == crate::css::BoxSizing::BorderBox {
+                width
+            } else if halves.is_some() {
+                width + outer.left + outer.right
+            } else {
+                width + frame
+            }
+        })
+    };
+    let bounded = |width: f32| {
+        width
+            .min(given(style.max_width).unwrap_or(f32::INFINITY))
+            .max(given(style.min_width).unwrap_or(0.0))
+    };
+    let captions = captions_least(&structure, stylesheet, style_state, child_parent);
+    let width = given(style.width);
+    if style.table_fixed && style.width != Length::Auto {
+        let widths = fixed_column_widths(&structure, &grid, font_size, 0.0);
+        let least = (given_lengths(&widths) + spacing_total + frame).max(captions);
+        return bounded(width.unwrap_or(0.0)).max(least);
+    }
+    let columns = table_column_limits(
+        stylesheet,
+        style_state,
+        child_parent,
+        font_size,
+        containing_width,
+        table_spacing(style).0,
+        spacing_total,
+        None,
+        &structure,
+        &grid,
+    );
+    let least = (columns.least() + frame).max(captions);
+    let content = || {
+        if minimum {
+            return least;
+        }
+        let shares = columns.has_shares()
+            && style.content_size[0] != ContentSize::Max
+            && percent_columns_widen(node, stylesheet, style_state);
+        columns.most(shares) + frame
+    };
+    bounded(width.unwrap_or_else(content)).max(least)
+}
+
 #[cfg_attr(debug_assertions, inline(never))]
 #[allow(clippy::too_many_arguments)]
 fn resolve_table_column_widths(
@@ -25511,65 +25852,26 @@ fn resolve_table_column_widths(
     effective_content_width: f32,
     fills_width: bool,
     least_width: f32,
-    spacing_x: f32,
     spacing_total: f32,
     kept_pass: TableKeptPass,
     structure: &TableStructure<'_>,
     grid: &TableCellGrid<'_>,
 ) -> (f32, Vec<f32>) {
-    let column_count = grid.column_count;
-    let use_collapsed_grid = grid.use_collapsed_grid;
     if style.table_fixed && style.width != Length::Auto {
-        let table_width = effective_content_width;
+        let least = given_lengths(&fixed_column_widths(structure, grid, font_size, 0.0));
+        let table_width = effective_content_width
+            .max(least_width)
+            .max(least + spacing_total);
         let available = (table_width - spacing_total).max(0.0);
-        let mut widths = vec![None; column_count];
-        let mut col_shared = vec![false; column_count];
-        for column in 0..column_count {
-            if let Some(len) = table_col_width_of(&structure.table_columns, column)
-                && let Some(width) = len.resolve(available, font_size)
-            {
-                widths[column] = Some(width.max(0.0));
-                col_shared[column] = len.has_percent();
-            }
-        }
-        for cell in grid
-            .cells
-            .iter()
-            .filter(|cell| cell.row == 0 && cell.columns == 1)
-        {
-            if widths[cell.column].is_some() {
-                continue;
-            }
-            widths[cell.column] = cell.style.width.resolve(available, font_size).map(|width| {
-                if cell.style.box_sizing == crate::css::BoxSizing::BorderBox {
-                    width
-                } else {
-                    let inner = resolve_edges(cell.style.padding, available, font_size);
-                    let edges = used_border(&cell.style);
-                    width + inner.left + inner.right + edges.left + edges.right
-                }
-            });
-        }
-        let fixed = widths.iter().flatten().sum::<f32>();
+        let widths = fixed_column_widths(structure, grid, font_size, available);
+        let fixed = widths.iter().flatten().map(|(width, _)| width).sum::<f32>();
         let open = widths.iter().filter(|width| width.is_none()).count();
         let share = if open > 0 {
             ((available - fixed) / open as f32).max(0.0)
         } else {
             0.0
         };
-        let shared = |column: usize| {
-            col_shared[column]
-                || grid.cells.iter().any(|cell| {
-                    cell.row == 0
-                        && cell.columns == 1
-                        && cell.column == column
-                        && cell.style.width.has_percent()
-                })
-        };
-        let lengths = (0..column_count)
-            .filter(|&column| !shared(column))
-            .filter_map(|column| widths[column])
-            .sum::<f32>();
+        let lengths = given_lengths(&widths);
         let grow = if open == 0 && lengths > 0.0 && available > fixed {
             1.0 + (available - fixed) / lengths
         } else {
@@ -25577,16 +25879,52 @@ fn resolve_table_column_widths(
         };
         let column_widths = widths
             .into_iter()
-            .enumerate()
-            .map(|(column, width)| match width {
-                Some(width) if !shared(column) => width * grow,
-                Some(width) => width,
+            .map(|width| match width {
+                Some((width, false)) => width * grow,
+                Some((width, true)) => width,
                 None => share,
             })
             .collect();
         return (table_width, column_widths);
     }
+    let columns = table_column_limits(
+        stylesheet,
+        style_state,
+        child_parent,
+        font_size,
+        effective_content_width,
+        table_spacing(style).0,
+        spacing_total,
+        kept_pass,
+        structure,
+        grid,
+    );
+    let wanted = if fills_width {
+        effective_content_width
+    } else {
+        let shares = style.content_size[0] != ContentSize::Max;
+        columns.most(shares).min(effective_content_width)
+    };
+    let table_width = wanted.max(columns.least()).max(least_width);
+    (table_width, columns.widths(table_width))
+}
 
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn table_column_limits(
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    child_parent: &ParentStyle,
+    font_size: f32,
+    containing_width: f32,
+    spacing_x: f32,
+    spacing_total: f32,
+    kept_pass: TableKeptPass,
+    structure: &TableStructure<'_>,
+    grid: &TableCellGrid<'_>,
+) -> TableColumnSizes {
+    let column_count = grid.column_count;
+    let use_collapsed_grid = grid.use_collapsed_grid;
     let row_count = structure.rows.len();
     let intrinsic = |cell: &TableCellSlot<'_>, minimum: bool, own_width: bool| {
         intrinsic_width(
@@ -25595,7 +25933,7 @@ fn resolve_table_column_widths(
                 stylesheet,
                 style_state,
                 parent: child_parent.clone(),
-                containing_width: effective_content_width,
+                containing_width,
                 containing_height: None,
                 own_width,
                 definite: true,
@@ -25630,27 +25968,28 @@ fn resolve_table_column_widths(
         };
         let mut row_auto = Vec::with_capacity(range.len());
         for cell in &grid.cells[range] {
-            let own_width = !cell.style.width.has_percent();
-            // a cell's width is a floor on its column and never takes it below the content
-            let minimum = if own_width && cell.style.width != Length::Auto {
-                intrinsic(cell, true, true).max(intrinsic(cell, true, false))
+            let sized = cell.style.width != Length::Auto;
+            let (min_width, max_width) = if sized {
+                let content = intrinsic(cell, true, false);
+                sized_cell_limits(cell, child_parent, content, || {
+                    intrinsic(cell, false, false)
+                })
             } else {
-                intrinsic(cell, true, own_width)
+                let least = intrinsic(cell, true, true);
+                (least, intrinsic(cell, false, true).max(least))
             };
-            let maximum = intrinsic(cell, false, own_width);
-            let percent_share = if cell.columns == 1 && cell.style.width.has_percent() {
-                let at = |basis: f32| cell.style.width.resolve(basis, font_size).unwrap_or(0.0);
-                at(1.0) - at(0.0)
-            } else {
-                0.0
-            };
+            let at = |basis: f32| cell.style.width.resolve(basis, font_size).unwrap_or(0.0);
             let meta = TableAutoCellMeta {
                 column: cell.column,
                 columns: cell.columns,
-                min_width: minimum,
-                max_width: maximum,
-                percent_share,
-                has_explicit_width: cell.columns == 1 && cell.style.width != Length::Auto,
+                min_width,
+                max_width,
+                percent_share: if cell.style.width.has_percent() {
+                    at(1.0) - at(0.0)
+                } else {
+                    0.0
+                },
+                has_explicit_width: sized && !cell.style.width.has_percent(),
             };
             row_auto.push(meta);
             auto_cells.push(meta);
@@ -25705,116 +26044,129 @@ fn resolve_table_column_widths(
             });
         }
     }
-    let mut column_min = vec![0.0_f32; column_count];
-    let mut column_max = vec![0.0_f32; column_count];
-    let mut column_share = vec![0.0_f32; column_count];
-    let mut column_sized = vec![false; column_count];
-    for column in 0..column_count {
-        if let Some(len) = table_col_width_of(&structure.table_columns, column) {
-            column_sized[column] = true;
-            if len.has_percent() {
-                let at = |basis: f32| len.resolve(basis, font_size).unwrap_or(0.0);
-                let pct = at(1.0) - at(0.0);
-                if pct > 0.0 {
-                    column_share[column] = column_share[column].max(pct);
-                }
-            } else if let Some(width) = len.resolve(effective_content_width, font_size) {
-                column_max[column] = column_max[column].max(width.max(0.0));
-            }
-        }
-    }
-    for cell in &auto_cells {
-        if cell.columns == 1 {
-            if cell.percent_share > 0.0 {
-                column_share[cell.column] = column_share[cell.column].max(cell.percent_share);
-            }
-            if cell.has_explicit_width {
-                column_sized[cell.column] = true;
-            }
-        }
-    }
-    let mut by_span = (0..auto_cells.len()).collect::<Vec<_>>();
-    by_span.sort_by_key(|index| auto_cells[*index].columns);
-    for index in by_span {
-        let cell = &auto_cells[index];
-        let (minimum, maximum) = (cell.min_width, cell.max_width.max(cell.min_width));
-        let range = cell.column..cell.column + cell.columns;
-        let gaps = spacing_x * (cell.columns - 1) as f32;
-        let have_min = column_min[range.clone()].iter().sum::<f32>() + gaps;
-        let have_max = column_max[range.clone()].iter().sum::<f32>() + gaps;
-        let share = |extra: f32| (extra / cell.columns as f32).max(0.0);
-        let (min_share, max_share) = (share(minimum - have_min), share(maximum - have_max));
-        for column in range {
-            column_min[column] += min_share;
-            column_max[column] += max_share;
-            column_max[column] = column_max[column].max(column_min[column]);
-        }
-    }
-    let sum_min = column_min.iter().sum::<f32>();
-    let sum_max = column_max.iter().sum::<f32>();
-    let table_width = if !fills_width {
-        (sum_max + spacing_total)
-            .min(effective_content_width)
-            .max(sum_min + spacing_total)
-            .max(least_width)
-    } else {
-        effective_content_width.max(sum_min + spacing_total)
-    };
-    let available = (table_width - spacing_total).max(0.0);
-    let mut widths = column_share
-        .iter()
-        .zip(&column_min)
-        .map(|(share, minimum)| (*share > 0.0).then(|| (available * share).max(*minimum)))
-        .collect::<Vec<_>>();
-    let left = available - widths.iter().flatten().sum::<f32>();
-    let open = |column: &usize| widths[*column].is_none();
-    let sum = |sizes: &[f32]| {
-        (0..column_count)
-            .filter(open)
-            .map(|at| sizes[at])
-            .sum::<f32>()
-    };
-    let (least, most) = (sum(&column_min), sum(&column_max));
-    let count = (0..column_count).filter(open).count().max(1) as f32;
-    let sized = |column: usize| column_sized[column];
-    let unsized_columns = (0..column_count)
-        .filter(open)
-        .filter(|column| !sized(*column))
-        .collect::<Vec<_>>();
-    let unsized_most = unsized_columns
-        .iter()
-        .map(|column| column_max[*column])
-        .sum::<f32>();
-    let ratio = if most > least {
-        ((left - least) / (most - least)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    for column in 0..column_count {
-        if widths[column].is_some() {
-            continue;
-        }
-        let (minimum, maximum) = (column_min[column], column_max[column]);
-        widths[column] = Some(if left >= most && !unsized_columns.is_empty() {
-            if sized(column) {
-                maximum
-            } else if unsized_most > 0.0 {
-                maximum + (left - most) * maximum / unsized_most
-            } else {
-                (left - most) / unsized_columns.len() as f32
-            }
-        } else if left >= most && most > 0.0 {
-            maximum + (left - most) * maximum / most
-        } else if left >= most {
-            (left - most) / count
+    let mut limits = vec![
+        TableColumnLimits {
+            merged: !auto_cells.is_empty(),
+            ..Default::default()
+        };
+        column_count
+    ];
+    // the cells of a column among themselves first, then against what the column itself is given
+    for cell in auto_cells.iter().filter(|cell| cell.columns == 1) {
+        let column = &mut limits[cell.column];
+        column.max = if column.merged {
+            cell.max_width
         } else {
-            minimum + (maximum - minimum) * ratio
-        });
+            match (column.constrained, cell.has_explicit_width) {
+                (true, false) => column.max.max(cell.min_width),
+                (false, true) => column.min.max(cell.max_width),
+                _ => column.max.max(cell.max_width),
+            }
+        };
+        column.min = column.min.max(cell.min_width);
+        column.max = column.max.max(column.min);
+        column.share = column.share.max(cell.percent_share);
+        column.constrained |= cell.has_explicit_width;
+        column.merged = false;
     }
-    (
-        table_width,
-        widths.into_iter().flatten().collect::<Vec<_>>(),
-    )
+    for (index, column) in limits.iter_mut().enumerate() {
+        let Some(length) = table_col_width_of(&structure.table_columns, index) else {
+            continue;
+        };
+        if length.has_percent() {
+            let at = |basis: f32| length.resolve(basis, font_size).unwrap_or(0.0);
+            column.share = column.share.max(at(1.0) - at(0.0));
+        } else if let Some(width) = length.resolve(containing_width, font_size) {
+            let content = if column.constrained {
+                column.max
+            } else {
+                column.min
+            };
+            column.max = content.max(width);
+            column.constrained = true;
+        }
+        column.merged &= column.share <= 0.0 && !column.constrained;
+    }
+    let mut spanning = (auto_cells.iter())
+        .filter(|cell| cell.columns > 1)
+        .collect::<Vec<_>>();
+    spanning.sort_by_key(|cell| (cell.columns, cell.column));
+    for cell in spanning {
+        let columns = &mut limits[cell.column..cell.column + cell.columns];
+        if columns.iter().all(|column| column.merged) {
+            columns[0].merged = false;
+        }
+        let gaps = columns.iter().filter(|column| !column.merged).count() - 1;
+        let room = |width: f32| (width - spacing_x * gaps as f32).max(0.0);
+        let surplus = cell.percent_share - columns.iter().map(|column| column.share).sum::<f32>();
+        if surplus > 0.0 {
+            let open = |column: &TableColumnLimits| !column.merged && column.share <= 0.0;
+            let count = columns.iter().filter(|column| open(column)).count() as f32;
+            let whole = (columns.iter())
+                .filter(|column| open(column))
+                .map(|column| column.max)
+                .sum::<f32>();
+            for column in columns.iter_mut().filter(|column| open(column)) {
+                column.share = if whole > 0.0 {
+                    surplus * column.max / whole
+                } else {
+                    surplus / count
+                };
+            }
+        }
+        let least = share_out(room(cell.min_width), columns, true);
+        for (column, least) in columns.iter_mut().zip(least) {
+            column.min = column.min.max(least);
+            column.max = column.max.max(column.min);
+        }
+        let most = share_out(room(cell.max_width), columns, cell.has_explicit_width);
+        for (column, most) in columns.iter_mut().zip(most) {
+            column.max = column.max.max(most);
+        }
+    }
+    let mut left = 1.0_f32;
+    for column in &mut limits {
+        column.share = column.share.min(left);
+        left -= column.share;
+    }
+    TableColumnSizes {
+        limits,
+        spacing_x,
+        spacing_total,
+    }
+}
+
+// a cell's width says how wide its column would be, and never keeps it from getting as narrow
+// as the content; only a minimum width does
+fn sized_cell_limits(
+    cell: &TableCellSlot<'_>,
+    parent: &ParentStyle,
+    content: f32,
+    widest: impl FnOnce() -> f32,
+) -> (f32, f32) {
+    let style = &cell.style;
+    let font_size = style
+        .font_size
+        .resolve(parent.font_size, parent.font_size)
+        .unwrap_or(parent.font_size);
+    let padding = resolve_edges(style.used_padding(), 0.0, font_size);
+    let edges =
+        padding.left + padding.right + style.border[1].used_width() + style.border[3].used_width();
+    let outer = |length: Length| {
+        let width = (!length.has_percent())
+            .then(|| length.resolve(0.0, font_size))
+            .flatten()?;
+        Some(match style.box_sizing {
+            crate::css::BoxSizing::BorderBox => width.max(edges),
+            crate::css::BoxSizing::ContentBox => width + edges,
+        })
+    };
+    let limit = outer(style.max_width).unwrap_or(f32::INFINITY);
+    let least = content
+        .max(outer(style.min_width).unwrap_or(0.0))
+        .min(limit);
+    let most = outer(style.width).unwrap_or_else(widest).min(limit);
+    (least, most.max(least))
 }
 
 fn row_borders(
@@ -25918,6 +26270,8 @@ struct TableRowLayoutCtx<'a> {
     sized: bool,
     use_collapsed_grid: bool,
     table_x: f32,
+    // the border and padding around the rows and columns, which captions stay outside of
+    frame: ResolvedEdges,
     // the room at the left and the right of the columns
     edge_x: (f32, f32),
     table_width: f32,
@@ -25973,8 +26327,9 @@ impl TableRowLayoutCtx<'_> {
         Rect {
             x: self.table_x + self.column_x[leftmost],
             y: top,
-            width: self.column_widths[start..end].iter().sum::<f32>()
-                + self.spacing_x * (end - start - 1) as f32,
+            width: (self.column_widths[start..end].iter().sum::<f32>()
+                + self.spacing_x * (end - start - 1) as f32)
+                .max(0.0),
             height,
         }
     }
@@ -26219,9 +26574,9 @@ impl TableRowLayoutCtx<'_> {
     fn caption_box(&self, caption: &(Subject<'_>, Rc<Style>), y: f32) -> Option<Rc<LayoutBox>> {
         layout_element_rc(ElementLayoutInput {
             node: caption.0,
-            containing_x: self.table_x,
+            containing_x: self.table_x - self.frame.left,
             containing_y: y,
-            containing_width: self.table_width,
+            containing_width: self.table_width + self.frame.left + self.frame.right,
             containing_height: None,
             percent_width: None,
             size_override: (None, None),
@@ -26488,7 +26843,7 @@ fn layout_table_rows_and_sections<'a>(
     keeps_heights: bool,
     effective_content_height: Option<f32>,
     table_y_origin: f32,
-) -> (Vec<Rc<LayoutBox>>, f32, Option<f32>) {
+) -> (Vec<Rc<LayoutBox>>, (f32, f32), f32, Option<f32>) {
     let row_count = structure.rows.len();
     let gaps = |rows: std::ops::Range<usize>| {
         row_gaps[rows.start.min(row_gaps.len())..(rows.end.max(1) - 1).min(row_gaps.len())]
@@ -26499,8 +26854,8 @@ fn layout_table_rows_and_sections<'a>(
     let mut children: Vec<Rc<LayoutBox>> = Vec::new();
     if !ctx.style.caption_bottom {
         for caption in &structure.captions {
-            if let Some(laid_out) = ctx.caption_box(caption, cursor_y) {
-                cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom;
+            if let Some(laid_out) = ctx.caption_box(caption, cursor_y - ctx.frame.top) {
+                cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom + ctx.frame.top;
                 children.push(laid_out);
             }
         }
@@ -26846,14 +27201,16 @@ fn layout_table_rows_and_sections<'a>(
     cursor_y = grid_top + grid_height;
     if ctx.style.caption_bottom {
         for caption in &structure.captions {
-            if let Some(laid_out) = ctx.caption_box(caption, cursor_y) {
-                cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom;
+            if let Some(laid_out) = ctx.caption_box(caption, cursor_y + ctx.frame.bottom) {
+                cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom - ctx.frame.bottom;
                 children.push(laid_out);
             }
         }
     }
     let baseline = row_y.first().zip(own_baselines.first());
-    (children, cursor_y, baseline.map(|(top, own)| top + own))
+    let captions = (grid_top - table_y_origin, cursor_y - grid_top - grid_height);
+    let baseline = baseline.map(|(top, own)| top + own);
+    (children, captions, cursor_y, baseline)
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -26932,20 +27289,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let row_count = structure.rows.len();
     let column_count = grid.column_count;
     let use_collapsed_grid = grid.use_collapsed_grid;
-    let halves = (grid.collapsed_grid.as_ref())
-        .map(|cgrid| cgrid.halves(0..row_count, 0..column_count, style.rtl));
-
-    let (spacing_x, spacing_y) = if style.border_collapse {
-        (0.0, 0.0)
-    } else {
-        style.border_spacing
-    };
-    let outer = halves.unwrap_or(ResolvedEdges {
-        top: spacing_y,
-        right: spacing_x,
-        bottom: spacing_y,
-        left: spacing_x,
-    });
+    let (spacing_x, spacing_y) = table_spacing(style);
+    let (halves, outer, spacing_total) = table_edges(style, &structure, &grid);
     let row_gaps = vec![spacing_y; row_count.saturating_sub(1)];
 
     // a collapsed table's own border is the outer half of the lines around it
@@ -26962,8 +27307,17 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let effective_content_width = content_width + beside.left + beside.right;
     let above = around(style.height);
     let effective_content_height = content_height.map(|height| height + above.top + above.bottom);
-    let spacing_total =
-        outer.left + outer.right + spacing_x * column_count.saturating_sub(1) as f32;
+    let captions = captions_least(&structure, stylesheet, style_state, &child_parent);
+    let frame = if halves.is_some() {
+        ResolvedEdges::default()
+    } else {
+        ResolvedEdges {
+            top: padding.top + border.top,
+            right: padding.right + border.right,
+            bottom: padding.bottom + border.bottom,
+            left: padding.left + border.left,
+        }
+    };
     let (table_width, mut column_widths) = resolve_table_column_widths(
         style,
         stylesheet,
@@ -26978,8 +27332,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             least_width + beside.left + beside.right
         } else {
             least_width
-        },
-        spacing_x,
+        }
+        .max(captions - frame.left - frame.right),
         spacing_total,
         kept_pass,
         &structure,
@@ -27045,6 +27399,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         sized,
         use_collapsed_grid,
         table_x,
+        frame,
         edge_x: (outer.left, outer.right),
         table_width,
         spacing_x,
@@ -27054,7 +27409,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         zero_font,
         environment,
     };
-    let (children, cursor_y, baseline) = layout_table_rows_and_sections(
+    let (children, captions, cursor_y, baseline) = layout_table_rows_and_sections(
         &row_ctx,
         &structure,
         &mut grid,
@@ -27084,6 +27439,10 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             + padding.bottom
             + table_border.top
             + table_border.bottom,
+        ..rect
+    };
+    let border_rect = Rect {
+        height: rect.height - captions.0 - captions.1,
         ..rect
     };
     let flags = child_flags(&children);
@@ -27125,7 +27484,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         backface_hidden: style.backface_hidden,
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
-        radii: box_radii(style, rect, font_size),
+        radii: box_radii(style, border_rect, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
         view_transition_name: style.view_transition_name,
@@ -27201,6 +27560,9 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
+    if captions != (0.0, 0.0) {
+        layout.placement.get_or_insert_default().captions = captions;
+    }
     if mode != LayoutMode::Flow {
         position_layout_box(
             &mut layout,
@@ -27953,6 +28315,21 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         && (style.width.has_percent() || style.max_width.has_percent())
     {
         return extras + bounded(0.0);
+    }
+    if matches!(style.display, Display::Table | Display::InlineTable) {
+        return margin.left
+            + margin.right
+            + table_intrinsic_width(
+                node,
+                &style,
+                (stylesheet, style_state),
+                &parent.child(&style, font_size, 1.0),
+                font_size,
+                containing_width,
+                sized,
+                own_width,
+                minimum,
+            );
     }
     if own_width && let Some(width) = sized(style.width) {
         return extras + bounded(content_box(width).max(0.0));
@@ -41682,6 +42059,85 @@ mod tests {
                 ))
             })
             .collect()
+    }
+
+    #[test]
+    fn a_box_around_a_table_is_as_wide_as_its_columns() {
+        let floated = |rows: &str| {
+            placed(&format!(
+                "{PLAIN}<div style='float:left' id=around><table>{rows}</table></div>"
+            ))
+        };
+        assert_eq!(
+            floated(
+                "<tr><td colspan=2><i style='width:100px'></i></td></tr>\
+                 <tr><td><i></i></td><td id=second><i></i></td></tr>"
+            ),
+            ["around 0,0,100,40", "second 50,20,50,20"]
+        );
+        assert_eq!(
+            floated(
+                "<tr><td id=half style='width:50%'><i></i></td>\
+                 <td><i style='width:100px'></i></td></tr>"
+            ),
+            ["around 0,0,200,20", "half 0,0,100,20"]
+        );
+    }
+
+    #[test]
+    fn column_widths_give_way_to_the_table_unless_its_layout_is_fixed() {
+        assert_eq!(
+            placed(&format!(
+                "{PLAIN}<table style='width:100px'><tr><td id=narrow style='width:80px'><i></i></td>\
+                 <td style='width:80px'><i></i></td></tr></table>"
+            )),
+            ["narrow 0,0,50,20"]
+        );
+        assert_eq!(
+            placed(&format!(
+                "{PLAIN}<table id=fixed style='table-layout:fixed;width:50px'><tr>\
+                 <td style='width:80px'></td><td style='width:90px'></td></tr></table>"
+            )),
+            ["fixed 0,0,170,0"]
+        );
+    }
+
+    #[test]
+    fn captions_stay_outside_the_border_and_widen_the_table() {
+        assert_eq!(
+            placed(&format!(
+                "{PLAIN}<div style='float:left' id=tight>\
+                 <table id=table style='border:5px solid;padding:3px;width:10px'>\
+                 <caption id=top style='margin:2px'><i style='width:60px'></i></caption>\
+                 <tr><td id=cell><i></i></td></tr></table></div>"
+            )),
+            [
+                "tight 0,0,64,60",
+                "table 0,0,64,60",
+                "top 2,2,60,20",
+                "cell 8,32,48,20"
+            ]
+        );
+        let below = format!(
+            "{PLAIN}<table id=table style='border:5px solid;padding:3px;caption-side:bottom'>\
+             <caption id=bottom><i></i></caption><tr><td id=cell><i></i></td></tr></table>"
+        );
+        assert_eq!(
+            placed(&below),
+            ["table 0,0,46,56", "bottom 0,36,46,20", "cell 8,8,30,20"]
+        );
+        let document = Document::parse_markup(&below).unwrap();
+        let sheet = Stylesheet::parse(&document.style_text()).unwrap();
+        let result = layout(
+            &document,
+            &sheet,
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        let table = find_box(&result.root, "table").unwrap();
+        assert_eq!(table.without_captions(table.rect).height, 36.0);
     }
 
     const PLAIN: &str = "<style>* { margin: 0; padding: 0; } table { border-spacing: 0; } i { display: block; width: 30px; height: 20px; } .t { display: table; } .r { display: table-row; } .c { display: table-cell; }</style>";
