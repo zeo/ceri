@@ -184,7 +184,7 @@ Beyond the page, an app gets the desktop parts most Tauri apps lean on: windows 
 
 ### Media on macOS
 
-AVFoundation, VideoToolbox and AudioToolbox decode and encode there, and nothing has to be installed. MP4 and QuickTime files with H.264 or HEVC video, MP3, AAC and WAV files, and WebM files with VP9 video and Opus sound play. VP8 and Vorbis have no public decoder on macOS, so a WebM file that uses either fails to load. AV1 is offered only on a Mac that decodes it in hardware.
+AVFoundation, VideoToolbox and AudioToolbox decode and encode there, and nothing has to be installed. MP4 and QuickTime files with H.264 or HEVC video, MP3, AAC, FLAC and WAV files, and WebM files with VP9 video and Opus sound play. VP8 and Vorbis have no public decoder on macOS, so a WebM file that uses either fails to load. AV1 is offered only on a Mac that decodes it in hardware.
 
 ### Updates
 

@@ -821,7 +821,7 @@ pub(crate) fn mime_codecs(mime_type: &str) -> Option<&str> {
 pub trait MediaDecoder: Send + Sync {
     fn open(&self, source: &MediaSource) -> Result<Box<dyn VideoReader>, String>;
 
-    // the source's sound; a WAVE file of PCM never reaches here, the engine reads it itself
+    // the source's sound; a WAVE file of PCM or a FLAC file never reaches here, the engine reads it itself
     fn open_audio(&self, _source: &MediaSource) -> Result<Box<dyn AudioReader>, String> {
         Err("the decoder plays no sound".to_string())
     }

@@ -11,6 +11,7 @@ use crate::audio::{AudioGraph, AudioOutput, AudioRender, WaveFormat, wave_format
 use crate::bridge::Waker;
 use crate::video::{MediaDecoder, MediaSource};
 
+mod flac;
 mod ogg;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -392,6 +393,9 @@ pub(crate) fn open_reader(
     decoder: Option<&dyn MediaDecoder>,
 ) -> Result<Box<dyn AudioReader>, String> {
     if let Some(reader) = WaveReader::open(source) {
+        return Ok(Box::new(reader));
+    }
+    if let Some(reader) = flac::FlacReader::open(source) {
         return Ok(Box::new(reader));
     }
     decoder

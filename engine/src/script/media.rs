@@ -1415,6 +1415,14 @@ impl ScriptRuntime {
         {
             return "maybe";
         }
+        // the type names the codec, so a codecs parameter beside it is no known type
+        if essence.eq_ignore_ascii_case("audio/flac") {
+            return if crate::video::mime_codecs(mime).is_none() {
+                "probably"
+            } else {
+                ""
+            };
+        }
         let Some(decoder) = &self.media.decoder else {
             return "";
         };
@@ -3713,6 +3721,34 @@ mod tests {
             rt.evaluate_script("v.error === v.error && v.error instanceof MediaError && ms.readyState + '|' + v.error.code")
                 .as_deref(),
             Ok("closed|4")
+        );
+    }
+
+    #[test]
+    fn flac_plays_without_a_platform_decoder() {
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert(
+                "/tone.flac",
+                "audio/flac",
+                include_bytes!("../../tests/fixtures/tone.flac").to_vec(),
+            )
+            .unwrap();
+        let document = Document::parse(r#"<audio id="a" src="/tone.flac" muted></audio>"#).unwrap();
+        let base = AppUrl::parse("https://app.ceri.invalid/").unwrap();
+        let mut rt =
+            ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), resources, base);
+        rt.execute("var a = document.getElementById('a'); a.play()")
+            .unwrap();
+        pump_until(&mut rt, |rt| {
+            rt.evaluate_script("a.ended || !!a.error").as_deref() == Ok("true")
+        });
+        assert_eq!(
+            rt.evaluate_script(
+                "[a.error, a.duration, a.canPlayType('audio/flac'), a.canPlayType('Audio/FLAC; codecs=flac'), a.canPlayType('audio/x-flac')].join('|')"
+            )
+            .as_deref(),
+            Ok("|0.3|probably||")
         );
     }
 
