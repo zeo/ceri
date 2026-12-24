@@ -5,7 +5,7 @@ use super::*;
 pub(super) const CONSTRAINTS: &[&str] = &[];
 
 #[derive(Default)]
-pub(super) struct MicrophoneState;
+pub(super) struct MicrophoneState {}
 
 impl MicrophoneState {
     pub(super) fn trace(&self, _tracer: &mut heap::Tracer) {}

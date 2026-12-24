@@ -360,6 +360,15 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         members: &[("persisted", Flag)],
     },
     EventInterface {
+        name: "AudioProcessingEvent",
+        parent: "Event",
+        members: &[
+            ("playbackTime", Number(0.0)),
+            ("inputBuffer", Any),
+            ("outputBuffer", Any),
+        ],
+    },
+    EventInterface {
         name: "OfflineAudioCompletionEvent",
         parent: "Event",
         members: &[("renderedBuffer", Any)],
@@ -501,6 +510,7 @@ pub(super) fn create(
         );
         let (construct, length) = match interface.name {
             "BeforeUnloadEvent" => (Native::IllegalConstructor, 0),
+            name @ "AudioProcessingEvent" => (Native::EventConstructor(name), 2),
             name => (Native::EventConstructor(name), 1),
         };
         let constructor = build.constructor(construct, interface.name, length, &prototype);
@@ -2442,9 +2452,17 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
         new_target: Value,
     ) -> Result<Value, ScriptError> {
-        let Some(event_type) = arguments.first().cloned() else {
+        let needed = if interface == "AudioProcessingEvent" {
+            2
+        } else {
+            1
+        };
+        let (Some(event_type), true) = (arguments.first().cloned(), arguments.len() >= needed)
+        else {
             return Err(self.type_error(format!(
-                "Failed to construct '{interface}': 1 argument required, but only 0 present."
+                "Failed to construct '{interface}': {needed} argument{} required, but only {} present.",
+                if needed == 1 { "" } else { "s" },
+                arguments.len()
             )));
         };
         let event_type = self.coerce_string(event_type)?;
@@ -2460,6 +2478,11 @@ impl ScriptRuntime {
             }
         };
         let required: &[(&str, &str, &str)] = match interface {
+            "AudioProcessingEvent" => &[
+                ("inputBuffer", "AudioProcessingEventInit", "AudioBuffer"),
+                ("outputBuffer", "AudioProcessingEventInit", "AudioBuffer"),
+                ("playbackTime", "AudioProcessingEventInit", "double"),
+            ],
             "NavigateEvent" => &[
                 ("destination", "NavigateEventInit", "NavigationDestination"),
                 ("signal", "NavigateEventInit", "AbortSignal"),
@@ -2474,8 +2497,12 @@ impl ScriptRuntime {
         for (member, dictionary, class) in required {
             let value = read(self, member)?;
             if !self.navigation_value_is(class, &value) {
+                let reason = match value {
+                    Value::Undefined => "Required member is undefined.".to_string(),
+                    _ => format!("Failed to convert value to '{class}'."),
+                };
                 return Err(self.type_error(format!(
-                    "Failed to construct '{interface}': Failed to read the '{member}' property from '{dictionary}': Failed to convert value to '{class}'."
+                    "Failed to construct '{interface}': Failed to read the '{member}' property from '{dictionary}': {reason}"
                 )));
             }
         }

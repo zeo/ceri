@@ -408,6 +408,8 @@ impl ScriptRuntime {
     pub(super) fn navigation_value_is(&self, class: &str, value: &Value) -> bool {
         match (class, value) {
             ("AbortSignal", Value::AbortSignal(_)) => true,
+            ("AudioBuffer", value) => self.is_audio_buffer(value),
+            ("double", value) => !matches!(value, Value::Undefined),
             ("NavigationDestination", Value::Object(object)) => matches!(
                 &object.borrow().class,
                 ObjectClass::Navigation(record) if record.0 == NavigationShape::Destination

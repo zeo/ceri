@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::operations::is_primitive;
@@ -20,8 +21,8 @@ use crate::audio::{
 use crate::bridge::Waker;
 use crate::web_audio::{
     self, Automation, Block, CountMode, DelayLine, Dsp, Edge, Graph, Heard, Iir, Mixing,
-    Oscillator, Param, Player, Processor, Quantum, Schedule, SharedUnit, Sink, Space, Unit, Values,
-    Wave, lock,
+    Oscillator, Param, Player, Processor, Quantum, Schedule, ScriptBlock, ScriptTap, SharedUnit,
+    Sink, Space, Unit, Values, Wave, lock,
 };
 
 const MAX_CHANNELS: u32 = 32;
@@ -47,6 +48,8 @@ pub(crate) enum AudioClass {
     MediaStreamDestination,
     MediaElementSource,
     MediaStreamSource,
+    ScriptProcessor,
+    SinkInfo,
     Worklet,
     WorkletNode,
     WorkletPort,
@@ -146,6 +149,13 @@ const INTERFACES: &[(AudioClass, &str, Option<AudioClass>, u32)] = &[
         Some(AudioClass::Node),
         2,
     ),
+    (
+        AudioClass::ScriptProcessor,
+        "ScriptProcessorNode",
+        Some(AudioClass::Node),
+        0,
+    ),
+    (AudioClass::SinkInfo, "AudioSinkInfo", None, 0),
     (AudioClass::Worklet, "AudioWorklet", None, 0),
     (
         AudioClass::WorkletNode,
@@ -218,6 +228,15 @@ pub(crate) enum AudioMember {
     CreateMediaStreamDestination,
     CreateMediaElementSource,
     CreateMediaStreamSource,
+    CreateScriptProcessor,
+    ScriptBufferSize,
+    RenderQuantumSize,
+    BaseLatency,
+    OutputLatency,
+    OutputTimestamp,
+    SinkId,
+    SetSinkId,
+    SinkType,
     CreateBuffer,
     DecodeAudioData,
     Resume,
@@ -450,6 +469,40 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
         (C::Context, "resume", M::Resume, Method(0)),
         (C::Context, "suspend", M::Suspend, Method(0)),
         (C::Context, "close", M::Close, Method(0)),
+        (C::Context, "baseLatency", M::BaseLatency, Accessor(None)),
+        (
+            C::Context,
+            "outputLatency",
+            M::OutputLatency,
+            Accessor(None),
+        ),
+        (
+            C::Context,
+            "getOutputTimestamp",
+            M::OutputTimestamp,
+            Method(0),
+        ),
+        (C::Context, "sinkId", M::SinkId, Accessor(None)),
+        (C::Context, "setSinkId", M::SetSinkId, Method(1)),
+        (C::SinkInfo, "type", M::SinkType, Accessor(None)),
+        (
+            C::BaseContext,
+            "renderQuantumSize",
+            M::RenderQuantumSize,
+            Accessor(None),
+        ),
+        (
+            C::BaseContext,
+            "createScriptProcessor",
+            M::CreateScriptProcessor,
+            Method(0),
+        ),
+        (
+            C::ScriptProcessor,
+            "bufferSize",
+            M::ScriptBufferSize,
+            Accessor(None),
+        ),
         (C::Node, "connect", M::Connect, Method(1)),
         (C::Node, "disconnect", M::Disconnect, Method(0)),
         (C::Node, "context", M::Context, Accessor(None)),
@@ -1090,6 +1143,7 @@ pub(super) fn create(
                 AudioClass::Param
                     | AudioClass::Buffer
                     | AudioClass::Worklet
+                    | AudioClass::SinkInfo
                     | AudioClass::ParamMap
                     | AudioClass::PeriodicWave
                     | AudioClass::Listener
@@ -1692,6 +1746,7 @@ pub(super) struct AudioState {
     next_decode: u64,
     finished: Option<(Sender<Decoded>, Receiver<Decoded>)>,
     rendered: Option<(Sender<Rendered>, Receiver<Rendered>)>,
+    scripted: Option<(Sender<ScriptBlock>, Receiver<ScriptBlock>)>,
     worklet_port_out: Option<Sender<WorkletEvent>>,
 }
 
@@ -1703,6 +1758,9 @@ impl AudioState {
                     tracer.mark_object(ctx.destination.clone());
                     tracer.mark_object(ctx.worklet.clone());
                     tracer.mark_object(ctx.listener.clone());
+                    if let Some(sink) = &ctx.sink {
+                        tracer.mark_object(sink.clone());
+                    }
                     if let Some(offline) = &ctx.offline {
                         for promise in offline.promise.iter().chain(offline.suspends.values()) {
                             tracer.trace_promise(promise);
@@ -1734,6 +1792,11 @@ impl AudioState {
                             }
                         }
                         NodeKind::StreamDestination(stream) => tracer.mark_object(stream.clone()),
+                        NodeKind::Script(script) => {
+                            for buffer in script.input.iter().chain(&script.output) {
+                                tracer.mark_object(buffer.clone());
+                            }
+                        }
                         NodeKind::Worklet(worklet) => {
                             tracer.mark_object(worklet.params_map.clone());
                             tracer.mark_object(worklet.port.clone());
@@ -1746,6 +1809,7 @@ impl AudioState {
                     }
                 }
                 AudioObject::Worklet(_)
+                | AudioObject::SinkInfo
                 | AudioObject::WorkletPort(_)
                 | AudioObject::Param(_)
                 | AudioObject::Wave(_) => {}
@@ -1781,6 +1845,8 @@ enum AudioObject {
     Context(ContextState),
     Node(NodeState),
     Listener(ListenerState),
+    // the answer to sinkId for a context that plays nowhere
+    SinkInfo,
     Worklet(u32),
     WorkletPort(WorkletPortState),
     Param(ParamState),
@@ -1815,7 +1881,10 @@ struct ContextState {
     playing: Vec<u32>,
     graph: Arc<Mutex<Graph>>,
     worklet_host: Option<WorkletHost>,
-    offline: Option<Offline>,
+    offline: Option<Box<Offline>>,
+    // set while the context plays nowhere
+    sink: Option<ObjectHandle>,
+    base_latency: f64,
 }
 
 // a context that renders as fast as it can into a buffer
@@ -1827,6 +1896,11 @@ struct Offline {
     // the frames to stop at, for script to change the graph there
     suspends: BTreeMap<u64, PromiseHandle>,
     pcm: Vec<f32>,
+    // the script processors' buffers the renderer waits for, and the word that one was answered
+    awaited: Arc<AtomicU32>,
+    answered: Option<Sender<()>>,
+    // the frame of the quantum whose buffer the page is answering, its time meanwhile
+    processing: Option<u64>,
 }
 
 struct Rendered {
@@ -1921,6 +1995,15 @@ enum NodeKind {
         track: ObjectHandle,
     },
     Worklet(WorkletNodeState),
+    Script(Box<ScriptState>),
+}
+
+// the page's half of a ScriptProcessorNode; all its events show the same two buffers
+struct ScriptState {
+    size: usize,
+    input: Option<ObjectHandle>,
+    output: Option<ObjectHandle>,
+    answers: Sender<Vec<Arc<[f32]>>>,
 }
 
 #[derive(Default)]
@@ -1956,6 +2039,7 @@ impl AudioObject {
             Self::Wave(_) => AudioClass::PeriodicWave,
             Self::Listener(_) => AudioClass::Listener,
             Self::Node(node) => node.class,
+            Self::SinkInfo => AudioClass::SinkInfo,
             Self::Worklet(_) => AudioClass::Worklet,
             Self::WorkletPort(_) => AudioClass::WorkletPort,
             Self::Param(_) => AudioClass::Param,
@@ -1972,6 +2056,16 @@ impl BufferState {
             length: channels.first().map_or(0, Vec::len),
             views: vec![None; channels.len()],
             channels: channels.into_iter().map(Arc::from).collect(),
+        }
+    }
+
+    // gives every channel new samples, seen through the views script holds
+    fn fill(&mut self, channels: Vec<Vec<f32>>) {
+        for ((samples, view), data) in self.channels.iter_mut().zip(&self.views).zip(channels) {
+            if let Some(view) = view {
+                fill_view(view, &data);
+            }
+            *samples = data.into();
         }
     }
 
@@ -2077,13 +2171,21 @@ impl AudioState {
         self.node(id).unit.clone()
     }
 
+    fn offline_mut(&mut self, context: u32) -> Option<&mut Offline> {
+        match self.objects.get_mut(&context) {
+            Some(AudioObject::Context(context)) => context.offline.as_deref_mut(),
+            _ => None,
+        }
+    }
+
     fn now(&self, context: u32) -> f64 {
         match self.get(context) {
             Some(AudioObject::Context(context)) => {
-                let frames = if context.offline.is_some() {
-                    lock(&context.graph).frame()
-                } else {
-                    context.render.frames()
+                let frames = match &context.offline {
+                    Some(offline) => offline
+                        .processing
+                        .unwrap_or_else(|| lock(&context.graph).frame()),
+                    None => context.render.frames(),
                 };
                 frames as f64 / f64::from(context.rate)
             }
@@ -2112,11 +2214,19 @@ impl AudioState {
         Box::new(Captured(capture))
     }
 
+    fn output_latency(&mut self, context: u32) -> f64 {
+        let context = self.context(context);
+        if context.render.frames() == 0 {
+            return 0.0;
+        }
+        context.render.latency()
+    }
+
     pub(super) fn set_host_muted(&mut self, muted: bool) {
         self.muted = muted;
         for object in self.objects.values() {
             if let AudioObject::Context(ctx) = object {
-                ctx.render.set_muted(muted);
+                ctx.render.set_muted(muted || ctx.sink.is_some());
             }
         }
     }
@@ -3243,9 +3353,33 @@ impl ScriptRuntime {
         if let Some(rate) = rate {
             self.check_rate(rate)?;
         }
+        const FAILED: &str = "Failed to construct 'AudioContext': ";
+        let base_latency = match self.option(&options, "latencyHint")? {
+            Value::Undefined => 0.01,
+            Value::Number(hint) if hint.is_finite() => hint.max(0.01),
+            hint => match self.coerce_string(hint)?.as_str() {
+                "interactive" | "balanced" => 0.01,
+                "playback" => 0.02,
+                other => {
+                    return Err(self.type_error(format!(
+                        "{FAILED}Failed to read the 'latencyHint' property from 'AudioContextOptions': The provided value '{other}' is not a valid enum value of type AudioContextLatencyCategory."
+                    )));
+                }
+            },
+        };
+        let silent = match self.option(&options, "sinkId")? {
+            sink if is_primitive(&sink) => false,
+            sink => {
+                let failed = format!(
+                    "{FAILED}Failed to read the 'sinkId' property from 'AudioContextOptions': "
+                );
+                self.check_sink_type(&sink, &failed)?;
+                true
+            }
+        };
         let render = AudioRender::default();
         render.set_waker(self.audio.waker.clone());
-        render.set_muted(self.audio.muted);
+        render.set_muted(self.audio.muted || silent);
         let output = self.audio.open(rate.map(|rate| rate as u32), &render);
         let rate = output.sample_rate();
         render.set_sample_rate(rate);
@@ -3254,10 +3388,71 @@ impl ScriptRuntime {
         let context = self.audio.context(id);
         context.output = Some(output);
         context.state = "running";
+        context.base_latency = base_latency;
         render.set_running(true);
         // a context plays until it is closed, whether or not script still holds it
         self.held_targets.insert(id, object.clone());
+        if silent {
+            let sink = self.new_audio_object(AudioClass::SinkInfo, AudioObject::SinkInfo);
+            self.audio.context(id).sink = Some(sink);
+        }
         Ok(Value::Object(object))
+    }
+
+    fn check_sink_type(&mut self, options: &Value, failed: &str) -> Result<(), ScriptError> {
+        let failed =
+            format!("{failed}Failed to read the 'type' property from 'AudioSinkOptions': ");
+        let reason = match self.option(options, "type")? {
+            Value::Undefined => "Required member is undefined.".to_string(),
+            kind => match self.coerce_string(kind)?.as_str() {
+                "none" => return Ok(()),
+                other => format!(
+                    "The provided value '{other}' is not a valid enum value of type AudioSinkType."
+                ),
+            },
+        };
+        Err(self.type_error(format!("{failed}{reason}")))
+    }
+
+    fn set_sink(&mut self, id: u32, arguments: &[Value]) -> Result<(), ScriptError> {
+        const FAILED: &str = "Failed to execute 'setSinkId' on 'AudioContext': ";
+        let Some(sink) = arguments.first() else {
+            return Err(
+                self.type_error(format!("{FAILED}1 argument required, but only 0 present."))
+            );
+        };
+        let silent = match sink {
+            Value::Undefined | Value::Null => true,
+            sink => !is_primitive(sink),
+        };
+        if silent {
+            self.check_sink_type(sink, FAILED)?;
+        }
+        let device = if silent {
+            String::new()
+        } else {
+            self.coerce_string(sink.clone())?
+        };
+        if self.audio.context(id).state == "closed" {
+            return Err(self.audio_error(
+                "InvalidStateError",
+                "Cannot proceed setSinkId on a closed AudioContext.",
+            ));
+        }
+        if !device.is_empty() {
+            return Err(self.audio_error(
+                "NotFoundError",
+                &format!("AudioContext.setSinkId(): failed: the device {device} is not found."),
+            ));
+        }
+        let sink =
+            silent.then(|| self.new_audio_object(AudioClass::SinkInfo, AudioObject::SinkInfo));
+        let muted = self.audio.muted || silent;
+        let context = self.audio.context(id);
+        context.sink = sink;
+        context.render.set_muted(muted);
+        self.schedule_native_task(Native::AudioEvent(id, "sinkchange"));
+        Ok(())
     }
 
     fn insert_context(
@@ -3265,7 +3460,7 @@ impl ScriptRuntime {
         prototype: ObjectHandle,
         rate: u32,
         render: AudioRender,
-        offline: Option<Offline>,
+        offline: Option<Box<Offline>>,
     ) -> ObjectHandle {
         let object = self.new_event_target(prototype);
         let id = object_id(&object).expect("event targets have ids");
@@ -3315,6 +3510,8 @@ impl ScriptRuntime {
                 graph,
                 worklet_host: None,
                 offline,
+                sink: None,
+                base_latency: 0.01,
             }),
         );
         object
@@ -3363,14 +3560,17 @@ impl ScriptRuntime {
             ));
         }
         self.check_rate(rate)?;
-        let offline = Offline {
+        let offline = Box::new(Offline {
             channels: channels as usize,
             length: length as usize,
             started: false,
             promise: None,
             suspends: BTreeMap::new(),
             pcm: Vec::new(),
-        };
+            awaited: Arc::default(),
+            answered: None,
+            processing: None,
+        });
         let render = AudioRender::default();
         render.set_sample_rate(rate as u32);
         Ok(Value::Object(self.insert_context(
@@ -3408,13 +3608,16 @@ impl ScriptRuntime {
         let graph = context.graph.clone();
         let offline = self.audio.offline(id);
         let channels = offline.channels;
+        let awaited = offline.awaited.clone();
+        let (answered, answers) = channel();
+        offline.answered = Some(answered);
         let done = offline.pcm.len() / channels;
         let until = offline
             .suspends
             .range(done as u64..)
             .next()
             .map_or(offline.length, |(&frame, _)| frame as usize);
-        self.schedule_native_task(Native::AudioStateChange(id));
+        self.schedule_native_task(Native::AudioEvent(id, "statechange"));
         let sender = self.audio.rendered.get_or_insert_with(channel).0.clone();
         let waker = self.audio.waker.clone();
         let render = move || {
@@ -3422,6 +3625,12 @@ impl ScriptRuntime {
             let mut ended = Vec::new();
             for piece in pcm.chunks_mut(web_audio::QUANTUM * channels) {
                 lock(&graph).render(piece, channels, &mut ended);
+                // the graph stays unlocked meanwhile, as the page may rewire it
+                for _ in 0..awaited.swap(0, Ordering::Acquire) {
+                    if answers.recv().is_err() {
+                        return;
+                    }
+                }
             }
             let _ = sender.send(Rendered {
                 context: id,
@@ -3502,7 +3711,7 @@ impl ScriptRuntime {
         if frame < offline.length {
             let promise = offline.suspends.remove(&(frame as u64));
             context.state = "suspended";
-            self.schedule_native_task(Native::AudioStateChange(id));
+            self.schedule_native_task(Native::AudioEvent(id, "statechange"));
             if let Some(promise) = promise {
                 self.settle_promise(&promise, PromiseOutcome::Fulfilled(Value::Undefined));
             }
@@ -3516,7 +3725,7 @@ impl ScriptRuntime {
         let promise = offline.promise.take();
         let _target = self.live_target(id);
         self.close_context(id);
-        self.schedule_native_task(Native::AudioStateChange(id));
+        self.schedule_native_task(Native::AudioEvent(id, "statechange"));
         let state = AudioObject::Buffer(BufferState::new(rate as f32, channels));
         let buffer = Value::Object(self.new_audio_object(AudioClass::Buffer, state));
         if let Some(promise) = promise {
@@ -3554,17 +3763,22 @@ impl ScriptRuntime {
         }
         self.release_stream_sources();
         self.held_targets.remove(&id);
+        for (node, object) in &self.audio.objects {
+            if let AudioObject::Node(state) = object
+                && state.context == id
+                && matches!(state.kind, NodeKind::Script(_))
+            {
+                self.held_targets.remove(node);
+            }
+        }
     }
 
-    pub(super) fn deliver_audio_state(&mut self, id: u32) -> Result<Value, ScriptError> {
-        let event = self.new_event(
-            "Event",
-            "statechange".to_string(),
-            false,
-            false,
-            false,
-            true,
-        );
+    pub(super) fn deliver_audio_event(
+        &mut self,
+        id: u32,
+        name: &str,
+    ) -> Result<Value, ScriptError> {
+        let event = self.new_event("Event", name.to_string(), false, false, false, true);
         self.dispatch(&event, events::ListenerTarget::Object(id))?;
         Ok(Value::Undefined)
     }
@@ -3595,7 +3809,7 @@ impl ScriptRuntime {
                 context.state = next;
                 render.set_running(next == "running");
             }
-            self.schedule_native_task(Native::AudioStateChange(id));
+            self.schedule_native_task(Native::AudioEvent(id, "statechange"));
         }
         Value::Promise(self.fulfilled_promise(Value::Undefined))
     }
@@ -3769,6 +3983,7 @@ impl ScriptRuntime {
             processed += 1;
             self.finish_source(id)?;
         }
+        processed += self.pump_script_processors()?;
         let rendered: Vec<Rendered> = self
             .audio
             .rendered
@@ -3896,6 +4111,14 @@ impl ScriptRuntime {
                 "cannot connect to an AudioNode belonging to a different audio context.",
             ));
         }
+        if let NodeKind::Script(script) = &self.audio.node(id).kind
+            && script.output.is_none()
+        {
+            return Err(self.audio_error(
+                "InvalidAccessError",
+                "Failed to execute 'connect' on 'AudioNode': cannot connect a ScriptProcessorNode with 0 output channels to any destination node.",
+            ));
+        }
         let edge = Edge { output, to, sink };
         let node = self.audio.node(id);
         if !node.outputs.iter().any(|link| link.edge == edge) {
@@ -3903,6 +4126,12 @@ impl ScriptRuntime {
                 edge,
                 target: holder,
             });
+            // a connected script processor hears events whether or not script still holds it
+            if matches!(node.kind, NodeKind::Script(_))
+                && let Some(object) = self.live_target(id)
+            {
+                self.held_targets.insert(id, object);
+            }
             lock(&self.audio.context(context).graph).connect(id, edge);
         }
         Ok(if param.is_some() {
@@ -3990,6 +4219,10 @@ impl ScriptRuntime {
                 "the given destination is not connected.",
             ));
         }
+        let node = self.audio.node(id);
+        if matches!(node.kind, NodeKind::Script(_)) && node.outputs.is_empty() {
+            self.held_targets.remove(&id);
+        }
         lock(&self.audio.context(context).graph).disconnect(id, cut);
         Ok(())
     }
@@ -4075,6 +4308,195 @@ impl ScriptRuntime {
         };
         self.capture_media(node, capture);
         Ok(object)
+    }
+
+    fn new_script_processor(
+        &mut self,
+        context: u32,
+        arguments: &[Value],
+    ) -> Result<ObjectHandle, ScriptError> {
+        let mut read = |index: usize, default: u32| match arguments.get(index) {
+            None | Some(Value::Undefined) => Ok(default),
+            Some(value) => self.coerce_number(value.clone()).map(to_u32),
+        };
+        let (size, inputs, outputs) = (read(0, 0)?, read(1, 2)?, read(2, 2)?);
+        let refusal = if size != 0 && !(size.is_power_of_two() && (256..=16384).contains(&size)) {
+            format!("buffer size ({size}) must be 0 or a power of two between 256 and 16384.")
+        } else if inputs == 0 && outputs == 0 {
+            "number of input channels and output channels cannot both be zero.".to_string()
+        } else if inputs > MAX_CHANNELS {
+            format!("number of input channels ({inputs}) exceeds maximum ({MAX_CHANNELS}).")
+        } else if outputs > MAX_CHANNELS {
+            format!("number of output channels ({outputs}) exceeds maximum ({MAX_CHANNELS}).")
+        } else {
+            String::new()
+        };
+        if !refusal.is_empty() {
+            return Err(self.audio_error(
+                "IndexSizeError",
+                &format!(
+                    "Failed to execute 'createScriptProcessor' on 'BaseAudioContext': {refusal}"
+                ),
+            ));
+        }
+        let state = self.audio.context(context);
+        let rate = state.rate as f32;
+        let awaited = state
+            .offline
+            .as_ref()
+            .map(|offline| offline.awaited.clone());
+        let size = match (size, &awaited) {
+            (0, Some(_)) => 256,
+            (0, None) => 2048,
+            (size, _) => size as usize,
+        };
+        let (inputs, outputs) = (inputs as usize, outputs as usize);
+        let mut make = |channels: usize| {
+            (channels > 0).then(|| {
+                let buffer = BufferState::new(rate, vec![vec![0.0; size]; channels]);
+                self.new_audio_object(AudioClass::Buffer, AudioObject::Buffer(buffer))
+            })
+        };
+        let (input, output) = (make(inputs), make(outputs));
+        let (sender, answers) = channel();
+        let tap = ScriptTap {
+            context,
+            node: 0,
+            size,
+            outputs,
+            asks: self.audio.scripted.get_or_insert_with(channel).0.clone(),
+            answers,
+            awaited,
+            waker: self.audio.waker.clone(),
+            input: vec![Vec::new(); inputs],
+            playing: Vec::new(),
+            at: 0,
+            pending: 0,
+        };
+        let mut unit = Unit::new(Dsp::Script(Box::new(tap)), Vec::new());
+        unit.mixing.count = inputs;
+        unit.mixing.mode = CountMode::Explicit;
+        let prototype = self.intrinsics.audio.prototype(AudioClass::ScriptProcessor);
+        let object = self.add_node(
+            prototype,
+            context,
+            AudioClass::ScriptProcessor,
+            unit,
+            NodeKind::Script(Box::new(ScriptState {
+                size,
+                input,
+                output,
+                answers: sender,
+            })),
+        );
+        let id = object_id(&object).expect("audio nodes are event targets");
+        if let Dsp::Script(tap) = &mut lock(&self.audio.unit(id)).dsp {
+            tap.node = id;
+        }
+        Ok(object)
+    }
+
+    // lets the page answer the buffers its script processors have gathered
+    fn pump_script_processors(&mut self) -> Result<usize, ScriptError> {
+        // an offline render asks for its next buffer soon after an answer, so wait a little for it
+        const WAIT: Duration = Duration::from_millis(1);
+        const TURN: Duration = Duration::from_millis(8);
+        let started = Instant::now();
+        let mut offline = false;
+        let mut processed = 0;
+        while let Some((_, asks)) = &self.audio.scripted {
+            let ask = if offline {
+                asks.recv_timeout(WAIT).ok()
+            } else {
+                asks.try_recv().ok()
+            };
+            let Some(ask) = ask else {
+                break;
+            };
+            processed += 1;
+            let context = ask.context;
+            if let Some(offline) = self.audio.offline_mut(context) {
+                offline.processing = Some(ask.frame);
+            }
+            let outcome = self.process_script_block(ask);
+            let answered = self.audio.offline_mut(context).and_then(|offline| {
+                offline.processing = None;
+                offline.answered.clone()
+            });
+            offline = answered.is_some();
+            if let Some(answered) = answered {
+                // fails only when the renderer has gone, which waits for nothing
+                let _ = answered.send(());
+            }
+            outcome?;
+            if started.elapsed() > TURN {
+                break;
+            }
+        }
+        Ok(processed)
+    }
+
+    fn process_script_block(&mut self, block: ScriptBlock) -> Result<(), ScriptError> {
+        let Some(AudioObject::Context(context)) = self.audio.get(block.context) else {
+            return Ok(());
+        };
+        if context.state == "closed" {
+            return Ok(());
+        }
+        let rate = f64::from(context.rate);
+        let (id, _target) = match self.live_target(block.node) {
+            Some(target) => (block.node, target),
+            None => return Ok(()),
+        };
+        let Some(AudioObject::Node(NodeState {
+            kind: NodeKind::Script(script),
+            ..
+        })) = self.audio.get(id)
+        else {
+            return Ok(());
+        };
+        let (input, output) = (script.input.clone(), script.output.clone());
+        let (size, answers) = (script.size, script.answers.clone());
+        let output_id = output.as_ref().and_then(object_id);
+        if let Some(input) = input.as_ref().and_then(object_id) {
+            self.audio.buffer(input).fill(block.input);
+        }
+        if let Some(output) = output_id {
+            let buffer = self.audio.buffer(output);
+            let silence = vec![vec![0.0; size]; buffer.channels.len()];
+            buffer.fill(silence);
+        }
+        let event = self.new_event(
+            "AudioProcessingEvent",
+            "audioprocess".to_string(),
+            true,
+            false,
+            false,
+            true,
+        );
+        let time = (block.frame + size as u64) as f64 / rate;
+        event.set_field("playbackTime", Value::Number(time));
+        event.set_field("inputBuffer", input.map_or(Value::Null, Value::Object));
+        event.set_field("outputBuffer", output.map_or(Value::Null, Value::Object));
+        self.dispatch(&event, events::ListenerTarget::Object(id))?;
+        if let Some(AudioObject::Buffer(buffer)) =
+            output_id.and_then(|output| self.audio.objects.get_mut(&output))
+        {
+            for channel in 0..buffer.channels.len() {
+                buffer.sync(channel);
+            }
+            // fails only when the graph has dropped the node
+            let _ = answers.send(buffer.channels.clone());
+        }
+        self.drain_microtasks()
+    }
+
+    pub(super) fn is_audio_buffer(&self, value: &Value) -> bool {
+        let Value::Object(object) = value else {
+            return false;
+        };
+        object_id(object)
+            .is_some_and(|id| matches!(self.audio.get(id), Some(AudioObject::Buffer(_))))
     }
 
     fn new_media_stream_source(
@@ -4624,6 +5046,7 @@ impl ScriptRuntime {
                 | AudioClass::Convolver
                 | AudioClass::DynamicsCompressor
         );
+        let scripted = class == AudioClass::ScriptProcessor;
         let (wanted, refusal) = match member {
             AudioMember::MaxChannelCount => return Ok(Value::Number(limit as f64)),
             AudioMember::ChannelCount => return Ok(Value::Number(mixing.count as f64)),
@@ -4653,7 +5076,17 @@ impl ScriptRuntime {
                 ) && count != mixing.count;
                 let offline = class == AudioClass::Destination
                     && self.audio.context(context).offline.is_some();
-                let refusal = if fixed || (offline && count != limit) {
+                let refusal = if scripted {
+                    (count != mixing.count).then(|| {
+                        (
+                            "NotSupportedError",
+                            format!(
+                                "Failed to set the 'channelCount' property on 'AudioNode': channelCount cannot be changed from {} to {count}",
+                                mixing.count
+                            ),
+                        )
+                    })
+                } else if fixed || (offline && count != limit) {
                     Some((
                         "InvalidStateError",
                         format!(
@@ -4693,7 +5126,21 @@ impl ScriptRuntime {
                     AudioClass::ChannelMerger | AudioClass::ChannelSplitter
                 ) || (class == AudioClass::Destination
                     && self.audio.context(context).offline.is_some());
-                let refusal = if fixed && mode != CountMode::Explicit {
+                let refusal = if scripted {
+                    let wanted = if mode == CountMode::Max {
+                        "max"
+                    } else {
+                        "clamped-max"
+                    };
+                    (mode != CountMode::Explicit).then(|| {
+                        (
+                            "NotSupportedError",
+                            format!(
+                                "Failed to set the 'channelCountMode' property on 'AudioNode': channelCountMode cannot be changed from 'explicit' to '{wanted}'"
+                            ),
+                        )
+                    })
+                } else if fixed && mode != CountMode::Explicit {
                     Some((
                         "InvalidStateError",
                         format!("{name}: channelCountMode cannot be changed from 'explicit'"),
@@ -5456,6 +5903,40 @@ impl ScriptRuntime {
                 let prototype = self.intrinsics.audio.prototype(AudioClass::Buffer);
                 self.new_buffer(prototype, channels, length, rate)
             }
+            AudioMember::CreateScriptProcessor => {
+                self.new_script_processor(id, &arguments).map(Value::Object)
+            }
+            AudioMember::ScriptBufferSize => match &self.audio.node(id).kind {
+                NodeKind::Script(script) => number(script.size as f64),
+                _ => Ok(Value::Undefined),
+            },
+            AudioMember::RenderQuantumSize => number(web_audio::QUANTUM as f64),
+            AudioMember::BaseLatency => number(self.audio.context(id).base_latency),
+            AudioMember::OutputLatency => number(self.audio.output_latency(id)),
+            AudioMember::OutputTimestamp => {
+                let time = (self.audio.now(id) - self.audio.output_latency(id)).max(0.0);
+                let clock = if time > 0.0 {
+                    self.page_time.now()
+                } else {
+                    0.0
+                };
+                Ok(plain_object([
+                    ("contextTime".to_string(), Value::Number(time)),
+                    ("performanceTime".to_string(), Value::Number(clock)),
+                ]))
+            }
+            AudioMember::SinkId => Ok(match &self.audio.context(id).sink {
+                Some(sink) => Value::Object(sink.clone()),
+                None => Value::String("".into()),
+            }),
+            AudioMember::SetSinkId => Ok(Value::Promise(match self.set_sink(id, &arguments) {
+                Ok(()) => self.fulfilled_promise(Value::Undefined),
+                Err(error) => {
+                    let error = self.take_thrown(error);
+                    self.rejected_promise_value(error)
+                }
+            })),
+            AudioMember::SinkType => Ok(Value::String("none".into())),
             AudioMember::DecodeAudioData => Ok(self.decode_audio(id, &arguments)),
             AudioMember::Resume | AudioMember::Suspend | AudioMember::Close => {
                 Ok(self.change_context(id, member))
@@ -5775,6 +6256,140 @@ mod tests {
                 "panner mode NotSupportedError",
                 "fixed rate InvalidStateError",
                 "OfflineAudioCompletionEvent 128 closed",
+            ]
+        );
+    }
+
+    #[test]
+    fn script_processors_play_the_pages_answers_two_buffers_later() {
+        let mut runtime =
+            ScriptRuntime::new(Rc::new(RefCell::new(Document::parse("<p>x</p>").unwrap())));
+        runtime
+            .execute(
+                r#"
+            const refused = (name, f) => { try { f(); console.log(name + ' ok'); } catch (e) { console.log(name + ' ' + e.name); } };
+            const render = async (name, inputs, outputs, handler, joined = true) => {
+                const c = new OfflineAudioContext(1, 1536, 8000);
+                const n = c.createScriptProcessor(256, inputs, outputs);
+                let events = 0;
+                n.onaudioprocess = e => handler(e, ++events, n, c);
+                const s = new ConstantSourceNode(c);
+                s.connect(n); s.start();
+                if (joined) n.connect(c.destination);
+                const d = (await c.startRendering()).getChannelData(0);
+                console.log(name, events, [0, 511, 512, 767, 768, 1024, 1535].map(i => d[i]).join(' '));
+            };
+            (async () => {
+                await render('doubled', 1, 1, (e, count) => {
+                    e.outputBuffer.getChannelData(0).set(e.inputBuffer.getChannelData(0).map(v => v * 2 * count));
+                });
+                await render('times', 1, 1, (e, count, n, c) => {
+                    if (count < 3) console.log(e.type, e.isTrusted, e.target === n, c.currentTime * 8000, e.playbackTime * 8000);
+                });
+                await render('no input', 0, 1, (e, count) => {
+                    if (count === 1) console.log(e.inputBuffer);
+                    e.outputBuffer.getChannelData(0).fill(3);
+                });
+                await render('unjoined', 1, 1, () => {}, false);
+                await render('cut', 1, 1, (e, count, n) => {
+                    e.outputBuffer.getChannelData(0).fill(1);
+                    if (count === 2) n.disconnect();
+                });
+                await render('dropped', 1, 1, (e, count, n) => {
+                    e.outputBuffer.getChannelData(0).fill(count);
+                    if (count === 2) n.onaudioprocess = null;
+                });
+                const c = new OfflineAudioContext(1, 128, 8000), n = c.createScriptProcessor(0, 1, 0);
+                console.log(n.bufferSize, n.channelCount, n.channelCountMode, c.renderQuantumSize);
+                refused('size', () => c.createScriptProcessor(300));
+                refused('no channels', () => c.createScriptProcessor(256, 0, 0));
+                refused('count', () => { n.channelCount = 2; });
+                refused('mode', () => { n.channelCountMode = 'max'; });
+                refused('no output', () => n.connect(c.destination));
+                refused('event', () => new AudioProcessingEvent('q', { inputBuffer: null }));
+                console.log('done');
+            })().catch(e => console.log('done threw ' + e.name + ' ' + e.message));
+        "#,
+            )
+            .unwrap();
+        for _ in 0..5000 {
+            runtime.pump().unwrap();
+            runtime.advance_time(1).unwrap();
+            if runtime
+                .logs()
+                .last()
+                .is_some_and(|line| line.starts_with("done"))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            runtime.logs(),
+            [
+                "doubled 6 0 0 2 2 4 6 8",
+                "audioprocess true true 128 384",
+                "audioprocess true true 384 640",
+                "times 6 0 0 0 0 0 0 0",
+                "null",
+                "no input 6 0 0 3 3 3 3 3",
+                "unjoined 0 0 0 0 0 0 0 0",
+                "cut 2 0 0 0 0 0 0 0",
+                "dropped 2 0 0 1 1 2 0 0",
+                "256 1 explicit 128",
+                "size IndexSizeError",
+                "no channels IndexSizeError",
+                "count NotSupportedError",
+                "mode NotSupportedError",
+                "no output InvalidAccessError",
+                "event TypeError",
+                "done",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_context_can_play_nowhere_and_says_which_device_it_uses() {
+        let mut runtime =
+            ScriptRuntime::new(Rc::new(RefCell::new(Document::parse("<p>x</p>").unwrap())));
+        runtime
+            .execute(
+                r#"
+            (async () => {
+                const c = new AudioContext({ latencyHint: 'playback' });
+                console.log(c.baseLatency, c.outputLatency, JSON.stringify(c.getOutputTimestamp()));
+                c.onsinkchange = e => console.log(e.type, String(c.sinkId));
+                await c.setSinkId({ type: 'none' });
+                await new Promise(done => setTimeout(done, 5));
+                console.log(c.sinkId instanceof AudioSinkInfo, c.sinkId.type);
+                await c.setSinkId('');
+                for (const sink of ['nope', { type: 'x' }]) await c.setSinkId(sink).catch(e => console.log(e.name));
+                console.log(new AudioContext({ sinkId: { type: 'none' } }).sinkId.type);
+                try { new AudioContext({ latencyHint: 'x' }); } catch (e) { console.log(e.name); }
+                await c.close();
+                await c.setSinkId('').catch(e => console.log(e.name));
+                console.log('done');
+            })().catch(e => console.log('done threw ' + e.name + ' ' + e.message));
+        "#,
+            )
+            .unwrap();
+        for _ in 0..50 {
+            runtime.pump().unwrap();
+            runtime.advance_time(1).unwrap();
+        }
+        assert_eq!(
+            runtime.logs(),
+            [
+                "0.02 0 {\"contextTime\":0,\"performanceTime\":0}",
+                "sinkchange [object AudioSinkInfo]",
+                "true none",
+                "NotFoundError",
+                "TypeError",
+                "none",
+                "TypeError",
+                "InvalidStateError",
+                "done",
+                "sinkchange ",
             ]
         );
     }

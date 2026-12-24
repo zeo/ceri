@@ -184,6 +184,11 @@ mod speakers {
         }
     }
 
+    fn client_latency(client: &IAudioClient) -> f64 {
+        // SAFETY: the client is initialized; the answer is in units of 100 nanoseconds
+        unsafe { client.GetStreamLatency() }.map_or(0.0, |ticks| ticks as f64 / 1e7)
+    }
+
     impl Stream {
         fn open(
             devices: &IMMDeviceEnumerator,
@@ -234,6 +239,9 @@ mod speakers {
                     client,
                     device: name,
                 };
+                // a frame waits behind a full buffer, then takes the engine's own time to the speakers
+                let engine = client_latency(&stream.client);
+                render.set_latency(f64::from(stream.frames) / f64::from(rate) + engine);
                 stream.feed(render)?;
                 stream.client.Start()?;
                 Ok((stream, rate))

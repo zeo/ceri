@@ -8,10 +8,12 @@ pub(super) type HandlerPrototypes = HashMap<&'static str, ObjectHandle>;
 const HANDLERS: &[(&str, &[&str])] = &[
     ("AbortSignal", &["onabort"]),
     ("Animation", &["onfinish", "oncancel", "onremove"]),
+    ("AudioContext", &["onerror", "onsinkchange"]),
     ("AudioDecoder", &["ondequeue"]),
     ("AudioEncoder", &["ondequeue"]),
     ("AudioScheduledSourceNode", &["onended"]),
     ("AudioWorkletNode", &["onprocessorerror"]),
+    ("ScriptProcessorNode", &["onaudioprocess"]),
     ("BaseAudioContext", &["onstatechange"]),
     ("BroadcastChannel", &["onmessage", "onmessageerror"]),
     ("CloseWatcher", &["oncancel", "onclose"]),

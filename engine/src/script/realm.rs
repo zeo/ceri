@@ -309,8 +309,8 @@ pub(super) enum Native {
     CustomElements(super::custom::RegistryMethod),
     Audio(super::audio::AudioMember),
     AudioConstructor(super::audio::AudioClass),
-    // an audio context announcing that it resumed, suspended or closed
-    AudioStateChange(u32),
+    // an audio context announcing a new state or output device
+    AudioEvent(u32, &'static str),
     AudioWorkletPortPost,
     Wasm(super::wasm_api::WasmMember),
     WebGpu(super::webgpu::WebGpuMember),
@@ -5401,7 +5401,7 @@ impl ScriptRuntime {
                 self.call_media_source((**member).clone(), this, arguments)
             }
             Native::Audio(member) => self.call_audio(*member, this, arguments),
-            Native::AudioStateChange(id) => self.deliver_audio_state(*id),
+            Native::AudioEvent(id, name) => self.deliver_audio_event(*id, name),
             Native::AudioWorkletPortPost => self.call_audio_worklet_port_post(arguments),
             Native::Wasm(member) => self.call_wasm(member, this, arguments),
             Native::WebGpu(member) => self.call_webgpu(member, this, arguments),

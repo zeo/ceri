@@ -3,12 +3,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::audio::{
     AnalyserTap, AudioRender, BiquadFilter, BiquadFilterType, BiquadParams, ConvolverNode,
     DynamicsCompressorNode, DynamicsCompressorParams, StereoPannerNode, WaveShaperNode, fft_radix2,
 };
+use crate::bridge::Waker;
 
 pub(crate) const QUANTUM: usize = 128;
 
@@ -1125,12 +1128,86 @@ pub(crate) enum Dsp {
     Media(Option<AudioRender>),
     // keeps what it hears, in stereo, for whoever reads the stream
     Capture(Heard),
+    Script(Box<ScriptTap>),
     Worklet {
         processor: Box<dyn Processor>,
         // the channels of each output, or none to follow a single input
         shape: Option<Vec<usize>>,
         active: bool,
     },
+}
+
+// one buffer of sound for a ScriptProcessorNode's page to answer
+pub(crate) struct ScriptBlock {
+    pub(crate) context: u32,
+    pub(crate) node: u32,
+    // the frame its last quantum started at
+    pub(crate) frame: u64,
+    pub(crate) input: Vec<Vec<f32>>,
+}
+
+// gathers buffers of input for the page and plays its answers two buffers later
+pub(crate) struct ScriptTap {
+    pub(crate) context: u32,
+    pub(crate) node: u32,
+    pub(crate) size: usize,
+    pub(crate) outputs: usize,
+    pub(crate) asks: Sender<ScriptBlock>,
+    pub(crate) answers: Receiver<Vec<Arc<[f32]>>>,
+    // how many answers an offline render still has to wait for
+    pub(crate) awaited: Option<Arc<AtomicU32>>,
+    pub(crate) waker: Option<Waker>,
+    pub(crate) input: Vec<Vec<f32>>,
+    pub(crate) playing: Vec<Arc<[f32]>>,
+    pub(crate) at: usize,
+    // buffers asked for and not played yet
+    pub(crate) pending: usize,
+}
+
+impl ScriptTap {
+    // a page that falls this far behind misses buffers, so its delay stays bounded
+    const MOST_PENDING: usize = 8;
+
+    fn run(&mut self, input: &Block, out: &mut Block, quantum: Quantum) {
+        out.reset(self.outputs);
+        for (channel, samples) in self.playing.iter().enumerate() {
+            out.silent = false;
+            let slots = out.data[channel..].iter_mut().step_by(self.outputs);
+            for (slot, sample) in slots.zip(&samples[self.at..]) {
+                *slot = *sample;
+            }
+        }
+        for (channel, heard) in self.input.iter_mut().enumerate() {
+            heard.extend(input.data[channel..].iter().step_by(input.channels));
+        }
+        self.at += QUANTUM;
+        if self.at < self.size {
+            return;
+        }
+        self.at = 0;
+        self.playing = self.answers.try_recv().unwrap_or_default();
+        self.pending -= usize::from(!self.playing.is_empty());
+        let input = self.input.iter_mut().map(std::mem::take).collect();
+        if self.pending == Self::MOST_PENDING {
+            return;
+        }
+        let ask = ScriptBlock {
+            context: self.context,
+            node: self.node,
+            frame: quantum.frame,
+            input,
+        };
+        if self.asks.send(ask).is_err() {
+            return;
+        }
+        self.pending += 1;
+        if let Some(awaited) = &self.awaited {
+            awaited.fetch_add(1, Ordering::Release);
+        }
+        if let Some(waker) = &self.waker {
+            waker();
+        }
+    }
 }
 
 pub(crate) struct Unit {
@@ -1401,6 +1478,7 @@ impl Unit {
                 stereo.add(&inputs[0], true);
                 lock(heard).write(&stereo.data, quantum.rate as usize * 2 * 10);
             }
+            Dsp::Script(tap) => tap.run(&inputs[0], &mut out[0], quantum),
             Dsp::Worklet {
                 processor,
                 shape,

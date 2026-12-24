@@ -34,6 +34,8 @@ struct Mix {
     sample_rate: u32,
     running: bool,
     muted: bool,
+    // the seconds between rendering a frame and hearing it, as far as the device tells
+    latency: f64,
     // the nodes script made
     nodes: Option<Arc<Mutex<Graph>>>,
     ended: Vec<u32>,
@@ -51,6 +53,7 @@ impl Default for Mix {
             sample_rate: 48_000,
             running: false,
             muted: false,
+            latency: 0.0,
             nodes: None,
             ended: Vec::new(),
             waker: None,
@@ -112,6 +115,14 @@ impl AudioRender {
 
     pub fn set_sample_rate(&self, sample_rate: u32) {
         self.mix().sample_rate = sample_rate.max(1);
+    }
+
+    pub fn set_latency(&self, seconds: f64) {
+        self.mix().latency = seconds;
+    }
+
+    pub(crate) fn latency(&self) -> f64 {
+        self.mix().latency
     }
 
     pub fn set_graph(&self, graph: Option<Arc<Mutex<AudioGraph>>>) {

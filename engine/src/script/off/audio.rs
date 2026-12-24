@@ -70,7 +70,15 @@ impl ScriptRuntime {
         match class {}
     }
 
-    pub(super) fn deliver_audio_state(&mut self, _id: u32) -> Result<Value, ScriptError> {
+    pub(super) fn is_audio_buffer(&self, _value: &Value) -> bool {
+        false
+    }
+
+    pub(super) fn deliver_audio_event(
+        &mut self,
+        _id: u32,
+        _name: &'static str,
+    ) -> Result<Value, ScriptError> {
         Ok(Value::Undefined)
     }
 
