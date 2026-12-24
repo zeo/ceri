@@ -764,13 +764,82 @@ pub(super) enum RunResult {
 
 pub(super) const MAX_FRAMES: usize = 10_000;
 const MAX_NESTED_RUNS: usize = 1024;
-// the native stack the runs nested in one another may take from where the outermost
-// began: a native callback re-enters run through tens of kilobytes of frames, a
-// hundred in a debug build, and a script may run on a thread with as little as the
-// 1 MiB a windows main thread gets
-const NATIVE_STACK_BUDGET: usize = 640 * 1024;
-#[cfg(windows)]
+// what nested runs leave of the thread's stack: a native callback re-enters run through
+// tens of kilobytes of frames, a hundred in a debug build
 const NATIVE_STACK_MARGIN: usize = 256 * 1024;
+// what they may take from where the outermost began when the end of the stack is unknown: a
+// script may run on a thread with as little as the 1 MiB a windows main thread gets
+const NATIVE_STACK_BUDGET: usize = 640 * 1024;
+
+#[cfg(windows)]
+fn stack_end() -> Option<usize> {
+    let mut low = 0usize;
+    let mut high = 0usize;
+    // safety: reads the current thread's stack bounds from the TEB
+    unsafe {
+        windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high);
+    }
+    (low > 0).then_some(low)
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn stack_end() -> Option<usize> {
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_getattr_np(thread: usize, attributes: *mut c_void) -> i32;
+        fn pthread_attr_getstack(
+            attributes: *const c_void,
+            low: *mut *mut c_void,
+            size: *mut usize,
+        ) -> i32;
+        fn pthread_attr_destroy(attributes: *mut c_void) -> i32;
+    }
+    thread_local! {
+        // kept because the lookup reads /proc/self/maps on the main thread
+        static END: Option<usize> = {
+            // larger than the 56 to 64 bytes of a pthread_attr_t
+            let mut attributes = [0u64; 16];
+            let attributes = attributes.as_mut_ptr().cast::<c_void>();
+            let mut low = std::ptr::null_mut();
+            let mut size = 0usize;
+            // safety: the attributes are filled in before they are read, and only then freed
+            unsafe {
+                if pthread_getattr_np(pthread_self(), attributes) != 0 {
+                    None
+                } else {
+                    let found = pthread_attr_getstack(attributes, &mut low, &mut size) == 0;
+                    pthread_attr_destroy(attributes);
+                    (found && !low.is_null()).then_some(low as usize)
+                }
+            }
+        };
+    }
+    END.with(|end| *end)
+}
+
+#[cfg(target_os = "macos")]
+fn stack_end() -> Option<usize> {
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_get_stackaddr_np(thread: usize) -> usize;
+        fn pthread_get_stacksize_np(thread: usize) -> usize;
+    }
+    // safety: both only read the current thread's own record
+    unsafe {
+        let thread = pthread_self();
+        pthread_get_stackaddr_np(thread).checked_sub(pthread_get_stacksize_np(thread))
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", target_pointer_width = "64")
+)))]
+fn stack_end() -> Option<usize> {
+    None
+}
 
 impl ScriptRuntime {
     fn enter_nested_stack_check(&mut self, here: usize) -> bool {
@@ -781,19 +850,10 @@ impl ScriptRuntime {
         if self.nested_runs >= MAX_NESTED_RUNS {
             return false;
         }
-        #[cfg(windows)]
-        {
-            let mut low = 0usize;
-            let mut high = 0usize;
-            // safety: reads the current thread's stack bounds from the TEB
-            unsafe {
-                windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high);
-            }
-            if low > 0 && here > low {
-                return here.saturating_sub(low) >= NATIVE_STACK_MARGIN;
-            }
+        match stack_end() {
+            Some(end) if here > end => here - end >= NATIVE_STACK_MARGIN,
+            _ => self.stack_base.saturating_sub(here) <= NATIVE_STACK_BUDGET,
         }
-        self.stack_base.saturating_sub(here) <= NATIVE_STACK_BUDGET
     }
 
     // ---- entry points ----
