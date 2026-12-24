@@ -13666,6 +13666,19 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
     }
 
     #[test]
+    fn a_computed_size_leaves_the_scrollbars_out() {
+        let logged = logged(
+            "<style>div { overflow: scroll; width: 100px; height: 60px; padding: 3px }</style>
+             <div></div><div style='box-sizing:border-box'></div><div style='overflow:hidden'></div>",
+            "for (const box of document.querySelectorAll('div')) {
+                 const { width, height } = getComputedStyle(box);
+                 console.log(width, height);
+             }",
+        );
+        assert_eq!(logged, ["85px 45px", "100px 60px", "100px 60px"]);
+    }
+
+    #[test]
     fn a_container_resized_by_script_restyles_what_it_holds() {
         let mut browser = Browser::new(bundle(
             r#"<style>.box { container-type: inline-size; width: 300px } .inner { color: rgb(0, 0, 255) }

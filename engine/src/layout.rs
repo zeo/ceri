@@ -1850,6 +1850,26 @@ impl ParentStyle {
             text: self.text.child(style),
         }
     }
+
+    fn font(&self) -> FontStyle {
+        inherited_font(&self.text, self.weight, self.font_size)
+    }
+
+    // whether text measures the same under either
+    fn measures_like(&self, other: &Self) -> bool {
+        self.font_size == other.font_size && self.weight == other.weight && self.text == other.text
+    }
+}
+
+fn inherited_font(text: &InheritedText, weight: FontWeight, font_size: f32) -> FontStyle {
+    FontStyle {
+        weight: weight.0,
+        stretch: text.font_stretch,
+        italic: text.italic,
+        variations: text.font_variations,
+        optical_size: optical_size(text.optical_sizing, font_size),
+        features: text.font_features,
+    }
 }
 
 // an element to lay out, or the generated ::before or ::after box of one with its content
@@ -2559,14 +2579,7 @@ struct InlineContext {
 
 impl InlineContext {
     fn font(&self) -> FontStyle {
-        FontStyle {
-            weight: self.weight.0,
-            stretch: self.text.font_stretch,
-            italic: self.text.italic,
-            variations: self.text.font_variations,
-            optical_size: optical_size(self.text.optical_sizing, self.font_size),
-            features: self.text.font_features,
-        }
+        inherited_font(&self.text, self.weight, self.font_size)
     }
 
     // glyphs take -webkit-text-fill-color over color, while lines and strokes keep color
@@ -7034,6 +7047,14 @@ impl BoxGeometry {
             inline: true,
             zoom,
         }
+    }
+
+    // the width its vertical scrollbar takes and the height its horizontal one takes
+    pub(crate) fn scrollbars(&self) -> (f32, f32) {
+        (
+            self.rect.width - self.scrollport.width,
+            self.rect.height - self.scrollport.height,
+        )
     }
 
     // the box in the element's own pixels, as script reads sizes and offsets
@@ -11947,6 +11968,13 @@ fn layout_element_with_clamp(
             .or(explicit_height)
             .or_else(|| style.aspect_ratio.map(|ratio| content_width / ratio))
             .map(|height| height.min(max_height).max(min_height)),
+    };
+    // a box shorter than its scrollbar keeps its height and cuts the bar
+    let bars = ScrollbarRoom {
+        height: (bars.height)
+            .min(explicit_height.unwrap_or(f32::INFINITY))
+            .min(max_height.max(min_height)),
+        ..bars
     };
     let gutter = bars.width;
     let vertical_inner = vertical_inner + bars.height;
@@ -24855,6 +24883,8 @@ struct TableStructure<'a> {
     captions: Vec<(Subject<'a>, Rc<Style>)>,
     positioned: Vec<Subject<'a>>,
     table_columns: Vec<TableColumnSlot>,
+    // the column elements in tree order, each with the columns it covers
+    column_boxes: Vec<(Subject<'a>, Rc<Style>, std::ops::Range<usize>)>,
     col_groups: Vec<(Rc<Style>, std::ops::Range<usize>)>,
     groups: Vec<TableGroupEntry<'a>>,
     rows: Vec<TableRow<'a>>,
@@ -24922,6 +24952,7 @@ fn collect_table_structure<'a>(
     let mut captions = Vec::new();
     let mut positioned = Vec::new();
     let mut table_columns: Vec<TableColumnSlot> = Vec::new();
+    let mut column_boxes = Vec::new();
     let mut col_groups: Vec<(Rc<Style>, std::ops::Range<usize>)> = Vec::new();
     let mut groups: Vec<TableGroupEntry<'a>> = Vec::new();
     let mut rows: Vec<TableRow<'a>> = Vec::new();
@@ -24951,9 +24982,12 @@ fn collect_table_structure<'a>(
                             group_style: None,
                         });
                     }
+                    let end = table_columns.len();
+                    column_boxes.push((child, child_style, end - span..end));
                 }
                 Display::TableColumnGroup => {
                     let cg_start = table_columns.len();
+                    let group_at = column_boxes.len();
                     let cg_parent = table_child_parent(&child_style, child_parent, font_size);
                     let mut had_cols = false;
                     child.for_each_child(
@@ -24978,6 +25012,8 @@ fn collect_table_structure<'a>(
                                         group_style: Some(child_style.clone()),
                                     });
                                 }
+                                let end = table_columns.len();
+                                column_boxes.push((grandchild, col_style, end - span..end));
                             }
                         },
                     );
@@ -24990,7 +25026,9 @@ fn collect_table_structure<'a>(
                             });
                         }
                     }
-                    col_groups.push((child_style, cg_start..table_columns.len()));
+                    let covered = cg_start..table_columns.len();
+                    column_boxes.insert(group_at, (child, child_style.clone(), covered.clone()));
+                    col_groups.push((child_style, covered));
                 }
                 Display::TableHeaderGroup | Display::TableRowGroup | Display::TableFooterGroup => {
                     let kind = match child_style.display {
@@ -25073,6 +25111,7 @@ fn collect_table_structure<'a>(
         captions,
         positioned,
         table_columns,
+        column_boxes,
         col_groups,
         groups,
         rows,
@@ -25836,6 +25875,8 @@ struct TableRowLayoutCtx<'a> {
     viewport: Size,
     item_block: ContainingBlock,
     track_viewport: bool,
+    // whether the table has a height of its own
+    sized: bool,
     use_collapsed_grid: bool,
     table_x: f32,
     // the room at the left and the right of the columns
@@ -25865,6 +25906,70 @@ impl TableRowLayoutCtx<'_> {
             .iter()
             .sum::<f32>()
             + self.spacing_x * (cell.columns - 1) as f32
+    }
+
+    // where the columns run from their first to their last, over the height given
+    fn columns_rect(&self, columns: std::ops::Range<usize>, (top, height): (f32, f32)) -> Rect {
+        let last = self.column_x.len().min(self.column_widths.len());
+        let (start, end) = (columns.start.min(last), columns.end.min(last));
+        if start == end {
+            return Rect {
+                x: self.table_x,
+                y: top,
+                width: 0.0,
+                height: 0.0,
+            };
+        }
+        let leftmost = if self.style.rtl { end - 1 } else { start };
+        Rect {
+            x: self.table_x + self.column_x[leftmost],
+            y: top,
+            width: self.column_widths[start..end].iter().sum::<f32>()
+                + self.spacing_x * (end - start - 1) as f32,
+            height,
+        }
+    }
+
+    // a column element paints only behind the cells that begin in its columns
+    fn column_box(
+        &self,
+        (subject, style, columns): &(Subject<'_>, Rc<Style>, std::ops::Range<usize>),
+        span: (f32, f32),
+        cells: &[Rect],
+    ) -> LayoutBox {
+        let plain = |rect| {
+            anonymous_box(
+                subject.node,
+                rect,
+                Vec::new(),
+                (self.font_size, style.cursor),
+                self.box_opacity,
+            )
+        };
+        let mut column = plain(self.columns_rect(columns.clone(), span));
+        column.tag = subject.name().to_string();
+        column.zoom = style.zoom;
+        column.pointer_events = false;
+        column.anchoring = Anchoring::under_cells_box();
+        if style.background.alpha > 0 || !style.layers().is_empty() {
+            column.background = style.background;
+            column.backgrounds = style.layers();
+            let starts = |cell: &Rect| {
+                let edge = |rect: &Rect| if self.style.rtl { rect.right() } else { rect.x };
+                columns.clone().any(|at| {
+                    let own = self.columns_rect(at..at + 1, span);
+                    own.width > 0.0 && (edge(&own) - edge(cell)).abs() < 0.02
+                })
+            };
+            column.children = (cells.iter().filter(|cell| starts(cell)))
+                .map(|&cell| {
+                    let mut area = plain(cell);
+                    area.pointer_events = false;
+                    Rc::new(area)
+                })
+                .collect();
+        }
+        column
     }
 
     fn section_box(
@@ -25907,15 +26012,106 @@ impl TableRowLayoutCtx<'_> {
         section
     }
 
+    // whether a child of the cell takes a share of its height, and if so whether all that do
+    // scroll in it
+    fn height_shares(&self, cell: &TableCellSlot<'_>) -> Option<bool> {
+        let parent = table_child_parent(&cell.style, self.child_parent, self.font_size);
+        self.shares_among(cell.node, &parent)
+    }
+
+    fn shares_among(&self, node: Subject<'_>, parent: &ParentStyle) -> Option<bool> {
+        let mut shares = None;
+        let both = |one: Option<bool>, other: Option<bool>| match (one, other) {
+            (Some(one), Some(other)) => Some(one && other),
+            (one, other) => one.or(other),
+        };
+        node.for_each_child(
+            &NO_GENERATED_CONTENT,
+            self.stylesheet,
+            parent,
+            self.style_state,
+            |child| {
+                let Child::Element(child) = child else {
+                    return;
+                };
+                let style = self
+                    .stylesheet
+                    .style_for_rc(child.style_context(parent, self.style_state));
+                if style.display == Display::None || style.position.is_out_of_flow() {
+                    return;
+                }
+                let own = [style.height, style.min_height, style.max_height]
+                    .iter()
+                    .any(|height| height.has_percent())
+                    .then(|| {
+                        style.height.has_percent()
+                            && matches!(style.overflow_axes()[1], Overflow::Auto | Overflow::Scroll)
+                            && !child.replaced(&style)
+                            && !matches!(child.name(), "input" | "select" | "textarea" | "button")
+                    });
+                shares = both(shares, own);
+                if matches!(style.display, Display::Contents | Display::Inline)
+                    && !child.replaced(&style)
+                {
+                    let inner = table_child_parent(&style, parent, parent.font_size);
+                    shares = both(shares, self.shares_among(child, &inner));
+                }
+            },
+        );
+        shares
+    }
+
+    // the cell as tall as its content; percentages of its height count for nothing yet
+    fn measure_cell(&self, cell: &TableCellSlot<'_>, cell_y: f32) -> Option<Rc<LayoutBox>> {
+        let cell_x = self.cell_x(cell);
+        let asked = resolve_height(cell.style.height, None, self.font_size);
+        // scrollers that fill a cell of a set height do not stretch it to their content
+        let collapses = cell.style.display == Display::TableCell
+            && (self.sized || asked.is_some())
+            && self.height_shares(cell) == Some(true);
+        let mut laid_out = self.lay_out_cell(cell, (cell_x, cell_y), collapses.then_some(0.0))?;
+        if collapses && let BoxFlowMeta::CellContent(content) = laid_out.flow_meta {
+            let padding = resolve_edges(cell.style.padding, self.span_width(cell), self.font_size);
+            let border = laid_out.border.widths;
+            let around = padding.top + padding.bottom + border.top + border.bottom;
+            let least = asked.map_or(0.0, |height| match cell.style.box_sizing {
+                crate::css::BoxSizing::BorderBox => height,
+                crate::css::BoxSizing::ContentBox => height + around,
+            });
+            Rc::make_mut(&mut laid_out).rect.height = (content + around).max(least);
+        }
+        Some(laid_out)
+    }
+
+    // the measured cell in a row of this height, laid out again if a child takes a share of it
+    fn fill_cell(
+        &self,
+        cell: &TableCellSlot<'_>,
+        measured: Rc<LayoutBox>,
+        (cell_y, height): (f32, f32),
+    ) -> Rc<LayoutBox> {
+        let settled = resolve_height(cell.style.height, None, self.font_size).is_some()
+            || self.sized && height > measured.rect.height;
+        if cell.style.display != Display::TableCell
+            || !settled
+            || self.height_shares(cell).is_none()
+        {
+            return measured;
+        }
+        self.lay_out_cell(cell, (self.cell_x(cell), cell_y), Some(height))
+            .unwrap_or(measured)
+    }
+
     fn lay_out_cell(
         &self,
         cell: &TableCellSlot<'_>,
-        cell_x: f32,
-        cell_y: f32,
+        (cell_x, cell_y): (f32, f32),
+        height: Option<f32>,
     ) -> Option<Rc<LayoutBox>> {
         let width = self.span_width(cell);
         let inner_padding = resolve_edges(cell.style.padding, width, self.font_size);
         let edges = used_border(&cell.style);
+        let vertical = inner_padding.top + inner_padding.bottom + edges.top + edges.bottom;
         let mut laid_out = layout_element_rc(ElementLayoutInput {
             node: cell.node,
             containing_x: cell_x,
@@ -25927,7 +26123,7 @@ impl TableRowLayoutCtx<'_> {
                     (width - inner_padding.left - inner_padding.right - edges.left - edges.right)
                         .max(0.0),
                 ),
-                None,
+                height.map(|height| (height - vertical).max(0.0)),
             ),
             open_height: false,
             floats: None,
@@ -26054,8 +26250,7 @@ fn layout_cached_table_row<'a>(
         let mut height = base_height;
         let mut laid = Vec::with_capacity(active_cells.len());
         for cell in active_cells {
-            let cell_x = ctx.cell_x(cell);
-            let cell_box = ctx.lay_out_cell(cell, cell_x, row_top);
+            let cell_box = ctx.measure_cell(cell, row_top);
             if let Some(ref layout) = cell_box {
                 height = height.max(layout.rect.height);
             }
@@ -26080,9 +26275,10 @@ fn layout_cached_table_row<'a>(
         );
         let mut finished = Vec::with_capacity(laid.len());
         for ((cell, cell_box), cell_padding) in active_cells.iter().zip(laid).zip(paddings) {
-            let Some(mut laid_out) = cell_box else {
+            let Some(laid_out) = cell_box else {
                 continue;
             };
+            let mut laid_out = ctx.fill_cell(cell, laid_out, (row_top, height));
             let own_cell = cell.style.display == Display::TableCell;
             let grow_height = own_cell && height > laid_out.rect.height;
             let vertical_shift = cell_content_shift(
@@ -26349,7 +26545,7 @@ fn layout_table_rows_and_sections<'a>(
         }
         let row_cells = grid.cells.iter_mut().enumerate();
         for (index, cell) in row_cells.take(row_end).skip(row_start) {
-            let laid = ctx.lay_out_cell(cell, ctx.cell_x(cell), y);
+            let laid = ctx.measure_cell(cell, y);
             let height = laid.as_ref().map_or(0.0, |layout| layout.rect.height);
             cell.layout = laid;
             if cell.rows == 1 {
@@ -26475,13 +26671,14 @@ fn layout_table_rows_and_sections<'a>(
     }
     let mut cell_boxes: Vec<Vec<Rc<LayoutBox>>> = vec![Vec::new(); row_count];
     for cell in &mut grid.cells {
-        let Some(mut laid_out) = cell.layout.take() else {
+        let Some(laid_out) = cell.layout.take() else {
             continue;
         };
         let height = row_heights[cell.row..cell.row + cell.rows]
             .iter()
             .sum::<f32>()
             + gaps(cell.row..cell.row + cell.rows);
+        let mut laid_out = ctx.fill_cell(cell, laid_out, (row_y[cell.row], height));
         let cell_padding = resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size);
         let own_cell = cell.style.display == Display::TableCell;
         let grow_height = own_cell && height > laid_out.rect.height;
@@ -26540,6 +26737,23 @@ fn layout_table_rows_and_sections<'a>(
                 grouped_rows[row.group].extend(cells_here);
             }
         }
+    }
+    if !structure.column_boxes.is_empty() {
+        let mut cells = Vec::new();
+        for part in grouped_rows.iter().flatten() {
+            if part.anchoring.under_cells() {
+                let (x, y) = part.child_shift;
+                cells.extend((part.children.iter()).map(|cell| translate_rect(cell.rect, (x, y))));
+            } else {
+                cells.push(part.rect);
+            }
+        }
+        let top = row_y.first().copied().unwrap_or(grid_top);
+        let bottom = (row_y.last().zip(row_heights.last())).map_or(top, |(y, height)| y + height);
+        children.extend(
+            (structure.column_boxes.iter())
+                .map(|column| Rc::new(ctx.column_box(column, (top, bottom - top), &cells))),
+        );
     }
     for &group in &structure.group_order {
         let contents = std::mem::take(&mut grouped_rows[group]);
@@ -26632,6 +26846,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let item_block = containing_block;
     let mut structure =
         collect_table_structure(node, stylesheet, style_state, &child_parent, font_size);
+    let sized = content_height.is_some();
     let content_height = if least_height > 0.0 {
         Some(content_height.unwrap_or(0.0).max(least_height))
     } else {
@@ -26777,6 +26992,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         viewport,
         item_block,
         track_viewport,
+        sized,
         use_collapsed_grid,
         table_x,
         edge_x: (outer.left, outer.right),
@@ -27869,14 +28085,19 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         );
     let wraps_to_min = minimum && !one_line;
-    let mut children = Vec::new();
+    // each child, and what it inherits when a display: contents element between sets that
+    let mut children: Vec<(Child<'_>, Option<ParentStyle>)> = Vec::new();
+    let between = |parent: &ParentStyle| {
+        (!parent.measures_like(&child_parent) || parent.color != child_parent.color)
+            .then(|| parent.clone())
+    };
     match style.display {
         Display::TableRow => for_each_table_child(
             node,
             stylesheet,
             &child_parent,
             style_state,
-            |child, _, _| children.push(Child::Element(child)),
+            |child, _, _| children.push((Child::Element(child), None)),
         ),
         Display::Flex
         | Display::InlineFlex
@@ -27893,7 +28114,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             &child_parent,
             style_state,
             0,
-            &mut |child, _, _| children.push(child),
+            &mut |child, _, parent| children.push((child, between(parent))),
         ),
         _ => for_each_flow_child(
             node,
@@ -27907,7 +28128,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             } else {
                 PseudoElement::AnonymousTable
             },
-            &mut |child, _, _| children.push(child),
+            &mut |child, _, parent| children.push((child, between(parent))),
         ),
     }
     if matches!(style.display, Display::Grid | Display::InlineGrid) {
@@ -27934,11 +28155,15 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     // where the text of a flex item began, and its widest line once a br has ended one
     let mut text_start = 0.0;
     let mut broken: Option<f32> = None;
-    for (index, child) in children.iter().enumerate() {
+    for (index, (child, own_parent)) in children.iter().enumerate() {
+        let parent = own_parent.as_ref().unwrap_or(&child_parent);
         match *child {
             Child::Text(_, value) => {
                 // adjacent text nodes read as one, so spaces at their seams survive collapsing
-                let next_is_text = matches!(children.get(index + 1), Some(Child::Text(..)));
+                let next_is_text = children.get(index + 1).is_some_and(|(next, next_parent)| {
+                    matches!(next, Child::Text(..))
+                        && (next_parent.as_ref().unwrap_or(&child_parent)).measures_like(parent)
+                });
                 let raw_text = if next_is_text || !joined.is_empty() {
                     joined.push_str(value);
                     if next_is_text {
@@ -27948,10 +28173,16 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 } else {
                     std::borrow::Cow::Borrowed(value)
                 };
-                let value = style.text_transform.apply(&raw_text);
-                let measure = |text: &str| {
-                    measure_text(text, style.font_family, font_size, font, letter_spacing)
-                        + word_spacing_in(text, word_spacing)
+                let text = *parent.text;
+                let font_size = parent.font_size;
+                let spacing = |length: Length| length.resolve(font_size, font_size).unwrap_or(0.0);
+                let (letter_spacing, word_spacing) =
+                    (spacing(text.letter_spacing), spacing(text.word_spacing));
+                let font = parent.font();
+                let value = text.transform.apply(&raw_text);
+                let measure = |value: &str| {
+                    measure_text(value, text.family, font_size, font, letter_spacing)
+                        + word_spacing_in(value, word_spacing)
                 };
                 let (narrowest, widest) = text_extents(&value, &text, font_size, &measure);
                 let (mut narrowest, mut widest) = (narrowest, widest);
@@ -28014,12 +28245,12 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     Some(widest) => inline = text_start + widest.max(inline - before),
                     None => text_start = before,
                 }
+                after_element = true;
             }
             Child::Element(child) => {
                 // a box taken out of the flow adds nothing to the width of what holds it
                 let before_style = crate::css::moment_reports();
-                let child_style =
-                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
+                let child_style = stylesheet.style_for_rc(child.style_context(parent, style_state));
                 let child_momentary = crate::css::moment_reports() != before_style;
                 if child_style.position.is_out_of_flow() {
                     continue;
@@ -28039,7 +28270,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     continue;
                 }
                 if child.name() == "br"
-                    && let Some(Child::Text(..)) = index.checked_sub(1).map(|at| &children[at])
+                    && let Some((Child::Text(..), _)) = index.checked_sub(1).map(|at| &children[at])
                 {
                     broken = Some(inline - text_start);
                     continue;
@@ -28051,7 +28282,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         node: child,
                         stylesheet,
                         style_state,
-                        parent: child_parent.clone(),
+                        parent: parent.clone(),
                         containing_width,
                         containing_height: child_containing_height,
                         own_width: true,
@@ -28169,7 +28400,7 @@ fn measure_grid_intrinsic_width(
     stylesheet: &Stylesheet,
     style_state: &StyleState,
     child_parent: &ParentStyle,
-    children: &[Child<'_>],
+    children: &[(Child<'_>, Option<ParentStyle>)],
     (containing_width, containing_height): (f32, Option<f32>),
     font_size: f32,
     minimum: bool,
@@ -28182,13 +28413,13 @@ fn measure_grid_intrinsic_width(
         .max(0.0);
     let mut sources: Vec<StyledSource<'_>> = Vec::new();
     let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
-    for &child in children {
-        match child {
+    for (child, own_parent) in children {
+        match *child {
             Child::Text(text_node, value) => run.push((text_node, value)),
             Child::Element(child) => {
                 let before_style = crate::css::moment_reports();
-                let child_style =
-                    stylesheet.style_for_rc(child.style_context(child_parent, style_state));
+                let parent = own_parent.as_ref().unwrap_or(child_parent);
+                let child_style = stylesheet.style_for_rc(child.style_context(parent, style_state));
                 let child_momentary = crate::css::moment_reports() != before_style;
                 if child_style.display == Display::None {
                     continue;
@@ -41403,6 +41634,64 @@ mod tests {
     }
 
     const PLAIN: &str = "<style>* { margin: 0; padding: 0; } table { border-spacing: 0; } i { display: block; width: 30px; height: 20px; } .t { display: table; } .r { display: table-row; } .c { display: table-cell; }</style>";
+
+    #[test]
+    fn percentage_heights_fill_a_cell_whose_height_is_known() {
+        let boxes = placed(&format!(
+            "{PLAIN}<table><tr>
+             <td style='height:100px'><div id=half style='height:50%'><i></i></div></td>
+             <td><div id=open style='height:50%'><i></i></div></td></tr></table>
+             <table><tr><td style='height:60px'><div id=scroller style='height:100%;overflow:auto'>
+             <i style='height:200px'></i></div></td></tr></table>
+             <table style='height:90px'><tr><td><div id=grown style='height:100%'><i></i></div></td></tr></table>"
+        ));
+        let heights: Vec<String> = boxes
+            .iter()
+            .map(|placed| {
+                let (id, _) = placed.split_once(' ').unwrap();
+                format!("{id} {}", placed.rsplit(',').next().unwrap())
+            })
+            .collect();
+        assert_eq!(heights, ["half 50", "open 20", "scroller 60", "grown 90"]);
+    }
+
+    #[test]
+    fn columns_have_boxes_over_the_rows() {
+        assert_eq!(
+            placed(&format!(
+                "{PLAIN}<table style='border-spacing:2px'><colgroup id=group><col id=one><col id=two></colgroup>
+                 <tr><td><i></i></td><td><i></i></td></tr><tr><td><i></i></td></tr></table>"
+            )),
+            ["group 2,2,62,42", "one 2,2,30,42", "two 34,2,30,42"]
+        );
+    }
+
+    #[test]
+    fn a_box_shorter_than_its_horizontal_scrollbar_keeps_its_height() {
+        assert_eq!(
+            placed(&format!(
+                "{PLAIN}<div id=short style='overflow-x:scroll;overflow-y:hidden;width:50px;height:8px'></div>"
+            )),
+            ["short 0,0,50,8"]
+        );
+    }
+
+    #[test]
+    fn content_under_a_contents_element_measures_in_the_font_it_inherits() {
+        let boxes = placed(&format!(
+            "{PLAIN}<style>div {{ float: left; clear: left }} b {{ display: contents; font-size: 32px }}</style>
+             <div id=text><b>abc</b></div><div id=child><b><span>abc</span></b></div>
+             <div id=mixed>ab<b>cd</b></div><div id=row style='display:flex'><b><span>abc</span></b></div>"
+        ));
+        let widths: Vec<String> = boxes
+            .iter()
+            .map(|placed| {
+                let (id, rect) = placed.split_once(' ').unwrap();
+                format!("{id} {}", rect.split(',').nth(2).unwrap())
+            })
+            .collect();
+        assert_eq!(widths, ["text 72", "child 72", "mixed 72", "row 72"]);
+    }
 
     #[test]
     fn elements_of_one_cascade_inherit_from_their_own_parents() {

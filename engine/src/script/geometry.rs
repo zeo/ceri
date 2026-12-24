@@ -2419,7 +2419,17 @@ impl ScriptRuntime {
         let width = self.computed_single_property(node, "width")?;
         let height = self.computed_single_property(node, "height")?;
         let px = |value: &str| value.strip_suffix("px")?.parse::<f32>().ok();
-        Some((px(&width)?, px(&height)?))
+        let (width, height) = (px(&width)?, px(&height)?);
+        // a size set in terms of the content includes the scrollbars, which the computed one
+        // leaves out
+        let border_box = self.with_style(node, |style, _| {
+            style.box_sizing == crate::css::BoxSizing::BorderBox
+        })?;
+        let bars = match self.node_boxes(node).first() {
+            Some(geometry) if !border_box => geometry.unzoomed().scrollbars(),
+            _ => (0.0, 0.0),
+        };
+        Some((width + bars.0, height + bars.1))
     }
 
     // a resize grip's drag writes the size it reached into the style attribute, as script would
@@ -5076,15 +5086,24 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 } else {
                     crate::layout::ResolvedEdges::default()
                 };
+                let bars = geometry.scrollbars();
                 let (extent, edges) = if property == "width" {
                     (
                         geometry.rect.width,
-                        padding.left + padding.right + geometry.border.left + geometry.border.right,
+                        padding.left
+                            + padding.right
+                            + geometry.border.left
+                            + geometry.border.right
+                            + bars.0,
                     )
                 } else {
                     (
                         geometry.rect.height,
-                        padding.top + padding.bottom + geometry.border.top + geometry.border.bottom,
+                        padding.top
+                            + padding.bottom
+                            + geometry.border.top
+                            + geometry.border.bottom
+                            + bars.1,
                     )
                 };
                 // the resolved value is the size box-sizing names: the border box or the content
@@ -5962,8 +5981,8 @@ mod tests {
                 "inline/auto/rgb(9, 9, 9)/normal/true",
                 "inline/auto/rgb(9, 9, 9)/normal/true",
                 "inline/auto/rgb(9, 9, 9)/normal/true",
-                "block/200px/rgb(9, 9, 9)/normal/true",
-                "block/200px/rgb(9, 9, 9)/normal/true",
+                "block/193px/rgb(9, 9, 9)/normal/true",
+                "block/193px/rgb(9, 9, 9)/normal/true",
                 "block/auto/rgb(9, 9, 9)/normal/true",
                 "block/auto/rgb(9, 9, 9)/normal/true",
                 "////false",
