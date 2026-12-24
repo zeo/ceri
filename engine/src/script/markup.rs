@@ -255,19 +255,19 @@ impl ScriptRuntime {
                 text.push('\n');
             }
         }
-        if self.hold_written(root, &text) {
+        if self.hold_written(root, &text)? {
             return Ok(match name {
                 "open" => self.node_value(root),
                 _ => Value::Undefined,
             });
         }
-        // the page's own document is left as it is: nothing here can put markup where its
-        // parser stands or build the page anew, and a script that goes on is worth more
-        // than one that stops
+        // once no script of its markup is running, the page's own document is left as it is:
+        // nothing here can build the page anew, and a script that goes on is worth more than
+        // one that stops
         if !made_by_script {
             self.push_console_entry(
                 "warn",
-                format!("document.{name} does nothing on the page's own document"),
+                format!("document.{name} does nothing on the page once its markup is read"),
             );
             return Ok(match name {
                 "open" => Value::Document,

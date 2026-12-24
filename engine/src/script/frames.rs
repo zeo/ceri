@@ -84,10 +84,14 @@ impl FrameWindow {
     }
 }
 
-// a script of a frame's markup while it runs, with what it writes, which goes in after it
+// a script of the page's or a frame's markup while it runs, with what it has written that has
+// yet to go in, and where that goes: into a parent before one of its children, or at its end
 pub(super) struct FrameScript {
     root: NodeId,
     node: NodeId,
+    parent: NodeId,
+    next: Option<NodeId>,
+    depth: usize,
     written: String,
 }
 
@@ -1167,11 +1171,8 @@ impl ScriptRuntime {
         let Some(source) = source else {
             return Ok(());
         };
-        let outer = self.frame_script.replace(FrameScript {
-            root,
-            node,
-            written: String::new(),
-        });
+        let script = self.markup_script(root, node, depth);
+        let outer = std::mem::replace(&mut self.frame_script, script);
         let ran = match source {
             // the markup after a script with src waits for it, so it runs here and now
             crate::dom::ScriptSource::External(_)
@@ -1184,33 +1185,67 @@ impl ScriptRuntime {
                 Ok(())
             }
         };
-        let written = std::mem::replace(&mut self.frame_script, outer)
-            .map(|script| script.written)
-            .unwrap_or_default();
+        let script = std::mem::replace(&mut self.frame_script, outer);
         ran?;
         if self.nested_runs == 0 {
             self.drain_microtasks()?;
         }
-        if written.is_empty() || depth == WRITE_DEPTH {
+        script.map_or(Ok(()), |script| self.place_written(script))
+    }
+
+    fn markup_script(&self, root: NodeId, node: NodeId, depth: usize) -> Option<FrameScript> {
+        let document = self.document.borrow();
+        let parent = document.parent(node)?;
+        let siblings = document.children(parent);
+        let index = siblings.iter().position(|&child| child == node)?;
+        Some(FrameScript {
+            root,
+            node,
+            parent,
+            next: siblings.get(index + 1).copied(),
+            depth,
+            written: String::new(),
+        })
+    }
+
+    // has what a script of the page's own markup writes go in after it
+    pub(crate) fn begin_markup_script(&mut self, node: NodeId) {
+        self.frame_script = self.markup_script(self.document_node(), node, 0);
+    }
+
+    pub(crate) fn end_markup_script(&mut self) {
+        let Some(script) = self.frame_script.take() else {
+            return;
+        };
+        let _heap = heap::enter(self.heap_id);
+        if let Err(error) = self.place_written(script) {
+            self.report(error.to_string());
+        }
+    }
+
+    fn place_written(&mut self, script: FrameScript) -> Result<(), ScriptError> {
+        if script.written.is_empty() || script.depth == WRITE_DEPTH {
             return Ok(());
         }
-        let added = {
-            let mut document = self.document.borrow_mut();
-            let Some(parent) = document.parent(node) else {
-                return Ok(());
-            };
-            let next = document
-                .children(parent)
-                .iter()
-                .skip_while(|&&child| child != node)
-                .nth(1)
-                .copied();
-            let fragment = document
-                .parse_fragment(&written)
-                .map_err(|error| runtime_error(error.to_string()))?;
-            document.insert_before(parent, fragment, next)
-        };
-        let added = added.map_err(|error| self.dom_error(error))?;
+        let fragment = self
+            .document
+            .borrow_mut()
+            .parse_fragment(&script.written)
+            .map_err(|error| runtime_error(error.to_string()))?;
+        self.insert_written(&script, fragment)
+    }
+
+    fn insert_written(
+        &mut self,
+        script: &FrameScript,
+        fragment: NodeId,
+    ) -> Result<(), ScriptError> {
+        self.load_images_in(fragment);
+        let next = script
+            .next
+            .filter(|&next| self.document.borrow().parent(next) == Some(script.parent));
+        let added = self.insert_node(script.parent, fragment, next)?;
+        self.run_element_reactions()?;
         let scripts: Vec<_> = {
             let document = self.document.borrow();
             added
@@ -1219,8 +1254,8 @@ impl ScriptRuntime {
                 .filter(|&node| document.script_source(node).is_some())
                 .collect()
         };
-        for script in scripts {
-            self.run_markup_script(root, script, depth + 1)?;
+        for node in scripts {
+            self.run_markup_script(script.root, node, script.depth + 1)?;
         }
         Ok(())
     }
@@ -1319,15 +1354,47 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    // keeps what a frame's running script writes to its own document until it ends
-    pub(super) fn hold_written(&mut self, root: NodeId, text: &str) -> bool {
-        match &mut self.frame_script {
-            Some(script) if script.root == root => {
-                script.written.push_str(text);
-                true
-            }
-            _ => false,
+    // takes what a script of a document's markup writes to it. it goes in at once, unless it
+    // leaves something open or has a script to load, both of which wait for the script to end
+    pub(super) fn hold_written(&mut self, root: NodeId, text: &str) -> Result<bool, ScriptError> {
+        let Some(mut script) = self.frame_script.take_if(|script| script.root == root) else {
+            return Ok(false);
+        };
+        script.written.push_str(text);
+        let whole = if script.written.is_empty() || script.depth == WRITE_DEPTH {
+            None
+        } else {
+            self.parse_whole(&script.written)
+        };
+        let mut outcome = Ok(());
+        if let Some(fragment) = whole {
+            script.written.clear();
+            outcome = self.insert_written(&script, fragment);
         }
+        self.frame_script = Some(script);
+        outcome.map(|()| true)
+    }
+
+    fn parse_whole(&self, markup: &str) -> Option<NodeId> {
+        let mut document = self.document.borrow_mut();
+        // a comment after the markup ends up beside it only where nothing is left open
+        let fragment = document.parse_fragment(&format!("{markup}<!---->")).ok()?;
+        let end = document.children(fragment).last().copied();
+        let closed = end.filter(
+            |&end| matches!(document.kind(end), Some(NodeKind::Comment(text)) if text.is_empty()),
+        );
+        let loads = document.subtree(fragment).into_iter().any(|node| {
+            matches!(
+                document.script_source(node),
+                Some(crate::dom::ScriptSource::External(_))
+            )
+        });
+        let Some(end) = closed.filter(|_| !loads) else {
+            document.free_tree(fragment);
+            return None;
+        };
+        document.remove(end);
+        Some(fragment)
     }
 
     pub(super) fn frame_document_opened(&mut self, root: NodeId) {

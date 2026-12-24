@@ -6532,6 +6532,9 @@ impl Browser {
             runtime.set_current_script(classic.then_some(*node));
             let asks = ElementLoad::of(&runtime.document().borrow(), *node);
             module_loader.failed = false;
+            if index < blocking {
+                runtime.begin_markup_script(*node);
+            }
             let outcome =
                 self.execute_script(base, source, element, asks, &mut module_loader, runtime);
             let mut loaded = matches!(outcome, Ok(true)) && !module_loader.failed;
@@ -6541,6 +6544,7 @@ impl Browser {
             }
             runtime.set_current_script(None);
             runtime.clear_script_origin();
+            runtime.end_markup_script();
             if matches!(
                 source,
                 ScriptSource::External(_) | ScriptSource::ExternalModule(_)
@@ -23944,6 +23948,50 @@ rustup</i></span></p>
                 .evaluate_script("document.getElementById('later').offsetWidth")
                 .unwrap(),
             "40"
+        );
+    }
+
+    #[test]
+    fn a_page_script_writes_markup_where_the_parser_stands() {
+        let mut resources = bundle(
+            r#"<!doctype html><html><head><script>
+                document.write("<style>#w { width: 33px }</style>");
+                console.log(document.head.lastChild.nodeName);
+            </script></head><body><script>
+                document.write("<div id=w></div>");
+                console.log(document.getElementById("w").offsetWidth);
+                document.write("<i id=split>one");
+                document.write("</i><script>document.write('<b></b>')</" + "script>");
+                console.log(document.getElementById("split").textContent);
+                document.write("<script src=/more.js></" + "script><u></u>");
+                console.log(window.more, document.querySelector("u"));
+            </script><p></p><script>
+                console.log(window.more, [...document.body.children].map((node) => node.nodeName).join());
+            </script><script defer src="/late.js"></script></body></html>"#,
+        );
+        for (path, body) in [
+            ("/more.js", "window.more = 1; document.write('<s></s>')"),
+            (
+                "/late.js",
+                "document.write('<q></q>'); console.log(document.querySelector('q'))",
+            ),
+        ] {
+            resources
+                .insert(path, "text/javascript", body.as_bytes().to_vec())
+                .unwrap();
+        }
+        let mut browser = Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(
+            browser.console_logs(),
+            [
+                "STYLE",
+                "33",
+                "one",
+                "undefined null",
+                "1 SCRIPT,DIV,I,SCRIPT,B,SCRIPT,S,U,P,SCRIPT",
+                "null",
+            ]
         );
     }
 
