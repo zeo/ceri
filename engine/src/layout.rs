@@ -40887,6 +40887,28 @@ mod tests {
     const PLAIN: &str = "<style>* { margin: 0; padding: 0; } table { border-spacing: 0; } i { display: block; width: 30px; height: 20px; } .t { display: table; } .r { display: table-row; } .c { display: table-cell; }</style>";
 
     #[test]
+    fn elements_of_one_cascade_inherit_from_their_own_parents() {
+        for value in ["inherit", "var(--none, inherit)"] {
+            let boxes = placed(&format!(
+                "<style>div, p, b {{ display: block; margin: 0 }} p {{ padding-left: {value} }}
+                 .a {{ padding-left: 5px }} .b {{ padding-left: 9px }}</style>
+                 <div class=a><p><b id=one>x</b></p><p><b id=two>x</b></p></div>
+                 <div class=b><p><b id=three>x</b></p></div>
+                 <div class=a><p><b id=four>x</b></p></div>"
+            ));
+            let lefts: Vec<&str> = boxes
+                .iter()
+                .filter_map(|placed| placed.split(',').next())
+                .collect();
+            assert_eq!(
+                lefts,
+                ["one 10", "two 10", "three 18", "four 10"],
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn table_parts_without_a_table_get_one() {
         let at = |body: &str| placed(&format!("{PLAIN}<div>{body}</div>"));
         // neighbouring cells share a row, and a block between them ends it

@@ -2607,6 +2607,8 @@ struct CascadeStyleKey {
     stylesheet: *const Stylesheet,
     state: *const StyleState,
     cascade: *const Cascade,
+    // the parent's style, when a declaration takes a value from it with `inherit`
+    inherited: *const Style,
     custom_properties: *const BTreeMap<String, String>,
     default_display: Display,
     default_tag: u8,
@@ -2625,6 +2627,7 @@ impl CascadeStyleKey {
         use std::hash::{Hash, Hasher};
         let mut hasher = crate::hashing::Fast::default();
         (self.cascade as usize).hash(&mut hasher);
+        (self.inherited as usize).hash(&mut hasher);
         (self.custom_properties as usize).hash(&mut hasher);
         std::mem::discriminant(&self.default_display).hash(&mut hasher);
         self.default_tag.hash(&mut hasher);
@@ -2711,7 +2714,8 @@ fn has_node_transition(state: &StyleState, node: NodeId) -> bool {
 
 // a style worked out under some inputs, with when it next changes and whether it moves
 type MemoizedStyle = (StyleInputs, Rc<Style>, Option<u64>, bool);
-type CascadeStyleEntry = (CascadeStyleKey, Rc<Cascade>, Rc<Style>);
+// the cascade and the parent's style are held so that their addresses in the key stay theirs
+type CascadeStyleEntry = (CascadeStyleKey, Rc<Cascade>, Option<Rc<Style>>, Rc<Style>);
 
 enum MemoSlot {
     One(MemoizedStyle),
@@ -12975,11 +12979,15 @@ impl Stylesheet {
                         || !context.state.script_animations.contains_key(&node))
                     && !has_node_transition(context.state, node)
             });
+        let inherited = (eligible && takes_from_parent(&cascaded))
+            .then(|| self.parent_style(&context))
+            .flatten();
         let cascade_key = eligible.then(|| {
             let key = CascadeStyleKey {
                 stylesheet: self,
                 state: context.state,
                 cascade: Rc::as_ptr(&cascaded),
+                inherited: inherited.as_ref().map_or(std::ptr::null(), Rc::as_ptr),
                 custom_properties: custom_properties.map_or(std::ptr::null(), std::ptr::from_ref),
                 default_display: default_display(name),
                 default_tag: if own.is_some_and(|node| inside_drawing(context.document, node)) {
@@ -13013,8 +13021,8 @@ impl Stylesheet {
                     .get(&hash)?
                     .as_slice()
                     .iter()
-                    .find(|(seen, _, _)| seen == ckey)
-                    .map(|(_, _, style)| style.clone())?;
+                    .find(|(seen, ..)| seen == ckey)
+                    .map(|(.., style)| style.clone())?;
                 let item = (inputs.take().unwrap(), shared.clone(), None, false);
                 match memo.entries.entry(key) {
                     std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -13077,7 +13085,7 @@ impl Stylesheet {
                     && wake.is_none()
                     && let Some((hash, ckey)) = cascade_key
                 {
-                    let citem = (ckey, cascaded, shared.clone());
+                    let citem = (ckey, cascaded, inherited, shared.clone());
                     match memo.by_cascade.entry(hash) {
                         std::collections::hash_map::Entry::Occupied(mut entry) => {
                             entry.get_mut().push(citem);
@@ -13136,7 +13144,6 @@ impl Stylesheet {
         context: &StyleContext<'_>,
         property: &str,
         keyword: &str,
-        shareable: &mut bool,
     ) {
         if property == "color" && keyword == "initial" {
             style.color = style.color_scheme.canvas_colors(context.state).canvas_text;
@@ -13164,10 +13171,7 @@ impl Stylesheet {
         };
         if !reset_inherited_property(style, &from, property) {
             let from = match keyword {
-                "inherit" => {
-                    *shareable = false;
-                    self.parent_style(context)
-                }
+                "inherit" => self.parent_style(context).map(|parent| *parent),
                 "revert" | "revert-layer" => Some(from),
                 _ => Some(initial()),
             };
@@ -13210,9 +13214,7 @@ impl Stylesheet {
                 continue;
             };
             if let Some(keyword) = css_wide_keyword(&resolved) {
-                self.apply_css_wide_keyword(
-                    &mut probe, "", false, context, prop, keyword, shareable,
-                );
+                self.apply_css_wide_keyword(&mut probe, "", false, context, prop, keyword);
             } else {
                 apply_zoomed(&mut probe, prop, &resolved);
             }
@@ -13419,8 +13421,8 @@ impl Stylesheet {
                     )
                 })
             });
-        for (_, rank, _, property, value) in values {
-            let Some(mut value) = resolve_custom_value(value, custom_properties) else {
+        for (_, rank, _, property, declared) in values {
+            let Some(mut value) = resolve_custom_value(declared, custom_properties) else {
                 continue;
             };
             if may_have_attr {
@@ -13437,14 +13439,16 @@ impl Stylesheet {
                 value = resolved;
             }
             if let Some(keyword) = css_wide_keyword(&value) {
+                // one that comes out of a variable is not seen by `takes_from_parent`
+                if keyword == "inherit" && css_wide_keyword(declared).is_none() {
+                    *shareable = false;
+                }
                 if let Some(builder) = animation_builder.as_mut()
                     && builder.apply(property, &value)
                 {
                     continue;
                 }
-                self.apply_css_wide_keyword(
-                    &mut style, name, hidden, context, property, keyword, shareable,
-                );
+                self.apply_css_wide_keyword(&mut style, name, hidden, context, property, keyword);
                 if property == "color-scheme" {
                     scheme_scope.sync(style.color_scheme.resolve(state.color_scheme));
                 }
@@ -13862,7 +13866,7 @@ impl Stylesheet {
     // the parent's own cascade, for a property that does not inherit by default; its
     // inherited values are approximated by the child's, which only its own non-inherited
     // properties are read from anyway
-    fn parent_style(&self, context: &StyleContext<'_>) -> Option<Style> {
+    fn parent_style(&self, context: &StyleContext<'_>) -> Option<Rc<Style>> {
         let node = match context.pseudo {
             Some(_) => context.node,
             None => context
@@ -13873,7 +13877,7 @@ impl Stylesheet {
         let _preserve = ColorSchemePassGuard::preserve();
         let zoom = context.parent_text.zoom;
         let _zoom = (zoom != 1.0).then(|| use_zoom(zoom));
-        Some(self.style_for(StyleContext {
+        Some(self.style_for_rc(StyleContext {
             node,
             pseudo: None,
             ..context.clone()
@@ -25194,6 +25198,17 @@ fn parse_container_name(value: &str) -> Option<u32> {
 
 // font: style and weight words, then a size with an optional line height, then the families
 #[inline]
+// whether a declaration says `inherit` for something the parent's inherited values do not hold
+fn takes_from_parent(cascade: &Cascade) -> bool {
+    cascade.iter().any(|(property, (_, _, value))| {
+        css_wide_keyword(value) == Some("inherit")
+            && !matches!(
+                property.as_str(),
+                "font" | "font-family" | "font-size" | "line-height" | "color"
+            )
+    })
+}
+
 pub(crate) fn css_wide_keyword(value: &str) -> Option<&'static str> {
     let value = value.trim();
     let b = value.as_bytes();
