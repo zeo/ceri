@@ -4800,6 +4800,21 @@ pub(crate) enum AlignItems {
     FlexEnd,
     // first-baseline alignment
     Baseline,
+    // the physical sides, which only justify-items and justify-self take
+    Left,
+    Right,
+}
+
+impl AlignItems {
+    // left and right as the start or end of a row, which runs from the right in rtl
+    pub(crate) fn along_row(self, rtl: bool) -> Self {
+        match self {
+            Self::Left if rtl => Self::FlexEnd,
+            Self::Right if !rtl => Self::FlexEnd,
+            Self::Left | Self::Right => Self::FlexStart,
+            other => other,
+        }
+    }
 }
 
 // an element's css animations by name in the order it lists them, none for one that styles do
@@ -25090,6 +25105,8 @@ fn flip_align(align: Option<AlignItems>) -> Option<AlignItems> {
     align.map(|value| match value {
         AlignItems::FlexStart => AlignItems::FlexEnd,
         AlignItems::FlexEnd => AlignItems::FlexStart,
+        AlignItems::Left => AlignItems::Right,
+        AlignItems::Right => AlignItems::Left,
         other => other,
     })
 }
@@ -29999,14 +30016,14 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "justify-items" => {
-            style.justify_items = parse_align(value).unwrap_or(AlignItems::Stretch);
+            style.justify_items = parse_justify(value).unwrap_or(AlignItems::Stretch);
         }
         "justify-self" => {
             if value.trim().eq_ignore_ascii_case("anchor-center") {
                 style.justify_self = None;
                 mutate_anchor_style(style, |data| data.justify_self_anchor_center = true);
             } else {
-                style.justify_self = parse_align(value);
+                style.justify_self = parse_justify(value);
                 if style
                     .anchor
                     .is_some_and(|h| h.data().justify_self_anchor_center)
@@ -30016,11 +30033,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "place-items" => {
-            let mut parts = value.split_ascii_whitespace().map(parse_align);
-            if let Some(align) = parts.next() {
-                let align = align.unwrap_or(AlignItems::Stretch);
+            let mut words = value.split_ascii_whitespace();
+            if let Some(first) = words.next() {
+                let align = parse_align(first).unwrap_or(AlignItems::Stretch);
                 style.align_items = align;
-                style.justify_items = parts.next().flatten().unwrap_or(align);
+                style.justify_items = words.next().and_then(parse_justify).unwrap_or(align);
             }
         }
         "place-self" => {
@@ -30033,7 +30050,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.justify_self = if justify_ac {
                     None
                 } else {
-                    parse_align(second)
+                    parse_justify(second)
                 };
                 if align_ac || justify_ac || style.anchor.is_some() {
                     mutate_anchor_style(style, |data| {
@@ -35425,6 +35442,15 @@ fn parse_align(value: &str) -> Option<AlignItems> {
         "stretch" => AlignItems::Stretch,
         _ => return None,
     })
+}
+
+// justify-items and justify-self, which also take the physical sides
+fn parse_justify(value: &str) -> Option<AlignItems> {
+    match last_keyword(value).as_str() {
+        "left" => Some(AlignItems::Left),
+        "right" => Some(AlignItems::Right),
+        _ => parse_align(value),
+    }
 }
 
 fn parse_flex_basis(value: &str) -> Option<Length> {

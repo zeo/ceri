@@ -4020,8 +4020,8 @@ fn align_from_self(
     }
     if let Some(value) = explicit {
         return match value {
-            AlignItems::FlexStart | AlignItems::Baseline => AreaAlign::Start,
-            AlignItems::FlexEnd => AreaAlign::End,
+            AlignItems::FlexStart | AlignItems::Baseline | AlignItems::Left => AreaAlign::Start,
+            AlignItems::FlexEnd | AlignItems::Right => AreaAlign::End,
             AlignItems::Center => AreaAlign::Center,
             AlignItems::Stretch => default,
         };
@@ -14839,8 +14839,10 @@ fn justify_offsets(justify: JustifyContent, free: f32, count: usize) -> (f32, f3
 fn align_offset(align: AlignItems, available: f32, item: f32) -> f32 {
     match align {
         AlignItems::Center => (available - item) / 2.0,
-        AlignItems::FlexEnd => available - item,
-        AlignItems::FlexStart | AlignItems::Stretch | AlignItems::Baseline => 0.0,
+        AlignItems::FlexEnd | AlignItems::Right => available - item,
+        AlignItems::FlexStart | AlignItems::Stretch | AlignItems::Baseline | AlignItems::Left => {
+            0.0
+        }
     }
 }
 
@@ -16588,6 +16590,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         };
         auto_margin_alignment(start_m, end_m)
             .unwrap_or(item.style.justify_self.unwrap_or(style.justify_items))
+            .along_row(style.rtl)
     };
     let align = |item: &GridItem<'_>| {
         auto_margin_alignment(item.style.margin.top, item.style.margin.bottom)
@@ -17424,7 +17427,10 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             child.margin.top + child.rect.height + child.margin.bottom,
         );
         let across = align_offset(
-            child_style.justify_self.unwrap_or(style.justify_items),
+            child_style
+                .justify_self
+                .unwrap_or(style.justify_items)
+                .along_row(style.rtl),
             room.width,
             width,
         );
@@ -22483,8 +22489,13 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         } else {
             (item.style.margin.top, item.style.margin.bottom)
         };
-        auto_margin_alignment(start_m, end_m)
-            .unwrap_or(item.style.justify_self.unwrap_or(style.justify_items))
+        auto_margin_alignment(start_m, end_m).unwrap_or(
+            match item.style.justify_self.unwrap_or(style.justify_items) {
+                // the inline axis runs down the page, where the physical sides mean its start
+                AlignItems::Left | AlignItems::Right => AlignItems::FlexStart,
+                justify => justify,
+            },
+        )
     };
     let align = |item: &GridItem<'_>| {
         let (start_m, end_m) = if is_rl {
@@ -42347,6 +42358,46 @@ mod tests {
             track("grip"),
             (Resize::Both, Some(60.0 - SCROLLBAR_THICKNESS), None)
         );
+    }
+
+    // the box of each named element on a page 600 wide
+    fn boxes_of<const N: usize>(markup: &str, ids: [&str; N]) -> [(f32, f32, f32, f32); N] {
+        let document = Document::parse_markup(markup).expect("document should parse");
+        let result = laid_out_page(markup);
+        ids.map(|id| {
+            let node = document.find_element_by_id(id).expect(id);
+            let rect = find_box_by_node(&result.root, node).expect(id).rect;
+            (rect.x, rect.y, rect.width, rect.height)
+        })
+    }
+
+    #[test]
+    fn a_grid_item_wider_than_its_column_hangs_over_the_side_it_does_not_justify_to() {
+        let left = |value: &str, dir: &str, width: &str| {
+            let [(x, ..)] = boxes_of(
+                &format!(
+                    "<style>body {{ margin: 0 }} section {{ display: grid; width: 500px; \
+                     grid-template-columns: 420px 80px; direction: {dir} }} \
+                     #a {{ grid-column: 2; width: {width}; height: 10px; justify-self: {value} }}</style>\
+                     <section><div id=a></div></section>"
+                ),
+                ["a"],
+            );
+            x
+        };
+        assert_eq!(left("right", "ltr", "300px"), 200.0);
+        assert_eq!(left("left", "ltr", "300px"), 420.0);
+        assert_eq!(left("right", "ltr", "30px"), 470.0);
+        // the physical sides stay where they are in a row that runs from the right
+        assert_eq!(left("right", "rtl", "30px"), 50.0);
+        assert_eq!(left("left", "rtl", "30px"), 0.0);
+        assert_eq!(left("end", "rtl", "30px"), 0.0);
+        let [(x, ..)] = boxes_of(
+            "<style>body { margin: 0 } section { display: grid; width: 500px; justify-items: right }</style>\
+             <section><div id=a style='width: 100px; height: 10px'></div></section>",
+            ["a"],
+        );
+        assert_eq!(x, 400.0);
     }
 
     fn find_box_by_node(layout: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {

@@ -5407,6 +5407,8 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             AlignItems::Center => "center".to_string(),
             AlignItems::FlexEnd => "flex-end".to_string(),
             AlignItems::Baseline => "baseline".to_string(),
+            AlignItems::Left => "left".to_string(),
+            AlignItems::Right => "right".to_string(),
         },
         "row-gap" => style
             .row_gap
