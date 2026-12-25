@@ -59,6 +59,11 @@ const STRICT_RESERVED: [&str; 8] = [
     "static",
 ];
 
+fn is_keyword(name: &str) -> bool {
+    // no keyword is one letter, and most names in minified scripts are
+    name.len() > 1 && RESERVED.contains(&name)
+}
+
 #[derive(Clone, Copy, Default)]
 struct Context {
     in_function: bool,
@@ -535,8 +540,7 @@ impl<'a> Parser<'a> {
     }
 
     fn is_reserved(&self, name: &str) -> bool {
-        RESERVED.contains(&name)
-            && !(name == "yield" && !self.context.in_generator && !self.context.strict)
+        is_keyword(name) && !(name == "yield" && !self.context.in_generator && !self.context.strict)
             || self.context.strict && STRICT_RESERVED.contains(&name)
             || name == "await"
                 && (self.context.in_async || self.context.module || self.context.in_static_block)
@@ -845,8 +849,7 @@ impl<'a> Parser<'a> {
         let binding = !next.newline_before
             && match &next.kind {
                 TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => {
-                    (!RESERVED.contains(&name.as_str())
-                        || matches!(name.as_str(), "yield" | "await"))
+                    (!is_keyword(name) || matches!(name.as_str(), "yield" | "await"))
                         && name != "let"
                         && !(for_head
                             && !asynchronous
@@ -866,8 +869,7 @@ impl<'a> Parser<'a> {
         Ok(match self.peek_at(1)?.kind.clone() {
             TokenKind::Punct("[" | "{") => true,
             TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => {
-                !(RESERVED.contains(&name.as_str()) && name != "yield" && name != "let")
-                    || name == "await"
+                !(is_keyword(&name) && name != "yield" && name != "let") || name == "await"
             }
             _ => false,
         })
@@ -2139,7 +2141,7 @@ impl<'a> Parser<'a> {
             self.expect_word("in")?;
             let object = self.parse_binary(Precedence::Relational, allow_in)?;
             Expr::PrivateIn {
-                name: name.into(),
+                name,
                 object: Box::new(object),
             }
         } else {
@@ -2469,7 +2471,7 @@ impl<'a> Parser<'a> {
             self.advance()?;
             return Ok(Expr::PrivateMember {
                 object: Box::new(object),
-                name: name.into(),
+                name,
                 optional,
             });
         }
@@ -3188,7 +3190,7 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     expr = Expr::PrivateMember {
                         object: Box::new(expr),
-                        name: name.into(),
+                        name,
                         optional: false,
                     };
                 }
