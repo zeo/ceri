@@ -14780,11 +14780,49 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
     let columns = (left..right)
         .map(|pixel_x| taps(pixel_x, origin.0, step.0, image.width, repeat.0))
         .collect::<Vec<_>>();
+    // the pixels of a row that nothing covers in part are blended a row at a time
+    let solid = (opacity >= 1.0)
+        .then(|| {
+            let whole = |tap: Tap| (tap.near, tap.far, tap.weight() as u16);
+            (columns.iter())
+                .map(|column| column.map(whole))
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    let mut across = [TexelRow::default(), TexelRow::default()];
     for pixel_y in top..bottom {
         let Some(row) = taps(pixel_y, origin.1, step.1, image.height, repeat.1) else {
             continue;
         };
+        let mut whole = left..left;
+        if let Some(columns) = &solid {
+            let center = pixel_y as f32 + 0.5;
+            let inside = shape.map_or(left..right, |shape| shape.whole_run(center, left..right));
+            whole = canvas.masks_whole_run(center, inside);
+            if !whole.is_empty() {
+                if across[1].at == Some(row.near) {
+                    across.swap(0, 1);
+                }
+                across[0].blend(image, row.near, columns);
+                across[1].blend(image, row.far, columns);
+                if across.iter().all(|row| row.opaque) {
+                    let start = pixel_y as usize * canvas.bytes_per_row();
+                    let bytes = start + whole.start as usize * 4..start + whole.end as usize * 4;
+                    let run = (whole.start - left) as usize..(whole.end - left) as usize;
+                    blend_texel_rows(
+                        &mut canvas.pixels[bytes],
+                        [&across[0].texels[run.clone()], &across[1].texels[run]],
+                        row.weight(),
+                    );
+                } else {
+                    whole = left..left;
+                }
+            }
+        }
         for (pixel_x, column) in (left..right).zip(&columns) {
+            if whole.contains(&pixel_x) {
+                continue;
+            }
             let Some(column) = *column else {
                 continue;
             };
@@ -14883,6 +14921,49 @@ impl Tap {
     // the far texel's weight in 256ths, the subtexel precision of GPU texture filtering
     fn weight(self) -> u32 {
         (self.fraction * 256.0 + 0.5) as u32
+    }
+}
+
+// one row of an image interpolated along x, each channel in 256ths; an enlarged picture draws
+// several rows from each of these
+#[derive(Default)]
+struct TexelRow {
+    at: Option<u32>,
+    opaque: bool,
+    texels: Vec<[u16; 4]>,
+}
+
+impl TexelRow {
+    // each column names its near and far texel and the far one's weight
+    fn blend(&mut self, image: &Image, row: u32, columns: &[(u32, u32, u16)]) {
+        if self.at == Some(row) {
+            return;
+        }
+        self.at = Some(row);
+        let start = row as usize * image.width as usize;
+        let source = &image.pixels[start..start + image.width as usize];
+        let mut alpha = u8::MAX;
+        self.texels.clear();
+        self.texels
+            .extend(columns.iter().map(|&(near, far, weight)| {
+                let (near, far) = (source[near as usize], source[far as usize]);
+                alpha &= near.alpha & far.alpha;
+                let near = [near.red, near.green, near.blue, near.alpha];
+                let far = [far.red, far.green, far.blue, far.alpha];
+                std::array::from_fn(|channel| {
+                    u16::from(near[channel]) * (256 - weight) + u16::from(far[channel]) * weight
+                })
+            }));
+        self.opaque = alpha == u8::MAX;
+    }
+}
+
+// the same sums as blend_taps makes of four opaque texels
+fn blend_texel_rows(pixels: &mut [u8], [near, far]: [&[[u16; 4]]; 2], down: u32) {
+    let rows = near.as_flattened().iter().zip(far.as_flattened());
+    for (channel, (&near, &far)) in pixels.iter_mut().zip(rows) {
+        let sum = u32::from(near) * (256 - down) + u32::from(far) * down;
+        *channel = ((sum + (1 << 15)) >> 16) as u8;
     }
 }
 
@@ -18204,6 +18285,65 @@ mod tests {
                 );
                 behind = areas;
                 old = new;
+            }
+        }
+    }
+
+    // the rows blended at once hold what blending each pixel by itself gives
+    #[test]
+    fn a_scaled_picture_blends_its_rows_as_it_would_each_pixel() {
+        let picture = |clear: Option<(u32, u32)>| {
+            let mut image = Image::new(37, 23);
+            for (index, pixel) in image.pixels.iter_mut().enumerate() {
+                let index = index as u32;
+                *pixel = Color::opaque((index * 7) as u8, (index * 31) as u8, (index * 101) as u8);
+            }
+            if let Some((x, y)) = clear {
+                image.pixels[(y * 37 + x) as usize].alpha = 90;
+            }
+            image
+        };
+        for (clear, rounded) in [(None, 0.0), (None, 9.0), (Some((12, 8)), 9.0)] {
+            for (width, height) in [(80.0, 61.0), (30.0, 15.0), (37.0, 23.0), (55.5, 23.0)] {
+                let image = picture(clear);
+                let placement = Rect {
+                    x: 3.25,
+                    y: 2.5,
+                    width,
+                    height,
+                };
+                let area = Shape::from_rect(placement, [(rounded, rounded); 4]);
+                let mut canvas = Canvas::new(90, 70, Color::WHITE);
+                let mut expected = canvas.clone();
+                paint_image(
+                    &mut canvas,
+                    ImageDraw {
+                        image: &image,
+                        placement,
+                        area,
+                        clip: None,
+                        opacity: 1.0,
+                        repeat: (false, false),
+                        video: Some(crate::dom::NodeId::from_raw(1)),
+                        nearest: false,
+                    },
+                );
+                let step = (37.0 / width, 23.0 / height);
+                let shape = expected.device_shape(area);
+                let plain = shape.is_square();
+                for y in 2..(2.5 + height).ceil() as u32 {
+                    let row = Tap::at((y as f32 + 0.5 - 2.5) * step.1 - 0.5, 23, false);
+                    for x in 3..(3.25 + width).ceil() as u32 {
+                        let column = Tap::at((x as f32 + 0.5 - 3.25) * step.0 - 0.5, 37, false);
+                        let color = blend_taps(&image, column, row);
+                        let shape = (!plain).then_some(&shape);
+                        put_image_pixel(&mut expected, (x, y), color, plain, 1.0, shape);
+                    }
+                }
+                assert!(
+                    canvas.rgba_pixels() == expected.rgba_pixels(),
+                    "{width} by {height}, corners {rounded}, clear {clear:?}"
+                );
             }
         }
     }
