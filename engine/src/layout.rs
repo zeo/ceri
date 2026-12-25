@@ -11841,6 +11841,10 @@ fn layout_element_with_clamp(
         font_style(style, font_size),
         used_line_height(style, font_size),
     );
+    // floats and boxes on a line share no free width, so their auto margins are zero. a flex or
+    // grid item, which is placed with no width for percentages, is neither, whatever it asks for
+    let shares_no_width =
+        percent_width.is_some() && (style.float != Float::None || style.display.is_inline_level());
     let percent_width = percent_width.unwrap_or(containing_width);
     let mut margin = resolve_margins(style.used_margin(), percent_width, font_size);
     let padding = resolve_edges(style.used_padding(), percent_width, font_size);
@@ -12100,7 +12104,7 @@ fn layout_element_with_clamp(
     };
     // auto margins share the width a block leaves over, which centers it
     let mut start_shift = 0.0;
-    if mode == LayoutMode::Flow {
+    if mode == LayoutMode::Flow && !shares_no_width {
         let free = containing_width - content_width - horizontal_inner - margin.left - margin.right;
         match (
             style.margin.left == Length::Auto,
@@ -12408,17 +12412,21 @@ fn layout_element_with_clamp(
             ..descendant_block
         }
     };
+    // a text field holds its text and no items, whatever its display
+    let control_value = text_control_value(node, style_state);
     if !node.replaced(style)
-        && (matches!(
-            style.display,
-            Display::Flex
-                | Display::InlineFlex
-                | Display::Table
-                | Display::InlineTable
-                | Display::Grid
-                | Display::InlineGrid
-                | Display::Ruby
-        ) || style.writing_mode.is_vertical()
+        && (control_value.is_none()
+            && matches!(
+                style.display,
+                Display::Flex
+                    | Display::InlineFlex
+                    | Display::Table
+                    | Display::InlineTable
+                    | Display::Grid
+                    | Display::InlineGrid
+                    | Display::Ruby
+            )
+            || style.writing_mode.is_vertical()
             || style.is_multicol())
     {
         let mut layout = layout_special_display_element(
@@ -12534,7 +12542,6 @@ fn layout_element_with_clamp(
             })
         })
     };
-    let control_value = text_control_value(node, style_state);
     let control_placeholder = control_value
         .as_deref()
         .filter(|value| value.is_empty())
@@ -27492,7 +27499,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         && style.display == Display::Table
         && style.float == Float::None
         && !parent_text.text_align.moves_blocks();
-    let margin_shift = if mode == LayoutMode::Flow && (free > 0.0 || from_right) {
+    let shares_width = style.float == Float::None && !style.display.is_inline_level();
+    let margin_shift = if mode == LayoutMode::Flow && shares_width && (free > 0.0 || from_right) {
         match (
             style.margin.left == Length::Auto,
             style.margin.right == Length::Auto,
@@ -38211,6 +38219,128 @@ mod tests {
             (run.text.as_str(), run.letter_spacing, run.color),
             ("search here", 4.0, Color::opaque(255, 0, 0))
         );
+    }
+
+    fn laid_out_page(markup: &str) -> LayoutDocument {
+        let document = Document::parse_markup(markup).expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 600.0,
+                height: 400.0,
+            },
+        )
+    }
+
+    // the left edges and tops of the boxes with a tag, in page order
+    fn places_of(root: &LayoutBox, tag: &str) -> Vec<(f32, f32)> {
+        let mut places = Vec::new();
+        if root.tag == tag {
+            places.push((root.rect.x, root.rect.y));
+        }
+        for child in &root.children {
+            places.extend(places_of(child, tag));
+        }
+        places
+    }
+
+    #[test]
+    fn auto_margins_of_floats_and_inline_boxes_take_no_room() {
+        for item in [
+            "float: left",
+            "display: inline-block",
+            "display: inline-flex",
+            "display: inline-grid",
+            "display: inline-table",
+            "display: table; float: left",
+        ] {
+            for margin in ["0 auto", "0 0 0 auto", "0 auto 0 0"] {
+                let result = laid_out_page(&format!(
+                    "<style>body {{ margin: 0; font-size: 0 }} b {{ {item}; width: 100px; height: 20px; margin: {margin} }}</style>\
+                     <main><b></b><b></b><b></b></main>"
+                ));
+                assert_eq!(
+                    places_of(&result.root, "b"),
+                    [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0)],
+                    "{item}, {margin}"
+                );
+            }
+        }
+        let result = laid_out_page(
+            "<style>body { margin: 0 } b { float: right; width: 100px; height: 20px; margin: 0 auto }</style><b></b>",
+        );
+        assert_eq!(places_of(&result.root, "b"), [(500.0, 0.0)]);
+    }
+
+    #[test]
+    fn auto_margins_still_center_blocks_and_flex_and_grid_items() {
+        for (parent, item) in [
+            ("block", "display: block"),
+            ("block", "display: table"),
+            ("flex", "display: block"),
+            ("flex", "float: left"),
+            ("flex", "display: inline-block"),
+            ("grid", "display: block"),
+            ("grid", "float: left"),
+            ("grid", "display: inline-block"),
+            ("flex", "display: inline-table"),
+            ("flex", "display: table; float: left"),
+            ("grid", "display: inline-table"),
+            (
+                "block",
+                "position: absolute; left: 0; right: 0; float: left",
+            ),
+        ] {
+            let result = laid_out_page(&format!(
+                "<style>body {{ margin: 0 }} main {{ display: {parent} }} b {{ {item}; width: 100px; height: 20px; margin: 0 auto }}</style>\
+                 <main><b></b></main>"
+            ));
+            assert_eq!(
+                places_of(&result.root, "b"),
+                [(250.0, 0.0)],
+                "{parent}, {item}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_field_shows_its_text_whatever_its_display() {
+        for display in [
+            "inline-block",
+            "block",
+            "flex",
+            "inline-flex",
+            "grid",
+            "inline-grid",
+            "table",
+            "inline-table",
+        ] {
+            for (field, shown) in [
+                ("<input placeholder=\"Search\">", "Search"),
+                ("<input placeholder=\"Search\" value=\"cats\">", "cats"),
+                ("<textarea placeholder=\"Search\"></textarea>", "Search"),
+                ("<textarea>cats</textarea>", "cats"),
+            ] {
+                let tag = &field[1..field.find([' ', '>']).expect("a tag")];
+                // the text, its color and where it is in the field
+                let shown_as = |display: &str| {
+                    let result = laid_out_page(&format!(
+                        "<style>input, textarea {{ display: {display}; width: 200px; height: 40px }}</style>{field}"
+                    ));
+                    let place = places_of(&result.root, tag)[0];
+                    collect_text_runs(&result.root)
+                        .into_iter()
+                        .map(|run| (run.text, run.color, run.x - place.0, run.y - place.1))
+                        .collect::<Vec<_>>()
+                };
+                let runs = shown_as(display);
+                assert_eq!(runs.len(), 1, "{display}, {field}");
+                assert_eq!(runs[0].0, shown, "{display}, {field}");
+                assert_eq!(runs, shown_as("block"), "{display}, {field}");
+            }
+        }
     }
 
     #[test]
