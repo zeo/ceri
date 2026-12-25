@@ -6427,9 +6427,13 @@ fn parse_dashed_ident(token: &str) -> Option<String> {
     is_valid_custom_property_name(trimmed).then(|| trimmed.to_string())
 }
 
+// the values of an animation longhand, one for each animation
+fn parse_per_animation<T>(value: &str, item: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
+    split_top_level(value).into_iter().map(item).collect()
+}
+
 fn parse_animation_timeline(value: &str) -> Option<AnimationTimeline> {
-    let first = first_top_level_item(value);
-    let trimmed = first.trim();
+    let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -6553,7 +6557,7 @@ pub(crate) struct AnimationRange {
 }
 
 fn parse_range_point(value: &str) -> Option<AnimationRangePoint> {
-    let words = split_words(first_top_level_item(value));
+    let words = split_words(value.trim());
     match words.as_slice() {
         [one] => {
             if let Some(name) = TimelineRangeName::parse(one) {
@@ -6580,7 +6584,7 @@ fn parse_range_point(value: &str) -> Option<AnimationRangePoint> {
 }
 
 fn parse_animation_range(value: &str) -> Option<AnimationRange> {
-    let words = split_words(first_top_level_item(value));
+    let words = split_words(value.trim());
     if words.is_empty() {
         return None;
     }
@@ -6696,8 +6700,12 @@ pub(crate) struct ScrollTimelineData {
     pub(crate) view_timeline_axis: TimelineAxis,
     pub(crate) view_timeline_inset: [ViewInset; 2],
     pub(crate) timeline_scope: Option<TimelineScope>,
-    pub(crate) animation_timeline: Option<AnimationTimeline>,
-    pub(crate) animation_range: Option<AnimationRange>,
+    // one entry for each animation, which the names cycle through
+    pub(crate) animation_timelines: Vec<AnimationTimeline>,
+    pub(crate) range_starts: Vec<AnimationRangePoint>,
+    pub(crate) range_ends: Vec<AnimationRangePoint>,
+    // how many animations the element names, where a timeline drives any of them
+    pub(crate) animation_count: usize,
 }
 
 impl ScrollTimelineData {
@@ -6708,9 +6716,31 @@ impl ScrollTimelineData {
             && self.view_timeline_axis == TimelineAxis::Block
             && self.view_timeline_inset == [ViewInset::Auto, ViewInset::Auto]
             && self.timeline_scope.is_none()
-            && self.animation_timeline.is_none()
-            && self.animation_range.is_none()
+            && self.animation_timelines.is_empty()
+            && self.range_starts.is_empty()
+            && self.range_ends.is_empty()
+            && self.animation_count == 0
     }
+
+    pub(crate) fn drives_animations(&self) -> bool {
+        self.animation_timelines
+            .iter()
+            .any(|timeline| *timeline != AnimationTimeline::Auto)
+    }
+
+    pub(crate) fn range_of(&self, slot: usize) -> AnimationRange {
+        AnimationRange {
+            start: cycled(&self.range_starts, slot)
+                .copied()
+                .unwrap_or_default(),
+            end: cycled(&self.range_ends, slot).copied().unwrap_or_default(),
+        }
+    }
+}
+
+// the value an animation takes from a list shorter than the list of names
+pub(crate) fn cycled<T>(list: &[T], slot: usize) -> Option<&T> {
+    list.get(slot % list.len().max(1))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -6725,9 +6755,10 @@ struct ScrollTimelineTable {
 thread_local! {
     static SCROLL_TIMELINES: RefCell<ScrollTimelineTable> =
         RefCell::new(ScrollTimelineTable::default());
-    // active scroll-driven animation progress per node during a layout pass; capacity reused
-    static SCROLL_TIMELINE_PROGRESS: RefCell<Vec<(NodeId, f32)>> = const { RefCell::new(Vec::new()) };
-    static HAS_SCROLL_TIMELINE_PROGRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // how far scrolling has taken the animations that styles are worked out with
+    static ACTIVE_SCROLL_PROGRESS: RefCell<Option<Rc<ScrollProgress>>> = const { RefCell::new(None) };
+    static ACTIVE_SCROLL_PROGRESS_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LAST_SCROLL_PROGRESS_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl ScrollTimelineStyle {
@@ -6768,50 +6799,89 @@ fn mutate_scroll_timeline(style: &mut Style, edit: impl FnOnce(&mut ScrollTimeli
     style.scroll_timeline = intern_scroll_timeline(data);
 }
 
-thread_local! {
-    // counts the times the progress above was set or cleared
-    static SCROLL_TIMELINE_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+// one animation a scroll or view timeline drives, by its place in the list of names
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScrollDriven {
+    pub(crate) node: NodeId,
+    pub(crate) generated: Option<PseudoElement>,
+    pub(crate) slot: usize,
+    pub(crate) progress: f32,
+}
+
+// where the scroll driven animations of a page stand
+#[derive(Debug)]
+pub(crate) struct ScrollProgress {
+    // never zero, which stands for no progress at all
+    id: u64,
+    // sorted by node
+    driven: Vec<ScrollDriven>,
+}
+
+impl ScrollProgress {
+    // the one before stays when nothing moved, so what was worked out with it does too
+    pub(crate) fn following(last: Option<Rc<Self>>, driven: &mut [ScrollDriven]) -> Rc<Self> {
+        driven.sort_by_key(|entry| entry.node);
+        if let Some(last) = last.filter(|last| last.driven == driven) {
+            return last;
+        }
+        let id = LAST_SCROLL_PROGRESS_ID.with(|last| {
+            last.set(last.get() + 1);
+            last.get()
+        });
+        Rc::new(Self {
+            id,
+            driven: driven.to_vec(),
+        })
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
 }
 
 pub(crate) struct ScrollTimelineGuard;
 
 impl ScrollTimelineGuard {
-    pub(crate) fn install(entries: &[(NodeId, f32)]) -> Self {
-        SCROLL_TIMELINE_PROGRESS.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            slot.clear();
-            slot.extend_from_slice(entries);
-            slot.sort_unstable_by_key(|&(id, _)| id);
-        });
-        HAS_SCROLL_TIMELINE_PROGRESS.with(|flag| flag.set(!entries.is_empty()));
-        SCROLL_TIMELINE_CHANGES.with(|changes| changes.set(changes.get() + 1));
+    pub(crate) fn install(progress: Rc<ScrollProgress>) -> Self {
+        ACTIVE_SCROLL_PROGRESS_ID.with(|id| id.set(progress.id));
+        ACTIVE_SCROLL_PROGRESS.with(|slot| *slot.borrow_mut() = Some(progress));
         Self
     }
 }
 
 impl Drop for ScrollTimelineGuard {
     fn drop(&mut self) {
-        HAS_SCROLL_TIMELINE_PROGRESS.with(|flag| flag.set(false));
-        SCROLL_TIMELINE_CHANGES.with(|changes| changes.set(changes.get() + 1));
-        SCROLL_TIMELINE_PROGRESS.with(|slot| slot.borrow_mut().clear());
+        ACTIVE_SCROLL_PROGRESS_ID.with(|id| id.set(0));
+        ACTIVE_SCROLL_PROGRESS.with(|slot| slot.borrow_mut().take());
     }
 }
 
 #[inline]
-pub(crate) fn has_active_scroll_timelines() -> bool {
-    HAS_SCROLL_TIMELINE_PROGRESS.with(std::cell::Cell::get)
+fn scroll_progress_id() -> u64 {
+    ACTIVE_SCROLL_PROGRESS_ID.with(std::cell::Cell::get)
 }
 
 #[inline]
-pub(crate) fn scroll_timeline_progress_for(node: NodeId) -> Option<f32> {
+fn has_active_scroll_timelines() -> bool {
+    scroll_progress_id() != 0
+}
+
+fn scroll_progress_of(
+    (node, generated): (NodeId, Option<PseudoElement>),
+    slot: usize,
+) -> Option<f32> {
     if !has_active_scroll_timelines() {
         return None;
     }
-    SCROLL_TIMELINE_PROGRESS.with(|slot| {
-        let slot = slot.borrow();
-        slot.binary_search_by_key(&node, |&(id, _)| id)
-            .ok()
-            .map(|idx| slot[idx].1)
+    ACTIVE_SCROLL_PROGRESS.with(|active| {
+        let active = active.borrow();
+        let driven = &active.as_ref()?.driven;
+        let first = driven.partition_point(|entry| entry.node < node);
+        driven[first..]
+            .iter()
+            .take_while(|entry| entry.node == node)
+            .find(|entry| entry.generated == generated && entry.slot == slot)
+            .map(|entry| entry.progress)
     })
 }
 
@@ -10958,6 +11028,8 @@ pub(crate) const MAX_TRANSITIONS: usize = 12;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Animation {
     pub(crate) name: String,
+    // its place in the list of names, which counts a none too
+    slot: usize,
     pub(crate) timing: EffectTiming,
     // how each keyframe without an easing of its own runs to the next
     pub(crate) easing: Timing,
@@ -11298,10 +11370,10 @@ impl Stylesheet {
     pub(crate) fn names_timeline(
         &self,
         document: &Document,
-        node: NodeId,
+        (node, generated): (NodeId, Option<PseudoElement>),
         state: &StyleState,
     ) -> bool {
-        self.cascaded_values(document, node, None, state)
+        self.cascaded_values(document, node, generated, state)
             .iter()
             .any(|(property, _)| property.contains("timeline"))
     }
@@ -11309,10 +11381,10 @@ impl Stylesheet {
     pub(crate) fn scroll_animation_paint_only(
         &self,
         document: &Document,
-        node: NodeId,
+        (node, generated): (NodeId, Option<PseudoElement>),
         state: &StyleState,
     ) -> bool {
-        let cascaded = self.cascaded_values(document, node, None, state);
+        let cascaded = self.cascaded_values(document, node, generated, state);
         if !cascaded.contains_key("animation") && !cascaded.contains_key("animation-name") {
             return true;
         }
@@ -11966,7 +12038,7 @@ impl Stylesheet {
         &self,
         animations: &[Animation],
         clocks: Option<&RunClocks>,
-        timeline: Option<f32>,
+        (subject, timelines): ((NodeId, Option<PseudoElement>), &[AnimationTimeline]),
         start: f64,
         now: u64,
         (mode, rtl): (WritingMode, bool),
@@ -11977,6 +12049,14 @@ impl Stylesheet {
             .filter_map(|(index, animation)| {
                 let named = |name: &String| *name == animation.name;
                 let frames = self.keyframes_named(&animation.name)?;
+                let by_clock = cycled(timelines, animation.slot)
+                    .is_none_or(|timeline| *timeline == AnimationTimeline::Auto);
+                // one whose timeline is not running has no effect
+                let progress = if by_clock {
+                    None
+                } else {
+                    Some(scroll_progress_of(subject, animation.slot)?)
+                };
                 let earlier = animations[..index]
                     .iter()
                     .filter(|other| named(&other.name))
@@ -12005,7 +12085,7 @@ impl Stylesheet {
                     composite: animation.composite,
                     clock,
                 };
-                if let Some(progress) = timeline {
+                if let Some(progress) = progress {
                     drive_by_timeline(&mut effect, f64::from(progress));
                 }
                 Some(effect)
@@ -12468,14 +12548,6 @@ impl Stylesheet {
         {
             let cascaded = self.cascaded_values(document, node, None, state);
             if cascaded.contains_key("animation") || cascaded.contains_key("animation-name") {
-                let non_auto_timeline = cascaded.get("animation-timeline").is_some_and(|tl| {
-                    let reset_by_shorthand = cascaded
-                        .get("animation")
-                        .is_some_and(|sh| (sh.0, sh.1) > (tl.0, tl.1));
-                    !reset_by_shorthand
-                        && parse_animation_timeline(&tl.2)
-                            .is_some_and(|parsed| !matches!(parsed, AnimationTimeline::Auto))
-                });
                 let identity = CascadeIdentity(
                     cascaded,
                     WritingMode::HorizontalTb,
@@ -12483,17 +12555,17 @@ impl Stylesheet {
                     false,
                     Display::Block,
                 );
-                let timeline = scroll_timeline_progress_for(node);
-                if timeline.is_some() || !non_auto_timeline {
-                    effects = self.css_effects(
-                        &identity.animations(Some(custom_props)),
-                        state.animation_clocks.get(&node),
-                        timeline,
-                        state.clock as f64,
-                        state.clock,
-                        (WritingMode::HorizontalTb, false),
-                    );
-                }
+                effects = self.css_effects(
+                    &identity.animations(Some(custom_props)),
+                    state.animation_clocks.get(&node),
+                    (
+                        (node, None),
+                        &identity.animation_timelines(Some(custom_props)),
+                    ),
+                    state.clock as f64,
+                    state.clock,
+                    (WritingMode::HorizontalTb, false),
+                );
             }
         }
         let script = state.script_animations.get(&node);
@@ -12574,7 +12646,7 @@ impl Stylesheet {
         let kept = STYLE_MEMO.with(|memo| memo.borrow().is_some());
         let under = (
             STYLE_PASS.with(std::cell::Cell::get),
-            SCROLL_TIMELINE_CHANGES.with(std::cell::Cell::get),
+            scroll_progress_id(),
             self.identity,
             std::ptr::from_ref(state) as usize,
         );
@@ -13838,8 +13910,9 @@ impl Stylesheet {
             {
                 if property == "animation" && style.scroll_timeline.is_some() {
                     mutate_scroll_timeline(&mut style, |data| {
-                        data.animation_timeline = None;
-                        data.animation_range = None;
+                        data.animation_timelines.clear();
+                        data.range_starts.clear();
+                        data.range_ends.clear();
                     });
                 }
                 continue;
@@ -13890,30 +13963,35 @@ impl Stylesheet {
             }
         }
         // animated values win over the normal cascade, as the animation origin requires
+        let animation_builder = animation_builder.filter(|_| !state.reduced_motion);
+        let named = animation_builder
+            .as_ref()
+            .map_or(0, |builder| builder.names.len());
         let animations = animation_builder
-            .filter(|_| !state.reduced_motion)
             .map(AnimationBuilder::finish)
             .unwrap_or_default();
         let mut css_effects = Vec::new();
         if !animations.is_empty() {
             *shareable = false;
-            let scrolled = style
-                .scroll_timeline
-                .as_ref()
-                .and_then(|h| h.data().animation_timeline.clone())
-                .is_some_and(|timeline| !matches!(timeline, AnimationTimeline::Auto));
-            let timeline = own.and_then(scroll_timeline_progress_for);
-            if timeline.is_some() || !scrolled {
-                css_effects = self.css_effects(
-                    &animations,
-                    own.and_then(|node| state.animation_clocks.get(&node)),
-                    timeline.filter(|_| scrolled),
-                    // a generated box has no start of its own, so it runs on the page's
-                    own.map_or(0.0, |_| state.clock as f64),
-                    state.clock,
-                    (style.writing_mode, style.rtl),
-                );
+            let scrolled = style.scroll_timeline.map(ScrollTimelineStyle::data);
+            let scrolled = scrolled.filter(|data| data.drives_animations());
+            if scrolled.is_some() {
+                mutate_scroll_timeline(&mut style, |data| data.animation_count = named);
             }
+            css_effects = self.css_effects(
+                &animations,
+                own.and_then(|node| state.animation_clocks.get(&node)),
+                (
+                    (node, pseudo),
+                    scrolled
+                        .as_ref()
+                        .map_or(&[][..], |data| &data.animation_timelines),
+                ),
+                // a generated box has no start of its own, so it runs on the page's
+                own.map_or(0.0, |_| state.clock as f64),
+                state.clock,
+                (style.writing_mode, style.rtl),
+            );
         }
         // script animations come above css ones, the latest made on top
         let effects: Vec<&Effect> = css_effects.iter().chain(script_effects).collect();
@@ -21718,6 +21796,7 @@ fn parse_animation(value: &str) -> Option<(Option<String>, Animation)> {
     let mut times = Vec::new();
     let mut entry = Animation {
         name: String::new(),
+        slot: 0,
         timing: EffectTiming::default(),
         easing: Timing::EASE,
         composite: Composite::Replace,
@@ -26605,28 +26684,24 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
                 .scroll_timeline
                 .and_then(|h| h.data().timeline_scope.clone());
         }),
-        "animation-timeline" => mutate_scroll_timeline(style, |data| {
-            data.animation_timeline = from
+        "animation-timeline"
+        | "animation-range"
+        | "animation-range-start"
+        | "animation-range-end" => {
+            let src = from
                 .scroll_timeline
-                .and_then(|h| h.data().animation_timeline.clone());
-        }),
-        "animation-range" | "animation-range-start" | "animation-range-end" => {
-            mutate_scroll_timeline(style, |data| {
-                let src = from.scroll_timeline.and_then(|h| h.data().animation_range);
-                match property {
-                    "animation-range" => data.animation_range = src,
-                    "animation-range-start" => {
-                        let mut range = data.animation_range.unwrap_or_default();
-                        range.start = src.map_or_default(|r| r.start);
-                        data.animation_range =
-                            (range != AnimationRange::default()).then_some(range);
-                    }
-                    _ => {
-                        let mut range = data.animation_range.unwrap_or_default();
-                        range.end = src.map_or_default(|r| r.end);
-                        data.animation_range =
-                            (range != AnimationRange::default()).then_some(range);
-                    }
+                .map(ScrollTimelineStyle::data)
+                .unwrap_or_default();
+            mutate_scroll_timeline(style, |data| match property {
+                "animation-timeline" => {
+                    data.animation_timelines
+                        .clone_from(&src.animation_timelines);
+                }
+                "animation-range-start" => data.range_starts.clone_from(&src.range_starts),
+                "animation-range-end" => data.range_ends.clone_from(&src.range_ends),
+                _ => {
+                    data.range_starts.clone_from(&src.range_starts);
+                    data.range_ends.clone_from(&src.range_ends);
                 }
             });
         }
@@ -28081,9 +28156,11 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         }
         "view-timeline-inset" => ViewInset::parse_pair(first_top_level_item(value)).is_some(),
         "timeline-scope" => parse_timeline_scope(value).is_some(),
-        "animation-timeline" => parse_animation_timeline(value).is_some(),
-        "animation-range" => parse_animation_range(value).is_some(),
-        "animation-range-start" | "animation-range-end" => parse_range_point(value).is_some(),
+        "animation-timeline" => parse_per_animation(value, parse_animation_timeline).is_some(),
+        "animation-range" => parse_per_animation(value, parse_animation_range).is_some(),
+        "animation-range-start" | "animation-range-end" => {
+            parse_per_animation(value, parse_range_point).is_some()
+        }
         "color-interpolation-filters" => {
             matches!(lower.as_str(), "auto" | "srgb" | "linearrgb")
         }
@@ -29003,31 +29080,26 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "animation-timeline" => {
-            if let Some(tl) = parse_animation_timeline(value) {
-                mutate_scroll_timeline(style, |data| data.animation_timeline = Some(tl));
+            if let Some(timelines) = parse_per_animation(value, parse_animation_timeline) {
+                mutate_scroll_timeline(style, |data| data.animation_timelines = timelines);
             }
         }
         "animation-range" => {
-            if let Some(range) = parse_animation_range(value) {
-                mutate_scroll_timeline(style, |data| data.animation_range = Some(range));
+            if let Some(ranges) = parse_per_animation(value, parse_animation_range) {
+                mutate_scroll_timeline(style, |data| {
+                    data.range_starts = ranges.iter().map(|range| range.start).collect();
+                    data.range_ends = ranges.iter().map(|range| range.end).collect();
+                });
             }
         }
         "animation-range-start" => {
-            if let Some(point) = parse_range_point(value) {
-                mutate_scroll_timeline(style, |data| {
-                    let mut range = data.animation_range.unwrap_or_default();
-                    range.start = point;
-                    data.animation_range = Some(range);
-                });
+            if let Some(points) = parse_per_animation(value, parse_range_point) {
+                mutate_scroll_timeline(style, |data| data.range_starts = points);
             }
         }
         "animation-range-end" => {
-            if let Some(point) = parse_range_point(value) {
-                mutate_scroll_timeline(style, |data| {
-                    let mut range = data.animation_range.unwrap_or_default();
-                    range.end = point;
-                    data.animation_range = Some(range);
-                });
+            if let Some(points) = parse_per_animation(value, parse_range_point) {
+                mutate_scroll_timeline(style, |data| data.range_ends = points);
             }
         }
         "inset" => {
@@ -33636,6 +33708,22 @@ impl CascadeIdentity {
         }
         builder.finish()
     }
+
+    // what drives each of the animations; the shorthand resets it to the clock
+    fn animation_timelines(
+        &self,
+        custom_properties: Option<&BTreeMap<String, String>>,
+    ) -> Vec<AnimationTimeline> {
+        let cutoff = self.all_cutoff();
+        let entry = |property| self.raw_entry(property, cutoff, custom_properties);
+        let Some((rank, order, value)) = entry("animation-timeline") else {
+            return Vec::new();
+        };
+        if entry("animation").is_some_and(|reset| (reset.0, reset.1) > (rank, order)) {
+            return Vec::new();
+        }
+        parse_per_animation(&value, parse_animation_timeline).unwrap_or_default()
+    }
 }
 
 // the animation longhands of an element, each a list the names cycle through
@@ -33751,6 +33839,7 @@ impl AnimationBuilder {
                 let (fill_backwards, fill_forwards) = cycled(&self.fills, index, (false, false));
                 Some(Animation {
                     name: name.clone()?,
+                    slot: index,
                     timing: EffectTiming {
                         delay: cycled(&self.delays, index, 0.0),
                         duration: cycled(&self.durations, index, 0.0),

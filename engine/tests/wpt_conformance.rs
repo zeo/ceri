@@ -8767,6 +8767,59 @@ mod scroll_driven_animations {
         );
     }
 
+    // each animation of a list follows its own timeline over its own range, also on a generated
+    // box, and script reads the values painted
+    #[test]
+    fn each_animation_of_a_list_has_its_own_range() {
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+            @keyframes shown { from, to { opacity: 1; } }
+            @keyframes out { from { opacity: 1; } to { opacity: 0; } }
+            * { margin: 0; padding: 0; }
+            @property --at { syntax: "<length>"; inherits: false; initial-value: 0px; }
+            @keyframes move { from { --at: 0px; } to { --at: 60px; } }
+            :root { scroll-timeline-name: --page; }
+            #out { animation: move linear both; animation-timeline: scroll(root); }
+            body { height: 1300px; background: #ffffff; }
+            div { position: fixed; left: 0; width: 40px; height: 20px; }
+            #head { top: 0; }
+            #head::after {
+                content: ""; position: absolute; inset: 0; background: #0000ff; opacity: 0;
+                animation-name: fade, shown;
+                animation-duration: auto;
+                animation-timing-function: linear;
+                animation-timeline: --page;
+                animation-range: 0 100px, 100px calc(100% + 1px);
+            }
+            #edge {
+                top: 40px; background: #00ff00; opacity: 0;
+                animation-name: none, fade, out;
+                animation-fill-mode: none, none, both;
+                animation-timing-function: linear;
+                animation-timeline: scroll();
+                animation-range: 0 1px, 0 500px, calc(100% - 500px) 100%;
+            }
+        </style></head><body>
+            <div id="head"></div><div id="edge"></div><p id="out"></p>
+            <script>
+                const read = (id, part) => getComputedStyle(document.getElementById(id), part).opacity;
+                const seen = [0, 50, 500, 750, 1000].map(y => {
+                    window.scrollTo(0, y);
+                    return read("head", "::after") + "," + read("edge");
+                });
+                window.scrollTo(0, 500);
+                const out = document.getElementById("out");
+                seen.push(getComputedStyle(out).getPropertyValue("--at"));
+                out.textContent = seen.join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "0,1|0.5,1|1,1|1,0.5|1,0|30px");
+        assert_eq!(pixel_at(&canvas, 10, 10)[..3], [0, 0, 255]);
+    }
+
     #[test]
     fn scroll_timeline_with_at_property_and_css_supports() {
         let html = r#"<!doctype html><html><head><style>

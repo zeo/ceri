@@ -3142,12 +3142,27 @@ impl ScriptRuntime {
     ) -> Option<R> {
         let inputs = self.layout_inputs.clone()?;
         self.refresh_stylesheet();
-        if inputs.borrow().stylesheet.reads_container_sizes()
-            && scope.is_none_or(|node| self.in_size_container(node))
+        if (inputs.borrow().stylesheet.reads_container_sizes()
+            && scope.is_none_or(|node| self.in_size_container(node)))
+            || self.scroll_timelines_moved()
         {
             drop(self.measure());
         }
         self.with_styles_as_laid_out(work)
+    }
+
+    // whether something scrolled since the layout that says where scroll driven animations stand
+    fn scroll_timelines_moved(&self) -> bool {
+        let Some(inputs) = &self.layout_inputs else {
+            return false;
+        };
+        let inputs = inputs.borrow();
+        let timelines = inputs.stylesheet.has_scroll_timelines()
+            || self.document.borrow().has_inline_scroll_timeline();
+        timelines
+            && self.measured.borrow().as_ref().is_none_or(|measured| {
+                measured.state.scroll_offsets != self.layout_state(&inputs).scroll_offsets
+            })
     }
 
     fn in_size_container(&mut self, node: NodeId) -> bool {
@@ -3230,16 +3245,22 @@ impl ScriptRuntime {
         let mut state = self.layout_state(&inputs_cell.borrow());
         let sheet = crate::navigation::SheetIdentity::of(&inputs_cell.borrow().stylesheet);
         let version = computed_style_version(sheet.sheet(), &self.document.borrow());
+        let progress = crate::layout::last_scroll_progress(&self.document.borrow());
+        let progress_id = progress.as_ref().map(|progress| progress.id());
         let _environment = self.use_viewport_environment(INITIAL_ROOT);
         let kept = self.computed_styles.take().filter(|kept| {
             // custom properties follow from the rest of what is compared
             state.custom_properties = kept.state.custom_properties.clone();
             state.root = kept.state.root;
-            kept.version == version && kept.sheet == sheet && *kept.state == state
+            kept.version == version
+                && kept.sheet == sheet
+                && kept.scrolled == progress_id
+                && *kept.state == state
         });
         if kept.is_none() && self.settle_motion_for_read() {
             state = self.layout_state(&inputs_cell.borrow());
         }
+        let _scrolled = progress.map(crate::css::ScrollTimelineGuard::install);
         let inputs = inputs_cell.borrow();
         let document = self.document.borrow();
         let mut kept = kept.unwrap_or_else(|| {
@@ -3249,6 +3270,7 @@ impl ScriptRuntime {
             KeptComputed {
                 version,
                 sheet,
+                scrolled: progress_id,
                 state: Box::new(state),
                 styles: crate::css::KeptStyles::default(),
                 pseudo_values: HashMap::default(),
@@ -3687,7 +3709,7 @@ impl ScriptRuntime {
         }
         let inputs = self.layout_inputs.clone()?;
         self.refresh_stylesheet();
-        if inputs.borrow().stylesheet.has_container_queries() {
+        if inputs.borrow().stylesheet.has_container_queries() || self.scroll_timelines_moved() {
             drop(self.measure());
         }
         let inputs = inputs.borrow();
@@ -3695,6 +3717,8 @@ impl ScriptRuntime {
         let document = self.document.borrow();
         document.element(node)?;
         let _environment = self.use_viewport_environment(self.kept_root());
+        let _scrolled = crate::layout::last_scroll_progress(&document)
+            .map(crate::css::ScrollTimelineGuard::install);
         inputs
             .stylesheet
             .custom_property_value(&document, node, name, &state)
@@ -5517,6 +5541,8 @@ struct ComputedStamp {
 pub(super) struct KeptComputed {
     version: (u64, u64, u64, u64),
     sheet: crate::navigation::SheetIdentity,
+    // the scroll driven animations the styles were worked out with
+    scrolled: Option<u64>,
     state: Box<StyleState>,
     styles: crate::css::KeptStyles,
     // pseudo-element declarations read in full, by the document version they were read at

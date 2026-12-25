@@ -4634,6 +4634,7 @@ struct NamedViewRecord {
 
 struct ScrollAnimTarget {
     node: NodeId,
+    generated: Option<PseudoElement>,
     path_start: usize,
     path_len: usize,
     nearest_scroller: usize,
@@ -4650,10 +4651,11 @@ struct ScrollTimelineScratch {
     named_view: Vec<NamedViewRecord>,
     scopes: Vec<(NodeId, Rc<crate::css::ScrollTimelineData>)>,
     targets: Vec<ScrollAnimTarget>,
-    progress: Vec<(NodeId, f32)>,
+    progress: Vec<crate::css::ScrollDriven>,
     path: Vec<usize>,
     path_arena: Vec<usize>,
-    paint_targets: Vec<(NodeId, usize, usize, Rc<Style>, ParentStyle)>,
+    // the target each one is, with its style before scrolling moves it
+    paint_targets: Vec<(usize, Rc<Style>, ParentStyle)>,
 }
 
 impl ScrollTimelineScratch {
@@ -4671,8 +4673,16 @@ impl ScrollTimelineScratch {
 }
 
 thread_local! {
+    static SCROLL_PROGRESS: std::cell::RefCell<HashMap<u64, Rc<crate::css::ScrollProgress>>> =
+        std::cell::RefCell::new(HashMap::default());
     static SCROLL_TIMELINE_SCRATCH: std::cell::RefCell<ScrollTimelineScratch> =
         std::cell::RefCell::new(ScrollTimelineScratch::default());
+}
+
+// where the page's scroll driven animations stood in its last layout, which its styles are
+// read with until the next
+pub(crate) fn last_scroll_progress(document: &Document) -> Option<Rc<crate::css::ScrollProgress>> {
+    SCROLL_PROGRESS.with(|kept| kept.borrow().get(&document.identity()).cloned())
 }
 
 fn is_scroll_container_box(layout: &LayoutBox) -> bool {
@@ -4704,9 +4714,10 @@ fn collect_scroll_timelines(
 
     // working a style out costs a walk up the tree, so only the boxes that need one do it
     let scrolls = is_scroll_container_box(layout);
+    let generated = pseudo_from_tag(&layout.tag);
     let style_opt = if !layout.is_document()
-        && !layout.tag.starts_with("::")
-        && stylesheet.names_timeline(document, layout.node, style_state)
+        && (generated.is_some() || !layout.tag.starts_with("::"))
+        && stylesheet.names_timeline(document, (layout.node, generated), style_state)
     {
         style_of_box(
             document,
@@ -4714,7 +4725,7 @@ fn collect_scroll_timelines(
             style_state,
             root_font,
             layout.node,
-            None,
+            generated,
         )
         .map(|(s, _)| s)
     } else {
@@ -4743,7 +4754,8 @@ fn collect_scroll_timelines(
         && let Some(handle) = style.scroll_timeline
     {
         let data = handle.data();
-        if data.scroll_timeline_name.is_some()
+        if generated.is_none()
+            && data.scroll_timeline_name.is_some()
             && let Some(sc_idx) = effective_self_scroller
         {
             scratch.named_scroll.push(NamedScrollRecord {
@@ -4752,7 +4764,7 @@ fn collect_scroll_timelines(
                 scroller_idx: sc_idx,
             });
         }
-        if data.view_timeline_name.is_some() {
+        if generated.is_none() && data.view_timeline_name.is_some() {
             scratch.named_view.push(NamedViewRecord {
                 data: Rc::clone(&data),
                 node: layout.node,
@@ -4761,19 +4773,16 @@ fn collect_scroll_timelines(
                 font_size: layout.font_size,
             });
         }
-        if data.timeline_scope.is_some() {
+        if generated.is_none() && data.timeline_scope.is_some() {
             scratch.scopes.push((layout.node, Rc::clone(&data)));
         }
-        if data
-            .animation_timeline
-            .as_ref()
-            .is_some_and(|tl| !matches!(tl, crate::css::AnimationTimeline::Auto))
-        {
+        if data.drives_animations() {
             let path_start = scratch.path_arena.len();
             scratch.path_arena.extend_from_slice(&scratch.path);
             let path_len = scratch.path.len();
             scratch.targets.push(ScrollAnimTarget {
                 node: layout.node,
+                generated,
                 path_start,
                 path_len,
                 nearest_scroller,
@@ -5120,6 +5129,7 @@ fn resolve_scroll_driven_animations(
     let mut needs_full_relayout = false;
     let mut stale = crate::hashing::HashSet::default();
     let mut _guard: Option<crate::css::ScrollTimelineGuard> = None;
+    let mut stands_still = true;
 
     SCROLL_TIMELINE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
@@ -5151,11 +5161,14 @@ fn resolve_scroll_driven_animations(
             }
             scroller
         };
-        for idx in 0..scratch.targets.len() {
+        let slots = scratch.targets.iter().enumerate();
+        let slots = slots
+            .flat_map(|(idx, target)| (0..target.data.animation_count).map(move |slot| (idx, slot)))
+            .collect::<Vec<_>>();
+        for (idx, slot) in slots {
             let target = &scratch.targets[idx];
-            let target_node = target.node;
-            let range = target.data.animation_range.unwrap_or_default();
-            let progress = match target.data.animation_timeline.as_ref() {
+            let range = target.data.range_of(slot);
+            let progress = match crate::css::cycled(&target.data.animation_timelines, slot) {
                 None
                 | Some(crate::css::AnimationTimeline::None)
                 | Some(crate::css::AnimationTimeline::Auto) => f32::NAN,
@@ -5189,7 +5202,7 @@ fn resolve_scroll_driven_animations(
                     }
                 }
                 Some(crate::css::AnimationTimeline::Named(name)) => {
-                    match find_named_timeline(document, target_node, name, &scratch) {
+                    match find_named_timeline(document, target.node, name, &scratch) {
                         Some(NamedTimelineMatch::Scroll(sc_idx, axis)) => scratch
                             .scrollers
                             .get(sc_idx)
@@ -5220,7 +5233,13 @@ fn resolve_scroll_driven_animations(
             if progress.is_nan() {
                 continue;
             }
-            scratch.progress.push((target_node, progress));
+            let (node, generated) = (target.node, target.generated);
+            scratch.progress.push(crate::css::ScrollDriven {
+                node,
+                generated,
+                slot,
+                progress,
+            });
         }
         if scratch.progress.is_empty() {
             return;
@@ -5228,31 +5247,43 @@ fn resolve_scroll_driven_animations(
         let ScrollTimelineScratch {
             targets, progress, ..
         } = &mut *scratch;
-        targets.retain(|target| progress.iter().any(|&(node, _)| node == target.node));
+        targets.retain(|target| {
+            progress
+                .iter()
+                .any(|driven| (driven.node, driven.generated) == (target.node, target.generated))
+        });
         let mut all_paint_only = true;
         for target in &scratch.targets {
-            if !stylesheet.scroll_animation_paint_only(document, target.node, style_state) {
+            if !stylesheet.scroll_animation_paint_only(
+                document,
+                (target.node, target.generated),
+                style_state,
+            ) {
                 all_paint_only = false;
                 break;
             }
         }
-        _guard = Some(crate::css::ScrollTimelineGuard::install(&scratch.progress));
+        let progress = SCROLL_PROGRESS.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let last = kept.remove(&document.identity());
+            let next = crate::css::ScrollProgress::following(last, &mut scratch.progress);
+            kept.insert(document.identity(), Rc::clone(&next));
+            next
+        });
+        stands_still = false;
+        _guard = Some(crate::css::ScrollTimelineGuard::install(progress));
         if all_paint_only {
             for idx in 0..scratch.targets.len() {
-                let (node, path_start, path_len) = {
-                    let target = &scratch.targets[idx];
-                    (target.node, target.path_start, target.path_len)
-                };
-                if let Some((base_style, parent_style)) =
-                    style_of_box(document, stylesheet, style_state, root_font, node, None)
-                {
-                    scratch.paint_targets.push((
-                        node,
-                        path_start,
-                        path_len,
-                        base_style,
-                        parent_style,
-                    ));
+                let target = &scratch.targets[idx];
+                if let Some((base_style, parent_style)) = style_of_box(
+                    document,
+                    stylesheet,
+                    style_state,
+                    root_font,
+                    target.node,
+                    target.generated,
+                ) {
+                    scratch.paint_targets.push((idx, base_style, parent_style));
                 } else {
                     all_paint_only = false;
                     break;
@@ -5262,13 +5293,16 @@ fn resolve_scroll_driven_animations(
         if all_paint_only && !scratch.paint_targets.is_empty() {
             let _fresh_styles = crate::css::memoize_styles();
             let path_arena = &scratch.path_arena;
-            for &(node, path_start, path_len, ref base_style, ref parent_style) in
-                &scratch.paint_targets
-            {
-                let next_style = stylesheet.style_for_rc(
-                    Subject::new(document, node).style_context(parent_style, style_state),
-                );
-                let path = &path_arena[path_start..path_start + path_len];
+            for (idx, base_style, parent_style) in &scratch.paint_targets {
+                let target = &scratch.targets[*idx];
+                let subject = Subject {
+                    document,
+                    node: target.node,
+                    generated: target.generated.map(|pseudo| (pseudo, "")),
+                };
+                let next_style =
+                    stylesheet.style_for_rc(subject.style_context(parent_style, style_state));
+                let path = &path_arena[target.path_start..target.path_start + target.path_len];
                 if next_style.has_motion_path() {
                     let mut cur = &mut *root;
                     cur.has_motion_path = true;
@@ -5298,6 +5332,9 @@ fn resolve_scroll_driven_animations(
         }
     });
 
+    if stands_still {
+        SCROLL_PROGRESS.with(|kept| kept.borrow_mut().remove(&document.identity()));
+    }
     if !needs_full_relayout {
         if root.has_motion_path && _guard.is_some() {
             resolve_document_motion_paths(
@@ -11405,6 +11442,7 @@ pub(crate) fn forget_kept_answers() {
         bars.clear();
         bars.shrink_to_fit();
     });
+    SCROLL_PROGRESS.with(|kept| kept.borrow_mut().clear());
     SVG_SCENE_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache.epoch = (0, 0, 0, 0, 0);
