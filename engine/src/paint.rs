@@ -30,6 +30,8 @@ pub struct Canvas {
     pixels: Vec<u8>,
     // the layout point drawn at the surface's top-left corner, nonzero for transform layers
     shift: (f32, f32),
+    // the width and height the page's own scrollbars take from the viewport, in layout pixels
+    page_scrollbars: (f32, f32),
     // device pixels vector content moves by after it snaps, the fraction of a translate that
     // paints without a layer
     nudge: (f32, f32),
@@ -210,6 +212,7 @@ impl Canvas {
             opaque,
             pixels,
             shift: (0.0, 0.0),
+            page_scrollbars: (0.0, 0.0),
             nudge: (0.0, 0.0),
             masks: Vec::new(),
             revision: Revision {
@@ -2514,6 +2517,7 @@ impl Canvas {
             opaque: false,
             pixels,
             shift: (bounds.x, bounds.y),
+            page_scrollbars: (0.0, 0.0),
             nudge: (0.0, 0.0),
             masks: Vec::new(),
             revision: Revision::default(),
@@ -3521,6 +3525,7 @@ impl Canvas {
                 self.shift.0 + bounds.left as f32 / self.scale,
                 self.shift.1 + bounds.top as f32 / self.scale,
             ),
+            page_scrollbars: self.page_scrollbars,
             nudge: self.nudge,
             masks: Vec::new(),
             revision: Revision::default(),
@@ -3549,6 +3554,7 @@ impl Canvas {
                 self.shift.0 + left / self.scale,
                 self.shift.1 + top / self.scale,
             ),
+            page_scrollbars: self.page_scrollbars,
             nudge: self.nudge,
             masks: Vec::new(),
             revision: Revision::default(),
@@ -10320,6 +10326,7 @@ fn paint_document_inner(
     let _profile = crate::profile::scope("paint: document");
     let _extents = memoize_extents();
     let _environment = crate::css::use_layout_environment(document.environment);
+    canvas.page_scrollbars = page_scrollbars(document);
     if can_use_occlusion(canvas, document) {
         let query_clip = clip.unwrap_or(Rect {
             x: 0.0,
@@ -10371,6 +10378,7 @@ fn paint_document_multi(
     let _profile = crate::profile::scope("paint: document");
     let _extents = memoize_extents();
     let _environment = crate::css::use_layout_environment(document.environment);
+    canvas.page_scrollbars = page_scrollbars(document);
     if can_use_occlusion(canvas, document) {
         let mut normal_clips = ClipList::default();
         let mut occluded: Vec<(ClipList, Occluder)> = Vec::new();
@@ -13015,9 +13023,17 @@ fn paint_layers_multi(
     }
 }
 
-// a fixed layer is placed in the viewport, which a layer canvas for a transform does not see, so
-// there it stays with its box as chromium has it; a local one on a scroller is placed over the
-// whole scrolled content of its padding box
+fn page_scrollbars(document: &LayoutDocument) -> (f32, f32) {
+    let port = crate::layout::scrollbar_metrics(&document.root).scrollport;
+    (
+        (document.viewport.width - port.width).max(0.0),
+        (document.viewport.height - port.height).max(0.0),
+    )
+}
+
+// a fixed layer is placed in the viewport beside its scrollbars, which a layer canvas for a
+// transform does not see, so there it stays with its box as chromium has it; a local one on a
+// scroller is placed over the whole scrolled content of its padding box
 fn attached_origin(
     canvas: &Canvas,
     layout_box: &LayoutBox,
@@ -13027,8 +13043,8 @@ fn attached_origin(
         crate::css::Attachment::Fixed if canvas.shift == (0.0, 0.0) => Some(Shape::square(Rect {
             x: 0.0,
             y: 0.0,
-            width: canvas.width as f32 / canvas.scale,
-            height: canvas.height as f32 / canvas.scale,
+            width: canvas.width as f32 / canvas.scale - canvas.page_scrollbars.0,
+            height: canvas.height as f32 / canvas.scale - canvas.page_scrollbars.1,
         })),
         crate::css::Attachment::Local if layout_box.scroll_content.width > 0.0 => {
             let padding = shape_rect(
@@ -15614,6 +15630,7 @@ fn paint_text_shadow(
         opaque: false,
         pixels: take_layer_buffer(width as usize * height as usize * 4),
         shift: layer_shift,
+        page_scrollbars: canvas.page_scrollbars,
         nudge: canvas.nudge,
         masks: Vec::new(),
         revision: Revision::default(),

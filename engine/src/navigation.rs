@@ -24015,6 +24015,25 @@ rustup</i></span></p>
         );
     }
 
+    #[test]
+    fn a_fixed_background_is_placed_beside_the_page_scrollbar() {
+        let mut browser = Browser::new(bundle(
+            "<style>body{margin:0;height:900px;background:linear-gradient(90deg,#f00 50%,#00f 50%) fixed}</style>",
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let canvas = browser
+            .paint(Size {
+                width: 120.0,
+                height: 100.0,
+            })
+            .expect("the page should paint");
+        // the scrollbar takes 15 of the 120px, so the middle is at 52.5px
+        assert_eq!(pixel_at(&canvas, 48, 50), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&canvas, 57, 50), [0, 0, 255, 255]);
+    }
+
     fn scrolling_page(body: &str) -> Browser {
         let mut browser = Browser::new(bundle(&format!(
             "<style>body {{ margin: 8px; font: 16px/20px Arial }} .s {{ width: 120px; height: 60px; border: 2px solid; overflow: hidden }}</style>{body}<script>const $ = (id) => document.getElementById(id), sizes = (...ids) => ids.map((id) => $(id).scrollWidth + 'x' + $(id).scrollHeight).join();</script>"
