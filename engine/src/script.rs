@@ -10673,25 +10673,105 @@ impl ScriptRuntime {
         }))))
     }
 
-    fn construct_blob(&self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
-        let bytes = blob_parts_bytes(arguments.first())?;
-        let (mime_type, _) = blob_options(arguments.get(1), false)?;
+    fn construct_blob(&mut self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
+        let parts = match arguments.first().map(Value::resolve) {
+            None | Some(Value::Undefined) => Vec::new(),
+            Some(parts) => self.blob_parts("Blob", parts)?,
+        };
+        let options = arguments.get(1).map(Value::resolve);
+        let (native_endings, mime_type) = self.blob_options("Blob", options.as_ref())?;
+        let bytes = blob_bytes(parts, native_endings);
         Ok(Value::Blob(Rc::new(BlobData { bytes, mime_type })))
     }
 
-    fn construct_file(&self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
-        let bytes = blob_parts_bytes(arguments.first())?;
-        let name = arguments
-            .get(1)
-            .map(Value::string_value)
-            .ok_or_else(|| runtime_error("File constructor requires a name"))?;
-        let (mime_type, last_modified) = blob_options(arguments.get(2), true)?;
+    fn construct_file(&mut self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
+        let [parts, name, ..] = &arguments[..] else {
+            return Err(self.type_error(format!(
+                "Failed to construct 'File': 2 arguments required, but only {} present.",
+                arguments.len()
+            )));
+        };
+        let parts = self.blob_parts("File", parts.resolve())?;
+        let name = self.coerce_string(name.resolve())?;
+        let options = arguments.get(2).map(Value::resolve);
+        let (native_endings, mime_type) = self.blob_options("File", options.as_ref())?;
+        let last_modified = match options {
+            Some(options) if !no_value(&options) => {
+                match self.get_property(&options, "lastModified")?.resolve() {
+                    Value::Undefined => 0,
+                    value => self.coerce_number(value)? as i64,
+                }
+            }
+            _ => 0,
+        };
+        let bytes = blob_bytes(parts, native_endings);
         Ok(Value::File(Rc::new(FileData {
             bytes,
             mime_type,
             name: normalize_file_name(&name),
             last_modified,
         })))
+    }
+
+    // the parts of a blob or file, from any object that can be iterated
+    fn blob_parts(&mut self, interface: &str, parts: Value) -> Result<Vec<BlobPart>, ScriptError> {
+        let iterable = !operations::is_primitive(&parts)
+            && !no_value(&self.get_property(&parts, "@@iterator")?.resolve());
+        if !iterable {
+            return Err(self.type_error(format!(
+                "Failed to construct '{interface}': The provided value cannot be converted to a sequence."
+            )));
+        }
+        let mut held = Vec::new();
+        for part in self.iterate_to_vec(parts)? {
+            held.push(match part.resolve() {
+                Value::Blob(part) => BlobPart::Bytes(part.bytes.clone()),
+                Value::File(part) => BlobPart::Bytes(part.bytes.clone()),
+                part @ (Value::Bytes(_) | Value::TypedArray(_)) => {
+                    BlobPart::Bytes(self.buffer_source_bytes(&part)?)
+                }
+                Value::Object(object)
+                    if matches!(object.borrow().class, ObjectClass::DataView(_)) =>
+                {
+                    BlobPart::Bytes(self.buffer_source_bytes(&Value::Object(object))?)
+                }
+                part => BlobPart::Text(self.coerce_string(part)?),
+            });
+        }
+        Ok(held)
+    }
+
+    // whether line endings become the platform's, and the type
+    fn blob_options(
+        &mut self,
+        interface: &str,
+        options: Option<&Value>,
+    ) -> Result<(bool, String), ScriptError> {
+        let Some(options) = options.filter(|options| !no_value(options)) else {
+            return Ok((false, String::new()));
+        };
+        if operations::is_primitive(options) {
+            return Err(self.type_error(format!(
+                "Failed to construct '{interface}': The provided value is not of type '{interface}PropertyBag'."
+            )));
+        }
+        let native_endings = match self.get_property(options, "endings")?.resolve() {
+            Value::Undefined => false,
+            value => match self.coerce_string(value)?.as_str() {
+                "transparent" => false,
+                "native" => true,
+                other => {
+                    return Err(self.type_error(format!(
+                        "Failed to construct '{interface}': The provided value '{other}' is not a valid enum value of type EndingType."
+                    )));
+                }
+            },
+        };
+        let mime_type = match self.get_property(options, "type")?.resolve() {
+            Value::Undefined => String::new(),
+            value => normalize_blob_type(&self.coerce_string(value)?),
+        };
+        Ok((native_endings, mime_type))
     }
 
     fn construct_headers(&self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
@@ -17337,79 +17417,33 @@ fn uint8_value(value: &Value) -> Result<u8, ScriptError> {
     Ok((number.trunc() as i128).rem_euclid(256) as u8)
 }
 
-fn blob_parts_bytes(parts: Option<&Value>) -> Result<Vec<u8>, ScriptError> {
-    let parts = match parts.map(Value::resolve) {
-        None | Some(Value::Undefined) | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(parts)) => parts.borrow().to_vec(),
-        Some(_) => return Err(runtime_error("Blob parts must be an array")),
-    };
-    let mut bytes = Vec::new();
-    for part in parts {
-        match part.resolve() {
-            Value::Bytes(part) => {
-                let part = part.borrow();
-                bytes.extend_from_slice(&part.slice(0..part.len()).unwrap_or_default());
-            }
-            Value::TypedArray(part) => bytes.extend_from_slice(&uint8_array_bytes(&part.borrow())),
-            Value::Blob(part) => bytes.extend_from_slice(&part.bytes),
-            Value::File(part) => bytes.extend_from_slice(&part.bytes),
-            part => bytes.extend_from_slice(part.string_value().as_bytes()),
-        }
-    }
-    Ok(bytes)
+fn no_value(value: &Value) -> bool {
+    matches!(value, Value::Undefined | Value::Null)
 }
 
-fn blob_options(
-    options: Option<&Value>,
-    include_last_modified: bool,
-) -> Result<(String, i64), ScriptError> {
-    let Some(options) = options.map(Value::resolve) else {
-        return Ok((String::new(), 0));
-    };
-    let options = match options {
-        Value::Undefined | Value::Null => return Ok((String::new(), 0)),
-        Value::Object(options) => options,
-        _ => return Err(runtime_error("Blob options must be an object")),
-    };
-    let options = options.borrow();
-    if options.keys().any(|key| match key.as_str() {
-        "type" | "endings" => false,
-        "lastModified" => !include_last_modified,
-        _ => true,
-    }) {
-        return Err(runtime_error("Blob options contain an unsupported key"));
-    }
-    if let Some(endings) = options.get("endings").map(Value::resolve) {
-        let valid = matches!(endings, Value::Undefined)
-            || matches!(endings, Value::String(value) if &*value == "transparent");
-        if !valid {
-            return Err(runtime_error("Blob endings must be transparent"));
-        }
-    }
-    let mime_type = options
-        .get("type")
-        .map(Value::resolve)
-        .and_then(|value| match value {
-            Value::Undefined => None,
-            value => Some(normalize_blob_type(&value.string_value())),
-        })
-        .unwrap_or_default();
-    let last_modified = if !include_last_modified {
-        0
-    } else {
-        match options.get("lastModified").map(Value::resolve) {
-            None | Some(Value::Undefined) => 0,
-            Some(Value::Null) => 0,
-            Some(value) => {
-                let number = value.number()?;
-                if !number.is_finite() {
-                    return Err(runtime_error("File lastModified must be finite"));
-                }
-                number.floor().max(0.0) as i64
+enum BlobPart {
+    Bytes(Vec<u8>),
+    Text(String),
+}
+
+fn blob_bytes(parts: Vec<BlobPart>, native_endings: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for part in parts {
+        match part {
+            BlobPart::Bytes(part) => bytes.extend_from_slice(&part),
+            BlobPart::Text(text) if native_endings => {
+                let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+                let native = if cfg!(windows) {
+                    lines.replace('\n', "\r\n")
+                } else {
+                    lines
+                };
+                bytes.extend_from_slice(native.as_bytes());
             }
+            BlobPart::Text(text) => bytes.extend_from_slice(text.as_bytes()),
         }
-    };
-    Ok((mime_type, last_modified))
+    }
+    bytes
 }
 
 fn normalize_file_name(value: &str) -> String {
@@ -28110,6 +28144,40 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some("true|true|50|true|TypeMismatchError|QuotaExceededError|none|TypeError")
+        );
+    }
+
+    #[test]
+    fn a_blob_takes_its_parts_from_anything_that_iterates() {
+        let document = document("<p id='out'></p>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const size = (make) => { try { return make().size } catch (error) { return error.name } };
+                const view = new DataView(new ArrayBuffer(5), 2);
+                const inherited = new (class { get type() { return "Text/X" } })();
+                document.getElementById("out").textContent = [
+                    size(() => new Blob(new Set(["ab", "c"]))),
+                    size(() => new Blob(new Uint8Array([1, 23]))),
+                    size(() => new Blob((function* () { yield "x"; yield view; })())),
+                    size(() => new Blob([{ toString: () => "four" }])),
+                    size(() => new Blob()), size(() => new Blob(undefined)),
+                    size(() => new Blob("text")), size(() => new Blob(null)), size(() => new Blob({})),
+                    size(() => new Blob([Symbol()])), size(() => new File(["a"])),
+                    size(() => new File(new Set(["a", "b"]), "n", { extra: 1 })),
+                    size(() => new Blob(["a"], { endings: "other" })), size(() => new Blob([], 5)),
+                    new Blob([], inherited).type,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "3|3|4|4|0|0|TypeError|TypeError|TypeError|TypeError|TypeError|2|TypeError|TypeError|text/x"
+            )
         );
     }
 
