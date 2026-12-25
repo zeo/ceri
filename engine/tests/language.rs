@@ -2770,6 +2770,64 @@ fn importing_a_node_upgrades_the_custom_elements_in_the_copy() {
 }
 
 #[test]
+fn browser_objects_take_properties_a_page_adds() {
+    check(&[
+        (
+            "a property is written, listed, defined and deleted",
+            r#"const p = document.getElementById("status"), mark = Symbol("mark"), out = [];
+            for (const object of [location, history, navigator, crypto, crypto.subtle, p.style, p.classList]) {
+                const seen = [];
+                object.mine = 1; object[mark] = 2;
+                seen.push(object.mine, object[mark], Object.hasOwn(object, "mine"), "mine" in object, Object.keys(object).includes("mine"), Object.getOwnPropertySymbols(object).length);
+                Object.defineProperty(object, "fixed", { value: 3, configurable: true });
+                try { (() => { "use strict"; object.fixed = 4; })(); } catch (error) { seen.push(error.name); }
+                let held = 5;
+                Object.defineProperty(object, "held", { get() { return this === object && held; }, set(value) { held = value; }, configurable: true });
+                object.held = 6;
+                seen.push(object.fixed, object.held, delete object.mine, object.mine, delete object.held, "held" in object);
+                out.push(seen.join());
+            }
+            console.log(new Set(out).size, out[0]);"#,
+            "1 1,2,true,true,true,1,TypeError,3,6,true,,true,false",
+        ),
+        (
+            "a definition covers the browser's own member",
+            r#"Object.defineProperty(navigator, "language", { get: () => "xx", configurable: true });
+            const push = history.pushState; let calls = 0;
+            history.pushState = function (...given) { calls++; return push.apply(this, given); };
+            history.pushState(null, '', '#a');
+            const before = Object.getOwnPropertyDescriptor(History.prototype, "scrollRestoration");
+            Object.defineProperty(history, "scrollRestoration", { get() { return before.get.call(this) + "!"; }, set(value) { before.set.call(this, value); }, configurable: true });
+            history.scrollRestoration = "manual";
+            console.log(navigator.language, delete navigator.language, navigator.language !== "xx", calls, history.scrollRestoration);"#,
+            "xx true true 1 manual!",
+        ),
+        (
+            "a method replaced on the prototype is the one that runs",
+            r#"const out = [];
+            for (const [object, name] of [[history, "back"], [crypto, "randomUUID"], [localStorage, "getItem"], [navigator, "sendBeacon"]]) {
+                const proto = Object.getPrototypeOf(object), native = proto[name];
+                out.push(object[name] === native);
+                proto[name] = () => "mine"; out.push(object[name]()); proto[name] = native;
+            }
+            console.log(out.join());"#,
+            "true,mine,true,mine,true,mine,true,mine",
+        ),
+        (
+            "a name defined on storage or a dataset is an item",
+            r#"const p = document.getElementById("status");
+            Object.defineProperty(localStorage, "a", { value: 1 }); Object.defineProperty(p.dataset, "aB", { value: 2 });
+            console.log(localStorage.getItem("a"), p.getAttribute("data-a-b"), Object.keys(localStorage).join());
+            p.style.width = "5px"; p.style.nothing = 1; p.style.length = 9;
+            console.log(p.getAttribute("style"), p.style.nothing, p.style.length, p.cloneNode().style.nothing);
+            console.log("aB" in p.dataset, "b" in p.dataset, delete p.dataset.aB, p.hasAttribute("data-a-b"), p.dataset.b, delete localStorage.a, localStorage.length);
+            console.log([p.classList, p.dataset, console, new TextEncoder(), new TextDecoder()].map((object) => Object.prototype.toString.call(object).slice(8, -1)).join());"#,
+            "1 2 a\nwidth: 5px; 1 1 undefined\ntrue false true false undefined true 0\nDOMTokenList,DOMStringMap,console,TextEncoder,TextDecoder",
+        ),
+    ]);
+}
+
+#[test]
 fn with_proxy_and_binding_resolution_follow_the_specification() {
     check(&[
         (

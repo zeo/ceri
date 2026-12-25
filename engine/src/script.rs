@@ -1,6 +1,7 @@
 pub(crate) use select::Choices;
 
 mod activation;
+mod added;
 mod ahead;
 mod animations;
 mod arrays;
@@ -1911,6 +1912,10 @@ pub struct ScriptRuntime {
     seen_display: Cell<Option<Display>>,
     dom_implementation: RefCell<Option<Value>>,
     navigator_overrides: HashMap<String, Value>,
+    // what a page added to the location, history, navigator, crypto and storage objects
+    added_members: Vec<(Value, ObjectHandle)>,
+    // whether any value without an object of its own holds something a page added
+    has_added: Cell<bool>,
     // set while a prototype's method looks up what its object does itself, so that the
     // lookup passes over anything a script put on the object under the same name
     builtins_only: Cell<bool>,
@@ -3367,6 +3372,8 @@ impl ScriptRuntime {
             seen_display: Cell::new(None),
             dom_implementation: RefCell::new(None),
             navigator_overrides: HashMap::default(),
+            added_members: Vec::new(),
+            has_added: Cell::new(false),
             builtins_only: Cell::new(false),
             host_objects: RefCell::default(),
             window_functions: RefCell::default(),
@@ -7047,7 +7054,7 @@ impl ScriptRuntime {
         Some(match property {
             "clipboard" => Value::Object(self.clipboard.clone()?),
             "language" => Value::String(self.locale.as_str().into()),
-            "languages" => Self::new_array(vec![Value::String(self.locale.as_str().into())]),
+            "languages" => Self::frozen_array(vec![Value::String(self.locale.as_str().into())]),
             "userAgent" => Value::String(crate::devtools::user_agent().into()),
             "appVersion" => Value::String(
                 crate::devtools::user_agent()
@@ -7361,7 +7368,9 @@ impl ScriptRuntime {
         builtins_only: bool,
     ) -> Result<Value, ScriptError> {
         let borrow = history.borrow();
-        if !builtins_only && let Some(value) = borrow.overrides.get(property) {
+        if (!builtins_only || property == "scrollRestoration")
+            && let Some(value) = borrow.overrides.get(property)
+        {
             return Ok(value.clone());
         }
         match property {
@@ -7732,10 +7741,10 @@ impl ScriptRuntime {
                         .unwrap_or(Value::Undefined))
                 }
             },
-            Value::Dataset(handle) => Ok(self
+            Value::Dataset(handle) => self
                 .element_attribute(&handle, &dataset_attribute_name(property))
                 .map(|text| Value::String(text.into()))
-                .unwrap_or(Value::Undefined)),
+                .ok_or_else(|| runtime_error(format!("DOMStringMap has no property {property}"))),
             Value::WebAssemblyNamespace => match property {
                 "instantiate" => Ok(Value::builtin(Builtin::WebAssemblyInstantiate)),
                 _ => Err(runtime_error(format!(
@@ -7989,10 +7998,12 @@ impl ScriptRuntime {
                 self.set_element_attribute(&list.0, list.1.attr_name(), value_string)
             }
             Value::ClassList(handle) => {
+                self.has_added.set(true);
                 Self::set_on_token_list(&handle, TokenAttr::Class, property, value);
                 true
             }
             Value::TokenList(list) => {
+                self.has_added.set(true);
                 Self::set_on_token_list(&list.0, list.1, property, value);
                 true
             }
@@ -14394,11 +14405,11 @@ impl ScriptRuntime {
             "values" | "@@iterator" => Ok(Value::builtin(Builtin::TokenListWalk(Box::new((
                 handle, kind, "values",
             ))))),
-            _ => Ok(property
+            _ => property
                 .parse::<usize>()
                 .ok()
                 .and_then(|index| self.token_list_values(&handle, attr).into_iter().nth(index))
-                .unwrap_or(Value::Undefined)),
+                .ok_or_else(|| runtime_error(format!("DOMTokenList has no property {property}"))),
         }
     }
 
@@ -19311,6 +19322,8 @@ impl ScriptRuntime {
             seen_display: _,
             dom_implementation: _,
             navigator_overrides: _,
+            added_members: _,
+            has_added: _,
             builtins_only: _,
             // marked with the values they stand for
             host_objects: _,
@@ -19628,6 +19641,10 @@ impl ScriptRuntime {
         }
         for value in self.navigator_overrides.values() {
             tracer.trace_value(value);
+        }
+        for (holder, added) in &self.added_members {
+            tracer.trace_value(holder);
+            tracer.mark_object(added.clone());
         }
         let mut trees = HashMap::default();
         self.trace_canvas_contexts(tracer, &mut trees);

@@ -227,6 +227,13 @@ impl ScriptRuntime {
 }
 
 // the css name a member of a style object stands for, when the engine has its property
+// whether a write to a style object under this name is not a property of the page's own
+pub(super) fn is_style_name(key: &str) -> bool {
+    matches!(key, "cssText" | "cssFloat" | "length" | "parentRule")
+        || super::object::array_index(key).is_some()
+        || style_member(key).is_some()
+}
+
 fn style_member(key: &str) -> Option<&'static str> {
     static HELD: OnceLock<HashSet<&str>> = OnceLock::new();
     let held = HELD.get_or_init(|| {

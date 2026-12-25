@@ -539,7 +539,7 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
     ("NodeList", &["length"]),
     ("DOMTokenList", &["length", "value"]),
     ("DOMException", &["code", "name", "message"]),
-    ("History", &["length", "scrollRestoration", "state"]),
+    ("History", &["length", "state"]),
     ("Blob", &["size", "type"]),
     ("File", &["name", "lastModified", "webkitRelativePath"]),
     ("AbortController", &["signal"]),
@@ -2326,6 +2326,7 @@ fn init_promise_regexp_builtins(
     globals.push(("Atomics", Value::Object(atomics)));
 
     let console = plain(object_prototype);
+    build.value(&console, "@@toStringTag", Value::String("console".into()));
     for (key, method) in super::console::CONSOLE_METHODS {
         build.method(&console, key, Native::Console(*method), 0);
     }
@@ -2842,6 +2843,11 @@ fn init_typed_buffers_and_codecs(
 
     use super::encoding::CodecMethod as E;
     let text_encoder_prototype = plain(object_prototype);
+    build.value(
+        &text_encoder_prototype,
+        "@@toStringTag",
+        Value::String("TextEncoder".into()),
+    );
     build.method(
         &text_encoder_prototype,
         "encode",
@@ -2868,6 +2874,11 @@ fn init_typed_buffers_and_codecs(
     );
     globals.push(("TextEncoder", Value::Object(text_encoder)));
     let text_decoder_prototype = plain(object_prototype);
+    build.value(
+        &text_decoder_prototype,
+        "@@toStringTag",
+        Value::String("TextDecoder".into()),
+    );
     build.method(
         &text_decoder_prototype,
         "decode",
@@ -3099,6 +3110,7 @@ fn init_intl_and_hosts(
         ("HTMLOptionsCollection", "length"),
         ("HTMLOptionsCollection", "selectedIndex"),
         ("RadioNodeList", "value"),
+        ("History", "scrollRestoration"),
     ] {
         build.getter(
             &hosts[interface],
@@ -4148,6 +4160,9 @@ impl ScriptRuntime {
         if let Some(object) = self.wrapper_object(value) {
             return self.own_property_of(&Value::Object(object), key);
         }
+        if let Some(property) = self.added_property(value, key) {
+            return Ok(Some(property));
+        }
         if let Value::TypedArray(array) = value {
             if let Some(number) = super::typed::canonical_numeric_index(key) {
                 let borrowed = array.borrow();
@@ -4407,8 +4422,15 @@ impl ScriptRuntime {
                 self.ensure_deferred_evaluated(&module_key)?;
             }
         }
+        let added = self.added_object(value).map(Value::Object);
         let mut keys = self.own_keys(value, false);
+        if let Some(added) = &added {
+            keys.extend(self.own_keys(added, false));
+        }
         keys.extend(self.own_keys(value, true));
+        if let Some(added) = &added {
+            keys.extend(self.own_keys(added, true));
+        }
         if let Value::TypedArray(array) = value
             && array.borrow().object.is_some()
         {
@@ -4452,6 +4474,9 @@ impl ScriptRuntime {
             }
         }
         let mut keys = self.own_keys(value, symbols);
+        if let Some(added) = self.added_object(value) {
+            keys.extend(self.own_keys(&Value::Object(added), symbols));
+        }
         if let Value::TypedArray(array) = value
             && array.borrow().object.is_some()
         {
@@ -4879,7 +4904,19 @@ impl ScriptRuntime {
                 }
                 return Ok(());
             }
-            other => match self.wrapper_object(other) {
+            // defining a value under a name sets the item, or the attribute of the element
+            Value::Storage(_) | Value::Dataset(_)
+                if !is_symbol_key(&key) && matches!(property.slot, Slot::Data(_)) =>
+            {
+                let Slot::Data(value) = property.slot else {
+                    unreachable!("checked above")
+                };
+                return self.set_property(target, &key, value, true);
+            }
+            other => match self
+                .wrapper_object(other)
+                .or_else(|| self.added_object_or_new(other))
+            {
                 Some(object) => object,
                 None => {
                     return Err(self.type_error("Object.defineProperty called on non-object"));
@@ -5201,7 +5238,12 @@ impl ScriptRuntime {
                     return Err(self.type_error("Illegal invocation"));
                 }
                 let value = arguments.into_iter().next().unwrap_or(Value::Undefined);
-                self.set_property(&this, name, value, true)?;
+                // a property added over the member may well call it
+                let covered = self.added_property(&this, name).is_some();
+                self.builtins_only.set(covered);
+                let set = self.set_property(&this, name, value, true);
+                self.builtins_only.set(false);
+                set?;
                 Ok(Value::Undefined)
             }
             Native::HandlerGetter(interface, name) => {

@@ -253,7 +253,7 @@ pub(super) fn symbol_description(key: &str) -> Option<String> {
         .map(|(_, description)| description.to_string())
 }
 
-fn display_key(key: &str) -> String {
+pub(super) fn display_key(key: &str) -> String {
     if super::object::is_symbol_key(key) {
         format!("Symbol({})", symbol_description(key).unwrap_or_default())
     } else if let Some(rest) = key.strip_prefix(PRIVATE_PREFIX) {
@@ -1426,6 +1426,17 @@ impl ScriptRuntime {
                 None => Ok(Value::Undefined),
             };
         }
+        if !self.builtins_only.get()
+            && let Some(property) = self.added_property(value, key)
+        {
+            return match property.slot {
+                Slot::Data(found) => Ok(found.resolve()),
+                Slot::Accessor(accessors) => match accessors.get.clone() {
+                    Some(getter) => self.call_function(getter, value.clone(), Vec::new()),
+                    None => Ok(Value::Undefined),
+                },
+            };
+        }
         // a page's own properties, a subclass's methods and a patched prototype come first
         if !self.builtins_only.get()
             && let Some((interface, held)) = value.host_interface()
@@ -1436,6 +1447,23 @@ impl ScriptRuntime {
             return self.ordinary_get(object, key, value);
         }
         match self.member(value.clone(), key) {
+            // a method is the one on the prototype, which a page may have replaced
+            Ok(found)
+                if is_callable(&found)
+                    && !self.builtins_only.get()
+                    && matches!(
+                        value,
+                        Value::History(_)
+                            | Value::Navigator
+                            | Value::Crypto
+                            | Value::SubtleCrypto
+                            | Value::Storage(_)
+                    )
+                    && let Some(prototype) = self.prototype_of(value)
+                    && prototype.borrow().contains_key(key) =>
+            {
+                self.ordinary_get(prototype, key, value)
+            }
             Ok(found) => Ok(found),
             Err(error) if is_missing_property(&error) => {
                 let found = match self.prototype_of(value) {
@@ -1916,7 +1944,12 @@ impl ScriptRuntime {
                 self.set_array_expando(array, key, value);
                 Ok(())
             }
-            _ => self.assign_member(target.clone(), key, value),
+            _ => {
+                if self.set_added(target, key, &value, strict)? {
+                    return Ok(());
+                }
+                self.assign_member(target.clone(), key, value)
+            }
         }
     }
 
@@ -2639,6 +2672,11 @@ impl ScriptRuntime {
         if let Some(object) = self.wrapper_object(target) {
             return self.delete_property(&Value::Object(object), key, strict);
         }
+        if self.added_property(target, key).is_some()
+            && let Some(added) = self.added_object(target)
+        {
+            return self.delete_property(&Value::Object(added), key, strict);
+        }
         if let Value::TypedArray(array) = target {
             if let Some(number) = super::typed::canonical_numeric_index(key) {
                 if super::typed::valid_index(&array.borrow(), number).is_some() {
@@ -2793,7 +2831,16 @@ impl ScriptRuntime {
                 Ok(true)
             }
             Value::Storage(storage) => {
-                storage.borrow_mut().values.remove(key);
+                let key = Value::String(key.into());
+                self.call_builtin(
+                    Rc::new(super::Builtin::StorageRemoveItem(storage.clone())),
+                    vec![key],
+                )?;
+                Ok(true)
+            }
+            Value::Dataset(handle) => {
+                let handle = handle.clone();
+                self.remove_element_attribute(&handle, &super::dataset_attribute_name(key));
                 Ok(true)
             }
             _ => Ok(true),
@@ -2808,6 +2855,9 @@ impl ScriptRuntime {
         }
         if let Some(object) = self.wrapper_object(target) {
             return self.has_property(&Value::Object(object), key);
+        }
+        if self.added_property(target, key).is_some() {
+            return Ok(true);
         }
         match target {
             Value::Object(object) => {
@@ -3168,6 +3218,39 @@ impl ScriptRuntime {
                 include_symbols,
             );
         }
+        if let Some(added) = self.added_object(source) {
+            let mut entries = self.member_entries(source, with_values, include_symbols)?;
+            let keys = if include_symbols {
+                self.all_own_property_keys(&Value::Object(added.clone()))?
+            } else {
+                self.own_property_keys(&Value::Object(added.clone()), false)?
+            };
+            for key in keys {
+                let listed = added
+                    .borrow()
+                    .property(&key)
+                    .is_some_and(|property| property.enumerable);
+                entries.retain(|(name, _)| *name != key);
+                if listed {
+                    let value = if with_values {
+                        self.get_property(source, &key)?
+                    } else {
+                        Value::Undefined
+                    };
+                    entries.push((key, value));
+                }
+            }
+            return Ok(entries);
+        }
+        self.member_entries(source, with_values, include_symbols)
+    }
+
+    fn member_entries(
+        &mut self,
+        source: &Value,
+        with_values: bool,
+        include_symbols: bool,
+    ) -> Result<Vec<(String, Value)>, ScriptError> {
         match source {
             Value::Object(object)
                 if self.has_proxies && super::reflect::proxy_of(object).is_some() =>
