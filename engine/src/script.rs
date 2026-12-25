@@ -22636,6 +22636,37 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_dataset_entry_removes_its_attribute() {
+        let document = document(
+            r#"<p id="out" data-loading="" data-two-words="2" title="t"></p><img id="i" data-loading="">"#,
+        );
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const p = document.getElementById("out");
+                const image = document.getElementById("i");
+                const seen = ["loading" in p.dataset, "title" in p.dataset, "toString" in p.dataset];
+                seen.push(p.dataset.hasOwnProperty("loading"), p.dataset.none, `${p.dataset}`);
+                seen.push(delete p.dataset.loading, "loading" in p.dataset, p.hasAttribute("data-loading"));
+                delete p.dataset["twoWords"];
+                seen.push(p.dataset.twoWords, p.hasAttribute("data-two-words"));
+                seen.push(delete p.dataset.title, p.title);
+                seen.push(Reflect.deleteProperty(image.dataset, "loading"), image.outerHTML);
+                p.textContent = seen.join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "true|false|true|true||[object DOMStringMap]|true|false|false||false|true|t|true|<img id=\"i\">"
+            )
+        );
+    }
+
+    #[test]
     fn aria_attributes_are_reflected_as_nullable_strings() {
         let document = document(r#"<p id="out" role="note" aria-label="first"></p>"#);
         let out = document.borrow().find_element_by_id("out").unwrap();

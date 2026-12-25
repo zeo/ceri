@@ -2838,9 +2838,15 @@ impl ScriptRuntime {
                 )?;
                 Ok(true)
             }
+            // a name dataset does not list, such as one with a hyphen before a letter, names no
+            // attribute
             Value::Dataset(handle) => {
-                let handle = handle.clone();
-                self.remove_element_attribute(&handle, &super::dataset_attribute_name(key));
+                if self.dataset_has(target, key) {
+                    self.remove_element_attribute(handle, &super::dataset_attribute_name(key));
+                    if !self.custom_definitions.is_empty() {
+                        self.run_element_reactions()?;
+                    }
+                }
                 Ok(true)
             }
             _ => Ok(true),
@@ -2935,6 +2941,15 @@ impl ScriptRuntime {
                 let object = super::typed_object(array);
                 self.has_property(&Value::Object(object), key)
             }
+            Value::Dataset(_) => {
+                if self.dataset_has(target, key) {
+                    return Ok(true);
+                }
+                match self.prototype_of(target) {
+                    Some(proto) => self.has_property(&Value::Object(proto), key),
+                    None => Ok(false),
+                }
+            }
             Value::Array(array) => {
                 if key == "length" || array.borrow().own(key).is_some() {
                     return Ok(true);
@@ -2987,6 +3002,12 @@ impl ScriptRuntime {
             .filter(|(key, _)| !self.inherits(area, key))
             .map(|(key, item)| (key.clone(), item.clone()))
             .collect()
+    }
+
+    fn dataset_has(&self, dataset: &Value, key: &str) -> bool {
+        self.dataset_items(dataset)
+            .iter()
+            .any(|(name, _)| name == key)
     }
 
     // an element's data attributes as its dataset names them, in attribute order
