@@ -1562,6 +1562,13 @@ impl ScriptRuntime {
                             let receiver = arguments.next().unwrap_or(Value::Undefined);
                             return self.prepare_call(this, receiver, arguments.collect(), None);
                         }
+                        // these act for the window whose code called them, such as the frame a
+                        // message came from
+                        Native::Global(_) => {
+                            return self
+                                .call_native(&native, this, arguments)
+                                .map(Prepared::Done);
+                        }
                         Native::FunctionApply => {
                             let (receiver, list) = self.with_realm(callee_realm, |rt| {
                                 if !is_callable(&this) {

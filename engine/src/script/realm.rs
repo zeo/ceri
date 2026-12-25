@@ -160,6 +160,8 @@ pub(super) enum Native {
     FileSystem(super::filesystem::FileMember),
     RangeConstructor(&'static str),
     Window(super::geometry::WindowMethod),
+    // a function of the window that a builtin carries out
+    Global(Rc<Builtin>),
     Frame(super::frames::FrameMethod),
     Observer(super::observers::ObserverMethod),
     ObserverConstructor(super::observers::ObserverKind),
@@ -5226,6 +5228,10 @@ impl ScriptRuntime {
             }
             Native::Event(member) => self.call_event_member(*member, this, arguments),
             Native::Window(method) => self.call_window_method(*method, this, arguments),
+            Native::Global(builtin) => match &**builtin {
+                Builtin::Native(native) => self.call_native(native, this, arguments),
+                _ => self.call_builtin(builtin.clone(), arguments),
+            },
             Native::Frame(method) => self.call_frame_method(*method, arguments),
             Native::Console(method) => self.call_console(*method, arguments),
             Native::Helper(member) => self.call_iterator_helper(*member, this, arguments),

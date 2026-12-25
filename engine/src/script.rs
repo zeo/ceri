@@ -1889,6 +1889,8 @@ pub struct ScriptRuntime {
     // the objects that hold what scripts put on a blob, response or the like, and the
     // prototype a subclass gave it, by the address of the value they stand for
     host_objects: RefCell<HostObjectMap>,
+    // the function objects of the window by name, each with the builtin it calls
+    window_functions: RefCell<HashMap<String, (Rc<Builtin>, Value)>>,
     // document.readyState; a page that navigation loads starts at loading
     ready_state: Cell<&'static str>,
     load_times: geometry::LoadTimes,
@@ -2801,6 +2803,48 @@ struct Microtask {
     posting: Option<Rc<scheduler::Posting>>,
 }
 
+// the functions of the window and how many arguments each needs, which is its length
+const WINDOW_FUNCTIONS: &[(&str, u32)] = &[
+    ("setTimeout", 1),
+    ("setInterval", 1),
+    ("queueMicrotask", 1),
+    ("requestAnimationFrame", 1),
+    ("webkitRequestAnimationFrame", 1),
+    ("cancelAnimationFrame", 1),
+    ("webkitCancelAnimationFrame", 1),
+    ("requestIdleCallback", 1),
+    ("cancelIdleCallback", 1),
+    ("fetch", 1),
+    ("atob", 1),
+    ("btoa", 1),
+    ("structuredClone", 1),
+    ("createImageBitmap", 1),
+    ("postMessage", 1),
+    ("getComputedStyle", 1),
+    ("matchMedia", 1),
+    ("moveTo", 2),
+    ("moveBy", 2),
+    ("resizeTo", 2),
+    ("resizeBy", 2),
+    ("clearTimeout", 0),
+    ("clearInterval", 0),
+    ("getSelection", 0),
+    ("scroll", 0),
+    ("scrollTo", 0),
+    ("scrollBy", 0),
+    ("alert", 0),
+    ("open", 0),
+    ("confirm", 0),
+    ("prompt", 0),
+    ("print", 0),
+    ("focus", 0),
+    ("close", 0),
+    ("blur", 0),
+    ("stop", 0),
+    ("captureEvents", 0),
+    ("releaseEvents", 0),
+];
+
 // where the async function a microtask was about to resume is written, for a message
 fn microtask_origin(callback: &Value) -> String {
     let Value::Builtin(builtin) = callback else {
@@ -3250,6 +3294,7 @@ impl ScriptRuntime {
             navigator_overrides: HashMap::default(),
             builtins_only: Cell::new(false),
             host_objects: RefCell::default(),
+            window_functions: RefCell::default(),
             ready_state: Cell::new("complete"),
             load_times: geometry::LoadTimes::default(),
             arrival: Arrival::default(),
@@ -3401,6 +3446,14 @@ impl ScriptRuntime {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn init_runtime_hosts(&mut self, heap_id: u16) {
+        // made now, so that each belongs to the page and not to a frame that reads it first
+        for (name, _) in WINDOW_FUNCTIONS {
+            if let Ok(function) = self.member_window(name)
+                && let Some(held) = self.global.borrow_mut().values.get_mut(*name)
+            {
+                *held = function;
+            }
+        }
         self.initialize_select_state();
         self.performance = self.performance_object();
         // made now, as making it is what gives its prototype its methods
@@ -6657,8 +6710,33 @@ impl ScriptRuntime {
         Ok(executed + self.present_offscreens())
     }
 
-    #[cfg_attr(debug_assertions, inline(never))]
+    // a function of the window is one object that keeps what a page puts on it, not a new
+    // value for each read
     fn member_window(&self, property: &str) -> Result<Value, ScriptError> {
+        let value = self.window_member_value(property)?;
+        let Value::Builtin(builtin) = &value else {
+            return Ok(value);
+        };
+        let mut functions = self.window_functions.borrow_mut();
+        if let Some((held, function)) = functions.get(property)
+            && std::mem::discriminant(&**held) == std::mem::discriminant(&**builtin)
+        {
+            return Ok(function.clone());
+        }
+        let function = self.native_function(
+            Native::Global(builtin.clone()),
+            property,
+            WINDOW_FUNCTIONS
+                .iter()
+                .find(|(name, _)| *name == property)
+                .map_or(0, |(_, length)| *length),
+        );
+        functions.insert(property.to_string(), (builtin.clone(), function.clone()));
+        Ok(function)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn window_member_value(&self, property: &str) -> Result<Value, ScriptError> {
         match property {
             _ if self.worker_sender.is_some() && workers::is_window_member(property) => {
                 Err(runtime_error(format!("window has no property {property}")))
@@ -6682,26 +6760,18 @@ impl ScriptRuntime {
                 .map_or(Value::Null, Value::Object)),
             "customElements" => Ok(self.custom_registry.clone()),
             "cookieStore" => Ok(self.cookie_store.clone().map_or(Value::Null, Value::Object)),
-            "getComputedStyle" => Ok(self.native_function(
-                Native::Window(geometry::WindowMethod::GetComputedStyle),
-                "getComputedStyle",
-                1,
-            )),
-            "matchMedia" => Ok(self.native_function(
-                Native::Window(geometry::WindowMethod::MatchMedia),
-                "matchMedia",
-                1,
-            )),
-            "requestIdleCallback" => Ok(self.native_function(
-                Native::Window(geometry::WindowMethod::RequestIdleCallback),
-                "requestIdleCallback",
-                1,
-            )),
-            "cancelIdleCallback" => Ok(self.native_function(
-                Native::Window(geometry::WindowMethod::CancelIdleCallback),
-                "cancelIdleCallback",
-                1,
-            )),
+            "getComputedStyle" => Ok(Value::builtin(Builtin::native(Native::Window(
+                geometry::WindowMethod::GetComputedStyle,
+            )))),
+            "matchMedia" => Ok(Value::builtin(Builtin::native(Native::Window(
+                geometry::WindowMethod::MatchMedia,
+            )))),
+            "requestIdleCallback" => Ok(Value::builtin(Builtin::native(Native::Window(
+                geometry::WindowMethod::RequestIdleCallback,
+            )))),
+            "cancelIdleCallback" => Ok(Value::builtin(Builtin::native(Native::Window(
+                geometry::WindowMethod::CancelIdleCallback,
+            )))),
             "devicePixelRatio" => Ok(Value::Number(self.viewport.device_pixel_ratio as f64)),
             "scrollX" | "pageXOffset" | "scrollY" | "pageYOffset" => {
                 let root = self.document.borrow().root();
@@ -19034,6 +19104,7 @@ impl ScriptRuntime {
             builtins_only: _,
             // marked with the values they stand for
             host_objects: _,
+            window_functions: _,
             ready_state: _,
             load_times: _,
             arrival: _,
@@ -19363,6 +19434,9 @@ impl ScriptRuntime {
         }
         for fetch in self.fetches.borrow().iter() {
             fetch.trace(tracer);
+        }
+        for (_, function) in self.window_functions.borrow().values() {
+            tracer.trace_value(function);
         }
         if let Some(obj) = &*self.font_set.borrow() {
             tracer.mark_object(obj.clone());
@@ -21534,6 +21608,45 @@ mod tests {
             Some(
                 "true|https://app.ceri.invalid/a|true|false|true|false|true|id|id||true\
                  |true|true|true|[object ValidityState]"
+            )
+        );
+    }
+
+    #[test]
+    fn functions_of_the_window_are_objects_that_keep_what_a_page_puts_on_them() {
+        let document = document(r#"<p id="out"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const names = ["setTimeout", "setInterval", "clearTimeout", "queueMicrotask",
+                    "requestAnimationFrame", "fetch", "atob", "structuredClone", "postMessage",
+                    "getComputedStyle", "matchMedia", "alert"];
+                const kept = names.filter((name) => {
+                    const mark = Symbol("mark");
+                    Object.defineProperty(window[name], mark, { value: name });
+                    window[name].plain = 1;
+                    return window[name][mark] === name && window[name].plain === 1 &&
+                        window[name].name === name && new WeakMap([[window[name], 2]]).get(window[name]) === 2;
+                });
+                const native = setTimeout;
+                Object.defineProperty(setTimeout, "name", { value: "patched", configurable: true });
+                const wrapped = (...rest) => native(...rest);
+                window.setTimeout = wrapped;
+                document.getElementById("out").textContent = [
+                    kept.length === names.length, fetch === window.fetch, clearInterval === clearTimeout,
+                    native.name, fetch.length, fetch instanceof Function, "prototype" in fetch,
+                    setTimeout === wrapped, atob.call(null, btoa("ok")), `${atob}`,
+                    getComputedStyle(document.body ?? document.documentElement) !== null,
+                ].join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "true|true|false|patched|1|true|false|true|ok|function atob() { [native code] }|true"
             )
         );
     }
