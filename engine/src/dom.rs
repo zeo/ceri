@@ -2681,13 +2681,13 @@ impl Document {
         self.version += 1;
     }
 
-    // The disabled property of an owner element keeps its explicit state, unlike the
-    // CSSStyleSheet's flag, which is also set for initially inactive named stylesheets.
+    // a link's disabled property reflects its attribute, unlike the CSSStyleSheet's flag,
+    // which is also set for initially inactive named stylesheets
     pub(crate) fn sheet_owner_disabled(&self, node: NodeId) -> bool {
         if self.element(node).is_some_and(|el| el.name == "style") {
             self.sheet_disabled(node)
         } else {
-            self.disabled_sheets.contains(&node)
+            self.attribute(node, "disabled").is_some()
         }
     }
 
@@ -3117,6 +3117,12 @@ impl Document {
             std::borrow::Cow::Borrowed(name)
         };
         let key_ref: &str = &key;
+        // the attribute speaks for the link again, whatever script chose before
+        if key_ref == "disabled" && element.name == "link" && element.attr("disabled").is_none() {
+            self.disabled_sheets.remove(&id);
+            self.enabled_sheets.remove(&id);
+            self.rules_version += 1;
+        }
         if self.mutations.is_none() && self.element_changes.is_none() {
             let is_style = key_ref == "style";
             let unblocked = is_style && self.blocked_styles.remove(&id);
@@ -3191,6 +3197,10 @@ impl Document {
         };
         if self.attribute(id, &name).is_none() {
             return false;
+        }
+        // a link that loses the attribute is enabled whichever sheet set is preferred
+        if name == "disabled" && self.element(id).is_some_and(|el| el.name == "link") {
+            self.set_sheet_disabled(id, false);
         }
         self.edit_element(id, &name.clone(), |element| {
             element.attrs.remove(&name).is_some()

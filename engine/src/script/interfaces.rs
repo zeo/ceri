@@ -3532,9 +3532,14 @@ impl ScriptRuntime {
                 Value::Bool(self.document.borrow().sheet_owner_disabled(node))
             }
             ("disabled", Access::Set) if self.owns_style_sheet(node) => {
-                self.document
-                    .borrow_mut()
-                    .set_sheet_disabled(node, first.truthy());
+                let mut document = self.document.borrow_mut();
+                if document.element(node).is_some_and(|el| el.name == "style") {
+                    document.set_sheet_disabled(node, first.truthy());
+                } else if first.truthy() {
+                    document.set_attribute(node, "disabled", String::new());
+                } else {
+                    document.remove_attribute(node, "disabled");
+                }
                 Value::Undefined
             }
             ("contentWindow", Access::Get) | ("contentDocument", Access::Get) if !on_document => {

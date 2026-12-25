@@ -22193,6 +22193,60 @@ A</div>
     }
 
     #[test]
+    fn a_links_disabled_attribute_switches_between_named_sheets() {
+        let mut resources = bundle(
+            r##"<!doctype html>
+            <link id="light" rel="stylesheet" title="Light" href="/light.css">
+            <link id="dark" rel="stylesheet" title="Dark" href="/dark.css" disabled>
+            <div id="box"></div>"##,
+        );
+        for (path, css) in [
+            ("/light.css", "#box { width: 60px }"),
+            ("/dark.css", "#box { width: 90px }"),
+        ] {
+            resources
+                .insert(path, "text/css", css.as_bytes().to_vec())
+                .unwrap();
+        }
+        let mut browser = Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let names = "const light = document.getElementById('light'), \
+                     dark = document.getElementById('dark');";
+        for (script, expected) in [
+            ("", "60px|false|true"),
+            (
+                "dark.removeAttribute('disabled'); light.setAttribute('disabled', '');",
+                "90px|true|false",
+            ),
+            (
+                "light.disabled = false; dark.disabled = true;",
+                "60px|false|true",
+            ),
+            (
+                "light.setAttribute('disabled', ''); dark.disabled = false;",
+                "90px|true|false",
+            ),
+        ] {
+            browser
+                .evaluate_script(&format!("{{ {names} {script} }}"))
+                .unwrap();
+            browser
+                .layout(Size {
+                    width: 600.0,
+                    height: 400.0,
+                })
+                .unwrap();
+            let seen = browser
+                .evaluate_script(&format!(
+                    "(() => {{ {names} return [getComputedStyle(document.getElementById('box'))\
+                     .width, light.disabled, dark.hasAttribute('disabled')].join('|') }})()"
+                ))
+                .unwrap();
+            assert_eq!(seen, expected, "{script}");
+        }
+    }
+
+    #[test]
     fn titled_inline_style_can_establish_the_preferred_set_and_an_alternate_alone_does_not() {
         for (markup, expected) in [
             (
