@@ -63,15 +63,22 @@ impl LayoutInputs {
     }
 }
 
-// caches a few single-node lookups before building the full box index map
-enum BoxCache {
-    Small(Vec<(NodeId, Vec<BoxGeometry>)>),
-    Full(HashMap<NodeId, Vec<BoxGeometry>>),
+// the boxes asked for so far, or every node's once that is the cheaper way
+#[derive(Default)]
+struct BoxCache {
+    found: HashMap<NodeId, Vec<BoxGeometry>>,
+    whole: bool,
 }
 
-impl Default for BoxCache {
-    fn default() -> Self {
-        Self::Small(Vec::new())
+impl BoxCache {
+    const MOST_LOOKUPS: usize = 256;
+    const MOST_INSIDE: usize = 1024;
+
+    fn index(&mut self, layout: &LayoutDocument) {
+        if !self.whole {
+            self.found = layout.box_index();
+            self.whole = true;
+        }
     }
 }
 
@@ -91,42 +98,54 @@ pub(super) struct MeasuredLayout {
     // elements whose motion only repaints them, so frame layout keeps repaint_motion active
     motion: Option<std::collections::BTreeSet<NodeId>>,
     boxes: RefCell<BoxCache>,
+    // the lines of the inline elements asked for, which have no box to look up
+    lines: RefCell<HashMap<NodeId, Vec<BoxGeometry>>>,
     pub(super) layout: Rc<LayoutDocument>,
 }
 
 impl MeasuredLayout {
-    fn lookup_boxes(&self, node: NodeId) -> Vec<BoxGeometry> {
+    fn lookup_boxes(&self, document: &Document, node: NodeId) -> Vec<BoxGeometry> {
         let mut cache = self.boxes.borrow_mut();
-        match &mut *cache {
-            BoxCache::Full(index) => index.get(&node).cloned().unwrap_or_default(),
-            BoxCache::Small(entries) => {
-                if let Some((_, found)) = entries.iter().find(|(id, _)| *id == node) {
-                    return found.clone();
-                }
-                if entries.len() < 8 {
-                    let found = self.layout.find_node_boxes(node);
-                    entries.push((node, found.clone()));
-                    return found;
-                }
-                let index = self.layout.box_index();
-                let found = index.get(&node).cloned().unwrap_or_default();
-                *cache = BoxCache::Full(index);
-                found
-            }
+        if let Some(found) = cache.found.get(&node) {
+            return found.clone();
         }
+        if !cache.whole && cache.found.len() >= BoxCache::MOST_LOOKUPS {
+            cache.index(&self.layout);
+            return cache.found.get(&node).cloned().unwrap_or_default();
+        }
+        if cache.whole {
+            return Vec::new();
+        }
+        let mut found = self.layout.boxes_of(document, node, &HashSet::default());
+        let found = found.remove(&node).unwrap_or_default();
+        if cfg!(feature = "recheck") {
+            assert!(
+                found == self.layout.find_node_boxes(node),
+                "a box of {node:?} stands outside its ancestors"
+            );
+        }
+        cache.found.insert(node, found.clone());
+        found
     }
 
-    fn boxes(&self) -> std::cell::Ref<'_, HashMap<NodeId, Vec<BoxGeometry>>> {
-        {
-            let mut cache = self.boxes.borrow_mut();
-            if matches!(*cache, BoxCache::Small(_)) {
-                *cache = BoxCache::Full(self.layout.box_index());
-            }
+    // the boxes of everything inside a node, in the order of the document
+    fn boxes_inside(&self, document: &Document, node: NodeId) -> Vec<BoxGeometry> {
+        let mut cache = self.boxes.borrow_mut();
+        let inside = document.descendants(node);
+        let inside = inside.take(BoxCache::MOST_INSIDE + 1).collect::<Vec<_>>();
+        if inside.len() > BoxCache::MOST_INSIDE {
+            cache.index(&self.layout);
         }
-        std::cell::Ref::map(self.boxes.borrow(), |cache| match cache {
-            BoxCache::Full(index) => index,
-            BoxCache::Small(_) => unreachable!("box index was just built"),
-        })
+        if cache.whole {
+            let boxes = document
+                .descendants(node)
+                .filter_map(|inner| cache.found.get(&inner));
+            return boxes.flatten().copied().collect();
+        }
+        let wanted = inside.iter().copied().collect();
+        let boxes = self.layout.boxes_of(document, node, &wanted);
+        let boxes = inside.iter().filter_map(|inner| boxes.get(inner));
+        boxes.flatten().copied().collect()
     }
 }
 
@@ -1998,6 +2017,7 @@ impl ScriptRuntime {
             if let Some(measured) = self.measured.borrow_mut().as_mut() {
                 measured.state.scroll_offsets = state.scroll_offsets;
                 measured.boxes = RefCell::new(BoxCache::default());
+                measured.lines = RefCell::default();
                 measured.layout = Rc::new(layout);
             }
             return std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok();
@@ -2055,6 +2075,7 @@ impl ScriptRuntime {
                 motion,
                 state,
                 boxes: RefCell::new(BoxCache::default()),
+                lines: RefCell::default(),
                 layout: Rc::new(layout),
             });
             drop(inputs);
@@ -2182,6 +2203,7 @@ impl ScriptRuntime {
             motion,
             state,
             boxes: RefCell::new(BoxCache::default()),
+            lines: RefCell::default(),
             layout,
         });
     }
@@ -2212,13 +2234,13 @@ impl ScriptRuntime {
         let Some(measured) = self.measure() else {
             return Vec::new();
         };
-        let found = measured.lookup_boxes(node);
+        let document = self.document.borrow();
+        let found = measured.lookup_boxes(&document, node);
         if !found.is_empty() {
             return found;
         }
         // an inline element has no box of its own: it is the text and boxes inside it, one
         // rectangle per line
-        let document = self.document.borrow();
         // but a part of a drawing that draws nothing has no size, whatever is in it
         if document
             .element(node)
@@ -2226,19 +2248,24 @@ impl ScriptRuntime {
         {
             return Vec::new();
         }
-        let index = measured.boxes();
+        if let Some(lines) = measured.lines.borrow().get(&node) {
+            return lines.clone();
+        }
         let mut lines: Vec<BoxGeometry> = Vec::new();
-        for part in document
-            .descendants(node)
-            .filter_map(|descendant| index.get(&descendant))
-            .flatten()
-        {
+        // the lines by the half pixel they start in, as a page inside an inline has thousands
+        let mut starting: HashMap<i64, Vec<usize>> = HashMap::default();
+        for part in measured.boxes_inside(&document, node) {
             let rect = part.rect;
-            match lines
-                .iter_mut()
-                .find(|line| (line.rect.y - rect.y).abs() < 0.5)
-            {
+            let start = (f64::from(rect.y) * 2.0).floor() as i64;
+            let near = (start - 1..=start + 1)
+                .filter_map(|start| starting.get(&start))
+                .flatten()
+                .copied()
+                .filter(|&line| (lines[line].rect.y - rect.y).abs() < 0.5)
+                .min();
+            match near {
                 Some(line) => {
+                    let line = &mut lines[line];
                     let left = line.rect.x.min(rect.x);
                     let right = (line.rect.x + line.rect.width).max(rect.x + rect.width);
                     let bottom = (line.rect.y + line.rect.height).max(rect.y + rect.height);
@@ -2258,25 +2285,30 @@ impl ScriptRuntime {
                         height: (a.y + a.height).max(b.y + b.height) - top,
                     };
                 }
-                None => lines.push(BoxGeometry {
-                    rect,
-                    client: part.client,
-                    transform: part.transform,
-                    border: Default::default(),
-                    client_insets: (0.0, 0.0),
-                    position: part.position,
-                    scrollport: rect,
-                    scroll_size: part.scroll_size,
-                    margin: Default::default(),
-                    inset: Default::default(),
-                    moved: part.moved,
-                    contains_absolute: false,
-                    edge_base: None,
-                    inline: true,
-                    zoom: part.zoom,
-                }),
+                None => {
+                    starting.entry(start).or_default().push(lines.len());
+                    lines.push(BoxGeometry {
+                        rect,
+                        client: part.client,
+                        transform: part.transform,
+                        border: Default::default(),
+                        client_insets: (0.0, 0.0),
+                        position: part.position,
+                        scrollport: rect,
+                        scroll_size: part.scroll_size,
+                        margin: Default::default(),
+                        inset: Default::default(),
+                        moved: part.moved,
+                        contains_absolute: false,
+                        edge_base: None,
+                        inline: true,
+                        zoom: part.zoom,
+                    });
+                }
             }
         }
+        let mut kept = measured.lines.borrow_mut();
+        kept.insert(node, lines.clone());
         lines
     }
 
@@ -2752,18 +2784,38 @@ impl ScriptRuntime {
 
     // an element whose display is contents has no box, only its children have
     fn displays_contents(&mut self, node: NodeId) -> bool {
-        self.measure()
-            .is_some_and(|measured| measured.lookup_boxes(node).is_empty())
-            && self
-                .with_computed_styles(Some(node), |stylesheet, document, state| {
-                    let (style, _) = stylesheet.computed_style(document, node, state)?;
-                    Some(style.display == crate::Display::Contents)
-                })
-                .unwrap_or(false)
+        self.measure().is_some_and(|measured| {
+            measured
+                .lookup_boxes(&self.document.borrow(), node)
+                .is_empty()
+        }) && self
+            .with_computed_styles(Some(node), |stylesheet, document, state| {
+                let (style, _) = stylesheet.computed_style(document, node, state)?;
+                Some(style.display == crate::Display::Contents)
+            })
+            .unwrap_or(false)
     }
 
     // the nearest ancestor that places absolute boxes or is zoomed apart from the element, or the
     // body, that offsetTop and offsetLeft measure from
+    // the first of a node's boxes, without the rest of what an inline element holds
+    fn first_box(&self, node: NodeId) -> Option<BoxGeometry> {
+        let measured = self.measure()?;
+        let document = self.document.borrow();
+        let first = |node| measured.lookup_boxes(&document, node).first().copied();
+        first(node).or_else(|| {
+            // a part of a drawing that draws nothing has no size, whatever is in it
+            document
+                .element(node)
+                .filter(|element| element.namespace != crate::dom::Namespace::Svg)?;
+            let part = document.descendants(node).find_map(first)?;
+            Some(BoxGeometry {
+                contains_absolute: false,
+                ..part
+            })
+        })
+    }
+
     fn offset_parent(&self, node: NodeId) -> Option<NodeId> {
         let own = *self.node_boxes(node).first()?;
         let document = self.document.borrow();
@@ -2779,8 +2831,7 @@ impl ScriptRuntime {
                 return Some(ancestor);
             }
             let positioned = self
-                .node_boxes(ancestor)
-                .first()
+                .first_box(ancestor)
                 .is_some_and(|geometry| geometry.contains_absolute || geometry.zoom != own.zoom);
             // a table and its cells are only offset parents of a box that is not positioned
             if positioned

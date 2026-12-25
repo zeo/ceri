@@ -6407,29 +6407,35 @@ impl LayoutDocument {
             .flat_map(|piece| document.ancestors(piece.place.node))
             .collect::<std::collections::HashSet<_>>();
         let inside = |node: NodeId| document.is_inclusive_ancestor(host, node);
-        walk_boxes(&self.root, self.place(), &inside, &mut |node, geometry| {
-            let is_break = document
-                .element(node)
-                .is_some_and(|element| element.name == "br");
-            let place = if is_break {
-                document
-                    .parent(node)
-                    .zip(document.index_in_parent(node))
-                    .map(|(node, offset)| crate::dom::Boundary { node, offset })
-            } else {
-                let empty = !geometry.inline
-                    && !filled.contains(&node)
-                    && document
-                        .descendants(node)
-                        .all(|inner| document.element(inner).is_none());
-                empty.then_some(crate::dom::Boundary { node, offset: 0 })
-            };
-            pieces.extend(place.map(|place| HostPiece {
-                rect: geometry.rect,
-                place,
-                run: None,
-            }));
-        });
+        walk_boxes(
+            &self.root,
+            self.place(),
+            &inside,
+            &|_| true,
+            &mut |node, geometry| {
+                let is_break = document
+                    .element(node)
+                    .is_some_and(|element| element.name == "br");
+                let place = if is_break {
+                    document
+                        .parent(node)
+                        .zip(document.index_in_parent(node))
+                        .map(|(node, offset)| crate::dom::Boundary { node, offset })
+                } else {
+                    let empty = !geometry.inline
+                        && !filled.contains(&node)
+                        && document
+                            .descendants(node)
+                            .all(|inner| document.element(inner).is_none());
+                    empty.then_some(crate::dom::Boundary { node, offset: 0 })
+                };
+                pieces.extend(place.map(|place| HostPiece {
+                    rect: geometry.rect,
+                    place,
+                    run: None,
+                }));
+            },
+        );
         pieces
     }
 
@@ -7263,9 +7269,42 @@ impl LayoutDocument {
     pub(crate) fn find_node_boxes(&self, target: NodeId) -> Vec<BoxGeometry> {
         let mut boxes = Vec::new();
         let wanted = |node| node == target;
-        walk_boxes(&self.root, self.place(), &wanted, &mut |_, geometry| {
-            boxes.push(geometry);
-        });
+        walk_boxes(
+            &self.root,
+            self.place(),
+            &wanted,
+            &|_| true,
+            &mut |_, geometry| {
+                boxes.push(geometry);
+            },
+        );
+        boxes
+    }
+
+    // the boxes of a node, or of all that is inside it, without a look at the rest of the page:
+    // a box stands in those of the nodes above its own in the flat tree
+    pub(crate) fn boxes_of(
+        &self,
+        document: &Document,
+        target: NodeId,
+        inside: &crate::hashing::HashSet<NodeId>,
+    ) -> HashMap<NodeId, Vec<BoxGeometry>> {
+        let mut above = crate::hashing::HashSet::default();
+        let mut waiting = vec![target];
+        while let Some(node) = waiting.pop() {
+            if above.insert(node) {
+                waiting.extend(document.parent(node));
+                waiting.extend(flat_parent(document, node));
+            }
+        }
+        let mut boxes: HashMap<NodeId, Vec<BoxGeometry>> = HashMap::default();
+        walk_boxes(
+            &self.root,
+            self.place(),
+            &|node| node == target || inside.contains(&node),
+            &|node| above.contains(&node) || inside.contains(&node),
+            &mut |node, geometry| boxes.entry(node).or_default().push(geometry),
+        );
         boxes
     }
 
@@ -7279,6 +7318,7 @@ impl LayoutDocument {
         walk_boxes(
             &self.root,
             self.place(),
+            &|_| true,
             &|_| true,
             &mut |node, geometry| {
                 index.entry(node).or_default().push(geometry);
@@ -8870,6 +8910,7 @@ fn walk_boxes(
     layout: &LayoutBox,
     above: Place,
     wanted: &impl Fn(NodeId) -> bool,
+    through: &impl Fn(NodeId) -> bool,
     found: &mut impl FnMut(NodeId, BoxGeometry),
 ) {
     let offset = visual_offset_for(layout, above.offset);
@@ -8940,8 +8981,13 @@ fn walk_boxes(
                 ..place
             };
             walk_text(&fo.layout, &place, wanted, found);
-            for child in &fo.layout.children {
-                walk_boxes(child, place, wanted, found);
+            for child in fo
+                .layout
+                .children
+                .iter()
+                .filter(|child| through(child.node))
+            {
+                walk_boxes(child, place, wanted, through, found);
             }
         }
     }
@@ -8959,8 +9005,8 @@ fn walk_boxes(
         ..place
     };
     walk_text(layout, &inside, wanted, found);
-    for child in &layout.children {
-        walk_boxes(child, inside, wanted, found);
+    for child in layout.children.iter().filter(|child| through(child.node)) {
+        walk_boxes(child, inside, wanted, through, found);
     }
 }
 

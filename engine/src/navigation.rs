@@ -19139,6 +19139,51 @@ b</code></pre>
         assert_eq!(frames_in_a_second(Some(144_000)), 166);
     }
 
+    // an inline around a whole page has no box and thousands of lines
+    #[test]
+    fn boxes_are_found_through_inlines_slots_and_generated_boxes() {
+        let rows = "<div class='row'><b>x</b></div>".repeat(1200);
+        let mut browser = Browser::new(bundle(&format!(
+            r##"<style>
+                body {{ margin: 0 }} .row {{ height: 10px }} #far {{ position: absolute; top: 7px; left: 3px }}
+                #cell {{ display: table-cell; width: 40px; height: 12px }}
+            </style>
+            <page-app><div id="top" style="height: 20px"></div>
+            <div style="position: relative"><a><span id="line">words</span><div id="far">y</div></a></div>
+            <div id="host"><template shadowrootmode="open"><p style="margin: 0; padding: 4px"><slot></slot></p></template><i id="slotted">z</i></div>
+            <p style="margin: 0"><i id="cell"></i></p>
+            <svg id="svg" width="20" height="10"><rect id="rect" x="2" width="9" height="5"></rect><g id="none"></g></svg>
+            <div id="gone" hidden><img id="img"></div>{rows}<div id="last">end</div></page-app>"##
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut run = |script: &str| browser.evaluate_script(script).expect("the script runs");
+        assert_eq!(run("document.getElementById('far').offsetTop"), "7");
+        assert_eq!(
+            run("document.getElementById('far').offsetParent.tagName"),
+            "DIV"
+        );
+        assert_eq!(
+            run("document.getElementById('last').offsetParent.tagName"),
+            "BODY"
+        );
+        assert_eq!(run("document.getElementById('img').width"), "0");
+        let boxes = r#"["top", "line", "far", "slotted", "cell", "svg", "rect", "none", "gone", "last"]
+            .map((id) => {
+                const { x, y, width, height } = document.getElementById(id).getBoundingClientRect();
+                return [id, x, y, width, height].join(" ");
+            }).join()"#;
+        let few = run(boxes);
+        // enough questions have every box looked up at once
+        run("for (const row of document.querySelectorAll('.row')) row.offsetHeight");
+        assert_eq!(run(boxes), few);
+        assert_eq!(
+            run("document.querySelector('page-app').getClientRects().length > 1200"),
+            "true"
+        );
+    }
+
     #[test]
     fn a_base_element_added_later_moves_where_addresses_lead() {
         let mut browser = Browser::new(bundle("<a id='a' href='x'>x</a>"));
