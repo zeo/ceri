@@ -2505,8 +2505,10 @@ fn for_each_flow_child<'a>(
                             node: holder,
                             generated: Some((table(part.node), "")),
                         };
+                        let before_style = crate::css::moment_reports();
                         let style = stylesheet.style_for_rc(table.style_context(parent, state));
-                        visit(Child::Element(table), Some((style, false)), parent);
+                        let momentary = crate::css::moment_reports() != before_style;
+                        visit(Child::Element(table), Some((style, momentary)), parent);
                         return;
                     }
                 }
@@ -2561,8 +2563,10 @@ fn for_each_table_child<'a>(
                 generated: Some((PseudoElement::AnonymousCell(start), content)),
                 ..node
             };
+            let before = crate::css::moment_reports();
             let style = stylesheet.style_for_rc(cell.style_context(parent, state));
-            visit(cell, style, false);
+            let momentary = crate::css::moment_reports() != before;
+            visit(cell, style, momentary);
         }
     });
 }
@@ -18021,8 +18025,10 @@ fn layout_vertical_block_element(
                     );
                 }
                 Child::Element(sub) => {
+                    let before_style = crate::css::moment_reports();
                     let sub_style =
                         stylesheet.style_for_rc(sub.style_context(&inline_parent, style_state));
+                    let sub_momentary = crate::css::moment_reports() != before_style;
                     if sub_style.display == Display::None || sub_style.position.is_out_of_flow() {
                         continue;
                     }
@@ -18067,7 +18073,7 @@ fn layout_vertical_block_element(
                             style_state,
                             track_viewport,
                         },
-                        pre_style: Some((sub_style.clone(), false)),
+                        pre_style: Some((sub_style.clone(), sub_momentary)),
                     }) {
                         let inline_adv =
                             atomic.rect.height + atomic.margin.top + atomic.margin.bottom;
@@ -24605,13 +24611,14 @@ fn finalize_subgrid(
 struct TableRow<'a> {
     node: Option<(Subject<'a>, Rc<Style>)>,
     group: usize,
-    cells: Vec<(Subject<'a>, Rc<Style>)>,
+    cells: Vec<(Subject<'a>, Rc<Style>, bool)>,
     momentary: bool,
 }
 
 struct TableCellSlot<'a> {
     node: Subject<'a>,
     style: Rc<Style>,
+    style_momentary: bool,
     row: usize,
     column: usize,
     rows: usize,
@@ -25655,7 +25662,11 @@ fn collect_table_structure<'a>(
                                     });
                                     rows.len() - 1
                                 });
-                                rows[row].cells.push((grandchild, grandchild_style));
+                                rows[row].cells.push((
+                                    grandchild,
+                                    grandchild_style,
+                                    grandchild_momentary,
+                                ));
                             }
                         },
                     );
@@ -25683,7 +25694,7 @@ fn collect_table_structure<'a>(
                         });
                     }
                     if let Some(row) = rows.last_mut() {
-                        row.cells.push((child, child_style));
+                        row.cells.push((child, child_style, child_momentary));
                     }
                 }
             }
@@ -25849,9 +25860,9 @@ fn collect_table_cells<'a>(
                 stylesheet,
                 &row_parent,
                 style_state,
-                |cell, cell_style, _| {
+                |cell, cell_style, momentary| {
                     if !cell_style.position.is_out_of_flow() {
-                        row.cells.push((cell, cell_style));
+                        row.cells.push((cell, cell_style, momentary));
                     }
                 },
             );
@@ -25869,7 +25880,7 @@ fn collect_table_cells<'a>(
         let row_cells_start = cells.len();
         let mut column = 0;
         let mut row_has_unclamped_rowspan = row_has_rowspan[row_index];
-        for &(cell, ref cell_style) in &row.cells {
+        for &(cell, ref cell_style, style_momentary) in &row.cells {
             while occupied[row_index].get(column).copied().unwrap_or(false) {
                 column += 1;
             }
@@ -25899,6 +25910,7 @@ fn collect_table_cells<'a>(
             cells.push(TableCellSlot {
                 node: cell,
                 style: cell_style.clone(),
+                style_momentary,
                 row: row_index,
                 column,
                 rows: spanned_rows,
@@ -26473,7 +26485,8 @@ fn table_column_limits(
                 containing_height: None,
                 own_width,
                 definite: true,
-                pre_style: use_collapsed_grid.then(|| (Rc::clone(&cell.style), false)),
+                pre_style: use_collapsed_grid
+                    .then(|| (Rc::clone(&cell.style), cell.style_momentary)),
             },
             minimum,
         )
@@ -26748,7 +26761,7 @@ fn plain_row_cells<'a>(
         stylesheet,
         row_parent,
         style_state,
-        |node, style, _| {
+        |node, style, style_momentary| {
             if style.position.is_out_of_flow() {
                 return;
             }
@@ -26760,6 +26773,7 @@ fn plain_row_cells<'a>(
             cells.push(TableCellSlot {
                 node,
                 style,
+                style_momentary,
                 row,
                 column,
                 rows: 1,
@@ -27082,7 +27096,7 @@ impl TableRowLayoutCtx<'_> {
             },
             pre_style: self
                 .use_collapsed_grid
-                .then(|| (Rc::clone(&cell.style), false)),
+                .then(|| (Rc::clone(&cell.style), cell.style_momentary)),
         });
         // a cell with nothing in it paints no borders or backgrounds under empty-cells: hide,
         // which collapsed borders ignore
@@ -32493,17 +32507,28 @@ impl<'b, 'r, 'doc> BlockInlineTarget<'b, 'r, 'doc> {
         &mut self,
         child: Subject<'_>,
         child_style: Rc<Style>,
+        child_momentary: bool,
         effective_parent: &ParentStyle,
         text: &mut Vec<TextRun>,
         line: &mut InlineLine,
     ) {
         match self {
-            Self::Flow(host) => {
-                host.place_block(child, child_style, false, effective_parent, text, line)
-            }
-            Self::Columns(host) => {
-                host.place_block(child, child_style, false, effective_parent, text, line)
-            }
+            Self::Flow(host) => host.place_block(
+                child,
+                child_style,
+                child_momentary,
+                effective_parent,
+                text,
+                line,
+            ),
+            Self::Columns(host) => host.place_block(
+                child,
+                child_style,
+                child_momentary,
+                effective_parent,
+                text,
+                line,
+            ),
         }
     }
 }
@@ -32599,9 +32624,11 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     line: &mut InlineLine,
     mut split: Option<&mut BlockInlineTarget<'b, 'r, 'doc>>,
 ) {
+    let before_style = crate::css::moment_reports();
     let style = input
         .stylesheet
         .style_for_rc(input.node.style_context(&input.parent, input.style_state));
+    let momentary = crate::css::moment_reports() != before_style;
     if style.display == Display::None {
         return;
     }
@@ -32634,7 +32661,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     if !style.display.is_inline_level()
         && let Some(target) = split.as_deref_mut()
     {
-        target.place_block(input.node, style, &input.parent, text, line);
+        target.place_block(input.node, style, momentary, &input.parent, text, line);
         return;
     }
     if matches!(
@@ -37531,6 +37558,18 @@ mod tests {
         }
     }
 
+    // has whatever takes on the animation run it since the page began
+    fn start_animations(document: &Document, name: &str, state: &mut StyleState) {
+        let runs = vec![(
+            name.to_string(),
+            Some(crate::keyframes::EffectClock::from(0.0)),
+        )];
+        let clocks = document
+            .connected_elements()
+            .map(|(node, _)| (node, runs.clone()));
+        state.animation_clocks = crate::css::Shared::new(clocks.collect());
+    }
+
     fn check_kept_layouts_after_writes(markup: &str, steps: usize) {
         let mut document = Document::parse_markup(markup).expect("document should parse");
         document.attach_declarative_shadows(document.root());
@@ -37676,6 +37715,10 @@ mod tests {
                     .insert(element, (0.0, offset));
             }
             state.clock += 130;
+            if let Some((_, frames)) = markup.split_once("@keyframes ") {
+                let name = frames.split_whitespace().next().expect("a name");
+                start_animations(&document, name, &mut state);
+            }
             // a page lays out again where its containers came out at other sizes
             for _ in 0..2 {
                 let kept = layout_with_state(&document, &stylesheet, viewport, &state);
@@ -37880,6 +37923,54 @@ mod tests {
                 let list = find(&Rc::new(kept.root), list).expect("list");
                 let last = last.replace(list.clone());
                 assert!(last.is_none_or(|last| Rc::ptr_eq(&last, &list)), "{scroll}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_moves_with_the_clock_moves_wherever_it_stands() {
+        for body in [
+            r#"<a><div class="spin"></div></a>"#,
+            r#"<div style="columns: 2"><a><div class="spin"></div></a></div>"#,
+            r#"<a><span><div class="spin">x</div></span></a>"#,
+            r#"<div style="writing-mode: vertical-rl"><a><b class="spin" style="display: inline-block"></b></a></div>"#,
+            r#"<div style="writing-mode: vertical-rl"><a><div class="spin"></div></a></div>"#,
+            r#"<table><tr><td class="spin"></td><td>x</td></tr></table>"#,
+            r#"<table style="border-collapse: collapse"><tr><td class="spin"></td><td>x</td></tr></table>"#,
+            r#"<table style="border-collapse: collapse; table-layout: fixed; width: 90px"><tr><td class="spin"></td></tr></table>"#,
+            r#"<div class="spin"><i style="display: table-cell; padding: inherit"></i></div>"#,
+            r#"<b class="spin" style="float: left"></b><b class="spin" style="display: inline-block"></b>"#,
+            r#"<table><caption class="spin"></caption><tr><td>x</td></tr></table>"#,
+            r#"<ul><li><a><p class="spin">x</p></a></li></ul>"#,
+            r#"<div style="display: contents"><div class="spin"></div></div>"#,
+        ] {
+            for around in ["block", "flex", "inline-grid", "table"] {
+                let markup = format!(
+                    r#"<style>
+                .spin {{ height: 9px; animation: grow 1s linear infinite }}
+                @keyframes grow {{ from {{ padding: 1px; opacity: 0 }} to {{ padding: 30px; opacity: 1 }} }}
+                </style><p id="other">x</p><div style="display: {around}; overflow: auto; height: 20px"><div>words {body}<p>more</p></div></div>"#
+                );
+                let mut document = Document::parse_markup(&markup).expect("document should parse");
+                let stylesheet =
+                    Stylesheet::parse(&document.style_text()).expect("css should parse");
+                let viewport = Size {
+                    width: 400.0,
+                    height: 300.0,
+                };
+                let other = document.find_element_by_id("other").expect("other");
+                let mut state = StyleState::default();
+                start_animations(&document, "grow", &mut state);
+                for step in 0..6 {
+                    document.set_style_property(other, "height", format!("{step}px"));
+                    let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+                    let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+                    assert!(
+                        same_after_move(&fresh.root, &kept.root),
+                        "{step} {around} {body}"
+                    );
+                    state.clock += 130;
+                }
             }
         }
     }
