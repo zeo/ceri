@@ -12205,7 +12205,8 @@ impl SvgRasters {
         self.clock += 1;
         let clock = self.clock;
         let entry = self.entries.iter_mut().find(|entry| {
-            entry.key == key && (Rc::ptr_eq(&entry.scene, scene) || entry.scene == *scene)
+            entry.key == key
+                && (Rc::ptr_eq(&entry.scene, scene) || crate::svg::draws_same(&entry.scene, scene))
         })?;
         entry.used = clock;
         Some(entry.image.clone())
@@ -18013,6 +18014,27 @@ mod tests {
         // an equal scene built again by a later layout finds the raster too
         let again = Rc::new((*scenes[0]).clone());
         assert!(rasters.find(&again, [1, 0, 0, 2000, 1400]).is_some());
+        // so does the same drawing in an element made anew
+        let copy =
+            Document::parse_markup("<p></p><svg viewBox='0 0 10 10'><path d='M0 0h5v5z'/></svg>")
+                .expect("document should parse");
+        let copy = crate::layout::layout(
+            &copy,
+            &stylesheet,
+            Size {
+                width: 20.0,
+                height: 20.0,
+            },
+        );
+        let mut stack = vec![&copy.root];
+        let mut anew = None;
+        while let Some(layout_box) = stack.pop() {
+            anew = layout_box.svg.clone().or(anew);
+            stack.extend(layout_box.children.iter().map(|child| &**child));
+        }
+        let anew = anew.expect("the copy should have a scene");
+        assert!(anew != scenes[0]);
+        assert!(rasters.find(&anew, [1, 0, 0, 2000, 1400]).is_some());
         rasters.keep(&scenes[1], [1, 0, 0, 2000, 1400], big());
         rasters.find(&scenes[0], [1, 0, 0, 2000, 1400]);
         // a third raster passes the budget, and the one used longest ago goes

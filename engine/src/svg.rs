@@ -6105,6 +6105,11 @@ fn build_filter(
     (!primitives.is_empty()).then_some((primitives, region))
 }
 
+// whether both rasterize alike, whichever elements they were built from
+pub(crate) fn draws_same(one: &Scene, other: &Scene) -> bool {
+    one.items == other.items
+}
+
 // paints the scene into the image, with `transform` mapping the scene's border box space to
 // image pixels
 pub(crate) fn rasterize(scene: &Scene, image: &mut Image, transform: Affine) {
