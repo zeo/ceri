@@ -1774,7 +1774,26 @@ struct LoadedResource {
     resource: Resource,
 }
 
+// the scripts of a page that run once it is parsed, for a page that is drawn before them
+struct Unfinished {
+    url: AppUrl,
+    base: AppUrl,
+    policies: Rc<Policies>,
+    scripts: PageScripts,
+    // the page's source, for a debugger
+    html: Option<String>,
+}
+
+struct PageScripts {
+    all: Vec<PageScript>,
+    // how many of them run before the parser is done, the rest after
+    blocking: usize,
+}
+
+type PageScript = (NodeId, Option<String>, ScriptSource);
+
 struct Page {
+    unfinished: Option<Unfinished>,
     document: Rc<RefCell<Document>>,
     runtime: Box<ScriptRuntime>,
     // the parsed stylesheet, shared with the runtime so script can lay out the document to
@@ -1899,6 +1918,8 @@ pub struct Browser {
     time_zone: Option<Rc<dyn crate::TimeZone>>,
     // whether pages run by the real clock, as in a window, or by the steps a host takes
     real_time: bool,
+    // whether a page may be drawn before its deferred scripts run, which finish_page then runs
+    draws_early: bool,
     locale: Option<String>,
     // the policy the app sets on its own documents, over whatever they declare themselves
     content_security_policy: Option<String>,
@@ -2310,6 +2331,7 @@ impl Browser {
             media_encoder: None,
             time_zone: None,
             real_time: false,
+            draws_early: false,
             locale: None,
             content_security_policy: None,
             display: None,
@@ -2479,6 +2501,72 @@ impl Browser {
     // the local time zone scripts see through Date; without one, local time is UTC
     pub(crate) fn follow_real_time(&mut self) {
         self.real_time = true;
+    }
+
+    pub(crate) fn draw_early(&mut self) {
+        self.draws_early = true;
+    }
+
+    // whether the page has scripts left to run, and its load events after them
+    pub(crate) fn is_unfinished(&self) -> bool {
+        (self.page.as_ref()).is_some_and(|page| page.unfinished.is_some())
+    }
+
+    // runs what a page that was drawn early left for after
+    pub(crate) fn finish_page(&mut self) -> Result<bool, NavigationError> {
+        let Some(mut page) = self.page.take() else {
+            return Ok(false);
+        };
+        if let Some(rest) = page.unfinished.take() {
+            let started = std::time::Instant::now();
+            let runtime = &mut page.runtime;
+            let run = rest.scripts.blocking..rest.scripts.all.len();
+            let html = rest.html.as_deref();
+            self.execute_scripts(&rest.url, html, &rest.scripts, run, &rest.policies, runtime);
+            self.end_parsing(&rest.url, &rest.base, &page.layout_inputs, runtime);
+            if let Err(error) = runtime.apply_autofocus() {
+                runtime.report(error.to_string());
+            }
+            self.last_script_ms
+                .set(started.elapsed().as_secs_f64() * 1000.0);
+            runtime.clear_measured();
+            let _ = runtime.collect_garbage();
+            crate::release_memory();
+        }
+        self.page = Some(page);
+        self.process_pending_navigation()?;
+        Ok(true)
+    }
+
+    fn end_parsing(
+        &self,
+        url: &AppUrl,
+        base: &AppUrl,
+        layout_inputs: &RefCell<LayoutInputs>,
+        runtime: &mut ScriptRuntime,
+    ) {
+        self.read_parsed_sheets(url, base, layout_inputs, runtime);
+        if let Err(error) = runtime.finish_parsing() {
+            runtime.report(format!("page load events failed: {error}"));
+        }
+    }
+
+    // takes in the sheets that scripts have changed or the parser came to since
+    fn read_parsed_sheets(
+        &self,
+        url: &AppUrl,
+        base: &AppUrl,
+        layout_inputs: &RefCell<LayoutInputs>,
+        runtime: &ScriptRuntime,
+    ) {
+        let provider = runtime.resource_provider();
+        refresh_stylesheet(
+            &runtime.document().borrow(),
+            layout_inputs,
+            base,
+            &|target, asks| self.load_sheet_resource(provider.as_deref(), url, target, asks),
+        );
+        layout_inputs.borrow_mut().unparsed_sheets = None;
     }
 
     pub fn with_time_zone(mut self, time_zone: Rc<dyn crate::TimeZone>) -> Self {
@@ -3265,26 +3353,22 @@ impl Browser {
         // what the page before saves as it is left is there for this one
         self.leave_page();
         runtime.begin_loading();
-        self.execute_scripts(
-            &url,
-            html,
-            &script_sources,
-            blocking_scripts,
-            &policies,
-            &mut runtime,
-        );
-        let provider = runtime.resource_provider();
-        refresh_stylesheet(
-            &document.borrow(),
-            &layout_inputs,
-            &base,
-            &|target, asks| self.load_sheet_resource(provider.as_deref(), &url, target, asks),
-        );
-        layout_inputs.borrow_mut().unparsed_sheets = None;
-        if let Err(error) = runtime.finish_parsing() {
-            runtime.report(format!("page load events failed: {error}"));
+        let scripts = PageScripts {
+            all: script_sources,
+            blocking: blocking_scripts,
+        };
+        let early = self.draws_early && self.web_mode && scripts.blocking < scripts.all.len();
+        let run = 0..match early {
+            true => scripts.blocking,
+            false => scripts.all.len(),
+        };
+        self.execute_scripts(&url, html, &scripts, run, &policies, &mut runtime);
+        if early {
+            self.read_parsed_sheets(&url, &base, &layout_inputs, &runtime);
+        } else {
+            self.end_parsing(&url, &base, &layout_inputs, &mut runtime);
         }
-        if let Err(error) = runtime.apply_autofocus() {
+        if !early && let Err(error) = runtime.apply_autofocus() {
             let error = NavigationError::Script(error.to_string());
             let status = recovery_status(&error);
             self.install_error_page(&url, status, &error.to_string());
@@ -3306,7 +3390,15 @@ impl Browser {
             )
         }));
         self.drop_page();
+        let unfinished = early.then(|| Unfinished {
+            url: url.clone(),
+            base,
+            policies,
+            scripts,
+            html: inspecting.then_some(source),
+        });
         self.page = Some(Page {
+            unfinished,
             document,
             runtime,
             layout_inputs,
@@ -6781,9 +6873,9 @@ impl Browser {
         &self,
         page: &AppUrl,
         html: Option<&str>,
-        sources: &[(NodeId, Option<String>, ScriptSource)],
-        // how many sources run before the parser is done, the rest after
-        blocking: usize,
+        scripts: &PageScripts,
+        // which of them to run now
+        run: std::ops::Range<usize>,
         policies: &Policies,
         runtime: &mut ScriptRuntime,
     ) {
@@ -6802,7 +6894,9 @@ impl Browser {
         };
         // modules run after classic scripts, so each kind keeps its own place in the source
         let mut cursors = [0, 0];
-        for (index, (node, nonce, source)) in sources.iter().enumerate() {
+        let blocking = scripts.blocking;
+        for index in run {
+            let (node, nonce, source) = &scripts.all[index];
             if (1..=blocking).contains(&index) {
                 runtime.parse_on();
             }
@@ -7034,6 +7128,7 @@ impl Browser {
         runtime.set_layout_inputs(layout_inputs.clone());
         self.drop_page();
         self.page = Some(Page {
+            unfinished: None,
             runtime,
             document,
             layout_inputs,
@@ -7138,7 +7233,7 @@ fn read_page_ahead(
     base: &AppUrl,
     document: &Document,
     sheets: &[SheetSource],
-    scripts: &[(NodeId, Option<String>, ScriptSource)],
+    scripts: &[PageScript],
 ) {
     let policies = document.content_security_policy();
     let read = |directive, reference: &str, nonce: &Option<String>, asks: &ElementLoad| {

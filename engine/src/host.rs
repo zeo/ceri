@@ -1401,6 +1401,7 @@ fn run_live_engine_worker(
         disable_background_throttling();
     }
     host.browser.follow_real_time();
+    host.browser.draw_early();
     host.browser.set_pause_source(Rc::new(PausedQueue {
         commands: commands.clone(),
         queued: queued.clone(),
@@ -1430,9 +1431,16 @@ fn run_live_engine_worker(
     // a render that failed leaves the page stale, and asking again at once would fail the
     // same way for as long as the page lives
     const RETRY_AFTER: Duration = Duration::from_secs(1);
+    const FIRST_FRAME_WITHIN: Duration = Duration::from_millis(200);
+    // when the scripts of a page that nobody draws run
+    const SCRIPTS_WITHIN: Duration = Duration::from_millis(500);
     let mut failed_at: Option<Instant> = None;
     // whether work from another thread waits for the page's next turn
     let mut woken = false;
+    // since when a page with scripts left to run has waited for its first frame, which comes
+    // before them unless nobody asks for one
+    let mut undrawn: Option<Instant> = None;
+    let mut unfinished = false;
     loop {
         let frame = Duration::from_millis(host.browser.frame_interval());
         // timers, frame callbacks, css animations and the window asking again as each frame
@@ -1446,11 +1454,10 @@ fn run_live_engine_worker(
                 .max(retry)
         });
         // hold timer wakes briefly right after navigation so callers get frame 1 before heavy hydration ticks
-        let hold_for_first_frame = last_frame.is_none()
-            && host.is_dirty()
-            && nav_at.elapsed() < Duration::from_millis(200);
+        let hold_for_first_frame =
+            last_frame.is_none() && host.is_dirty() && nav_at.elapsed() < FIRST_FRAME_WITHIN;
         let wake_ms = if hold_for_first_frame {
-            let remaining = Duration::from_millis(200)
+            let remaining = FIRST_FRAME_WITHIN
                 .saturating_sub(nav_at.elapsed())
                 .as_millis() as u64;
             Some(
@@ -1475,6 +1482,11 @@ fn run_live_engine_worker(
             .into_iter()
             .chain(quiet.filter(|quiet| !quiet.is_zero()))
             .chain((woken && !hold_for_first_frame).then_some(Duration::ZERO))
+            .chain(unfinished.then(|| {
+                undrawn.map_or(Duration::ZERO, |since| {
+                    SCRIPTS_WITHIN.saturating_sub(since.elapsed())
+                })
+            }))
             .min();
         let waiting = Instant::now();
         let command = match held.take().or_else(|| queued.borrow_mut().pop_front()) {
@@ -1534,11 +1546,40 @@ fn run_live_engine_worker(
         let skip_pre_tick = is_explicit_advance
             || (last_frame.is_none()
                 && ((host.is_dirty()
-                    && nav_at.elapsed() < Duration::from_millis(200)
+                    && nav_at.elapsed() < FIRST_FRAME_WITHIN
                     && command.is_none())
                     || command
                         .as_ref()
                         .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }))));
+        let finishes = match &command {
+            Some(
+                EngineWorkerCommand::Navigate { .. }
+                | EngineWorkerCommand::GoBack { .. }
+                | EngineWorkerCommand::GoForward { .. }
+                | EngineWorkerCommand::Reload { .. }
+                | EngineWorkerCommand::Shutdown,
+            ) => false,
+            Some(
+                EngineWorkerCommand::Evaluate { .. }
+                | EngineWorkerCommand::QueryDom { .. }
+                | EngineWorkerCommand::PrintPdf { .. },
+            ) => true,
+            // a frame that was asked for comes first however late
+            Some(EngineWorkerCommand::Render { .. }) if undrawn.is_some() => false,
+            _ => {
+                undrawn.is_none_or(|since| deferred.is_empty() && since.elapsed() >= SCRIPTS_WITHIN)
+            }
+        };
+        if unfinished && finishes {
+            if let Err(error) = host.finish_page() {
+                send(EngineWorkerEvent::Failed(error));
+                break;
+            }
+            // what the scripts took is not time the page has run
+            last_tick = Instant::now();
+            undrawn = None;
+            unfinished = false;
+        }
         if !skip_pre_tick {
             woken = false;
             let gone = last_tick.elapsed().as_millis() as u64;
@@ -1610,6 +1651,10 @@ fn run_live_engine_worker(
             last_frame = None;
             failed_at = None;
         }
+        if host.browser.is_unfinished() != unfinished {
+            unfinished = !unfinished;
+            undrawn = unfinished.then(Instant::now);
+        }
         host.browser.flush_inspector();
         if let Some(event) = event {
             if accessibility.is_active()
@@ -1638,6 +1683,7 @@ fn run_live_engine_worker(
                 announced = false;
                 failed_at = result.is_err().then_some(started);
                 if matches!(result, Ok(Some(_))) {
+                    undrawn = None;
                     if last_frame.is_none() {
                         last_tick = Instant::now();
                     }
@@ -2155,6 +2201,14 @@ impl EngineHost {
         self.browser.sample_transitions(self.viewport)?;
         self.dirty = true;
         Ok(status)
+    }
+
+    fn finish_page(&mut self) -> Result<(), NavigationError> {
+        if self.browser.finish_page()? {
+            self.browser.sample_transitions(self.viewport)?;
+            self.dirty = true;
+        }
+        Ok(())
     }
 
     pub fn click_id(&mut self, id: &str) -> Result<bool, NavigationError> {
@@ -9368,6 +9422,115 @@ b
             }
             thread::sleep(Duration::from_millis(5));
         }
+        worker.shutdown();
+    }
+
+    // a page with a script that takes a while and runs once the page is parsed
+    struct DeferredSite;
+
+    impl ResourceProvider for DeferredSite {
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            let (kind, body) = match url.path() {
+                "/slow.js" => (
+                    "text/javascript",
+                    "log.push(document.readyState, document.body.style.color);
+                    const until = Date.now() + 700;
+                    while (Date.now() < until);
+                    document.body.style.background = 'rgb(0, 0, 255)';",
+                ),
+                _ => (
+                    "text/html",
+                    "<head><script>const log = [];
+                    for (const kind of ['DOMContentLoaded', 'load'])
+                        addEventListener(kind, () => log.push(kind));</script>
+                    <script defer src='/slow.js'></script></head>
+                    <body style='margin: 0; background: rgb(255, 0, 0)'>
+                    <a href='/next' style='display: block; height: 50px'>next</a>
+                    <script>document.body.style.color = 'red'</script>",
+                ),
+            };
+            Ok(Some(Resource::new(kind, body.as_bytes().to_vec())))
+        }
+    }
+
+    fn deferred_worker() -> EngineWorker {
+        let view = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        let page = || {
+            let resources = ResourceBundle::default();
+            Ok(
+                Browser::with_resource_provider(resources, Rc::new(DeferredSite))
+                    .with_web_mode(true),
+            )
+        };
+        EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker")
+    }
+
+    fn wait_for<T>(worker: &mut EngineWorker, pick: impl Fn(EngineWorkerEvent) -> Option<T>) -> T {
+        let started = Instant::now();
+        loop {
+            assert!(started.elapsed() < Duration::from_secs(20), "no answer");
+            if let Some(found) = worker.poll().into_iter().find_map(&pick) {
+                return found;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn corner(event: EngineWorkerEvent) -> Option<[u8; 3]> {
+        match event {
+            EngineWorkerEvent::Frame {
+                result: Ok(Some(frame)),
+                ..
+            } => {
+                let pixels = frame.canvas.rgba_pixels();
+                let at = pixels.len() - 4;
+                Some([pixels[at], pixels[at + 1], pixels[at + 2]])
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_page_is_drawn_before_its_deferred_scripts_run() {
+        let mut worker = deferred_worker();
+        worker.navigate("https://defer.test/").expect("navigate");
+        worker.render().expect("render");
+        assert_eq!(wait_for(&mut worker, corner), [255, 0, 0]);
+        wait_for(&mut worker, |event| {
+            matches!(event, EngineWorkerEvent::Invalidated).then_some(())
+        });
+        worker.render().expect("render");
+        assert_eq!(wait_for(&mut worker, corner), [0, 0, 255]);
+        worker.evaluate("log.join()").expect("evaluate");
+        let log = wait_for(&mut worker, |event| match event {
+            EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+            _ => None,
+        });
+        assert_eq!(log.as_deref(), Ok("interactive,red,DOMContentLoaded,load"));
+        worker.shutdown();
+    }
+
+    #[test]
+    fn deferred_scripts_run_when_no_frame_is_asked_for_or_the_page_is_read() {
+        let mut worker = deferred_worker();
+        worker.navigate("https://defer.test/").expect("navigate");
+        worker.evaluate("log.length").expect("evaluate");
+        let read = |event| match event {
+            EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+            _ => None,
+        };
+        assert_eq!(wait_for(&mut worker, read).as_deref(), Ok("4"));
+        worker
+            .navigate("https://defer.test/again")
+            .expect("navigate");
+        thread::sleep(Duration::from_millis(2500));
+        let started = Instant::now();
+        worker.evaluate("log.length").expect("evaluate");
+        assert_eq!(wait_for(&mut worker, read).as_deref(), Ok("4"));
+        assert!(started.elapsed() < Duration::from_millis(600));
         worker.shutdown();
     }
 
