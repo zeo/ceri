@@ -42,9 +42,8 @@ pub(super) struct Part {
 struct Cluster {
     remaining: Option<u64>,
     timecode: Option<i64>,
-    last: Option<i64>,
-    video: bool,
-    audio: bool,
+    video: Option<i64>,
+    audio: Option<i64>,
 }
 
 struct Tag {
@@ -116,12 +115,8 @@ impl Stream {
 
     fn finish_cluster(&mut self, part: &mut Part) -> Result<(), String> {
         let cluster = self.cluster.take().unwrap();
-        let header = self.header.as_ref().unwrap();
-        if cluster.timecode.is_none()
-            || header.video_track_num.is_some() && !cluster.video
-            || header.audio_track_num.is_some() && !cluster.audio
-        {
-            return Err("incomplete webm cluster".into());
+        if cluster.timecode.is_none() {
+            return Err("webm cluster without a timestamp".into());
         }
         part.audio.extend(self.take_vorbis());
         Ok(())
@@ -239,20 +234,23 @@ impl Stream {
             .timecode
             .ok_or("webm block before cluster timestamp")?;
         let block = webm_block(&element, timestamp, header.scale_ns)?;
-        let timestamp = if Some(block.track) == header.audio_track_num {
-            block.timestamp_us.saturating_sub(header.delay_us)
+        // muxers order the tracks against each other with or without the codec delay
+        let (timestamp, last) = if Some(block.track) == header.audio_track_num {
+            let timestamp = block.timestamp_us.saturating_sub(header.delay_us);
+            (timestamp, &mut cluster.audio)
+        } else if Some(block.track) == header.video_track_num {
+            (block.timestamp_us, &mut cluster.video)
         } else {
-            block.timestamp_us
+            return Ok(());
         };
-        if cluster.last.is_some_and(|last| timestamp < last) {
+        if last.is_some_and(|last| timestamp < last) {
             return Err("webm blocks out of order".into());
         }
-        cluster.last = Some(timestamp);
+        *last = Some(timestamp);
         if part.audio.len() + part.video.len() >= MAX_DEMUX_SAMPLES {
             return Err("webm cluster has too many samples".into());
         }
         if Some(block.track) == header.video_track_num {
-            cluster.video = true;
             let time = align(timestamp, self.video_end, header.scale_ns);
             // media source drops the frames between a gap and the next keyframe
             let frame_us = header.frame_us.or(self.frame_us).unwrap_or(0);
@@ -289,7 +287,6 @@ impl Stream {
                 self.first_frame = Some(chunk);
             }
         } else if Some(block.track) == header.audio_track_num {
-            cluster.audio = true;
             if let Some(max_us) = header.vorbis_max_us {
                 if block.payload.first().is_none_or(|b| b & 1 != 0) {
                     return Err("invalid webm vorbis packet".into());
@@ -536,5 +533,49 @@ mod tests {
         let ranges = video.buffered(false);
         assert_eq!(ranges.len(), 2, "{ranges:?}");
         assert!((ranges[1].0 - 4.0).abs() < 0.002, "{ranges:?}");
+    }
+
+    // stream-av's header, then a cluster at each start with blocks of a track, time and payload
+    fn clusters(clusters: &[(u32, &[(u8, i16)])]) -> Vec<u8> {
+        let bytes = include_bytes!("../../../../tests/fixtures/stream-av.webm");
+        let at = bytes
+            .windows(4)
+            .position(|w| w == CLUSTER.to_be_bytes())
+            .unwrap();
+        let mut bytes = bytes[..at].to_vec();
+        for (start, blocks) in clusters {
+            let mut cluster = vec![0xE7, 0x84];
+            cluster.extend(start.to_be_bytes());
+            for (track, time) in *blocks {
+                // a 20 ms opus packet, or a frame whose contents nothing here reads
+                cluster.extend([0xA3, 0x85, 0x80 | track]);
+                cluster.extend(time.to_be_bytes());
+                cluster.extend([0x80, 0x08]);
+            }
+            bytes.extend(CLUSTER.to_be_bytes());
+            bytes.push(0x80 | cluster.len() as u8);
+            bytes.extend(cluster);
+        }
+        bytes
+    }
+
+    #[test]
+    fn tracks_interleave_by_block_time_and_the_last_cluster_can_lack_one() {
+        let mut av = Segments::for_mime("video/webm; codecs=\"vp9,opus\"");
+        let blocks = [(2, 0), (1, 7), (2, 21), (1, 40), (2, 41)];
+        av.append(&clusters(&[(0, &blocks), (61, &[(2, 0)])]))
+            .unwrap();
+        let media = av.media.as_ref().unwrap().lock().unwrap();
+        assert_eq!(media.video_chunks.len(), 2);
+        assert_eq!(media.audio_chunks.len(), 4);
+        drop(media);
+        assert!((av.track_ends().1 - 0.0735).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_track_that_goes_back_in_time_is_rejected() {
+        let mut av = Segments::for_mime("video/webm; codecs=\"vp9,opus\"");
+        let blocks = [(2, 0), (1, 40), (2, 21), (1, 7)];
+        assert!(av.append(&clusters(&[(0, &blocks)])).is_err());
     }
 }
