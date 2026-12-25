@@ -2721,6 +2721,55 @@ fn documents_import_and_adopt_nodes() {
 }
 
 #[test]
+fn importing_a_node_upgrades_the_custom_elements_in_the_copy() {
+    check(&[
+        (
+            "a property set right after the import reaches the element's setter",
+            r#"class Label extends HTMLElement { constructor() { super(); this.seen = []; } set data(value) { this.seen.push(value); } }
+            const t = document.createElement("template"); t.innerHTML = "<div><x-label></x-label></div>";
+            customElements.define("x-label", Label);
+            const label = document.importNode(t.content, true).querySelector("x-label");
+            label.data = "text";
+            console.log(label instanceof Label, Object.hasOwn(label, "data"), label.seen.join());
+            console.log(t.content.querySelector("x-label") instanceof Label);"#,
+            "true false text\nfalse",
+        ),
+        (
+            "upgrades run in tree order over the finished copy, once, and connect on insertion",
+            r#"const log = []; class Part extends HTMLElement { static observedAttributes = ["id"];
+                constructor() { super(); log.push("new " + this.id + " " + this.childNodes.length); }
+                attributeChangedCallback(name, old, value) { log.push(name + " " + old + " " + value); }
+                connectedCallback() { log.push("connected " + this.id); } }
+            const t = document.createElement("template"); t.innerHTML = `<x-part id="a"><x-part id="b"></x-part></x-part><x-part id="c"></x-part>`;
+            customElements.define("x-part", Part);
+            const copy = document.importNode(t.content, true); log.push("imported");
+            document.getElementById("status").append(copy); console.log(log.join());"#,
+            "new a 1,id null a,new b 0,id null b,new c 0,id null c,imported,connected a,connected b,connected c",
+        ),
+        (
+            "a shallow import, a borrowed method and a template nested in the copy",
+            r#"class Item extends HTMLElement {}
+            const t = document.createElement("template"); t.innerHTML = "<x-item><x-item></x-item></x-item><template><x-item></x-item></template>";
+            customElements.define("x-item", Item);
+            const { importNode } = document;
+            const shallow = importNode.call(document, t.content.firstChild);
+            const nested = document.importNode(t.content, true).lastChild.content.firstChild;
+            console.log(shallow instanceof Item, shallow.childNodes.length, nested instanceof Item);"#,
+            "true 0 false",
+        ),
+        (
+            "a constructor that throws is reported and leaves the rest of the copy to upgrade",
+            r#"class Bad extends HTMLElement { constructor() { super(); throw new Error("bad"); } } class Good extends HTMLElement {}
+            addEventListener("error", (event) => { event.preventDefault(); console.log(event.message.includes("bad")); });
+            const t = document.createElement("template"); t.innerHTML = "<x-bad></x-bad><x-good></x-good>";
+            customElements.define("x-bad", Bad); customElements.define("x-good", Good);
+            const copy = document.importNode(t.content, true); console.log(copy.childNodes.length, copy.lastChild instanceof Good);"#,
+            "true\n2 true",
+        ),
+    ]);
+}
+
+#[test]
 fn with_proxy_and_binding_resolution_follow_the_specification() {
     check(&[
         (

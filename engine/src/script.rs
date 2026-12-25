@@ -11334,7 +11334,9 @@ impl ScriptRuntime {
                     let copy = self
                         .clone_with_state(node, deep)
                         .ok_or_else(|| runtime_error("node is no longer in the document"))?;
-                    return Ok(self.node_value(copy));
+                    let value = self.node_value(copy);
+                    self.upgrade_tree(copy)?;
+                    return Ok(value);
                 }
                 if self.document.borrow().parent(node).is_some() {
                     self.remove_node(node)?;

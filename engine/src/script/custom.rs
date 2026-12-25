@@ -170,16 +170,7 @@ impl ScriptRuntime {
                         ));
                     }
                 };
-                let nodes = {
-                    let document = self.document.borrow();
-                    std::iter::once(root)
-                        .chain(document.descendants(root))
-                        .filter(|&node| document.element(node).is_some())
-                        .collect::<Vec<_>>()
-                };
-                for node in nodes {
-                    self.try_upgrade(node)?;
-                }
+                self.upgrade_tree(root)?;
                 Ok(Value::Undefined)
             }
         }
@@ -365,6 +356,24 @@ impl ScriptRuntime {
                 "The result of constructing a custom element must be a new element with its name.",
             ))),
         }
+    }
+
+    // upgrades a node and everything below it in tree order, leaving template contents alone
+    pub(super) fn upgrade_tree(&mut self, root: NodeId) -> Result<(), ScriptError> {
+        if self.custom_definitions.is_empty() {
+            return Ok(());
+        }
+        let nodes = {
+            let document = self.document.borrow();
+            std::iter::once(root)
+                .chain(document.descendants(root))
+                .filter(|&node| document.element(node).is_some())
+                .collect::<Vec<_>>()
+        };
+        for node in nodes {
+            self.try_upgrade(node)?;
+        }
+        Ok(())
     }
 
     // upgrades an element whose name has a definition and that is not custom yet

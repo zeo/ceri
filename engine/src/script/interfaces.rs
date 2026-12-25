@@ -3077,7 +3077,11 @@ impl ScriptRuntime {
                 let copy = self
                     .clone_with_state(node, deep)
                     .ok_or_else(|| runtime_error("node is no longer in the document"))?;
-                Ok(Some(self.node_value(copy)))
+                let value = self.node_value(copy);
+                // the copy belongs to this document, so its custom elements upgrade before the
+                // caller sees them
+                self.upgrade_tree(copy)?;
+                Ok(Some(value))
             }
             (Value::Element(handle), "firstChild", Access::Get) => {
                 let found = self.document.borrow().children(handle.id).first().copied();
