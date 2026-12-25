@@ -14881,6 +14881,12 @@ fn align_offset(align: AlignItems, available: f32, item: f32) -> f32 {
     }
 }
 
+// an item its own min-height already made as tall as its stretched height is laid out again all
+// the same, since only a stretched height is one that percentages inside it resolve against
+fn has_least_height(style: &Style) -> bool {
+    !matches!(style.min_height, Length::Auto) && style.min_height != Length::px(0.0)
+}
+
 // how far below its border-box top a box's first baseline sits; a box with no line of text
 // takes its bottom edge
 fn baseline_offset(layout: &LayoutBox) -> f32 {
@@ -15903,7 +15909,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     };
                     (current - inner - cross).abs() <= 0.01
                 });
-                if !already {
+                if !already || row && has_least_height(&item.style) {
                     item.layout = lay_out(item, Some(item.target), Some(cross));
                 }
             }
@@ -17202,7 +17208,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
-            if (child.rect.height - inner - target).abs() > 0.01 {
+            if (child.rect.height - inner - target).abs() > 0.01 || has_least_height(&item.style) {
                 child = lay_out(item, origin, cell_width, Some(cell_height), Some(target))
                     .unwrap_or(child);
             }
@@ -24500,7 +24506,7 @@ fn finalize_subgrid(
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
-            if (child.rect.height - inner - target).abs() > 0.01 {
+            if (child.rect.height - inner - target).abs() > 0.01 || has_least_height(&item.style) {
                 child = re_lay_out(item, Some(target)).unwrap_or(child);
             }
         } else if [
@@ -42491,6 +42497,20 @@ mod tests {
         // a shorter last column has it anyway, and a lone box no taller a column for it
         assert_eq!(heights(3), 72.0);
         assert_eq!(heights(1), 30.0);
+    }
+
+    #[test]
+    fn a_percentage_height_follows_a_stretched_item_its_min_height_made_as_tall() {
+        for container in ["grid", "flex"] {
+            let [(.., height)] = boxes_of(
+                &format!(
+                    "<section style='display: {container}'><div style='min-height: 100px'>\
+                     <div id=a style='height: 50%'></div></div></section>"
+                ),
+                ["a"],
+            );
+            assert_eq!(height, 50.0, "{container}");
+        }
     }
 
     fn find_box_by_node(layout: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
