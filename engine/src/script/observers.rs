@@ -636,7 +636,15 @@ impl ScriptRuntime {
     }
 
     fn observer_ids(&self) -> Vec<u32> {
-        let mut ids = self.observers.keys().copied().collect::<Vec<_>>();
+        self.observer_ids_where(|_| true)
+    }
+
+    // in creation order
+    fn observer_ids_where(&self, wanted: impl Fn(&ObserverRecord) -> bool) -> Vec<u32> {
+        let mut ids = (self.observers.iter())
+            .filter(|(_, record)| wanted(record))
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
         ids.sort_unstable();
         ids
     }
@@ -647,15 +655,7 @@ impl ScriptRuntime {
         self.note_slot_mutations(&entries);
         // a page may hold thousands of intersection and resize observers, which no mutation
         // concerns, so each entry is checked against the mutation observers alone
-        let ids: Vec<_> = self
-            .observer_ids()
-            .into_iter()
-            .filter(|id| {
-                self.observers
-                    .get(id)
-                    .is_some_and(|record| record.kind == ObserverKind::Mutation)
-            })
-            .collect();
+        let ids = self.observer_ids_where(|record| record.kind == ObserverKind::Mutation);
         if ids.is_empty() {
             return;
         }
@@ -678,7 +678,7 @@ impl ScriptRuntime {
     // calls each mutation observer with the records queued for it, in creation order
     pub(super) fn notify_mutation_observers(&mut self) -> Result<(), ScriptError> {
         self.queue_mutation_records();
-        for id in self.observer_ids() {
+        for id in self.observer_ids_where(|record| !record.queue.is_empty()) {
             let Some(record) = self.observers.get_mut(&id) else {
                 continue;
             };

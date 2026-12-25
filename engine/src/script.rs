@@ -13777,6 +13777,10 @@ impl ScriptRuntime {
             // mutation observers are notified from the microtask queue, ahead of what follows
             if self.document.borrow().has_mutations() || self.mutation_records_waiting() {
                 self.notify_mutation_observers()?;
+                // observers that keep changing the page can go on for long before the next task
+                if self.gc_inhibit == 0 && heap::gc_due(self.heap_id) {
+                    self.collect_garbage();
+                }
                 continue;
             }
             let Some(task) = self.microtasks.pop_front() else {

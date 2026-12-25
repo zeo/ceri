@@ -3039,6 +3039,30 @@ mod tests {
     }
 
     #[test]
+    fn a_long_chain_of_observer_rounds_collects_what_it_leaves() {
+        let mut page = test_runtime("<p id='p'></p>");
+        let before = held_bytes();
+        page.execute(
+            r#"
+            const target = document.getElementById("p");
+            let rounds = 0;
+            new MutationObserver(() => {
+                const box = { bytes: new ArrayBuffer(8 << 20) };
+                box.self = box;
+                if (++rounds < 40) target.setAttribute("round", rounds);
+            }).observe(target, { attributes: true });
+            target.setAttribute("round", 0);
+            "#,
+        )
+        .expect("script should run");
+        page.advance_time(1).expect("the rounds should end");
+        page.execute("if (rounds !== 40) throw new Error(String(rounds));")
+            .expect("every round should have run");
+        let held = held_bytes() - before;
+        assert!(held <= HELD_HEADROOM + (8 << 20), "{held} bytes are held");
+    }
+
+    #[test]
     fn a_finished_request_its_own_listener_names_is_collected() {
         struct Hello;
         impl ResourceProvider for Hello {
