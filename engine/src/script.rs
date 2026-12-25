@@ -2017,6 +2017,9 @@ pub struct ScriptRuntime {
     font_set: RefCell<Option<object::ObjectHandle>>,
     font_set_faces: RefCell<Vec<object::ObjectHandle>>,
     font_sheet_faces: RefCell<Vec<(crate::css::FontFaceRule, object::ObjectHandle)>>,
+    // what the last look at resized and visible elements took, which bounds how often they
+    // are looked at while tasks keep coming
+    observers_took: std::time::Duration,
     // document.fonts.ready while faces are on their way
     fonts_ready: Option<PromiseHandle>,
     // the sheet object of each style element, and the constructed sheets each root adopted
@@ -2989,6 +2992,8 @@ struct ScheduledTask {
 }
 
 const MAX_TASKS_PER_ADVANCE: usize = 10_000;
+// how long the tasks of a live page run before its window has a turn
+const TURN: std::time::Duration = std::time::Duration::from_millis(50);
 // how far back, in milliseconds, the missed turns of an interval are made up for
 const INTERVAL_CATCH_UP: u64 = 1_000;
 // a browser drains the queue however long it runs; this gives up on a chain that never ends
@@ -3442,6 +3447,7 @@ impl ScriptRuntime {
             font_set: RefCell::new(None),
             font_set_faces: RefCell::new(Vec::new()),
             font_sheet_faces: RefCell::new(Vec::new()),
+            observers_took: std::time::Duration::ZERO,
             fonts_ready: None,
             sheet_objects: RefCell::new(HashMap::default()),
             adopted_sheets: RefCell::new(HashMap::default()),
@@ -6743,6 +6749,8 @@ impl ScriptRuntime {
             start
         };
         let mut executed = 0;
+        let began = Instant::now();
+        let turn = TURN.max(self.observers_took * 2);
         // the first task id an animation frame asked for during this frame would have
         let mut next_frame = None;
         // likewise in a window the idle callbacks asked for once this frame's idle period
@@ -6759,7 +6767,13 @@ impl ScriptRuntime {
             {
                 next_frame = Some(self.next_task_id);
             }
-            if self.worker_closing || (one_frame && executed == MAX_TASKS_PER_ADVANCE) {
+            // the tasks left over stay due, and the window gets to draw and to hear input
+            // before the next turn takes them
+            if self.worker_closing
+                || (one_frame
+                    && (executed == MAX_TASKS_PER_ADVANCE
+                        || (executed > 0 && began.elapsed() >= turn)))
+            {
                 break;
             }
             if executed == MAX_TASKS_PER_ADVANCE {
@@ -6840,12 +6854,14 @@ impl ScriptRuntime {
             self.pump_codecs()?;
             self.drain_microtasks()?;
         }
+        let observed = Instant::now();
         executed += usize::from(self.run_resize_steps()?);
         {
             let _profile = crate::profile::scope("script: observers");
             self.run_layout_observers()?;
             self.start_lazy_images();
         }
+        self.observers_took = observed.elapsed();
         let _profile = crate::profile::scope("script: workers");
         self.pump_workers()?;
         Ok(executed + self.present_offscreens())
@@ -19398,6 +19414,7 @@ impl ScriptRuntime {
             font_set: _,
             font_set_faces: _,
             font_sheet_faces: _,
+            observers_took: _,
             fonts_ready: _,
             sheet_objects: _,
             adopted_sheets: _,

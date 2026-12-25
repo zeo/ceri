@@ -9537,7 +9537,52 @@ b
         worker.shutdown();
     }
 
-    // a page whose font takes a while, or never comes
+    struct CrowdedSite;
+
+    impl ResourceProvider for CrowdedSite {
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            let page = "<body style='margin: 0; background: rgb(255, 0, 0)'><script>
+                let left = 150;
+                const work = () => {
+                    const until = Date.now() + 20;
+                    while (Date.now() < until);
+                    left--;
+                };
+                for (let n = 0; n < 150; n++) setTimeout(work);
+                </script>";
+            Ok(Some(Resource::new("text/html", page.as_bytes().to_vec())))
+        }
+    }
+
+    #[test]
+    fn a_page_with_much_to_do_is_drawn_and_answers_in_between() {
+        let page = || {
+            let resources = ResourceBundle::default();
+            Ok(
+                Browser::with_resource_provider(resources, Rc::new(CrowdedSite))
+                    .with_web_mode(true),
+            )
+        };
+        let view = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        let mut worker = EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker");
+        worker.navigate("https://busy.test/").expect("navigate");
+        // the page is at work by the time its window asks
+        thread::sleep(Duration::from_millis(600));
+        worker.render().expect("render");
+        assert_eq!(wait_for(&mut worker, corner), [255, 0, 0]);
+        worker.evaluate("left > 0").expect("evaluate");
+        let busy = wait_for(&mut worker, |event| match event {
+            EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+            _ => None,
+        });
+        assert_eq!(busy.as_deref(), Ok("true"));
+        worker.shutdown();
+    }
+
+    // a page whose font takes a while
     #[derive(Clone, Copy)]
     struct FontSite;
 
