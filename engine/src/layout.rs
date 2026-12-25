@@ -33813,12 +33813,13 @@ impl TextPlacer {
             line.fit_to_floats(content_x, content_width);
             line.make_room(word_width, content_x, content_width);
         }
-        let mut after_opening = line
-            .fragments
-            .last()
-            .is_some_and(|fragment| matches!(fragment.edge, Some((_, true))));
-        // a space before an element's first word belongs to the text before the element, in
-        // that text's font
+        // a space left before an element belongs to the text before it, in that text's font; one
+        // the element's own text starts with stays inside the element
+        let mut after_opening = self.space_left_before
+            && line
+                .fragments
+                .last()
+                .is_some_and(|fragment| matches!(fragment.edge, Some((_, true))));
         let spaced = space_before && line.has_content();
         let (mut kern_before, mut kern) = (0.0, 0.0);
         let mut space_width = match line.text_before_edges() {
@@ -39701,6 +39702,29 @@ mod tests {
         assert!((baseline(press) - baseline(run("2")) - (16.0 / 3.0 + 1.0)).abs() < 0.01);
         assert!((baseline(press) - baseline(run("up")) - 10.0).abs() < 0.01);
     }
+    #[test]
+    fn a_space_an_element_starts_with_is_not_added_to_the_element_before_it() {
+        let width = |rest: &str| {
+            let document = Document::parse_markup(&format!(
+                "<style>* {{ margin: 0 }}</style><p><span>Visit our </span><a>Policy</a>{rest}</p>"
+            ))
+            .expect("document should parse");
+            let result = layout(
+                &document,
+                &Stylesheet::parse(&document.style_text()).expect("css should parse"),
+                Size {
+                    width: 800.0,
+                    height: 200.0,
+                },
+            );
+            find_box(&result.root, "a").expect("the link").rect.width
+        };
+        let alone = width("");
+        assert_eq!(width("<span> for more</span>"), alone);
+        assert_eq!(width(" for more"), alone);
+        assert_eq!(width(" <span>for more</span>"), alone);
+    }
+
 
     #[test]
     fn a_shrunk_box_fits_text_split_across_nodes_on_one_line() {
