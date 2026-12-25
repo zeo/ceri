@@ -19,6 +19,10 @@ pub(super) struct WakeLocks {
 }
 
 impl WakeLocks {
+    pub(super) fn is_idle(&self) -> bool {
+        self.held.is_empty()
+    }
+
     pub(super) fn trace(&self, tracer: &mut heap::Tracer) {
         for sentinel in &self.held {
             tracer.mark_object(sentinel.clone());

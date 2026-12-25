@@ -32,6 +32,10 @@ impl MediaRecorderInterfaces {
 pub(super) struct MediaRecorderRuntimeState {}
 
 impl MediaRecorderRuntimeState {
+    pub(super) fn is_idle(&self) -> bool {
+        true
+    }
+
     pub(super) fn trace(&self, _tracer: &mut super::heap::Tracer) {}
 }
 

@@ -50,6 +50,10 @@ impl Embedded {
         self.host.browser()
     }
 
+    pub(super) fn browser_mut(&mut self) -> &mut Browser {
+        self.host.browser_mut()
+    }
+
     // what the page looks like at a size, painted anew only when it changed
     pub(super) fn picture(&mut self, viewport: Size, scale: f32) -> Option<Arc<Image>> {
         let shown = if self.host.viewport() != viewport {
@@ -378,7 +382,7 @@ impl Browser {
         if let Some(load) = load {
             // a page in the frame before hears that it goes
             if let Some(mut before) = page.embedded.get_mut().remove(&load.owner) {
-                before.host.browser_mut().leave_page();
+                before.host.browser_mut().leave_page(false);
             }
             self.open_embedded(load);
         }
@@ -389,7 +393,7 @@ impl Browser {
         let mut outcome = Ok(());
         embedded.retain(|&owner, frame| {
             if page.runtime.foreign_target(owner) != Some(frame.target) {
-                frame.host.browser_mut().leave_page();
+                frame.host.browser_mut().leave_page(false);
                 changed = true;
                 return false;
             }
@@ -410,7 +414,7 @@ impl Browser {
             outcome = std::mem::replace(&mut outcome, Ok(())).and(settled);
             let stays = page.runtime.foreign_target(owner) == Some(frame.target);
             if !stays {
-                frame.host.browser_mut().leave_page();
+                frame.host.browser_mut().leave_page(false);
             }
             stays
         });

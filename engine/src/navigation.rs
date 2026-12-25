@@ -27,6 +27,7 @@ use std::sync::Arc;
 mod embedded;
 mod frames;
 mod inspector;
+mod kept;
 mod menu;
 mod opened;
 pub use opened::{WindowLine, WindowRequest};
@@ -1543,6 +1544,7 @@ struct DocumentResponse {
     referrer_policy: Option<String>,
     redirects: usize,
     crossed_origins: bool,
+    no_store: bool,
 }
 
 impl Default for DocumentResponse {
@@ -1556,6 +1558,7 @@ impl Default for DocumentResponse {
             referrer_policy: None,
             redirects: 0,
             crossed_origins: false,
+            no_store: false,
         }
     }
 }
@@ -1724,6 +1727,8 @@ fn load_provider_document_at(
             .cloned();
         served.last_modified = response.headers().get("last-modified").cloned();
         served.referrer_policy = response.headers().get("referrer-policy").cloned();
+        served.no_store = (response.headers().get("cache-control"))
+            .is_some_and(|value| value.to_ascii_lowercase().contains("no-store"));
     }
     Ok(Some((request.url().clone(), resource)))
 }
@@ -1798,6 +1803,8 @@ struct PageScripts {
 type PageScript = (NodeId, Option<String>, ScriptSource);
 
 struct Page {
+    // its server lets it be kept
+    storable: bool,
     unfinished: Option<Unfinished>,
     document: Rc<RefCell<Document>>,
     runtime: Box<ScriptRuntime>,
@@ -1946,6 +1953,8 @@ pub struct Browser {
     frame_count: Cell<u64>,
     last_navigation_failure: Option<NavigationFailure>,
     page: Option<Page>,
+    // the pages left last, the oldest first
+    kept: Vec<kept::Kept>,
     current_url: Option<AppUrl>,
     history: Vec<AppUrl>,
     history_states: Vec<HistoryState>,
@@ -2165,6 +2174,7 @@ fn script_error(error: crate::script::ScriptError) -> NavigationError {
 impl Drop for Browser {
     fn drop(&mut self) {
         self.drop_page();
+        self.drop_kept_pages();
     }
 }
 
@@ -2310,13 +2320,18 @@ impl Browser {
         }
     }
 
-    // lets the page go and the cycles its script made with it
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn drop_page(&mut self) {
+    // forgets what is only worth having while the page is shown
+    fn clear_shown(&mut self) {
         self.flush_console_logs();
         self.rest_layout_caches();
         crate::paint::forget_backdrop();
         crate::paint::forget_layers();
+    }
+
+    // lets the page go and the cycles its script made with it
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn drop_page(&mut self) {
+        self.clear_shown();
         if let Some(page) = self.page.take() {
             let Page { runtime, .. } = page;
             runtime.release_heap();
@@ -2362,6 +2377,7 @@ impl Browser {
             frame_count: Cell::new(0),
             last_navigation_failure: None,
             page: None,
+            kept: Vec::new(),
             current_url: None,
             history: Vec::new(),
             history_states: Vec::new(),
@@ -3117,6 +3133,13 @@ impl Browser {
         if self.embedding.is_some() {
             request = request.with_top_level(false);
         }
+        // a reload asks whether the page changed, and going back shows it as it was
+        if let HistoryCommit::Traverse { index, .. } = &commit {
+            request = request.with_cache_mode(match self.history_index == Some(*index) {
+                true => ResourceCacheMode::NoCache,
+                false => ResourceCacheMode::ForceCache,
+            });
+        }
         if self.web_mode {
             request = request.led_from(commit.state_mut().referrer());
         }
@@ -3253,6 +3276,7 @@ impl Browser {
                 (scripts, blocking),
             )
         };
+        let around = self.take_surroundings();
         self.resources = std::mem::take(&mut self.resources).with_new_loads();
         self.meet_opener_policy(&url, response.opener_policy.as_deref());
         let mut runtime = self.alloc_page_runtime(document.clone(), url.clone());
@@ -3386,7 +3410,7 @@ impl Browser {
         }
         let script_started = std::time::Instant::now();
         // what the page before saves as it is left is there for this one
-        self.leave_page();
+        self.leave_page_for_another(&around);
         runtime.begin_loading();
         let scripts = PageScripts {
             all: script_sources,
@@ -3425,7 +3449,7 @@ impl Browser {
                 Some(css.clone()),
             )
         }));
-        self.drop_page();
+        self.put_page_away(around);
         let unfinished = early.then(|| Unfinished {
             url: url.clone(),
             base,
@@ -3435,6 +3459,7 @@ impl Browser {
             html: inspecting.then_some(source),
         });
         self.page = Some(Page {
+            storable: !response.no_store,
             unfinished,
             document,
             runtime,
@@ -3456,6 +3481,15 @@ impl Browser {
             status: served,
             detail: format!("the site answered HTTP {served} with a page of its own"),
         });
+        self.forget_pointer();
+        self.note_loaded();
+        self.commit_new_document(url, commit);
+        Ok(self
+            .follow_pending_navigations(redirect_depth)?
+            .unwrap_or(answered))
+    }
+
+    fn forget_pointer(&mut self) {
         self.hovered_node = None;
         self.hovered_in_frame = None;
         self.frame_press = None;
@@ -3467,11 +3501,6 @@ impl Browser {
         self.hovered_thumb = None;
         self.embedded_hover = None;
         self.embedded_press = None;
-        self.note_loaded();
-        self.commit_new_document(url, commit);
-        Ok(self
-            .follow_pending_navigations(redirect_depth)?
-            .unwrap_or(answered))
     }
 
     pub fn current_url(&self) -> Option<&AppUrl> {
@@ -5552,6 +5581,7 @@ impl Browser {
 
     fn advance(&mut self, milliseconds: u64, one_frame: bool) -> Result<usize, NavigationError> {
         let started = std::time::Instant::now();
+        self.sort_out_kept_pages();
         let executed = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             let executed = match one_frame {
@@ -6087,6 +6117,7 @@ impl Browser {
     }
 
     pub(crate) fn trim_runtime(&mut self) {
+        self.drop_kept_pages();
         self.rest();
         self.fonts.trim_caches();
         if let Some(page) = self.page.as_mut() {
@@ -6737,6 +6768,41 @@ impl Browser {
         Ok(())
     }
 
+    // goes to an entry that is of the page shown
+    fn show_entry_of_page(
+        &mut self,
+        target: usize,
+        state: &HistoryState,
+    ) -> Result<NavigationStatus, NavigationError> {
+        let current = self.history_index.ok_or(NavigationError::NoPage)?;
+        let url = self.history[target].clone();
+        self.history_index = Some(target);
+        let old = self.current_url.replace(url.clone());
+        {
+            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+            page.runtime.set_location(url);
+            page.runtime
+                .set_history_position(self.history.len(), target);
+            page.runtime
+                .set_history_state(state)
+                .map_err(|error| NavigationError::Script(error.to_string()))?;
+            let intercepted = page
+                .runtime
+                .finish_traversal(current)
+                .map_err(|error| NavigationError::Script(error.to_string()))?;
+            page.runtime
+                .dispatch_popstate()
+                .map_err(|error| NavigationError::Script(error.to_string()))?;
+            if let Some(old) = old {
+                page.runtime
+                    .traverse_to_fragment(&old, !intercepted)
+                    .map_err(|error| NavigationError::Script(error.to_string()))?;
+            }
+        }
+        self.process_pending_navigation()?;
+        Ok(NavigationStatus::Loaded)
+    }
+
     fn traverse_history(
         &mut self,
         delta: isize,
@@ -6770,31 +6836,12 @@ impl Browser {
         }
         // history.go(0) and location.reload() load the current entry again
         if delta != 0 && self.current_document_id == Some(document_id) {
-            self.history_index = Some(target);
-            let old = self.current_url.replace(url.clone());
-            {
-                let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-                page.runtime.set_location(url);
-                page.runtime
-                    .set_history_position(self.history.len(), target);
-                page.runtime
-                    .set_history_state(&state)
-                    .map_err(|error| NavigationError::Script(error.to_string()))?;
-                let intercepted = page
-                    .runtime
-                    .finish_traversal(current)
-                    .map_err(|error| NavigationError::Script(error.to_string()))?;
-                page.runtime
-                    .dispatch_popstate()
-                    .map_err(|error| NavigationError::Script(error.to_string()))?;
-                if let Some(old) = old {
-                    page.runtime
-                        .traverse_to_fragment(&old, !intercepted)
-                        .map_err(|error| NavigationError::Script(error.to_string()))?;
-                }
-            }
-            self.process_pending_navigation()?;
-            return Ok(NavigationStatus::Loaded);
+            return self.show_entry_of_page(target, &state);
+        }
+        if delta != 0
+            && let Some(shown) = self.return_to_kept_page(target, &state)?
+        {
+            return Ok(shown);
         }
         self.navigate_url(
             url,
@@ -6890,6 +6937,7 @@ impl Browser {
         }
         self.current_url = Some(url.clone());
         self.current_document_id = Some(document_id);
+        self.sort_out_kept_pages();
         let history_length = self.history.len();
         let history_index = self.history_index.unwrap_or(0);
         if let Some(page) = self.page.as_mut() {
@@ -7114,25 +7162,25 @@ impl Browser {
             .is_none_or(|page| page.runtime.confirm_leaving())
     }
 
-    fn leave_page(&mut self) {
+    fn leave_page(&mut self, rests: bool) {
         self.each_embedded(|host| {
-            host.browser_mut().leave_page();
+            host.browser_mut().leave_page(rests);
             Ok(0)
         });
         if let Some(page) = &mut self.page {
-            page.runtime.leave_page();
+            page.runtime.leave_page(rests);
         }
     }
 
     // tells the page that it is going, then saves its storage; for a host about to drop the
     // browser
     pub fn close_page(&mut self) -> Result<(), NavigationError> {
-        self.leave_page();
+        self.leave_page(false);
         self.persist_storage()
     }
 
     fn install_error_page(&mut self, url: &AppUrl, status: u16, detail: &str) {
-        self.leave_page();
+        self.leave_page(false);
         self.last_navigation_failure = Some(NavigationFailure {
             url: url.clone(),
             status,
@@ -7171,6 +7219,7 @@ impl Browser {
         runtime.set_layout_inputs(layout_inputs.clone());
         self.drop_page();
         self.page = Some(Page {
+            storable: false,
             unfinished: None,
             runtime,
             document,

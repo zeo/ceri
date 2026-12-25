@@ -1,4 +1,5 @@
 use super::events::HostEventFields;
+use super::operations::is_primitive;
 use super::*;
 
 const LEAVE_QUESTION: &str = "Leave this page? Changes you made may not be saved.";
@@ -41,12 +42,69 @@ impl ScriptRuntime {
         dialogs.confirm(&title, LEAVE_QUESTION)
     }
 
-    // the last events of a page and its iframes
-    pub(crate) fn leave_page(&mut self) {
+    // whether the page can stand still while another is shown and go on from there: nothing of
+    // it plays, listens or works elsewhere, and it does not ask to hear that it ends
+    pub(crate) fn can_rest(&mut self) -> bool {
+        let _heap = heap::enter(self.heap_id);
+        let mut windows = vec![ListenerTarget::Window];
+        windows.extend(
+            self.open_frames()
+                .into_iter()
+                .map(|(_, window, _)| ListenerTarget::Object(window)),
+        );
+        self.has_loaded()
+            && !self.left
+            && self.workers.is_empty()
+            && !self.sockets.has_connections()
+            && !self
+                .event_sources
+                .values()
+                .any(eventsource::SourceState::is_open)
+            && !self.indexed_db.has_connections()
+            && self.lock_queue.borrow().is_empty()
+            && self.wake_locks.is_idle()
+            && self.media_recorder.is_idle()
+            && self.fullscreen_element.is_none()
+            && !self.is_playing()
+            && !windows.into_iter().any(|window| {
+                self.listens_for(window, "unload")
+                    || !is_primitive(&self.event_handler(window, "unload"))
+            })
+    }
+
+    // the page is shown again as it was left
+    pub(crate) fn return_to_page(&mut self) {
+        let _heap = heap::enter(self.heap_id);
+        self.left = false;
+        self.rests = false;
+        self.pending_navigation = None;
+        let mut windows = vec![(ListenerTarget::Window, self.document_node())];
+        for (owner, window, root) in self.open_frames() {
+            if let Some(frame) = self.frame_windows.get_mut(&owner) {
+                frame.left = false;
+            }
+            windows.push((ListenerTarget::Object(window), root));
+        }
+        let visible = self.visible;
+        for (window, root) in windows {
+            if visible {
+                self.announce(ListenerTarget::Node(root), "visibilitychange");
+            }
+            self.announce_transition(window, "pageshow", true);
+        }
+        if let Err(error) = self.drain_microtasks() {
+            self.report_exception(error);
+        }
+    }
+
+    // the last events of a page and its iframes, or for one that rests the last until it is
+    // shown again
+    pub(crate) fn leave_page(&mut self, rests: bool) {
         let _heap = heap::enter(self.heap_id);
         if std::mem::replace(&mut self.left, true) {
             return;
         }
+        self.rests = rests;
         let dialogs = self.script_dialogs.take();
         let root = self.document_node();
         self.leave_document(ListenerTarget::Window, root);
@@ -54,6 +112,11 @@ impl ScriptRuntime {
             self.leave_frame(owner);
         }
         self.script_dialogs = dialogs;
+    }
+
+    // whether the page was told that it may be shown again
+    pub(crate) fn rests(&self) -> bool {
+        self.rests
     }
 
     // the last events of an iframe's document that is replaced or goes with its element
@@ -85,13 +148,16 @@ impl ScriptRuntime {
     }
 
     fn leave_document(&mut self, window: ListenerTarget, root: NodeId) {
-        self.announce(window, "pagehide");
+        let rests = self.rests;
+        self.announce_transition(window, "pagehide", rests);
         // the document is hidden while it hears of it, the others hear in their turn
         let visible = std::mem::replace(&mut self.visible, false);
         if visible {
             self.announce(ListenerTarget::Node(root), "visibilitychange");
         }
-        self.announce(window, "unload");
+        if !rests {
+            self.announce(window, "unload");
+        }
         self.visible = visible;
     }
 
@@ -106,6 +172,16 @@ impl ScriptRuntime {
 
     fn announce(&mut self, target: ListenerTarget, event_type: &str) {
         if let Err(error) = self.fire(target, event_type, HostEventFields::default()) {
+            self.report_exception(error);
+        }
+    }
+
+    fn announce_transition(&mut self, target: ListenerTarget, event_type: &str, persisted: bool) {
+        let event = self.host_event(event_type, HostEventFields::default());
+        if persisted {
+            event.set_field("persisted", Value::Bool(true));
+        }
+        if let Err(error) = self.dispatch(&event, target) {
             self.report_exception(error);
         }
     }

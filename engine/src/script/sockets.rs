@@ -127,6 +127,12 @@ pub(super) struct Sockets {
     waker: Option<crate::bridge::Waker>,
 }
 
+impl Sockets {
+    pub(super) fn has_connections(&self) -> bool {
+        self.states.values().any(|state| state.connection.is_some())
+    }
+}
+
 impl Default for Sockets {
     fn default() -> Self {
         let (events, reports) = channel();

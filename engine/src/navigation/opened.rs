@@ -155,9 +155,21 @@ impl Browser {
         if self.embedding.is_some() {
             return;
         }
-        self.windows.policy = OpenerPolicy::parse(header);
+        self.show_to_windows(url, OpenerPolicy::parse(header));
+    }
+
+    pub(super) fn opener_policy(&self) -> OpenerPolicy {
+        self.windows.policy
+    }
+
+    pub(super) fn show_to_windows(&mut self, url: &AppUrl, policy: OpenerPolicy) {
+        self.windows.policy = policy;
         self.windows.link.renew(Some(url));
         self.windows.closing |= self.hear_windows();
+    }
+
+    pub(super) fn has_windows(&self) -> bool {
+        !self.windows.pairs.is_empty()
     }
 
     // takes what the windows on other lines sent, and answers whether one asks this to close

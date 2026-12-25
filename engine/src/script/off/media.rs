@@ -88,6 +88,10 @@ impl ScriptRuntime {
         None
     }
 
+    pub(super) fn is_playing(&self) -> bool {
+        self.audio.is_playing_audio()
+    }
+
     pub(super) fn media_has_active_audio(&self) -> bool {
         false
     }

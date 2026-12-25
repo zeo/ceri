@@ -2003,6 +2003,8 @@ pub struct ScriptRuntime {
     activated_at: Option<u64>,
     // the page was told that it is being left
     left: bool,
+    // it was also told that it may be shown again
+    rests: bool,
     // the element the page asked to show fullscreen, which the window follows
     fullscreen_element: Option<NodeId>,
     pointer_lock: pointer_lock::PointerLock,
@@ -3439,6 +3441,7 @@ impl ScriptRuntime {
             event_sources: HashMap::default(),
             activated_at: None,
             left: false,
+            rests: false,
             fullscreen_element: None,
             pointer_lock: pointer_lock::PointerLock::default(),
             picture_in_picture: Default::default(),
@@ -19456,6 +19459,7 @@ impl ScriptRuntime {
             event_sources: _,
             activated_at: _,
             left: _,
+            rests: _,
             fullscreen_element: _,
             pointer_lock: _,
             picture_in_picture: _,

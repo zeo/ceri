@@ -522,6 +522,14 @@ impl IndexedDb {
         }
     }
 
+    // another page that wants a newer version of a database waits for these to close
+    pub(super) fn has_connections(&self) -> bool {
+        self.is_waiting()
+            || (self.connections.iter())
+                .filter_map(Weak::upgrade)
+                .any(|connection| connection.is_open())
+    }
+
     fn is_waiting(&self) -> bool {
         !self.transactions.is_empty()
             || !self.opens.is_empty()

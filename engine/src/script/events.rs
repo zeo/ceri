@@ -1715,6 +1715,13 @@ impl ScriptRuntime {
             .unwrap_or(Value::Null)
     }
 
+    pub(super) fn listens_for(&self, target: ListenerTarget, event: &str) -> bool {
+        self.event_listeners.get(&target).is_some_and(|listeners| {
+            (listeners.iter())
+                .any(|listener| listener.callback.is_some() && listener.event == event)
+        })
+    }
+
     // whether script added a listener to the target, its on* handlers aside
     pub(super) fn has_listeners(&self, target: ListenerTarget) -> bool {
         self.event_listeners

@@ -1029,6 +1029,11 @@ impl ScriptRuntime {
             .min()
     }
 
+    pub(super) fn is_playing(&self) -> bool {
+        self.audio.is_playing_audio()
+            || (self.media.elements.values()).any(|element| !element.paused && !element.ended)
+    }
+
     pub(super) fn media_has_active_audio(&self) -> bool {
         let document = self.document.borrow();
         self.media.elements.iter().any(|(node, element)| {

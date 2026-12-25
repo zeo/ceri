@@ -420,6 +420,10 @@ pub(super) struct MediaRecorderRuntimeState {
 }
 
 impl MediaRecorderRuntimeState {
+    pub(super) fn is_idle(&self) -> bool {
+        self.tracks.is_empty() && self.recorders.is_empty()
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         for stream in self.streams.values() {
             for (_, track) in &stream.tracks {

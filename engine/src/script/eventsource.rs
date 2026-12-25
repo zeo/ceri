@@ -99,6 +99,12 @@ pub(super) struct SourceState {
     started: bool,
 }
 
+impl SourceState {
+    pub(super) fn is_open(&self) -> bool {
+        self.ready_state != CLOSED
+    }
+}
+
 impl ScriptRuntime {
     pub(super) fn construct_source(
         &mut self,

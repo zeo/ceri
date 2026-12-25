@@ -1772,12 +1772,24 @@ pub(crate) struct FaceRange {
 }
 
 // a face loaded from an @font-face rule, for one family, range of weights and widths, and slant
+#[derive(Clone)]
 struct WebFace {
     family: String,
     used_for: FaceRange,
     // code point ranges the face is used for, all of them when empty
     ranges: Rc<[(u32, u32)]>,
     source: FaceSource,
+}
+
+// the web fonts of a page that is not shown
+pub(crate) struct WebFaces(Vec<WebFace>);
+
+impl WebFaces {
+    // whether bytes of a face are still on their way
+    pub(crate) fn awaited(&self) -> bool {
+        (self.0.iter())
+            .any(|web| matches!(&web.source, FaceSource::Lazy(lazy) if lazy.waiting.get()))
+    }
 }
 
 impl WebFace {
@@ -2129,12 +2141,7 @@ impl FontSet {
 
     // answers with the faces that had loaded, for the rules that name them again
     pub(crate) fn clear_web_faces(&self) -> LoadedFaces {
-        let faces = self.web_faces.take();
-        if !faces.is_empty() {
-            self.forget_answers();
-            self.glyphs.borrow_mut().clear();
-            self.color_glyphs.borrow_mut().clear();
-        }
+        let faces = self.replace_web_faces(Vec::new());
         LoadedFaces(
             faces
                 .into_iter()
@@ -2146,6 +2153,26 @@ impl FontSet {
                 })
                 .collect(),
         )
+    }
+
+    // the faces of the page shown, to give back once it is shown again after another
+    pub(crate) fn web_faces(&self) -> WebFaces {
+        WebFaces(self.web_faces.borrow().clone())
+    }
+
+    pub(crate) fn set_web_faces(&self, faces: WebFaces) {
+        self.replace_web_faces(faces.0);
+    }
+
+    fn replace_web_faces(&self, faces: Vec<WebFace>) -> Vec<WebFace> {
+        let changes = !faces.is_empty() || !self.web_faces.borrow().is_empty();
+        let before = self.web_faces.replace(faces);
+        if changes {
+            self.forget_answers();
+            self.glyphs.borrow_mut().clear();
+            self.color_glyphs.borrow_mut().clear();
+        }
+        before
     }
 
     // releases shape and rasterized glyph caches that regenerate on demand
