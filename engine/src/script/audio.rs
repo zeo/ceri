@@ -4033,11 +4033,7 @@ impl ScriptRuntime {
             }
             return Value::Promise(self.rejected_promise_value(error));
         }
-        let bytes = {
-            let mut buffer = bytes.borrow_mut();
-            buffer.detached = true;
-            std::mem::take(&mut buffer.bytes)
-        };
+        let bytes = bytes.borrow_mut().detach();
         let decoder = self.media.decoder.clone();
         let rate = self.audio.context(id).rate;
         self.audio.next_decode += 1;

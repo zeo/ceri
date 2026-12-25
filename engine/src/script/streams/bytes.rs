@@ -121,14 +121,8 @@ fn transfer(buffer: &BytesHandle) -> BytesHandle {
     if buffer.borrow().shared.is_some() {
         return buffer.clone();
     }
-    let bytes = std::mem::take(&mut buffer.borrow_mut().bytes);
-    buffer.borrow_mut().detached = true;
-    Rc::new(RefCell::new(ByteBuffer {
-        bytes,
-        max: None,
-        detached: false,
-        shared: None,
-    }))
+    let bytes = buffer.borrow_mut().detach();
+    Rc::new(RefCell::new(ByteBuffer::from(bytes)))
 }
 
 fn byte_source(stream: &mut Readable) -> &mut ByteSource {

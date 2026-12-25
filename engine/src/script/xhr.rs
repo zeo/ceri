@@ -173,8 +173,10 @@ struct XhrResponse {
     mime_type: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
-    // what the body parsed to, null for anything but a document, once the page asked
-    document: Option<Value>,
+    held: super::heap::Held,
+    // what the body became, once the page asked: a document or null, or the buffer or blob that
+    // took its bytes
+    object: Option<Value>,
 }
 
 #[derive(Default)]
@@ -203,12 +205,12 @@ impl XhrState {
         if let Some(upload) = &self.upload {
             tracer.mark_object(upload.clone());
         }
-        if let Some(document) = self
+        if let Some(object) = self
             .response
             .as_ref()
-            .and_then(|answer| answer.document.as_ref())
+            .and_then(|answer| answer.object.as_ref())
         {
-            tracer.trace_value(document);
+            tracer.trace_value(object);
         }
     }
 }
@@ -344,8 +346,9 @@ impl ScriptRuntime {
             status_text: response.status_text.clone(),
             mime_type: response.mime_type.clone(),
             headers,
+            held: super::heap::Held::new(body.len()),
             body,
-            document: None,
+            object: None,
         })
     }
 
@@ -398,13 +401,31 @@ impl ScriptRuntime {
             Some(xhr) if xhr.generation == generation => xhr.pending.take(),
             _ => None,
         };
-        if let Some(answer) = answer {
-            self.finish_xhr(id, answer, true)?;
-        }
-        if !self.has_listeners(events::ListenerTarget::Object(id)) {
+        let reported = answer.map_or(Ok(()), |answer| self.finish_xhr(id, answer, true));
+        self.release_xhr(id);
+        reported.map(|()| Value::Undefined)
+    }
+
+    // once nothing is left to report only the page keeps a request alive, unless a listener sent
+    // it again
+    fn release_xhr(&mut self, id: u32) {
+        if !self.xhr.get(&id).is_some_and(|xhr| xhr.sending) {
             self.held_targets.remove(&id);
         }
-        Ok(Value::Undefined)
+    }
+
+    // the buffer or blob a finished response became, the same one each time it is asked for
+    fn response_object(&mut self, id: u32, make: impl FnOnce(Vec<u8>, String) -> Value) -> Value {
+        let xhr = self.xhr.get_mut(&id).expect("checked by this_xhr");
+        let Some(response) = &mut xhr.response else {
+            return Value::Null;
+        };
+        let object = response.object.get_or_insert_with(|| {
+            response.held = super::heap::Held::default();
+            let mime = xhr.mime_override.as_ref().unwrap_or(&response.mime_type);
+            make(std::mem::take(&mut response.body), mime.clone())
+        });
+        object.clone()
     }
 
     fn response_text(&self, xhr: &XhrState) -> String {
@@ -419,7 +440,7 @@ impl ScriptRuntime {
         let Some(response) = xhr.response.as_ref().filter(|_| xhr.ready_state == 4) else {
             return Value::Null;
         };
-        if let Some(document) = &response.document {
+        if let Some(document) = &response.object {
             return document.clone();
         }
         let kind = xhr.mime_override.as_ref().unwrap_or(&response.mime_type);
@@ -443,7 +464,7 @@ impl ScriptRuntime {
         });
         let document = root.map_or(Value::Null, |root| self.node_value(root));
         if let Some(response) = self.xhr.get_mut(&id).and_then(|xhr| xhr.response.as_mut()) {
-            response.document = Some(document.clone());
+            response.object = Some(document.clone());
         }
         document
     }
@@ -568,6 +589,7 @@ impl ScriptRuntime {
                         .expect("checked by this_xhr")
                         .ready_state = 0;
                 }
+                self.release_xhr(id);
                 Value::Undefined
             }
             XhrMember::GetResponseHeader => {
@@ -658,22 +680,12 @@ impl ScriptRuntime {
                             self.parse_json(&text).unwrap_or(Value::Null)
                         }
                     }
-                    "arraybuffer" => match &xhr.response {
-                        Some(response) => {
-                            Value::Bytes(Rc::new(RefCell::new(response.body.clone().into())))
-                        }
-                        None => Value::Null,
-                    },
-                    "blob" => match &xhr.response {
-                        Some(response) => Value::Blob(Rc::new(BlobData {
-                            bytes: response.body.clone(),
-                            mime_type: xhr
-                                .mime_override
-                                .clone()
-                                .unwrap_or_else(|| response.mime_type.clone()),
-                        })),
-                        None => Value::Null,
-                    },
+                    "arraybuffer" => self.response_object(id, |bytes, _| {
+                        Value::Bytes(Rc::new(RefCell::new(bytes.into())))
+                    }),
+                    "blob" => self.response_object(id, |bytes, mime_type| {
+                        Value::Blob(Rc::new(BlobData { bytes, mime_type }))
+                    }),
                     _ => self.response_document(id),
                 }
             }

@@ -1364,7 +1364,11 @@ impl ScriptRuntime {
                     if end == body.bytes.len() {
                         body.consumed = true;
                     }
-                    (start < end).then(|| body.bytes[start..end].to_vec())
+                    let chunk = (start < end).then(|| body.bytes[start..end].to_vec());
+                    if body.consumed {
+                        body.empty();
+                    }
+                    chunk
                 };
                 match chunk {
                     Some(chunk) => {
@@ -1590,7 +1594,7 @@ impl ScriptRuntime {
             }
             Source::Body(body) => {
                 let mut body = body.borrow_mut();
-                body.cursor = body.bytes.len();
+                body.empty();
                 body.consumed = true;
                 Cancel::Nothing
             }

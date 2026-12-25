@@ -915,12 +915,7 @@ impl ScriptRuntime {
             ast::ImportKind::Text => Value::String(decode_utf8_text(bytes).into()),
             ast::ImportKind::Bytes => {
                 let length = bytes.len();
-                let buffer = Rc::new(RefCell::new(ByteBuffer {
-                    bytes,
-                    max: None,
-                    detached: false,
-                    shared: None,
-                }));
+                let buffer = Rc::new(RefCell::new(ByteBuffer::from(bytes)));
                 self.set_buffer_flag(&buffer, realm::BUFFER_FLAG_IMMUTABLE);
                 typed::new_typed(typed::ElementKind::Uint8, buffer, 0, length)
             }

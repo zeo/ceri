@@ -245,6 +245,7 @@ impl WasmMemoryState {
                 memory.borrow_mut().swap_bytes(&mut initial_bytes);
                 Rc::new(RefCell::new(ByteBuffer {
                     bytes: initial_bytes,
+                    held: super::heap::Held::default(),
                     max: None,
                     detached: false,
                     shared: None,
@@ -306,6 +307,7 @@ impl WasmMemoryState {
             }
             let next = Rc::new(RefCell::new(ByteBuffer {
                 bytes: fresh,
+                held: super::heap::Held::default(),
                 max: None,
                 detached: false,
                 shared: None,
@@ -339,6 +341,7 @@ impl WasmMemoryState {
         }
         let next = Rc::new(RefCell::new(ByteBuffer {
             bytes: fresh,
+            held: super::heap::Held::default(),
             max: None,
             detached: false,
             shared: None,
@@ -2590,12 +2593,7 @@ impl ScriptRuntime {
                     .iter()
                     .filter(|(name, _)| name == &section_name)
                     .map(|(_, data)| {
-                        Value::Bytes(Rc::new(RefCell::new(ByteBuffer {
-                            bytes: data.clone(),
-                            max: None,
-                            detached: false,
-                            shared: None,
-                        })))
+                        Value::Bytes(Rc::new(RefCell::new(ByteBuffer::from(data.clone()))))
                     })
                     .collect();
                 Ok(Self::new_array(list))

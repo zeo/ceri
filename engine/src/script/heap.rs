@@ -498,6 +498,8 @@ pub(super) struct Heap {
     allocs_since_gc: Cell<usize>,
     swept: Cell<bool>,
     gc_threshold: Cell<usize>,
+    // the held bytes past which a collection is due
+    held_ceiling: Cell<usize>,
     // size-bucketed recycled scope slot vectors (caps 4/8/16/32) avoiding reallocs on reuse
     slot_pool: UnsafeCell<[Vec<Vec<Value>>; 4]>,
     // recycled 4-slot JsObject property buffers avoiding mimalloc churn on descriptors and small objects
@@ -554,6 +556,7 @@ impl Heap {
             allocs_since_gc: Cell::new(0),
             swept: Cell::new(false),
             gc_threshold: Cell::new(MINIMUM_THRESHOLD),
+            held_ceiling: Cell::new(HELD_HEADROOM),
             slot_pool: UnsafeCell::new([const { Vec::new() }; 4]),
             prop_slot4_pool: UnsafeCell::new(Vec::new()),
             array4_pool: UnsafeCell::new(Vec::new()),
@@ -1143,7 +1146,7 @@ pub(super) fn gc_due(id: u16) -> bool {
         return false;
     };
     let heap = unsafe { &*ptr };
-    heap.allocs_since_gc.get() >= heap.gc_threshold.get()
+    heap.allocs_since_gc.get() >= heap.gc_threshold.get() || held_bytes() >= heap.held_ceiling.get()
 }
 
 // how many objects, arrays and scopes the heap has made so far: what a run makes is counted
@@ -1449,9 +1452,45 @@ pub(super) struct Tracer {
     weak_maps: Vec<Rc<RefCell<super::collections::Collection>>>,
     seen_rc: RcSet,
     host_objects: super::HostObjectMap,
-    // listeners of abort signals live as long as the signal does, so one that closes over
-    // its own controller can be collected
-    signal_listeners: super::HashMap<u32, Vec<events::Listener>>,
+    // listeners of abort signals and requests live as long as their target does, so one that
+    // closes over its own target can be collected
+    target_listeners: super::HashMap<u32, Vec<events::Listener>>,
+    target_handlers: super::HashMap<u32, Vec<(String, Value)>>,
+}
+
+// how far the bytes held outside the heap may grow before a collection is due, at the least
+const HELD_HEADROOM: usize = 64 * 1024 * 1024;
+
+thread_local! {
+    static HELD: Cell<usize> = const { Cell::new(0) };
+}
+
+// bytes a script value keeps outside the heap, which its object count says nothing of
+#[derive(Debug, Default)]
+pub(super) struct Held(usize);
+
+impl Held {
+    pub(super) fn new(bytes: usize) -> Self {
+        HELD.with(|held| held.set(held.get().saturating_add(bytes)));
+        Self(bytes)
+    }
+}
+
+impl Clone for Held {
+    fn clone(&self) -> Self {
+        Self::new(self.0)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // the count may be gone already while its thread ends
+        let _ = HELD.try_with(|held| held.set(held.get().saturating_sub(self.0)));
+    }
+}
+
+pub(super) fn held_bytes() -> usize {
+    HELD.with(Cell::get)
 }
 
 pub(super) fn held_address(held: &Rc<dyn std::any::Any>) -> usize {
@@ -1555,7 +1594,8 @@ impl Tracer {
             scopes: Vec::with_capacity(scope_cap),
             weak_maps: Vec::new(),
             host_objects: HashMap::default(),
-            signal_listeners: HashMap::default(),
+            target_listeners: HashMap::default(),
+            target_handlers: HashMap::default(),
             seen_rc: RcSet::default(),
         }
     }
@@ -1710,11 +1750,23 @@ impl Tracer {
         }
         self.mark_object(data.object.clone());
         let id = events::object_target(&data.object);
-        if let Some((id, listeners)) = id.and_then(|id| self.signal_listeners.remove_entry(&id)) {
+        if let Some(id) = id {
+            self.trace_target(id);
+        }
+    }
+
+    fn trace_target(&mut self, id: u32) {
+        if let Some(listeners) = self.target_listeners.remove(&id) {
             for listener in &listeners {
                 listener.trace(self);
             }
-            self.signal_listeners.insert(id, listeners);
+            self.target_listeners.insert(id, listeners);
+        }
+        if let Some(handlers) = self.target_handlers.remove(&id) {
+            for (_, handler) in &handlers {
+                self.trace_value(handler);
+            }
+            self.target_handlers.insert(id, handlers);
         }
     }
 
@@ -2210,7 +2262,6 @@ impl Tracer {
             | ObjectClass::Error
             | ObjectClass::RegExp(_)
             | ObjectClass::Date(_)
-            | ObjectClass::EventTarget(_)
             | ObjectClass::SyncReader
             | ObjectClass::Observer(_)
             | ObjectClass::DataView(_)
@@ -2225,6 +2276,7 @@ impl Tracer {
             | ObjectClass::TypedArray(_)
             | ObjectClass::ImageBitmap(_)
             | ObjectClass::FileSystem(_) => {}
+            ObjectClass::EventTarget(id) => self.trace_target(*id),
             ObjectClass::Url(state) => self.mark_object(state.borrow().search_params.clone()),
             ObjectClass::Walk(state) => self.trace_value(&state.borrow().filter),
             ObjectClass::Arguments(Some(mapped)) => self.mark_scope(mapped.scope.clone()),
@@ -2491,10 +2543,19 @@ impl ScriptRuntime {
         let function_proto_raw = self.intrinsics.function_prototype.raw_bits();
         let mut tracer = Tracer::new(heap_ptr, self.heap_id, object_proto_raw, function_proto_raw);
         tracer.host_objects = self.host_objects.take();
-        for id in self.signals.keys() {
+        for id in self.signals.keys().chain(self.xhr.keys()) {
             let target = events::ListenerTarget::Object(*id);
             if let Some(listeners) = self.event_listeners.remove(&target) {
-                tracer.signal_listeners.insert(*id, listeners);
+                tracer.target_listeners.insert(*id, listeners);
+            }
+        }
+        if !self.xhr.is_empty() {
+            let own = |(target, _): &(events::ListenerTarget, String), _: &mut Value| matches!(target, events::ListenerTarget::Object(id) if self.xhr.contains_key(id));
+            for ((target, event), handler) in self.event_handlers.extract_if(own) {
+                if let events::ListenerTarget::Object(id) = target {
+                    let handlers = tracer.target_handlers.entry(id).or_default();
+                    handlers.push((event, handler));
+                }
             }
         }
         // pinned intrinsics are roots and their outgoing edges (e.g. properties added to
@@ -2530,9 +2591,17 @@ impl ScriptRuntime {
         tracer.mark_reachable();
         let released = self.unreached_realms(&mut tracer);
         let weak_maps = std::mem::take(&mut tracer.weak_maps);
-        for (id, listeners) in std::mem::take(&mut tracer.signal_listeners) {
+        for (id, listeners) in std::mem::take(&mut tracer.target_listeners) {
             self.event_listeners
                 .insert(events::ListenerTarget::Object(id), listeners);
+        }
+        for (id, handlers) in std::mem::take(&mut tracer.target_handlers) {
+            let target = events::ListenerTarget::Object(id);
+            self.event_handlers.extend(
+                handlers
+                    .into_iter()
+                    .map(|(event, handler)| ((target, event), handler)),
+            );
         }
         let mut host_objects = std::mem::take(&mut tracer.host_objects);
         host_objects.retain(|_, (_, object)| tracer.is_object_marked(object.downgrade()));
@@ -2572,6 +2641,16 @@ impl ScriptRuntime {
         heap.swept.set(true);
         heap.gc_threshold
             .set(survivors.saturating_mul(3).max(MINIMUM_THRESHOLD));
+        // a request nothing reaches gives up its response now, so it is not counted as held
+        let targets = &self.event_targets;
+        self.xhr.retain(|id, _| {
+            targets
+                .get(id)
+                .is_some_and(super::object::ObjectWeak::is_alive)
+        });
+        let held = held_bytes();
+        heap.held_ceiling
+            .set(held.saturating_add((held / 2).max(HELD_HEADROOM)));
 
         for collection in weak_maps {
             if let Ok(mut collection) = collection.try_borrow_mut() {
@@ -2593,6 +2672,7 @@ fn live_nodes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::navigation::{AppUrl, NavigationError, Resource, ResourceProvider};
 
     #[test]
     fn arena_handles_and_entries_stay_compact() {
@@ -2938,5 +3018,69 @@ mod tests {
         page.rest();
         page.execute("if (hot({ x: 10, y: 20 }) !== 30) throw new Error('re-run failed');")
             .expect("execution after rest should re-warm cleanly");
+    }
+
+    #[test]
+    fn buffers_that_only_garbage_holds_bring_on_a_collection() {
+        let mut page = test_runtime("<p></p>");
+        let before = held_bytes();
+        for _ in 0..40 {
+            page.execute(
+                "(() => { const box = { bytes: new ArrayBuffer(8 << 20) }; box.self = box; })();",
+            )
+            .expect("script should run");
+        }
+        let held = held_bytes() - before;
+        assert!(held <= HELD_HEADROOM + (8 << 20), "{held} bytes are held");
+        page.execute("globalThis.kept = new ArrayBuffer(8 << 20); kept.transfer(16);")
+            .expect("script should run");
+        page.collect_garbage();
+        assert!(held_bytes() - before < 1024);
+    }
+
+    #[test]
+    fn a_finished_request_its_own_listener_names_is_collected() {
+        struct Hello;
+        impl ResourceProvider for Hello {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(Some(Resource::new("text/plain", b"hello".to_vec())))
+            }
+        }
+        let document = crate::dom::Document::parse("<p></p>").expect("document should parse");
+        let mut page = ScriptRuntime::with_context(
+            Rc::new(RefCell::new(document)),
+            None,
+            Some(Rc::new(Hello)),
+            Some(AppUrl::parse("https://app.ceri.invalid/").expect("url should parse")),
+            None,
+            None,
+            None,
+        );
+        page.execute(
+            r#"
+            globalThis.seen = [];
+            for (const kind of ["arraybuffer", "blob"]) {
+                const request = new XMLHttpRequest();
+                request.open("GET", "/hello");
+                request.responseType = kind;
+                request.onload = () => seen.push(request.response === request.response);
+                request.addEventListener("loadend", () => seen.push(request.status));
+                request.send();
+            }
+            globalThis.idle = new XMLHttpRequest();
+            idle.onload = () => idle;
+            idle.addEventListener("error", () => seen.push("error"));
+            "#,
+        )
+        .expect("script should run");
+        page.collect_garbage();
+        assert_eq!(page.xhr.len(), 3);
+        page.advance_time(10).expect("the requests should report");
+        page.execute("if (seen.join() !== 'true,200,true,200') throw new Error(seen.join());")
+            .expect("both requests should have answered");
+        page.collect_garbage();
+        assert_eq!(page.xhr.len(), 1);
+        page.execute("idle.dispatchEvent(new Event('error')); if (!idle.onload || seen.at(-1) !== 'error') throw new Error('lost');")
+            .expect("a request the page still holds keeps its listeners");
     }
 }

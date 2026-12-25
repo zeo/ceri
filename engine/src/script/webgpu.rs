@@ -361,9 +361,7 @@ impl GpuBufferState {
 
     fn detach_ranges(inner: &mut GpuBufferInner) {
         for (_, _, bytes) in inner.mapped_ranges.drain(..) {
-            let mut b = bytes.borrow_mut();
-            b.bytes.clear();
-            b.detached = true;
+            bytes.borrow_mut().detach();
         }
     }
 }

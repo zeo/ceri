@@ -894,6 +894,8 @@ type BytesHandle = Rc<RefCell<ByteBuffer>>;
 #[derive(Clone, Debug, Default)]
 struct ByteBuffer {
     bytes: Vec<u8>,
+    // none for the bytes of a WebAssembly memory, which move in and out of it
+    held: heap::Held,
     max: Option<usize>,
     detached: bool,
     // a SharedArrayBuffer keeps its bytes here, where other threads reach them, and leaves
@@ -928,6 +930,7 @@ impl SharedView {
 impl From<Vec<u8>> for ByteBuffer {
     fn from(bytes: Vec<u8>) -> Self {
         ByteBuffer {
+            held: heap::Held::new(bytes.len()),
             bytes,
             ..ByteBuffer::default()
         }
@@ -935,6 +938,12 @@ impl From<Vec<u8>> for ByteBuffer {
 }
 
 impl ByteBuffer {
+    fn detach(&mut self) -> Vec<u8> {
+        self.detached = true;
+        self.held = heap::Held::default();
+        std::mem::take(&mut self.bytes)
+    }
+
     fn shared(store: Arc<SharedBytes>, max: Option<usize>, fixed_len: Option<usize>) -> Self {
         ByteBuffer {
             max,
@@ -2791,10 +2800,20 @@ struct ResponseMetadata {
 
 struct ResponseBodyData {
     bytes: Vec<u8>,
+    held: heap::Held,
     cursor: usize,
     consumed: bool,
     disturbed: bool,
     locked: bool,
+}
+
+impl ResponseBodyData {
+    // hands over the bytes, so a body read to its end holds none
+    fn empty(&mut self) -> Vec<u8> {
+        self.cursor = 0;
+        self.held = heap::Held::default();
+        std::mem::take(&mut self.bytes)
+    }
 }
 
 struct ReadableStreamData {
@@ -4885,12 +4904,7 @@ impl ScriptRuntime {
                 }
                 let bytes = resource.body().to_vec();
                 let length = bytes.len();
-                let buffer = Rc::new(RefCell::new(ByteBuffer {
-                    bytes,
-                    max: None,
-                    detached: false,
-                    shared: None,
-                }));
+                let buffer = Rc::new(RefCell::new(ByteBuffer::from(bytes)));
                 self.set_buffer_flag(&buffer, realm::BUFFER_FLAG_IMMUTABLE);
                 let value = typed::new_typed(typed::ElementKind::Uint8, buffer, 0, length);
                 let mut values = BTreeMap::new();
@@ -13796,8 +13810,9 @@ impl ScriptRuntime {
         if self.gc_inhibit == 0
             && (heap::gc_due(self.heap_id) || heap::allocs_since_gc(self.heap_id) >= 3_145_728)
         {
+            let held = heap::held_bytes();
             let cleared = self.collect_garbage();
-            if cleared >= 32_768 {
+            if cleared >= 32_768 || held.saturating_sub(heap::held_bytes()) >= 32 << 20 {
                 crate::release_memory();
             }
         }
@@ -14173,10 +14188,9 @@ impl ScriptRuntime {
         if body.consumed || body.disturbed || body.locked {
             return Err(runtime_error("response body is already used"));
         }
-        body.cursor = 0;
         body.consumed = true;
         body.disturbed = true;
-        Ok(std::mem::take(&mut body.bytes))
+        Ok(body.empty())
     }
 
     fn consume_request_body(&self, request: &RequestHandle) -> Result<Vec<u8>, ScriptError> {
@@ -14184,10 +14198,9 @@ impl ScriptRuntime {
         if body.consumed || body.disturbed || body.locked {
             return Err(runtime_error("request body is already used"));
         }
-        body.cursor = 0;
         body.consumed = true;
         body.disturbed = true;
-        Ok(std::mem::take(&mut body.bytes))
+        Ok(body.empty())
     }
 
     fn parse_json(&mut self, source: &str) -> Result<Value, ScriptError> {
@@ -14962,9 +14975,7 @@ fn detach_buffers(items: Vec<TransferItem>) {
     for item in items {
         match item {
             TransferItem::Buffer(buffer) => {
-                let mut buffer = buffer.borrow_mut();
-                buffer.bytes = Vec::new();
-                buffer.detached = true;
+                buffer.borrow_mut().detach();
             }
             TransferItem::ImageBitmap(bitmap) => {
                 bitmap.pixels.borrow_mut().take();
@@ -16779,6 +16790,7 @@ fn dom_exception(name: &str, message: &str) -> Value {
 
 fn response_body(bytes: Vec<u8>) -> ResponseBodyHandle {
     Rc::new(RefCell::new(ResponseBodyData {
+        held: heap::Held::new(bytes.len()),
         bytes,
         cursor: 0,
         consumed: false,

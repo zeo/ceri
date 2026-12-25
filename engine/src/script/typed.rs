@@ -1447,7 +1447,9 @@ impl ScriptRuntime {
                         self.range_error("ArrayBuffer.prototype.resize: Invalid length parameter")
                     );
                 }
-                buffer.borrow_mut().bytes.resize(length as usize, 0);
+                let mut buffer = buffer.borrow_mut();
+                buffer.bytes.resize(length as usize, 0);
+                buffer.held = heap::Held::new(length as usize);
                 Ok(Value::Undefined)
             }
             M::BufferTransfer(_) | M::BufferTransferImmutable => {
@@ -1477,14 +1479,11 @@ impl ScriptRuntime {
                 if length > MAX_TYPED_ARRAY_BYTES as u64 {
                     return Err(self.range_error("Array buffer allocation failed"));
                 }
-                let mut bytes = std::mem::take(&mut buffer.borrow_mut().bytes);
-                buffer.borrow_mut().detached = true;
+                let mut bytes = buffer.borrow_mut().detach();
                 bytes.resize(length as usize, 0);
                 let made = Rc::new(RefCell::new(ByteBuffer {
-                    bytes,
                     max,
-                    detached: false,
-                    shared: None,
+                    ..bytes.into()
                 }));
                 if to_immutable {
                     self.set_buffer_flag(&made, super::realm::BUFFER_FLAG_IMMUTABLE);
@@ -1572,12 +1571,7 @@ impl ScriptRuntime {
                 }
                 let copied = src.bytes[start..start + new_len].to_vec();
                 drop(src);
-                let made = Rc::new(RefCell::new(ByteBuffer {
-                    bytes: copied,
-                    max: None,
-                    detached: false,
-                    shared: None,
-                }));
+                let made = Rc::new(RefCell::new(ByteBuffer::from(copied)));
                 self.set_buffer_flag(&made, super::realm::BUFFER_FLAG_IMMUTABLE);
                 Ok(Value::Bytes(made))
             }
