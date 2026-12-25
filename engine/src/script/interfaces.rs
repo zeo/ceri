@@ -3976,7 +3976,7 @@ impl ScriptRuntime {
                 let selectors = crate::css::with_exact_names(self.is_xml(node), || {
                     self.selector_list(&source)
                 })?;
-                let state = self.selector_state(self.hovered_node);
+                let state = self.query_state(&source);
                 Value::Bool(crate::css::with_scope_root(node, || {
                     self.document
                         .borrow()
@@ -3988,7 +3988,7 @@ impl ScriptRuntime {
                 let selectors = crate::css::with_exact_names(self.is_xml(node), || {
                     self.selector_list(&source)
                 })?;
-                let state = self.selector_state(self.hovered_node);
+                let state = self.query_state(&source);
                 let found = crate::css::with_scope_root(node, || {
                     let document = self.document.borrow();
                     std::iter::once(node)

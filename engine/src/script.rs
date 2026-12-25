@@ -5492,6 +5492,41 @@ impl ScriptRuntime {
         }
     }
 
+    // what the selectors of a query match against: gathering it takes a walk over the document
+    // after each change, so one that only reads the tree goes without
+    pub(crate) fn query_state(&self, selectors: &str) -> StyleState {
+        const OF_THE_TREE: [&str; 18] = [
+            "empty",
+            "first-child",
+            "first-of-type",
+            "has",
+            "host",
+            "is",
+            "last-child",
+            "last-of-type",
+            "not",
+            "nth-child",
+            "nth-last-child",
+            "nth-last-of-type",
+            "nth-of-type",
+            "only-child",
+            "only-of-type",
+            "root",
+            "scope",
+            "where",
+        ];
+        let reads_the_tree = selectors.split(':').skip(1).all(|rest| {
+            let end =
+                rest.find(|character: char| !character.is_ascii_lowercase() && character != '-');
+            OF_THE_TREE.contains(&&rest[..end.unwrap_or(rest.len())])
+        });
+        if reads_the_tree {
+            StyleState::default()
+        } else {
+            self.selector_state(self.hovered_node)
+        }
+    }
+
     // what selectors match against, without the scroll and animation state only styling reads
     pub(crate) fn selector_state(&self, hovered_path: Option<NodeId>) -> StyleState {
         let mut state = StyleState {
@@ -11368,7 +11403,7 @@ impl ScriptRuntime {
                     .map(|value| self.coerce_string(value.clone()))
                     .transpose()?
                     .unwrap_or_default();
-                let state = self.selector_state(self.hovered_node);
+                let state = self.query_state(&selector);
                 let root = self.document.borrow().root();
                 Ok(self
                     .document
@@ -11382,7 +11417,7 @@ impl ScriptRuntime {
                     .map(|value| self.coerce_string(value.clone()))
                     .transpose()?
                     .unwrap_or_default();
-                let state = self.selector_state(self.hovered_node);
+                let state = self.query_state(&selector);
                 let root = self.document.borrow().root();
                 let nodes = self
                     .document
@@ -13298,7 +13333,7 @@ impl ScriptRuntime {
                     .transpose()?
                     .unwrap_or_default();
                 let node = handle.id;
-                let state = self.selector_state(self.hovered_node);
+                let state = self.query_state(&selector);
                 let found = self.with_query_scope(node, |document| {
                     document.select_first_within(node, &selector, &state)
                 });
@@ -13311,7 +13346,7 @@ impl ScriptRuntime {
                     .transpose()?
                     .unwrap_or_default();
                 let node = handle.id;
-                let state = self.selector_state(self.hovered_node);
+                let state = self.query_state(&selector);
                 let found = self.with_query_scope(node, |document| {
                     document.select_within(node, &selector, &state)
                 });
@@ -30799,6 +30834,32 @@ mod tests {
                 .unwrap(),
             "1|a|false|blue"
         );
+    }
+
+    #[test]
+    fn a_query_reads_the_state_of_the_page_only_where_its_selectors_do() {
+        let doc = document("<p><input id='a' class='x:y'><input id='b' disabled></p>");
+        let mut runtime = ScriptRuntime::new(doc);
+        let seen = runtime
+            .evaluate_script(
+                r#"document.getElementById("a").type = "checkbox";
+                document.getElementById("a").checked = true;
+                const ids = (selectors) =>
+                    [...document.querySelectorAll(selectors)].map((node) => node.id).join("");
+                [":checked", "input:not(:CHECKED)", "input:not(.x\\:y)", ":is(:disabled)",
+                    "p > :first-child", ":enabled", "[class='x:y']", ":\\63hecked",
+                    ":not(input):has(:checked) > :last-child"].map(ids).join()"#,
+            )
+            .unwrap();
+        assert_eq!(seen, "a,b,b,b,a,a,a,a,b");
+        assert_eq!(
+            runtime
+                .query_state("p > a.b:not(:nth-child(2n+1 of .c)), d")
+                .checked
+                .len(),
+            0
+        );
+        assert_eq!(runtime.query_state("p:not(:hover)").checked.len(), 1);
     }
 
     #[test]
