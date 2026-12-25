@@ -2045,6 +2045,31 @@ impl<'a> Subject<'a> {
         stylesheet.generated_content_pair(self.document, self.node, state)
     }
 
+    // whether each generated box is in the flow, where it keeps the margins on either side of
+    // it apart; one that floats or is positioned lets them meet
+    fn generated_in_flow(
+        self,
+        generated: &[Option<String>; 2],
+        parent: impl Fn() -> ParentStyle,
+        stylesheet: &'a Stylesheet,
+        state: &'a StyleState,
+    ) -> [bool; 2] {
+        [
+            (PseudoElement::Before, &generated[0]),
+            (PseudoElement::After, &generated[1]),
+        ]
+        .map(|(pseudo, content)| {
+            content.is_some() && {
+                let subject = Subject {
+                    generated: Some((pseudo, "")),
+                    ..self
+                };
+                let style = stylesheet.style_for_rc(subject.style_context(&parent(), state));
+                !style.position.is_out_of_flow() && style.float == Float::None
+            }
+        })
+    }
+
     // the alternative text of an image that has no picture
     fn alt_text(self, state: &StyleState) -> Option<Child<'a>> {
         if self.name() != "img" || !state.image_sizes.get(&self.node)?.failed {
@@ -12468,11 +12493,21 @@ fn layout_element_with_clamp(
     } else {
         node.generated_content(stylesheet, style_state)
     };
+    let generated_in_flow = if in_block_flow {
+        node.generated_in_flow(
+            &generated,
+            || margin_scan_parent(style, font_size),
+            stylesheet,
+            style_state,
+        )
+    } else {
+        [false, false]
+    };
     let can_pass_top = in_block_flow
         && margins_pass_through(node, style)
         && border.top == 0.0
         && padding.top == 0.0
-        && generated[0].is_none();
+        && !generated_in_flow[0];
     let mut top_collapse = MarginCollapse::of(margin.top);
     if can_pass_top {
         let scan = scan_leading_children(
@@ -13462,8 +13497,8 @@ fn layout_element_with_clamp(
         && padding.bottom == 0.0
         && style.aspect_ratio.is_none()
         && min_height == 0.0
-        && generated[0].is_none()
-        && generated[1].is_none()
+        && !generated_in_flow[0]
+        && !generated_in_flow[1]
         && if has_in_flow_block {
             unclamped_height.is_none()
         } else {
@@ -13478,7 +13513,7 @@ fn layout_element_with_clamp(
             && padding.bottom == 0.0
             && unclamped_height.is_none()
             && min_height == 0.0
-            && generated[1].is_none()
+            && !generated_in_flow[1]
         {
             bottom_collapse = bottom_collapse.join(pending);
             margin.bottom = bottom_collapse.total();
@@ -36075,6 +36110,16 @@ fn margins_pass_through(node: Subject<'_>, style: &Style) -> bool {
         )
 }
 
+fn margin_scan_parent(style: &Style, font_size: f32) -> ParentStyle {
+    ParentStyle {
+        font_size,
+        color: style.color,
+        weight: style.font_weight,
+        text: SharedText::of(&inherited_text(style)),
+        opacity: 1.0,
+    }
+}
+
 // walks leading in-flow block children whose top margins reach this block's top edge,
 // continuing past self-collapsing empty blocks
 fn scan_leading_children(
@@ -36108,13 +36153,7 @@ fn scan_leading_children(
             }
             _ => continue,
         }
-        let parent = parent.get_or_insert_with(|| ParentStyle {
-            font_size,
-            color: style.color,
-            weight: style.font_weight,
-            text: SharedText::of(&inherited_text(style)),
-            opacity: 1.0,
-        });
+        let parent = parent.get_or_insert_with(|| margin_scan_parent(style, font_size));
         let child = Subject::new(node.document, child_id);
         let child_style = stylesheet.style_for_rc(child.style_context(parent, style_state));
         if child_style.display == Display::None
@@ -36219,8 +36258,13 @@ fn flow_top_info(
             self_collapsing: false,
         };
     }
-    let generated = node.generated_content(stylesheet, style_state);
-    if generated[0].is_some() {
+    let generated_in_flow = node.generated_in_flow(
+        &node.generated_content(stylesheet, style_state),
+        || margin_scan_parent(style, font_size),
+        stylesheet,
+        style_state,
+    );
+    if generated_in_flow[0] {
         return FlowTopInfo {
             top: own_top_collapse,
             through: own_top_collapse,
@@ -36269,7 +36313,7 @@ fn flow_top_info(
         && padding_bottom == 0.0
         && style.aspect_ratio.is_none()
         && min_height == 0.0
-        && generated[1].is_none()
+        && !generated_in_flow[1]
         && if scan.had_in_flow_block {
             unclamped_height.is_none()
         } else {
@@ -42398,6 +42442,29 @@ mod tests {
             ["a"],
         );
         assert_eq!(x, 400.0);
+    }
+
+    #[test]
+    fn a_generated_box_out_of_the_flow_lets_margins_through() {
+        let quote = |before: &str| {
+            boxes_of(
+                &format!(
+                    "<style>body {{ margin: 0 }} blockquote {{ margin: 0; position: relative }} \
+                     p {{ margin: 16px 0; height: 20px }} \
+                     blockquote::before {{ content: 'x'; {before} }}</style>\
+                     <div style='height: 10px'></div><blockquote id=q><p id=p></p></blockquote>"
+                ),
+                ["q", "p"],
+            )
+            .map(|(_, y, _, height)| (y, height))
+        };
+        assert_eq!(quote("position: absolute"), [(26.0, 20.0), (26.0, 20.0)]);
+        assert_eq!(quote("float: left"), [(26.0, 20.0), (26.0, 20.0)]);
+        // one in the flow holds them apart
+        assert_eq!(
+            quote("display: block; height: 5px"),
+            [(10.0, 41.0), (31.0, 20.0)]
+        );
     }
 
     fn find_box_by_node(layout: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
