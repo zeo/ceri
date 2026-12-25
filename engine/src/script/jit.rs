@@ -3895,9 +3895,9 @@ unsafe fn try_fast_leaf_object_math(
                     && let Some(target_obj) = heap.object_ref(target)
                     && (target_obj.jit_flags & JIT_FLAG_PROXY) == 0
                 {
-                    let proto = target_obj
-                        .prototype_or(&(*ctx.rt).intrinsics)
-                        .map_or(Value::Null, Value::Object);
+                    let proto = ScriptRuntime::prototype_value(
+                        target_obj.prototype_or(&(*ctx.rt).intrinsics),
+                    );
                     if is_method {
                         drop_slot_fast(stack_ptr.add(return_base));
                     }

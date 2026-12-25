@@ -12,6 +12,8 @@ pub(super) struct ProxyData {
     pub(super) handler: RefCell<Option<Value>>,
     pub(super) callable: bool,
     pub(super) constructor: bool,
+    // whether it only stands for its target in a prototype chain, which holds plain objects
+    pub(super) stand_in: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -439,6 +441,10 @@ impl ScriptRuntime {
                     let wrapper = self.array_prototype_wrapper(array);
                     self.ordinary_set_bool(wrapper, key, value, receiver)
                 }
+                _ if proxy.stand_in => {
+                    let nothing = new_object(JsObject::with_prototype(None, ObjectClass::Ordinary));
+                    self.ordinary_set_bool(nothing, key, value, receiver)
+                }
                 other => match self.set_property(other, key, value, true) {
                     Ok(()) => Ok(true),
                     Err(error) => {
@@ -797,15 +803,15 @@ impl ScriptRuntime {
                     Self::proxy_handler(proxy),
                     vec![target.clone()],
                 )? {
-                    Value::Object(prototype) => Some(prototype),
-                    Value::Array(array) => Some(self.array_prototype_wrapper(&array)),
-                    Value::TypedArray(array) => Some(self.typed_prototype_wrapper(&array)),
                     Value::Null => None,
-                    _ => {
-                        return Err(self.type_error(
-                            "proxy getPrototypeOf trap returned neither object nor null",
-                        ));
-                    }
+                    value => match self.prototype_object(&value) {
+                        Some(prototype) => Some(prototype),
+                        None => {
+                            return Err(self.type_error(
+                                "proxy getPrototypeOf trap returned neither object nor null",
+                            ));
+                        }
+                    },
                 };
                 if !self.is_extensible_value(&target)? {
                     let target_proto = self.prototype_of_value(&target)?;
@@ -854,6 +860,7 @@ impl ScriptRuntime {
                     constructor: Self::is_constructor(&target),
                     target: RefCell::new(Some(target)),
                     handler: RefCell::new(Some(handler)),
+                    stand_in: false,
                 });
                 self.has_proxies = true;
                 let object = Value::Object(new_object(JsObject::with_prototype(
@@ -1031,17 +1038,7 @@ impl ScriptRuntime {
                 ))
             }
             M::SetPrototypeOf => {
-                let prototype = match argument(&arguments, 1) {
-                    Value::Object(prototype) => Some(prototype),
-                    Value::Array(array) => Some(self.array_prototype_wrapper(&array)),
-                    Value::TypedArray(array) => Some(self.typed_prototype_wrapper(&array)),
-                    Value::Null => None,
-                    _ => {
-                        return Err(
-                            self.type_error("Object prototype may only be an Object or null")
-                        );
-                    }
-                };
+                let prototype = self.prototype_argument(&argument(&arguments, 1))?;
                 if let Value::Array(array) = &first {
                     return Ok(Value::Bool(self.set_array_prototype(array, prototype)));
                 }
@@ -1077,6 +1074,60 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_object_can_be_a_prototype() {
+        let document =
+            crate::dom::Document::parse(r#"<p id="out"></p>"#).expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const failed = [];
+                const check = (name, passes) => { if (!passes) failed.push(name); };
+                window.shared = 1;
+                const element = document.getElementById("out");
+                const hosts = {
+                    window, document, element, navigator, promise: Promise.resolve(1), setTimeout,
+                };
+                for (const [name, host] of Object.entries(hosts)) {
+                    const made = Object.create(host);
+                    const set = Object.setPrototypeOf({}, host);
+                    const reflected = {};
+                    check(name + " reflect", Reflect.setPrototypeOf(reflected, host));
+                    const assigned = {};
+                    assigned.__proto__ = host;
+                    function Made() {}
+                    Made.prototype = host;
+                    for (const object of [made, set, reflected, assigned, { __proto__: host }, new Made()]) {
+                        check(name + " prototype", Object.getPrototypeOf(object) === host);
+                    }
+                    made.own = 2;
+                    check(name + " own", made.own === 2 && host.own === undefined);
+                    check(name + " keys", Object.keys(made).join() === "own");
+                    check(name + " missing", made.nothing === undefined && !("nothing" in made));
+                }
+                const child = Object.create(window);
+                check("read", child.shared === 1 && "shared" in child && child.document === document);
+                child.shared = 2;
+                check("shadow", window.shared === 1 && child.shared === 2);
+                check("instance", child instanceof Window && Object.create(element) instanceof HTMLElement);
+                const list = [1, 2];
+                check("array", Object.getPrototypeOf(Object.create(list)) === list);
+                for (const value of [1, "a", undefined]) {
+                    try { Object.create(value); check("primitive", false); } catch (e) {
+                        check("error", e instanceof TypeError);
+                    }
+                }
+                element.textContent = failed.join(", ") || "passed";
+                "#,
+            )
+            .expect("script");
+        let document = document.borrow();
+        let out = document.find_element_by_id("out").expect("out");
+        assert_eq!(document.text_content(out), "passed");
+    }
 
     #[test]
     fn proxy_invariants_reflect_non_constructors_error_stack_and_json() {

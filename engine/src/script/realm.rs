@@ -5913,15 +5913,7 @@ impl ScriptRuntime {
         if matches!(first, Value::Undefined | Value::Null) {
             return Err(self.type_error("Object.setPrototypeOf called on null or undefined"));
         }
-        let prototype = match argument(arguments, 1) {
-            Value::Object(prototype) => Some(prototype),
-            Value::Array(array) => Some(self.array_prototype_wrapper(&array)),
-            Value::TypedArray(array) => Some(self.typed_prototype_wrapper(&array)),
-            Value::Null => None,
-            _ => {
-                return Err(self.type_error("Object prototype may only be an Object or null"));
-            }
-        };
+        let prototype = self.prototype_argument(&argument(arguments, 1))?;
         if let Value::Array(array) = &first {
             if !self.set_array_prototype(array, prototype) {
                 return Err(self.type_error("#<Array> is not extensible"));
@@ -6036,17 +6028,7 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         match native {
             Native::ObjectCreate => {
-                let prototype = match &first {
-                    Value::Object(prototype) => Some(prototype.clone()),
-                    Value::Array(array) => Some(self.array_prototype_wrapper(array)),
-                    Value::TypedArray(array) => Some(self.typed_prototype_wrapper(array)),
-                    Value::Null => None,
-                    _ => {
-                        return Err(
-                            self.type_error("Object prototype may only be an Object or null")
-                        );
-                    }
-                };
+                let prototype = self.prototype_argument(&first)?;
                 let object = Value::Object(new_object(JsObject::with_prototype(
                     prototype,
                     ObjectClass::Ordinary,
@@ -6173,11 +6155,8 @@ impl ScriptRuntime {
                     return Err(self.type_error("Cannot convert undefined or null to object"));
                 }
                 let proto = match first {
-                    Value::Object(prototype) => Some(Some(prototype)),
-                    Value::Array(array) => Some(Some(self.array_prototype_wrapper(&array))),
-                    Value::TypedArray(array) => Some(Some(self.typed_prototype_wrapper(&array))),
                     Value::Null => Some(None),
-                    _ => None,
+                    value => self.prototype_object(&value).map(Some),
                 };
                 if let Some(prototype) = proto {
                     match &this {

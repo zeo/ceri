@@ -4216,6 +4216,7 @@ impl ScriptRuntime {
             handler: RefCell::new(Some(Value::Object(handler))),
             callable: false,
             constructor: false,
+            stand_in: false,
         });
         self.has_proxies = true;
         Value::Object(new_object(JsObject::with_prototype(

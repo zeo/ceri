@@ -365,7 +365,8 @@ impl ScriptRuntime {
                 handler: RefCell::new(Some(handler)),
                 callable: false,
                 constructor: false,
-                });
+                stand_in: false,
+            });
             new_object(JsObject::with_prototype(None, ObjectClass::Proxy(proxy)))
         });
         self.remote_windows.borrow_mut().insert(

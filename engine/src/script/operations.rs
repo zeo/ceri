@@ -1032,6 +1032,41 @@ impl ScriptRuntime {
         ))
     }
 
+    // what a prototype chain holds for a value; none for a primitive
+    pub(super) fn prototype_object(&mut self, value: &Value) -> Option<ObjectHandle> {
+        Some(match value {
+            Value::Object(object) => object.clone(),
+            Value::Array(array) => self.array_prototype_wrapper(array),
+            Value::TypedArray(array) => self.typed_prototype_wrapper(array),
+            value if is_primitive(value) => return None,
+            value => {
+                self.has_proxies = true;
+                let handler = new_object(JsObject::with_prototype(None, ObjectClass::Ordinary));
+                let proxy = Rc::new(super::reflect::ProxyData {
+                    target: RefCell::new(Some(value.clone())),
+                    handler: RefCell::new(Some(Value::Object(handler))),
+                    callable: false,
+                    constructor: false,
+                    stand_in: true,
+                });
+                new_object(JsObject::with_prototype(None, ObjectClass::Proxy(proxy)))
+            }
+        })
+    }
+
+    pub(super) fn prototype_argument(
+        &mut self,
+        value: &Value,
+    ) -> Result<Option<ObjectHandle>, ScriptError> {
+        if matches!(value, Value::Null) {
+            return Ok(None);
+        }
+        match self.prototype_object(value) {
+            Some(prototype) => Ok(Some(prototype)),
+            None => Err(self.type_error("Object prototype may only be an Object or null")),
+        }
+    }
+
     pub(super) fn prototype_value(prototype: Option<ObjectHandle>) -> Value {
         let Some(object) = prototype else {
             return Value::Null;
@@ -1039,6 +1074,7 @@ impl ScriptRuntime {
         let unwrapped = match &object.borrow().class {
             ObjectClass::ArrayProto(array) => Some(Value::Array(array.clone())),
             ObjectClass::TypedArrayProto(array) => Some(Value::TypedArray(array.clone())),
+            ObjectClass::Proxy(proxy) if proxy.stand_in => proxy.target.borrow().clone(),
             _ => None,
         };
         unwrapped.unwrap_or(Value::Object(object))
@@ -1051,6 +1087,12 @@ impl ScriptRuntime {
         match (&a.borrow().class, &b.borrow().class) {
             (ObjectClass::ArrayProto(x), ObjectClass::ArrayProto(y)) => ArrayHandle::ptr_eq(x, y),
             (ObjectClass::TypedArrayProto(x), ObjectClass::TypedArrayProto(y)) => Rc::ptr_eq(x, y),
+            (ObjectClass::Proxy(x), ObjectClass::Proxy(y)) if x.stand_in && y.stand_in => {
+                match (&*x.target.borrow(), &*y.target.borrow()) {
+                    (Some(x), Some(y)) => same_value(x, y),
+                    _ => false,
+                }
+            }
             (ObjectClass::TypedArrayProto(ta), _) => ta
                 .borrow()
                 .object

@@ -1805,11 +1805,10 @@ impl ScriptRuntime {
         new_target: &Value,
         default: &ObjectHandle,
     ) -> Result<ObjectHandle, ScriptError> {
-        match self.get_property(new_target, "prototype")? {
-            Value::Object(prototype) => Ok(prototype),
-            Value::Array(array) => Ok(self.array_prototype_wrapper(&array)),
-            Value::TypedArray(array) => Ok(self.typed_prototype_wrapper(&array)),
-            _ => {
+        let prototype = self.get_property(new_target, "prototype")?;
+        match self.prototype_object(&prototype) {
+            Some(prototype) => Ok(prototype),
+            None => {
                 let target_realm = self.get_function_realm(new_target)?;
                 if target_realm != self.active_realm {
                     let target_intrinsics = self.intrinsics_of(target_realm);
@@ -9615,15 +9614,12 @@ impl ScriptRuntime {
                 }
             }
             Op::SetPrototype => {
-                let prototype = self.pop();
-                if let Some(Value::Object(object)) = self.vm_stack.last() {
-                    match prototype {
-                        Value::Object(prototype) => {
-                            object.borrow_mut().set_prototype(Some(prototype))
-                        }
-                        Value::Null => object.borrow_mut().set_prototype(None),
-                        _ => {}
-                    }
+                let value = self.pop();
+                let prototype = self.prototype_object(&value);
+                if let Some(Value::Object(object)) = self.vm_stack.last()
+                    && (prototype.is_some() || matches!(value, Value::Null))
+                {
+                    object.borrow_mut().set_prototype(prototype);
                 }
             }
             _ => unreachable!(),
