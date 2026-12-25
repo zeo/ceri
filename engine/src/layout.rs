@@ -37440,6 +37440,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_declared_custom_properties() {
+        let markup = |property: &str, host: &str| {
+            format!(
+                r#"<style>{property}
+                #root {{ width: 300px; font-size: 14px; --gap: 4px; --twice: calc(var(--gap) * 2) }}
+                .row {{ display: flex; gap: var(--gap) }} .grid {{ display: grid; --gap: 1em }}
+                .wide {{ --edge: var(--twice); width: 80% }} .tall {{ padding: var(--edge, 4px) }}
+                .hot {{ font-size: 18px; --gap: 9px }} .hot + div {{ --edge: 7px }}
+                .side:has(.hot) {{ --gap: 11px }} .abs ~ p {{ --twice: 1px }}
+                p {{ margin-left: var(--gap); padding-top: var(--twice) }} p:empty {{ --edge: 2px }}
+                </style>
+                <div id="root"><div class="row"><span>a</span><p>b</p></div><div class="side"><div><p class="tall">one</p></div><b>two</b></div><div class="wide"><div class="grid"><p class="tall">four</p>{host}</div></div><p>tail</p></div>"#
+            )
+        };
+        let host = r#"<div id="host"><template shadowrootmode="open"><style>:host { --edge: 3px } :host(.hot) { --gap: 1px } ::slotted(.tall) { --gap: 13px } i { padding: var(--gap) } .wide { --gap: 6px }</style><i>x</i><div class="row"><em>y</em><slot></slot></div></template><p>five</p><div><p>six</p></div></div>"#;
+        let property =
+            r#"@property --gap { syntax: "<length>"; inherits: true; initial-value: 3px }"#;
+        for (property, host) in [("", ""), ("", host), (property, ""), (property, host)] {
+            check_kept_layouts_after_writes(&markup(property, host), 400);
+        }
+    }
+
     fn check_kept_layouts_after_writes(markup: &str, steps: usize) {
         let mut document = Document::parse_markup(markup).expect("document should parse");
         document.attach_declarative_shadows(document.root());

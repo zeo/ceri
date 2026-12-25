@@ -3456,6 +3456,26 @@ pub(crate) fn forget_custom_property_passes() {
     });
 }
 
+// where the custom properties of elements may differ since the last pass
+enum ReachedCustomProperties {
+    Nothing,
+    Within(ReachedNodes),
+    Everything,
+}
+
+struct ReachedNodes {
+    // with everything below each of them, shadow trees too
+    dirty: crate::hashing::HashSet<NodeId>,
+    // what holds those, whose own properties are the ones they had
+    leading: crate::hashing::HashSet<NodeId>,
+}
+
+impl ReachedNodes {
+    fn contains(&self, node: NodeId) -> bool {
+        self.dirty.contains(&node) || self.leading.contains(&node)
+    }
+}
+
 // the sheet, document and version a custom property pass read, with the state it read, and
 // what it found
 struct CustomPropertyPass {
@@ -11955,7 +11975,6 @@ impl Stylesheet {
                         pass.sheet == self.identity
                             && pass.document == doc_id
                             && pass.rules_version == rules_version
-                            && pass.version.1 == document_key.1
                             && pass.since != 0
                             && pass.state == state_key
                     })
@@ -11969,7 +11988,7 @@ impl Stylesheet {
                         .map(|pass| std::mem::take(&mut pass.has_answers))
                         .unwrap_or_default()
                 });
-                let unchanged = self.custom_properties_unchanged_since(
+                let reached = self.custom_properties_reached_since(
                     document,
                     state,
                     since,
@@ -11980,12 +11999,32 @@ impl Stylesheet {
                 // answers taken now hold for the document as it is, which is what the pass
                 // stands for from here whether it is kept or worked out again
                 has_answers = Some(answers);
-                if unchanged {
+                let kept = match reached {
+                    ReachedCustomProperties::Nothing => Some(properties),
+                    ReachedCustomProperties::Within(reached) => {
+                        crate::profile::count("style: custom properties worked out where written");
+                        state.root = root;
+                        self.populate_custom_properties_within(
+                            document,
+                            state,
+                            &properties,
+                            &reached,
+                        );
+                        // the same maps keep what is known by them
+                        Some(match state.custom_properties == properties {
+                            true => properties,
+                            false => state.custom_properties.clone(),
+                        })
+                    }
+                    ReachedCustomProperties::Everything => None,
+                };
+                if let Some(properties) = kept {
                     let stamp = document.change_stamp();
                     CUSTOM_PROPERTY_PASSES.with(|passes| {
                         if let Some(pass) = passes.borrow_mut().get_mut(index) {
                             pass.version = document_key;
                             pass.since = stamp;
+                            pass.properties = properties.clone();
                             pass.has_answers = has_answers.take().unwrap_or_default();
                         }
                     });
@@ -12046,7 +12085,7 @@ impl Stylesheet {
         }
     }
 
-    fn custom_properties_unchanged_since(
+    fn custom_properties_reached_since(
         &self,
         document: &Document,
         state: &mut StyleState,
@@ -12054,11 +12093,15 @@ impl Stylesheet {
         cached_root: Option<NodeId>,
         cached: &HashMap<NodeId, CustomMap>,
         answers: &mut HasAnswers,
-    ) -> bool {
+    ) -> ReachedCustomProperties {
         let written = document.written_since(since);
         if written.is_empty() {
-            return cached.keys().all(|&node| document.is_connected(node))
+            let connected = cached.keys().all(|&node| document.is_connected(node))
                 && cached_root.is_none_or(|root| document.is_connected(root));
+            return match connected {
+                true => ReachedCustomProperties::Nothing,
+                false => ReachedCustomProperties::Everything,
+            };
         }
         let mut roots = Vec::with_capacity(written.len());
         // only the rules that declare a custom property decide where one is declared
@@ -12103,14 +12146,14 @@ impl Stylesheet {
             );
             state.root = saved_root;
             let Some(has_roots) = has_roots else {
-                return false;
+                return ReachedCustomProperties::Everything;
             };
             roots.extend(has_roots);
             reach = SelectorReach::Siblings;
         }
         if reach == SelectorReach::Siblings {
             let Some(changes) = document.selector_changes_since(since) else {
-                return false;
+                return ReachedCustomProperties::Everything;
             };
             for (node, _) in changes.filter(|(_, changed)| self.reaches_siblings(changed)) {
                 let Some(parent) = document.parent(node) else {
@@ -12127,19 +12170,34 @@ impl Stylesheet {
             }
         }
         roots.extend(written);
+        let shadows = document.has_shadow_roots();
+        if shadows {
+            // a shadow tree's sheets and slots are not in the document's index, and what they
+            // style reaches no further than the host around them all
+            for root in &mut roots {
+                let mut above = Some(*root);
+                while let Some(node) = above {
+                    if document.shadow_root(node).is_some() {
+                        *root = node;
+                    }
+                    above = document.composed_parent(node);
+                }
+            }
+        }
         let mut dirty = crate::hashing::HashSet::default();
         let mut stack = Vec::new();
         let doc_root = document.root();
-        for root in roots {
+        for &root in &roots {
             if !dirty.insert(root) {
                 continue;
             }
             stack.push(root);
             while let Some(node) = stack.pop() {
                 if node == doc_root {
-                    return false;
+                    return ReachedCustomProperties::Everything;
                 }
-                for &child in document.children(node) {
+                let inside = shadows.then(|| document.shadow_root(node)).flatten();
+                for child in document.children(node).iter().copied().chain(inside) {
                     if dirty.insert(child) {
                         stack.push(child);
                     }
@@ -12147,32 +12205,34 @@ impl Stylesheet {
             }
         }
         if cached_root.is_some_and(|root| !document.is_connected(root) || dirty.contains(&root)) {
-            return false;
-        }
-        if cached
-            .keys()
-            .any(|&node| !document.is_connected(node) || dirty.contains(&node))
-        {
-            return false;
+            return ReachedCustomProperties::Everything;
         }
         let saved_root = state.root;
         state.root = cached_root;
-        let shadows = document.has_shadow_roots();
-        let unchanged = !dirty.iter().any(|&node| {
-            // a shadow tree's sheets and slots are not in the document's index, and they read
-            // the light tree under their host
-            (shadows
-                && (document.shadow_host(document.tree_root(node)).is_some()
-                    || document
-                        .ancestors(node)
-                        .any(|above| document.shadow_root(above).is_some())))
-                || document.element(node).is_some_and(|element| {
+        let changed = cached
+            .keys()
+            .any(|&node| !document.is_connected(node) || dirty.contains(&node))
+            || dirty.iter().any(|&node| {
+                document.element(node).is_some_and(|element| {
                     is_shadow_participant(document, node)
                         || self.may_declare_custom_property(document, node, element, state)
                 })
-        });
+            });
         state.root = saved_root;
-        unchanged
+        if !changed {
+            return ReachedCustomProperties::Nothing;
+        }
+        let mut leading = crate::hashing::HashSet::default();
+        for root in roots {
+            let mut above = document.composed_parent(root);
+            while let Some(node) = above
+                && !dirty.contains(&node)
+                && leading.insert(node)
+            {
+                above = document.composed_parent(node);
+            }
+        }
+        ReachedCustomProperties::Within(ReachedNodes { dirty, leading })
     }
 
     fn may_declare_custom_property(
@@ -12661,13 +12721,38 @@ impl Stylesheet {
     }
 
     fn populate_custom_properties_afresh(&self, document: &Document, state: &mut StyleState) {
+        self.populate_custom_properties_from(document, state, HashMap::default(), None);
+    }
+
+    // works out again only what a write reached, and takes the rest from the last pass
+    fn populate_custom_properties_within(
+        &self,
+        document: &Document,
+        state: &mut StyleState,
+        last: &HashMap<NodeId, CustomMap>,
+        reached: &ReachedNodes,
+    ) {
+        let kept = last
+            .iter()
+            .filter(|&(node, _)| !reached.dirty.contains(node) && document.is_connected(*node))
+            .map(|(&node, map)| (node, map.clone()))
+            .collect();
+        self.populate_custom_properties_from(document, state, kept, Some(reached));
+    }
+
+    fn populate_custom_properties_from(
+        &self,
+        document: &Document,
+        state: &mut StyleState,
+        mut custom: HashMap<NodeId, CustomMap>,
+        within: Option<&ReachedNodes>,
+    ) {
         let _profile = crate::profile::scope("style: custom properties");
         state.custom_properties = Shared::default();
         let top = document
             .element_children(document.root())
             .collect::<Vec<_>>();
         state.root = root_element_from(document, &top);
-        let mut custom = HashMap::default();
         // only cascades are asked for here, and they read none of what this pass writes
         let _styles = (!self.has_style_container_queries).then(memoize_styles);
         let shadows = document.has_shadow_roots();
@@ -12695,6 +12780,7 @@ impl Stylesheet {
                     true,
                     state,
                     shadows,
+                    within,
                     &mut custom,
                 );
             }
@@ -12707,11 +12793,12 @@ impl Stylesheet {
                     &inherited,
                     state,
                     shadows,
+                    within,
                     &mut custom,
                 );
             }
         }
-        end_custom_maps();
+        end_custom_maps(within.is_none());
         state.custom_properties = Shared::from_value(custom);
     }
 
@@ -12727,8 +12814,12 @@ impl Stylesheet {
         is_top: bool,
         state: &StyleState,
         shadows: bool,
+        within: Option<&ReachedNodes>,
         custom: &mut HashMap<NodeId, CustomMap>,
     ) {
+        if within.is_some_and(|reached| !reached.contains(node)) {
+            return;
+        }
         // only a shadow tree's own sheets style what the document's index cannot answer for
         let check = is_shadow_participant(document, node)
             || document.element(node).is_some_and(|element| {
@@ -12773,13 +12864,14 @@ impl Stylesheet {
             .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
         for child in document.element_children(node) {
             self.populate_element_custom_properties_registered(
-                document, child, properties, regs, font_size, false, state, shadows, custom,
+                document, child, properties, regs, font_size, false, state, shadows, within, custom,
             );
         }
         if shadows && let Some(shadow) = document.shadow_root(node) {
             for child in document.element_children(shadow) {
                 self.populate_element_custom_properties_registered(
-                    document, child, properties, regs, font_size, false, state, shadows, custom,
+                    document, child, properties, regs, font_size, false, state, shadows, within,
+                    custom,
                 );
             }
         }
@@ -12789,6 +12881,7 @@ impl Stylesheet {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn populate_element_custom_properties(
         &self,
         document: &Document,
@@ -12796,8 +12889,12 @@ impl Stylesheet {
         inherited: &CustomMap,
         state: &StyleState,
         shadows: bool,
+        within: Option<&ReachedNodes>,
         custom: &mut HashMap<NodeId, CustomMap>,
     ) {
+        if within.is_some_and(|reached| !reached.contains(node)) {
+            return;
+        }
         // only a shadow tree's own sheets style what the document's index cannot answer for
         let check = is_shadow_participant(document, node)
             || document.element(node).is_some_and(|element| {
@@ -12819,13 +12916,13 @@ impl Stylesheet {
             .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
         for child in document.element_children(node) {
             self.populate_element_custom_properties(
-                document, child, properties, state, shadows, custom,
+                document, child, properties, state, shadows, within, custom,
             );
         }
         if shadows && let Some(shadow) = document.shadow_root(node) {
             for child in document.element_children(shadow) {
                 self.populate_element_custom_properties(
-                    document, child, properties, state, shadows, custom,
+                    document, child, properties, state, shadows, within, custom,
                 );
             }
         }
@@ -33681,13 +33778,21 @@ fn begin_custom_maps(under: (u64, u64, usize), initial: BTreeMap<String, String>
     })
 }
 
-// drops the maps the pass that just ended did not ask for
-fn end_custom_maps() {
+// drops the maps the pass that just ended did not ask for, except those an element it did not
+// go to still has
+fn end_custom_maps(whole: bool) {
     KEPT_CUSTOM_MAPS.with(|kept| {
         let mut kept = kept.borrow_mut();
         let pass = kept.pass;
         kept.made.retain(|_, made| {
-            made.retain(|made| made.pass == pass);
+            made.retain(|made| {
+                made.pass == pass
+                    || !whole
+                        && made
+                            .own
+                            .as_ref()
+                            .is_some_and(|own| Rc::strong_count(own) > 1)
+            });
             !made.is_empty()
         });
     });
