@@ -1745,6 +1745,10 @@ impl ScriptRuntime {
                 else {
                     return;
                 };
+                // a channel hears others for as long as something listens, held by script or not
+                if !cleared && event == "message" && self.channels.is_open(id) {
+                    self.held_targets.insert(id, object.clone());
+                }
                 let key = handlers::handler_key(event);
                 let mut object = object.borrow_mut();
                 let had = object.get(&key).is_some_and(|value| !is_primitive(value));

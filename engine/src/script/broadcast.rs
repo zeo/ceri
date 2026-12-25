@@ -100,6 +100,12 @@ fn relayed(value: &CloneValue) -> Option<String> {
     })
 }
 
+impl Channels {
+    pub(super) fn is_open(&self, id: u32) -> bool {
+        self.made.get(&id).is_some_and(|(_, open)| *open)
+    }
+}
+
 impl ScriptRuntime {
     pub(super) fn construct_channel(
         &mut self,
@@ -218,6 +224,34 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_channel_script_let_go_of_still_hears_messages() {
+        let document =
+            crate::dom::Document::parse(r#"<html><body><p id="status"></p></body></html>"#)
+                .expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r##"
+                (() => {
+                    const hears = new BroadcastChannel("drag");
+                    hears.onmessage = (event) => (document.getElementById("status").textContent = event.data);
+                    new BroadcastChannel("drag").postMessage("heard");
+                })();
+                "##,
+            )
+            .expect("script should run");
+        runtime
+            .advance_time(1)
+            .expect("the message task should run");
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("heard")
+        );
+    }
 
     #[test]
     fn a_message_reaches_the_other_channels_of_its_name() {
