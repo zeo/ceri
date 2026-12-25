@@ -19491,11 +19491,19 @@ impl PseudoClass {
             }
             Self::Disabled => state.is_disabled(element, node),
             Self::Enabled => !state.is_disabled(element, node),
-            Self::FirstChild => document.element_sibling(node, false).is_none(),
-            Self::LastChild => document.element_sibling(node, true).is_none(),
-            Self::OnlyChild => {
-                document.element_sibling(node, false).is_none()
-                    && document.element_sibling(node, true).is_none()
+            Self::FirstChild | Self::LastChild | Self::OnlyChild => {
+                document.parent(node).is_none_or(|parent| {
+                    let children = document.children(parent);
+                    let edge = |from_end| {
+                        matching_edge(children, from_end, |id| document.is_element(id))
+                            == Some(node)
+                    };
+                    match self {
+                        Self::FirstChild => edge(false),
+                        Self::LastChild => edge(true),
+                        _ => edge(false) && edge(true),
+                    }
+                })
             }
 
             Self::FocusWithin => {
@@ -19523,18 +19531,21 @@ impl PseudoClass {
                         .is_some_and(|position| pattern.matches(position))
             }
             Self::FirstOfType | Self::LastOfType | Self::OnlyOfType => {
-                let same = |candidate: NodeId| {
-                    document
-                        .element(candidate)
-                        .is_some_and(|other| other.name == element.name)
-                };
-                let first = sibling_position(document, node, false, same) == Some(1);
-                let last = sibling_position(document, node, true, same) == Some(1);
-                match self {
-                    Self::FirstOfType => first,
-                    Self::LastOfType => last,
-                    _ => first && last,
-                }
+                document.parent(node).is_some_and(|parent| {
+                    let children = document.children(parent);
+                    let edge = |from_end| {
+                        matching_edge(children, from_end, |id| {
+                            document
+                                .element(id)
+                                .is_some_and(|other| other.name == element.name)
+                        }) == Some(node)
+                    };
+                    match self {
+                        Self::FirstOfType => edge(false),
+                        Self::LastOfType => edge(true),
+                        _ => edge(false) && edge(true),
+                    }
+                })
             }
             Self::NthOfType(pattern) | Self::NthLastOfType(pattern) => {
                 let same = |candidate: NodeId| {
@@ -19672,6 +19683,20 @@ impl PseudoClass {
             }
             _ => Specificity(0, 1, 0),
         }
+    }
+}
+
+// Edge selectors only need the first eligible child, not the tested node's position.
+fn matching_edge(
+    children: &[NodeId],
+    from_end: bool,
+    matches: impl Fn(NodeId) -> bool,
+) -> Option<NodeId> {
+    let mut ids = children.iter().copied();
+    if from_end {
+        ids.rfind(|&id| matches(id))
+    } else {
+        ids.find(|&id| matches(id))
     }
 }
 
@@ -40032,6 +40057,60 @@ mod tests {
         assert!(Stylesheet::parse("p::nonsense { color: red; }").is_err());
         assert!(Stylesheet::parse("p::first-line { color: red; }").is_ok());
         assert!(Stylesheet::parse("body::before { content: \"\"; }").is_ok());
+    }
+
+    #[test]
+    fn edge_selectors_follow_live_element_and_type_order() {
+        let mut document = Document::parse_markup(
+            "<section id='parent'> text <!-- before --><p id='a'></p><b id='b'></b> \
+             <p id='c'></p><!-- after --></section>",
+        )
+        .unwrap();
+        let [parent, a, b, c] =
+            ["parent", "a", "b", "c"].map(|id| document.find_element_by_id(id).unwrap());
+        let selectors = [
+            ":first-child",
+            ":last-child",
+            ":only-child",
+            ":first-of-type",
+            ":last-of-type",
+            ":only-of-type",
+        ]
+        .map(|selector| Selector::parse(selector).unwrap());
+        let state = StyleState::default();
+        let edges = |doc: &Document, node| {
+            selectors
+                .each_ref()
+                .map(|selector| selector.matches(doc, node, None, &state))
+        };
+        assert_eq!(
+            edges(&document, a),
+            [true, false, false, true, false, false]
+        );
+        assert_eq!(edges(&document, b), [false, false, false, true, true, true]);
+        assert_eq!(
+            edges(&document, c),
+            [false, true, false, false, true, false]
+        );
+
+        document.insert_before(parent, c, Some(a)).unwrap();
+        assert_eq!(
+            edges(&document, c),
+            [true, false, false, true, false, false]
+        );
+        assert_eq!(
+            edges(&document, a),
+            [false, false, false, false, true, false]
+        );
+        document.remove(c).unwrap();
+        assert_eq!(edges(&document, c), [true, true, true, false, false, false]);
+        document.remove(b).unwrap();
+        assert_eq!(edges(&document, a), [true; 6]);
+        document.append_child(parent, c).unwrap();
+        assert_eq!(
+            edges(&document, c),
+            [false, true, false, false, true, false]
+        );
     }
 
     #[test]
