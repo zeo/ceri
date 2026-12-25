@@ -421,8 +421,6 @@ impl Motion {
         let earlier = self.read.replace(read);
         let since = std::mem::replace(&mut self.since, document.change_stamp());
         let incremental = since != 0
-            && stylesheet.follows_versions()
-            && !document.has_shadow_roots()
             && earlier.as_ref().zip(self.read.as_ref()).is_some_and(
                 |((document, rules, _, sheet, state), now)| {
                     *document == now.0 && *rules == now.1 && *sheet == now.3 && *state == now.4
@@ -980,16 +978,18 @@ fn dirty_elements(document: &Document, stylesheet: &Stylesheet, since: u64) -> O
     if written.is_empty() {
         return Some(Vec::new());
     }
-    let mut roots = Vec::with_capacity(written.len());
+    let subjects = stylesheet.unversioned_subjects(document, &written);
+    let mut roots = stylesheet.unversioned_roots(document, &subjects);
     let mut reach = stylesheet.selector_reach();
     let has_written_element = written.iter().any(|&node| document.element(node).is_some());
-    if reach == SelectorReach::Anywhere && has_written_element {
+    if reach == SelectorReach::Anywhere && (has_written_element || !subjects.is_empty()) {
         let has_roots = stylesheet.has_reach(
             document,
             written
                 .iter()
                 .copied()
-                .filter(|&node| document.element(node).is_some()),
+                .filter(|&node| document.element(node).is_some())
+                .chain(subjects.iter().copied()),
         )?;
         roots.extend(has_roots);
         reach = SelectorReach::Siblings;
@@ -1010,6 +1010,7 @@ fn dirty_elements(document: &Document, stylesheet: &Stylesheet, since: u64) -> O
             }
         }
     }
+    roots.extend(subjects);
     roots.extend(written);
     let mut dirty = HashSet::default();
     let mut elements = Vec::new();
@@ -1029,6 +1030,14 @@ fn dirty_elements(document: &Document, stylesheet: &Stylesheet, since: u64) -> O
                 }
             }
         }
+    }
+    // a shadow tree's own sheets reach its host and what is slotted into it
+    if document.has_shadow_roots()
+        && dirty
+            .iter()
+            .any(|&node| document.outermost_host(node).is_some())
+    {
+        return None;
     }
     Some(elements)
 }

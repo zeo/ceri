@@ -22,7 +22,7 @@ Most frames change little: a playhead moves, a counter ticks, the pointer crosse
 | Kept | Stands until |
 | --- | --- |
 | The cascade of each element and generated box | An element is added, removed or moved, or any attribute but `style` changes its value (the document's selector version); setting an attribute or a class to what it already is reaches observers and nothing else. Focus, the active element, checked and disabled sets, control values, the viewport, the color scheme, reduced motion, container sizes, the top layer or a forced pseudo-class changes. The element's own `style` text changes, which drops that one cascade. |
-| Boxes and intrinsic widths | Anything in the node's subtree is written, or an ancestor itself is. The sheet, the fonts or their web faces, the device scale, or any part of the style state but the clock changes. A box that sampled an animation or a transition, or sized a query container, lasts one layout. |
+| Boxes and intrinsic widths | Anything in the node's subtree is written, or an ancestor itself is. The sheet, the fonts or their web faces, the device scale, or any part of the style state but the clock changes. A box that sampled an animation or a transition lasts one layout. A box that met a float from outside it is laid out each time; one that did not, and the floats it placed, stand while the floats before it end above what it asked about. |
 | The custom properties of the last two passes | The document or the state they read changes. |
 | The canvas | Never thrown away while the size holds: damaged areas are repainted over it. While the window still holds the last frame, the next one is painted over the frame before it, which first catches up on the areas it missed, so no frame is copied. |
 | A scrolled frame | A scroll by whole device pixels moves the pixels and repaints what came into view. |
@@ -30,11 +30,13 @@ Most frames change little: a playhead moves, a counter ticks, the pointer crosse
 
 A change of the hovered element is narrower than the rest of the state. Only the elements on one of the two ancestor chains and not the other change whether they are hovered, and a rule can follow that only through a `:hover` compound one of them fits. The cascades and boxes of those subtrees are dropped, with the chain above each for the boxes. A sheet with `:hover` inside `:not()`, `:is()`, `:where()` or `:has()` drops everything on a hover change.
 
-Three kinds of page give some of this up:
+Some things one part of a page tells another need more than the change stamps:
 
-- A sheet that uses `:empty` or an attribute selector on `style` keeps no cascades and no boxes across layouts, because text and inline style change without moving the selector version.
-- A document with a shadow root keeps none either: changes inside a shadow tree are not reported to its host.
-- A sheet with container queries keeps no boxes, because a query container's size is something each layout has to write down.
+- A sheet that uses `:empty` or an attribute selector on `style` reads what changes without moving the selector version. After such a write, the elements those selectors can style are dropped along with the written one.
+- A write inside a shadow tree is reported to its host, and to what holds it. A change that restyles an element in a shadow tree drops the whole of the outermost host, as slots mix the two trees. Cascades in shadow trees are not kept.
+- A kept box remembers the query containers inside it and writes their sizes down again when it is taken. A container that comes out at another size drops the boxes in it.
+- CSS counters and quotes are counted before the boxes are laid out, and an element whose numbers changed loses its box.
+- A scroll-driven animation needs a second pass, which lays out again only the boxes such an animation moves.
 
 Kept boxes hold their whole subtree, so only what recent work used stays: the boxes beside the chain that changed, and not the ones inside them. An answer goes once two layouts that worked something out have not asked for it; layouts that find nothing changed, as a frame's does after a script has measured, age nothing. The engine thread drops the kept layout answers and the second canvas one second after the last frame.
 

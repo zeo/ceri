@@ -396,7 +396,7 @@ impl LayoutBox {
     }
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GridTracks {
     // the columns, then the rows
     pub(crate) sizes: [Vec<f32>; 2],
@@ -1269,10 +1269,22 @@ struct PlacedFloat {
 }
 
 // the floats of one block formatting context, as margin boxes in layout coordinates
-#[derive(Default)]
 struct FloatArea {
     placed: std::cell::RefCell<Vec<PlacedFloat>>,
+    // the highest top asked about since this was last reset: what was laid out meanwhile comes
+    // out the same with any floats that end above it
+    looked: Cell<f32>,
     clamp: std::cell::RefCell<Option<Rc<LineClamp>>>,
+}
+
+impl Default for FloatArea {
+    fn default() -> Self {
+        Self {
+            placed: Default::default(),
+            looked: Cell::new(f32::INFINITY),
+            clamp: Default::default(),
+        }
+    }
 }
 
 // the count that -webkit-line-clamp holds the lines of a formatting context to, those of the
@@ -1333,6 +1345,7 @@ fn acquire_float_area() -> Rc<FloatArea> {
 fn release_float_area(area: Rc<FloatArea>) {
     if Rc::strong_count(&area) == 1 {
         area.placed.borrow_mut().clear();
+        area.looked.set(f32::INFINITY);
         area.clamp.take();
         FLOAT_AREA_POOL.with(|pool| {
             let mut pool = pool.borrow_mut();
@@ -1348,8 +1361,20 @@ impl FloatArea {
         self.clamp.borrow().clone()
     }
 
+    fn look(&self, top: f32) {
+        self.looked.set(self.looked.get().min(top));
+    }
+
+    // whether the first floats placed all end above what was asked about
+    fn clear_of(&self, floats: usize, looked: f32) -> bool {
+        self.placed.borrow()[..floats]
+            .iter()
+            .all(|pf| pf.rect.bottom().max(pf.rect.y) <= looked)
+    }
+
     // how far float margin boxes reach into a band of a content box from its left and right
     fn insets(&self, top: f32, height: f32, content_x: f32, content_width: f32) -> (f32, f32) {
+        self.look(top);
         let placed = self.placed.borrow();
         if placed.is_empty() {
             return (0.0, 0.0);
@@ -1369,6 +1394,7 @@ impl FloatArea {
 
     // how far floats reach into a line band, honoring css shape-outside and shape-margin
     fn line_insets(&self, top: f32, height: f32, content_x: f32, content_width: f32) -> (f32, f32) {
+        self.look(top);
         let placed = self.placed.borrow();
         if placed.is_empty() {
             return (0.0, 0.0);
@@ -1407,6 +1433,7 @@ impl FloatArea {
 
     // the nearest float bottom below a band's top, where the band can widen
     fn next_bottom(&self, top: f32, height: f32) -> Option<f32> {
+        self.look(top);
         let placed = self.placed.borrow();
         if placed.is_empty() {
             return None;
@@ -1422,6 +1449,7 @@ impl FloatArea {
 
     // advances a line that did not fit beside floats; steps incrementally along shaped floats
     fn next_line_y(&self, top: f32, height: f32) -> Option<f32> {
+        self.look(top);
         let placed = self.placed.borrow();
         if placed.is_empty() {
             return None;
@@ -1456,6 +1484,7 @@ impl FloatArea {
         if clear == Clear::None {
             return None;
         }
+        self.look(f32::NEG_INFINITY);
         let placed = self.placed.borrow();
         if placed.is_empty() {
             return None;
@@ -1477,12 +1506,12 @@ impl FloatArea {
     }
 
     // a float may not sit higher than one placed before it
-    fn lowest_top(&self) -> Option<f32> {
+    fn below_earlier_tops(&self, top: f32) -> f32 {
+        self.look(top);
         self.placed
             .borrow()
             .iter()
-            .map(|pf| pf.rect.y)
-            .max_by(f32::total_cmp)
+            .fold(top, |top, pf| top.max(pf.rect.y))
     }
 }
 
@@ -2823,9 +2852,32 @@ thread_local! {
     // query containers sized by the most recent layout on this thread
     static CONTAINERS: std::cell::RefCell<std::collections::BTreeMap<NodeId, ContainerSize>> =
         std::cell::RefCell::default();
+    // the same in the order they were sized, for an answer to say which are inside it
+    static SIZED: std::cell::RefCell<Vec<(NodeId, ContainerSize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     // the top layer of the layout in progress, whose elements leave their place in the tree
     static TOP_LAYER: std::cell::RefCell<Vec<NodeId>> = std::cell::RefCell::default();
     static HAS_TOP_LAYER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn note_container(node: NodeId, size: ContainerSize) {
+    CONTAINERS.with(|containers| containers.borrow_mut().insert(node, size));
+    SIZED.with(|sized| sized.borrow_mut().push((node, size)));
+}
+
+fn sized_mark() -> usize {
+    SIZED.with(|sized| sized.borrow().len())
+}
+
+// the query containers sized since the mark, none for the most boxes, which hold none
+fn sized_since(mark: usize) -> Option<Rc<[(NodeId, ContainerSize)]>> {
+    SIZED.with(|sized| {
+        let sized = sized.borrow();
+        sized
+            .get(mark..)
+            .filter(|sized| !sized.is_empty())
+            .map(Rc::from)
+    })
 }
 
 // the query containers the last layout sized, for container queries in the next style pass
@@ -2884,9 +2936,9 @@ fn lay_out_document(
         root_line_height,
         zoom: None,
     });
+    let _answers = keep_answers(document, stylesheet, style_state);
     let _counters = (stylesheet.has_css_counters() || document.has_quote_element())
         .then(|| CounterSnapshotGuard::install(document, stylesheet, style_state, root_font));
-    let _answers = keep_answers(document, stylesheet, style_state);
     let mut root = LayoutBox {
         node: document.root(),
         tag: "#document".to_string(),
@@ -4632,7 +4684,12 @@ fn collect_scroll_timelines(
     let mut active_scroller = nearest_scroller;
     let mut box_wm = crate::css::WritingMode::HorizontalTb;
 
-    let style_opt = if !layout.is_document() && !layout.tag.starts_with("::") {
+    // working a style out costs a walk up the tree, so only the boxes that need one do it
+    let scrolls = is_scroll_container_box(layout);
+    let style_opt = if !layout.is_document()
+        && !layout.tag.starts_with("::")
+        && (scrolls || stylesheet.names_timeline(document, layout.node, style_state))
+    {
         style_of_box(
             document,
             stylesheet,
@@ -4649,7 +4706,7 @@ fn collect_scroll_timelines(
         box_wm = style.writing_mode;
     }
 
-    if is_scroll_container_box(layout) {
+    if scrolls {
         let scrollport = scrollbar_metrics(layout).scrollport;
         let idx = scratch.scrollers.len();
         scratch.scrollers.push(ScrollerRecord {
@@ -5044,6 +5101,7 @@ fn resolve_scroll_driven_animations(
 ) -> bool {
     // borrow reusable thread-local scratch so repeated scroll frames allocate no heap garbage
     let mut needs_full_relayout = false;
+    let mut stale = crate::hashing::HashSet::default();
     let mut _guard: Option<crate::css::ScrollTimelineGuard> = None;
 
     SCROLL_TIMELINE_SCRATCH.with(|cell| {
@@ -5184,6 +5242,9 @@ fn resolve_scroll_driven_animations(
             }
         } else {
             needs_full_relayout = true;
+            for target in &scratch.targets {
+                add_restyled(document, target.node, &mut stale);
+            }
         }
     });
 
@@ -5204,7 +5265,8 @@ fn resolve_scroll_driven_animations(
 
     // layout-affecting or custom-property scroll animation: re-run children with progress active
     let _fresh_styles = crate::css::memoize_styles();
-    let _answers = keep_answers(document, stylesheet, style_state);
+    // the rest of the page came out in this pass as it would again
+    KEPT.with(|kept| kept.borrow_mut().forget_boxes(&stale));
     root.children = layout_document_children(
         document,
         stylesheet,
@@ -5212,6 +5274,8 @@ fn resolve_scroll_driven_animations(
         style_state,
         root.scroll_offset,
     );
+    // the next pass starts without the progress these boxes were laid out with
+    KEPT.with(|kept| kept.borrow_mut().forget_boxes(&stale));
     let flags = child_flags(&root.children);
     root.has_sticky = flags.has_sticky;
     root.has_stacking_descendant = flags.has_stacking_descendant;
@@ -10352,7 +10416,7 @@ struct BoxInputs {
     zero_font: crate::css::UnitFont,
     environment: crate::css::LayoutEnvironment,
     container_env: u32,
-    // laid out inside a block formatting context's float area, which it found empty
+    // laid out inside a block formatting context's float area
     among_floats: bool,
     shared_border: SharedBorder,
 }
@@ -10465,6 +10529,12 @@ fn same_after_move(fresh: &LayoutBox, kept: &LayoutBox) -> bool {
             near(&mut run.x, kept.x);
             near(&mut run.y, kept.y);
         }
+        if let (Some(tracks), Some(kept)) = (&mut fresh.grid_tracks, &kept.grid_tracks) {
+            let sizes = Rc::make_mut(tracks).sizes.iter_mut().flatten();
+            for (size, kept) in sizes.zip(kept.sizes.iter().flatten()) {
+                near(size, *kept);
+            }
+        }
         for (child, kept) in fresh.children.iter_mut().zip(&kept.children) {
             settle(Rc::make_mut(child), kept);
         }
@@ -10489,10 +10559,12 @@ struct Kept<Inputs, Answer> {
     used: u64,
     // the document's change stamp it was worked out at
     stamp: u64,
-    // it sampled motion or sized a query container, so it stands in its own pass only
+    // it sampled motion, so it stands in its own pass only
     momentary: bool,
     // it drew an element it looked up by id, which can lie anywhere in the document
     refers: bool,
+    // the query containers inside it, which taking it writes down as laying it out would
+    sized: Option<Rc<[(NodeId, ContainerSize)]>>,
 }
 
 type KeptMap<Key, Inputs, Answer> = HashMap<Key, Vec<Kept<Inputs, Answer>>>;
@@ -10507,7 +10579,7 @@ struct KeptUnder {
     fonts: (*const crate::font::FontSet, u64),
     scale: u32,
     // without the clock, which only motion reads, the custom properties, which follow from
-    // the rest, and the hovered element, which is followed apart
+    // the rest, and the hovered element and container sizes, which are followed apart
     state: StyleState,
 }
 
@@ -10608,6 +10680,47 @@ struct KeptBox {
     style: Rc<Style>,
     layout: Option<Rc<LayoutBox>>,
     origin: Option<Origin>,
+    // none for a box laid out away from any float area
+    floats: Option<Rc<KeptFloats>>,
+}
+
+// what a box asked of the float area around it and the floats it added there, by where the box
+// was then
+struct KeptFloats {
+    at: (f32, f32),
+    looked: f32,
+    placed: Vec<(Rect, Float)>,
+}
+
+impl KeptFloats {
+    fn moved_by(&self, at: (f32, f32)) -> (f32, f32) {
+        (at.0 - self.at.0, at.1 - self.at.1)
+    }
+
+    // whether the box comes out the same among these floats
+    fn stand_in(&self, area: &FloatArea, at: (f32, f32)) -> bool {
+        let down = self.moved_by(at).1;
+        // a move rounds, and a float that ends right where a line starts may then reach into it
+        let slack = if down == 0.0 { 0.0 } else { 0.01 };
+        area.clear_of(area.placed.borrow().len(), self.looked + down - slack)
+    }
+
+    // leaves the area as laying the box out would
+    fn replay(&self, area: &FloatArea, at: (f32, f32)) {
+        let (right, down) = self.moved_by(at);
+        area.look(self.looked + down);
+        area.placed
+            .borrow_mut()
+            .extend(self.placed.iter().map(|&(rect, side)| PlacedFloat {
+                rect: Rect {
+                    x: rect.x + right,
+                    y: rect.y + down,
+                    ..rect
+                },
+                side,
+                shape: None,
+            }));
+    }
 }
 
 // inputs that determine a single non-spanning table row's phase 1 metadata and cell widths
@@ -10649,6 +10762,7 @@ struct KeptAnswers {
     hovered: Vec<NodeId>,
     transitions: Shared<BTreeMap<(NodeId, AnimatableProperty), TransitionState>>,
     animation_clocks: Shared<BTreeMap<NodeId, crate::css::RunClocks>>,
+    container_sizes: Shared<BTreeMap<NodeId, ContainerSize>>,
     passes: u64,
     // the number of the pass in progress and the document's change stamp at its start
     pass: Option<(u64, u64)>,
@@ -10662,7 +10776,30 @@ struct KeptAnswers {
     widths: KeptMap<IntrinsicKey, IntrinsicInputs, (f32, bool)>,
     table_rows: KeptMap<NodeId, TableRowInputs, KeptTableRow>,
     table_auto_rows: KeptMap<NodeId, TableAutoRowInputs, TableAutoRowMeta>,
+    counters: KeptCounters,
     writes: Writes,
+}
+
+impl KeptAnswers {
+    fn clear(&mut self) {
+        self.boxes.clear();
+        self.widths.clear();
+        self.table_rows.clear();
+        self.table_auto_rows.clear();
+        self.counters = KeptCounters::default();
+    }
+
+    fn forget_nodes(&mut self, stale: &crate::hashing::HashSet<NodeId>) {
+        self.forget_boxes(stale);
+        self.counters.walked.retain(|node, _| !stale.contains(node));
+    }
+
+    fn forget_boxes(&mut self, stale: &crate::hashing::HashSet<NodeId>) {
+        self.boxes.retain(|(node, _), _| !stale.contains(node));
+        self.widths.retain(|(node, ..), _| !stale.contains(node));
+        self.table_rows.retain(|node, _| !stale.contains(node));
+        self.table_auto_rows.retain(|node, _| !stale.contains(node));
+    }
 }
 
 // what earlier passes found written, for telling an ancestor that only changed its own size
@@ -10706,7 +10843,7 @@ impl Writes {
             writes.before = writes.own;
             writes.own = stamp;
             writes.within = stamp;
-            for above in document.ancestors(node) {
+            for above in document.composed_ancestors(node) {
                 let writes = self.nodes.entry(above).or_default();
                 if std::mem::replace(&mut writes.within, stamp) == stamp {
                     break;
@@ -10731,9 +10868,12 @@ impl Writes {
                     .nodes
                     .get(&node)
                     .is_none_or(|writes| writes.within <= stamp)
-                && document
-                    .ancestors(node)
-                    .all(|above| self.nodes.get(&above).is_none_or(|w| w.own <= stamp))
+                && document.composed_ancestors(node).all(|above| {
+                    self.nodes.get(&above).is_none_or(|writes| {
+                        writes.own <= stamp
+                            && (writes.within <= stamp || !document.hosts_shadow(above))
+                    })
+                })
     }
 }
 
@@ -10803,6 +10943,9 @@ impl<Inputs, Answer> Kept<Inputs, Answer> {
         if self.refers {
             crate::svg::note_reference_read();
         }
+        for &(node, size) in self.sized.iter().flat_map(|sized| sized.iter()) {
+            note_container(node, size);
+        }
     }
 }
 
@@ -10863,11 +11006,9 @@ impl Drop for KeptPass {
             if kept.pass.take().is_none() {
                 return;
             }
+            SIZED.with(|sized| sized.borrow_mut().clear());
             if kept.under.is_none() {
-                kept.boxes.clear();
-                kept.widths.clear();
-                kept.table_rows.clear();
-                kept.table_auto_rows.clear();
+                kept.clear();
                 return;
             }
             // each kept box holds its whole subtree, so only what recent work used stays: the
@@ -10915,14 +11056,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         let mut kept = kept.borrow_mut();
         // a layout inside another has its own document, so the outer answers step aside
         let outer = kept.pass.is_some().then(|| std::mem::take(&mut *kept));
-        // a shadow tree is written without its host hearing of it, and a query container's
-        // size is an answer the pass itself has to write down
-        let lasting = outer.is_none()
-            && !document.has_shadow_roots()
-            && stylesheet.follows_versions()
-            && !stylesheet.has_container_queries()
-            && !crate::css::is_print_media()
-            && !stylesheet.has_css_counters();
+        let lasting = outer.is_none() && !crate::css::is_print_media();
         let hovered_chain = state.hovered_chain(document);
         let fonts = crate::font::active_fonts();
         let under = lasting.then(|| KeptUnder {
@@ -10937,23 +11071,29 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 hovered: None,
                 transitions: Shared::default(),
                 animation_clocks: Shared::default(),
+                container_sizes: Shared::default(),
                 ..state.clone()
             },
         });
         if under.is_none() || kept.under.as_ref().map(|(under, _)| under) != under.as_ref() {
             crate::profile::count("kept: all answers dropped");
-            kept.boxes.clear();
-            kept.widths.clear();
-            kept.table_rows.clear();
-            kept.table_auto_rows.clear();
+            kept.clear();
             kept.under = under.map(|under| (under, fonts));
         } else {
             // a pointer move restyles a few subtrees, and with them the chain above each, as
-            // does an element that starts or stops moving
+            // does an element that starts or stops moving and a query container that resized
             let hovered = if kept.hovered == hovered_chain {
                 Some(Vec::new())
             } else {
-                stylesheet.hover_reach(document, &kept.hovered, &hovered_chain)
+                // a shadow tree's own sheets are not among those the reach is read from
+                let hosts = [&kept.hovered, &hovered_chain]
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&node| document.hosts_shadow(node));
+                stylesheet
+                    .hover_reach(document, &kept.hovered, &hovered_chain)
+                    .map(|roots| roots.into_iter().chain(hosts).collect())
             };
             match hovered {
                 Some(mut roots) => {
@@ -10962,25 +11102,19 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                         .chain(changed_keys(
                             &kept.animation_clocks,
                             &state.animation_clocks,
-                        ));
+                        ))
+                        .chain(changed_keys(&kept.container_sizes, &state.container_sizes));
                     roots.extend(moved.filter(|&node| document.contains(node)));
                     if !roots.is_empty() {
                         let mut stale = crate::hashing::HashSet::default();
                         for &root in &roots {
-                            stale.extend(document.subtree(root));
-                            stale.extend(document.ancestors(root));
+                            add_restyled(document, root, &mut stale);
                         }
-                        kept.boxes.retain(|(node, _), _| !stale.contains(node));
-                        kept.widths.retain(|(node, ..), _| !stale.contains(node));
-                        kept.table_rows.retain(|node, _| !stale.contains(node));
-                        kept.table_auto_rows.retain(|node, _| !stale.contains(node));
+                        kept.forget_nodes(&stale);
                     }
                 }
                 None => {
-                    kept.boxes.clear();
-                    kept.widths.clear();
-                    kept.table_rows.clear();
-                    kept.table_auto_rows.clear();
+                    kept.clear();
                 }
             }
         }
@@ -10990,6 +11124,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         kept.hovered = hovered_chain;
         kept.transitions = state.transitions.clone();
         kept.animation_clocks = state.animation_clocks.clone();
+        kept.container_sizes = state.container_sizes.clone();
         kept.passes += 1;
         let stamp = document.change_stamp();
         kept.since = stamp;
@@ -11008,6 +11143,7 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
         && kept.widths.is_empty()
         && kept.table_rows.is_empty()
         && kept.table_auto_rows.is_empty()
+        && kept.counters.walked.is_empty()
     {
         kept.writes.forget(document);
         return;
@@ -11030,30 +11166,30 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
     forget(&mut kept.widths, |_, kept| kept.refers);
     forget(&mut kept.table_rows, |_, kept| kept.refers);
     forget(&mut kept.table_auto_rows, |_, kept| kept.refers);
-    let elements = || {
-        written
-            .iter()
-            .copied()
-            .filter(|&node| document.element(node).is_some())
-    };
+    // text and the style attribute are written with no change noted for a selector to ask after
+    let subjects = stylesheet.unversioned_subjects(document, &written);
+    let roots = stylesheet.unversioned_roots(document, &subjects);
+    if !roots.is_empty() {
+        let mut stale = crate::hashing::HashSet::default();
+        for root in roots {
+            document.walk_subtree(root, |node| stale.insert(node));
+        }
+        kept.forget_nodes(&stale);
+    }
     let mut reach = stylesheet.selector_reach();
-    if reach == SelectorReach::Anywhere && elements().next().is_some() {
+    let restyles = !subjects.is_empty() || written.iter().any(|&node| document.is_element(node));
+    if reach == SelectorReach::Anywhere && restyles {
+        let written = [&subjects[..], &written].concat();
         let Some(roots) = stylesheet.has_reach_since(document, &written, kept.since) else {
             crate::profile::count("kept: all answers reached");
-            kept.boxes.clear();
-            kept.widths.clear();
-            kept.table_rows.clear();
-            kept.table_auto_rows.clear();
+            kept.clear();
             return;
         };
         let mut stale = crate::hashing::HashSet::default();
         for &root in &roots {
             document.walk_subtree(root, |node| stale.insert(node));
         }
-        forget(&mut kept.boxes, |(node, _), _| stale.contains(node));
-        forget(&mut kept.widths, |(node, ..), _| stale.contains(node));
-        forget(&mut kept.table_rows, |node, _| stale.contains(node));
-        forget(&mut kept.table_auto_rows, |node, _| stale.contains(node));
+        kept.forget_nodes(&stale);
         reach = SelectorReach::Siblings;
     }
     match reach {
@@ -11061,10 +11197,7 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
         SelectorReach::Anywhere => {}
         SelectorReach::Siblings => {
             let Some(changes) = document.selector_changes_since(kept.since) else {
-                kept.boxes.clear();
-                kept.widths.clear();
-                kept.table_rows.clear();
-                kept.table_auto_rows.clear();
+                kept.clear();
                 return;
             };
             // deduplicate sibling walks per parent so bulk child writes stay linear
@@ -11093,12 +11226,17 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
                     }
                 }
             }
-            forget(&mut kept.boxes, |(node, _), _| stale.contains(node));
-            forget(&mut kept.widths, |(node, ..), _| stale.contains(node));
-            forget(&mut kept.table_rows, |node, _| stale.contains(node));
-            forget(&mut kept.table_auto_rows, |node, _| stale.contains(node));
+            kept.forget_nodes(&stale);
         }
     }
+}
+
+// adds the boxes an element's new style shows in: those of its subtree and of what holds it.
+// slots mix a host's children into its shadow tree, so there the whole host counts
+fn add_restyled(document: &Document, node: NodeId, stale: &mut crate::hashing::HashSet<NodeId>) {
+    let node = document.outermost_host(node).unwrap_or(node);
+    stale.extend(document.subtree(node));
+    stale.extend(document.composed_ancestors(node));
 }
 
 // drops the answers kept for the next layout
@@ -11153,6 +11291,7 @@ fn take_moved_box(
     entries: &mut Vec<Kept<BoxInputs, KeptBox>>,
     inputs: &BoxInputs,
     pass: u64,
+    clear: impl Fn(&KeptBox) -> bool,
     stands: impl Fn(u64) -> bool,
 ) -> Option<usize> {
     if inputs.mode != LayoutMode::Flow {
@@ -11160,7 +11299,7 @@ fn take_moved_box(
     }
     let at = entries
         .iter()
-        .position(|entry| entry.inputs.matches_elsewhere(inputs))?;
+        .position(|entry| entry.inputs.matches_elsewhere(inputs) && clear(&entry.answer))?;
     let entry = &entries[at];
     if entry.pass != pass && !stands(entry.stamp) {
         return None;
@@ -11176,11 +11315,13 @@ fn take_moved_box(
         style: entry.answer.style.clone(),
         layout,
         origin: entry.answer.origin.clone(),
+        floats: entry.answer.floats.clone(),
     };
     if entry.pass == pass {
         let moved = Kept {
             inputs: inputs_here,
             answer,
+            sized: entry.sized.clone(),
             ..*entry
         };
         entries.push(moved);
@@ -11192,22 +11333,19 @@ fn take_moved_box(
 }
 
 fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutBox>> {
-    // floats are shared state the layout writes to, so a box that meets one is laid out each
-    // time, and one that meets none keeps its answer only while it places none either
     let floats = input.floats.clone();
-    let placed = || {
-        floats
-            .as_ref()
-            .map_or(0, |floats| floats.placed.borrow().len())
-    };
-    // the same goes for a box whose lines count toward a clamp around it
-    if placed() > 0
-        || floats
-            .as_ref()
-            .is_some_and(|floats| floats.clamp.borrow().is_some())
+    // the lines of a box in a clamp count toward it, so the box is laid out each time
+    if floats
+        .as_ref()
+        .is_some_and(|floats| floats.clamp.borrow().is_some())
     {
         return layout_element_fresh(input).map(Rc::new);
     }
+    let at = (input.containing_x, input.containing_y);
+    let clear = |answer: &KeptBox| match (&floats, &answer.floats) {
+        (Some(area), Some(kept)) => kept.stand_in(area, at),
+        _ => true,
+    };
     let block = input.context.containing_block;
     let bits = f32::to_bits;
     let mut inputs = BoxInputs {
@@ -11259,10 +11397,10 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             .and_then(|entries| {
                 let at = match entries
                     .iter()
-                    .position(|entry| entry.inputs.matches_query(&inputs))
+                    .position(|entry| entry.inputs.matches_query(&inputs) && clear(&entry.answer))
                 {
                     Some(at) => at,
-                    None => take_moved_box(entries, &inputs, pass, |since| {
+                    None => take_moved_box(entries, &inputs, pass, clear, |since| {
                         writes.spare(document, node, since)
                     })?,
                 };
@@ -11280,16 +11418,25 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
                 entry.pass = pass;
                 entry.used = works;
                 entry.note_reads();
-                Some((entry.answer.layout.clone(), earlier))
+                Some((entry.answer.clone(), earlier))
             });
         Some((pass, stamp, works, hit))
     });
     let Some((pass, stamp, works, known)) = lookup else {
         return layout_element_fresh(input).map(Rc::new);
     };
-    if let Some((layout, earlier)) = known {
+    if let Some((
+        KeptBox {
+            layout,
+            floats: kept,
+            ..
+        },
+        earlier,
+    )) = known
+    {
         if cfg!(feature = "recheck") {
             let reported = crate::css::moment_reports();
+            let before = floats.as_ref().map_or(0, |area| area.placed.borrow().len());
             let fresh = layout_element_fresh(input);
             assert!(
                 match (&fresh, &layout) {
@@ -11303,10 +11450,17 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
                 !earlier || reported == crate::css::moment_reports(),
                 "a kept box stands for one moment only: {node:?}"
             );
+            if let Some(area) = &floats {
+                area.placed.borrow_mut().truncate(before);
+            }
+        }
+        if let (Some(area), Some(kept)) = (&floats, kept) {
+            kept.replay(area, at);
         }
         return layout;
     }
     let (reported, looked_up) = (crate::css::moment_reports(), crate::svg::reference_reads());
+    let sized = sized_mark();
     let waiting = deferred_abspos_mark();
     let (style, style_momentary) = input.pre_style.take().unwrap_or_else(|| {
         (
@@ -11360,12 +11514,36 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     if !reads_width {
         inputs.numbers[2] = ANY_DIM;
     }
+    let around = floats.as_ref().map(|area| {
+        (
+            area,
+            area.placed.borrow().len(),
+            area.looked.replace(f32::INFINITY),
+        )
+    });
     let layout = layout_element_fresh_with_style(input, &style).map(Rc::new);
+    // a box that met a float of the area around it is laid out each time
+    let mut met_float = false;
+    let kept_floats = around.map(|(area, before, looked_before)| {
+        let looked = area.looked.get();
+        area.look(looked_before);
+        let placed = area.placed.borrow();
+        met_float =
+            !area.clear_of(before, looked) || placed[before..].iter().any(|pf| pf.shape.is_some());
+        Rc::new(KeptFloats {
+            at,
+            looked,
+            placed: placed[before..]
+                .iter()
+                .map(|pf| (pf.rect, pf.side))
+                .collect(),
+        })
+    });
     let momentary = propagated_body || style_momentary || crate::css::moment_reports() != reported;
     let refers = crate::svg::reference_reads() != looked_up;
     // content-visibility: auto depends on the active viewport window, which can change within one pass,
     // and a box left for a containing block outside this one to place is placed only when laid out
-    if placed() > 0
+    if met_float
         || deferred_abspos_mark() != waiting
         || style.content_visibility == ContentVisibility::Auto
         || layout
@@ -11390,12 +11568,14 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
                     style,
                     layout: layout.clone(),
                     origin,
+                    floats: kept_floats,
                 },
                 pass,
                 used: works,
                 stamp,
                 momentary,
                 refers,
+                sized: sized_since(sized),
             },
         );
     });
@@ -11659,8 +11839,13 @@ fn remeasure_scrollers(document: &Document, viewport: Size) -> bool {
                         stamp: document.change_stamp(),
                         viewport,
                     };
-                    stale.insert(node);
-                    stale.extend(document.ancestors(node));
+                    match document.outermost_host(node) {
+                        Some(host) => add_restyled(document, host, &mut stale),
+                        None => {
+                            stale.insert(node);
+                            stale.extend(document.ancestors(node));
+                        }
+                    }
                 }
             }
         });
@@ -11672,10 +11857,7 @@ fn remeasure_scrollers(document: &Document, viewport: Size) -> bool {
         let mut kept = kept.borrow_mut();
         // the answers of a document this one is laid out inside of are not about it
         if kept.pass.is_none() {
-            kept.boxes.retain(|(node, _), _| !stale.contains(node));
-            kept.widths.retain(|(node, ..), _| !stale.contains(node));
-            kept.table_rows.retain(|node, _| !stale.contains(node));
-            kept.table_auto_rows.retain(|node, _| !stale.contains(node));
+            kept.forget_boxes(&stale);
         }
     });
     true
@@ -12284,8 +12466,7 @@ fn layout_element_with_clamp(
             both_axes,
             name: style.container_name,
         };
-        CONTAINERS.with(|containers| containers.borrow_mut().insert(node.node, size));
-        crate::css::report_moment();
+        note_container(node.node, size);
     }
     let _container_environment = style.container_type.map(|both_axes| {
         crate::css::push_container_environment(
@@ -19446,7 +19627,9 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
     layout
 }
 
-type CounterSnapshotMap = HashMap<NodeId, std::collections::BTreeMap<String, Vec<i32>>>;
+// the counters in scope, outermost first: how deep each was made, its name and its value
+type CounterScopes = Rc<Vec<(usize, String, i32)>>;
+type CounterSnapshotMap = HashMap<NodeId, CounterScopes>;
 type ContentSnapshotMap = HashMap<NodeId, [Option<String>; 2]>;
 
 thread_local! {
@@ -19457,7 +19640,129 @@ thread_local! {
     static HAS_CONTENT_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// what the counters and quotes came to at each element, and what the walk over each subtree
+// was given and left behind, so that one nothing has written since is not walked again
+#[derive(Default)]
+struct KeptCounters {
+    counts: CounterSnapshotMap,
+    content: ContentSnapshotMap,
+    walked: HashMap<NodeId, WalkedCounters>,
+    // the elements whose counters or content came out other than before
+    changed: Vec<NodeId>,
+}
+
+#[derive(Clone, PartialEq)]
+struct CounterInputs {
+    scopes: CounterScopes,
+    quote_depth: usize,
+    depth: usize,
+    font_size: u32,
+    color: Color,
+    weight: FontWeight,
+    text: SharedText,
+    lang: Option<Box<str>>,
+    environment: crate::css::LayoutEnvironment,
+}
+
+struct WalkedCounters {
+    inputs: CounterInputs,
+    scopes: CounterScopes,
+    quote_depth: usize,
+    stamp: u64,
+}
+
+struct CounterWalk<'a> {
+    document: &'a Document,
+    stylesheet: &'a Stylesheet,
+    style_state: &'a StyleState,
+    // the change stamp of the pass, none where nothing outlives it
+    stamp: Option<u64>,
+    scopes: CounterScopes,
+    quote_depth: usize,
+    kept: KeptCounters,
+}
+
+impl<'a> CounterWalk<'a> {
+    fn run(&mut self, root_font: f32) {
+        let root_parent = ParentStyle {
+            font_size: root_font,
+            color: Color::BLACK,
+            weight: FontWeight::NORMAL,
+            text: SharedText::default(),
+            opacity: 1.0,
+        };
+        for child in self.document.element_children(self.document.root()) {
+            self.visit(child, 0, &root_parent, None);
+        }
+    }
+
+    fn visit(&mut self, node: NodeId, depth: usize, parent: &ParentStyle, lang: Option<&'a str>) {
+        let Some(stamp) = self.stamp else {
+            self.walk(node, depth, parent, lang);
+            return;
+        };
+        let inputs = CounterInputs {
+            scopes: self.scopes.clone(),
+            quote_depth: self.quote_depth,
+            depth,
+            font_size: parent.font_size.to_bits(),
+            color: parent.color,
+            weight: parent.weight,
+            text: parent.text.clone(),
+            lang: lang.map(Box::from),
+            environment: crate::css::layout_environment(),
+        };
+        if let Some(walked) = self.kept.walked.get(&node)
+            && walked.inputs == inputs
+            && KEPT.with(|kept| (kept.borrow().writes).spare(self.document, node, walked.stamp))
+        {
+            self.scopes = walked.scopes.clone();
+            self.quote_depth = walked.quote_depth;
+            return;
+        }
+        let reported = crate::css::moment_reports();
+        self.walk(node, depth, parent, lang);
+        if crate::css::moment_reports() != reported {
+            self.kept.walked.remove(&node);
+            return;
+        }
+        let walked = WalkedCounters {
+            inputs,
+            scopes: self.scopes.clone(),
+            quote_depth: self.quote_depth,
+            stamp,
+        };
+        self.kept.walked.insert(node, walked);
+    }
+
+    // writes down what a node came to, and that it changed where it did
+    fn note(
+        &mut self,
+        node: NodeId,
+        counts: Option<CounterScopes>,
+        content: Option<[Option<String>; 2]>,
+    ) {
+        let same = self.kept.counts.get(&node) == counts.as_ref()
+            && self.kept.content.get(&node) == content.as_ref();
+        if same {
+            return;
+        }
+        match counts {
+            Some(counts) => self.kept.counts.insert(node, counts),
+            None => self.kept.counts.remove(&node),
+        };
+        match content {
+            Some(content) => self.kept.content.insert(node, content),
+            None => self.kept.content.remove(&node),
+        };
+        self.kept.changed.push(node);
+    }
+}
+
 struct CounterSnapshotGuard {
+    // whether the snapshot goes back to the kept answers
+    lasting: bool,
+    walked: HashMap<NodeId, WalkedCounters>,
     previous: Option<CounterSnapshotMap>,
     previous_content: Option<ContentSnapshotMap>,
     previous_has_content: bool,
@@ -19465,9 +19770,19 @@ struct CounterSnapshotGuard {
 
 impl Drop for CounterSnapshotGuard {
     fn drop(&mut self) {
-        COUNTER_SNAPSHOT.with(|slot| *slot.borrow_mut() = self.previous.take());
-        CONTENT_SNAPSHOT.with(|slot| *slot.borrow_mut() = self.previous_content.take());
+        let counts = COUNTER_SNAPSHOT.with(|slot| slot.replace(self.previous.take()));
+        let content = CONTENT_SNAPSHOT.with(|slot| slot.replace(self.previous_content.take()));
         HAS_CONTENT_SNAPSHOT.with(|flag| flag.set(self.previous_has_content));
+        if self.lasting {
+            KEPT.with(|kept| {
+                kept.borrow_mut().counters = KeptCounters {
+                    counts: counts.unwrap_or_default(),
+                    content: content.unwrap_or_default(),
+                    walked: std::mem::take(&mut self.walked),
+                    changed: Vec::new(),
+                };
+            });
+        }
     }
 }
 
@@ -19480,36 +19795,81 @@ impl CounterSnapshotGuard {
         style_state: &StyleState,
         root_font: f32,
     ) -> Self {
-        let mut map = HashMap::default();
-        let mut content_map = HashMap::default();
-        let mut scopes: Vec<(usize, String, i32)> = Vec::new();
-        let mut quote_depth: usize = 0;
-        let root_parent = ParentStyle {
-            font_size: root_font,
-            color: Color::BLACK,
-            weight: FontWeight::NORMAL,
-            text: SharedText::default(),
-            opacity: 1.0,
+        let (stamp, mut counters) = KEPT.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let stamp = kept.pass.map(|(_, stamp)| stamp);
+            let counters = std::mem::take(&mut kept.counters);
+            (stamp.filter(|_| kept.under.is_some()), counters)
+        });
+        if stamp.is_some_and(|_| counters.walked.len() > document.node_count()) {
+            counters.walked.retain(|&node, _| document.contains(node));
+            counters.counts.retain(|&node, _| document.contains(node));
+            counters.content.retain(|&node, _| document.contains(node));
+        }
+        let mut walk = CounterWalk {
+            document,
+            stylesheet,
+            style_state,
+            stamp,
+            scopes: CounterScopes::default(),
+            quote_depth: 0,
+            kept: counters,
         };
-        for child in document.element_children(document.root()) {
-            walk_css_counters(
-                document,
-                stylesheet,
-                style_state,
-                child,
-                0,
-                &root_parent,
-                None,
-                &mut scopes,
-                &mut quote_depth,
-                &mut map,
-                &mut content_map,
-            );
+        walk.run(root_font);
+        if cfg!(feature = "recheck") && stamp.is_some() {
+            let mut fresh = CounterWalk {
+                stamp: None,
+                scopes: CounterScopes::default(),
+                quote_depth: 0,
+                kept: KeptCounters::default(),
+                ..walk
+            };
+            fresh.run(root_font);
+            for (node, counts) in &fresh.kept.counts {
+                assert_eq!(
+                    Some(counts),
+                    walk.kept.counts.get(node),
+                    "kept counters went stale: {node:?}"
+                );
+            }
+            for (node, content) in &fresh.kept.content {
+                assert_eq!(
+                    Some(content),
+                    walk.kept.content.get(node),
+                    "kept content went stale: {node:?}"
+                );
+            }
+        }
+        let KeptCounters {
+            counts: map,
+            content: content_map,
+            walked,
+            changed,
+        } = walk.kept;
+        if stamp.is_some() && !changed.is_empty() {
+            // a counter reaches elements that nothing wrote, whose boxes show it
+            let mut stale = crate::hashing::HashSet::default();
+            for node in changed {
+                match document.outermost_host(node) {
+                    Some(host) => add_restyled(document, host, &mut stale),
+                    None => {
+                        let chain = std::iter::once(node).chain(document.ancestors(node));
+                        for above in chain {
+                            if !stale.insert(above) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            KEPT.with(|kept| kept.borrow_mut().forget_boxes(&stale));
         }
         let previous = COUNTER_SNAPSHOT.with(|slot| slot.borrow_mut().replace(map));
         let previous_content = CONTENT_SNAPSHOT.with(|slot| slot.borrow_mut().replace(content_map));
         let previous_has_content = HAS_CONTENT_SNAPSHOT.with(|flag| flag.replace(true));
         Self {
+            lasting: stamp.is_some(),
+            walked,
             previous,
             previous_content,
             previous_has_content,
@@ -19563,7 +19923,7 @@ struct PseudoSnapshotTarget<'a> {
 // operations run at the children's depth and only when it does generate a box
 fn eval_generated_pseudo_snapshot(
     target: &PseudoSnapshotTarget<'_>,
-    scopes: &mut Vec<(usize, String, i32)>,
+    scopes: &mut CounterScopes,
     depth: usize,
     pseudo: PseudoElement,
     quote_depth: &mut usize,
@@ -19589,12 +19949,11 @@ fn eval_generated_pseudo_snapshot(
     let ops = target.stylesheet.style_for_rc(ctx.clone()).counter_ops;
     let mut applied = scopes.clone();
     if let Some(ops) = ops {
-        apply_counter_ops(&mut applied, &ops.data(), depth);
+        apply_counter_ops(Rc::make_mut(&mut applied), &ops.data(), depth);
     }
-    let values = counter_values(&applied);
     match target.stylesheet.evaluate_content_with_quotes(
         ctx,
-        &|name| values.get(name).cloned().unwrap_or_default(),
+        &|name| counter_values(&applied, name),
         &mut quote_fn,
     ) {
         ContentResult::Text(text) => {
@@ -19637,107 +19996,81 @@ fn apply_counter_ops(
     }
 }
 
-fn counter_values(scopes: &[(usize, String, i32)]) -> std::collections::BTreeMap<String, Vec<i32>> {
-    let mut values: std::collections::BTreeMap<String, Vec<i32>> =
-        std::collections::BTreeMap::new();
-    for (_, name, value) in scopes {
-        values.entry(name.clone()).or_default().push(*value);
-    }
-    values
+// the values of the counters of one name, outermost first
+fn counter_values(scopes: &[(usize, String, i32)], name: &str) -> Vec<i32> {
+    scopes
+        .iter()
+        .filter(|(_, own, _)| own == name)
+        .map(|(.., value)| *value)
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_css_counters(
-    document: &Document,
-    stylesheet: &Stylesheet,
-    style_state: &StyleState,
-    node: NodeId,
-    parent_depth: usize,
-    parent: &ParentStyle,
-    inherited_lang: Option<&str>,
-    scopes: &mut Vec<(usize, String, i32)>,
-    quote_depth: &mut usize,
-    out: &mut CounterSnapshotMap,
-    content_out: &mut ContentSnapshotMap,
-) {
-    let style =
-        stylesheet.style_for_rc(Subject::new(document, node).style_context(parent, style_state));
-    if style.display == Display::None {
-        return;
-    }
-    let own_lang = document
-        .element(node)
-        .and_then(|el| el.attr("lang").or_else(|| el.attr("xml:lang")));
-    let effective_lang = own_lang.or(inherited_lang);
-    if let Some(ops) = style.counter_ops {
-        apply_counter_ops(scopes, &ops.data(), parent_depth);
-    }
-    if !scopes.is_empty() {
-        out.insert(node, counter_values(scopes));
-    }
-    let font_size = style
-        .font_size
-        .resolve(parent.font_size, parent.font_size)
-        .unwrap_or(parent.font_size)
-        .max(0.0);
-    let child_parent = ParentStyle {
-        font_size,
-        color: style.color,
-        weight: style.font_weight,
-        text: parent.text.child(&style),
-        opacity: 1.0,
-    };
-    let may_gen = stylesheet.may_have_generated_content(document, node, style_state);
-    let snap_target = PseudoSnapshotTarget {
-        document,
-        stylesheet,
-        style_state,
-        node,
-        pseudo_parent: &child_parent,
-        element_quotes: style.quotes,
-        lang: effective_lang,
-    };
-    let before_children = scopes.len();
-    let before = may_gen
-        .then(|| {
-            eval_generated_pseudo_snapshot(
-                &snap_target,
-                scopes,
-                parent_depth + 1,
-                PseudoElement::Before,
-                quote_depth,
-            )
-        })
-        .flatten();
-    for child in document.element_children(node) {
-        walk_css_counters(
+impl<'a> CounterWalk<'a> {
+    fn walk(&mut self, node: NodeId, depth: usize, parent: &ParentStyle, lang: Option<&'a str>) {
+        let (document, stylesheet) = (self.document, self.stylesheet);
+        let style = stylesheet
+            .style_for_rc(Subject::new(document, node).style_context(parent, self.style_state));
+        if self.stamp.is_some() {
+            settle_write(node, &style);
+        }
+        if style.display == Display::None {
+            self.note(node, None, None);
+            return;
+        }
+        let own_lang = document
+            .element(node)
+            .and_then(|el| el.attr("lang").or_else(|| el.attr("xml:lang")));
+        let lang = own_lang.or(lang);
+        if let Some(ops) = style.counter_ops {
+            apply_counter_ops(Rc::make_mut(&mut self.scopes), &ops.data(), depth);
+        }
+        let counts = (!self.scopes.is_empty()).then(|| self.scopes.clone());
+        let font_size = style
+            .font_size
+            .resolve(parent.font_size, parent.font_size)
+            .unwrap_or(parent.font_size)
+            .max(0.0);
+        let child_parent = ParentStyle {
+            font_size,
+            color: style.color,
+            weight: style.font_weight,
+            text: parent.text.child(&style),
+            opacity: 1.0,
+        };
+        let may_gen = stylesheet.may_have_generated_content(document, node, self.style_state);
+        let target = PseudoSnapshotTarget {
             document,
             stylesheet,
-            style_state,
-            child,
-            parent_depth + 1,
-            &child_parent,
-            effective_lang,
-            scopes,
-            quote_depth,
-            out,
-            content_out,
-        );
-    }
-    let after = may_gen
-        .then(|| {
-            eval_generated_pseudo_snapshot(
-                &snap_target,
-                scopes,
-                parent_depth + 1,
-                PseudoElement::After,
-                quote_depth,
-            )
-        })
-        .flatten();
-    scopes.truncate(before_children);
-    if before.is_some() || after.is_some() {
-        content_out.insert(node, [before, after]);
+            style_state: self.style_state,
+            node,
+            pseudo_parent: &child_parent,
+            element_quotes: style.quotes,
+            lang,
+        };
+        let before_children = self.scopes.len();
+        let generated = |walk: &mut Self, pseudo| {
+            may_gen
+                .then(|| {
+                    eval_generated_pseudo_snapshot(
+                        &target,
+                        &mut walk.scopes,
+                        depth + 1,
+                        pseudo,
+                        &mut walk.quote_depth,
+                    )
+                })
+                .flatten()
+        };
+        let before = generated(self, PseudoElement::Before);
+        for child in document.element_children(node) {
+            self.visit(child, depth + 1, &child_parent, lang);
+        }
+        let after = generated(self, PseudoElement::After);
+        if self.scopes.len() > before_children {
+            Rc::make_mut(&mut self.scopes).truncate(before_children);
+        }
+        let content = (before.is_some() || after.is_some()).then_some([before, after]);
+        self.note(node, counts, content);
     }
 }
 
@@ -19759,8 +20092,7 @@ fn lookup_css_counter(node: NodeId, name: &str, list_ordinal: i32) -> Vec<i32> {
         slot.borrow()
             .as_ref()
             .and_then(|map| map.get(&node))
-            .and_then(|counters| counters.get(name))
-            .cloned()
+            .map(|scopes| counter_values(scopes, name))
     });
     if let Some(vals) = found
         && !vals.is_empty()
@@ -26112,6 +26444,7 @@ fn table_column_limits(
         } else {
             (0, 0, 0)
         };
+        let sized = sized_mark();
         let mut row_auto = Vec::with_capacity(range.len());
         for cell in &grid.cells[range] {
             let sized = cell.style.width != Length::Auto;
@@ -26185,6 +26518,7 @@ fn table_column_limits(
                         stamp,
                         momentary,
                         refers,
+                        sized: sized_since(sized),
                     },
                 );
             });
@@ -26937,6 +27271,7 @@ fn layout_cached_table_row<'a>(
         } else {
             let (reported, looked_up) =
                 (crate::css::moment_reports(), crate::svg::reference_reads());
+            let sized = sized_mark();
             let built = build_row(y);
             let momentary = row_momentary || crate::css::moment_reports() != reported;
             let refers = crate::svg::reference_reads() != looked_up;
@@ -26967,6 +27302,7 @@ fn layout_cached_table_row<'a>(
                         stamp,
                         momentary,
                         refers,
+                        sized: sized_since(sized),
                     },
                 );
             });
@@ -28337,6 +28673,7 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         return width;
     }
     let (reported, looked_up) = (crate::css::moment_reports(), crate::svg::reference_reads());
+    let sized = sized_mark();
     let style_momentary = input.pre_style.as_ref().is_some_and(|(_, m)| *m);
     let percents = PERCENT_READS.with(std::cell::Cell::get);
     let width = measure_intrinsic_width(input, minimum);
@@ -28357,6 +28694,7 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 stamp,
                 momentary,
                 refers,
+                sized: sized_since(sized),
             },
         );
     });
@@ -35340,10 +35678,7 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
         laid_out.rect.width + margin.left + margin.right,
         laid_out.rect.height + margin.top + margin.bottom,
     );
-    let mut y = line.y;
-    if let Some(top) = floats.lowest_top() {
-        y = y.max(top);
-    }
+    let mut y = floats.below_earlier_tops(line.y);
     if let Some(clear_to) = floats.clearance(style.clear) {
         y = y.max(clear_to);
     }
@@ -36850,7 +37185,7 @@ mod tests {
     // can from the one before and by one that takes nothing; the two must not differ
     #[test]
     fn a_layout_that_keeps_answers_matches_one_from_nothing_after_any_write() {
-        let mut document = Document::parse_markup(
+        check_kept_layouts_after_writes(
             r#"<style>
             #root { width: 300px; --gap: 4px; font-size: 14px; position: relative }
             .row { display: flex; gap: var(--gap) }
@@ -36871,8 +37206,162 @@ mod tests {
             b, span { padding: inherit; cursor: inherit }
             </style>
             <div id="root"><div class="row"><span>one</span><div class="tall"><p>two words</p></div><div class="abs"></div></div><div class="grid"><p>three</p><div class="spin"></div><div><span>four five six</span></div></div><ol><li>a</li><li>b</li></ol><p>tail <b>bold</b> text</p></div>"#,
-        )
-        .expect("document should parse");
+            600,
+        );
+    }
+
+    #[test]
+    fn what_is_in_an_absolute_child_of_a_grid_or_a_row_moves_to_its_corner_with_it() {
+        for display in ["grid", "flex"] {
+            let markup = format!(
+                r#"<style>body {{ margin: 0 }}
+                #box {{ display: {display}; margin-left: 50px; width: 100px; height: 60px;
+                    justify-content: center; justify-items: center; align-items: center }}
+                #out {{ position: absolute; width: 20px; height: 20px }}
+                #in {{ width: 10px; height: 10px }}</style>
+                <div id="box"><div id="out"><div id="in"></div></div></div>"#
+            );
+            let document = Document::parse_markup(&markup).expect("document should parse");
+            let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+            let viewport = Size {
+                width: 400.0,
+                height: 300.0,
+            };
+            let layout =
+                layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
+            let rect = |id| {
+                let node = document.find_element_by_id(id).expect("element");
+                layout.find_node_boxes(node)[0].rect
+            };
+            for id in ["out", "in"] {
+                let rect = rect(id);
+                assert_eq!((rect.x, rect.y), (90.0, 20.0), "{id} in {display}");
+            }
+        }
+    }
+
+    // the same beside what one part of the page tells another without a write to it
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_shadow_trees() {
+        check_kept_layouts_after_writes(
+            r#"<style>
+            #root { width: 300px; --gap: 4px; font-size: 14px; position: relative }
+            .row { display: flex; gap: var(--gap) } .wide { width: 80% } .tall { height: 40px }
+            .hot { color: red; font-size: 18px } .hot + div { padding-left: 5px }
+            .wide ~ p { margin-top: 3px } .grid:has(.tall) { padding: 4px }
+            .abs { position: absolute; left: 10px; top: 5px; width: 30px; height: 10px }
+            .spin { animation: grow 1s infinite } .hot::part(label) { padding-left: 9px }
+            @keyframes grow { from { width: 10px } to { width: 90px } }
+            div:hover { border: 2px solid black }
+            </style>
+            <div id="root"><p>before</p><div id="a"><template shadowrootmode="open"><style>
+            :host { display: block; padding: 2px } :host(.wide) { padding: 8px }
+            :host(:hover) { margin-left: 5px } ::slotted(.tall) { margin-top: 6px }
+            .hot { font-size: 22px } i:hover { padding: 3px } .spin { animation: grow 1s infinite }
+            </style><p part="label">inner words</p><div class="row"><slot name="one"></slot><i>x</i><slot></slot></div></template><b slot="one">one</b><div class="tall">light <span>words</span></div></div><div class="row"><span>beside</span><div id="b"><template shadowrootmode="open"><section><slot></slot></section><div><template shadowrootmode="open"><u>deep</u><slot></slot></template><em>nested</em></div></template><p>slotted text</p></div></div><table><tr><td>a</td><td><div id="c"><template shadowrootmode="open"><b>cell</b></template></div></td></tr><tr><td>b</td><td>c</td></tr></table><p>tail</p></div>"#,
+            600,
+        );
+    }
+
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_query_containers() {
+        check_kept_layouts_after_writes(
+            r#"<style>
+            #root { width: 300px; --gap: 4px; font-size: 14px }
+            .row { display: flex; gap: var(--gap) } .wide { width: 80%; container-type: inline-size }
+            .grid { display: grid; grid-template-columns: 1fr 2fr }
+            .tall { height: 40px; container: box / size } .hot { font-size: 18px; width: 50cqw }
+            .abs { position: absolute; left: 10px; width: 30px; height: 10px }
+            .spin { animation: grow 1s infinite } p { padding-left: 5cqi }
+            @keyframes grow { from { width: 10px } to { width: 90px } }
+            @container (min-width: 100px) { span { padding: 4px } .side { display: none } }
+            @container box (min-height: 35px) { b { font-size: 25px } }
+            </style>
+            <div id="root"><div class="row"><div class="wide"><span>one</span><p>two words</p></div><div class="tall"><b>three</b></div></div><div class="wide"><div class="grid"><div class="wide"><span>deep words here</span><i class="side">x</i></div><div class="spin"></div></div><p>four</p></div><table><tr><td><div class="tall"><b>cell</b></div></td><td><span>c</span></td></tr></table><p>tail <span>text</span></p></div>"#,
+            600,
+        );
+    }
+
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_counters() {
+        check_kept_layouts_after_writes(
+            r#"<style>
+            #root { width: 300px; --gap: 4px; font-size: 14px; counter-reset: part 0 }
+            .row { display: flex; gap: var(--gap) } .grid { display: grid }
+            .hot { counter-increment: part 7 } .wide { counter-reset: part; width: 80% }
+            .tall { counter-set: part 1000 } .side { quotes: "<<" ">>" "[" "]" }
+            p { counter-increment: part } p::before { content: counters(part, ".") " " }
+            span::after { content: " (" counter(part) ")"; counter-increment: part }
+            .abs::before { content: open-quote }
+            .spin { animation: grow 1s infinite }
+            @keyframes grow { from { width: 10px } to { width: 90px } }
+            </style>
+            <div id="root"><p>one</p><div class="row"><span>two</span><p>three</p></div><div class="grid"><div class="wide"><p>four</p><p>five</p></div><div class="spin"><p>six</p></div></div><ol><li>a</li><li>b</li></ol><p>seven <q>quoted <q>twice</q></q></p><table><tr><td><p>cell</p></td><td>x</td></tr></table></div>"#,
+            600,
+        );
+    }
+
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_where_selectors_read_text_and_style() {
+        check_kept_layouts_after_writes(
+            r#"<style>
+            #root { width: 300px; --gap: 4px; font-size: 14px }
+            .row { display: flex; gap: var(--gap) } .grid { display: grid }
+            .wide { width: 80% } .tall { height: 40px } .hot { color: red; font-size: 18px }
+            p:empty { display: none } span:empty + p { padding: 5px }
+            [style*="10px"] b { font-size: 25px } [style*="block"] ~ div { padding-left: 6px }
+            .row:has(p:empty) span { margin-left: 9px } .grid:has([style*="auto"]) { padding: 3px }
+            div:not([style]) > p { padding-top: 2px } li:nth-child(even of [style]) { height: 9px }
+            .spin { animation: grow 1s infinite }
+            @keyframes grow { from { width: 10px } to { width: 90px } }
+            </style>
+            <div id="root"><div class="row"><span></span><p>one</p><p></p></div><div class="grid"><p>two <b>bold</b></p><div class="spin"><span>x</span><p>three</p></div><div><b>four</b></div></div><ol><li>a</li><li>b</li><li>c</li></ol><p>tail <span></span><b>end</b></p></div>"#,
+            600,
+        );
+    }
+
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_floats() {
+        check_kept_layouts_after_writes(
+            r#"<style>
+            #root { width: 300px; --gap: 4px; font-size: 14px }
+            .row { display: flex; gap: var(--gap) } .grid { overflow: hidden }
+            .side { float: left; width: 40px; height: 45px; margin-left: -10px } .wide { float: right; width: 30% }
+            .tall { height: 40px } .hot { float: left; shape-outside: circle(50%); width: 50px; height: 50px }
+            .clear { clear: both } .abs::after { content: ""; display: table; clear: left }
+            .spin { animation: grow 1s infinite }
+            @keyframes grow { from { width: 10px } to { width: 90px } }
+            </style>
+            <div id="root"><div><h2><b class="side">#</b>heading</h2><p>some words that wrap around whatever floats beside them</p></div><div class="wide">right <b>one</b></div><p>beside <span class="side">in line</span> more words here to wrap</p><div class="clear"><p>below</p><div class="spin"><p>x</p></div></div><div><div class="hot">o</div><p>round the shape go these words, line by line</p></div><div class="grid"><div class="side">own</div><p>inside</p></div><p>tail <br class="clear">end</p></div>"#,
+            600,
+        );
+    }
+
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_scroll_timelines() {
+        check_kept_layouts_after_writes(
+            r#"<style>
+            #root { width: 300px; --gap: 4px; font-size: 14px }
+            .row { display: flex; gap: var(--gap) } .grid { display: grid }
+            .side { overflow: auto; scrollbar-width: none; height: 30px; animation: fade linear both; animation-timeline: scroll(self) }
+            .hot { animation: grow linear both; animation-timeline: scroll(nearest) }
+            .wide { width: 80% } .tall { height: 60px }
+            .spin { animation: grow 1s infinite }
+            @keyframes fade { from { --gap: 9px; padding: 1px } to { --gap: 1px; padding: 5px } }
+            @keyframes grow { from { width: 10px } to { width: 90px } }
+            </style>
+            <div id="root"><div class="side"><div class="row"><span>a</span><p>b</p></div><p class="hot">one</p><p class="tall">two</p></div><div class="grid"><div class="side"><b>x</b></div><p>three</p></div><div class="spin"><p>six</p></div><p>tail</p></div>"#,
+            600,
+        );
+    }
+
+    fn check_kept_layouts_after_writes(markup: &str, steps: usize) {
+        let mut document = Document::parse_markup(markup).expect("document should parse");
+        document.attach_declarative_shadows(document.root());
+        assert_eq!(
+            document.has_shadow_roots(),
+            markup.contains("shadowrootmode")
+        );
         let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
         let root = document.find_element_by_id("root").expect("root");
         let viewport = Size {
@@ -36912,7 +37401,7 @@ mod tests {
             "x y z",
         ];
         let mut last = root;
-        for step in 0..600 {
+        for step in 0..steps {
             let nodes = document.subtree(root);
             let elements = nodes
                 .iter()
@@ -36964,7 +37453,9 @@ mod tests {
                     document.remove(element);
                 }
                 6 => {
-                    state.hovered = (pick(3) > 0).then_some(element);
+                    let shown = document.connected_elements().map(|(node, _)| node);
+                    let shown = shown.collect::<Vec<_>>();
+                    state.hovered = (pick(3) > 0).then(|| shown[pick(shown.len())]);
                 }
                 7 if pick(2) == 0 => {
                     document.set_attribute(element, "hidden", String::new());
@@ -36973,13 +37464,30 @@ mod tests {
                     document.remove_attribute(element, "hidden");
                 }
             }
+            if markup.contains("scroll(") && pick(3) == 0 {
+                let offset = pick(40) as f32;
+                state
+                    .scroll_offsets
+                    .make_mut()
+                    .insert(element, (0.0, offset));
+            }
             state.clock += 130;
-            let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+            // a page lays out again where its containers came out at other sizes
+            for _ in 0..2 {
+                let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+                let sized = take_layout_containers();
+                let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+                assert!(
+                    same_after_move(&fresh.root, &kept.root),
+                    "after write {write} of step {step}"
+                );
+                assert_eq!(sized, take_layout_containers(), "containers of step {step}");
+                if state.container_sizes == sized {
+                    break;
+                }
+                state.container_sizes = crate::css::Shared::from_value(sized);
+            }
             let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
-            assert!(
-                same_after_move(&fresh.root, &kept.root),
-                "after write {write} of step {step}"
-            );
             // more layouts of the same document, as a script measures and a frame lays out
             for _ in 0..step % 4 {
                 let again = layout_with_state(&document, &stylesheet, viewport, &state);
@@ -36987,36 +37495,6 @@ mod tests {
                     same_after_move(&fresh.root, &again.root),
                     "again after step {step}"
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn what_is_in_an_absolute_child_of_a_grid_or_a_row_moves_to_its_corner_with_it() {
-        for display in ["grid", "flex"] {
-            let markup = format!(
-                r#"<style>body {{ margin: 0 }}
-                #box {{ display: {display}; margin-left: 50px; width: 100px; height: 60px;
-                    justify-content: center; justify-items: center; align-items: center }}
-                #out {{ position: absolute; width: 20px; height: 20px }}
-                #in {{ width: 10px; height: 10px }}</style>
-                <div id="box"><div id="out"><div id="in"></div></div></div>"#
-            );
-            let document = Document::parse_markup(&markup).expect("document should parse");
-            let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
-            let viewport = Size {
-                width: 400.0,
-                height: 300.0,
-            };
-            let layout =
-                layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
-            let rect = |id| {
-                let node = document.find_element_by_id(id).expect("element");
-                layout.find_node_boxes(node)[0].rect
-            };
-            for id in ["out", "in"] {
-                let rect = rect(id);
-                assert_eq!((rect.x, rect.y), (90.0, 20.0), "{id} in {display}");
             }
         }
     }

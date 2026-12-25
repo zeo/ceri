@@ -561,6 +561,8 @@ pub struct NodeData {
     // anything beneath it was
     written: u64,
     written_within: u64,
+    // whether it hosts a shadow tree
+    hosts: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1232,6 +1234,7 @@ impl Document {
             children: Vec::new(),
             written: stamp,
             written_within: stamp,
+            hosts: false,
         };
         self.version += 1;
         let id = if let Some(index) = self.free.pop() {
@@ -1273,22 +1276,27 @@ impl Document {
 
     fn mark_written(&mut self, id: NodeId) -> Option<()> {
         let stamp = self.writing_stamp();
-        let mut above = self.data(id)?.parent;
+        // a shadow tree is part of what its host lays out as
+        let hosts = &self.shadow_hosts;
+        let over = |parent: Option<NodeId>, node: NodeId| {
+            parent.or_else(|| hosts.get(&node).map(|&(host, _)| host))
+        };
+        let mut above = over(self.data(id)?.parent, id);
         let data = self.slots[id.index()].node.as_mut()?;
         data.written = stamp;
         // a chain already stamped at this stamp was stamped all the way up
         if std::mem::replace(&mut data.written_within, stamp) != stamp {
-            while let Some(data) = above.and_then(|node| {
-                self.slots
+            while let Some(node) = above
+                && let Some(data) = self
+                    .slots
                     .get_mut(node.index())
-                    .filter(|slot| slot.generation == node.generation())?
-                    .node
-                    .as_mut()
-            }) {
+                    .filter(|slot| slot.generation == node.generation())
+                    .and_then(|slot| slot.node.as_mut())
+            {
                 if std::mem::replace(&mut data.written_within, stamp) == stamp {
                     break;
                 }
-                above = data.parent;
+                above = over(data.parent, node);
             }
         }
         Some(())
@@ -1310,22 +1318,43 @@ impl Document {
     }
 
     // whether nothing in the node's subtree, nor any ancestor itself, was written after the
-    // stamp: what an element lays out as hangs on its subtree and on what it inherits
+    // stamp: what an element lays out as hangs on its subtree and on what it inherits. slots
+    // tie a host's shadow tree and its children together, so a write to either reaches both
     pub(crate) fn unwritten_since(&self, id: NodeId, stamp: u64) -> bool {
-        let Some(data) = self.data(id) else {
-            return false;
-        };
-        let mut above = data.parent;
-        if data.written_within > stamp {
-            return false;
+        self.data(id)
+            .is_some_and(|data| data.written_within <= stamp)
+            && self.composed_ancestors(id).all(|above| {
+                self.data(above).is_some_and(|data| {
+                    data.written <= stamp && !(data.hosts && data.written_within > stamp)
+                })
+            })
+    }
+
+    // how many nodes there are, in the tree or out of it
+    pub(crate) fn node_count(&self) -> usize {
+        self.slots.len() - self.free.len()
+    }
+
+    // the ancestors through any shadow roots, each root followed by its host
+    pub(crate) fn composed_ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(self.composed_parent(id), |&node| self.composed_parent(node))
+    }
+
+    // whether the element hosts a shadow tree
+    #[inline]
+    pub(crate) fn hosts_shadow(&self, id: NodeId) -> bool {
+        self.data(id).is_some_and(|data| data.hosts)
+    }
+
+    // the outermost element that hosts a shadow tree the node is in or beneath, or is itself
+    pub(crate) fn outermost_host(&self, id: NodeId) -> Option<NodeId> {
+        if self.shadow_roots.is_empty() {
+            return None;
         }
-        while let Some(data) = above.and_then(|node| self.data(node)) {
-            if data.written > stamp {
-                return false;
-            }
-            above = data.parent;
-        }
-        true
+        std::iter::once(id)
+            .chain(self.composed_ancestors(id))
+            .filter(|&node| self.hosts_shadow(node))
+            .last()
     }
 
     // whether neither the node itself nor any ancestor was written after the stamp: what an
@@ -1797,8 +1826,8 @@ impl Document {
         })
     }
 
-    // the nodes in the tree written after the stamp, in tree order, found by following only
-    // the chains stamped as holding a write
+    // the nodes in the tree and the shadow trees in it written after the stamp, in tree order,
+    // found by following only the chains stamped as holding a write
     pub(crate) fn written_since(&self, stamp: u64) -> Vec<NodeId> {
         let mut written = Vec::new();
         let mut pending = vec![self.root];
@@ -1810,6 +1839,9 @@ impl Document {
                 written.push(node);
             }
             pending.extend(data.children.iter().rev().copied());
+            if data.hosts {
+                pending.extend(self.shadow_root(node));
+            }
         }
         written
     }
@@ -2413,6 +2445,7 @@ impl Document {
         self.orphans.retain(|&orphan| orphan != root);
         self.shadow_roots.insert(host, root);
         self.shadow_hosts.insert(root, (host, open));
+        self.data_mut(host)?.hosts = true;
         Some(root)
     }
 

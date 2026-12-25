@@ -3474,11 +3474,11 @@ pub(crate) fn memoize_styles() -> MemoizedStyles {
 }
 
 thread_local! {
-    // counts the reports that a style or a layout stands for this moment only: it sampled
-    // motion, or it wrote down a query container's size
+    // counts the reports that a style or a layout stands for this moment only, as it sampled
+    // motion
     static MOMENT_REPORTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // the part of those that read the clock, which a later moment with the same state but
-    // another time cannot reuse; a query container's size is the same at any time
+    // another time cannot reuse
     static CLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -8337,6 +8337,9 @@ struct StylesheetIndexes {
     starting_index: Option<RuleIndex>,
 }
 
+// the document and version the sheets were read at, and each shadow root's own sheet
+type ShadowSheets = ((u64, u64), HashMap<NodeId, Option<Rc<Stylesheet>>>);
+
 #[derive(Clone, Debug, Default)]
 pub struct Stylesheet {
     rules: Vec<Rule>,
@@ -8376,6 +8379,8 @@ pub struct Stylesheet {
     media: Vec<Rc<crate::media::MediaQueryList>>,
     // shadow root style elements, by their text
     shadow_sheets: RefCell<HashMap<String, Rc<Stylesheet>>>,
+    // the sheet of each shadow root asked about, for the document and version it leads with
+    shadow_sheets_by_root: RefCell<ShadowSheets>,
     // set by parsing a shadow sheet, which the cascade of every element it styles does first
     shadow_replaces_content: std::cell::Cell<bool>,
     // the sheets that links inside shadow trees loaded, each with the root of its tree
@@ -8383,6 +8388,8 @@ pub struct Stylesheet {
     // whether a selector reads text nodes or the style attribute, which change without the
     // document's selector version moving
     reads_unversioned: bool,
+    // whether one reads them of an element beside or above the one it styles
+    unversioned_reach: UnversionedReach,
     // whether a selector reads :defined, which a custom element's upgrade changes
     reads_defined: bool,
     // whether any rule declaring a custom property reads text nodes or the style attribute
@@ -8758,6 +8765,30 @@ fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option
 fn next_identity() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+// how what a selector reads of text nodes or the style attribute reaches past the element
+// written, or the parent of the text
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct UnversionedReach {
+    siblings: bool,
+    descendants: bool,
+}
+
+fn unversioned_reach(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> UnversionedReach {
+    let scoped = scope_chains.iter().any(|chain| !chain.is_empty());
+    let mut reach = UnversionedReach::default();
+    for selector in all_rule_selectors(rules, scope_chains) {
+        // a scope's own selectors decide for everything inside it
+        if scoped && selector.reads_unversioned() {
+            return UnversionedReach {
+                siblings: true,
+                descendants: true,
+            };
+        }
+        selector.add_unversioned_reach(&mut reach);
+    }
+    reach
 }
 
 fn reads_unversioned(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> bool {
@@ -10986,6 +11017,7 @@ impl Stylesheet {
             has_anchors: has_anchors(&rules, &scope_chains),
             media: media_lists(&rules),
             reads_unversioned: reads_unversioned(&rules, &scope_chains),
+            unversioned_reach: unversioned_reach(&rules, &scope_chains),
             reads_defined: reads_defined(&rules, &scope_chains),
             custom_props_read_unversioned,
             custom_props_reach,
@@ -11015,6 +11047,7 @@ impl Stylesheet {
             has_scroll_timelines,
             registered_properties,
             shadow_sheets: RefCell::default(),
+            shadow_sheets_by_root: RefCell::default(),
             shadow_replaces_content: std::cell::Cell::default(),
             tree_links: Vec::new(),
             styled_pseudo_elements: styled_pseudo,
@@ -11076,6 +11109,18 @@ impl Stylesheet {
     #[inline]
     pub(crate) fn has_scroll_timelines(&self) -> bool {
         self.has_scroll_timelines
+    }
+
+    // whether anything declared for the element concerns a scroll or view timeline
+    pub(crate) fn names_timeline(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> bool {
+        self.cascaded_values(document, node, None, state)
+            .iter()
+            .any(|(property, _)| property.contains("timeline"))
     }
 
     pub(crate) fn scroll_animation_paint_only(
@@ -14928,11 +14973,27 @@ impl Stylesheet {
 
     pub(crate) fn set_tree_links(&mut self, links: Vec<(NodeId, String)>) {
         self.tree_links = links;
+        self.shadow_sheets_by_root.take();
     }
 
     // the parsed sheets of a shadow root, its links' before its style elements', parsed once
     // per distinct text
     fn shadow_sheet(&self, document: &Document, root: NodeId) -> Option<Rc<Stylesheet>> {
+        // every style in the tree asks, and joining the text costs more than the rest
+        let at = (document.identity(), document.version());
+        let mut known = self.shadow_sheets_by_root.borrow_mut();
+        if known.0 != at {
+            known.0 = at;
+            known.1.clear();
+        }
+        known
+            .1
+            .entry(root)
+            .or_insert_with(|| self.shadow_sheet_by_text(document, root))
+            .clone()
+    }
+
+    fn shadow_sheet_by_text(&self, document: &Document, root: NodeId) -> Option<Rc<Stylesheet>> {
         let text = self
             .tree_links
             .iter()
@@ -15412,26 +15473,10 @@ impl Stylesheet {
         let mut reach = self.selector_reach();
         // text and the style attribute are written with no selector version moving and no change
         // noted, so where a selector reads them a written text node stands for its parent, and
-        // a written element for its siblings wherever a selector looks sideways
-        let mut subjects = Vec::new();
-        if !self.follows_versions() {
-            for &node in &written {
-                let subject = match document.element(node) {
-                    Some(_) => node,
-                    None => match document.parent(node) {
-                        Some(parent) => parent,
-                        None => continue,
-                    },
-                };
-                extra_roots.insert(subject);
-                subjects.push(subject);
-                if reach != SelectorReach::Subtree
-                    && let Some(parent) = document.parent(subject)
-                {
-                    extra_roots.extend(document.children(parent).iter().copied());
-                }
-            }
-        }
+        // a written element for its siblings where a selector reads them sideways
+        let mut subjects = self.unversioned_subjects(document, &written);
+        extra_roots.extend(&subjects);
+        extra_roots.extend(self.unversioned_roots(document, &subjects));
         if reach == SelectorReach::Anywhere {
             subjects.extend(&written);
             let kept = Some((&mut *answers, state));
@@ -15804,6 +15849,45 @@ impl Stylesheet {
     // user agent's sheet beside it
     pub(crate) fn follows_versions(&self) -> bool {
         !self.reads_unversioned && with_user_agent_sheet(|ua| !ua.reads_unversioned)
+    }
+
+    // the elements a selector reads text nodes or the style attribute of among the written
+    // nodes, where a text node stands for its parent; none where no selector does
+    pub(crate) fn unversioned_subjects(
+        &self,
+        document: &Document,
+        written: &[NodeId],
+    ) -> Vec<NodeId> {
+        if self.follows_versions() {
+            return Vec::new();
+        }
+        written
+            .iter()
+            .filter_map(|&node| match document.element(node) {
+                Some(_) => Some(node),
+                None => document.parent(node),
+            })
+            .collect()
+    }
+
+    // where a write to one of those restyles more than the element, the roots of what it does
+    pub(crate) fn unversioned_roots(
+        &self,
+        document: &Document,
+        subjects: &[NodeId],
+    ) -> Vec<NodeId> {
+        let ua = with_user_agent_sheet(|ua| ua.unversioned_reach);
+        let own = self.unversioned_reach;
+        let mut roots = Vec::new();
+        if own.descendants || ua.descendants {
+            roots.extend(subjects);
+        }
+        if own.siblings || ua.siblings {
+            let parents = subjects.iter().filter_map(|&node| document.parent(node));
+            let parents: crate::hashing::HashSet<NodeId> = parents.collect();
+            roots.extend(parents.iter().flat_map(|&parent| document.children(parent)));
+        }
+        roots
     }
 
     fn custom_props_follow_versions(&self) -> bool {
@@ -18741,6 +18825,19 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
     }
 }
 
+impl CompoundSelector {
+    fn reads_unversioned(&self) -> bool {
+        self.attributes.iter().any(|attribute| {
+            let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) =
+                attribute;
+            name.eq_ignore_ascii_case("style")
+        }) || self.pseudo_classes.iter().any(|class| {
+            matches!(class, PseudoClass::Empty)
+                || class.inner().into_iter().any(Selector::reads_unversioned)
+        })
+    }
+}
+
 impl Selector {
     fn class_keys(&self, keys: &mut ClassKeys) {
         for part in &self.parts {
@@ -18848,17 +18945,33 @@ impl Selector {
 
     // whether matching reads text nodes or the style attribute
     fn reads_unversioned(&self) -> bool {
-        self.parts.iter().any(|part| {
-            let compound = &part.compound;
-            compound.attributes.iter().any(|attribute| {
-                let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) =
-                    attribute;
-                name.eq_ignore_ascii_case("style")
-            }) || compound.pseudo_classes.iter().any(|class| {
-                matches!(class, PseudoClass::Empty)
-                    || class.inner().into_iter().any(Selector::reads_unversioned)
-            })
-        })
+        self.parts
+            .iter()
+            .any(|part| part.compound.reads_unversioned())
+    }
+
+    fn add_unversioned_reach(&self, reach: &mut UnversionedReach) {
+        for (index, part) in self.parts.iter().enumerate() {
+            if index > 0 && self.parts[index - 1].compound.reads_unversioned() {
+                match part.combinator {
+                    Some(Combinator::NextSibling | Combinator::SubsequentSibling) => {
+                        reach.siblings = true;
+                    }
+                    _ => reach.descendants = true,
+                }
+            }
+            for class in &part.compound.pseudo_classes {
+                if let PseudoClass::NthChild(_, of) | PseudoClass::NthLastChild(_, of) = class {
+                    reach.siblings |= of.iter().any(Selector::reads_unversioned);
+                }
+                // what :has() reads is followed through its anchors
+                if !matches!(class, PseudoClass::Has(_)) {
+                    for inner in class.inner() {
+                        inner.add_unversioned_reach(reach);
+                    }
+                }
+            }
+        }
     }
 
     fn mentions_has(&self) -> bool {
