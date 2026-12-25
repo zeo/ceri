@@ -250,11 +250,14 @@ impl Stream {
         if Some(block.track) == header.video_track_num {
             cluster.video = true;
             let time = align(timestamp, self.video_end, header.scale_ns);
-            if self.video_end != Some(time)
-                && self.first_frame.is_none()
-                && block.kind != EncodedChunkKind::Key
-            {
-                return Err("webm video requires a keyframe after a gap".into());
+            // media source drops the frames between a gap and the next keyframe
+            let frame_us = header.frame_us.or(self.frame_us).unwrap_or(0);
+            let continues = self.first_frame.is_some()
+                || self.video_end.is_some_and(|end| {
+                    time >= end && time <= end.saturating_add_unsigned(2 * frame_us)
+                });
+            if !continues && block.kind != EncodedChunkKind::Key {
+                return Ok(());
             }
             if let Some(mut pending) = self.first_frame.take() {
                 let delta = time
@@ -265,10 +268,14 @@ impl Stream {
                 pending.duration_us = self.frame_us;
                 part.video.push(pending);
             }
+            // the end counts from the block's own timestamp, or the rounding would add up until
+            // a frame looked like it followed a gap
+            let duration = block.duration_us.or(header.frame_us).or(self.frame_us);
             let chunk = EncodedVideoChunk {
                 kind: block.kind,
                 timestamp_us: time,
-                duration_us: block.duration_us.or(header.frame_us).or(self.frame_us),
+                duration_us: duration
+                    .map(|us| timestamp.saturating_add_unsigned(us).abs_diff(time).max(1)),
                 data: MediaBytes::from(block.payload.to_vec()),
             };
             if let Some(duration) = chunk.duration_us {
@@ -481,5 +488,49 @@ mod tests {
         for packet in [&[][..], &[3], &[3, 0], &[3, 13]] {
             assert!(opus_duration_us(packet).is_err());
         }
+    }
+
+    // VIDEO's header at 24 frames a second, then clusters of 48 frames from the given ones
+    fn frames(numbers: std::ops::Range<u64>) -> Vec<u8> {
+        let mut bytes = VIDEO[..553].to_vec();
+        let at = bytes
+            .windows(4)
+            .position(|w| w == [0x23, 0xE3, 0x83, 0x84])
+            .unwrap();
+        bytes[at + 4..at + 8].copy_from_slice(&41_666_666_u32.to_be_bytes());
+        for first in numbers.clone().step_by(48) {
+            let start = first * 1000 / 24;
+            let mut cluster = vec![0xE7, 0x84];
+            cluster.extend((start as u32).to_be_bytes());
+            for frame in first..(first + 48).min(numbers.end) {
+                let time = ((frame * 1000 + 12) / 24 - start) as i16;
+                cluster.extend([0xA3, 0x85, 0x81]);
+                cluster.extend(time.to_be_bytes());
+                cluster.extend([if frame % 48 == 0 { 0x80 } else { 0 }, 0]);
+            }
+            bytes.extend(CLUSTER.to_be_bytes());
+            bytes.extend((cluster.len() as u16 | 0x4000).to_be_bytes());
+            bytes.extend(cluster);
+        }
+        bytes
+    }
+
+    #[test]
+    fn rounded_frame_times_do_not_add_up_to_a_gap() {
+        let mut video = Segments::for_mime("video/webm; codecs=vp9");
+        video.append(&frames(0..24 * 600)).unwrap();
+        let ranges = video.buffered(false);
+        assert_eq!(ranges.len(), 1, "{ranges:?}");
+        assert!((ranges[0].1 - 600.0).abs() < 0.002, "{ranges:?}");
+    }
+
+    #[test]
+    fn frames_after_a_gap_are_dropped_until_a_keyframe() {
+        let mut video = Segments::for_mime("video/webm; codecs=vp9");
+        video.append(&frames(0..48)).unwrap();
+        video.append(&frames(60..144)).unwrap();
+        let ranges = video.buffered(false);
+        assert_eq!(ranges.len(), 2, "{ranges:?}");
+        assert!((ranges[1].0 - 4.0).abs() < 0.002, "{ranges:?}");
     }
 }
