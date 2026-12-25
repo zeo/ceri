@@ -1417,6 +1417,8 @@ fn run_live_engine_worker(
     };
     let mut last_tick = Instant::now();
     let mut nav_at = last_tick;
+    // whether the page as it loaded, or as its last scripts left it, has yet to be drawn
+    let mut fresh = true;
     let mut announced = false;
     let mut held = None;
     let mut last_frame: Option<Instant> = None;
@@ -1434,6 +1436,8 @@ fn run_live_engine_worker(
     const FIRST_FRAME_WITHIN: Duration = Duration::from_millis(200);
     // when the scripts of a page that nobody draws run
     const SCRIPTS_WITHIN: Duration = Duration::from_millis(500);
+    // the least they run before the window has a turn
+    const SCRIPTS_TURN: Duration = Duration::from_millis(100);
     let mut failed_at: Option<Instant> = None;
     // whether work from another thread waits for the page's next turn
     let mut woken = false;
@@ -1441,6 +1445,9 @@ fn run_live_engine_worker(
     // before them unless nobody asks for one
     let mut undrawn: Option<Instant> = None;
     let mut unfinished = false;
+    // when those scripts last gave the window a turn, and whether a frame came since
+    let mut turn_ended: Option<Instant> = None;
+    let mut shown = false;
     loop {
         let frame = Duration::from_millis(host.browser.frame_interval());
         // timers, frame callbacks, css animations and the window asking again as each frame
@@ -1455,7 +1462,7 @@ fn run_live_engine_worker(
         });
         // hold timer wakes briefly right after navigation so callers get frame 1 before heavy hydration ticks
         let hold_for_first_frame =
-            last_frame.is_none() && host.is_dirty() && nav_at.elapsed() < FIRST_FRAME_WITHIN;
+            fresh && host.is_dirty() && nav_at.elapsed() < FIRST_FRAME_WITHIN;
         let wake_ms = if hold_for_first_frame {
             let remaining = FIRST_FRAME_WITHIN
                 .saturating_sub(nav_at.elapsed())
@@ -1543,14 +1550,6 @@ fn run_live_engine_worker(
                 ..
             })
         );
-        let skip_pre_tick = is_explicit_advance
-            || (last_frame.is_none()
-                && ((host.is_dirty()
-                    && nav_at.elapsed() < FIRST_FRAME_WITHIN
-                    && command.is_none())
-                    || command
-                        .as_ref()
-                        .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }))));
         let finishes = match &command {
             Some(
                 EngineWorkerCommand::Navigate { .. }
@@ -1564,28 +1563,55 @@ fn run_live_engine_worker(
                 | EngineWorkerCommand::QueryDom { .. }
                 | EngineWorkerCommand::PrintPdf { .. },
             ) => true,
-            // a frame that was asked for comes first however late
-            Some(EngineWorkerCommand::Render { .. }) if undrawn.is_some() => false,
+            // a frame that was asked for comes first however late, and one between two turns
+            // of the scripts
+            Some(EngineWorkerCommand::Render { .. }) if undrawn.is_some() || !shown => false,
             _ => {
                 undrawn.is_none_or(|since| deferred.is_empty() && since.elapsed() >= SCRIPTS_WITHIN)
             }
         };
         if unfinished && finishes {
-            if let Err(error) = host.finish_page() {
+            // the scripts have about five parts in six of the time, and the frames, input and
+            // answers in between the rest; whoever reads the page waits for all of them
+            let whole = matches!(
+                command,
+                Some(
+                    EngineWorkerCommand::Evaluate { .. }
+                        | EngineWorkerCommand::QueryDom { .. }
+                        | EngineWorkerCommand::PrintPdf { .. }
+                )
+            );
+            let between = turn_ended.map_or(Duration::ZERO, |at| at.elapsed());
+            let time = (!whole).then(|| (between * 5).clamp(SCRIPTS_TURN, SCRIPTS_TURN * 5));
+            if let Err(error) = host.finish_page(time) {
                 send(EngineWorkerEvent::Failed(error));
                 break;
             }
+            turn_ended = Some(Instant::now());
+            shown = false;
             // what the scripts took is not time the page has run
             last_tick = Instant::now();
             undrawn = None;
-            unfinished = false;
+            unfinished = host.browser.is_unfinished();
+            if !unfinished {
+                nav_at = last_tick;
+                fresh = true;
+            }
         }
+        let skip_pre_tick = is_explicit_advance
+            || (fresh
+                && ((host.is_dirty()
+                    && nav_at.elapsed() < FIRST_FRAME_WITHIN
+                    && command.is_none())
+                    || command
+                        .as_ref()
+                        .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }))));
         if !skip_pre_tick {
             woken = false;
             let gone = last_tick.elapsed().as_millis() as u64;
             last_tick += Duration::from_millis(gone);
             // until the page first shows, its timers are not charged for what loading it took
-            let elapsed = if last_frame.is_none() {
+            let elapsed = if fresh {
                 gone.min(waited.max(50))
             } else {
                 gone
@@ -1649,10 +1675,12 @@ fn run_live_engine_worker(
         if is_nav_cmd {
             nav_at = last_tick;
             last_frame = None;
+            fresh = true;
             failed_at = None;
         }
         if host.browser.is_unfinished() != unfinished {
             unfinished = !unfinished;
+            turn_ended = None;
             undrawn = unfinished.then(Instant::now);
         }
         host.browser.flush_inspector();
@@ -1684,7 +1712,9 @@ fn run_live_engine_worker(
                 failed_at = result.is_err().then_some(started);
                 if matches!(result, Ok(Some(_))) {
                     undrawn = None;
-                    if last_frame.is_none() {
+                    shown = true;
+                    if fresh {
+                        fresh = false;
                         last_tick = Instant::now();
                     }
                     last_frame = Some(started);
@@ -2206,8 +2236,8 @@ impl EngineHost {
         Ok(status)
     }
 
-    fn finish_page(&mut self) -> Result<(), NavigationError> {
-        if self.browser.finish_page()? {
+    fn finish_page(&mut self, time: Option<Duration>) -> Result<(), NavigationError> {
+        if self.browser.finish_page(time)? {
             self.browser.sample_transitions(self.viewport)?;
             self.dirty = true;
         }
@@ -9439,7 +9469,31 @@ b
                     "log.push(document.readyState, document.body.style.color);
                     const until = Date.now() + 700;
                     while (Date.now() < until);
-                    document.body.style.background = 'rgb(0, 0, 255)';",
+                    document.body.style.background = 'rgb(0, 0, 255)';
+                    setTimeout(() => {
+                        const until = Date.now() + 500;
+                        while (Date.now() < until);
+                        document.body.style.background = 'rgb(0, 255, 0)';
+                    });",
+                ),
+                "/part.js" => (
+                    "text/javascript",
+                    "{ const until = Date.now() + 100; while (Date.now() < until); }
+                    parts++;
+                    document.body.style.background = `rgb(0, ${parts}, 0)`;",
+                ),
+                "/parts" => (
+                    "text/html",
+                    "<head><script>let parts = 0; let loaded = 0;
+                    addEventListener('load', () => loaded = parts);
+                    setTimeout(() => window.ticked = parts, 300);</script>
+                    <script defer src='/part.js'></script><script defer src='/part.js'></script>
+                    <script defer src='/part.js'></script><script defer src='/part.js'></script>
+                    <script defer src='/part.js'></script><script defer src='/part.js'></script>
+                    <script defer src='/part.js'></script><script defer src='/part.js'></script>
+                    <script defer src='/part.js'></script><script defer src='/part.js'></script>
+                    <script defer src='/part.js'></script><script defer src='/part.js'></script>
+                    </head><body style='margin: 0; background: rgb(255, 0, 0)'>",
                 ),
                 _ => (
                     "text/html",
@@ -9513,6 +9567,34 @@ b
             _ => None,
         });
         assert_eq!(log.as_deref(), Ok("interactive,red,DOMContentLoaded,load"));
+        worker.shutdown();
+    }
+
+    #[test]
+    fn a_page_is_drawn_and_its_timers_run_between_its_deferred_scripts() {
+        let mut worker = deferred_worker();
+        worker
+            .navigate("https://defer.test/parts")
+            .expect("navigate");
+        worker.render().expect("render");
+        assert_eq!(wait_for(&mut worker, corner), [255, 0, 0]);
+        let mut greens = Vec::new();
+        while greens.last() != Some(&12) {
+            wait_for(&mut worker, |event| {
+                matches!(event, EngineWorkerEvent::Invalidated).then_some(())
+            });
+            worker.render().expect("render");
+            greens.push(wait_for(&mut worker, corner)[1]);
+        }
+        assert!(greens.len() > 1, "{greens:?}");
+        worker
+            .evaluate("[parts, loaded, ticked < 12].join()")
+            .expect("evaluate");
+        let read = wait_for(&mut worker, |event| match event {
+            EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+            _ => None,
+        });
+        assert_eq!(read.as_deref(), Ok("12,12,true"));
         worker.shutdown();
     }
 

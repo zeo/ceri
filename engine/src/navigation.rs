@@ -1780,6 +1780,8 @@ struct Unfinished {
     base: AppUrl,
     policies: Rc<Policies>,
     scripts: PageScripts,
+    // the first of the scripts that has yet to run
+    next: usize,
     // the page's source, for a debugger
     html: Option<String>,
 }
@@ -1788,6 +1790,9 @@ struct PageScripts {
     all: Vec<PageScript>,
     // how many of them run before the parser is done, the rest after
     blocking: usize,
+    // how far a debugger has gone through the page's source for them; modules run after classic
+    // scripts, so each kind keeps its own place
+    places: Cell<[usize; 2]>,
 }
 
 type PageScript = (NodeId, Option<String>, ScriptSource);
@@ -2519,17 +2524,31 @@ impl Browser {
         (self.page.as_ref()).is_some_and(|page| page.unfinished.is_some())
     }
 
-    // runs what a page that was drawn early left for after
-    pub(crate) fn finish_page(&mut self) -> Result<bool, NavigationError> {
+    // runs what a page that was drawn early left for after, in one go or, given a time, as much
+    // as fits in it
+    pub(crate) fn finish_page(
+        &mut self,
+        time: Option<std::time::Duration>,
+    ) -> Result<bool, NavigationError> {
         let Some(mut page) = self.page.take() else {
             return Ok(false);
         };
-        if let Some(rest) = page.unfinished.take() {
+        if let Some(mut rest) = page.unfinished.take() {
             let started = std::time::Instant::now();
             let runtime = &mut page.runtime;
-            let run = rest.scripts.blocking..rest.scripts.all.len();
             let html = rest.html.as_deref();
-            self.execute_scripts(&rest.url, html, &rest.scripts, run, &rest.policies, runtime);
+            let count = rest.scripts.all.len();
+            while rest.next < count {
+                let run = rest.next..rest.next + 1;
+                self.execute_scripts(&rest.url, html, &rest.scripts, run, &rest.policies, runtime);
+                rest.next += 1;
+                if rest.next < count && time.is_some_and(|time| started.elapsed() >= time) {
+                    page.unfinished = Some(rest);
+                    self.page = Some(page);
+                    self.process_pending_navigation()?;
+                    return Ok(true);
+                }
+            }
             self.end_parsing(&rest.url, &rest.base, &page.layout_inputs, runtime);
             if let Err(error) = runtime.apply_autofocus() {
                 runtime.report(error.to_string());
@@ -3372,6 +3391,7 @@ impl Browser {
         let scripts = PageScripts {
             all: script_sources,
             blocking: blocking_scripts,
+            places: Cell::default(),
         };
         let early = self.draws_early && self.web_mode && scripts.blocking < scripts.all.len();
         let run = 0..match early {
@@ -3410,6 +3430,7 @@ impl Browser {
             url: url.clone(),
             base,
             policies,
+            next: scripts.blocking,
             scripts,
             html: inspecting.then_some(source),
         });
@@ -6914,8 +6935,6 @@ impl Browser {
             page: self.web_origin(page),
             failed: false,
         };
-        // modules run after classic scripts, so each kind keeps its own place in the source
-        let mut cursors = [0, 0];
         let blocking = scripts.blocking;
         for index in run {
             let (node, nonce, source) = &scripts.all[index];
@@ -6938,13 +6957,15 @@ impl Browser {
             if let Some(html) = html {
                 let origin = match source {
                     ScriptSource::Inline(text) | ScriptSource::InlineModule(text) => {
-                        let cursor = &mut cursors
-                            [usize::from(matches!(source, ScriptSource::InlineModule(_)))];
-                        html.get(*cursor..)
+                        let mut places = scripts.places.get();
+                        let kind = usize::from(matches!(source, ScriptSource::InlineModule(_)));
+                        html.get(places[kind]..)
                             .and_then(|rest| rest.find(text.as_str()))
                             .map(|found| {
-                                *cursor += found + text.len();
-                                let (line, column) = place_in(html, *cursor - text.len());
+                                let start = places[kind] + found;
+                                places[kind] = start + text.len();
+                                scripts.places.set(places);
+                                let (line, column) = place_in(html, start);
                                 (page.to_string(), line, column)
                             })
                     }
