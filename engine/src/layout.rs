@@ -3054,41 +3054,15 @@ fn lay_out_document(
         .get(&document.root())
         .copied()
         .unwrap_or((0.0, 0.0));
-    root.children = layout_document_children(
-        document,
-        stylesheet,
-        viewport,
-        style_state,
-        requested_root_scroll,
-    );
-    let flags = child_flags(&root.children);
-    root.has_sticky = flags.has_sticky;
-    root.has_stacking_descendant = flags.has_stacking_descendant;
-    root.has_backdrop_filter = flags.has_backdrop_filter;
-    root.has_blend_descendant = flags.has_blend_descendant;
-    root.has_blend_subtree = flags.has_blend_subtree;
-    root.has_auto_visibility = flags.has_auto_visibility;
-    root.has_anchor_data = flags.has_anchor_data;
-    root.has_motion_path = flags.has_motion_path;
-    flush_child_shifts(&mut root, (0.0, 0.0));
-    // the viewport takes its direction from the body
-    let html = root.children.iter().find(|child| child.tag == "html");
-    root.from_right = html.is_some_and(|html| {
-        let body = html.children.iter().find(|child| child.tag == "body");
-        body.unwrap_or(html).from_right
-    });
-    finalize_scroll(&mut root, ResolvedEdges::default(), true, 0.0, style_state);
-    // a classic vertical scrollbar takes its width from the initial and fixed containing
-    // blocks; vw keeps the whole viewport unless the root always holds the bar's gutter, as
-    // chromium 145 has it
-    let mut effective_viewport = viewport;
-    if let Some(bar) = scrollbar_metrics(&root).vertical_track {
+    // lays the page out beside the room a scrollbar leaves it. a classic vertical scrollbar
+    // takes its width from the initial and fixed containing blocks; vw keeps the whole viewport
+    // unless the root always holds the bar's gutter, as chromium 145 has it
+    let lay_out_beside = |root: &mut LayoutBox, bar: f32, scroll: (f32, f32)| {
         let scrollport = Size {
-            width: (viewport.width - bar.width).max(0.0),
+            width: (viewport.width - bar).max(0.0),
             ..viewport
         };
-        effective_viewport = scrollport;
-        let _gutter_units = root_keeps_gutter.then(|| {
+        let _gutter_units = (root_keeps_gutter && bar > 0.0).then(|| {
             crate::css::use_layout_environment(crate::css::LayoutEnvironment {
                 viewport: scrollport,
                 root_font_size: root_font,
@@ -3097,13 +3071,8 @@ fn lay_out_document(
             })
         });
         CONTAINERS.with(|containers| containers.borrow_mut().clear());
-        root.children = layout_document_children(
-            document,
-            stylesheet,
-            scrollport,
-            style_state,
-            root.scroll_offset,
-        );
+        root.children =
+            layout_document_children(document, stylesheet, scrollport, style_state, scroll);
         let flags = child_flags(&root.children);
         root.has_sticky = flags.has_sticky;
         root.has_stacking_descendant = flags.has_stacking_descendant;
@@ -3113,29 +3082,50 @@ fn lay_out_document(
         root.has_auto_visibility = flags.has_auto_visibility;
         root.has_anchor_data = flags.has_anchor_data;
         root.has_motion_path = flags.has_motion_path;
-        flush_child_shifts(&mut root, (0.0, 0.0));
-        finalize_scroll(&mut root, ResolvedEdges::default(), true, 0.0, style_state);
-    } else if root.has_auto_visibility && root.scroll_offset != requested_root_scroll {
-        CONTAINERS.with(|containers| containers.borrow_mut().clear());
-        root.children = layout_document_children(
-            document,
-            stylesheet,
-            viewport,
-            style_state,
-            root.scroll_offset,
-        );
-        let flags = child_flags(&root.children);
-        root.has_sticky = flags.has_sticky;
-        root.has_stacking_descendant = flags.has_stacking_descendant;
-        root.has_backdrop_filter = flags.has_backdrop_filter;
-        root.has_blend_descendant = flags.has_blend_descendant;
-        root.has_blend_subtree = flags.has_blend_subtree;
-        root.has_auto_visibility = flags.has_auto_visibility;
-        root.has_anchor_data = flags.has_anchor_data;
-        root.has_motion_path = flags.has_motion_path;
-        flush_child_shifts(&mut root, (0.0, 0.0));
-        finalize_scroll(&mut root, ResolvedEdges::default(), true, 0.0, style_state);
+        flush_child_shifts(root, (0.0, 0.0));
+        // the viewport takes its direction from the body
+        let html = root.children.iter().find(|child| child.tag == "html");
+        root.from_right = html.is_some_and(|html| {
+            let body = html.children.iter().find(|child| child.tag == "body");
+            body.unwrap_or(html).from_right
+        });
+        finalize_scroll(root, ResolvedEdges::default(), true, 0.0, style_state);
+        scrollbar_metrics(root)
+            .vertical_track
+            .map_or(0.0, |track| track.width)
+    };
+    // the page starts with the scrollbar it had last time, as a scroller in it does, so one that
+    // still overflows is laid out once instead of twice
+    let page = (document.identity(), document.root());
+    let last = SCROLLBARS.with(|rooms| rooms.borrow().get(&page).map(|room| room.width));
+    let mut bar = last.unwrap_or(0.0);
+    let mut wanted = lay_out_beside(&mut root, bar, requested_root_scroll);
+    if bar > 0.0 && wanted != bar {
+        bar = 0.0;
+        wanted = lay_out_beside(&mut root, bar, requested_root_scroll);
     }
+    let scrolled = root.has_auto_visibility && root.scroll_offset != requested_root_scroll;
+    if wanted != bar || scrolled {
+        bar = wanted;
+        let scroll = root.scroll_offset;
+        lay_out_beside(&mut root, bar, scroll);
+    }
+    SCROLLBARS.with(|rooms| {
+        let mut rooms = rooms.borrow_mut();
+        if bar == 0.0 {
+            rooms.remove(&page);
+        } else {
+            let room = ScrollbarRoom {
+                width: bar,
+                ..ScrollbarRoom::default()
+            };
+            rooms.insert(page, room);
+        }
+    });
+    let effective_viewport = Size {
+        width: (viewport.width - bar).max(0.0),
+        ..viewport
+    };
     if root.has_anchor_data {
         resolve_anchor_positioning(
             &mut root,
@@ -37585,6 +37575,36 @@ mod tests {
         document.remove(inner);
         state.hovered = None;
         assert_eq!(height(&document, &state), 0.0);
+    }
+
+    // it starts from the scrollbar of the last layout, which must not outlive its cause
+    #[test]
+    fn a_page_makes_room_for_its_scrollbar_only_while_it_scrolls() {
+        let mut document = Document::parse_markup(
+            r#"<style>body { margin: 0 }</style><div id="box"><p>words</p></div>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let state = StyleState::default();
+        let node = document.find_element_by_id("box").expect("box");
+        let width = |document: &Document| {
+            let layout = layout_with_state(document, &stylesheet, viewport, &state);
+            layout.find_node_boxes(node)[0].rect.width
+        };
+        let whole = width(&document);
+        assert_eq!(whole, 400.0);
+        for _ in 0..2 {
+            document.set_style_property(node, "height", "1000px".to_string());
+            let beside = width(&document);
+            assert!(beside < whole);
+            assert_eq!(width(&document), beside);
+            document.set_style_property(node, "height", "10px".to_string());
+            assert_eq!(width(&document), whole);
+        }
     }
 
     // what stands below or beside a change is moved, save where a box in it is placed against
