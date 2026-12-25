@@ -2,6 +2,7 @@ use crate::csp::{Directive, Initiator, Policies};
 use crate::css::{ColorScheme, FontFaceSource, Shared, StyleState, Stylesheet};
 use crate::dom::{AccessibilityNode, Boundary, Document, NodeId, ScriptSource, StylesheetSource};
 use crate::font::FontSet;
+use crate::host::InputEvent;
 use crate::image::{Image, Natural};
 use crate::layout::{
     ImageLayer, LayoutDocument, RangeDrag, Size, ThumbDrag, layout_with_state as build_layout,
@@ -23,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod embedded;
 mod frames;
 mod inspector;
 mod menu;
@@ -498,6 +500,7 @@ pub struct ResourceRequest {
     top_level: bool,
     credentials: bool,
     referral: Referral,
+    framing: Vec<String>,
 }
 
 // the address a request is made from and the referrer policy it asks for, none and empty for
@@ -529,6 +532,7 @@ impl ResourceRequest {
             top_level: false,
             credentials: true,
             referral: Referral::default(),
+            framing: Vec::new(),
         })
     }
 
@@ -542,6 +546,7 @@ impl ResourceRequest {
             top_level: false,
             credentials: true,
             referral: Referral::default(),
+            framing: Vec::new(),
         }
     }
 
@@ -580,6 +585,18 @@ impl ResourceRequest {
             self.referral.1 = "no-referrer";
         }
         self
+    }
+
+    pub fn framed_by(mut self, framing: Vec<String>) -> Self {
+        self.framing = framing;
+        self
+    }
+
+    // the origins of the pages this is made inside of, from the innermost out, when it is for a
+    // frame. a host keeps cookies that are meant for one site alone from a request to a site that
+    // is not the site of all of them, and what it answers apart from what the site itself gets
+    pub fn framing(&self) -> &[String] {
+        &self.framing
     }
 
     pub fn sends_credentials(&self) -> bool {
@@ -635,6 +652,7 @@ pub struct ExternalRequest {
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
     credentials: bool,
+    framing: Vec<String>,
 }
 
 impl ExternalRequest {
@@ -659,6 +677,7 @@ impl ExternalRequest {
             headers: normalize_headers(headers)?,
             body,
             credentials: true,
+            framing: Vec::new(),
         })
     }
 
@@ -666,6 +685,16 @@ impl ExternalRequest {
     pub fn with_credentials(mut self, credentials: bool) -> Self {
         self.credentials = credentials;
         self
+    }
+
+    pub fn framed_by(mut self, framing: Vec<String>) -> Self {
+        self.framing = framing;
+        self
+    }
+
+    // as for a ResourceRequest
+    pub fn framing(&self) -> &[String] {
+        &self.framing
     }
 
     pub fn sends_credentials(&self) -> bool {
@@ -772,6 +801,12 @@ pub trait ResourceProvider {
     fn connect_socket(&self, _url: &str) -> Option<SocketConnector> {
         None
     }
+
+    // the same for a page in a frame, inside of pages with these origins; see
+    // ResourceRequest::framing
+    fn connect_framed_socket(&self, url: &str, _framing: &[String]) -> Option<SocketConnector> {
+        self.connect_socket(url)
+    }
 }
 
 // answers file urls from disk and leaves every other request to the embedder's provider
@@ -855,6 +890,10 @@ impl ResourceProvider for LocalFiles {
 
     fn connect_socket(&self, url: &str) -> Option<SocketConnector> {
         self.inner.as_ref()?.connect_socket(url)
+    }
+
+    fn connect_framed_socket(&self, url: &str, framing: &[String]) -> Option<SocketConnector> {
+        self.inner.as_ref()?.connect_framed_socket(url, framing)
     }
 }
 
@@ -1716,6 +1755,8 @@ struct Page {
     // when the animations inside iframes next change what they show, on the page clock
     frame_wake: Cell<Option<u64>>,
     frame_pictures: RefCell<BTreeMap<NodeId, frames::FramePicture>>,
+    // the pages of other origins in its frames
+    embedded: RefCell<BTreeMap<NodeId, embedded::Embedded>>,
 }
 
 impl Page {
@@ -1853,8 +1894,14 @@ pub struct Browser {
     local_storage: StorageHandle,
     session_storage: StorageHandle,
     storage_directory: Option<PathBuf>,
-    web_local_storages: RefCell<BTreeMap<String, StorageHandle>>,
-    web_session_storages: RefCell<BTreeMap<String, StorageHandle>>,
+    // shared with the pages in frames of other origins
+    web_local_storages: Rc<RefCell<BTreeMap<String, StorageHandle>>>,
+    web_session_storages: Rc<RefCell<BTreeMap<String, StorageHandle>>>,
+    // the frame this browser runs the page of, when it is one
+    embedding: Option<embedded::Embedding>,
+    // the iframe whose page the pointer is over, and the one it was pressed in
+    embedded_hover: Option<NodeId>,
+    embedded_press: Option<embedded::EmbeddedPress>,
     hovered_node: Option<NodeId>,
     // the iframe under the pointer and the node of its document there
     hovered_in_frame: Option<(NodeId, NodeId)>,
@@ -2055,6 +2102,7 @@ impl Browser {
         if !self.web_mode {
             return (self.local_storage.clone(), self.session_storage.clone());
         }
+        let origin = &self.storage_key(origin);
         let local = {
             let mut locals = self.web_local_storages.borrow_mut();
             locals
@@ -2100,6 +2148,10 @@ impl Browser {
             self.host_runtime_info.clone(),
         ));
         runtime.set_web_mode(self.web_mode);
+        if let Some(embedding) = &self.embedding {
+            runtime.set_link(embedding.link.clone());
+        }
+        runtime.show_address();
         runtime
     }
 
@@ -2113,6 +2165,9 @@ impl Browser {
     ) {
         runtime.set_file_picker(self.file_picker.clone());
         runtime.set_clipboard_provider(self.clipboard_provider.clone());
+        if !self.lends_clipboard() {
+            runtime.withhold_clipboard();
+        }
         runtime.set_script_dialogs(self.script_dialogs.clone());
         runtime.set_audio(self.audio_device.clone(), self.waker.clone());
         #[cfg(feature = "media")]
@@ -2167,7 +2222,11 @@ impl Browser {
     fn flush_console_logs(&mut self) {
         const MAX_CONSOLE_ENTRIES: usize = 512;
         if let Some(page) = self.page.as_mut() {
-            for entry in page.runtime.take_console_entries() {
+            let mut entries = page.runtime.take_console_entries();
+            for frame in page.embedded.get_mut().values_mut() {
+                entries.extend(frame.console_logs());
+            }
+            for entry in entries {
                 if self.console_logs.len() >= MAX_CONSOLE_ENTRIES {
                     self.console_logs.pop_front();
                 }
@@ -2237,8 +2296,11 @@ impl Browser {
             local_storage: Rc::new(RefCell::new(crate::script::StorageData::new())),
             session_storage: Rc::new(RefCell::new(crate::script::StorageData::new())),
             storage_directory: None,
-            web_local_storages: RefCell::new(BTreeMap::new()),
-            web_session_storages: RefCell::new(BTreeMap::new()),
+            web_local_storages: Rc::default(),
+            web_session_storages: Rc::default(),
+            embedding: None,
+            embedded_hover: None,
+            embedded_press: None,
             hovered_node: None,
             hovered_in_frame: None,
             frame_press: None,
@@ -2446,6 +2508,7 @@ impl Browser {
             .chain(page.runtime.gamepad_wake(self.frame_interval))
             .chain(task)
             .chain(images)
+            .chain(self.embedded_wake())
             .min()
     }
 
@@ -2543,6 +2606,10 @@ impl Browser {
         if let Some(page) = self.page.as_mut() {
             page.runtime.set_host_muted(muted);
         }
+        self.each_embedded(|host| {
+            host.set_muted(muted);
+            Ok(0)
+        });
     }
 
     // lets pages lock the pointer, for a host that can hold it in place and sends
@@ -2555,9 +2622,10 @@ impl Browser {
     }
 
     pub fn is_playing_audio(&self) -> bool {
-        self.page
-            .as_ref()
-            .is_some_and(|page| page.runtime.is_playing_audio())
+        self.page.as_ref().is_some_and(|page| {
+            page.runtime.is_playing_audio()
+                || (page.embedded.borrow().values()).any(|frame| frame.browser().is_playing_audio())
+        })
     }
 
     pub fn take_console_logs(&mut self) -> Vec<(String, String)> {
@@ -2616,6 +2684,7 @@ impl Browser {
             page.runtime.set_display(size, available);
             self.evaluate_media_queries();
         }
+        self.tell_embedded(&InputEvent::Display { size, available });
     }
 
     pub fn display(&self) -> Option<((f32, f32), [f32; 4])> {
@@ -2637,6 +2706,7 @@ impl Browser {
         if let Some(page) = self.page.as_mut() {
             page.runtime.set_frame_interval(self.frame_interval);
         }
+        self.tell_embedded(&InputEvent::RefreshRate(millihertz));
     }
 
     pub(crate) fn frame_interval(&self) -> u64 {
@@ -2647,6 +2717,7 @@ impl Browser {
     // animation frames and wakes for no motion
     pub fn set_visible(&mut self, visible: bool) -> Result<(), NavigationError> {
         self.visible = visible;
+        self.tell_embedded(&InputEvent::Visible(visible));
         match self.page.as_mut() {
             Some(page) => page
                 .runtime
@@ -2673,6 +2744,7 @@ impl Browser {
             inputs.extras.reduced_motion = preferences.reduced_motion;
             inputs.extras.forced_colors = preferences.forced_colors;
         }
+        self.tell_embedded(&InputEvent::PreferencesChanged(preferences));
         self.evaluate_media_queries();
     }
 
@@ -2874,18 +2946,27 @@ impl Browser {
         if !self.confirm_leaving() {
             return Ok(NavigationStatus::Loaded);
         }
+        if self.embedding.is_some() {
+            request = request.with_top_level(false);
+        }
         if self.web_mode {
             request = request.led_from(commit.state_mut().referrer());
         }
         let sent = crate::netlog::send();
         let mut response = DocumentResponse::default();
-        let loaded = load_document(
-            &self.resources,
-            self.resource_provider.as_deref(),
-            self.web_mode,
-            &request,
-            &mut response,
-        );
+        let loaded = match self.first_page() {
+            Some((page, answer)) => {
+                response = answer;
+                Ok(page)
+            }
+            None => load_document(
+                &self.resources,
+                self.resource_provider.as_deref(),
+                self.web_mode,
+                &request,
+                &mut response,
+            ),
+        };
         let served = response.status;
         crate::netlog::record_navigation(sent, &request, self.next_document_id, || {
             let mut reply = recorded(&requested_url, &loaded)?;
@@ -2926,6 +3007,17 @@ impl Browser {
         if url.origin() != requested_url.origin() {
             commit.state_mut().redirect_referrer(&url);
         }
+        let loaded = LoadedResource { url, resource };
+        match self.keeps_page(&loaded, &response, commit.state_mut().referrer()) {
+            Ok(true) => {}
+            Ok(false) => return Ok(NavigationStatus::Loaded),
+            Err(refused) => {
+                self.install_error_page(&loaded.url, 403, &refused);
+                self.commit_new_document(loaded.url, commit);
+                return Ok(NavigationStatus::ErrorPage { status: 403 });
+            }
+        }
+        let LoadedResource { url, resource } = loaded;
         if !is_html(&resource) {
             self.install_error_page(
                 &url,
@@ -3168,6 +3260,7 @@ impl Browser {
             menu: None,
             frame_wake: Cell::new(None),
             frame_pictures: RefCell::default(),
+            embedded: RefCell::default(),
         });
         let answered = match served {
             200..300 => NavigationStatus::Loaded,
@@ -3187,6 +3280,9 @@ impl Browser {
         }
         self.pressed_at = None;
         self.hovered_thumb = None;
+        self.embedded_hover = None;
+        self.embedded_press = None;
+        self.note_loaded();
         self.commit_new_document(url, commit);
         Ok(self
             .follow_pending_navigations(redirect_depth)?
@@ -3218,6 +3314,10 @@ impl Browser {
         if self.user_stylesheet == css {
             return;
         }
+        self.each_embedded(|host| {
+            host.set_user_css(css.clone());
+            Ok(0)
+        });
         self.user_stylesheet = css;
         self.layout_cache.borrow_mut().take();
         self.painted.borrow_mut().take();
@@ -4498,6 +4598,7 @@ impl Browser {
         if let Some(page) = self.page.as_mut() {
             page.runtime.set_pointer_modifiers(modifiers);
         }
+        self.tell_embedded(&InputEvent::ModifiersChanged(modifiers));
     }
 
     pub fn pointer_modifiers(&self) -> KeyModifiers {
@@ -4810,6 +4911,9 @@ impl Browser {
         };
         if self.process_pending_navigation()?.is_some() {
             return Ok(true);
+        }
+        if key == "Tab" {
+            self.enter_embedded_by_tab(modifiers.shift)?;
         }
         let moved = self.move_caret_by_line()?;
         let scrolled = self.scroll_by_key(key, modifiers)?;
@@ -5223,6 +5327,7 @@ impl Browser {
             .runtime
             .set_window_focused(focused)
             .map_err(|error| NavigationError::Script(error.to_string()))?;
+        self.settle_embedded_focus();
         if self.process_pending_navigation()?.is_some() {
             Ok(true)
         } else {
@@ -5251,6 +5356,14 @@ impl Browser {
             page.runtime.report_refusals();
             executed
         };
+        let executed = executed
+            + self.each_embedded(|host| {
+                let result = match one_frame {
+                    true => host.tick(milliseconds),
+                    false => host.input(InputEvent::AdvanceTime(milliseconds)),
+                }?;
+                Ok(result.tasks_run)
+            });
         self.last_script_ms
             .set(started.elapsed().as_secs_f64() * 1000.0);
         self.process_pending_navigation()?;
@@ -5268,6 +5381,7 @@ impl Browser {
             page.runtime.report_refusals();
             processed
         };
+        let processed = processed + self.each_embedded(|host| host.pump_workers().map(|()| 0));
         self.last_script_ms
             .set(started.elapsed().as_secs_f64() * 1000.0);
         self.process_pending_navigation()?;
@@ -5314,6 +5428,15 @@ impl Browser {
         }
         for policy in document.meta_policies() {
             policies.add(&policy);
+        }
+        if let Some(embedding) = &self.embedding {
+            let sandbox = embedding.link.sandbox();
+            if !sandbox.scripts {
+                policies.add("script-src 'none'");
+            }
+            if !sandbox.forms {
+                policies.add("form-action 'none'");
+            }
         }
         Rc::new(policies)
     }
@@ -5800,7 +5923,7 @@ impl Browser {
                 let mut layers = page.runtime.canvas_layers();
                 layers.extend(page.runtime.video_layers());
                 layers.extend(animated_layers(page, &layout));
-                layers.extend(self.frame_layers(page, &layout, device_pixel_ratio));
+                layers.extend(self.frame_layers(page, &layout, device_pixel_ratio, true));
                 layers
             })
             .unwrap_or_default();
@@ -6022,7 +6145,7 @@ impl Browser {
         let mut canvases = page.runtime.canvas_layers();
         canvases.extend(page.runtime.video_layers());
         canvases.extend(animated_layers(page, &rc));
-        canvases.extend(self.frame_layers(page, &rc, render_scale));
+        canvases.extend(self.frame_layers(page, &rc, render_scale, false));
         let _fonts = crate::font::use_fonts(self.fonts.clone(), render_scale);
         Ok(crate::paint::paint_frame(
             &rc,
@@ -6161,8 +6284,25 @@ impl Browser {
     }
 
     fn process_pending_navigation(&mut self) -> Result<Option<NavigationStatus>, NavigationError> {
+        self.settle_embedded()?;
         self.persist_storage()?;
-        self.follow_pending_navigations(0)
+        let status = self.follow_pending_navigations(0)?;
+        // a page in a frame sent this one elsewhere, or the one around this one did
+        let sent =
+            (self.page.as_ref()).and_then(|page| page.runtime.window_link().take_navigation());
+        match sent {
+            Some((reference, referrer)) => {
+                let mut state = HistoryState::default();
+                state.set_referrer(referrer);
+                let request = NavigationRequest::Navigate {
+                    reference,
+                    replace_history: false,
+                    state,
+                };
+                self.follow_navigation(request, 0).map(Some)
+            }
+            None => Ok(status),
+        }
     }
 
     fn follow_pending_navigations(
@@ -6709,6 +6849,10 @@ impl Browser {
     }
 
     fn leave_page(&mut self) {
+        self.each_embedded(|host| {
+            host.browser_mut().leave_page();
+            Ok(0)
+        });
         if let Some(page) = &mut self.page {
             page.runtime.leave_page();
         }
@@ -6728,7 +6872,11 @@ impl Browser {
             status,
             detail: detail.to_string(),
         });
-        let source = error_page_source(status, &url.to_string(), detail);
+        // a frame that failed stays empty, and the console says why
+        let source = match &self.embedding {
+            Some(_) => String::new(),
+            None => error_page_source(status, &url.to_string(), detail),
+        };
         let document = Rc::new(RefCell::new(
             Document::parse(&source).expect("built-in recovery document should parse"),
         ));
@@ -6745,6 +6893,11 @@ impl Browser {
         let stylesheet = Stylesheet::parse_recovering(&joined_sheets(&sheets)).0;
         let layout_inputs = self.layout_inputs(stylesheet, sheets, &document.borrow());
         let mut runtime = self.alloc_error_runtime(document.clone());
+        if let Some(embedding) = &self.embedding {
+            runtime.set_link(embedding.link.clone());
+            runtime.report(format!("Failed to load frame '{url}': {detail}"));
+        }
+        self.note_loaded();
         self.configure_page_runtime(&mut runtime, false, false, false);
         runtime.set_layout_inputs(layout_inputs.clone());
         self.drop_page();
@@ -6758,6 +6911,7 @@ impl Browser {
             menu: None,
             frame_wake: Cell::new(None),
             frame_pictures: RefCell::default(),
+            embedded: RefCell::default(),
         });
     }
 }
@@ -19822,7 +19976,7 @@ b</code></pre>
         let layers = |browser: &Browser| {
             let layout = browser.layout(size).expect("the page lays out");
             let page = browser.page.as_ref().expect("a page");
-            browser.frame_layers(page, &layout, 1.0)
+            browser.frame_layers(page, &layout, 1.0, false)
         };
         let (first, second) = (layers(&browser), layers(&browser));
         assert!(Arc::ptr_eq(&first[0].image, &second[0].image));
@@ -20222,7 +20376,7 @@ b</code></pre>
     }
 
     #[test]
-    fn frames_of_another_origin_or_a_sandbox_load_nothing() {
+    fn frames_of_another_origin_or_a_sandbox_are_closed_to_the_page() {
         for frame in [
             "<iframe id=f src=https://other.example/in></iframe>",
             "<iframe id=f sandbox=allow-scripts src=/in></iframe>",
@@ -20232,13 +20386,16 @@ b</code></pre>
                     ("/", "", "", frame),
                     ("/in", "", "", "<script>parent.console.log('ran')</script>"),
                 ],
-                "console.log(f.contentDocument === null);
-                 f.contentWindow.location = '/in';",
+                "setTimeout(() => {
+                     console.log(f.contentDocument === null);
+                     f.contentWindow.location = '/in';
+                 }, 30);",
             );
             assert!(logs.contains(&"true".to_string()), "{frame}: {logs:?}");
+            // the script runs on the other origin too, and only here it finds the parent's console
             assert_eq!(
-                logs.contains(&"ran".to_string()),
-                !frame.contains("sandbox"),
+                logs.iter().filter(|log| *log == "ran").count(),
+                usize::from(!frame.contains("sandbox")),
                 "{frame}: {logs:?}"
             );
         }

@@ -2,6 +2,7 @@ use super::object::{Property, Slot};
 use super::ranges::{SelectionSnapshot, new_selection};
 use super::referrer::Referrer;
 use super::reflect::ProxyData;
+use super::remote::{Sandbox, WindowLink};
 use super::*;
 use crate::csp::{Directive, Initiator};
 use crate::navigation::FramePage;
@@ -23,9 +24,10 @@ struct FrameSource {
     request: Option<ResourceRequest>,
     // sandboxed into an origin of its own
     sandboxed: bool,
-    // sandboxed, or another origin's page, which is not loaded
+    // sandboxed, or an address that was refused
     opaque: bool,
     scripts: bool,
+    sandbox: Sandbox,
     referrer: Referrer,
 }
 
@@ -39,7 +41,23 @@ impl FrameSource {
     }
 }
 
+// a page of another origin that came for a frame, which the browser opens as a page of its own
+pub(crate) struct ForeignLoad {
+    pub(crate) owner: NodeId,
+    pub(crate) target: u32,
+    pub(crate) link: Rc<WindowLink>,
+    pub(crate) page: FramePage,
+    pub(crate) referrer: String,
+    pub(crate) viewport: crate::layout::Size,
+    // the features the iframe's allow attribute hands to its page
+    pub(crate) allow: Vec<String>,
+}
+
 pub(super) struct FrameWindow {
+    // how windows of other origins know this one, for as long as the iframe stands
+    pub(super) link: Rc<WindowLink>,
+    // it shows a page of another origin, which runs apart from this one
+    pub(super) foreign: bool,
     pub(super) window: ObjectHandle,
     pub(super) inner: ObjectHandle,
     connection: u32,
@@ -235,9 +253,19 @@ impl ScriptRuntime {
                 .filter(|node| !document.frame_hosts.contains(node))
                 .collect()
         };
+        if detached.is_empty() {
+            return;
+        }
         for owner in detached {
+            if let Some(frame) = self.frame_windows.get(&owner) {
+                let link = frame.link.clone();
+                link.close();
+                self.forget_remote(&link);
+            }
             self.discard_frame(owner);
         }
+        self.name_frames();
+        self.release_page_load();
     }
 
     pub(super) fn frame_by_target(&self, id: u32) -> Option<&FrameWindow> {
@@ -255,6 +283,13 @@ impl ScriptRuntime {
         };
         let sandboxed = !allows("allow-same-origin");
         let scripts = allows("allow-scripts");
+        let sandbox = Sandbox {
+            scripts,
+            forms: allows("allow-forms"),
+            popups: allows("allow-popups"),
+            top: allows("allow-top-navigation"),
+            top_by_user: allows("allow-top-navigation-by-user-activation"),
+        };
         let srcdoc = document.attribute(owner, "srcdoc").map(str::to_owned);
         let src = if srcdoc.is_some() {
             String::new()
@@ -271,7 +306,10 @@ impl ScriptRuntime {
             request = self
                 .resolve_document_url(&src)
                 .and_then(|url| self.location.borrow().resolve(&url.to_string()).ok())
-                .filter(|url| !sandboxed && url.origin() == self.location.borrow().origin())
+                .filter(|url| {
+                    let same = url.origin() == self.location.borrow().origin();
+                    !sandboxed && (same || self.web_mode && url.is_web())
+                })
                 .map(ResourceRequest::get);
             foreign = request.is_none();
         }
@@ -287,6 +325,7 @@ impl ScriptRuntime {
             sandboxed,
             opaque: sandboxed || foreign,
             scripts,
+            sandbox,
             referrer: Referrer::new(referrer, None),
         }
     }
@@ -318,7 +357,7 @@ impl ScriptRuntime {
     }
 
     // what the window of a frame the page may not look into stands before
-    fn closed_frame_target(&self) -> Value {
+    pub(super) fn closed_frame_target(&self) -> Value {
         Value::Object(new_object(JsObject::with_prototype(
             Some(self.intrinsics.dom.prototype("Window")),
             ObjectClass::Ordinary,
@@ -376,11 +415,22 @@ impl ScriptRuntime {
                 None
             }
             FrameLoad::Page(request, referrer) => {
-                let page = if source.sandboxed {
+                let asked = request.url().origin().to_string();
+                let mut page = if source.sandboxed {
                     None
                 } else {
                     self.load_frame_page(&(*request).led_from(&referrer))
                 };
+                if let Some(page) =
+                    page.take_if(|page| page.url.origin() != self.location.borrow().origin())
+                {
+                    let referrer = if page.url.origin() == asked {
+                        referrer
+                    } else {
+                        super::referrer::redirected_referrer(referrer, &page.url)
+                    };
+                    return self.install_foreign(owner, source, page, referrer);
+                }
                 source.opaque = page.is_none();
                 let policy = page
                     .as_ref()
@@ -399,7 +449,13 @@ impl ScriptRuntime {
         let policies = self.content_security_policy();
         let allowed =
             |url: &AppUrl| policies.url(Directive::Frame, &url.to_string(), Initiator::default());
-        if !self.permits(allowed(request.url())) || request.url().origin() != parent.origin() {
+        let web = |url: &AppUrl| self.web_mode && url.is_web();
+        let within = request.url().origin() == parent.origin() || web(request.url());
+        if !within || !self.permits(allowed(request.url())) {
+            return None;
+        }
+        if let Err(refused) = self.link.may_frame(request.url()) {
+            self.report(refused);
             return None;
         }
         let resources = self.resources.clone().unwrap_or_default();
@@ -407,7 +463,7 @@ impl ScriptRuntime {
             &resources,
             self.resource_provider.clone().as_deref(),
             self.web_mode,
-            request,
+            &request.clone().framed_by(self.link.origins()),
         );
         let page = match loaded {
             Ok(page) => page,
@@ -416,34 +472,141 @@ impl ScriptRuntime {
                 return None;
             }
         };
-        if page.url.origin() != parent.origin() || !self.permits(allowed(&page.url)) {
+        let within = page.url.origin() == parent.origin() || self.web_mode && page.url.is_web();
+        if !within || !self.permits(allowed(&page.url)) {
             return None;
         }
-        let mut own = crate::csp::Policies::default();
-        own.set_self_origin(&page.url.to_string());
-        own.add(page.policy.as_deref().unwrap_or_default());
-        let framed = own.url(
-            Directive::FrameAncestors,
-            &parent.to_string(),
-            Initiator::default(),
-        );
-        if !self.permits(framed) {
-            return None;
-        }
-        // frame-ancestors takes the header's place
-        if page
-            .frame_options
-            .as_deref()
-            .is_some_and(|options| options.trim().eq_ignore_ascii_case("deny"))
-            && !own.governs(Directive::FrameAncestors)
-        {
-            self.report(format!(
-                "Refused to display '{}' in a frame because it set 'X-Frame-Options' to 'deny'.",
-                page.url
-            ));
+        if let Err(refused) = self.link.admits(&page) {
+            self.report(refused);
             return None;
         }
         Some(page)
+    }
+
+    // shows a page of another origin in a frame: this page keeps a closed window, and the
+    // browser runs the page itself
+    fn install_foreign(
+        &mut self,
+        owner: NodeId,
+        mut source: FrameSource,
+        page: FramePage,
+        referrer: String,
+    ) -> Result<(), ScriptError> {
+        let viewport = self.frame_viewport(owner);
+        let allow = {
+            let document = self.document.borrow();
+            let mut allow: Vec<String> = (document.attribute(owner, "allow").unwrap_or_default())
+                .split(';')
+                .filter_map(|feature| feature.split_ascii_whitespace().next())
+                .map(str::to_ascii_lowercase)
+                .collect();
+            if document.attribute(owner, "allowfullscreen").is_some() {
+                allow.push("fullscreen".into());
+            }
+            allow
+        };
+        let sandbox = source.sandbox;
+        source.opaque = true;
+        source.srcdoc = None;
+        self.install_frame(owner, source, None, false)?;
+        let frame = (self.frame_windows.get_mut(&owner)).expect("the frame was just installed");
+        frame.foreign = true;
+        frame.link.set_sandbox(sandbox);
+        frame.link.show(&page.url);
+        self.foreign_loads.push_back(ForeignLoad {
+            owner,
+            target: frame.target,
+            link: frame.link.clone(),
+            page,
+            referrer,
+            viewport,
+            allow,
+        });
+        Ok(())
+    }
+
+    // the next page to open that its frame still waits for
+    pub(crate) fn next_foreign_load(&mut self) -> Option<ForeignLoad> {
+        while let Some(load) = self.foreign_loads.pop_front() {
+            if self.foreign_target(load.owner) == Some(load.target) {
+                self.foreign_opening = Some((load.owner, load.target));
+                return Some(load);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn awaits_foreign_load(&self) -> bool {
+        !self.foreign_loads.is_empty()
+    }
+
+    // names the page of another origin an iframe shows, and changes when that is replaced
+    pub(crate) fn foreign_target(&self, owner: NodeId) -> Option<u32> {
+        self.frame_windows
+            .get(&owner)
+            .filter(|frame| frame.foreign && self.document.borrow().frame_hosts.contains(&owner))
+            .map(|frame| frame.target)
+    }
+
+    // the page of another origin in a frame has loaded, at first or after a move of its own
+    pub(crate) fn finish_foreign(&mut self, owner: NodeId, target: u32) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        if self.foreign_opening == Some((owner, target)) {
+            self.foreign_opening = None;
+        }
+        if self.foreign_target(owner) == Some(target) {
+            self.dispatch_event(owner, "load")?;
+        }
+        self.release_page_load();
+        self.drain_microtasks()
+    }
+
+    // whether the page's own load event has to wait for pages in frames
+    pub(super) fn foreign_pending(&self) -> bool {
+        self.foreign_opening
+            .into_iter()
+            .chain(
+                self.foreign_loads
+                    .iter()
+                    .map(|load| (load.owner, load.target)),
+            )
+            .any(|(owner, target)| self.foreign_target(owner) == Some(target))
+    }
+
+    fn release_page_load(&mut self) {
+        if self.load_held && !self.foreign_pending() {
+            self.load_held = false;
+            self.schedule_native_task(Native::PageLoad);
+        }
+    }
+
+    // a frame of another origin came to a page of this one, which the two may share again
+    pub(crate) fn take_back_frame(
+        &mut self,
+        owner: NodeId,
+        target: u32,
+        page: FramePage,
+        referrer: String,
+    ) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        if self.foreign_target(owner) != Some(target) {
+            return Ok(());
+        }
+        let mut source = self.frame_source(owner);
+        source.srcdoc = None;
+        source.opaque = source.sandboxed;
+        source.referrer = Referrer::new(referrer, page.referrer_policy.as_deref());
+        let page = (!source.opaque).then_some(page);
+        self.install_frame(owner, source, page, true)
+    }
+
+    // tells windows of other origins which frames this one has now
+    fn name_frames(&self) {
+        let frames = self.element_lists()[5]
+            .iter()
+            .filter_map(|node| Some(self.frame_windows.get(node)?.link.clone()))
+            .collect();
+        self.link.set_frames(frames);
     }
 
     fn install_frame(
@@ -459,7 +622,7 @@ impl ScriptRuntime {
             .frame_windows
             .get(&owner)
             .filter(|_| retained)
-            .map(|frame| (frame.connection, frame.window.clone()));
+            .map(|frame| (frame.connection, frame.window.clone(), frame.link.clone()));
         self.discard_frame(owner);
         let document = if source.opaque {
             None
@@ -481,8 +644,14 @@ impl ScriptRuntime {
         let ObjectClass::EventTarget(id) = inner.borrow().class else {
             unreachable!()
         };
-        let (connection, window) =
-            previous.unwrap_or_else(|| (id, self.new_frame_proxy(owner, id)));
+        let (connection, window, link) = previous.unwrap_or_else(|| {
+            let name = (self.document.borrow().attribute(owner, "name"))
+                .unwrap_or_default()
+                .to_string();
+            let link = WindowLink::within(&self.link, name);
+            (id, self.new_frame_proxy(owner, id), link)
+        });
+        link.show(&self.location.borrow());
         let target = match &document {
             Some(_) => Value::Object(inner.clone()),
             None => self.closed_frame_target(),
@@ -569,6 +738,8 @@ impl ScriptRuntime {
         self.frame_windows.insert(
             owner,
             FrameWindow {
+                link,
+                foreign: false,
                 window,
                 inner,
                 connection,
@@ -592,6 +763,7 @@ impl ScriptRuntime {
                 reported_selection: None,
             },
         );
+        self.name_frames();
         Ok(())
     }
 
@@ -895,9 +1067,10 @@ impl ScriptRuntime {
         Some(root)
     }
 
-    // whether an iframe shows a document that scripts and input can reach
+    // whether an iframe shows a document that input can reach
     pub(super) fn is_live_frame(&self, node: NodeId) -> bool {
-        (self.frame_windows.get(&node)).is_some_and(|frame| frame.document.is_some())
+        (self.frame_windows.get(&node))
+            .is_some_and(|frame| frame.document.is_some() || frame.foreign)
             && self.document.borrow().frame_hosts.contains(&node)
     }
 
@@ -1073,6 +1246,7 @@ impl ScriptRuntime {
                         .into(),
                 ),
                 "length" => Value::Number(0.0),
+                "parent" => Value::Window,
                 "innerWidth" | "innerHeight" | "scrollX" | "scrollY" | "pageXOffset"
                 | "pageYOffset" => {
                     let (method, title) = match name {
@@ -1607,6 +1781,10 @@ impl ScriptRuntime {
             FrameMethod::Has(owner, id) => (owner, id),
             FrameMethod::Get(owner, id) | FrameMethod::Set(owner, id) => (owner, id),
             FrameMethod::Post(owner, id) => {
+                if self.foreign_target(owner) == Some(id) {
+                    let link = self.frame_windows[&owner].link.clone();
+                    return self.post_to_link(&link, &arguments);
+                }
                 if !self.live_frame_target(owner, id) {
                     return Ok(Value::Undefined);
                 }
@@ -1643,11 +1821,16 @@ impl ScriptRuntime {
             return Ok(Value::Bool(true));
         }
         let frame = &self.frame_windows[&owner];
+        if frame.foreign {
+            let link = frame.link.clone();
+            return self.remote_member(&link, &key, get, has);
+        }
         let inner = Value::Object(frame.inner.clone());
         if get {
             match key.as_str() {
                 "window" | "self" | "frames" => return Ok(Value::Object(frame.window.clone())),
-                "parent" | "top" => return Ok(Value::Window),
+                "parent" => return Ok(Value::Window),
+                "top" => return Ok(self.top_window()),
                 "length" => return Ok(Value::Number(0.0)),
                 "opener" => return Ok(Value::Null),
                 "postMessage" => return self.get_property(&inner, &key),

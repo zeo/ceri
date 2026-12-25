@@ -1,0 +1,1288 @@
+// frames of other origins. each shows a page that a browser of its own runs, with its own heap,
+// document and storage, so nothing of it is in reach of the page around it but what a link
+// carries: messages, focus and where to go. this browser lends it a place, input and time
+
+use super::{
+    AppUrl, Browser, DocumentResponse, ExternalReport, ExternalRequest, FramePage, HistoryCommit,
+    LoadedResource, NavigationError, Resource, ResourceProvider, ResourceRequest, ResourceResponse,
+    SocketConnector,
+};
+use crate::dom::NodeId;
+use crate::host::{EngineHost, InputEvent, InputResult, PointerButton};
+use crate::image::Image;
+use crate::layout::Size;
+use crate::script::remote::WindowLink;
+use crate::script::{ForeignLoad, HistoryState};
+use std::rc::Rc;
+use std::sync::Arc;
+
+// what a browser knows of the page it stands in
+pub(super) struct Embedding {
+    pub(super) link: Rc<WindowLink>,
+    // the origin of the outermost page, which storage and cookies are kept apart by
+    site: String,
+    clipboard: bool,
+    fullscreen: bool,
+    // the first page, which came before the browser did
+    first: Option<(LoadedResource, DocumentResponse)>,
+    // a page of the origin around the frame, which goes back to it
+    returned: Option<(FramePage, String)>,
+    // a page has finished loading since the one around it last looked
+    loaded: bool,
+}
+
+pub(super) struct Embedded {
+    target: u32,
+    host: Box<EngineHost>,
+    image: Option<Arc<Image>>,
+    fullscreen: bool,
+}
+
+// where the pointer went down in a frame, which hears it until the click after the release
+#[derive(Clone, Copy)]
+pub(super) struct EmbeddedPress {
+    owner: NodeId,
+    released: bool,
+}
+
+impl Embedded {
+    pub(super) fn browser(&self) -> &Browser {
+        self.host.browser()
+    }
+
+    // what the page looks like at a size, painted anew only when it changed
+    pub(super) fn picture(&mut self, viewport: Size, scale: f32) -> Option<Arc<Image>> {
+        let shown = if self.host.viewport() != viewport {
+            self.host.input(InputEvent::Resize(viewport)).map(drop)
+        } else {
+            Ok(())
+        };
+        let shown = shown.and_then(|()| {
+            if (self.host.scale() - scale).abs() > 1e-4 {
+                self.host.input(InputEvent::ScaleChanged(scale))?;
+            }
+            self.host.render()
+        });
+        if let Ok(Some(frame)) = shown {
+            self.image = Some(Arc::new(crate::paint::canvas_image(&frame.canvas)));
+        }
+        self.image.clone()
+    }
+
+    pub(super) fn console_logs(&mut self) -> Vec<(String, String)> {
+        self.host.browser_mut().take_console_logs()
+    }
+
+    // the last picture, for a page that is printed
+    pub(super) fn shown(&self) -> Option<Arc<Image>> {
+        self.image.clone()
+    }
+}
+
+// asks for what a page in a frame needs, telling the host which pages it stands in
+struct Framed {
+    inner: Rc<dyn ResourceProvider>,
+    link: Rc<WindowLink>,
+}
+
+impl Framed {
+    // a page further in has already named the ones around it, and this one with them
+    fn framing(&self, named: &[String]) -> Vec<String> {
+        match named {
+            [] => self.link.origins(),
+            _ => named.to_vec(),
+        }
+    }
+}
+
+impl ResourceProvider for Framed {
+    fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+        self.provide_request(&ResourceRequest::get(url.clone()))
+    }
+
+    fn provide_external(
+        &self,
+        request: &ExternalRequest,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        let framing = self.framing(request.framing());
+        let request = request.clone().framed_by(framing);
+        self.inner.provide_external(&request)
+    }
+
+    fn spawn_external(&self, request: &ExternalRequest, report: ExternalReport) -> bool {
+        let framing = self.framing(request.framing());
+        let request = request.clone().framed_by(framing);
+        self.inner.spawn_external(&request, report)
+    }
+
+    fn provide_request(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<Resource>, NavigationError> {
+        let framing = self.framing(request.framing());
+        let request = request.clone().framed_by(framing);
+        self.inner.provide_request(&request)
+    }
+
+    fn provide_response(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        let framing = self.framing(request.framing());
+        let request = request.clone().framed_by(framing);
+        self.inner.provide_response(&request)
+    }
+
+    fn media(&self, url: &AppUrl) -> Option<crate::MediaSource> {
+        self.inner.media(url)
+    }
+
+    fn connect_socket(&self, url: &str) -> Option<SocketConnector> {
+        self.connect_framed_socket(url, &[])
+    }
+
+    fn connect_framed_socket(&self, url: &str, framing: &[String]) -> Option<SocketConnector> {
+        self.inner
+            .connect_framed_socket(url, &self.framing(framing))
+    }
+}
+
+impl Browser {
+    // the origin storage is kept apart by, for a page in a frame of another origin
+    pub(super) fn storage_key(&self, origin: &str) -> String {
+        match &self.embedding {
+            Some(embedding) => format!("{origin}^{}", embedding.site),
+            None => origin.to_string(),
+        }
+    }
+
+    pub(super) fn first_page(&mut self) -> Option<(LoadedResource, DocumentResponse)> {
+        self.embedding.as_mut()?.first.take()
+    }
+
+    pub(super) fn lends_clipboard(&self) -> bool {
+        self.embedding.as_ref().is_none_or(|it| it.clipboard)
+    }
+
+    pub(super) fn note_loaded(&mut self) {
+        if let Some(embedding) = &mut self.embedding {
+            embedding.loaded = true;
+        }
+    }
+
+    // whether a page that came for this frame may show in it; one of the origin around it goes
+    // back to be opened there
+    pub(super) fn keeps_page(
+        &mut self,
+        loaded: &LoadedResource,
+        response: &DocumentResponse,
+        referrer: &str,
+    ) -> Result<bool, String> {
+        let Some(embedding) = &mut self.embedding else {
+            return Ok(true);
+        };
+        let Some(around) = embedding.link.parent() else {
+            return Ok(false);
+        };
+        let page = FramePage {
+            url: loaded.url.clone(),
+            html: String::from_utf8_lossy(&loaded.resource.body).into_owned(),
+            policy: response.policy.clone(),
+            frame_options: response.frame_options.clone(),
+            referrer_policy: response.referrer_policy.clone(),
+        };
+        around.admits(&page)?;
+        if around.origin() != page.url.origin() {
+            return Ok(true);
+        }
+        embedding.returned = Some((page, referrer.to_string()));
+        Ok(false)
+    }
+
+    fn open_embedded(&mut self, load: ForeignLoad) {
+        let ForeignLoad {
+            owner,
+            target,
+            link,
+            page,
+            referrer,
+            viewport,
+            allow,
+        } = load;
+        let allows = |feature: &str| allow.iter().any(|allowed| allowed == feature);
+        let mut child = Browser::new(self.resources.clone());
+        let site = match &self.embedding {
+            Some(embedding) => embedding.site.clone(),
+            None => link.top().origin(),
+        };
+        child.resource_provider = self.resource_provider.clone().map(|inner| {
+            Rc::new(Framed {
+                inner,
+                link: link.clone(),
+            }) as Rc<dyn ResourceProvider>
+        });
+        child.web_mode = true;
+        child.file_picker = self.file_picker.clone();
+        child.clipboard_provider = self.clipboard_provider.clone();
+        child.script_dialogs = self.script_dialogs.clone();
+        child.media_controls = self.media_controls.clone();
+        child.audio_device = self.audio_device.clone();
+        child.media_decoder = self.media_decoder.clone();
+        child.media_encoder = self.media_encoder.clone();
+        #[cfg(feature = "media")]
+        if allows("microphone") {
+            child.microphones = self.microphones.clone();
+        }
+        if allows("gamepad") {
+            child.gamepads = self.gamepads.clone();
+        }
+        if allows("screen-wake-lock") {
+            child.screen_wake = self.screen_wake.clone();
+        }
+        if link.sandbox().popups {
+            child.link_opener = self.link_opener.clone();
+        }
+        child.time_zone = self.time_zone.clone();
+        child.real_time = self.real_time;
+        child.locale = self.locale.clone();
+        child.display = self.display;
+        child.see_through = true;
+        child.muted = self.muted;
+        child.user_stylesheet = self.user_stylesheet.clone();
+        child.storage_directory = self.storage_directory.clone();
+        child.web_local_storages = self.web_local_storages.clone();
+        child.web_session_storages = self.web_session_storages.clone();
+        child.waker = self.waker.clone();
+        child.frame_interval = self.frame_interval;
+        child.visible = self.visible;
+        child.focused = false;
+        child.pointer_modifiers = self.pointer_modifiers;
+        child.preferences = self.preferences;
+        child.fonts = Rc::new(self.fonts.without_web_faces());
+        let url = page.url.clone();
+        let answer = DocumentResponse {
+            policy: page.policy,
+            frame_options: page.frame_options,
+            referrer_policy: page.referrer_policy,
+            ..DocumentResponse::default()
+        };
+        child.embedding = Some(Embedding {
+            link,
+            site,
+            clipboard: allows("clipboard-read"),
+            fullscreen: allows("fullscreen"),
+            first: Some((
+                LoadedResource {
+                    url: page.url,
+                    resource: Resource::new("text/html", page.html),
+                },
+                answer,
+            )),
+            returned: None,
+            loaded: false,
+        });
+        let scale = self.effective_dpr(self.viewport.device_pixel_ratio);
+        let mut host = Box::new(EngineHost::with_scale(child, viewport, scale));
+        let mut state = HistoryState::default();
+        state.set_referrer(referrer);
+        let opened = host.browser_mut().navigate_request(
+            ResourceRequest::get(url.clone()),
+            HistoryCommit::Push { state },
+            0,
+        );
+        if let Err(error) = opened {
+            self.report(format!("Failed to open frame '{url}': {error}"));
+        }
+        host.browser_mut().note_loaded();
+        if let Some(page) = &self.page {
+            page.embedded.borrow_mut().insert(
+                owner,
+                Embedded {
+                    target,
+                    host,
+                    image: None,
+                    fullscreen: false,
+                },
+            );
+        }
+    }
+
+    fn report(&mut self, message: String) {
+        if let Some(page) = &mut self.page {
+            page.runtime.report(message);
+        }
+    }
+
+    // opens, closes and hears from the pages in frames, and answers whether anything changed
+    pub(super) fn settle_embedded(&mut self) -> Result<bool, NavigationError> {
+        let Some(page) = self.page.as_mut() else {
+            return Ok(false);
+        };
+        let load = page.runtime.next_foreign_load();
+        if load.is_none() && page.embedded.get_mut().is_empty() {
+            return Ok(false);
+        }
+        let mut changed = load.is_some();
+        if let Some(load) = load {
+            // a page in the frame before hears that it goes
+            if let Some(mut before) = page.embedded.get_mut().remove(&load.owner) {
+                before.host.browser_mut().leave_page();
+            }
+            self.open_embedded(load);
+        }
+        let Some(page) = self.page.as_mut() else {
+            return Ok(changed);
+        };
+        let mut embedded = std::mem::take(page.embedded.get_mut());
+        let mut outcome = Ok(());
+        embedded.retain(|&owner, frame| {
+            if page.runtime.foreign_target(owner) != Some(frame.target) {
+                frame.host.browser_mut().leave_page();
+                changed = true;
+                return false;
+            }
+            let Some(embedding) = &mut frame.host.browser_mut().embedding else {
+                return false;
+            };
+            let returned = embedding.returned.take();
+            let loaded = std::mem::take(&mut embedding.loaded);
+            let settled = match returned {
+                Some((back, referrer)) => {
+                    page.runtime
+                        .take_back_frame(owner, frame.target, back, referrer)
+                }
+                None if loaded => page.runtime.finish_foreign(owner, frame.target),
+                None => return true,
+            };
+            changed = true;
+            outcome = std::mem::replace(&mut outcome, Ok(())).and(settled);
+            let stays = page.runtime.foreign_target(owner) == Some(frame.target);
+            if !stays {
+                frame.host.browser_mut().leave_page();
+            }
+            stays
+        });
+        page.embedded.replace(embedded);
+        outcome.map_err(super::script_error)?;
+        changed |= self.settle_embedded_fullscreen()?;
+        Ok(changed)
+    }
+
+    // an element of a framed page fills the window through its iframe
+    fn settle_embedded_fullscreen(&mut self) -> Result<bool, NavigationError> {
+        let Some(page) = self.page.as_mut() else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        for (&owner, frame) in page.embedded.get_mut() {
+            let wants = frame.browser().fullscreen();
+            let holds = page.runtime.fullscreen_node() == Some(owner);
+            if wants && !frame.fullscreen {
+                changed = true;
+                let allowed = (frame.browser().embedding.as_ref()).is_some_and(|it| it.fullscreen);
+                if allowed {
+                    page.runtime
+                        .fill_with_frame(owner)
+                        .map_err(super::script_error)?;
+                    frame.fullscreen = true;
+                } else {
+                    frame.host.browser_mut().exit_fullscreen()?;
+                }
+            } else if frame.fullscreen && !(wants && holds) {
+                changed = true;
+                frame.fullscreen = false;
+                if holds {
+                    page.runtime
+                        .leave_fullscreen()
+                        .map_err(super::script_error)?;
+                }
+                if wants {
+                    frame.host.browser_mut().exit_fullscreen()?;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    // does something to every page in a frame, and counts those that look different after it
+    pub(super) fn each_embedded(
+        &mut self,
+        mut act: impl FnMut(&mut EngineHost) -> Result<usize, NavigationError>,
+    ) -> usize {
+        let Some(page) = self.page.as_mut() else {
+            return 0;
+        };
+        let mut done = 0;
+        let mut failures = Vec::new();
+        for frame in page.embedded.get_mut().values_mut() {
+            let before = frame.host.is_dirty();
+            match act(&mut frame.host) {
+                Ok(ran) => done += ran,
+                Err(error) => failures.push(format!("a page in a frame failed: {error}")),
+            }
+            done += usize::from(!before && frame.host.is_dirty());
+        }
+        for failure in failures {
+            page.runtime.report(failure);
+        }
+        done
+    }
+
+    pub(super) fn tell_embedded(&mut self, event: &InputEvent) {
+        self.each_embedded(|host| host.input(event.clone()).map(|_| 0));
+    }
+
+    pub(super) fn embedded_wake(&self) -> Option<u64> {
+        let page = self.page.as_ref()?;
+        let embedded = page.embedded.borrow();
+        (embedded.values())
+            .filter_map(|frame| frame.host.next_wake())
+            .min()
+    }
+
+    // the iframe whose page has the focus, when that runs apart
+    fn focused_embedded(&self) -> Option<NodeId> {
+        let page = self.page.as_ref()?;
+        let owner = page.runtime.focused_frame()?;
+        page.embedded.borrow().contains_key(&owner).then_some(owner)
+    }
+
+    // has the page in a frame focused where its iframe is and the window is
+    pub(crate) fn settle_embedded_focus(&mut self) {
+        let focused = self.focused_embedded().filter(|_| self.focused);
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        for (&owner, frame) in page.embedded.get_mut() {
+            let wanted = focused == Some(owner);
+            if frame.browser().focused != wanted {
+                let event = if wanted {
+                    InputEvent::Focus
+                } else {
+                    InputEvent::Blur
+                };
+                if let Err(error) = frame.host.input(event) {
+                    page.runtime
+                        .report(format!("a page in a frame failed: {error}"));
+                }
+            }
+        }
+    }
+
+    fn embedded_at(
+        &self,
+        viewport: Size,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<NodeId>, NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
+        let Some(owner) = self.input_hit(viewport, x, y)? else {
+            return Ok(None);
+        };
+        let Some(page) = &self.page else {
+            return Ok(None);
+        };
+        if page.runtime.pointer_captor().is_some() || !page.embedded.borrow().contains_key(&owner) {
+            return Ok(None);
+        }
+        let inside = (self.layout(viewport)?.frame_point(owner, x, y)).is_some_and(|at| at.2);
+        Ok(inside.then_some(owner))
+    }
+
+    // gives an input to the page in a frame
+    fn pass_on(
+        &mut self,
+        viewport: Size,
+        owner: NodeId,
+        event: InputEvent,
+    ) -> Result<InputResult, NavigationError> {
+        let Some(page) = self.page.as_mut() else {
+            return Ok(InputResult::default());
+        };
+        let Some(frame) = page.embedded.get_mut().get_mut(&owner) else {
+            return Ok(InputResult::default());
+        };
+        let mut result = match frame.host.input(event) {
+            Ok(result) => result,
+            Err(error) => {
+                page.runtime
+                    .report(format!("a page in a frame failed: {error}"));
+                InputResult::default()
+            }
+        };
+        if let Some([x, y, width, height]) = result.ime_cursor_area {
+            let place = (self.layout(viewport)?).frame_place(owner, x as f32, y as f32);
+            result.ime_cursor_area = place.map(|(x, y)| {
+                let shown = |along: f32| (along * self.zoom).round() as i32;
+                [shown(x), shown(y), width, height]
+            });
+        }
+        // the page in the frame moves no window
+        result.region = None;
+        self.process_pending_navigation()?;
+        Ok(result)
+    }
+
+    fn pass_pointer(
+        &mut self,
+        viewport: Size,
+        owner: NodeId,
+        event: &InputEvent,
+    ) -> Result<InputResult, NavigationError> {
+        let mut event = event.clone();
+        let (InputEvent::PointerMove { x, y }
+        | InputEvent::PointerDown { x, y, .. }
+        | InputEvent::PointerUp { x, y, .. }
+        | InputEvent::Click { x, y }
+        | InputEvent::Scroll { x, y, .. }
+        | InputEvent::SmoothScroll { x, y, .. }) = &mut event
+        else {
+            return Ok(InputResult::default());
+        };
+        let point = self.unzoom_point(*x, *y);
+        let Some((left, top, _)) = (self.layout(viewport)?).frame_point(owner, point.0, point.1)
+        else {
+            return Ok(InputResult::default());
+        };
+        (*x, *y) = (left, top);
+        self.pass_on(viewport, owner, event)
+    }
+
+    // an input that is for a page in a frame, which this page then hears nothing of; none for
+    // one of its own. a page that holds the pointer keeps it over the frame too
+    pub(crate) fn embedded_input(
+        &mut self,
+        viewport: Size,
+        event: &InputEvent,
+        held: bool,
+        scrolling: bool,
+    ) -> Result<Option<InputResult>, NavigationError> {
+        if (self.page.as_ref()).is_none_or(|page| page.embedded.borrow().is_empty()) {
+            self.embedded_hover = None;
+            self.embedded_press = None;
+            return Ok(None);
+        }
+        let pressed = self.embedded_press;
+        match event {
+            InputEvent::PointerMove { x, y } => {
+                let owner = match pressed.filter(|press| !press.released) {
+                    Some(press) => Some(press.owner),
+                    None if held => None,
+                    None => self.embedded_at(viewport, *x, *y)?,
+                };
+                let before = std::mem::replace(&mut self.embedded_hover, owner);
+                if let Some(left) = before.filter(|_| before != owner) {
+                    let away = InputEvent::PointerMove { x: -1.0, y: -1.0 };
+                    self.pass_on(viewport, left, away)?;
+                }
+                let Some(owner) = owner else {
+                    return Ok(None);
+                };
+                // the iframe itself is hovered from here on
+                let entered =
+                    before != Some(owner) && self.dispatch_at(viewport, *x, *y, "pointermove")?;
+                let mut result = self.pass_pointer(viewport, owner, event)?;
+                if let Some(cursor) = result.cursor {
+                    self.cursor = cursor;
+                }
+                result.handled |= entered;
+                Ok(Some(result))
+            }
+            InputEvent::PointerDown { x, y, .. } => {
+                let owner = match pressed.filter(|press| !press.released) {
+                    Some(press) => Some(press.owner),
+                    None if held => None,
+                    None => self.embedded_at(viewport, *x, *y)?,
+                };
+                self.embedded_press = owner.map(|owner| EmbeddedPress {
+                    owner,
+                    released: false,
+                });
+                let Some(owner) = owner else {
+                    return Ok(None);
+                };
+                if let Some(page) = self.page.as_mut() {
+                    page.runtime.note_activation();
+                    page.runtime
+                        .focus_frame(owner)
+                        .map_err(super::script_error)?;
+                }
+                self.settle_embedded_focus();
+                self.pass_pointer(viewport, owner, event).map(Some)
+            }
+            InputEvent::PointerUp { button, .. } => {
+                let Some(press) = pressed.filter(|press| !press.released) else {
+                    return Ok(None);
+                };
+                let result = self.pass_pointer(viewport, press.owner, event)?;
+                // only the primary button is followed by a click
+                self.embedded_press =
+                    (*button == PointerButton::Primary).then_some(EmbeddedPress {
+                        released: true,
+                        ..press
+                    });
+                Ok(Some(result))
+            }
+            InputEvent::Click { x, y } => {
+                self.embedded_press = None;
+                let owner = match pressed {
+                    Some(press) => Some(press.owner),
+                    None if held => None,
+                    None => self.embedded_at(viewport, *x, *y)?,
+                };
+                match owner {
+                    Some(owner) => self.pass_pointer(viewport, owner, event).map(Some),
+                    None => Ok(None),
+                }
+            }
+            InputEvent::Scroll { x, y, .. } | InputEvent::SmoothScroll { x, y, .. } => {
+                if scrolling {
+                    return Ok(None);
+                }
+                let Some(owner) = self.embedded_at(viewport, *x, *y)? else {
+                    return Ok(None);
+                };
+                let result = self.pass_pointer(viewport, owner, event)?;
+                // what the frame has no use for scrolls the page
+                Ok(result.handled.then_some(result))
+            }
+            InputEvent::KeyDown { .. }
+            | InputEvent::KeyDownWithModifiers { .. }
+            | InputEvent::Key { .. }
+            | InputEvent::TextInput { .. }
+            | InputEvent::CompositionUpdate { .. }
+            | InputEvent::CompositionCommit { .. }
+            | InputEvent::CompositionCancel => {
+                let Some(owner) = self.focused_embedded() else {
+                    return Ok(None);
+                };
+                if let Some(page) = self.page.as_mut()
+                    && matches!(
+                        event,
+                        InputEvent::KeyDown { .. }
+                            | InputEvent::KeyDownWithModifiers { .. }
+                            | InputEvent::Key { pressed: true, .. }
+                    )
+                {
+                    page.runtime.note_activation();
+                }
+                let mut result = self.pass_on(viewport, owner, event.clone())?;
+                result.handled |= self.leave_embedded_by_tab(owner)?;
+                Ok(Some(result))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // goes on past a frame whose page tab ran out of
+    fn leave_embedded_by_tab(&mut self, owner: NodeId) -> Result<bool, NavigationError> {
+        let Some(page) = self.page.as_mut() else {
+            return Ok(false);
+        };
+        let left = (page.embedded.get_mut().get(&owner))
+            .and_then(|frame| frame.browser().embedding.as_ref()?.link.take_tabbed_out());
+        let Some(backwards) = left else {
+            return Ok(false);
+        };
+        page.runtime
+            .step_focus(backwards)
+            .map_err(super::script_error)?;
+        self.enter_embedded_by_tab(backwards)?;
+        self.settle_embedded_focus();
+        Ok(true)
+    }
+
+    // tab reached a frame, whose page takes it to its first stop
+    pub(super) fn enter_embedded_by_tab(
+        &mut self,
+        backwards: bool,
+    ) -> Result<bool, NavigationError> {
+        // frames that have nothing to stop at pass it on
+        for _ in 0..16 {
+            let Some(owner) = self.focused_embedded() else {
+                return Ok(false);
+            };
+            self.settle_embedded_focus();
+            let Some(page) = self.page.as_mut() else {
+                return Ok(false);
+            };
+            let Some(frame) = page.embedded.get_mut().get_mut(&owner) else {
+                return Ok(false);
+            };
+            let inner = frame.host.browser_mut();
+            if let Some(inner) = &mut inner.page {
+                inner
+                    .runtime
+                    .step_focus(backwards)
+                    .map_err(super::script_error)?;
+            }
+            inner.enter_embedded_by_tab(backwards)?;
+            let left = (inner.embedding.as_ref()).and_then(|it| it.link.take_tabbed_out());
+            if left.is_none() {
+                return Ok(true);
+            }
+            page.runtime
+                .step_focus(backwards)
+                .map_err(super::script_error)?;
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::navigation::ResourceBundle;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    const VIEW: Size = Size {
+        width: 200.0,
+        height: 200.0,
+    };
+
+    type Answer = (u16, &'static [(&'static str, &'static str)], &'static str);
+
+    struct Web {
+        pages: BTreeMap<&'static str, Answer>,
+        asked: RefCell<Vec<(String, bool, String)>>,
+    }
+
+    impl ResourceProvider for Web {
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            let url = request.url().with_query_fragment(request.url().query(), "");
+            self.asked.borrow_mut().push((
+                url.to_string(),
+                request.is_top_level(),
+                request.framing().join(" "),
+            ));
+            let Some((status, headers, body)) = self.pages.get(url.to_string().as_str()) else {
+                return Ok(None);
+            };
+            let headers = (headers.iter())
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            ResourceResponse::new(*status, "text/html", headers, body.as_bytes()).map(Some)
+        }
+    }
+
+    fn open(pages: &[(&'static str, Answer)]) -> (EngineHost, Rc<Web>) {
+        let web = Rc::new(Web {
+            pages: pages.iter().copied().collect(),
+            asked: RefCell::default(),
+        });
+        let browser = Browser::with_resource_provider(ResourceBundle::default(), web.clone())
+            .with_web_mode(true);
+        let mut host = EngineHost::new(browser, VIEW);
+        host.navigate("https://page.test/").expect("page");
+        settle(&mut host);
+        (host, web)
+    }
+
+    fn settle(host: &mut EngineHost) {
+        for _ in 0..12 {
+            host.input(InputEvent::AdvanceTime(10)).expect("time");
+        }
+    }
+
+    fn html(body: &'static str) -> Answer {
+        (200, &[], body)
+    }
+
+    fn logs(host: &mut EngineHost) -> Vec<String> {
+        (host.browser_mut().take_console_logs().into_iter())
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    fn read(host: &mut EngineHost, source: &str) -> String {
+        host.evaluate(source).expect("script")
+    }
+
+    // reports what it is told by the frame in its title
+    const LISTENER: &str =
+        "<script>const heard = []; onmessage = e => heard.push(e.data);</script>";
+
+    #[test]
+    fn a_page_of_another_origin_loads_and_talks_by_messages() {
+        let (mut host, web) = open(&[
+            (
+                "https://page.test/",
+                html(
+                    r#"<script>
+                    const heard = [];
+                    onmessage = e => {
+                        const f = document.querySelector("iframe");
+                        heard.push([e.data.say, e.origin, e.source === f.contentWindow].join());
+                        if (e.data.say === "hello") {
+                            e.source.postMessage("no", "https://wrong.test");
+                            e.source.postMessage("own");
+                            const channel = new MessageChannel();
+                            channel.port1.onmessage = e => heard.push("port " + e.data);
+                            e.source.postMessage("yes", "https://other.test", [channel.port2]);
+                        }
+                    };
+                    </script>
+                    <iframe name="inner" onload="heard.push('load')" src="https://other.test/frame?a=1"></iframe>
+                    <script>onload = () => heard.push("page load")</script>"#,
+                ),
+            ),
+            (
+                "https://other.test/frame?a=1",
+                html(
+                    r#"<script>
+                    onmessage = e => {
+                        parent.postMessage({ say: "got " + e.data + " " + e.origin + " " + (e.source === parent) }, "*");
+                        e.ports[0]?.postMessage("through");
+                    };
+                    parent.postMessage({ say: "hello" }, "https://page.test");
+                    parent.postMessage({ say: "lost" }, "https://wrong.test");
+                    </script>"#,
+                ),
+            ),
+        ]);
+        settle(&mut host);
+        let heard = read(&mut host, "heard.join('|')");
+        assert!(heard.contains("hello,https://other.test,true"), "{heard}");
+        assert!(
+            heard.contains("got yes https://page.test true,https://other.test,true"),
+            "{heard}"
+        );
+        assert!(heard.contains("port through"), "{heard}");
+        assert!(!heard.contains("lost") && !heard.contains("got no") && !heard.contains("got own"));
+        let (inner, page) = (heard.find("load"), heard.find("page load"));
+        assert!(inner < page, "the frame loads before the page: {heard}");
+        assert_eq!(heard.matches("load").count(), 2, "{heard}");
+        let asked = web.asked.borrow();
+        assert_eq!(
+            asked.as_slice(),
+            [
+                ("https://page.test/".into(), true, String::new()),
+                (
+                    "https://other.test/frame?a=1".into(),
+                    false,
+                    "https://page.test".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn neither_page_reaches_into_the_other() {
+        let probe = r#"
+            const probe = (name, read) => {
+                try { out.push(name + "=" + read()); } catch (e) { out.push(name + "!" + e.name); }
+            };
+            const look = w => {
+                probe("document", () => w.document);
+                probe("secret", () => w.secret);
+                probe("storage", () => w.localStorage);
+                probe("eval", () => w.eval);
+                probe("href", () => w.location.href);
+                probe("set", () => { w.secret = 2; });
+                probe("has", () => "secret" in w);
+                probe("closed", () => w.closed);
+                probe("length", () => w.length);
+                probe("self", () => w.self === w && w.window === w);
+                probe("proto", () => Object.getPrototypeOf(w) === Window.prototype);
+                probe("keys", () => Object.keys(w).length);
+            };
+        "#;
+        let outer = format!(
+            r#"<iframe src="https://other.test/"></iframe>
+            <script>var out = [], secret = 1; {probe} localStorage.setItem("mine", "1");</script>"#
+        );
+        let inner = format!(
+            r#"<script>var out = [], secret = 1; {probe} look(parent);
+            out.push(parent === top, parent === self, frameElement, window.origin, localStorage.getItem("mine"), length);
+            localStorage.setItem("mine", "inner");
+            parent.postMessage(out.join(" "), "*");</script>"#
+        );
+        let (outer, inner): (&'static str, &'static str) = (outer.leak(), inner.leak());
+        let (mut host, _) = open(&[
+            ("https://page.test/", html(outer)),
+            ("https://other.test/", html(inner)),
+        ]);
+        read(&mut host, "onmessage = e => out.push('inner ' + e.data)");
+        let expected = "document!SecurityError secret!SecurityError storage!SecurityError eval!SecurityError href!SecurityError set!SecurityError has!SecurityError closed=false length=";
+        let outside = read(
+            &mut host,
+            "look(document.querySelector('iframe').contentWindow); probe('doc', () => document.querySelector('iframe').contentDocument); out.join(' ')",
+        );
+        assert!(outside.starts_with(&format!("{expected}0")), "{outside}");
+        assert!(outside.ends_with("doc=null"), "{outside}");
+        assert!(outside.contains("self=true proto=true keys=0"), "{outside}");
+        // the frame is asked again, now that the page listens
+        read(
+            &mut host,
+            "out.length = 0; document.querySelector('iframe').src = 'https://other.test/'; 0",
+        );
+        settle(&mut host);
+        let inside = read(&mut host, "out.join('|')");
+        assert!(
+            inside.starts_with(&format!("inner {expected}1")),
+            "{inside}"
+        );
+        assert!(
+            inside.contains("true false  https://other.test inner 0")
+                || inside.contains("true false null https://other.test inner 0"),
+            "{inside}"
+        );
+        assert_eq!(read(&mut host, "localStorage.getItem('mine')"), "1");
+    }
+
+    fn pixel(host: &mut EngineHost, x: u32, y: u32) -> [u8; 3] {
+        let frame = host.render().expect("frame").expect("a frame to show");
+        let at = ((y * frame.canvas.width() + x) * 4) as usize;
+        frame.canvas.rgba_pixels()[at..at + 3].try_into().unwrap()
+    }
+
+    const PLACED: &str = r#"<style>body { margin: 0; background: #fff }
+        iframe { border: 0; position: absolute; left: 50px; top: 40px; width: 100px; height: 80px }</style>
+        <input id="before" style="position:absolute;top:0;left:0;width:40px">
+        <iframe src="https://other.test/"></iframe>
+        <input id="after" style="position:absolute;top:150px;left:0;width:40px">"#;
+
+    #[test]
+    fn a_page_in_a_frame_is_drawn_and_drawn_again_as_it_changes() {
+        let (mut host, _) = open(&[
+            ("https://page.test/", html(PLACED)),
+            (
+                "https://other.test/",
+                html(
+                    r#"<style>body { margin: 0; background: rgb(0, 128, 0) }</style>
+                    <script>setTimeout(() => { document.body.style.background = "rgb(0, 0, 200)" }, 500);
+                    onresize = () => { document.body.style.background = "rgb(200, 0, " + innerWidth + ")" };</script>"#,
+                ),
+            ),
+        ]);
+        assert_eq!(pixel(&mut host, 60, 50), [0, 128, 0]);
+        assert_eq!(pixel_kept(&mut host, 20, 100), [255, 255, 255]);
+        host.input(InputEvent::AdvanceTime(600)).expect("time");
+        assert_eq!(pixel(&mut host, 60, 50), [0, 0, 200]);
+        read(
+            &mut host,
+            "document.querySelector('iframe').style.width = '60px'; 0",
+        );
+        host.render().expect("frame");
+        settle(&mut host);
+        assert_eq!(pixel(&mut host, 60, 50), [200, 0, 60]);
+        // a page at rest asks for no frame
+        settle(&mut host);
+        assert!(host.render().expect("frame").is_none());
+    }
+
+    fn pixel_kept(host: &mut EngineHost, x: u32, y: u32) -> [u8; 3] {
+        let canvas = host.browser().paint(VIEW).expect("frame");
+        let at = ((y * canvas.width() + x) * 4) as usize;
+        canvas.rgba_pixels()[at..at + 3].try_into().unwrap()
+    }
+
+    fn press(host: &mut EngineHost, x: f32, y: f32) {
+        let button = PointerButton::Primary;
+        host.input(InputEvent::PointerMove { x, y }).expect("move");
+        host.input(InputEvent::PointerDown { x, y, button })
+            .expect("down");
+        host.input(InputEvent::PointerUp { x, y, button })
+            .expect("up");
+        host.input(InputEvent::Click { x, y }).expect("click");
+    }
+
+    fn key(host: &mut EngineHost, key: &str) {
+        host.input(InputEvent::KeyDown { key: key.into() })
+            .expect("key");
+    }
+
+    #[test]
+    fn a_page_in_a_frame_takes_the_pointer_the_keys_and_the_wheel() {
+        let (mut host, _) = open(&[
+            (
+                "https://page.test/",
+                html(
+                    Box::leak(
+                        format!(
+                            "{LISTENER}{PLACED}<div style='height:900px'></div><script>onmousedown = e => heard.push('outer ' + e.target.tagName)</script>"
+                        )
+                        .into_boxed_str(),
+                    ),
+                ),
+            ),
+            (
+                "https://other.test/",
+                html(
+                    r#"<style>body { margin: 0; height: 300px } input { position: absolute; left: 5px; top: 5px; width: 60px; height: 20px }</style>
+                    <input id="field"><button style="position:absolute;top:40px;left:0;width:50px;height:30px">b</button>
+                    <script>
+                    const tell = text => parent.postMessage(text, "*");
+                    document.querySelector("button").onclick = e => tell("click " + e.clientX + "," + e.clientY + " " + navigator.userActivation.isActive);
+                    field.onfocus = () => tell("focus " + document.hasFocus());
+                    field.onblur = () => tell("blur");
+                    field.oninput = () => tell("value " + field.value);
+                    onscroll = () => tell("scroll " + scrollY);
+                    </script>"#,
+                ),
+            ),
+        ]);
+        let heard = |host: &mut EngineHost| {
+            settle(host);
+            read(host, "heard.splice(0).join('|')")
+        };
+        press(&mut host, 60.0, 90.0);
+        assert_eq!(heard(&mut host), "click 10,50 true");
+        assert_eq!(read(&mut host, "document.activeElement.tagName"), "IFRAME");
+        press(&mut host, 70.0, 55.0);
+        host.input(InputEvent::TextInput { text: "hi".into() })
+            .expect("text");
+        assert_eq!(heard(&mut host), "focus true|value hi");
+        assert_eq!(read(&mut host, "after.value + before.value"), "");
+        let wheel = |delta_y| InputEvent::Scroll {
+            x: 70.0,
+            y: 110.0,
+            delta_x: 0.0,
+            delta_y,
+        };
+        host.input(wheel(30.0)).expect("wheel");
+        assert_eq!(heard(&mut host), "scroll 30");
+        assert_eq!(read(&mut host, "scrollY"), "0");
+        host.input(wheel(1000.0)).expect("wheel");
+        heard(&mut host);
+        host.input(wheel(25.0)).expect("wheel");
+        settle(&mut host);
+        assert_eq!(read(&mut host, "scrollY"), "25");
+        read(&mut host, "scrollTo(0, 0); heard.length = 0; 0");
+        settle(&mut host);
+        press(&mut host, 10.0, 155.0);
+        assert_eq!(heard(&mut host), "outer INPUT|blur");
+        host.input(InputEvent::TextInput { text: "x".into() })
+            .expect("text");
+        assert_eq!(read(&mut host, "after.value"), "x");
+    }
+
+    #[test]
+    fn tab_goes_through_a_page_in_a_frame_and_out_again() {
+        let (mut host, _) = open(&[
+            (
+                "https://page.test/",
+                html(Box::leak(format!("{LISTENER}{PLACED}").into_boxed_str())),
+            ),
+            (
+                "https://other.test/",
+                html(
+                    r#"<input id="one"><input id="two"><script>
+                    onfocusin = e => parent.postMessage(e.target.id, "*");</script>"#,
+                ),
+            ),
+        ]);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            key(&mut host, "Tab");
+            settle(&mut host);
+            let outer = read(&mut host, "document.activeElement.id");
+            let inner = read(&mut host, "heard.splice(0).join()");
+            seen.push(format!("{outer}/{inner}"));
+        }
+        assert_eq!(seen, ["before/", "/one", "/two", "after/"]);
+    }
+
+    #[test]
+    fn a_page_that_refuses_to_be_framed_is_not_shown() {
+        let refuse = |header: &'static [(&'static str, &'static str)]| -> usize {
+            let (mut host, _) = open(&[
+                (
+                    "https://page.test/",
+                    html(
+                        "<script>let n = 0; onmessage = () => n++;</script><iframe src='https://other.test/'></iframe>",
+                    ),
+                ),
+                (
+                    "https://other.test/",
+                    (200, header, "<script>parent.postMessage(1, '*')</script>"),
+                ),
+            ]);
+            read(&mut host, "n").parse().expect("a count")
+        };
+        assert_eq!(refuse(&[]), 1);
+        assert_eq!(refuse(&[("x-frame-options", "DENY")]), 0);
+        assert_eq!(refuse(&[("x-frame-options", "SAMEORIGIN")]), 0);
+        assert_eq!(
+            refuse(&[("content-security-policy", "frame-ancestors 'self'")]),
+            0
+        );
+        assert_eq!(
+            refuse(&[
+                (
+                    "content-security-policy",
+                    "frame-ancestors https://page.test"
+                ),
+                ("x-frame-options", "DENY"),
+            ]),
+            1
+        );
+        let (mut host, web) = open(&[
+            (
+                "https://page.test/",
+                html(
+                    "<iframe src='http://plain.test/'></iframe><iframe src='https://other.test/'></iframe>",
+                ),
+            ),
+            (
+                "https://other.test/",
+                html("<iframe src='https://page.test/'></iframe>"),
+            ),
+        ]);
+        assert_eq!(web.asked.borrow().len(), 2, "{:?}", web.asked.borrow());
+        let logs = logs(&mut host).join("\n");
+        assert!(logs.contains("Mixed Content"), "{logs}");
+        assert!(logs.contains("already open"), "{logs}");
+    }
+
+    #[test]
+    fn a_sandbox_holds_a_page_of_another_origin_to_what_it_allows() {
+        let run = |sandbox: &str| -> String {
+            let page = format!(
+                "{LISTENER}<iframe sandbox='allow-same-origin {sandbox}' src='https://other.test/'></iframe>"
+            );
+            let (mut host, _) = open(&[
+                ("https://page.test/", html(page.leak())),
+                (
+                    "https://other.test/",
+                    html(
+                        "<script>parent.postMessage('ran', '*'); try { top.location = 'https://away.test/' } catch (e) { parent.postMessage(e.name, '*') }</script>",
+                    ),
+                ),
+                ("https://away.test/", html("away")),
+            ]);
+            read(&mut host, "location.host + ' ' + heard.join()")
+        };
+        assert_eq!(run(""), "page.test ");
+        assert_eq!(run("allow-scripts"), "page.test ran,SecurityError");
+        // without a press from the user no frame takes the page away
+        assert_eq!(
+            run("allow-scripts allow-top-navigation"),
+            "page.test ran,SecurityError"
+        );
+    }
+
+    #[test]
+    fn a_press_lets_a_frame_send_the_whole_page_on() {
+        let (mut host, _) = open(&[
+            ("https://page.test/", html(PLACED)),
+            (
+                "https://other.test/",
+                html(
+                    "<style>body{margin:0}</style><a target=_top href='/next' style='display:block;height:60px'>go</a>",
+                ),
+            ),
+            ("https://other.test/next", html("<p>next</p>")),
+        ]);
+        press(&mut host, 60.0, 50.0);
+        settle(&mut host);
+        assert_eq!(
+            host.browser().current_url_string().as_deref(),
+            Some("https://other.test/next")
+        );
+    }
+
+    #[test]
+    fn a_frame_that_comes_back_to_the_page_s_origin_is_open_to_it_again() {
+        // as a silent sign-in goes: out to another site, which sends the frame home
+        let (mut host, web) = open(&[
+            (
+                "https://page.test/",
+                html(
+                    "<script>let loads = 0</script><iframe onload='loads++' src='https://other.test/sign'></iframe>",
+                ),
+            ),
+            (
+                "https://other.test/sign",
+                html(
+                    "<script>onload = () => setTimeout(() => location.href = 'https://page.test/done#token', 30)</script>",
+                ),
+            ),
+            ("https://page.test/done", html("<p id=p>done</p>")),
+        ]);
+        settle(&mut host);
+        assert_eq!(
+            read(
+                &mut host,
+                "const w = document.querySelector('iframe').contentWindow; [w.location.hash, w.document.getElementById('p').textContent, loads].join()"
+            ),
+            "#token,done,2"
+        );
+        assert_eq!(
+            web.asked.borrow().last().unwrap().2,
+            "https://other.test https://page.test"
+        );
+        let (mut host, _) = open(&[
+            (
+                "https://page.test/",
+                html(Box::leak(
+                    format!("{LISTENER}<iframe src='/go'></iframe>").into_boxed_str(),
+                )),
+            ),
+            (
+                "https://page.test/go",
+                (302, &[("location", "https://other.test/")], ""),
+            ),
+            (
+                "https://other.test/",
+                html(
+                    "<script>parent.postMessage(location.href + ' ' + document.referrer, '*')</script>",
+                ),
+            ),
+        ]);
+        assert_eq!(
+            read(&mut host, "heard.join()"),
+            "https://other.test/ https://page.test/"
+        );
+    }
+
+    #[test]
+    fn frames_nest_and_know_the_windows_around_them() {
+        let (mut host, web) = open(&[
+            (
+                "https://page.test/",
+                html(
+                    Box::leak(
+                        format!("{LISTENER}<iframe name=a src='https://a.test/'></iframe><iframe name=b src='https://b.test/'></iframe>")
+                            .into_boxed_str(),
+                    ),
+                ),
+            ),
+            (
+                "https://a.test/",
+                html("<iframe name=deep src='https://deep.test/'></iframe><script>onmessage = e => e.source.postMessage('a heard ' + e.data, '*')</script>"),
+            ),
+            (
+                "https://b.test/",
+                html("<script>onmessage = e => top.postMessage(name + ' heard ' + e.data + ' ' + (e.source === parent.frames.a), '*'); setTimeout(() => parent.frames.a.postMessage('sibling', 'https://a.test'), 60)</script>"),
+            ),
+            (
+                "https://deep.test/",
+                html("<script>top.postMessage('deep ' + name + (top !== parent) + (parent.parent === top) + top.length, '*')</script>"),
+            ),
+        ]);
+        settle(&mut host);
+        let heard = read(&mut host, "heard.join('|')");
+        assert!(heard.contains("deep deeptruetrue2"), "{heard}");
+        assert!(heard.contains("b heard a heard sibling true"), "{heard}");
+        let sites: Vec<_> = (web.asked.borrow().iter())
+            .filter(|(url, ..)| url.contains("deep"))
+            .map(|(.., site)| site.clone())
+            .collect();
+        assert_eq!(sites, ["https://a.test https://page.test"]);
+        read(
+            &mut host,
+            "var gone = frames.a; document.querySelector('iframe').remove(); 0",
+        );
+        settle(&mut host);
+        assert_eq!(read(&mut host, "[gone.closed, length].join()"), "true,1");
+    }
+}

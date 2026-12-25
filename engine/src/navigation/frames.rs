@@ -54,6 +54,29 @@ fn same_pictures(old: &[ImageLayer], new: &[ImageLayer]) -> bool {
         })
 }
 
+// the size a frame's document is laid out in, the scale it is painted at, unless
+// it has none or the frames before it left too few
+fn frame_size(
+    element: &LayoutBox,
+    device_scale: f32,
+    remaining: &mut usize,
+) -> Option<(Size, f32)> {
+    let content = element.replaced_content(element.rect);
+    let viewport = Size {
+        width: content.width / element.zoom,
+        height: content.height / element.zoom,
+    };
+    if viewport.width <= 0.0 || viewport.height <= 0.0 {
+        return None;
+    }
+    let scale = device_scale * element.zoom;
+    let width = (viewport.width.max(1.0) * scale).ceil() as u32;
+    let height = (viewport.height.max(1.0) * scale).ceil() as u32;
+    crate::image::check_dimensions(width, height).ok()?;
+    *remaining = remaining.checked_sub(width as usize * height as usize)?;
+    Some((viewport, scale))
+}
+
 impl Browser {
     // what the iframes on the page show, each painted anew only when something in it changed
     pub(super) fn frame_layers(
@@ -61,6 +84,8 @@ impl Browser {
         page: &Page,
         layout: &LayoutDocument,
         device_scale: f32,
+        // a page that is printed shows its frames as they last were
+        live: bool,
     ) -> Vec<ImageLayer> {
         let mut boxes = Vec::new();
         if page.document.borrow().has_iframes {
@@ -73,6 +98,21 @@ impl Browser {
         let mut layers = Vec::new();
         for element in boxes {
             let node = element.node;
+            if let Some(embedded) = page.embedded.borrow_mut().get_mut(&node) {
+                let image = if live {
+                    frame_size(element, device_scale, &mut remaining)
+                        .and_then(|(viewport, scale)| embedded.picture(viewport, scale))
+                } else {
+                    embedded.shown()
+                };
+                layers.extend(image.map(|image| ImageLayer {
+                    node,
+                    image,
+                    background: None,
+                    captions: None,
+                }));
+                continue;
+            }
             let held = pictures.remove(&node);
             if let Some(picture) =
                 self.frame_picture(page, element, device_scale, held, &mut remaining)
@@ -99,19 +139,7 @@ impl Browser {
         held: Option<FramePicture>,
         remaining: &mut usize,
     ) -> Option<FramePicture> {
-        let content = element.replaced_content(element.rect);
-        let viewport = Size {
-            width: content.width / element.zoom,
-            height: content.height / element.zoom,
-        };
-        if viewport.width <= 0.0 || viewport.height <= 0.0 {
-            return None;
-        }
-        let scale = device_scale * element.zoom;
-        let width = (viewport.width.max(1.0) * scale).ceil() as u32;
-        let height = (viewport.height.max(1.0) * scale).ceil() as u32;
-        crate::image::check_dimensions(width, height).ok()?;
-        *remaining = remaining.checked_sub(width as usize * height as usize)?;
+        let (viewport, scale) = frame_size(element, device_scale, remaining)?;
 
         let page_url = self.current_url.as_ref()?;
         let (paint, srcdoc) = match page.runtime.frame_paint(element.node) {

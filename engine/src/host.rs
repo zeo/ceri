@@ -2263,7 +2263,21 @@ impl EngineHost {
             InputEvent::Click { .. } => self.browser.pick_release(true),
             _ => false,
         };
+        let held = self.pointer_buttons != 0
+            || self.browser.dragging()
+            || self.browser.pointer_locked()
+            || self.browser.menu_is_open();
+        let passed = match picked {
+            true => None,
+            false => self.browser.embedded_input(
+                self.viewport,
+                &event,
+                held,
+                self.smooth_scroll.is_some(),
+            )?,
+        };
         let result = match event {
+            _ if let Some(result) = passed => result,
             _ if picked => InputResult {
                 handled: true,
                 frame_requested: true,
@@ -2709,6 +2723,7 @@ impl EngineHost {
             }
         };
         self.pump_workers()?;
+        self.browser.settle_embedded_focus();
         self.dirty |= self.browser.settle_menu()?;
         // state changes may start a transition, which needs frames until it finishes
         let transitioning = self.browser.sample_transitions(self.viewport)?;
@@ -2717,7 +2732,9 @@ impl EngineHost {
             || result.tasks_run > 0
             || transitioning
             || self.browser.motion_due();
-        let ime_cursor_area = if result.handled {
+        let ime_cursor_area = if result.ime_cursor_area.is_some() {
+            result.ime_cursor_area
+        } else if result.handled {
             self.browser
                 .focused_ime_cursor_rect(self.viewport)
                 .map(|[x, y, w, h]| {
@@ -2948,7 +2965,7 @@ impl EngineHost {
         self.dirty && self.visible
     }
 
-    fn pump_workers(&mut self) -> Result<(), NavigationError> {
+    pub(crate) fn pump_workers(&mut self) -> Result<(), NavigationError> {
         if self.browser.current_url().is_some() {
             self.dirty |= self.browser.pump()? > 0;
         }

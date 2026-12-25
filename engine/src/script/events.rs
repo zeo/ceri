@@ -1575,6 +1575,11 @@ impl ScriptRuntime {
             self.schedule_native_task(Native::PageLoad);
             return Ok(Value::Undefined);
         }
+        // the browser opens these between tasks, and calls for the event again after
+        if self.foreign_pending() {
+            self.load_held = true;
+            return Ok(Value::Undefined);
+        }
         if !self.location.borrow().fragment().is_empty() {
             self.scroll_to_fragment()?;
         }

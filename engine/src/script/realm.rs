@@ -163,6 +163,8 @@ pub(super) enum Native {
     // a function of the window that a builtin carries out
     Global(Rc<Builtin>),
     Frame(super::frames::FrameMethod),
+    // reaches a window of another origin
+    Remote(super::remote::RemoteMethod),
     Observer(super::observers::ObserverMethod),
     ObserverConstructor(super::observers::ObserverKind),
     Xhr(super::xhr::XhrMember),
@@ -5233,6 +5235,7 @@ impl ScriptRuntime {
                 _ => self.call_builtin(builtin.clone(), arguments),
             },
             Native::Frame(method) => self.call_frame_method(*method, arguments),
+            Native::Remote(method) => self.call_remote_method(*method, arguments),
             Native::Console(method) => self.call_console(*method, arguments),
             Native::Helper(member) => self.call_iterator_helper(*member, this, arguments),
             Native::ArrayIteratorNext => self.call_array_iter_next(this),

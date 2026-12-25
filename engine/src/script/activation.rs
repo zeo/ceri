@@ -330,7 +330,11 @@ impl ScriptRuntime {
             {
                 reference = url.to_string();
             }
-            if let Some(owner) = self.target_frame(node, &target) {
+            if let Some(link) = self.target_link(node, &target) {
+                let url = (self.resolve_node_url(node, &reference))
+                    .map_or(reference, |url| url.to_string());
+                self.navigate_link(&link, &url)?;
+            } else if let Some(owner) = self.target_frame(node, &target) {
                 self.navigate_frame_address(owner, &reference, Some(node))?;
             } else if target.trim().eq_ignore_ascii_case("_blank") && self.web_mode {
                 self.queue_navigation(NavigationRequest::Open {

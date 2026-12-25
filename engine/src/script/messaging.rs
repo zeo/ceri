@@ -2,6 +2,7 @@
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, PRIVATE_PREFIX, Property};
 use super::realm::{Builder, Native};
+use super::remote::MessageTarget;
 use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -150,6 +151,13 @@ enum Destination {
     // the last field of each is the frame that sent it, or none for the page
     Window(Message, Option<(NodeId, u32)>),
     Frame(NodeId, u32, Message, Option<(NodeId, u32)>),
+    // from a window that runs apart, for the page or one of its frames
+    Posted {
+        frame: Option<(NodeId, u32)>,
+        message: Message,
+        origin: String,
+        source: Rc<super::remote::WindowLink>,
+    },
 }
 
 pub(super) struct Ports {
@@ -523,6 +531,30 @@ impl ScriptRuntime {
         arguments: &[Value],
         frame: Option<(NodeId, u32)>,
     ) -> Result<Value, ScriptError> {
+        let (target, transfer) = self.message_target(arguments)?;
+        let own = self.location.borrow().origin().to_owned();
+        let matches = match target {
+            Some(MessageTarget::Origin(origin)) => origin == own && own != "null",
+            _ => true,
+        };
+        let message = self.outgoing_message(arguments.first(), transfer.as_ref(), false, None)?;
+        // a message for another origin is dropped, as a browser drops it
+        if matches {
+            let sender = self.frame_of_realm(self.active_realm);
+            self.queue_delivery(match frame {
+                Some((node, id)) => Destination::Frame(node, id, message, sender),
+                None => Destination::Window(message, sender),
+            });
+        }
+        Ok(Value::Undefined)
+    }
+
+    // the origin a message is for, none where it names none or the sender's own, and what the
+    // message hands over
+    pub(super) fn message_target(
+        &mut self,
+        arguments: &[Value],
+    ) -> Result<(Option<MessageTarget>, Option<Value>), ScriptError> {
         let options = arguments.get(1).map(Value::resolve);
         let (target, transfer) = match &options {
             Some(Value::String(origin)) => (Some(origin.to_string()), arguments.get(2)),
@@ -535,11 +567,11 @@ impl ScriptRuntime {
             }
             _ => (None, arguments.get(2)),
         };
-        let own = self.location.borrow().origin().to_owned();
-        let matches = match target.as_deref().map(str::trim) {
-            None | Some("*" | "/") => true,
+        let target = match target.as_deref().map(str::trim) {
+            None | Some("/") => None,
+            Some("*") => Some(MessageTarget::Any),
             Some(origin) => match crate::weburl::Url::parse(origin, None) {
-                Some(url) => url.origin() == own && own != "null",
+                Some(url) => Some(MessageTarget::Origin(url.origin())),
                 None => {
                     return Err(self.throw_value(dom_exception(
                         "SyntaxError",
@@ -550,16 +582,22 @@ impl ScriptRuntime {
                 }
             },
         };
-        let message = self.outgoing_message(arguments.first(), transfer, false, None)?;
-        // a message for another origin is dropped, as a browser drops it
-        if matches {
-            let sender = self.frame_of_realm(self.active_realm);
-            self.queue_delivery(match frame {
-                Some((node, id)) => Destination::Frame(node, id, message, sender),
-                None => Destination::Window(message, sender),
-            });
-        }
-        Ok(Value::Undefined)
+        Ok((target, transfer.cloned()))
+    }
+
+    pub(super) fn queue_from_link(
+        &mut self,
+        frame: Option<(NodeId, u32)>,
+        message: Message,
+        origin: String,
+        source: Rc<super::remote::WindowLink>,
+    ) {
+        self.queue_delivery(Destination::Posted {
+            frame,
+            message,
+            origin,
+            source,
+        });
     }
 
     pub(super) fn deliver_port_messages(&mut self) -> Result<Value, ScriptError> {
@@ -585,6 +623,18 @@ impl ScriptRuntime {
                     Some(origin),
                     Some(source),
                 )?;
+            }
+            Some(Destination::Posted {
+                frame,
+                message,
+                origin,
+                source,
+            }) if frame.is_none_or(|(owner, id)| self.live_frame_target(owner, id)) => {
+                let target = frame.map_or(events::ListenerTarget::Window, |(_, id)| {
+                    events::ListenerTarget::Object(id)
+                });
+                let source = self.window_of(&source);
+                self.receive_message(target, message, Some(origin), Some(source))?;
             }
             _ => {}
         }

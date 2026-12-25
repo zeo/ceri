@@ -8191,7 +8191,7 @@ pub(crate) fn paint_frame_image(
     canvas_image(&canvas)
 }
 
-fn canvas_image(canvas: &Canvas) -> Image {
+pub(crate) fn canvas_image(canvas: &Canvas) -> Image {
     let w = canvas.width();
     let h = canvas.height();
     let pixels = canvas

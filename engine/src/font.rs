@@ -1927,6 +1927,14 @@ impl FontSet {
         self.web_font_fetcher.borrow().clone()
     }
 
+    // the same system faces with no page's web fonts, for a page that runs apart
+    pub(crate) fn without_web_faces(&self) -> Self {
+        match &self.source {
+            Some(source) => Self::from_source(source.clone()),
+            None => Self::builtin(),
+        }
+    }
+
     pub fn from_source(source: Rc<dyn FontSource>) -> Self {
         Self {
             source: Some(source),

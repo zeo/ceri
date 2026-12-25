@@ -131,6 +131,7 @@ mod realm;
 mod referrer;
 mod reflect;
 mod regexp;
+pub(crate) mod remote;
 mod rsa;
 mod scheduler;
 mod script_elements;
@@ -181,6 +182,7 @@ pub(crate) use custom::valid_custom_element_name;
 pub use dates::TimeZone;
 pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
 pub(crate) use frame_views::{FrameNodes, FramePaint};
+pub(crate) use frames::ForeignLoad;
 pub(crate) use geometry::LayoutInputs;
 pub(crate) use images::{image_key, image_reference, is_drawn_image};
 pub(crate) use inspector::{Answer, NodeArgument, NodeCall, encoded_body, frame_id, set_frame_id};
@@ -1813,6 +1815,15 @@ pub struct ScriptRuntime {
     readers: filereader::Readers,
     ports: messaging::Ports,
     frame_windows: HashMap<NodeId, frames::FrameWindow>,
+    // how pages of other origins know this one
+    link: Rc<remote::WindowLink>,
+    remote_windows: RefCell<HashMap<u32, remote::RemoteWindow>>,
+    next_remote_window: Cell<u32>,
+    // pages of other origins the browser has yet to open in their frames, and the one it opens
+    foreign_loads: VecDeque<frames::ForeignLoad>,
+    foreign_opening: Option<(NodeId, u32)>,
+    // the load event waits for them
+    load_held: bool,
     animations: animations::Animations,
     audio: audio::AudioState,
     // decoded images by URL, shared with layout so a picture is decoded once per document
@@ -3239,6 +3250,12 @@ impl ScriptRuntime {
             readers: filereader::Readers::default(),
             ports: messaging::Ports::default(),
             frame_windows: HashMap::default(),
+            link: Rc::default(),
+            remote_windows: RefCell::default(),
+            next_remote_window: Cell::new(0),
+            foreign_loads: VecDeque::new(),
+            foreign_opening: None,
+            load_held: false,
             animations: animations::Animations::default(),
             audio: audio::AudioState::default(),
             images: RefCell::default(),
@@ -5063,7 +5080,8 @@ impl ScriptRuntime {
             stops.reverse();
         }
         if let Some(at) = stops.iter().position(|&node| Some(node) == past) {
-            if frame.is_some() {
+            // a page in a frame hands the focus back once its stops run out
+            if frame.is_some() || self.link.is_framed() && self.modal_dialogs().is_empty() {
                 stops.drain(..=at);
             } else {
                 stops.rotate_left(at + 1);
@@ -5095,6 +5113,10 @@ impl ScriptRuntime {
         }
         let next = next.or_else(|| self.next_stop(None, past, backwards));
         let Some(next) = next else {
+            if self.link.is_framed() {
+                self.link.tab_out(backwards);
+                return self.change_focus(None, None);
+            }
             return Ok(false);
         };
         let moved = if self.is_live_frame(next) {
@@ -5112,6 +5134,18 @@ impl ScriptRuntime {
         }
         self.reveal_focus()?;
         Ok(moved)
+    }
+
+    // moves the focus as tab does, where the press itself was heard in another page
+    pub(crate) fn step_focus(&mut self, backwards: bool) -> Result<bool, ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        self.move_focus_sequential(backwards)
+    }
+
+    // gives the focus to the page in a frame, which runs apart
+    pub(crate) fn focus_frame(&mut self, owner: NodeId) -> Result<bool, ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        self.change_focus(Some(owner), None)
     }
 
     // scrolls to what just took focus, to its middle when none of it shows
@@ -6182,6 +6216,10 @@ impl ScriptRuntime {
             .iter()
             .filter(|task| self.runs(task))
             .map(|task| task.due.saturating_sub(self.clock))
+            .chain(
+                (self.has_posted() || self.awaits_foreign_load() || self.owes_resize())
+                    .then_some(0),
+            )
             .min()
     }
 
@@ -6249,6 +6287,7 @@ impl ScriptRuntime {
 
     pub(crate) fn set_location(&mut self, url: AppUrl) {
         self.base_url = Some(url.clone());
+        self.link.show(&url);
         *self.location.borrow_mut() = url;
     }
 
@@ -6293,27 +6332,34 @@ impl ScriptRuntime {
     }
 
     // the rendering step's resize steps: a viewport whose size changed since the last step
-    // fires resize at the window and at visualViewport
-    fn run_resize_steps(&mut self) -> Result<(), ScriptError> {
+    // fires resize at the window and at visualViewport. answers whether the page listened
+    fn run_resize_steps(&mut self) -> Result<bool, ScriptError> {
         let size = (self.viewport.width, self.viewport.height);
         let Some(previous) = self.reported_viewport.replace(size) else {
-            return Ok(());
+            return Ok(false);
         };
         if previous == size {
-            return Ok(());
+            return Ok(false);
         }
-        self.dispatch_window_event("resize")?;
+        let mut heard = self.dispatch_window_event("resize")?;
         if let Some(viewport) = self.visual_viewport.clone()
             && let ObjectClass::EventTarget(id) = viewport.borrow().class
         {
-            self.fire(
-                ListenerTarget::Object(id),
-                "resize",
-                HostEventFields::default(),
-            )?;
+            heard |= self
+                .fire(
+                    ListenerTarget::Object(id),
+                    "resize",
+                    HostEventFields::default(),
+                )?
+                .handled;
             self.drain_microtasks()?;
         }
-        Ok(())
+        Ok(heard)
+    }
+
+    fn owes_resize(&self) -> bool {
+        (self.reported_viewport)
+            .is_some_and(|size| size != (self.viewport.width, self.viewport.height))
     }
 
     pub(crate) fn dispatch_window_event(&mut self, event_type: &str) -> Result<bool, ScriptError> {
@@ -6592,6 +6638,7 @@ impl ScriptRuntime {
         let _profile = crate::profile::scope("script: tick");
         self.wake_indexed_db();
         self.gather_entries();
+        self.receive_posted();
         let start = self.clock;
         let target = self.page_time.step(self.clock, milliseconds, one_frame);
         // a window whose scripts read the clock past this step was busy until the end of it,
@@ -6699,7 +6746,7 @@ impl ScriptRuntime {
             self.pump_codecs()?;
             self.drain_microtasks()?;
         }
-        self.run_resize_steps()?;
+        executed += usize::from(self.run_resize_steps()?);
         {
             let _profile = crate::profile::scope("script: observers");
             self.run_layout_observers()?;
@@ -6825,7 +6872,8 @@ impl ScriptRuntime {
                     .unwrap_or(Value::Null))
             }
             "self" | "window" | "frames" => Ok(Value::Window),
-            "top" | "parent" if self.worker_sender.is_none() => Ok(Value::Window),
+            "parent" if self.worker_sender.is_none() => Ok(self.parent_window()),
+            "top" if self.worker_sender.is_none() => Ok(self.top_window()),
             "opener" | "frameElement" if self.worker_sender.is_none() => Ok(Value::Null),
             "length" if self.worker_sender.is_none() => {
                 Ok(Value::Number(self.element_lists()[5].len() as f64))
@@ -6854,7 +6902,7 @@ impl ScriptRuntime {
             "webkitURL" => Ok(self.lookup_global("URL").unwrap_or(Value::Undefined)),
             "webkitRequestAnimationFrame" => Ok(Value::builtin(Builtin::RequestAnimationFrame)),
             "webkitCancelAnimationFrame" => Ok(Value::builtin(Builtin::CancelAnimationFrame)),
-            "name" if self.worker_sender.is_none() => Ok(Value::String("".into())),
+            "name" if self.worker_sender.is_none() => Ok(Value::String(self.link.name().into())),
             "origin" => Ok(Value::String(
                 self.location.borrow().origin().to_string().into(),
             )),
@@ -10880,6 +10928,7 @@ impl ScriptRuntime {
                 .unwrap_or_default()
                 .to_string()
         };
+        let apart = self.target_link(node, &target);
         let frame = self.target_frame(node, &target);
         let url = base
             .resolve(&action)
@@ -10905,6 +10954,9 @@ impl ScriptRuntime {
                 };
                 url.with_query_fragment(query, url.fragment().to_string())
             };
+            if let Some(link) = apart {
+                return self.navigate_link(&link, &url.to_string());
+            }
             if let Some(owner) = frame {
                 let referrer = self.referrer_to(Some(node), Some(&url));
                 self.request_frame(
@@ -19055,6 +19107,12 @@ impl ScriptRuntime {
             readers: _,
             ports: _,
             frame_windows: _,
+            link: _,
+            remote_windows: _,
+            next_remote_window: _,
+            foreign_loads: _,
+            foreign_opening: _,
+            load_held: _,
             animations: _,
             audio: _,
             images: _,
@@ -19494,6 +19552,9 @@ impl ScriptRuntime {
         }
         for handle in self.node_handles.borrow().values() {
             tracer.mark_object(handle.object.clone());
+        }
+        for known in self.remote_windows.borrow().values() {
+            known.trace(tracer);
         }
         for frame in self.frame_windows.values() {
             tracer.mark_object(frame.window.clone());

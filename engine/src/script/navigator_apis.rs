@@ -661,6 +661,18 @@ impl ScriptRuntime {
         self.fullscreen_element.is_some()
     }
 
+    pub(crate) fn fullscreen_node(&self) -> Option<NodeId> {
+        self.fullscreen_element
+    }
+
+    // an iframe whose page went fullscreen, which was asked there
+    pub(crate) fn fill_with_frame(&mut self, node: NodeId) -> Result<(), ScriptError> {
+        let _heap = super::heap::enter(self.heap_id);
+        self.note_activation();
+        self.request_fullscreen(node)?;
+        self.drain_microtasks()
+    }
+
     // leaves fullscreen and tells the element that held it
     pub(crate) fn leave_fullscreen(&mut self) -> Result<bool, ScriptError> {
         let _heap = super::heap::enter(self.heap_id);
