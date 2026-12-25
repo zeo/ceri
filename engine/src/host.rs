@@ -1022,10 +1022,9 @@ impl EngineWorker {
                             return;
                         }
                     };
-                    // a full queue already holds a command that will wake the worker
-                    browser.set_waker(Arc::new(move || {
-                        let _ = wake.try_send(EngineWorkerCommand::Wake);
-                    }));
+                    let wakes = Arc::new(Wakes::default());
+                    let waking = wakes.clone();
+                    browser.set_waker(Arc::new(move || waking.send(&wake)));
                     let _ = ready.send(Ok(()));
                     let mut host = EngineHost::new(browser, viewport);
                     run_live_engine_worker(
@@ -1035,6 +1034,7 @@ impl EngineWorker {
                         notify,
                         page,
                         worker_a11y,
+                        &wakes,
                     );
                     close_page(&mut host);
                 })) {
@@ -1356,6 +1356,34 @@ fn run_engine_worker(
     }
 }
 
+// tells a live worker that work has come from other threads, with at most one command queued
+// however much has come, so that it never crowds out what the window asks for
+#[derive(Default)]
+struct Wakes {
+    arrived: AtomicBool,
+    queued: AtomicBool,
+}
+
+impl Wakes {
+    fn send(&self, commands: &SyncSender<EngineWorkerCommand>) {
+        self.arrived.store(true, Ordering::SeqCst);
+        // a full queue already holds a command that will wake the worker
+        if !self.queued.swap(true, Ordering::SeqCst)
+            && commands.try_send(EngineWorkerCommand::Wake).is_err()
+        {
+            self.queued.store(false, Ordering::SeqCst);
+        }
+    }
+
+    // whether work has come since the last time, asked once a command was taken
+    fn take(&self, command: Option<&EngineWorkerCommand>) -> bool {
+        if matches!(command, Some(EngineWorkerCommand::Wake)) {
+            self.queued.store(false, Ordering::SeqCst);
+        }
+        self.arrived.swap(false, Ordering::SeqCst)
+    }
+}
+
 // a worker that keeps its page's clock in real time and sleeps until the page, a command or
 // a waker has work for it
 fn run_live_engine_worker(
@@ -1365,6 +1393,7 @@ fn run_live_engine_worker(
     notify: Waker,
     page: Option<Arc<Mutex<crate::devtools::PageInfo>>>,
     accessibility: Arc<a11y::SharedAccessibility>,
+    wakes: &Wakes,
 ) {
     let commands = Rc::new(commands);
     let queued = Rc::new(RefCell::new(VecDeque::new()));
@@ -1402,6 +1431,8 @@ fn run_live_engine_worker(
     // same way for as long as the page lives
     const RETRY_AFTER: Duration = Duration::from_secs(1);
     let mut failed_at: Option<Instant> = None;
+    // whether work from another thread waits for the page's next turn
+    let mut woken = false;
     loop {
         let frame = Duration::from_millis(host.browser.frame_interval());
         // timers, frame callbacks, css animations and the window asking again as each frame
@@ -1443,6 +1474,7 @@ fn run_live_engine_worker(
         let wait = wait
             .into_iter()
             .chain(quiet.filter(|quiet| !quiet.is_zero()))
+            .chain((woken && !hold_for_first_frame).then_some(Duration::ZERO))
             .min();
         let waiting = Instant::now();
         let command = match held.take().or_else(|| queued.borrow_mut().pop_front()) {
@@ -1465,6 +1497,7 @@ fn run_live_engine_worker(
             },
         };
         let waited = waiting.elapsed().as_millis() as u64;
+        woken |= wakes.take(command.as_ref());
         // only the newest of a run of queued pointer moves matters, so a fast mouse cannot
         // queue more work than one frame needs
         let command = match command {
@@ -1507,6 +1540,7 @@ fn run_live_engine_worker(
                         .as_ref()
                         .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }))));
         if !skip_pre_tick {
+            woken = false;
             let gone = last_tick.elapsed().as_millis() as u64;
             last_tick += Duration::from_millis(gone);
             // until the page first shows, its timers are not charged for what loading it took
@@ -9259,6 +9293,104 @@ b
         };
         assert_eq!(frame.viewport.width, 160.0);
         worker.shutdown();
+    }
+
+    // a page whose script keeps its thread busy while hundreds of requests are answered
+    #[derive(Clone)]
+    struct BusySite;
+
+    impl ResourceProvider for BusySite {
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+            Some(Arc::new(self.clone()))
+        }
+
+        fn provide_response(
+            &self,
+            request: &crate::ResourceRequest,
+        ) -> Result<Option<crate::ResourceResponse>, NavigationError> {
+            let (kind, body) = match request.url().path() {
+                "/" => (
+                    "text/html",
+                    "<p>busy</p><script>
+                    let got = 0;
+                    setTimeout(() => {
+                        for (let n = 0; n < 300; n++) fetch('/data' + n).then(() => got++);
+                        const until = Date.now() + 1500;
+                        while (Date.now() < until);
+                    }, 0);
+                    </script>",
+                ),
+                _ => ("text/plain", "data"),
+            };
+            let resource = Resource::new(kind, body.as_bytes().to_vec());
+            Ok(Some(crate::ResourceResponse::from_resource(resource)))
+        }
+    }
+
+    #[test]
+    fn answers_from_other_threads_leave_room_for_what_the_window_asks() {
+        let view = Size {
+            width: 160.0,
+            height: 120.0,
+        };
+        let page = || {
+            let resources = ResourceBundle::default();
+            Ok(Browser::with_resource_provider(resources, Rc::new(BusySite)).with_web_mode(true))
+        };
+        let mut worker = EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker");
+        worker.navigate("https://busy.test/").expect("navigate");
+        worker.render().expect("render");
+        // the requests are all answered by now, and the script still has the thread
+        thread::sleep(Duration::from_millis(1000));
+        let mut asked = Vec::new();
+        for _ in 0..20 {
+            asked.push(worker.evaluate("got").expect("room in the queue"));
+        }
+        let started = Instant::now();
+        let mut last = String::new();
+        while last != "300" || !asked.is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{last} {asked:?}"
+            );
+            for event in worker.poll() {
+                if let EngineWorkerEvent::Evaluated { id, result } = event {
+                    asked.retain(|asked| *asked != id);
+                    last = result.expect("a count");
+                }
+            }
+            if asked.is_empty() && last != "300" {
+                asked.push(worker.evaluate("got").expect("room in the queue"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        worker.shutdown();
+    }
+
+    #[test]
+    fn one_wake_is_queued_however_much_work_arrives() {
+        let (commands, queue) = mpsc::sync_channel(2);
+        let wakes = Wakes::default();
+        (0..5).for_each(|_| wakes.send(&commands));
+        let wake = queue.try_recv().ok();
+        assert!(matches!(wake, Some(EngineWorkerCommand::Wake)));
+        assert!(queue.try_recv().is_err());
+        assert!(wakes.take(wake.as_ref()));
+        assert!(!wakes.take(None));
+        // work that finds the queue full is seen with whichever command is taken next
+        for request_id in 0..2 {
+            commands
+                .try_send(EngineWorkerCommand::Render { request_id })
+                .expect("room");
+        }
+        wakes.send(&commands);
+        assert!(wakes.take(queue.try_recv().ok().as_ref()));
+        wakes.send(&commands);
+        assert_eq!(queue.try_iter().count(), 2);
     }
 
     #[test]
