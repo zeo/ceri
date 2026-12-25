@@ -2837,7 +2837,7 @@ fn positioned_block_of(
     content_width: f32,
 ) -> ContainingBlock {
     let mut block = padding_block(layout);
-    if style.overflow_axes()[1].scrolls() {
+    if style.overflow_axes()[1].scrolls() || style.scrollbar_gutter {
         let width = block
             .width
             .min((content_width + padding.left + padding.right).max(0.0));
@@ -3073,6 +3073,7 @@ fn lay_out_document(
             overflow: Overflow::Auto,
             ..style
         };
+        root.stable_gutter = style.scrollbar_gutter;
         root.scrollbar =
             scrollbar_for(stylesheet, (document, html), &style, font_size, style_state);
         root.overscroll_behavior = style.overscroll_behavior;
@@ -3119,9 +3120,7 @@ fn lay_out_document(
             body.unwrap_or(html).from_right
         });
         finalize_scroll(root, ResolvedEdges::default(), true, 0.0, style_state);
-        scrollbar_metrics(root)
-            .vertical_track
-            .map_or(0.0, |track| track.width)
+        root.rect.width - scrollbar_metrics(root).scrollport.width
     };
     // the page starts with the scrollbar it had last time, as a scroller in it does, so one that
     // still overflows is laid out once instead of twice
@@ -7661,10 +7660,14 @@ impl LayoutDocument {
 
     // the room the viewport's scrollbars leave, and the size of what it scrolls over
     pub(crate) fn page_sizes(&self) -> (Size, Size) {
-        let port = scrollbar_metrics(&self.root).scrollport;
+        let metrics = scrollbar_metrics(&self.root);
+        let port = metrics.scrollport;
         (
             Size {
-                width: port.width,
+                // an empty gutter counts as part of the page
+                width: metrics
+                    .vertical_track
+                    .map_or(self.root.rect.width, |_| port.width),
                 height: port.height,
             },
             self.root.scroll_content,
@@ -7960,7 +7963,7 @@ fn scrollbar_for(
     font_size: f32,
     state: &StyleState,
 ) -> Scrollbar {
-    if style.overflow != Overflow::Auto {
+    if style.overflow != Overflow::Auto && !style.scrollbar_gutter {
         return Scrollbar::Native;
     }
     // chromium's bars in a dark color scheme, as (thumb, track)
@@ -8065,7 +8068,9 @@ pub(crate) struct ScrollbarMetrics {
 // the bars sit inside the border, and the scrollport is the border box less them
 pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
     let rect = layout.rect;
-    let scroll_container = layout.is_document() || layout.overflow == Overflow::Auto;
+    let keeps_gutter = keeps_gutter(layout);
+    let scroll_container =
+        layout.is_document() || layout.overflow == Overflow::Auto || keeps_gutter;
     let (thickness_x, thickness_y) = layout.scrollbar.thickness();
     if !scroll_container {
         return ScrollbarMetrics {
@@ -8100,7 +8105,7 @@ pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
         width: (rect.width - border.left - border.right).max(0.0),
         height: (rect.height - border.top - border.bottom).max(0.0),
     };
-    let vertical_width = if vertical || (layout.stable_gutter && user_y) {
+    let vertical_width = if vertical || (keeps_gutter && thickness_x > 0.0) {
         thickness_x.min(inner.width)
     } else {
         0.0
@@ -8263,6 +8268,13 @@ pub(crate) fn thumb_placement(
         visible,
         button,
     })
+}
+
+// whether a box holds the room of its vertical bar without showing it, which one that clips
+// what overflows does too
+fn keeps_gutter(layout: &LayoutBox) -> bool {
+    layout.stable_gutter
+        && (user_scroll_axes(layout)[1] || layout.overflow_axes[1] == Overflow::Hidden)
 }
 
 // the axes a user can scroll with a wheel or scrollbar; hidden ones scroll only from script
@@ -11852,7 +11864,9 @@ fn lay_out_styled_element(input: ElementLayoutInput<'_, '_>, style: &Style) -> O
                     .get(&id)
                     .is_some_and(|&(x, y)| x != 0.0 || y != 0.0)
             }));
-    if !style.overflow_axes().iter().any(|axis| axis.scrolls()) {
+    let axes = style.overflow_axes();
+    let holds_gutter = style.scrollbar_gutter && axes[1] == Overflow::Hidden;
+    if !holds_gutter && !axes.iter().any(|axis| axis.scrolls()) {
         let bars = ScrollbarRoom::default();
         if !may_clamp_scroll {
             return layout_element_with_bars(input, style, bars, None);
@@ -12011,7 +12025,8 @@ fn measured_scrollbar(
     let scrolls = style.overflow_axes()[1];
     let boxless = matches!(style.display, Display::Inline | Display::TableRow)
         && style.float == crate::css::Float::None;
-    if !scrolls.scrolls() || boxless {
+    let holds_gutter = style.scrollbar_gutter && scrolls == Overflow::Hidden;
+    if !(scrolls.scrolls() || holds_gutter) || boxless {
         return 0.0;
     }
     if scrolls == Overflow::Scroll || style.scrollbar_gutter {
@@ -12046,7 +12061,7 @@ impl ScrollbarRoom {
         let [scrolls_x, scrolls_y] = user_scroll_axes(layout);
         let width = metrics.vertical_track.map_or_else(
             || {
-                if layout.stable_gutter && layout.overflow == Overflow::Auto {
+                if keeps_gutter(layout) {
                     layout.scrollbar.thickness().0
                 } else {
                     0.0
@@ -12055,7 +12070,7 @@ impl ScrollbarRoom {
             |bar| bar.width,
         );
         Self {
-            width: if scrolls_y && layout.rect.width > width {
+            width: if (scrolls_y || keeps_gutter(layout)) && layout.rect.width > width {
                 width
             } else {
                 0.0
@@ -12075,7 +12090,7 @@ impl ScrollbarRoom {
         let content = layout.scroll_content;
         let wide = always_x || content.width > layout.rect.width - self.width;
         let tall =
-            always_y || layout.stable_gutter || content.height > layout.rect.height - self.height;
+            always_y || keeps_gutter(layout) || content.height > layout.rect.height - self.height;
         Self {
             width: if tall {
                 self.width.max(shown.width)
@@ -41194,6 +41209,30 @@ mod tests {
         };
         assert_eq!(width("auto"), 200.0);
         assert_eq!(width("stable"), 200.0 - SCROLLBAR_THICKNESS);
+        assert_eq!(
+            width("stable; overflow: hidden"),
+            200.0 - SCROLLBAR_THICKNESS
+        );
+        assert_eq!(width("stable; overflow: clip"), 200.0);
+    }
+
+    #[test]
+    fn a_page_that_stops_scrolling_keeps_a_stable_gutter() {
+        let width = |lock: &str| {
+            let markup = format!(
+                "<style>* {{ margin: 0; }} html {{ scrollbar-gutter: stable; }} body {{ {lock} }} p {{ height: 900px; }}</style><body><p></p></body>"
+            );
+            let document = Document::parse_markup(&markup).expect("document should parse");
+            let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+            let size = Size {
+                width: 800.0,
+                height: 300.0,
+            };
+            let result = layout(&document, &stylesheet, size);
+            find_box(&result.root, "p").expect("content").rect.width
+        };
+        assert_eq!(width(""), 800.0 - SCROLLBAR_THICKNESS);
+        assert_eq!(width("overflow: hidden"), 800.0 - SCROLLBAR_THICKNESS);
     }
 
     #[test]
