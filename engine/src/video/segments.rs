@@ -214,6 +214,9 @@ struct SampleBuffer {
     key_configs: HashMap<i64, usize>,
     audio_config: Option<AudioDecoderConfig>,
     audio_chunks: Vec<EncodedAudioChunk>,
+    // the same for audio, where a chunk not listed has the first configuration
+    audio_configs: Vec<AudioDecoderConfig>,
+    chunk_configs: HashMap<i64, usize>,
 }
 
 #[derive(Default)]
@@ -230,6 +233,42 @@ pub(crate) struct Segments {
     audio: Timeline,
     // where the last appended mp4 video ended and its last frame's duration, in microseconds
     video_tail: Option<(i64, u64)>,
+    window: Window,
+    sequence: Option<Sequence>,
+}
+
+// what an append keeps: only frames that fit between start and end, in microseconds
+struct Window {
+    start: i64,
+    end: i64,
+    // a dropped frame takes those up to the next keyframe with it
+    need_key: bool,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            end: i64::MAX,
+            need_key: false,
+        }
+    }
+}
+
+impl Window {
+    fn fits(&self, start: i64, duration: Option<u64>) -> bool {
+        start >= self.start && start.saturating_add_unsigned(duration.unwrap_or(0)) <= self.end
+    }
+}
+
+// a buffer that puts each group of frames after the last one, in microseconds
+#[derive(Default)]
+struct Sequence {
+    // where the next group starts, until its first frame arrives
+    start: Option<i64>,
+    // the end of the frames so far, and the longest frame of the last append
+    end: i64,
+    last: Option<(i64, u64)>,
 }
 
 #[derive(Default)]
@@ -373,9 +412,128 @@ impl Segments {
         self.pending.clear();
         self.ftyp = false;
         self.video_tail = None;
+        if let Some(sequence) = &mut self.sequence {
+            sequence.start = Some(sequence.end);
+        }
         if let Some(webm) = &mut self.webm {
             webm.abort();
         }
+    }
+
+    // reads what follows as another type, from a new initialization segment on
+    pub(crate) fn change_type(&mut self, mime: &str) {
+        self.abort();
+        self.webm = Self::for_mime(mime).webm;
+        self.tracks.clear();
+    }
+
+    // whether an append stopped inside a segment
+    pub(crate) fn mid_segment(&self) -> bool {
+        !self.pending.is_empty() || self.webm.as_ref().is_some_and(|webm| webm.mid_cluster())
+    }
+
+    pub(crate) fn sequence(&self) -> bool {
+        self.sequence.is_some()
+    }
+
+    pub(crate) fn set_sequence(&mut self, on: bool) {
+        self.sequence = on.then(|| {
+            let end = self.sequence.as_ref().map_or(0, |sequence| sequence.end);
+            Sequence {
+                start: Some(end),
+                end,
+                last: None,
+            }
+        });
+    }
+
+    pub(crate) fn offset(&self) -> f64 {
+        match self.timestamps {
+            Timestamps::Offset(offset) => offset as f64 / 1e6,
+            _ => 0.0,
+        }
+    }
+
+    pub(crate) fn set_offset(&mut self, seconds: f64) {
+        let offset = (seconds * 1e6).round() as i64;
+        self.timestamps = Timestamps::Offset(offset);
+        if let Some(sequence) = &mut self.sequence {
+            sequence.start = Some(offset);
+        }
+    }
+
+    pub(crate) fn set_window(&mut self, start: f64, end: f64) {
+        self.window.start = (start * 1e6).round() as i64;
+        self.window.end = (end * 1e6).round() as i64;
+    }
+
+    // moves an append's frames to where the page wants them
+    fn place(
+        &mut self,
+        video: &mut [EncodedVideoChunk],
+        audio: &mut [EncodedAudioChunk],
+    ) -> Result<(), String> {
+        let frames = || {
+            (video.iter().map(|c| (c.timestamp_us, c.duration_us)))
+                .chain(audio.iter().map(|c| (c.timestamp_us, c.duration_us)))
+        };
+        let Some(start) = frames().map(|(time, _)| time).min() else {
+            return Ok(());
+        };
+        if let Timestamps::Align(at) = self.timestamps {
+            self.timestamps =
+                Timestamps::Offset(at.checked_sub(start).ok_or("invalid fragment offset")?);
+        }
+        if let Some(sequence) = &mut self.sequence {
+            let end = frames()
+                .map(|(time, duration)| time.saturating_add_unsigned(duration.unwrap_or(0)))
+                .max()
+                .unwrap_or(start);
+            let longest = frames().filter_map(|(_, duration)| duration).max();
+            let gap = sequence
+                .last
+                .is_some_and(|(last, frame)| start.abs_diff(last) > 2 * frame);
+            if let Some(at) = sequence.start.take().or(gap.then_some(sequence.end)) {
+                self.timestamps =
+                    Timestamps::Offset(at.checked_sub(start).ok_or("invalid fragment offset")?);
+            }
+            sequence.last = Some((end, longest.unwrap_or(0)));
+            let offset = match self.timestamps {
+                Timestamps::Offset(offset) => offset,
+                _ => 0,
+            };
+            sequence.end = sequence.end.max(end.saturating_add(offset));
+        }
+        if let Timestamps::Offset(offset) = self.timestamps {
+            for time in (video.iter_mut().map(|c| &mut c.timestamp_us))
+                .chain(audio.iter_mut().map(|c| &mut c.timestamp_us))
+            {
+                *time = time
+                    .checked_add(offset)
+                    .ok_or("invalid fragment timestamp")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn keep_window(
+        &mut self,
+        video: &mut Vec<EncodedVideoChunk>,
+        audio: &mut Vec<EncodedAudioChunk>,
+    ) {
+        let window = &mut self.window;
+        if window.start <= 0 && window.end == i64::MAX && !window.need_key {
+            return;
+        }
+        audio.retain(|c| window.fits(c.timestamp_us, c.duration_us));
+        video.retain(|c| {
+            if !window.fits(c.timestamp_us, c.duration_us) {
+                window.need_key = true;
+            } else if c.kind == EncodedChunkKind::Key {
+                window.need_key = false;
+            }
+            !window.need_key
+        });
     }
 
     fn configure(
@@ -393,8 +551,16 @@ impl Segments {
         };
         if let Some(old) = &self.media {
             let mut old = old.lock().unwrap_or_else(PoisonError::into_inner);
-            if old.audio_config != audio || old.video_config.is_some() != video.is_some() {
-                return Err("segment changed decoder configuration".into());
+            if old.audio_config.is_some() != audio.is_some()
+                || old.video_config.is_some() != video.is_some()
+            {
+                return Err("segment changed its tracks".into());
+            }
+            if let Some(audio) = audio.filter(|audio| old.audio_config.as_ref() != Some(audio)) {
+                if !old.audio_configs.contains(&audio) {
+                    old.audio_configs.push(audio.clone());
+                }
+                old.audio_config = Some(audio);
             }
             // a quality switch: the next keyframe starts a decoder for the new configuration
             if let Some(video) = video.filter(|video| old.video_config.as_ref() != Some(video)) {
@@ -409,6 +575,7 @@ impl Segments {
             self.media = Some(Arc::new(Mutex::new(SampleBuffer {
                 video_configs: video.clone().into_iter().collect(),
                 video_config: video,
+                audio_configs: audio.clone().into_iter().collect(),
                 audio_config: audio,
                 ..SampleBuffer::default()
             })));
@@ -466,6 +633,13 @@ impl Segments {
                 media.key_configs.insert(chunk.timestamp_us, config);
             }
         }
+        if media.audio_configs.len() > 1
+            && let Some(config) = media.current_audio_config()
+        {
+            for chunk in &audio {
+                media.chunk_configs.insert(chunk.timestamp_us, config);
+            }
+        }
         let picture = self
             .video
             .insert(&mut media.video_chunks, video, video_sample);
@@ -511,8 +685,11 @@ impl Segments {
                 if let Some(init) = part.init {
                     self.configure(init.video_config, init.audio_config)?;
                 }
-                if !part.video.is_empty() || !part.audio.is_empty() {
-                    reindexed |= self.insert(part.video, part.audio)?;
+                let (mut video, mut audio) = (part.video, part.audio);
+                self.place(&mut video, &mut audio)?;
+                self.keep_window(&mut video, &mut audio);
+                if !video.is_empty() || !audio.is_empty() {
+                    reindexed |= self.insert(video, audio)?;
                 }
                 continue;
             }
@@ -540,7 +717,7 @@ impl Segments {
                     self.ftyp = false;
                 }
                 b"moof" if !self.ftyp => {
-                    if self.media.is_none() {
+                    if self.media.is_none() || self.tracks.is_empty() {
                         return Err("fragment before initialization segment".into());
                     }
                     let Some((payload, _, len)) = next_box(&bytes[size..])? else {
@@ -575,28 +752,14 @@ impl Segments {
                     if end <= start.max(0) as u64 {
                         return Err("invalid fragment duration".into());
                     }
-                    if let Timestamps::Align(at) = self.timestamps {
-                        self.timestamps = Timestamps::Offset(
-                            at.checked_sub(start).ok_or("invalid fragment offset")?,
-                        );
-                    }
                     match self.selection {
                         Some(Tracks::Video) => audio.clear(),
                         Some(Tracks::Audio) => video.clear(),
                         _ => {}
                     }
-                    if let Timestamps::Offset(offset) = self.timestamps {
-                        for time in video
-                            .iter_mut()
-                            .map(|c| &mut c.timestamp_us)
-                            .chain(audio.iter_mut().map(|c| &mut c.timestamp_us))
-                        {
-                            *time = time
-                                .checked_add(offset)
-                                .ok_or("invalid fragment timestamp")?;
-                        }
-                    }
+                    self.place(&mut video, &mut audio)?;
                     self.need_random_access(&mut video);
+                    self.keep_window(&mut video, &mut audio);
                     reindexed |= self.insert(video, audio)?;
                     pos += len;
                 }
@@ -641,17 +804,17 @@ impl Segments {
             });
         let sound = configs.audio_config.clone().map(|config| {
             let media = media.clone();
+            let index = configs.current_audio_config().unwrap_or(0);
             Sound::from_reader(waker, move || {
                 let info = AudioInfo {
                     rate: config.sample_rate,
                     channels: config.number_of_channels as u16,
                     duration: f64::INFINITY,
                 };
-                Ok(Box::new(Packets::new(
-                    media,
-                    info,
-                    decoder.open_audio_decoder(&config)?,
-                )))
+                let mut packets = Packets::new(media, info, decoder.open_audio_decoder(&config)?);
+                packets.opener = Some(decoder);
+                packets.config = index;
+                Ok(Box::new(packets))
             })
         });
         (track, sound)
@@ -665,7 +828,7 @@ struct Packets<I, D: ?Sized, F> {
     next: usize,
     audio_end: Option<f64>,
     output: VecDeque<F>,
-    // reopens the video decoder where a keyframe starts another configuration
+    // reopens the decoder where a keyframe or an audio chunk has another configuration
     opener: Option<Arc<dyn MediaDecoder>>,
     config: usize,
 }
@@ -674,6 +837,11 @@ impl SampleBuffer {
     fn current_config(&self) -> Option<usize> {
         let current = self.video_config.as_ref()?;
         self.video_configs.iter().position(|c| c == current)
+    }
+
+    fn current_audio_config(&self) -> Option<usize> {
+        let current = self.audio_config.as_ref()?;
+        self.audio_configs.iter().position(|c| c == current)
     }
 }
 
@@ -781,6 +949,20 @@ impl AudioReader for Packets<AudioInfo, dyn AudioPacketDecoder, DecodedAudioData
             if self.audio_end.is_some_and(|end| sample.start > end + TICK) {
                 self.output.extend(self.decoder.flush()?);
                 break;
+            }
+            let switch = {
+                let media = self.media();
+                let index = media.chunk_configs.get(&chunk.timestamp_us).copied();
+                Some(index.unwrap_or(0))
+                    .filter(|&index| index != self.config)
+                    .and_then(|index| Some((index, media.audio_configs.get(index)?.clone())))
+            };
+            if let Some((index, config)) = switch
+                && let Some(opener) = self.opener.clone()
+            {
+                self.output.extend(self.decoder.flush()?);
+                self.decoder = opener.open_audio_decoder(&config)?;
+                self.config = index;
             }
             self.audio_end = Some(sample.end);
             self.next += 1;
@@ -991,6 +1173,90 @@ mod tests {
         assert_eq!(
             segments.media.unwrap().lock().unwrap().video_chunks.len(),
             4
+        );
+    }
+
+    const VIDEO: &[u8] = include_bytes!("../../../tests/fixtures/stream-video.webm");
+
+    fn near(ranges: &Ranges, expected: &[(f64, f64)]) {
+        let close = ranges.len() == expected.len()
+            && (ranges.iter().zip(expected))
+                .all(|(a, b)| (a.0 - b.0).abs() <= TICK && (a.1 - b.1).abs() <= TICK);
+        assert!(close, "{ranges:?} is not {expected:?}");
+    }
+
+    #[test]
+    fn an_offset_moves_what_is_appended_after_it() {
+        for (mime, bytes) in [("video/mp4", CLIP), ("video/webm", VIDEO)] {
+            let mut segments = Segments::for_mime(mime);
+            segments.append(bytes).unwrap();
+            segments.set_offset(4.0);
+            segments.append(bytes).unwrap();
+            assert_eq!(segments.offset(), 4.0);
+            near(&segments.buffered(false), &[(0.0, 1.0), (4.0, 5.0)]);
+        }
+    }
+
+    #[test]
+    fn a_sequence_puts_each_group_after_the_last() {
+        for (mime, bytes) in [("video/mp4", CLIP), ("video/webm", VIDEO)] {
+            let mut segments = Segments::for_mime(mime);
+            segments.set_sequence(true);
+            for _ in 0..3 {
+                segments.append(bytes).unwrap();
+            }
+            near(&segments.buffered(false), &[(0.0, 3.0)]);
+            segments.set_offset(9.0);
+            segments.append(bytes).unwrap();
+            near(&segments.buffered(false), &[(0.0, 3.0), (9.0, 10.0)]);
+        }
+    }
+
+    #[test]
+    fn a_window_keeps_whole_frames_from_the_next_keyframe_on() {
+        for (mime, bytes) in [("video/mp4", CLIP), ("video/webm", VIDEO)] {
+            let mut segments = Segments::for_mime(mime);
+            segments.set_window(0.15, 0.95);
+            segments.append(bytes).unwrap();
+            near(&segments.buffered(false), &[(0.4, 0.9)]);
+        }
+    }
+
+    #[test]
+    fn another_type_needs_its_own_initialization_segment() {
+        let mut segments = Segments::for_mime("video/mp4");
+        segments.append(CLIP).unwrap();
+        segments.change_type("video/webm");
+        segments.set_offset(1.0);
+        segments.append(VIDEO).unwrap();
+        near(&segments.buffered(false), &[(0.0, 2.0)]);
+        {
+            let media = segments.media.as_ref().unwrap().lock().unwrap();
+            assert_eq!(media.video_configs.len(), 2);
+            assert_eq!(media.key_configs[&0], 0);
+            assert_eq!(media.key_configs[&1_000_000], 1);
+        }
+        segments.change_type("video/webm");
+        assert!(segments.append(&VIDEO[553..]).is_err());
+    }
+
+    #[test]
+    fn audio_that_changes_codec_reopens_its_decoder() {
+        const MP4: &[u8] = include_bytes!("../../../tests/fixtures/fragmented-audio.mp4");
+        const WEBM: &[u8] = include_bytes!("../../../tests/fixtures/stream-audio.webm");
+        let mut segments = Segments::for_mime("audio/mp4");
+        segments.append(MP4).unwrap();
+        let end = segments.end();
+        segments.change_type("audio/webm");
+        segments.set_offset(end + 1.0);
+        segments.append(WEBM).unwrap();
+        let media = segments.media.as_ref().unwrap().lock().unwrap();
+        assert_eq!(media.audio_configs.len(), 2);
+        let last = media.audio_chunks.last().unwrap().timestamp_us;
+        assert_eq!(media.chunk_configs.get(&last), Some(&1));
+        assert_eq!(
+            media.chunk_configs.get(&media.audio_chunks[0].timestamp_us),
+            None
         );
     }
 }

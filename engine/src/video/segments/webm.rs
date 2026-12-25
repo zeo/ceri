@@ -101,6 +101,10 @@ impl Stream {
         };
     }
 
+    pub(super) fn mid_cluster(&self) -> bool {
+        self.cluster.as_ref().is_some_and(|c| c.remaining.is_some())
+    }
+
     pub(super) fn pending_bytes(&self) -> usize {
         self.first_frame.as_ref().map_or(0, |v| v.data.len())
             + self.vorbis.as_ref().map_or(0, |a| a.data.len())

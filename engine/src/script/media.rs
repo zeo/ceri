@@ -3597,6 +3597,69 @@ mod tests {
     }
 
     #[test]
+    fn source_buffers_keep_their_offset_mode_window_and_type() {
+        let mut rt = stream_page();
+        rt.execute(
+            r#"
+            const v = document.getElementById('v'), ms = new MediaSource(), events = [];
+            let done = false;
+            function check(f) { try { f(); events.push('ok'); } catch (e) { events.push(e.name); } }
+            const state = b => events.push([b.mode, b.timestampOffset, b.appendWindowStart, b.appendWindowEnd].join(' '));
+            ms.onsourceopen = () => {
+                if (ms.sourceBuffers.length) { events.push('reopen'); done = true; return; }
+                const b = ms.addSourceBuffer('video/mp4');
+                state(b);
+                b.mode = 'sequence'; b.mode = 'other'; b.timestampOffset = 2.5;
+                b.appendWindowEnd = 9; b.appendWindowStart = 1;
+                state(b);
+                check(() => { b.timestampOffset = NaN; });
+                check(() => { b.appendWindowStart = 9; });
+                check(() => { b.appendWindowEnd = NaN; });
+                check(() => { b.appendWindowEnd = 0.5; });
+                check(() => b.changeType(''));
+                check(() => b.changeType('video/unknown'));
+                check(() => b.changeType('video/webm'));
+                b.abort();
+                state(b);
+                check(() => ms.setLiveSeekableRange(3, 2));
+                check(() => ms.setLiveSeekableRange(2, 8));
+                ms.duration = Infinity;
+                events.push(v.seekable.start(0) + '-' + v.seekable.end(0));
+                ms.clearLiveSeekableRange();
+                events.push(v.seekable.length);
+                b.appendBuffer(new Uint8Array(0));
+                check(() => { b.mode = 'segments'; });
+                check(() => { b.timestampOffset = 1; });
+                check(() => { b.appendWindowStart = 1; });
+                check(() => b.changeType('video/mp4'));
+                b.abort();
+                ms.endOfStream();
+                b.timestampOffset = 1;
+                events.push(ms.readyState);
+                const gone = ms.addSourceBuffer('audio/mp4');
+                ms.removeSourceBuffer(gone);
+                check(() => { gone.mode = 'sequence'; });
+            };
+            v.src = URL.createObjectURL(ms);
+        "#,
+        )
+        .unwrap();
+        pump_until(&mut rt, |rt| {
+            rt.evaluate_script("done").as_deref() == Ok("true")
+        });
+        assert_eq!(
+            rt.evaluate_script("events.join()").as_deref(),
+            Ok(concat!(
+                "segments 0 0 Infinity,sequence 2.5 1 9,",
+                "TypeError,TypeError,TypeError,TypeError,TypeError,NotSupportedError,ok,",
+                "sequence 2.5 0 Infinity,TypeError,ok,2-8,0,",
+                "InvalidStateError,InvalidStateError,InvalidStateError,InvalidStateError,",
+                "open,InvalidStateError,reopen"
+            ))
+        );
+    }
+
+    #[test]
     fn media_source_removal_is_async_and_exclusive() {
         let mut rt = stream_page();
         rt.execute(

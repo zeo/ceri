@@ -19,6 +19,17 @@ pub(in crate::script) enum Member {
     Append,
     RemoveRange,
     Abort,
+    Mode,
+    SetMode,
+    Offset,
+    SetOffset,
+    WindowStart,
+    SetWindowStart,
+    WindowEnd,
+    SetWindowEnd,
+    ChangeType,
+    SetLiveRange,
+    ClearLiveRange,
     RangeCount,
     Boundary(&'static str),
     Event(u32, &'static str),
@@ -90,11 +101,22 @@ pub(in crate::script) fn create(
     build.method(&source, "addSourceBuffer", native(Add), 1);
     build.method(&source, "removeSourceBuffer", native(Remove), 1);
     build.method(&source, "endOfStream", native(End), 0);
+    build.method(&source, "setLiveSeekableRange", native(SetLiveRange), 2);
+    build.method(&source, "clearLiveSeekableRange", native(ClearLiveRange), 0);
     build.getter(&buffer, "updating", native(Updating), None);
     build.getter(&buffer, "buffered", native(Buffered), None);
     build.method(&buffer, "appendBuffer", native(Append), 1);
     build.method(&buffer, "remove", native(RemoveRange), 2);
     build.method(&buffer, "abort", native(Abort), 0);
+    build.method(&buffer, "changeType", native(ChangeType), 1);
+    for (name, get, set) in [
+        ("mode", Mode, SetMode),
+        ("timestampOffset", Offset, SetOffset),
+        ("appendWindowStart", WindowStart, SetWindowStart),
+        ("appendWindowEnd", WindowEnd, SetWindowEnd),
+    ] {
+        build.getter(&buffer, name, native(get), Some(native(set)));
+    }
     let ranges = new_object(JsObject::with_prototype(
         Some(object_prototype.clone()),
         ObjectClass::Ordinary,
@@ -144,6 +166,7 @@ pub(super) struct Playback {
     duration: f64,
     buffers: Vec<Buffer>,
     buffered: Ranges,
+    live: Option<(f64, f64)>,
 }
 
 enum Update {
@@ -157,6 +180,8 @@ struct Buffer {
     segments: Segments,
     pending: Option<Update>,
     revision: u64,
+    // what the page set as the append window, in seconds
+    window: (f64, f64),
 }
 
 impl Buffer {
@@ -315,6 +340,7 @@ impl ScriptRuntime {
             duration: f64::NAN,
             buffers: Vec::new(),
             buffered: Vec::new(),
+            live: None,
         }));
         self.stream_event(key, "sourceopen");
         true
@@ -467,6 +493,13 @@ impl ScriptRuntime {
         if let Some(stream) = el.window()
             && !(seekable && stream.duration.is_finite())
         {
+            if seekable && let Some(live) = el.stream.as_ref().and_then(|s| s.live) {
+                let (start, end) = match (stream.buffered.first(), stream.buffered.last()) {
+                    (Some(first), Some(last)) => (live.0.min(first.0), live.1.max(last.1)),
+                    _ => live,
+                };
+                return self.ranges(&[(start, end)]);
+            }
             return self.ranges(stream.buffered);
         }
         let duration = el.duration();
@@ -604,6 +637,15 @@ impl ScriptRuntime {
         }
     }
 
+    fn reopen_stream(&mut self, node: NodeId) {
+        let stream = self.stream_mut(node);
+        if std::mem::take(&mut stream.ended) {
+            stream.refresh_ranges();
+            let key = id(&stream.source);
+            self.stream_event(key, "sourceopen");
+        }
+    }
+
     fn call_source_buffer(
         &mut self,
         member: Member,
@@ -619,9 +661,29 @@ impl ScriptRuntime {
         } else {
             None
         };
+        let number = match member {
+            SetOffset => self.media_number(first.clone(), "timestampOffset")?,
+            SetWindowStart => self.media_number(first.clone(), "appendWindowStart")?,
+            SetWindowEnd => self.coerce_number(first.clone())?,
+            _ => 0.0,
+        };
+        let text = match member {
+            SetMode | ChangeType => self.coerce_string(first.clone())?,
+            _ => Default::default(),
+        };
+        if matches!(member, SetMode) && !matches!(&*text, "segments" | "sequence") {
+            return Ok(Value::Undefined);
+        }
+        if matches!(member, ChangeType) && text.is_empty() {
+            return Err(self.type_error("Expected a media type"));
+        }
         let Some(&node) = self.media.mse.buffers.get(&buffer) else {
-            if matches!(member, Updating) {
-                return Ok(Value::Bool(false));
+            match member {
+                Updating => return Ok(Value::Bool(false)),
+                Mode => return Ok(Value::String("segments".into())),
+                Offset | WindowStart => return Ok(Value::Number(0.0)),
+                WindowEnd => return Ok(Value::Number(f64::INFINITY)),
+                _ => {}
             }
             return Err(self.stream_error("InvalidStateError"));
         };
@@ -631,11 +693,56 @@ impl ScriptRuntime {
         let update = match member {
             Updating => return Ok(Value::Bool(b.pending.is_some())),
             Buffered => return Ok(self.ranges(&b.segments.buffered(stream.ended))),
+            Mode => {
+                let mode = if b.segments.sequence() {
+                    "sequence"
+                } else {
+                    "segments"
+                };
+                return Ok(Value::String(mode.into()));
+            }
+            Offset => return Ok(Value::Number(b.segments.offset())),
+            WindowStart => return Ok(Value::Number(b.window.0)),
+            WindowEnd => return Ok(Value::Number(b.window.1)),
             Abort if !stream.ended && !matches!(b.pending, Some(Update::Remove(..))) => {
                 self.cancel_update(node, buffer);
+                let b = &mut self.stream_mut(node).buffers[index];
+                b.window = (0.0, f64::INFINITY);
+                b.segments.set_window(b.window.0, b.window.1);
                 return Ok(Value::Undefined);
             }
             _ if b.pending.is_some() => return Err(self.stream_error("InvalidStateError")),
+            SetWindowStart | SetWindowEnd => {
+                let window = if matches!(member, SetWindowStart) {
+                    (number, b.window.1)
+                } else {
+                    (b.window.0, number)
+                };
+                if window.0 < 0.0 || window.1.is_nan() || window.1 <= window.0 {
+                    return Err(self.type_error("Invalid append window"));
+                }
+                let b = &mut self.stream_mut(node).buffers[index];
+                b.window = window;
+                b.segments.set_window(window.0, window.1);
+                return Ok(Value::Undefined);
+            }
+            SetMode | SetOffset | ChangeType => {
+                if matches!(member, ChangeType) {
+                    if !self.stream_type_supported(&text) {
+                        return Err(self.stream_error("NotSupportedError"));
+                    }
+                } else if b.segments.mid_segment() {
+                    return Err(self.stream_error("InvalidStateError"));
+                }
+                self.reopen_stream(node);
+                let segments = &mut self.stream_mut(node).buffers[index].segments;
+                match member {
+                    SetMode => segments.set_sequence(&*text == "sequence"),
+                    SetOffset => segments.set_offset(number),
+                    _ => segments.change_type(&text),
+                }
+                return Ok(Value::Undefined);
+            }
             RemoveRange => {
                 let (start, end) = removal.unwrap();
                 if stream.duration.is_nan()
@@ -667,19 +774,11 @@ impl ScriptRuntime {
             }
             _ => return Err(self.stream_error("InvalidStateError")),
         };
-        let stream = self.stream_mut(node);
-        let reopen = std::mem::take(&mut stream.ended);
-        if reopen {
-            stream.refresh_ranges();
-        }
-        let key = id(&stream.source);
-        let b = &mut stream.buffers[index];
+        self.reopen_stream(node);
+        let b = &mut self.stream_mut(node).buffers[index];
         b.pending = Some(update);
         b.revision += 1;
         let revision = b.revision;
-        if reopen {
-            self.stream_event(key, "sourceopen");
-        }
         self.stream_event(buffer, "updatestart");
         self.schedule_native_task(native(Process(buffer, revision)));
         Ok(Value::Undefined)
@@ -748,13 +847,36 @@ impl ScriptRuntime {
         let Some(key) = target(&this) else {
             return Err(self.type_error("Illegal invocation"));
         };
-        if matches!(member, Updating | Buffered | Append | RemoveRange | Abort) {
+        if matches!(
+            member,
+            Updating
+                | Buffered
+                | Append
+                | RemoveRange
+                | Abort
+                | Mode
+                | SetMode
+                | Offset
+                | SetOffset
+                | WindowStart
+                | SetWindowStart
+                | WindowEnd
+                | SetWindowEnd
+                | ChangeType
+        ) {
             return self.call_source_buffer(member, key, first, arguments.get(1));
         }
         let duration = if matches!(member, SetDuration) {
             self.coerce_number(first.clone())?
         } else {
             f64::NAN
+        };
+        let live = if matches!(member, SetLiveRange) {
+            let start = self.media_number(first.clone(), "start")?;
+            let end = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+            Some((start, self.media_number(end, "end")?))
+        } else {
+            None
         };
         let requested_tracks = if matches!(member, Add) {
             let mime = self.coerce_string(first.clone())?;
@@ -810,6 +932,7 @@ impl ScriptRuntime {
                     segments: Segments::for_mime(&mime),
                     pending: None,
                     revision: 0,
+                    window: (0.0, f64::INFINITY),
                 });
                 self.sync_buffers(node, false, "addsourcebuffer");
                 return Ok(Value::Object(obj));
@@ -853,6 +976,12 @@ impl ScriptRuntime {
                 }
                 self.sync_buffers(node, false, "removesourcebuffer");
                 self.refresh_stream(node, None);
+            }
+            SetLiveRange | ClearLiveRange => {
+                if live.is_some_and(|(start, end)| start < 0.0 || start > end) {
+                    return Err(self.type_error("Invalid live seekable range"));
+                }
+                self.stream_mut(node).live = live;
             }
             _ if stream.buffers.iter().any(|b| b.pending.is_some()) => {
                 return Err(self.stream_error("InvalidStateError"));
