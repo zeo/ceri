@@ -1686,16 +1686,41 @@ impl FontSource for SingleFaceSource {
 }
 
 pub(crate) type WebFontFetcher = Rc<dyn Fn(&str) -> Option<Vec<u8>>>;
-type WebFontLoader = Rc<dyn Fn() -> Option<Rc<FontFace>>>;
+
+// sends for the bytes of a url and answers whether they are still on their way
+pub(crate) type WebFontSender = Rc<dyn Fn(&str) -> bool>;
+
+// where the bytes of an @font-face rule come from
+pub(crate) struct WebFontSource {
+    // tells the face apart from others, so a sheet that is read again keeps the ones it loaded
+    pub(crate) key: String,
+    // sends for the bytes and answers whether they are still on their way
+    pub(crate) coming: Rc<dyn Fn() -> bool>,
+    pub(crate) loader: Rc<dyn Fn() -> Option<Rc<FontFace>>>,
+}
 
 struct LazyWebFace {
-    loader: WebFontLoader,
+    source: WebFontSource,
+    // text is set without the face until its bytes are here
+    waiting: Cell<bool>,
     loaded: std::cell::OnceCell<Option<Rc<FontFace>>>,
 }
 
 impl LazyWebFace {
     fn resolve(&self) -> Option<Rc<FontFace>> {
-        self.loaded.get_or_init(|| (self.loader)()).clone()
+        if let Some(loaded) = self.loaded.get() {
+            return loaded.clone();
+        }
+        if self.waiting.get() || (self.source.coming)() {
+            self.waiting.set(true);
+            return None;
+        }
+        self.load()
+    }
+
+    fn load(&self) -> Option<Rc<FontFace>> {
+        self.waiting.set(false);
+        self.loaded.get_or_init(|| (self.source.loader)()).clone()
     }
 }
 
@@ -1732,6 +1757,9 @@ fn range_contains(ranges: &[(u32, u32)], character: char) -> bool {
         .iter()
         .any(|&(first, last)| (first..=last).contains(&point))
 }
+
+#[derive(Default)]
+pub(crate) struct LoadedFaces(Vec<Rc<LazyWebFace>>);
 
 type PrimaryFace = (Rc<FontFace>, FaceRange);
 
@@ -1844,6 +1872,8 @@ pub struct FontSet {
     source: Option<Rc<dyn FontSource>>,
     web_faces: RefCell<Vec<WebFace>>,
     web_font_fetcher: RefCell<Option<WebFontFetcher>>,
+    // none where text waits for its faces
+    web_font_sender: RefCell<Option<WebFontSender>>,
     // cached answer to whether any registered web face actually loads when no system source exists
     has_usable_web_face: Cell<Option<bool>>,
     // counts the changes to the web faces, which change what text measures
@@ -1908,6 +1938,7 @@ impl FontSet {
             source: None,
             web_faces: RefCell::default(),
             web_font_fetcher: RefCell::default(),
+            web_font_sender: RefCell::default(),
             has_usable_web_face: Cell::new(None),
             web_face_changes: Cell::new(0),
             stacks: RefCell::default(),
@@ -1925,6 +1956,56 @@ impl FontSet {
 
     pub(crate) fn web_font_fetcher(&self) -> Option<WebFontFetcher> {
         self.web_font_fetcher.borrow().clone()
+    }
+
+    pub(crate) fn set_web_font_sender(&self, sender: Option<WebFontSender>) {
+        *self.web_font_sender.borrow_mut() = sender;
+    }
+
+    pub(crate) fn web_font_sender(&self) -> Option<WebFontSender> {
+        self.web_font_sender.borrow().clone()
+    }
+
+    fn waiting_faces(&self) -> Vec<Rc<LazyWebFace>> {
+        self.web_faces
+            .borrow()
+            .iter()
+            .filter_map(|web| match &web.source {
+                FaceSource::Lazy(lazy) if lazy.waiting.get() => Some(lazy.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // whether text is set without a face whose bytes are on their way
+    pub(crate) fn awaits_web_faces(&self) -> bool {
+        !self.waiting_faces().is_empty()
+    }
+
+    // takes the faces whose bytes have come, or waits for all of them, and answers whether text
+    // has to be set again
+    pub(crate) fn settle_web_faces(&self, wait: bool) -> bool {
+        let mut settled = false;
+        for face in self.waiting_faces() {
+            if wait || !(face.source.coming)() {
+                face.load();
+                settled = true;
+            }
+        }
+        if settled {
+            self.forget_answers();
+        }
+        settled
+    }
+
+    // what was answered with the web faces there were before
+    fn forget_answers(&self) {
+        self.has_usable_web_face.set(None);
+        self.web_face_changes.set(self.web_face_changes.get() + 1);
+        self.stacks.borrow_mut().clear();
+        self.primaries.borrow_mut().clear();
+        self.fallbacks.borrow_mut().clear();
+        self.shaped.borrow_mut().clear();
     }
 
     // the same system faces with no page's web fonts, for a page that runs apart
@@ -2003,17 +2084,31 @@ impl FontSet {
         family: &str,
         used_for: FaceRange,
         ranges: Vec<(u32, u32)>,
-        loader: Rc<dyn Fn() -> Option<Rc<FontFace>>>,
+        source: WebFontSource,
+        loaded: &LoadedFaces,
     ) {
-        self.push_web_face(
-            family,
-            used_for,
-            ranges,
-            FaceSource::Lazy(Rc::new(LazyWebFace {
-                loader,
+        // rules that differ only in what they are used for share one face
+        let known = {
+            let faces = self.web_faces.borrow();
+            let named = faces.iter().filter_map(|web| match &web.source {
+                FaceSource::Lazy(face) => Some(face),
+                FaceSource::Ready(_) => None,
+            });
+            loaded
+                .0
+                .iter()
+                .chain(named)
+                .find(|face| face.source.key == source.key)
+                .cloned()
+        };
+        let face = known.unwrap_or_else(|| {
+            Rc::new(LazyWebFace {
+                source,
+                waiting: Cell::new(false),
                 loaded: std::cell::OnceCell::new(),
-            })),
-        );
+            })
+        });
+        self.push_web_face(family, used_for, ranges, FaceSource::Lazy(face));
     }
 
     fn push_web_face(
@@ -2029,26 +2124,28 @@ impl FontSet {
             ranges: ranges.into(),
             source,
         });
-        self.has_usable_web_face.set(None);
-        self.web_face_changes.set(self.web_face_changes.get() + 1);
-        self.stacks.borrow_mut().clear();
-        self.primaries.borrow_mut().clear();
-        self.fallbacks.borrow_mut().clear();
-        self.shaped.borrow_mut().clear();
+        self.forget_answers();
     }
 
-    pub(crate) fn clear_web_faces(&self) {
-        if !self.web_faces.borrow().is_empty() {
-            self.web_faces.borrow_mut().clear();
-            self.has_usable_web_face.set(None);
-            self.web_face_changes.set(self.web_face_changes.get() + 1);
-            self.stacks.borrow_mut().clear();
-            self.primaries.borrow_mut().clear();
-            self.fallbacks.borrow_mut().clear();
-            self.shaped.borrow_mut().clear();
+    // answers with the faces that had loaded, for the rules that name them again
+    pub(crate) fn clear_web_faces(&self) -> LoadedFaces {
+        let faces = self.web_faces.take();
+        if !faces.is_empty() {
+            self.forget_answers();
             self.glyphs.borrow_mut().clear();
             self.color_glyphs.borrow_mut().clear();
         }
+        LoadedFaces(
+            faces
+                .into_iter()
+                .filter_map(|web| match web.source {
+                    FaceSource::Lazy(lazy) if matches!(lazy.loaded.get(), Some(Some(_))) => {
+                        Some(lazy)
+                    }
+                    _ => None,
+                })
+                .collect(),
+        )
     }
 
     // releases shape and rasterized glyph caches that regenerate on demand
@@ -2580,7 +2677,18 @@ impl FontSet {
             .borrow()
             .get(index)
             .map(|web| web.source.clone());
-        source.is_some_and(|source| source.resolve().is_some())
+        match source {
+            // a script that asks for a face gets it in place
+            Some(FaceSource::Lazy(face)) => {
+                let waited = face.waiting.get();
+                let loaded = face.load().is_some();
+                if waited {
+                    self.forget_answers();
+                }
+                loaded
+            }
+            source => source.is_some(),
+        }
     }
 
     // the places of the web faces that set a text in a style: of a family's faces nearest to
@@ -3703,6 +3811,14 @@ pub(crate) mod tests {
         );
     }
 
+    fn in_place(key: &str, loader: impl Fn() -> Option<Rc<FontFace>> + 'static) -> WebFontSource {
+        WebFontSource {
+            key: key.to_string(),
+            coming: Rc::new(|| false),
+            loader: Rc::new(loader),
+        }
+    }
+
     #[test]
     fn lazy_web_faces_load_only_matching_unicode_ranges() {
         let fonts = FontSet::builtin();
@@ -3714,19 +3830,21 @@ pub(crate) mod tests {
             "Lazy Face",
             weights(400, 400),
             vec![(0x0400, 0x04ff)],
-            Rc::new(move || {
+            in_place("cyrillic", move || {
                 cyrillic_count.set(cyrillic_count.get() + 1);
                 FontFace::parse(synthetic_font()).ok().map(Rc::new)
             }),
+            &LoadedFaces::default(),
         );
         fonts.add_lazy_web_face(
             "Lazy Face",
             weights(400, 400),
             vec![(0x0000, 0x00ff)],
-            Rc::new(move || {
+            in_place("latin", move || {
                 latin_count.set(latin_count.get() + 1);
                 FontFace::parse(synthetic_font()).ok().map(Rc::new)
             }),
+            &LoadedFaces::default(),
         );
         assert_eq!(latin_loads.get(), 0);
         assert_eq!(cyrillic_loads.get(), 0);
@@ -3761,10 +3879,11 @@ pub(crate) mod tests {
             "Missing Face",
             weights(400, 400),
             Vec::new(),
-            Rc::new(move || {
+            in_place("missing", move || {
                 count.set(count.get() + 1);
                 None
             }),
+            &LoadedFaces::default(),
         );
         assert!(fonts.is_builtin());
         assert!(fonts.is_builtin());

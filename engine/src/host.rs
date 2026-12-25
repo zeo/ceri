@@ -2020,12 +2020,15 @@ fn answer(
         EngineWorkerCommand::PrintPdf {
             request_id,
             options,
-        } => EngineWorkerEvent::Pdf {
-            request_id,
-            result: host
-                .render_print_pages(options)
-                .and_then(|document| encode_pdf(&document)),
-        },
+        } => {
+            host.browser.await_fonts();
+            EngineWorkerEvent::Pdf {
+                request_id,
+                result: host
+                    .render_print_pages(options)
+                    .and_then(|document| encode_pdf(&document)),
+            }
+        }
         EngineWorkerCommand::Input { request_id, event } => EngineWorkerEvent::Input {
             request_id,
             result: host.input(event),
@@ -9531,6 +9534,91 @@ b
         worker.evaluate("log.length").expect("evaluate");
         assert_eq!(wait_for(&mut worker, read).as_deref(), Ok("4"));
         assert!(started.elapsed() < Duration::from_millis(600));
+        worker.shutdown();
+    }
+
+    // a page whose font takes a while, or never comes
+    #[derive(Clone, Copy)]
+    struct FontSite;
+
+    impl ResourceProvider for FontSite {
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            let (kind, body) = match url.path() {
+                "/slow.woff2" => {
+                    thread::sleep(Duration::from_millis(700));
+                    let font = concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/fixtures/fonts/ceri-test.woff2"
+                    );
+                    ("font/woff2", std::fs::read(font).expect("the font"))
+                }
+                "/" => (
+                    "text/html",
+                    b"<style>
+                    @font-face { font-family: Slow; src: url(/slow.woff2) }
+                    @font-face { font-family: Slow; font-weight: 700; src: url(/slow.woff2) }
+                    </style><body style='margin: 0; background: rgb(255, 0, 0)'>
+                    <span id=text style='font: 20px Slow'>A A</span>
+                    <script>
+                    const width = () => text.getBoundingClientRect().width;
+                    const log = [];
+                    addEventListener('load', () => log.push('load', width()));
+                    log.push(width(), document.fonts.status);
+                    document.fonts.ready.then(() => log.push('ready', width()));
+                    </script>"
+                        .to_vec(),
+                ),
+                _ => return Ok(None),
+            };
+            Ok(Some(Resource::new(kind, body)))
+        }
+
+        fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+            Some(Arc::new(*self))
+        }
+    }
+
+    #[test]
+    fn text_is_drawn_while_its_font_is_on_its_way() {
+        let page = || {
+            let resources = ResourceBundle::default();
+            Ok(Browser::with_resource_provider(resources, Rc::new(FontSite)).with_web_mode(true))
+        };
+        let view = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        let mut worker = EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker");
+        let started = Instant::now();
+        worker.navigate("https://font.test/").expect("navigate");
+        worker.render().expect("render");
+        let picture = |event| match event {
+            EngineWorkerEvent::Frame {
+                result: Ok(Some(frame)),
+                ..
+            } => Some(frame.canvas.rgba_pixels().to_vec()),
+            _ => None,
+        };
+        let before = wait_for(&mut worker, picture);
+        assert!(started.elapsed() < Duration::from_millis(600));
+        wait_for(&mut worker, |event| {
+            matches!(event, EngineWorkerEvent::Invalidated).then_some(())
+        });
+        let log = loop {
+            worker.evaluate("log.join()").expect("evaluate");
+            let log = wait_for(&mut worker, |event| match event {
+                EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+                _ => None,
+            });
+            let log = log.expect("the log");
+            if log.contains("load,") {
+                break log;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{log}");
+        };
+        assert_eq!(log, "36,loading,ready,30,load,30");
+        worker.render().expect("render");
+        assert!(wait_for(&mut worker, picture) != before);
         worker.shutdown();
     }
 

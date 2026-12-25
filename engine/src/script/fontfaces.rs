@@ -7,7 +7,7 @@ use super::realm::{Builder, Native};
 use super::*;
 use crate::css::FontFaceSource;
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FontMember {
@@ -352,6 +352,61 @@ impl ScriptRuntime {
         }
     }
 
+    pub(super) fn fonts_pending(&self) -> bool {
+        (self.layout_inputs.as_ref()).is_some_and(|inputs| inputs.borrow().fonts.awaits_web_faces())
+    }
+
+    // sends for a face the page's text needs. the first ones hold the page's thread for a moment,
+    // as a face that is close by would otherwise have the text drawn twice
+    pub(crate) fn web_font_sender(&self) -> crate::font::WebFontSender {
+        const HOLD: Duration = Duration::from_millis(100);
+        let provider = self.resource_provider.clone();
+        let ahead = self.ahead.clone();
+        let until = Cell::new(None);
+        Rc::new(move |url| {
+            let Some(provider) = &provider else {
+                return false;
+            };
+            let Ok(url) = AppUrl::parse_web(url) else {
+                return false;
+            };
+            let Some(id) = provider.read_ahead(&ResourceRequest::get(url), true) else {
+                return false;
+            };
+            let until = until.get().unwrap_or_else(|| {
+                let end = Instant::now() + HOLD;
+                until.set(Some(end));
+                end
+            });
+            while ahead.is_coming(id) {
+                if Instant::now() >= until {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            false
+        })
+    }
+
+    // sets the page's text with the faces that have come since it was last set
+    pub(crate) fn settle_web_faces(&mut self, wait: bool) -> bool {
+        let _heap = heap::enter(self.heap_id);
+        let fonts = self.canvas_fonts();
+        if !fonts.settle_web_faces(wait) {
+            return false;
+        }
+        self.clear_measured();
+        self.sheet_faces();
+        if !fonts.awaits_web_faces() {
+            if let Some(ready) = self.fonts_ready.take() {
+                let set = self.font_set();
+                self.settle_promise(&ready, PromiseOutcome::Fulfilled(set));
+            }
+            self.release_page_load();
+        }
+        true
+    }
+
     fn load_face(&mut self, object: &ObjectHandle) {
         let Some(state) = Self::face_state(&Value::Object(object.clone())) else {
             return;
@@ -580,8 +635,22 @@ impl ScriptRuntime {
                 }
                 Ok(Value::Undefined)
             }
-            M::Ready => Ok(Value::Promise(self.fulfilled_promise(this))),
-            M::SetStatus => Ok(Value::String("loaded".into())),
+            M::Ready => {
+                // the page's text sends for the faces it needs
+                drop(self.measure());
+                if !self.fonts_pending() {
+                    return Ok(Value::Promise(self.fulfilled_promise(this)));
+                }
+                let ready = self.fonts_ready.get_or_insert_with(Self::pending_promise);
+                Ok(Value::Promise(ready.clone()))
+            }
+            M::SetStatus => Ok(Value::String(
+                match self.fonts_pending() {
+                    true => "loading",
+                    false => "loaded",
+                }
+                .into(),
+            )),
             M::SetLoad | M::Check => {
                 let font = self.coerce_string(first)?;
                 let text = match arguments.get(1) {

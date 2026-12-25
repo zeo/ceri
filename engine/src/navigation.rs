@@ -2002,6 +2002,7 @@ struct Painted {
     canvases: Vec<ImageLayer>,
     scale: f32,
     fonts: Rc<FontSet>,
+    font_changes: u64,
     canvas: Arc<Canvas>,
     // the frame before `canvas`, kept while whoever was handed `canvas` still holds it, and
     // the areas that changed from it to `canvas`; the next frame is painted over it instead
@@ -2045,6 +2046,10 @@ impl LayoutKey {
             (
                 self.stylesheet != other.stylesheet,
                 "frame: layout key moved by sheet",
+            ),
+            (
+                self.fonts != other.fonts,
+                "frame: layout key moved by a web font",
             ),
             (
                 self.viewport != other.viewport || self.scale != other.scale,
@@ -2104,6 +2109,8 @@ impl LayoutKey {
 struct LayoutKey {
     document: (Option<u64>, *const RefCell<Document>, u64),
     stylesheet: SheetIdentity,
+    // web fonts that come once text was set without them
+    fonts: u64,
     viewport: Size,
     scale: f32,
     state: StyleState,
@@ -3035,6 +3042,13 @@ impl Browser {
         })
     }
 
+    // waits for the faces its text is still set without
+    pub(crate) fn await_fonts(&mut self) {
+        if let Some(page) = &mut self.page {
+            page.runtime.settle_web_faces(true);
+        }
+    }
+
     pub fn navigate(&mut self, input: &str) -> Result<NavigationStatus, NavigationError> {
         let url = if self.web_mode {
             match AppUrl::parse_web(input) {
@@ -3291,6 +3305,8 @@ impl Browser {
         }
         self.fonts
             .set_web_font_fetcher(Some(self.web_font_fetcher(&runtime)));
+        let sender = (self.draws_early && self.web_mode).then(|| runtime.web_font_sender());
+        self.fonts.set_web_font_sender(sender);
         load_web_fonts(&load, &self.fonts, &base, &parsed_stylesheet, &policies);
         runtime.report_refusals();
         let layout_inputs = self.layout_inputs(parsed_stylesheet, sheets, &document.borrow());
@@ -5806,6 +5822,7 @@ impl Browser {
                 document.version(),
             ),
             stylesheet: SheetIdentity::of(stylesheet),
+            fonts: self.fonts.web_face_changes(),
             viewport,
             scale: eff_dpr,
             state: keyed_state,
@@ -5824,6 +5841,7 @@ impl Browser {
             let last = &cached.key;
             let scroll_only = last.document == key.document
                 && last.stylesheet == key.stylesheet
+                && last.fonts == key.fonts
                 && last.viewport == key.viewport
                 && last.scale == key.scale
                 && last.selections == key.selections
@@ -5849,6 +5867,7 @@ impl Browser {
             let clock = last.state.clock;
             let same_but_clock = last.document == key.document
                 && last.stylesheet == key.stylesheet
+                && last.fonts == key.fonts
                 && last.viewport == key.viewport
                 && last.scale == key.scale
                 && last.selections == key.selections
@@ -5867,6 +5886,7 @@ impl Browser {
             let clock = last.state.clock;
             let clock_only = last.document == key.document
                 && last.stylesheet == key.stylesheet
+                && last.fonts == key.fonts
                 && last.viewport == key.viewport
                 && last.scale == key.scale
                 && last.selections == key.selections
@@ -6137,6 +6157,7 @@ impl Browser {
                 && last.planes == planes
                 && last.canvas.background == base
                 && Rc::ptr_eq(&last.fonts, &self.fonts)
+                && last.font_changes == self.fonts.web_face_changes()
         };
         let scrolled = painted
             .as_ref()
@@ -6249,6 +6270,7 @@ impl Browser {
             canvases,
             scale: device_pixel_ratio,
             fonts: self.fonts.clone(),
+            font_changes: self.fonts.web_face_changes(),
             canvas: canvas.clone(),
             spare,
             behind,
@@ -7733,7 +7755,8 @@ fn load_web_fonts(
     stylesheet: &Stylesheet,
     policies: &Policies,
 ) {
-    fonts.clear_web_faces();
+    let loaded = fonts.clear_web_faces();
+    let sender = fonts.web_font_sender();
     // every rule takes a face, even one that cannot load, as document.fonts finds a rule's face
     // by the rule's place in the sheet
     let fetcher = fonts.web_font_fetcher();
@@ -7763,6 +7786,25 @@ fn load_web_fonts(
         let inline = matches!(sources.first(), Some(FontFaceSource::Url(url)) if is_data_url(url));
         let adjust = rule.adjust;
         let installed = fonts.source();
+        let key = format!("{} {sources:?} {adjust:?}", base.origin());
+        // the first source a face can come from, when it has to be sent for
+        let first = sources
+            .iter()
+            .find(|source| match source {
+                FontFaceSource::Local(name) => {
+                    (installed.as_ref()).is_some_and(|installed| installed.local(name).is_some())
+                }
+                FontFaceSource::Url(_) => true,
+            })
+            .and_then(|source| match source {
+                FontFaceSource::Url(url) if !is_data_url(url) => Some(url.clone()),
+                _ => None,
+            });
+        let sender = sender.clone().zip(first);
+        let coming: Rc<dyn Fn() -> bool> = match sender {
+            Some((sender, url)) => Rc::new(move || sender(&url)),
+            None => Rc::new(|| false),
+        };
         let resolve = move |fetch: &dyn Fn(&str) -> Option<Vec<u8>>| {
             sources.iter().find_map(|source| {
                 let bytes = match source {
@@ -7788,7 +7830,12 @@ fn load_web_fonts(
                 &rule.family,
                 rule.used_for,
                 rule.ranges.clone(),
-                Rc::new(move || resolve(&*fetcher)),
+                crate::font::WebFontSource {
+                    key,
+                    coming,
+                    loader: Rc::new(move || resolve(&*fetcher)),
+                },
+                &loaded,
             ),
             None => {
                 let fetch = |url: &str| {
@@ -7801,7 +7848,12 @@ fn load_web_fonts(
                         fonts.add_web_face(family, rule.used_for, ranges, face);
                     }
                     None => {
-                        fonts.add_lazy_web_face(family, rule.used_for, ranges, Rc::new(|| None))
+                        let nothing = crate::font::WebFontSource {
+                            key,
+                            coming: Rc::new(|| false),
+                            loader: Rc::new(|| None),
+                        };
+                        fonts.add_lazy_web_face(family, rule.used_for, ranges, nothing, &loaded);
                     }
                 }
             }

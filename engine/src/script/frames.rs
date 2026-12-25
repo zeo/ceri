@@ -574,9 +574,9 @@ impl ScriptRuntime {
             .any(|(owner, target)| self.foreign_target(owner) == Some(target))
     }
 
-    // whether the page's own load event has to wait for a frame or an element
+    // whether the page's own load event has to wait for a frame, an element or a font
     pub(super) fn page_load_waits(&self) -> bool {
-        self.foreign_pending() || self.element_pending()
+        self.foreign_pending() || self.element_pending() || self.fonts_pending()
     }
 
     pub(super) fn release_page_load(&mut self) {
