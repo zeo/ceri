@@ -75,10 +75,10 @@ impl Vector {
     }
 }
 
-// the picture's mip chain, halved down to a pixel the first time a draw shrinks it past half;
+// the next smaller mip, built only when a draw needs it (a half-size thumbnail needs one);
 // a picture is no longer written once it is shared, so the chain never goes stale
 #[derive(Default)]
-pub(crate) struct Levels(std::sync::OnceLock<Vec<Image>>);
+pub(crate) struct Levels(std::sync::OnceLock<Option<Box<Image>>>);
 
 impl Clone for Levels {
     fn clone(&self) -> Self {
@@ -112,17 +112,15 @@ impl Image {
     // level 0 is the picture itself, and each one after it half the one before, every pixel
     // the mean of a two by two block in premultiplied alpha, as skia builds its mipmaps
     pub(crate) fn level(&self, index: usize) -> &Image {
-        if index == 0 {
-            return self;
+        let mut current = self;
+        for _ in 0..index {
+            let Some(next) = current.levels.0.get_or_init(|| current.halved().map(Box::new))
+            else {
+                break;
+            };
+            current = next;
         }
-        let chain = self.levels.0.get_or_init(|| {
-            let mut chain: Vec<Image> = Vec::new();
-            while let Some(next) = chain.last().unwrap_or(self).halved() {
-                chain.push(next);
-            }
-            chain
-        });
-        chain.get(index - 1).or(chain.last()).unwrap_or(self)
+        current
     }
 
     fn halved(&self) -> Option<Image> {
@@ -133,12 +131,31 @@ impl Image {
         let mut pixels = Vec::with_capacity(width as usize * height as usize);
         for row in 0..height {
             for column in 0..width {
+                let x = column * 2;
+                let y = row * 2;
+                let x1 = (x + 1).min(self.width - 1);
+                let y1 = (y + 1).min(self.height - 1);
+                let texels = [
+                    self.pixel(x, y),
+                    self.pixel(x1, y),
+                    self.pixel(x, y1),
+                    self.pixel(x1, y1),
+                ];
+                // With four opaque texels the alpha weighting cancels out exactly.
+                if texels.iter().all(|texel| texel.alpha == 255) {
+                    let [a, b, c, d] = texels;
+                    let mean = |a, b, c, d| {
+                        ((u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d) + 2) / 4) as u8
+                    };
+                    pixels.push(Color::opaque(
+                        mean(a.red, b.red, c.red, d.red),
+                        mean(a.green, b.green, c.green, d.green),
+                        mean(a.blue, b.blue, c.blue, d.blue),
+                    ));
+                    continue;
+                }
                 let mut sum = [0_u32; 4];
-                for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let texel = self.pixel(
-                        (column * 2 + x).min(self.width - 1),
-                        (row * 2 + y).min(self.height - 1),
-                    );
+                for texel in texels {
                     let alpha = u32::from(texel.alpha);
                     sum[0] += u32::from(texel.red) * alpha;
                     sum[1] += u32::from(texel.green) * alpha;
@@ -620,6 +637,67 @@ fn parse_dimension(value: f32, name: &str) -> Result<u32, ImageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mip_chain_only_builds_requested_levels_and_clamps_at_one_pixel() {
+        let image = Image::new(31, 33);
+        let half = image.level(1);
+        assert_eq!((half.width, half.height), (15, 16));
+        assert!(half.levels.0.get().is_none());
+        let quarter = image.level(2);
+        assert!(std::ptr::eq(half.level(1), quarter));
+        assert_eq!((quarter.width, quarter.height), (7, 8));
+        assert!(quarter.levels.0.get().is_none());
+        let one = image.level(5);
+        assert_eq!((one.width, one.height), (1, 1));
+        assert!(std::ptr::eq(image.level(usize::MAX), one));
+    }
+
+    #[test]
+    fn mip_filter_keeps_alpha_weighting_and_single_axis_edges() {
+        let mut transparent = Image::new(2, 2);
+        transparent.pixels.fill(Color::rgba(255, 7, 91, 0));
+        assert_eq!(transparent.level(1).pixel(0, 0), Color::transparent());
+        for (width, height) in [(1, 7), (9, 1), (17, 15)] {
+            let mut image = Image::new(width, height);
+            for (i, texel) in image.pixels.iter_mut().enumerate() {
+                *texel = Color::rgba(
+                    (17 * i) as u8,
+                    (253 * i) as u8,
+                    (127 * i) as u8,
+                    match i % 17 {
+                        9 => 0,
+                        13 => 11,
+                        _ => 255,
+                    },
+                );
+            }
+            let mip = image.level(1);
+            for row in 0..mip.height {
+                for col in 0..mip.width {
+                    let mut sum = [0_u32; 4];
+                    for y in 0..2 {
+                        for x in 0..2 {
+                            let c = image.pixel(
+                                (col * 2 + x).min(width - 1),
+                                (row * 2 + y).min(height - 1),
+                            );
+                            let a = u32::from(c.alpha);
+                            for (i, v) in [c.red, c.green, c.blue].into_iter().enumerate() {
+                                sum[i] += u32::from(v) * a;
+                            }
+                            sum[3] += a;
+                        }
+                    }
+                    let channel = |i: usize| ((sum[i] + sum[3] / 2) / sum[3].max(1)) as u8;
+                    let expected = Color::rgba(
+                        channel(0), channel(1), channel(2), ((sum[3] + 2) / 4) as u8,
+                    );
+                    assert_eq!(mip.pixel(col, row), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn data_urls_decode_base64_and_percent_encoded_payloads() {
