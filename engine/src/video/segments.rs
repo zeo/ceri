@@ -87,9 +87,12 @@ impl Timeline {
         if sample.end <= start {
             return;
         }
+        // files cut from one stream leave a sliver between them, which chromium counts as buffered
+        // up to two frames long
+        let slack = 2.0 * (sample.end - sample.start) + TICK;
         // presentation order can differ from decode order
-        let first = self.ranges.partition_point(|r| r.1 + TICK < start);
-        let after = self.ranges.partition_point(|r| r.0 <= sample.end + TICK);
+        let first = self.ranges.partition_point(|r| r.1 + slack < start);
+        let after = self.ranges.partition_point(|r| r.0 <= sample.end + slack);
         if first == after {
             self.ranges.insert(first, (start, sample.end));
         } else {
@@ -1014,6 +1017,23 @@ mod tests {
             segments.media.unwrap().lock().unwrap().video_chunks.len(),
             10
         );
+    }
+
+    #[test]
+    fn a_sliver_between_files_counts_as_buffered_but_a_missing_frame_run_does_not() {
+        let mut timeline = Timeline::default();
+        let mut record = |start: f64, end: f64| {
+            timeline.record(Sample {
+                start,
+                end,
+                key: true,
+                bytes: 1,
+            });
+            timeline.ranges.clone()
+        };
+        assert_eq!(record(0.0, 0.02), [(0.0, 0.02)]);
+        assert_eq!(record(0.028, 0.048), [(0.0, 0.048)]);
+        assert_eq!(record(0.2, 0.22), [(0.0, 0.048), (0.2, 0.22)]);
     }
 
     #[test]
