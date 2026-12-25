@@ -4086,7 +4086,7 @@ impl Compiler {
                 .rest
                 .as_ref()
                 .is_none_or(|rest| matches!(rest, Pattern::Identifier(_)))
-            && !function_uses_arguments(&function.body, &function.params)
+            && !function.names_arguments
             && params_bound_names_unique(&function.params, function.rest.as_ref())
             && is_safe_fast_params(&function.params, function.rest.as_ref(), &function.body);
         // with parameter expressions the body's vars live in a variable
@@ -4176,8 +4176,7 @@ impl Compiler {
                     .iter()
                     .any(|(name, _)| &**name == "arguments"));
         if !is_arrow
-            && (function.eval_context.is_some()
-                || function_uses_arguments(&function.body, &function.params))
+            && (function.eval_context.is_some() || function.names_arguments)
             && !param_names.iter().any(|name| &**name == "arguments")
             && !body_declares_arguments
             && self
@@ -5832,6 +5831,7 @@ fn default_constructor(name: &Name, derived: bool, source: (usize, usize)) -> Fu
         strict: true,
         source,
         eval_context: None,
+        names_arguments: false,
     }
 }
 
@@ -6093,28 +6093,6 @@ fn contains_expression(pattern: &Pattern) -> bool {
                 || rest.as_deref().is_some_and(contains_expression)
         }
     }
-}
-
-// whether a function body reads the arguments object, looking through arrows but not functions
-fn function_uses_arguments(body: &[Stmt], params: &[Pattern]) -> bool {
-    let mut found = false;
-    let mut visit = |expression: &Expr| {
-        let eval_call = matches!(
-            expression,
-            Expr::Call { callee, optional: false, .. }
-                if matches!(&**callee, Expr::Identifier(name) if &**name == "eval")
-        );
-        if eval_call || matches!(expression, Expr::Identifier(name) if &**name == "arguments") {
-            found = true;
-        }
-    };
-    for statement in body {
-        walk_statement(statement, &mut visit);
-    }
-    for param in params {
-        walk_pattern(param, &mut visit);
-    }
-    found
 }
 
 fn walk_pattern(pattern: &Pattern, visit: &mut dyn FnMut(&Expr)) {

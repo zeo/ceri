@@ -87,6 +87,10 @@ pub(super) struct Parser<'a> {
     labels: Vec<Name>,
     // the context of the first call of a name eval in the function being parsed
     eval_context: Option<EvalContext>,
+    // whether the function being parsed, or an arrow in it, has named arguments so far
+    names_arguments: bool,
+    // how many places being tried may still be gone back to
+    held: usize,
     // incremented whenever tokens/lexer are truncated and rescanned in place
     rescan_count: usize,
     // memoized byte offsets where try_arrow already failed under the same async/generator state
@@ -287,6 +291,8 @@ impl<'a> Parser<'a> {
             context: Context::default(),
             labels: Vec::new(),
             eval_context: None,
+            names_arguments: false,
+            held: 0,
             rescan_count: 0,
             failed_arrows: HashSet::default(),
         }
@@ -301,6 +307,8 @@ impl<'a> Parser<'a> {
             context: Context::default(),
             labels: Vec::new(),
             eval_context: None,
+            names_arguments: false,
+            held: 0,
             rescan_count: 0,
             failed_arrows: HashSet::default(),
         }
@@ -350,6 +358,7 @@ impl<'a> Parser<'a> {
 
     // ---- token access ----
 
+    #[inline]
     fn fill(&mut self, offset: usize) -> Result<(), ScriptError> {
         while self.tokens.len() <= self.position + offset {
             if self
@@ -367,6 +376,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    #[inline]
     fn peek(&mut self) -> Result<&Token, ScriptError> {
         self.fill(0)?;
         Ok(&self.tokens[self.position])
@@ -420,10 +430,12 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
     fn is_punct(&mut self, punct: &str) -> Result<bool, ScriptError> {
         Ok(matches!(self.peek()?.kind, TokenKind::Punct(found) if found == punct))
     }
 
+    #[inline]
     fn eat_punct(&mut self, punct: &str) -> Result<bool, ScriptError> {
         if self.is_punct(punct)? {
             self.bump()?;
@@ -445,7 +457,7 @@ impl<'a> Parser<'a> {
     fn describe_current(&mut self) -> Result<String, ScriptError> {
         Ok(match &self.peek()?.kind {
             TokenKind::Eof => "end of input".to_string(),
-            TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => name.clone(),
+            TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => name.to_string(),
             TokenKind::PrivateName(name) => format!("#{name}"),
             TokenKind::Punct(punct) => (*punct).to_string(),
             TokenKind::Number(value) => value.to_string(),
@@ -456,6 +468,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[inline]
     fn is_word(&mut self, word: &str) -> Result<bool, ScriptError> {
         Ok(matches!(&self.peek()?.kind, TokenKind::Identifier(found) if found == word))
     }
@@ -464,6 +477,7 @@ impl<'a> Parser<'a> {
         Ok(matches!(&self.peek_at(offset)?.kind, TokenKind::Identifier(found) if found == word))
     }
 
+    #[inline]
     fn eat_word(&mut self, word: &str) -> Result<bool, ScriptError> {
         if self.is_word(word)? {
             self.bump()?;
@@ -509,6 +523,17 @@ impl<'a> Parser<'a> {
 
     // ---- names ----
 
+    // keeps in mind that the function being parsed names arguments
+    fn note_arguments(&mut self, name: &str) -> Result<(), ScriptError> {
+        if name == "arguments" {
+            if self.context.disallow_arguments {
+                return Err(self.error_here("arguments is not valid here"));
+            }
+            self.names_arguments = true;
+        }
+        Ok(())
+    }
+
     fn is_reserved(&self, name: &str) -> bool {
         RESERVED.contains(&name)
             && !(name == "yield" && !self.context.in_generator && !self.context.strict)
@@ -543,7 +568,7 @@ impl<'a> Parser<'a> {
             TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name)
                 if !self.is_reserved(name) =>
             {
-                Some(name.as_str().into())
+                Some(name.clone())
             }
             _ => None,
         };
@@ -560,9 +585,7 @@ impl<'a> Parser<'a> {
     fn parse_identifier_name(&mut self) -> Result<Name, ScriptError> {
         self.fill(0)?;
         let found: Option<Name> = match &self.tokens[self.position].kind {
-            TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => {
-                Some(name.as_str().into())
-            }
+            TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => Some(name.clone()),
             _ => None,
         };
         if let Some(name) = found {
@@ -629,6 +652,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_list_item(&mut self, body: &mut Vec<Stmt>) -> Result<(), ScriptError> {
+        // tokens already parsed are let go, as a long script has millions
+        if self.held == 0 && self.position >= 4096 {
+            self.tokens.drain(..self.position);
+            self.position = 0;
+        }
         body.push(Stmt::Position(self.offset()?));
         body.push(self.parse_statement_list_item()?);
         Ok(())
@@ -1379,7 +1407,7 @@ impl<'a> Parser<'a> {
         is_await: bool,
     ) -> Result<Result<Stmt, ForInit>, ScriptError> {
         let start = self.offset()?;
-        let start_pos = self.position;
+        let parenthesized = self.is_punct("(")?;
         let bare_async = !is_await
             && matches!(self.peek_kind()?, TokenKind::Identifier(ref w) if w == "async")
             && self.is_word_at(1, "of")?
@@ -1390,12 +1418,7 @@ impl<'a> Parser<'a> {
         }
         let expression = self.parse_expression(false)?;
         if self.is_word("of")? || self.is_word("in")? {
-            if matches!(expression, Expr::Object(_) | Expr::Array(_))
-                && matches!(
-                    self.tokens.get(start_pos).map(|t| &t.kind),
-                    Some(TokenKind::Punct("("))
-                )
-            {
+            if matches!(expression, Expr::Object(_) | Expr::Array(_)) && parenthesized {
                 return Err(ScriptError {
                     offset: start,
                     message: "invalid assignment target".to_string(),
@@ -1778,7 +1801,7 @@ impl<'a> Parser<'a> {
             return self.parse_yield(allow_in);
         }
         let start = self.offset()?;
-        let start_pos = self.position;
+        let parenthesized = self.is_punct("(")?;
         let left = self.parse_conditional(allow_in)?;
         let operator = match &self.peek()?.kind {
             TokenKind::Punct(punct) => assign_operator(punct),
@@ -1788,10 +1811,6 @@ impl<'a> Parser<'a> {
             return Ok(left);
         };
         let target = if operator == AssignOperator::Assign {
-            let parenthesized = matches!(
-                self.tokens.get(start_pos).map(|t| &t.kind),
-                Some(TokenKind::Punct("("))
-            );
             if parenthesized && matches!(left, Expr::Object(_) | Expr::Array(_)) {
                 return Err(ScriptError {
                     offset: start,
@@ -1982,6 +2001,8 @@ impl<'a> Parser<'a> {
         let saved_rescans = self.rescan_count;
         // an eval called in the parameters belongs to the arrow they turn out to open
         let outer_eval = self.eval_context.take();
+        let outer_arguments = self.names_arguments;
+        self.held += 1;
         if is_async {
             self.advance()?;
             self.context.in_async = true;
@@ -1994,6 +2015,7 @@ impl<'a> Parser<'a> {
             Err(_) => false,
         };
         self.context = saved_context;
+        self.held -= 1;
         if !arrow_follows {
             self.failed_arrows.insert(arrow_key);
             if self.rescan_count != saved_rescans {
@@ -2004,6 +2026,7 @@ impl<'a> Parser<'a> {
             self.position = saved_position;
             self.previous_end = saved_previous_end;
             self.eval_context = outer_eval;
+            self.names_arguments = outer_arguments;
             return Ok(None);
         }
         let (params, rest) = attempt.expect("checked above");
@@ -2065,6 +2088,7 @@ impl<'a> Parser<'a> {
             strict,
             source: (start, self.previous_end),
             eval_context,
+            names_arguments: self.names_arguments,
         })))
     }
 
@@ -2415,6 +2439,8 @@ impl<'a> Parser<'a> {
                             class_field: self.context.in_class_field,
                         };
                         self.eval_context.get_or_insert(context);
+                        // whose source may name arguments of the function around an arrow
+                        self.names_arguments = true;
                     }
                     expression = Expr::Call {
                         callee: Box::new(expression),
@@ -2696,11 +2722,10 @@ impl<'a> Parser<'a> {
                     let message = format!("unexpected keyword {word}");
                     return Err(self.error_here(message));
                 }
-                word => {
-                    if self.context.disallow_arguments && word == "arguments" {
-                        return Err(self.error_here("arguments is not valid here"));
-                    }
-                    PrimaryHead::Done(Expr::Identifier(word.into()))
+                _ => {
+                    let name = word.clone();
+                    self.note_arguments(&name)?;
+                    PrimaryHead::Done(Expr::Identifier(name))
                 }
             },
             TokenKind::EscapedIdentifier(word) => {
@@ -2708,10 +2733,9 @@ impl<'a> Parser<'a> {
                     let message = format!("unexpected escaped keyword {word}");
                     return Err(self.error_here(message));
                 }
-                if self.context.disallow_arguments && word == "arguments" {
-                    return Err(self.error_here("arguments is not valid here"));
-                }
-                PrimaryHead::Done(Expr::Identifier(word.as_str().into()))
+                let name = word.clone();
+                self.note_arguments(&name)?;
+                PrimaryHead::Done(Expr::Identifier(name))
             }
             _ => PrimaryHead::Unexpected,
         };
@@ -2910,11 +2934,8 @@ impl<'a> Parser<'a> {
                 if let Some(name) = shorthand_name
                     && matches!(self.peek_punct_at(1)?, Some("," | "}" | "="))
                 {
-                    if self.context.disallow_arguments && name == "arguments" {
-                        return Err(self.error_here("arguments is not valid here"));
-                    }
+                    self.note_arguments(&name)?;
                     self.advance()?;
-                    let name: Name = name.into();
                     if self.eat_punct("=")? {
                         let default = self.parse_assignment(true)?;
                         properties.push(ObjectProperty::CoverInit(name, default));
@@ -3021,6 +3042,7 @@ impl<'a> Parser<'a> {
         let saved = self.context;
         let saved_labels = std::mem::take(&mut self.labels);
         let outer_eval = self.eval_context.take();
+        let outer_arguments = std::mem::take(&mut self.names_arguments);
         self.context.in_async = is_async;
         self.context.in_static_block = false;
         self.context.in_generator = is_generator;
@@ -3056,6 +3078,7 @@ impl<'a> Parser<'a> {
         self.context = saved;
         self.labels = saved_labels;
         let eval_context = std::mem::replace(&mut self.eval_context, outer_eval);
+        let names_arguments = std::mem::replace(&mut self.names_arguments, outer_arguments);
         Ok(Rc::new(FunctionNode {
             name,
             params,
@@ -3067,6 +3090,7 @@ impl<'a> Parser<'a> {
             strict,
             source: (start, self.previous_end),
             eval_context,
+            names_arguments,
         }))
     }
 
@@ -3324,6 +3348,7 @@ impl<'a> Parser<'a> {
                     strict: true,
                     source: (value_start, self.previous_end),
                     eval_context,
+                    names_arguments: false,
                 }))
             } else {
                 None
@@ -3428,6 +3453,7 @@ impl<'a> Parser<'a> {
             strict: true,
             source: (start, self.previous_end),
             eval_context,
+            names_arguments: false,
         }))
     }
 

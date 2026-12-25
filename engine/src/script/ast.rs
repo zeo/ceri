@@ -372,6 +372,8 @@ pub(super) struct FunctionNode {
     pub(super) source: (usize, usize),
     // set when the body calls something named eval, which may be a direct eval
     pub(super) eval_context: Option<EvalContext>,
+    // whether it, or an arrow in it, may read a variable named arguments, as an eval may too
+    pub(super) names_arguments: bool,
 }
 
 // what the code around a direct eval lets the eval's source use

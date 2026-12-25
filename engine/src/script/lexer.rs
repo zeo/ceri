@@ -2,15 +2,16 @@
 // expression and when a closing brace continues a template, so both are rescanned on request
 
 use super::ScriptError;
+use crate::hashing::HashMap;
 use crate::unicode_tables::{ID_CONTINUE, ID_START};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum TokenKind {
     Eof,
-    Identifier(String),
+    Identifier(super::JsStr),
     // an identifier written with a unicode escape, which can never be a keyword
-    EscapedIdentifier(String),
-    PrivateName(String),
+    EscapedIdentifier(super::JsStr),
+    PrivateName(super::JsStr),
     Punct(&'static str),
     Number(f64),
     // a BigInt literal, as its decimal digits
@@ -44,6 +45,8 @@ pub(super) struct Lexer<'a> {
     position: usize,
     allow_html_comments: bool,
     surrogates: Option<Vec<(usize, u16)>>,
+    // the names scanned so far, which most scripts repeat many times
+    names: HashMap<&'a str, super::JsStr>,
 }
 
 impl<'a> Lexer<'a> {
@@ -174,6 +177,7 @@ impl<'a> Lexer<'a> {
             position,
             allow_html_comments,
             surrogates,
+            names: HashMap::default(),
         }
     }
 
@@ -467,7 +471,7 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    fn scan_identifier_name(&mut self) -> Result<(String, bool), ScriptError> {
+    fn scan_identifier_name(&mut self) -> Result<(super::JsStr, bool), ScriptError> {
         let bytes = self.source.as_bytes();
         let start = self.position;
         if start < bytes.len() && is_ascii_id_start(bytes[start]) {
@@ -477,7 +481,10 @@ impl<'a> Lexer<'a> {
             }
             if pos == bytes.len() || (bytes[pos] < 0x80 && bytes[pos] != b'\\') {
                 self.position = pos;
-                return Ok((self.source[start..pos].to_string(), false));
+                let source = self.source;
+                let name = &source[start..pos];
+                let name = self.names.entry(name).or_insert_with(|| name.into());
+                return Ok((name.clone(), false));
             }
         }
         let mut name = String::new();
@@ -518,7 +525,7 @@ impl<'a> Lexer<'a> {
         if name.is_empty() {
             return Err(self.error(start, "expected identifier"));
         }
-        Ok((name, escaped))
+        Ok((name.into(), escaped))
     }
 
     // after "\u": either four hex digits or a braced code point; surrogate pairs combine
@@ -1163,13 +1170,13 @@ r""#
         assert_eq!(
             kinds("a >>>= b ?? c?.d ?.5"),
             vec![
-                TokenKind::Identifier("a".to_string()),
+                TokenKind::Identifier("a".into()),
                 TokenKind::Punct(">>>="),
-                TokenKind::Identifier("b".to_string()),
+                TokenKind::Identifier("b".into()),
                 TokenKind::Punct("??"),
-                TokenKind::Identifier("c".to_string()),
+                TokenKind::Identifier("c".into()),
                 TokenKind::Punct("?."),
-                TokenKind::Identifier("d".to_string()),
+                TokenKind::Identifier("d".into()),
                 TokenKind::Punct("?"),
                 TokenKind::Number(0.5),
             ]
@@ -1222,10 +1229,10 @@ r""#
         assert_eq!(
             kinds("caf\u{e9} \\u0061b #secret $_"),
             vec![
-                TokenKind::Identifier("café".to_string()),
-                TokenKind::EscapedIdentifier("ab".to_string()),
-                TokenKind::PrivateName("secret".to_string()),
-                TokenKind::Identifier("$_".to_string()),
+                TokenKind::Identifier("café".into()),
+                TokenKind::EscapedIdentifier("ab".into()),
+                TokenKind::PrivateName("secret".into()),
+                TokenKind::Identifier("$_".into()),
             ]
         );
     }
