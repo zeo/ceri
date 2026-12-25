@@ -669,7 +669,7 @@ type NodeListHandle = Rc<NodeListData>;
 
 struct NodeListData {
     nodes: RefCell<Vec<ElementHandle>>,
-    // what a live list shows, read again whenever the document has changed since
+    // what a live list shows, read again when its inputs change
     live: Option<LiveQuery>,
     version: Cell<u64>,
 }
@@ -8423,7 +8423,15 @@ impl ScriptRuntime {
 
     fn list_nodes<'a>(&self, list: &'a NodeListData) -> std::cell::Ref<'a, Vec<ElementHandle>> {
         if let Some(query) = &list.live {
-            let version = self.document.borrow().version();
+            let version = {
+                let document = self.document.borrow();
+                match query {
+                    // A change to this child vector writes its parent. Writing an
+                    // attribute on a child doesn't change membership or tree order.
+                    LiveQuery::Children(parent, _) => document.direct_write_stamp(*parent),
+                    _ => document.version(),
+                }
+            };
             // choosing an option changes what is selected and not the document
             let chosen = matches!(query, LiveQuery::SelectedOptions(_));
             if chosen {
@@ -25434,6 +25442,62 @@ mod tests {
             )
             .expect("replaceChild should execute");
         assert_eq!(status_text(&document).as_deref(), Some("bc|c"));
+    }
+
+    #[test]
+    fn child_collections_stay_cached_during_row_updates_and_live_during_edits() {
+        let document = document(
+            r#"<main><ul id="rows"><li id="a"></li>gap<li id="b"></li></ul><p id="status"></p></main>"#,
+        );
+        let mut runtime = ScriptRuntime::new(document.clone());
+        let parent = document.borrow().find_element_by_id("rows").unwrap();
+        let elements = runtime.kept_list(LiveQuery::Children(parent, true));
+        let nodes = runtime.kept_list(LiveQuery::Children(parent, false));
+        // A nonempty versioned snapshot must not be rematerialized just because JS
+        // changes attributes on its rows. Check both kinds of live child list.
+        assert_eq!(runtime.list_nodes(&elements).len(), 2);
+        assert_eq!(runtime.list_nodes(&nodes).len(), 3);
+        let element_version = elements.version.get();
+        let node_version = nodes.version.get();
+        runtime
+            .execute(
+                r#"
+                const rows = document.getElementById("rows");
+                const el = rows.children, all = rows.childNodes;
+                for (let i = 0; i < el.length; i++) el[i].setAttribute("data-ready", "1");
+                el[1].id = "renamed";
+                all[1].data = "edited";
+                "#,
+            )
+            .unwrap();
+        assert_eq!(runtime.list_nodes(&elements).len(), 2);
+        assert_eq!(runtime.list_nodes(&nodes).len(), 3);
+        assert_eq!(elements.version.get(), element_version);
+        assert_eq!(nodes.version.get(), node_version);
+        runtime
+            .execute(
+                r#"
+                const a = el[0], b = el.namedItem("renamed"), gap = all[1];
+                const values = [b === el[1], el.namedItem("b") === null, gap.data];
+                rows.insertBefore(b, a);
+                values.push(el[0] === b, all[0] === b, all[2] === gap);
+                gap.remove();
+                values.push(el.length, all.length);
+                rows.replaceChildren(gap, a);
+                values.push(el.length, all.length, el[0] === a, all[0] === gap);
+                const frag = document.createDocumentFragment(), f = frag.childNodes;
+                frag.appendChild(b);
+                values.push(f.length);
+                rows.appendChild(frag);
+                values.push(f.length, el[1] === b, all[2] === b);
+                document.getElementById("status").textContent = values.join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            status_text(&document).as_deref(),
+            Some("true|true|edited|true|true|true|2|2|1|2|true|true|1|0|true|true")
+        );
     }
 
     #[test]

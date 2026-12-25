@@ -1317,6 +1317,16 @@ impl Document {
         self.stamp
     }
 
+    // Reading the current write epoch must close it, so a later write to this same
+    // node is distinguishable. Writes below it only affect written_within.
+    pub(crate) fn direct_write_stamp(&self, id: NodeId) -> u64 {
+        let written = self.data(id).map_or(0, |data| data.written);
+        if written == self.stamp {
+            self.stamp_read.set(true);
+        }
+        written
+    }
+
     // whether nothing in the node's subtree, nor any ancestor itself, was written after the
     // stamp: what an element lays out as hangs on its subtree and on what it inherits. slots
     // tie a host's shadow tree and its children together, so a write to either reaches both
