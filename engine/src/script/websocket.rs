@@ -3,11 +3,10 @@
 // waits on the network
 
 use crate::bridge::Waker;
-use crate::navigation::{SocketConnector, SocketStream};
+use crate::navigation::{SocketConnector, SocketStream, SocketTransport};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::io::{self, Read};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,9 +48,11 @@ pub(super) struct Handshake {
     pub(super) protocols: Vec<String>,
 }
 
+type Transport = Arc<dyn SocketTransport>;
+
 enum Link {
     Connecting,
-    Open(TcpStream),
+    Open(Transport),
     Aborted,
 }
 
@@ -72,7 +73,7 @@ impl Connection {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if let Link::Open(stream) = &*link {
-            let _ = stream.shutdown(Shutdown::Both);
+            stream.shutdown();
         }
         *link = Link::Aborted;
     }
@@ -153,33 +154,30 @@ fn run(
         Ok(opened) => opened,
         Err(_) => return reporter.send(failure()),
     };
-    let clones = (stream.try_clone(), stream.try_clone());
-    let (Ok(writer), Ok(kept)) = clones else {
-        return reporter.send(failure());
-    };
     {
         let mut link = link.lock().unwrap_or_else(|poison| poison.into_inner());
         if matches!(*link, Link::Aborted) {
-            let _ = stream.shutdown(Shutdown::Both);
+            stream.shutdown();
             return reporter.send(failure());
         }
-        *link = Link::Open(kept);
+        *link = Link::Open(stream.clone());
     }
     reporter.send(SocketEvent::Opened {
         protocol,
         extensions,
     });
     let writing = reporter.clone();
+    let writer = stream.clone();
     if std::thread::Builder::new()
         .name("ceri-websocket-writer".to_string())
         .spawn(move || write_frames(writer, queued, &writing, masks))
         .is_err()
     {
-        let _ = stream.shutdown(Shutdown::Both);
+        stream.shutdown();
         return reporter.send(failure());
     }
-    let (code, reason, clean) = read_frames(&stream, &pongs, reporter);
-    let _ = stream.shutdown(Shutdown::Both);
+    let (code, reason, clean) = read_frames(&*stream, &pongs, reporter);
+    stream.shutdown();
     reporter.closed(code, reason, clean);
 }
 
@@ -202,6 +200,14 @@ impl MaskKeys {
     }
 }
 
+struct Reader<'a>(&'a dyn SocketTransport);
+
+impl Read for Reader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
 fn protocol_error(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
@@ -216,10 +222,9 @@ fn shake_hands(
     socket: SocketStream,
     handshake: &Handshake,
     masks: &mut MaskKeys,
-) -> io::Result<(TcpStream, String, String)> {
+) -> io::Result<(Transport, String, String)> {
     let SocketStream { stream, host } = socket;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let nonce = [masks.next(), masks.next(), masks.next(), masks.next()].concat();
     let key = super::canvas::base64(&nonce);
     let mut request = format!(
@@ -233,7 +238,7 @@ fn shake_hands(
         ));
     }
     request.push_str("\r\n");
-    (&stream).write_all(request.as_bytes())?;
+    stream.write_all(request.as_bytes())?;
     // the head is read a byte at a time so no frame bytes after it are consumed
     let mut head = Vec::new();
     let mut byte = [0];
@@ -241,13 +246,12 @@ fn shake_hands(
         if head.len() >= MAX_HEAD_BYTES {
             return Err(protocol_error("the handshake response is too long"));
         }
-        (&stream).read_exact(&mut byte)?;
+        Reader(&*stream).read_exact(&mut byte)?;
         head.push(byte[0]);
     }
     let head = std::str::from_utf8(&head).map_err(|_| protocol_error("a malformed handshake"))?;
     let (protocol, extensions) = check_response(head, &key, &handshake.protocols)?;
-    stream.set_read_timeout(None)?;
-    stream.set_write_timeout(None)?;
+    stream.set_timeout(None)?;
     Ok((stream, protocol, extensions))
 }
 
@@ -312,7 +316,7 @@ pub(super) fn frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
 }
 
 fn write_frames(
-    mut stream: TcpStream,
+    stream: Transport,
     queued: Receiver<Outgoing>,
     reporter: &Reporter,
     mut masks: MaskKeys,
@@ -340,7 +344,7 @@ fn write_frames(
             .write_all(&frame(opcode, &payload, masks.next()))
             .is_err()
         {
-            let _ = stream.shutdown(Shutdown::Both);
+            stream.shutdown();
             return;
         }
         if let Some(length) = counted {
@@ -353,7 +357,7 @@ fn write_frames(
                 match queued.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(_) => continue,
                     Err(RecvTimeoutError::Timeout) => {
-                        let _ = stream.shutdown(Shutdown::Both);
+                        stream.shutdown();
                         return;
                     }
                     Err(RecvTimeoutError::Disconnected) => return,
@@ -365,11 +369,11 @@ fn write_frames(
 
 // reads until the connection ends, reporting messages; returns how it closed
 fn read_frames(
-    stream: &TcpStream,
+    stream: &dyn SocketTransport,
     replies: &Sender<Outgoing>,
     reporter: &Reporter,
 ) -> (u16, String, bool) {
-    let mut reader = stream;
+    let mut reader = Reader(stream);
     let mut message: Option<(u8, Vec<u8>)> = None;
     loop {
         let frame = match read_frame(&mut reader) {

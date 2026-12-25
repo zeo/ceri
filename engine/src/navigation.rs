@@ -860,16 +860,55 @@ impl ResourceProvider for LocalFiles {
 
 // a connected stream a WebSocket handshake runs over, and the Host header it names
 pub struct SocketStream {
-    pub(crate) stream: std::net::TcpStream,
+    pub(crate) stream: std::sync::Arc<dyn SocketTransport>,
     pub(crate) host: String,
 }
 
+// what a WebSocket needs of its connection, which may be encrypted or held by another process;
+// one thread reads while another writes, so neither may wait for the other
+pub trait SocketTransport: Send + Sync {
+    // waits for bytes and gives none once the server hung up
+    fn read(&self, buffer: &mut [u8]) -> io::Result<usize>;
+
+    fn write_all(&self, bytes: &[u8]) -> io::Result<()>;
+
+    // how long a read or write waits before it fails; none waits for as long as it takes
+    fn set_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()>;
+
+    // hangs up, which ends a read or write another thread is waiting in
+    fn shutdown(&self);
+}
+
+impl SocketTransport for std::net::TcpStream {
+    fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        io::Read::read(&mut &*self, buffer)
+    }
+
+    fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+        io::Write::write_all(&mut &*self, bytes)
+    }
+
+    fn set_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.set_read_timeout(timeout)?;
+        self.set_write_timeout(timeout)
+    }
+
+    fn shutdown(&self) {
+        let _ = std::net::TcpStream::shutdown(self, std::net::Shutdown::Both);
+    }
+}
+
 impl SocketStream {
-    pub fn new(stream: std::net::TcpStream, host: impl Into<String>) -> Self {
+    pub fn new(stream: impl SocketTransport + 'static, host: impl Into<String>) -> Self {
         Self {
-            stream,
+            stream: std::sync::Arc::new(stream),
             host: host.into(),
         }
+    }
+
+    // the connection and its Host header, for a host that carries it to another process
+    pub fn into_parts(self) -> (std::sync::Arc<dyn SocketTransport>, String) {
+        (self.stream, self.host)
     }
 }
 

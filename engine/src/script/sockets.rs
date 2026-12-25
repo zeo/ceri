@@ -250,7 +250,9 @@ impl ScriptRuntime {
             Some(connector) => {
                 let handshake = Handshake {
                     target: format!("{}{}", url.pathname(), url.search()),
-                    origin: crate::navigation::APP_ORIGIN.to_string(),
+                    origin: self
+                        .cors_page()
+                        .unwrap_or_else(|| crate::navigation::APP_ORIGIN.to_string()),
                     protocols,
                 };
                 Some(websocket::open(
