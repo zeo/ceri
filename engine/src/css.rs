@@ -27072,6 +27072,8 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "background-color",
     "background-image",
     "background-position",
+    "background-position-x",
+    "background-position-y",
     "background-repeat",
     "background-size",
     "border",
@@ -29927,7 +29929,12 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.text_fill = Some(color);
             }
         }
-        "background-image" | "background-size" | "background-position" | "background-repeat" => {
+        "background-image"
+        | "background-size"
+        | "background-position"
+        | "background-position-x"
+        | "background-position-y"
+        | "background-repeat" => {
             if property == "background-image"
                 && style.backgrounds.is_none()
                 && value.trim().eq_ignore_ascii_case("none")
@@ -31617,6 +31624,25 @@ fn edit_layers(list: Option<LayerList>, property: &str, value: &str) -> Option<L
                 .map(parse_background_position)
                 .collect::<Option<_>>()?
         }
+        // one axis, leaving the other as it was
+        axis @ ("x" | "y") => {
+            let edges = if axis == "x" {
+                ["left", "right"]
+            } else {
+                ["top", "bottom"]
+            };
+            let values = parts
+                .map(|part| parse_position_axis(&split_words(part), edges))
+                .collect::<Option<Vec<_>>>()?;
+            let start = Length::percent(0.0);
+            layers.positions = (0..values.len().max(layers.positions.len()))
+                .map(|index| {
+                    let (x, y) = cycled_layer(&layers.positions, index, (start, start));
+                    let value = values[index % values.len()];
+                    if axis == "x" { (value, y) } else { (x, value) }
+                })
+                .collect();
+        }
         "repeat" => layers.repeats = parts.map(parse_background_repeat).collect::<Option<_>>()?,
         // text clips to the glyphs, which the style keeps apart, over the whole border box
         "clip" => {
@@ -31892,6 +31918,7 @@ fn covering_shorthands(property: &str) -> &'static [&'static str] {
         "background-color" | "background-image" | "background-position" | "background-size" => {
             &["background"]
         }
+        "background-position-x" | "background-position-y" => &["background-position"],
         "offset-position" | "offset-path" | "offset-distance" | "offset-rotate"
         | "offset-anchor" => &["offset"],
         _ => &[],
@@ -32759,6 +32786,14 @@ fn extract_longhand_from_shorthand(shorthand: &str, value: &str, longhand: &str)
                 "flex-grow" => Some(grow),
                 "flex-shrink" => Some(shrink),
                 "flex-basis" => Some(basis),
+                _ => None,
+            }
+        }
+        "background-position" => {
+            let words = split_words(value);
+            let axis = usize::from(longhand.ends_with('y'));
+            match words.len() {
+                1 | 2 => Some((*words.get(axis).unwrap_or(&"center")).to_string()),
                 _ => None,
             }
         }
@@ -35727,10 +35762,44 @@ fn parse_background_size(value: &str) -> Option<BackgroundSize> {
     Some(BackgroundSize::Explicit(width, height))
 }
 
+// one axis of a position: an edge, center or a length, or an edge and how far in from it
+fn parse_position_axis(words: &[&str], [start, end]: [&str; 2]) -> Option<Length> {
+    let is = |word: &str, name: &str| word.eq_ignore_ascii_case(name);
+    match *words {
+        [word] if is(word, start) => Some(Length::percent(0.0)),
+        [word] if is(word, end) => Some(Length::percent(100.0)),
+        [word] if is(word, "center") => Some(Length::percent(50.0)),
+        [word] => parse_length(word),
+        [word, offset] if is(word, start) => parse_length(offset),
+        [word, offset] if is(word, end) => parse_length(&format!("calc(100% - {offset})")),
+        _ => None,
+    }
+}
+
+// a position of three or four words, where each axis is an edge and maybe an offset from it
+fn parse_position_from_edges(words: &[&str]) -> Option<(Length, Length)> {
+    let keyword = |word: &str| {
+        ["left", "right", "top", "bottom", "center"]
+            .iter()
+            .any(|name| word.eq_ignore_ascii_case(name))
+    };
+    let at = (1..words.len()).find(|&index| keyword(words[index]))?;
+    if !keyword(words[0]) {
+        return None;
+    }
+    let (first, second) = words.split_at(at);
+    let across = |words| parse_position_axis(words, ["left", "right"]);
+    let down = |words| parse_position_axis(words, ["top", "bottom"]);
+    (across(first).zip(down(second))).or_else(|| across(second).zip(down(first)))
+}
+
 // keywords become percentages; one value centers the other axis
 pub(crate) fn parse_background_position(value: &str) -> Option<(Length, Length)> {
     let percent = Length::percent;
     let words = split_words(value.trim());
+    if matches!(words.len(), 3 | 4) {
+        return parse_position_from_edges(&words);
+    }
     if words.is_empty() || words.len() > 2 {
         return None;
     }
@@ -40007,6 +40076,43 @@ mod tests {
         assert!(none.shadows.is_none());
         assert!(none.layers().is_empty());
         assert_eq!(none.background, Color::opaque(16, 16, 16));
+    }
+
+    #[test]
+    fn background_positions_take_one_axis_or_offsets_from_an_edge() {
+        let positions = |css: &str| {
+            let stylesheet = Stylesheet::parse(&format!(
+                "p {{ background: linear-gradient(red, blue) left 3px top 4px no-repeat; {css} }}"
+            ))
+            .expect("stylesheet should parse");
+            let style = stylesheet.style_for(context(
+                &placed(&Element::new("p"), &[]),
+                &StyleState::default(),
+            ));
+            let [layer] = &style.layers()[..] else {
+                panic!("one layer expected")
+            };
+            let px = |length: Length| length.resolve(100.0, 16.0).expect("a length");
+            (px(layer.position.0), px(layer.position.1))
+        };
+        assert_eq!(positions(""), (3.0, 4.0));
+        assert_eq!(positions("background-position-y: 5px"), (3.0, 5.0));
+        assert_eq!(positions("background-position-x: right"), (100.0, 4.0));
+        assert_eq!(positions("background-position-x: right 2px"), (98.0, 4.0));
+        assert_eq!(positions("background-position-x: top"), (3.0, 4.0));
+        assert_eq!(
+            positions("background-position: right 2px top 5px"),
+            (98.0, 5.0)
+        );
+        assert_eq!(
+            positions("background-position: bottom 10px right"),
+            (100.0, 90.0)
+        );
+        assert_eq!(
+            positions("background-position: center top 7px"),
+            (50.0, 7.0)
+        );
+        assert_eq!(positions("background-position: 1px 2px 3px"), (3.0, 4.0));
     }
 
     #[test]
