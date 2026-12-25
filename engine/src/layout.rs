@@ -37553,7 +37553,15 @@ mod tests {
         let host = r#"<div id="host"><template shadowrootmode="open"><style>:host { --edge: 3px } :host(.hot) { --gap: 1px } ::slotted(.tall) { --gap: 13px } i { padding: var(--gap) } .wide { --gap: 6px }</style><i>x</i><div class="row"><em>y</em><slot></slot></div></template><p>five</p><div><p>six</p></div></div>"#;
         let property =
             r#"@property --gap { syntax: "<length>"; inherits: true; initial-value: 3px }"#;
-        for (property, host) in [("", ""), ("", host), (property, ""), (property, host)] {
+        let script = "/* registered by a script */";
+        for (property, host) in [
+            ("", ""),
+            ("", host),
+            (property, ""),
+            (property, host),
+            (script, ""),
+            (script, host),
+        ] {
             check_kept_layouts_after_writes(&markup(property, host), 400);
         }
     }
@@ -37577,6 +37585,11 @@ mod tests {
             document.has_shadow_roots(),
             markup.contains("shadowrootmode")
         );
+        if markup.contains("registered by a script") {
+            document
+                .register_property("--gap", "<length>", true, Some("3px"))
+                .expect("property should register");
+        }
         let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
         let root = document.find_element_by_id("root").expect("root");
         let viewport = Size {

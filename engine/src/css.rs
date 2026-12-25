@@ -11939,7 +11939,7 @@ impl Stylesheet {
     pub(crate) fn populate_custom_properties(&self, document: &Document, state: &mut StyleState) {
         // only a declaring element or one in or around a shadow tree adds to a pass, so the
         // last one stands until a write reaches such an element
-        let versioned = !self.has_style_container_queries && !document.has_registered_properties();
+        let versioned = !self.has_style_container_queries;
         let document_key = self.custom_property_key(document);
         let doc_id = document.identity();
         let rules_version = document.rules_version();
@@ -12073,12 +12073,11 @@ impl Stylesheet {
     // version hearing of it and so is the font size a registered length reads, so beside
     // either any write asks what it reached
     fn custom_property_key(&self, document: &Document) -> (u64, u64) {
-        let any_write = !self.custom_props_follow_versions()
-            || self.has_style_container_queries
-            || document.has_registered_properties();
+        let any_write = !self.custom_props_follow_versions() || self.has_style_container_queries;
+        let registered = self.has_registered_properties || document.has_registered_properties();
         if any_write {
             (document.version(), 0)
-        } else if document.has_shadow_roots() || self.has_registered_properties {
+        } else if document.has_shadow_roots() || registered {
             (document.version(), document.custom_style_version())
         } else {
             (document.selector_version(), document.custom_style_version())
