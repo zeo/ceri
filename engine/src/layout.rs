@@ -21433,8 +21433,10 @@ fn layout_multicol_element(
         {
             rem.max(1.0)
         } else {
-            let mut lo = max_atom_h.max(total_h / n_cols as f32).max(1.0);
-            let mut hi = total_h.max(lo);
+            // the margin after the last box takes room too, as far as its column has it
+            let with_margin = total_h + prev_mb.max(0.0);
+            let mut lo = max_atom_h.max(with_margin / n_cols as f32).max(1.0);
+            let mut hi = with_margin.max(lo);
             for _ in 0..18 {
                 let mid = (lo + hi) * 0.5;
                 let (cols, violated) = assign_atoms_to_columns(atoms, mid);
@@ -21472,7 +21474,7 @@ fn layout_multicol_element(
             }
             let cx = col_x_for(c);
             let mut slice_children = Vec::new();
-            let h = materialize_fragment_slice(
+            let mut h = materialize_fragment_slice(
                 atoms,
                 col_indices,
                 cx,
@@ -21481,6 +21483,9 @@ fn layout_multicol_element(
                 &mut col_text,
                 &mut slice_children,
             );
+            if c + 1 == columns.len() {
+                h = h.max((h + prev_mb).min(col_limit));
+            }
             seg_height = seg_height.max(h);
             col_groups.push((cx, slice_children));
         }
@@ -42465,6 +42470,27 @@ mod tests {
             quote("display: block; height: 5px"),
             [(10.0, 41.0), (31.0, 20.0)]
         );
+    }
+
+    #[test]
+    fn columns_have_room_for_the_margin_after_their_last_box() {
+        let heights = |items: usize| {
+            let items = "<i></i>".repeat(items);
+            let [(.., height), (_, below, ..)] = boxes_of(
+                &format!(
+                    "<style>body {{ margin: 0 }} section {{ column-count: 2 }} \
+                     i {{ display: block; height: 30px; margin-bottom: 12px; break-inside: avoid }}</style>\
+                     <section id=s>{items}</section><div id=below></div>"
+                ),
+                ["s", "below"],
+            );
+            assert_eq!(height, below);
+            height.round()
+        };
+        assert_eq!(heights(4), 84.0);
+        // a shorter last column has it anyway, and a lone box no taller a column for it
+        assert_eq!(heights(3), 72.0);
+        assert_eq!(heights(1), 30.0);
     }
 
     fn find_box_by_node(layout: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
