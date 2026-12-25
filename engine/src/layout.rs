@@ -8503,7 +8503,8 @@ fn hold_pinned_children(layout: &mut LayoutBox, (dx, dy): (f32, f32), absolute: 
     }
 }
 
-// shift is what the boxes on the way here have yet to pass down to these children
+// shift is what the boxes on the way here have yet to pass down to these children; tells
+// whether any of them now has a move of its own to pass down
 #[allow(clippy::too_many_arguments)]
 fn resolve_deferred_abspos(
     children: &mut [Rc<LayoutBox>],
@@ -8515,7 +8516,7 @@ fn resolve_deferred_abspos(
     stylesheet: &Stylesheet,
     style_state: &StyleState,
     track_viewport: bool,
-) {
+) -> bool {
     for child in children.iter_mut() {
         if let Some(item) = deferred.iter().find(|d| deferred_matches_box(child, d)) {
             let subject = Subject {
@@ -8577,7 +8578,7 @@ fn resolve_deferred_abspos(
                 shift.0 + child_mut.child_shift.0,
                 shift.1 + child_mut.child_shift.1,
             );
-            resolve_deferred_abspos(
+            child_mut.has_child_shift |= resolve_deferred_abspos(
                 &mut child_mut.children,
                 shift,
                 deferred,
@@ -8590,6 +8591,7 @@ fn resolve_deferred_abspos(
             );
         }
     }
+    children.iter().any(|child| child.has_child_shift)
 }
 
 fn append_positioned_nodes_with_static(
@@ -12301,7 +12303,7 @@ fn layout_element_with_clamp(
                 positioned_block.x += bar_before;
                 if positioned_block.height > 0.0 {
                     let shift = layout.child_shift;
-                    resolve_deferred_abspos(
+                    layout.has_child_shift |= resolve_deferred_abspos(
                         &mut layout.children,
                         shift,
                         &deferred,
@@ -15980,6 +15982,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             content_box.y + place(free_y, offset_y, reverse_y) - shift.1,
         );
         settle_static(child, &child_style, corner);
+        layout.has_child_shift |= child.has_child_shift;
     }
     apply_perspective(&mut layout, style, font_size);
     finalize_scroll(
@@ -17164,6 +17167,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             &child_style,
             (corner.0 - shift.0, corner.1 - shift.1),
         );
+        layout.has_child_shift |= child.has_child_shift;
     }
     apply_perspective(&mut layout, style, font_size);
     finalize_scroll(
@@ -36981,6 +36985,36 @@ mod tests {
                     same_after_move(&fresh.root, &again.root),
                     "again after step {step}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_in_an_absolute_child_of_a_grid_or_a_row_moves_to_its_corner_with_it() {
+        for display in ["grid", "flex"] {
+            let markup = format!(
+                r#"<style>body {{ margin: 0 }}
+                #box {{ display: {display}; margin-left: 50px; width: 100px; height: 60px;
+                    justify-content: center; justify-items: center; align-items: center }}
+                #out {{ position: absolute; width: 20px; height: 20px }}
+                #in {{ width: 10px; height: 10px }}</style>
+                <div id="box"><div id="out"><div id="in"></div></div></div>"#
+            );
+            let document = Document::parse_markup(&markup).expect("document should parse");
+            let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+            let viewport = Size {
+                width: 400.0,
+                height: 300.0,
+            };
+            let layout =
+                layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
+            let rect = |id| {
+                let node = document.find_element_by_id(id).expect("element");
+                layout.find_node_boxes(node)[0].rect
+            };
+            for id in ["out", "in"] {
+                let rect = rect(id);
+                assert_eq!((rect.x, rect.y), (90.0, 20.0), "{id} in {display}");
             }
         }
     }
