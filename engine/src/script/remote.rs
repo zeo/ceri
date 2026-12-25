@@ -285,9 +285,9 @@ impl ScriptRuntime {
         self.link.show(&self.location.borrow());
     }
 
-    // leaves a page in a frame without the clipboard the page around it did not share
+    // keeps the scripts of a page in a frame off the clipboard the page around it did not share
     pub(crate) fn withhold_clipboard(&mut self) {
-        self.clipboard = None;
+        self.clipboard_withheld = true;
     }
 
     pub(super) fn parent_window(&self) -> Value {
@@ -365,7 +365,7 @@ impl ScriptRuntime {
                 handler: RefCell::new(Some(handler)),
                 callable: false,
                 constructor: false,
-            });
+                });
             new_object(JsObject::with_prototype(None, ObjectClass::Proxy(proxy)))
         });
         self.remote_windows.borrow_mut().insert(

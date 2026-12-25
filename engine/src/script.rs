@@ -1879,6 +1879,7 @@ pub struct ScriptRuntime {
     files: filesystem::FileAccess,
     caches: Arc<caches::CacheStore>,
     clipboard_provider: Option<Rc<dyn ClipboardProvider>>,
+    clipboard_withheld: bool,
     drag: Option<dragging::Drag>,
     script_dialogs: Option<Rc<dyn crate::navigation::ScriptDialogs>>,
     print_handler: Option<Rc<dyn Fn()>>,
@@ -3297,6 +3298,7 @@ impl ScriptRuntime {
             cookie_changes: VecDeque::new(),
             cookie_store: None,
             clipboard_provider: None,
+            clipboard_withheld: false,
             drag: None,
             script_dialogs: None,
             print_handler: None,
@@ -12362,7 +12364,7 @@ impl ScriptRuntime {
                 Ok(self.incoming_message(message)?.0)
             }
             Builtin::ClipboardReadText => {
-                let Some(provider) = self.clipboard_provider.as_ref() else {
+                let Some(provider) = self.script_clipboard() else {
                     return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
                         "NotAllowedError",
                         "clipboard access is unavailable",
@@ -12383,7 +12385,7 @@ impl ScriptRuntime {
                     .first()
                     .ok_or_else(|| runtime_error("Clipboard.writeText requires text"))?
                     .string_value();
-                let Some(provider) = self.clipboard_provider.as_ref() else {
+                let Some(provider) = self.script_clipboard() else {
                     return Ok(Value::Promise(self.rejected_promise_value(dom_exception(
                         "NotAllowedError",
                         "clipboard access is unavailable",
@@ -19152,6 +19154,7 @@ impl ScriptRuntime {
             files: _,
             caches: _,
             clipboard_provider: _,
+            clipboard_withheld: _,
             drag: _,
             script_dialogs: _,
             print_handler: _,

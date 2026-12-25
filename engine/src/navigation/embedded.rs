@@ -875,6 +875,58 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_has_a_clipboard_that_answers_only_when_it_is_shared() {
+        struct Shared;
+        impl crate::navigation::ClipboardProvider for Shared {
+            fn read_text(&self) -> Result<String, NavigationError> {
+                Ok("secret".into())
+            }
+
+            fn write_text(&self, _: &str) -> Result<(), NavigationError> {
+                panic!("a frame wrote to the clipboard");
+            }
+        }
+        let inner = r#"<script>
+            const say = text => parent.postMessage(location.pathname + " " + text, "*");
+            say("clipboard" in navigator && "write" in navigator.clipboard);
+            navigator.clipboard.readText().then(say, e => say(e.name));
+            if (location.pathname === "/closed") {
+                navigator.clipboard.writeText("a").catch(e => say("text " + e.name));
+                navigator.clipboard.read().catch(e => say("read " + e.name));
+                navigator.clipboard.write([new ClipboardItem({ "text/plain": "a" })])
+                    .catch(e => say("write " + e.name));
+            }
+        </script>"#;
+        let web = Rc::new(Web {
+            pages: [
+                (
+                    "https://page.test/",
+                    html(
+                        r#"<script>const heard = []; onmessage = e => heard.push(e.data);</script>
+                        <iframe src="https://other.test/closed"></iframe>
+                        <iframe allow="clipboard-read" src="https://other.test/shared"></iframe>"#,
+                    ),
+                ),
+                ("https://other.test/closed", html(inner)),
+                ("https://other.test/shared", html(inner)),
+            ]
+            .into(),
+            asked: RefCell::default(),
+        });
+        let browser = Browser::with_resource_provider(ResourceBundle::default(), web)
+            .with_web_mode(true)
+            .with_clipboard_provider(Rc::new(Shared));
+        let mut host = EngineHost::new(browser, VIEW);
+        host.navigate("https://page.test/").expect("page");
+        settle(&mut host);
+        assert_eq!(
+            read(&mut host, "heard.sort().join('|')"),
+            "/closed NotAllowedError|/closed read NotAllowedError|/closed text NotAllowedError|\
+             /closed true|/closed write NotAllowedError|/shared secret|/shared true"
+        );
+    }
+
+    #[test]
     fn neither_page_reaches_into_the_other() {
         let probe = r#"
             const probe = (name, read) => {

@@ -27,6 +27,13 @@ fn not_allowed(message: &str) -> Value {
 }
 
 impl ScriptRuntime {
+    // the clipboard as navigator.clipboard has it, apart from what keys and menus do with it
+    pub(super) fn script_clipboard(&self) -> Option<Rc<dyn ClipboardProvider>> {
+        self.clipboard_provider
+            .clone()
+            .filter(|_| !self.clipboard_withheld)
+    }
+
     // fires the copy, cut or paste that a shortcut stands for at the element the keys go to;
     // true when a handler took the default over, which for a copy or cut puts what it set on
     // the clipboard
@@ -135,7 +142,7 @@ impl ScriptRuntime {
                 }
             }
             Builtin::ClipboardRead => {
-                let Some(provider) = self.clipboard_provider.clone() else {
+                let Some(provider) = self.script_clipboard() else {
                     return Ok(Value::Promise(self.rejected_promise_value(not_allowed(
                         "clipboard access is unavailable",
                     ))));
@@ -197,7 +204,7 @@ impl ScriptRuntime {
 
     // what the first item holds goes to the clipboard once every promised piece of it is in
     fn write_clipboard(&mut self, items: &Value) -> Result<Value, ScriptError> {
-        if self.clipboard_provider.is_none() {
+        if self.script_clipboard().is_none() {
             return Ok(Value::Promise(self.rejected_promise_value(not_allowed(
                 "clipboard access is unavailable",
             ))));
