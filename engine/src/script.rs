@@ -166,7 +166,7 @@ mod webgpu;
 #[path = "script/off/webgpu.rs"]
 mod webgpu;
 mod websocket;
-pub(crate) mod windows;
+pub(crate) mod window_pairs;
 mod workers;
 mod xhr;
 mod xml;
@@ -1798,7 +1798,7 @@ pub struct ScriptRuntime {
     // the viewport size the last resize steps saw, so a change fires resize
     reported_viewport: Option<(f32, f32)>,
     hands_back_windows: bool,
-    opened_windows: Vec<windows::OpenedWindow>,
+    opened_windows: Vec<window_pairs::OpenedWindow>,
     named_windows: Vec<Rc<remote::WindowLink>>,
     close_requested: bool,
     timeline: perf_entries::Timeline,

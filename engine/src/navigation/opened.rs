@@ -5,7 +5,7 @@ use super::{AppUrl, Browser, NavigationError};
 use crate::bridge::Waker;
 use crate::layout::Size;
 use crate::script::remote::WindowLink;
-use crate::script::windows::{FarSide, OpenedWindow, OpenerPolicy};
+use crate::script::window_pairs::{FarSide, OpenedWindow, OpenerPolicy};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

@@ -4,7 +4,7 @@
 use super::messaging::Message;
 use super::object::{Property, Slot};
 use super::reflect::ProxyData;
-use super::windows::{FarPlace, FarSide};
+use super::window_pairs::{FarPlace, FarSide};
 use super::*;
 use crate::csp::{Directive, Initiator, Policies};
 use crate::navigation::FramePage;
