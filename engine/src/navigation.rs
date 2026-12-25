@@ -7375,6 +7375,9 @@ fn sealed_sheet(mut text: String) -> String {
 // the address a page's relative references resolve against: the first base element's href, or
 // the page's own
 pub(crate) fn document_base(url: &AppUrl, document: &Document, root: NodeId) -> AppUrl {
+    if !document.has_base_element() {
+        return url.clone();
+    }
     document
         .descendants(root)
         .find_map(|node| {
@@ -19134,6 +19137,23 @@ b</code></pre>
         assert_eq!(frames_in_a_second(None), 62);
         assert_eq!(frames_in_a_second(Some(120_000)), 125);
         assert_eq!(frames_in_a_second(Some(144_000)), 166);
+    }
+
+    #[test]
+    fn a_base_element_added_later_moves_where_addresses_lead() {
+        let mut browser = Browser::new(bundle("<a id='a' href='x'>x</a>"));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut run = |script: &str| browser.evaluate_script(script).expect("the script runs");
+        let href = "document.getElementById('a').href";
+        assert_eq!(run(href), "https://app.ceri.invalid/x");
+        run(
+            "{ const b = document.createElement('base'); b.href = '/in/'; document.head.append(b) }",
+        );
+        assert_eq!(run(href), "https://app.ceri.invalid/in/x");
+        run("document.querySelector('base').remove()");
+        assert_eq!(run(href), "https://app.ceri.invalid/x");
     }
 
     #[test]

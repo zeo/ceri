@@ -787,6 +787,8 @@ pub struct Document {
     has_inline_scroll_timeline: bool,
     // true once any <q> element is created in the document, avoiding quote walks otherwise
     has_quote_element: bool,
+    // true once any <base> element is created in the document, avoiding base walks otherwise
+    has_base_element: bool,
     // custom properties registered via register_property (CSS.registerProperty)
     registered_properties: Vec<crate::css::PropertyRegistration>,
     // active view transition snapshot state machine, boxed to keep document compact
@@ -1022,6 +1024,7 @@ impl Document {
             has_bidi_content: false,
             has_inline_scroll_timeline: false,
             has_quote_element: false,
+            has_base_element: false,
             registered_properties: Vec::new(),
             view_transition: None,
             next_view_transition_id: 1,
@@ -1217,6 +1220,11 @@ impl Document {
             && matches!(&kind, NodeKind::Element(element) if element.name == "q")
         {
             self.has_quote_element = true;
+        }
+        if !self.has_base_element
+            && matches!(&kind, NodeKind::Element(element) if element.name == "base")
+        {
+            self.has_base_element = true;
         }
         if !self.has_bidi_content {
             match &kind {
@@ -1787,6 +1795,11 @@ impl Document {
     #[inline]
     pub(crate) fn has_quote_element(&self) -> bool {
         self.has_quote_element
+    }
+
+    #[inline]
+    pub(crate) fn has_base_element(&self) -> bool {
+        self.has_base_element
     }
 
     pub fn register_property(
