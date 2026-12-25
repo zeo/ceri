@@ -31001,6 +31001,7 @@ fn offset_static_fixed(layout: &mut LayoutBox, (dx, dy): (f32, f32)) {
         } else if child.has_stacking_descendant {
             offset_static_fixed(Rc::make_mut(child), (dx, dy));
         }
+        layout.has_child_shift |= child.has_child_shift;
     }
 }
 
@@ -37782,6 +37783,24 @@ mod tests {
             assert!(Rc::ptr_eq(&after.0, &before.0), "{height}");
             assert!(Rc::ptr_eq(&after.1, &before.1), "{height}");
         }
+    }
+
+    #[test]
+    fn what_a_fixed_box_holds_follows_it_into_a_shifted_parent() {
+        let document = Document::parse_markup(
+            r#"<style>body { margin: 0 } p { margin: 0 }</style>
+            <div style="position: relative; left: 40px"><section>
+            <div style="position: fixed"><p id="in">words</p></div></section></div>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let layout = layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
+        let inner = document.find_element_by_id("in").expect("in");
+        assert_eq!(layout.find_node_boxes(inner)[0].rect.x, 40.0);
     }
 
     // a border written on one cell moves the lines of its neighbours, whose rows were not written
