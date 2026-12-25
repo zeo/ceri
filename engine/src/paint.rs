@@ -8249,13 +8249,7 @@ impl Region {
         if rect.width < 0.0 || rect.height < 0.0 {
             return;
         }
-        let near = |a: &Rect, b: &Rect| {
-            a.x <= b.x + b.width + Self::NEAR
-                && b.x <= a.x + a.width + Self::NEAR
-                && a.y <= b.y + b.height + Self::NEAR
-                && b.y <= a.y + a.height + Self::NEAR
-        };
-        while let Some(index) = self.rects.iter().position(|other| near(other, &rect)) {
+        while let Some(index) = (self.rects.iter()).position(|other| Self::near(other, &rect)) {
             rect = union_rect(rect, self.rects.swap_remove(index));
         }
         self.rects.push(rect);
@@ -8290,6 +8284,37 @@ impl Region {
 
     fn compact(&mut self) {
         self.compact_to(Self::LIMIT);
+    }
+
+    // takes in whole every box that reads the pixels beneath it and that a rect comes near,
+    // since the frame before shows that box where its backdrop should be; false when such a
+    // box cannot be bounded
+    fn cover_readers(&mut self, document: &LayoutDocument) -> bool {
+        let viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: document.viewport.width,
+            height: document.viewport.height,
+        };
+        let mut found = Vec::new();
+        if !readers(&document.root, (0.0, 0.0), viewport, &mut found) {
+            return false;
+        }
+        while let Some(index) = found
+            .iter()
+            .position(|reader| self.rects.iter().any(|rect| Self::near(rect, reader)))
+        {
+            let reader = found.swap_remove(index);
+            self.add_coalesced(reader);
+        }
+        true
+    }
+
+    fn near(a: &Rect, b: &Rect) -> bool {
+        a.x <= b.x + b.width + Self::NEAR
+            && b.x <= a.x + a.width + Self::NEAR
+            && a.y <= b.y + b.height + Self::NEAR
+            && b.y <= a.y + a.height + Self::NEAR
     }
 
     #[cfg(test)]
@@ -8581,12 +8606,44 @@ pub(crate) fn damage(
         return Damage::Everything;
     }
     area.compact();
+    if !area.rects.is_empty() && !area.cover_readers(new) {
+        return Damage::Everything;
+    }
     match area.rects {
         rects if rects.is_empty() => Damage::Nothing,
-        // backdrop filters and blend modes read pixels beneath them, so repaint whole
-        _ if new.root.has_backdrop_filter || new.root.has_blend_subtree => Damage::Everything,
         rects => Damage::Areas(rects),
     }
+}
+
+// the boxes on screen that draw from the pixels beneath them, through a backdrop filter or a
+// blend mode; false when one cannot be bounded, under a transform or a filter
+fn readers(
+    layout_box: &LayoutBox,
+    ancestor_offset: (f32, f32),
+    viewport: Rect,
+    found: &mut Vec<Rect>,
+) -> bool {
+    if !layout_box.has_backdrop_filter && !layout_box.has_blend_subtree {
+        return true;
+    }
+    if layout_box.transform.is_some()
+        || layout_box.preserve_3d
+        || !layout_box.filters.own().is_empty()
+    {
+        return false;
+    }
+    if layout_box.mix_blend_mode != BlendMode::Normal {
+        let Some(ink) = ink(layout_box, ancestor_offset) else {
+            return false;
+        };
+        found.extend(intersect_clip(Some(viewport), ink));
+    }
+    if !layout_box.filters.backdrop().is_empty() {
+        let rect = visual_rect_for(layout_box, ancestor_offset);
+        found.extend(intersect_clip(Some(viewport), rect));
+    }
+    let offset = visual_offset_for(layout_box, ancestor_offset);
+    (layout_box.children.iter()).all(|child| readers(child, offset, viewport, found))
 }
 
 // false when a change cannot be bounded: under a transform, or on the boxes that give the
@@ -9012,6 +9069,14 @@ pub(crate) fn repaint_behind(
         region.add_deferred(area);
     }
     region.compact();
+    if !region.cover_readers(document) {
+        region.rects = vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            width: document.viewport.width,
+            height: document.viewport.height,
+        }];
+    }
     let shown = canvas.revision.id;
     repaint_areas(canvas, document, canvases, &region.rects);
     if let Some((base, _)) = &mut canvas.revision.changed
@@ -18065,15 +18130,81 @@ mod tests {
             damage((&base, &[]), (&damage_layout("", 0.0), &[]), &[]),
             Damage::Nothing
         );
-        for change in [
-            "body { background: #000 }",
-            "#words { backdrop-filter: blur(1px) }",
-        ] {
-            assert_eq!(
-                damage((&base, &[]), (&damage_layout(change, 0.0), &[]), &[]),
-                Damage::Everything,
-                "{change}"
-            );
+        assert_eq!(
+            damage(
+                (&base, &[]),
+                (&damage_layout("body { background: #000 }", 0.0), &[]),
+                &[]
+            ),
+            Damage::Everything
+        );
+    }
+
+    // a box that filters or blends with what is beneath it paints again whole when a change
+    // comes near it, and leaves a change elsewhere to its own area
+    #[test]
+    fn a_change_near_a_box_that_reads_its_backdrop_matches_a_whole_frame() {
+        let document = Document::parse_markup(concat!(
+            "<html><body><div id='dot'></div><div id='glass'></div><div id='tint'></div>",
+            "<div id='clip'><div id='pane'></div></div></body></html>",
+        ))
+        .expect("document should parse");
+        let lay_out = |(x, y): (u32, u32)| {
+            let stylesheet = Stylesheet::parse(&format!(
+                "html, body {{ margin: 0; background: linear-gradient(90deg, #fff, #08f) }}
+                 div {{ position: absolute }}
+                 #dot {{ left: {x}px; top: {y}px; width: 14px; height: 9px; background: #e10 }}
+                 #glass {{ left: 0; top: 0; width: 300px; height: 40px; background: #fff8;
+                    backdrop-filter: blur(6px) }}
+                 #tint {{ left: 200px; top: 30px; width: 50px; height: 60px; background: #fc0;
+                    mix-blend-mode: multiply }}
+                 #clip {{ left: 20px; top: 120px; width: 90px; height: 30px; overflow: hidden }}
+                 #pane {{ left: 10px; top: 10px; width: 70px; height: 60px; border-radius: 12px;
+                    backdrop-filter: blur(4px) invert(1) }}"
+            ))
+            .expect("stylesheet should parse");
+            let size = Size {
+                width: 300.0,
+                height: 200.0,
+            };
+            crate::layout::layout(&document, &stylesheet, size)
+        };
+        let far = damage((&lay_out((130, 70)), &[]), (&lay_out((140, 70)), &[]), &[]);
+        let Damage::Areas(far) = far else {
+            panic!("a change away from the readers has an area of its own, got {far:?}");
+        };
+        assert!(
+            far.iter()
+                .all(|area| area.width < 40.0 && area.height < 20.0)
+        );
+        let mut seed = 7_u32;
+        let mut random = |limit: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % limit
+        };
+        for scale in [1.0, 1.5] {
+            let mut old = lay_out((0, 0));
+            let mut front = paint_with_canvases(&old, &[], scale, false);
+            let mut spare = front.clone();
+            let mut behind = Vec::new();
+            for step in 0..60 {
+                let at = (random(300), random(200));
+                let new = lay_out(at);
+                let areas = match damage((&old, &[]), (&new, &[]), &[]) {
+                    Damage::Areas(areas) => areas,
+                    Damage::Nothing => continue,
+                    Damage::Everything => panic!("the change to {at:?} should have an area"),
+                };
+                repaint_behind(&mut spare, &new, &[], (&behind, &areas), front.revision.id);
+                std::mem::swap(&mut front, &mut spare);
+                let whole = paint_with_canvases(&new, &[], scale, false);
+                assert!(
+                    front.rgba_pixels() == whole.rgba_pixels(),
+                    "step {step} to {at:?} at {scale}x"
+                );
+                behind = areas;
+                old = new;
+            }
         }
     }
 
