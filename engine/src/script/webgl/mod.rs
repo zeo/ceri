@@ -8,6 +8,7 @@ mod context;
 pub(crate) mod glsl;
 mod raster;
 mod texture;
+mod workers;
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, ObjectWeak, Property, Slot, new_object};
 use super::realm::{Builder, Native};

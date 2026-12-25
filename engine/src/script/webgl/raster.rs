@@ -6,8 +6,9 @@
 use super::constants::*;
 use super::glsl::{Base, LANES, Lanes, Machine, Module, Textures};
 use super::texture::{Format, Kind, Level, SAMPLE_COUNT, TexelsMut, channels};
+use super::workers;
 use crate::hashing::HashMap;
-use std::cmp::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // window coordinates keep this many steps to a pixel
 const SUBPIXEL: f32 = 256.0;
@@ -251,15 +252,6 @@ impl<'a> Target<'a> {
 
 // fragment work worth another thread, as the summed bounding boxes of the primitives
 const PIXELS_PER_WORKER: u64 = 16_384;
-
-fn max_workers() -> usize {
-    static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *WORKERS.get_or_init(|| {
-        std::thread::available_parallelism()
-            .map_or(1, |count| count.get())
-            .min(8)
-    })
-}
 
 #[derive(Default)]
 pub(crate) struct Outcome {
@@ -526,8 +518,8 @@ impl Draw<'_> {
         if batches.is_empty() {
             return outcome;
         }
-        let workers = (estimate_area(&batches, &primitives, pipeline) / PIXELS_PER_WORKER)
-            .clamp(1, max_workers() as u64) as usize;
+        let threads = (estimate_area(&batches, &primitives, pipeline) / PIXELS_PER_WORKER)
+            .clamp(1, workers::most() as u64) as usize;
         // every band sees every primitive in order, so blending keeps the draw order
         let rasterize = |rows: [i32; 2], band: Target| -> u64 {
             let mut fragments = Fragments::new(self, pipeline, band, &flat_words, rows);
@@ -544,23 +536,13 @@ impl Draw<'_> {
             }
             fragments.passed
         };
-        let mut bands = target.split(workers);
-        outcome.samples_passed = if bands.len() == 1 {
-            let (rows, band) = bands.pop().expect("one band");
-            rasterize(rows, band)
-        } else {
-            std::thread::scope(|scope| {
-                let rasterize = &rasterize;
-                let handles: Vec<_> = bands
-                    .into_iter()
-                    .map(|(rows, band)| scope.spawn(move || rasterize(rows, band)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().expect("a band of fragments was drawn"))
-                    .sum()
-            })
-        };
+        // more bands than threads, as most of a picture is often in a few of them
+        let bands = target.split(if threads == 1 { 1 } else { threads * 3 });
+        let passed = AtomicU64::new(0);
+        workers::each(bands, threads, |(rows, band)| {
+            passed.fetch_add(rasterize(rows, band), Ordering::Relaxed);
+        });
+        outcome.samples_passed = passed.into_inner();
         outcome
     }
 }
@@ -1569,10 +1551,10 @@ fn quads(
             let middle = a * i64::from(left + 1) * pixel + b * i64::from(y + 1) * pixel + constant;
             let (step, most) = (a * 2 * pixel, middle + reach[index]);
             match step.cmp(&0) {
-                Ordering::Greater => from = from.max((step - 1 - most).div_euclid(step)),
-                Ordering::Less => to = to.min(most.div_euclid(-step)),
-                Ordering::Equal if most < 0 => to = -1,
-                Ordering::Equal => {}
+                std::cmp::Ordering::Greater => from = from.max((step - 1 - most).div_euclid(step)),
+                std::cmp::Ordering::Less => to = to.min(most.div_euclid(-step)),
+                std::cmp::Ordering::Equal if most < 0 => to = -1,
+                std::cmp::Ordering::Equal => {}
             }
             (middle, step)
         });
@@ -1663,7 +1645,7 @@ fn tested(
         written[1] = stencil_op(op, value, reference, face.write_mask);
     }
     if depth_ok && pipeline.depth_test.is_some() && pipeline.depth_mask && format.has_depth() {
-        written[0] = format.store([depth, 0.0, 0.0, 0.0])[0];
+        written[0] = format.store_depth(depth);
     }
     (written, depth_ok)
 }

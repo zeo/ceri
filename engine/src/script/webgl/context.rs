@@ -749,6 +749,7 @@ impl Context {
         } else {
             &self.color
         };
+        let transparent = crate::css::Color::BLACK.scale_alpha(0.0);
         let mut pixels = Vec::with_capacity(width as usize * height as usize);
         for y in (0..height).rev() {
             // a premultiplied color with no or full alpha needs no division
@@ -768,7 +769,7 @@ impl Context {
                                 alpha: 255,
                             }
                         } else {
-                            crate::css::Color::BLACK.scale_alpha(0.0)
+                            transparent
                         });
                         continue;
                     }

@@ -380,6 +380,18 @@ impl Format {
         }
     }
 
+    // a depth of 0 to 1 as the format keeps it
+    #[inline]
+    pub(crate) fn store_depth(&self, depth: f32) -> f32 {
+        match self.bits[0] {
+            bits @ 1..32 => {
+                let scale = ((1_u32 << bits) - 1) as f32;
+                nearest(depth * scale) / scale
+            }
+            _ => depth,
+        }
+    }
+
     // a value written in the format's own channels, rounded and spread to RGBA
     pub(crate) fn store(&self, value: [f32; 4]) -> [f32; 4] {
         let round = |value: f32, bits: u8| -> f32 {
@@ -1133,6 +1145,7 @@ pub(crate) struct Bound<'a> {
     pub(crate) webgl2: bool,
 }
 
+#[inline]
 fn wrap(coordinate: i64, size: u32, mode: u32) -> u32 {
     if (0..i64::from(size)).contains(&coordinate) {
         return coordinate as u32;
@@ -1287,6 +1300,24 @@ impl Bound<'_> {
         let (u, v) = (u - 0.5, v - 0.5);
         let (x0, y0) = (floor(u), floor(v));
         let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+        // most textures keep bytes, so their four texels need no check each
+        if let (Some(texels), None) = (level.bytes(), reference) {
+            let [wrap_x, wrap_y, _] = self.params.wrap;
+            let columns = [x0, x0 + 1].map(|x| wrap(x, level.width, wrap_x));
+            let rows = [y0, y0 + 1].map(|y| level.index(0, wrap(y, level.height, wrap_y), z));
+            let unorm = unorm_table();
+            let mut sum = [0.0_f32; 4];
+            for (row, wy) in rows.into_iter().zip([1.0 - fy, fy]) {
+                for (column, wx) in columns.into_iter().zip([1.0 - fx, fx]) {
+                    let texel = texels[row + column as usize];
+                    let weight = wx * wy;
+                    for channel in 0..4 {
+                        sum[channel] += unorm[usize::from(texel[channel])] * weight;
+                    }
+                }
+            }
+            return sum;
+        }
         let corners = [
             (self.fetch_level(level, x0, y0, z), (1.0 - fx) * (1.0 - fy)),
             (self.fetch_level(level, x0 + 1, y0, z), fx * (1.0 - fy)),
