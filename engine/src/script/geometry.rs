@@ -4376,6 +4376,7 @@ impl ScriptRuntime {
             viewport_height: viewport.height,
             screen: self.current_display().size,
             resolution: self.viewport.device_pixel_ratio,
+            in_browser: self.web_mode,
             color_scheme: extras.color_scheme,
             reduced_motion: extras.reduced_motion,
             forced_colors: extras.forced_colors,

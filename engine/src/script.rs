@@ -5499,6 +5499,7 @@ impl ScriptRuntime {
             script_animations,
             screen: self.current_display().size,
             resolution: self.viewport.device_pixel_ratio,
+            in_browser: self.web_mode,
             ..self.selector_state(hovered_path)
         }
     }

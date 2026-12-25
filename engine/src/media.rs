@@ -208,6 +208,8 @@ enum Feature {
     ReducedMotion(bool),
     ForcedColors(bool),
     Contrast(Contrast),
+    // as a page in a browser, or as an app in a window of its own
+    InBrowser(bool),
     Always(bool),
 }
 
@@ -389,17 +391,14 @@ fn parse_feature(text: &str) -> Option<Feature> {
             _ => return None,
         }),
         "prefers-reduced-transparency" => keyword(&["no-preference", "reduce"], "no-preference")?,
-        "display-mode" => keyword(
-            &[
-                "browser",
-                "standalone",
-                "minimal-ui",
-                "fullscreen",
-                "window-controls-overlay",
-                "picture-in-picture",
-            ],
-            "standalone",
-        )?,
+        "display-mode" => match value {
+            "browser" => Feature::InBrowser(true),
+            "standalone" => Feature::InBrowser(false),
+            "minimal-ui" | "fullscreen" | "window-controls-overlay" | "picture-in-picture" => {
+                Feature::Always(false)
+            }
+            _ => return None,
+        },
         "scripting" => keyword(&["none", "initial-only", "enabled"], "enabled")?,
         "update" => keyword(&["none", "slow", "fast"], "fast")?,
         "overflow-block" => keyword(&["none", "scroll", "paged"], "scroll")?,
@@ -577,6 +576,7 @@ fn media_feature(feature: &Feature, (width, height): (f32, f32), state: &StyleSt
         Feature::Portrait(portrait) => (height >= width) == portrait,
         Feature::ColorScheme(scheme) => scheme == state.color_scheme,
         Feature::ReducedMotion(reduced) => reduced == state.reduced_motion,
+        Feature::InBrowser(asked) => asked == state.in_browser,
         Feature::ForcedColors(forced) => forced == state.forced_colors.is_some(),
         // a forced palette of very high or very low contrast asks for more or for less, as
         // chromium reads it, and any other for custom
@@ -704,6 +704,9 @@ mod tests {
         assert!(matches("(min-resolution: 144dpi) and (resolution < 2x)"));
         assert!(!matches("(min-resolution: 1.5)"));
         assert!(matches("(-webkit-min-device-pixel-ratio: 1.5)"));
+        assert!(matches("(display-mode: standalone)"));
+        assert!(!matches("(display-mode: browser)"));
+        assert!(!matches("(display-mode: fullscreen)"));
         assert!(!matches("(-webkit-max-device-pixel-ratio: 1)"));
         assert!(matches(
             "(min-color: 8) and (color-index: 0) and (update: fast)"

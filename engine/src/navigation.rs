@@ -20586,6 +20586,38 @@ b</code></pre>
     }
 
     #[test]
+    fn a_web_page_is_shown_as_in_a_browser_and_an_app_page_on_its_own() {
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let page = "<style>body{margin:0;background:#00f}
+             @media (display-mode: browser){body{background:#f00}}</style>";
+        let size = Size {
+            width: 20.0,
+            height: 20.0,
+        };
+        let shown = |web: bool| {
+            let site = Rc::new(FramedSite(vec![("/", "", "", page)]));
+            let mut browser =
+                Browser::with_resource_provider(ResourceBundle::default(), site).with_web_mode(web);
+            browser.set_viewport(size, 1.0);
+            browser
+                .navigate(if web {
+                    "https://media.example/"
+                } else {
+                    "https://app.ceri.invalid/"
+                })
+                .expect("the page loads");
+            let standalone = browser
+                .evaluate_script("matchMedia('(display-mode: standalone)').matches")
+                .expect("the query runs");
+            let canvas = browser.paint(size).expect("the page paints");
+            (pixel_at(&canvas, 5, 5), standalone)
+        };
+        assert_eq!(shown(true), (RED, "false".to_string()));
+        assert_eq!(shown(false), (BLUE, "true".to_string()));
+    }
+
+    #[test]
     fn a_frame_shows_its_sheets_pictures_canvases_form_state_and_animations() {
         const RED: [u8; 4] = [255, 0, 0, 255];
         const LIME: [u8; 4] = [0, 255, 0, 255];

@@ -5135,6 +5135,8 @@ pub(crate) struct StyleState {
     // the size of the display, and the device pixels a css pixel covers
     pub(crate) screen: (f32, f32),
     pub(crate) resolution: f32,
+    // whether the page is a web page in a browser rather than an app in a window of its own
+    pub(crate) in_browser: bool,
     pub(crate) color_scheme: ColorScheme,
     // the user's palette while the system forces colours, as windows high contrast does
     pub(crate) forced_colors: Option<SystemColors>,
