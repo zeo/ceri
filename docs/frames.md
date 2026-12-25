@@ -11,7 +11,7 @@ The engine thread runs a frame in four steps. The names in brackets are the prof
 3. Paint compares the new layout with the one on the canvas (`paint: damage`) and repaints the areas that differ (`paint: repaint`, `paint: document`). A first frame, or one whose size changed, paints everything (`paint: whole frame`). Shapes, borders, shadows, text, images and SVG scenes have phases of their own.
 4. The window uploads the boxes that changed to its frame texture and presents.
 
-Frames come as often as the display refreshes: the window tells the engine its monitor's refresh rate, and animation frames, the wakes of anything in motion and the frame slots follow it, in whole milliseconds no longer than the display's interval (8 ms at 120 Hz, 16 ms until a window says otherwise). A hidden or minimised window gets no frames at all: `document.visibilityState` turns `hidden`, `visibilitychange` fires, animation frame callbacks wait, and timers, workers and media go on.
+Frames come as often as the display refreshes: the window tells the engine its monitor's refresh rate, and animation frames, anything in motion and the frame slots follow it, in whole milliseconds no longer than the display's interval (8 ms at 120 Hz, 16 ms until a window says otherwise). A hidden or minimised window gets no frames at all: `document.visibilityState` turns `hidden`, `visibilitychange` fires, animation frame callbacks wait, and timers, workers and media go on.
 
 A frame that changes nothing costs a comparison of keys: the layout of an unchanged document under an unchanged state is the same `Rc` as before, and the canvas is handed out again.
 
@@ -33,10 +33,10 @@ A change of the hovered element is narrower than the rest of the state. Only the
 Three kinds of page give some of this up:
 
 - A sheet that uses `:empty` or an attribute selector on `style` keeps no cascades and no boxes across layouts, because text and inline style change without moving the selector version.
-- A document with a shadow root keeps none either: a shadow tree is written without its host hearing of it.
+- A document with a shadow root keeps none either: changes inside a shadow tree are not reported to its host.
 - A sheet with container queries keeps no boxes, because a query container's size is something each layout has to write down.
 
-Kept boxes hold their whole subtree, so only what recent work used stays: the boxes beside the chain that changed, and not the ones inside them. An answer goes once two layouts that worked something out have not asked for it; layouts that find nothing changed, as a frame's does after a script has measured, age nothing. The engine thread lets go of the kept layout answers and the second canvas one second after the last frame.
+Kept boxes hold their whole subtree, so only what recent work used stays: the boxes beside the chain that changed, and not the ones inside them. An answer goes once two layouts that worked something out have not asked for it; layouts that find nothing changed, as a frame's does after a script has measured, age nothing. The engine thread drops the kept layout answers and the second canvas one second after the last frame.
 
 ## Measuring
 
@@ -82,7 +82,7 @@ Four phases take no time and only count, to say whether a slow frame lost what i
 
 Everything kept is checked against working it out again.
 
-- The `recheck` feature recomputes every cascade, box and intrinsic width taken from an earlier layout and panics where one differs. The test gates run with it; an app does not.
+- The `recheck` feature recomputes every cascade, box and intrinsic width taken from an earlier layout and panics where one differs. The tests run with it; an app does not.
 
   ```powershell
   cargo test -p ceri-engine --all-targets --features "windowed native-http recheck"
