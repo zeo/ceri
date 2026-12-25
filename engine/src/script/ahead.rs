@@ -401,6 +401,9 @@ mod tests {
                     let name = path.trim_matches('/').trim_end_matches(".js");
                     (200, "text/javascript", script(name))
                 }
+                path if path.ends_with(".css") => {
+                    (200, "text/css", "body { margin: 7px }".to_string())
+                }
                 "/failed" => return Err(NavigationError::ResourceProvider("down".to_string())),
                 _ => (200, "text/plain", format!("{} data", request.method())),
             };
@@ -432,6 +435,24 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         browser.evaluate_script("log.join('|')").expect("a log")
+    }
+
+    #[test]
+    fn sheets_and_scripts_of_a_page_are_sent_for_together() {
+        let site = Site::new(
+            "<link rel=stylesheet href='/a.css?ms=200'><link rel=stylesheet href='/b.css?ms=200'>\
+             <link rel=stylesheet href='/c.css?ms=200'><body><script>const log = [];</script>\
+             <script src='/one.js?ms=200'></script><script src='/two.js?ms=200'></script>\
+             <script>log.push(getComputedStyle(document.body).marginLeft);</script>",
+        );
+        let started = Instant::now();
+        let mut browser = site.open();
+        assert_eq!(settle(&mut browser, "log.length === 3"), "one|two|7px");
+        assert!(started.elapsed() < Duration::from_millis(600));
+        assert_eq!(site.seen.lock().unwrap().most, 5);
+        for name in ["a.css", "b.css", "c.css", "one.js", "two.js"] {
+            assert_eq!(site.asked(name), 1, "{name}");
+        }
     }
 
     #[test]

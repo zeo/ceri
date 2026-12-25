@@ -3151,6 +3151,14 @@ impl Browser {
             let document = document.borrow();
             document_base(&url, &document, document.root())
         };
+        read_page_ahead(
+            provider.as_deref(),
+            self.web_origin(&url).as_deref(),
+            &base,
+            &document.borrow(),
+            &stylesheet_sources,
+            &script_sources,
+        );
         let mut failed_sheets = Vec::new();
         let mut parsed_links = Vec::new();
         let sheets = stylesheet_sources
@@ -6792,27 +6800,6 @@ impl Browser {
             page: self.web_origin(page),
             failed: false,
         };
-        for (node, nonce, source) in sources {
-            if let ScriptSource::External(reference) | ScriptSource::ExternalModule(reference) =
-                source
-                && let Ok(url) = base.resolve(reference)
-                && url.is_web()
-            {
-                let element = Initiator {
-                    nonce: nonce.as_deref(),
-                    parser_inserted: true,
-                };
-                let check = policies.url(Directive::ScriptElem, &url.to_string(), element);
-                let mut asks = ElementLoad::of(&runtime.document().borrow(), *node);
-                if matches!(source, ScriptSource::ExternalModule(_)) {
-                    asks = asks.module();
-                }
-                if check.is_ok() {
-                    let page = module_loader.page.as_deref();
-                    read_element_ahead(module_loader.provider, page, &url, &asks);
-                }
-            }
-        }
         // modules run after classic scripts, so each kind keeps its own place in the source
         let mut cursors = [0, 0];
         for (index, (node, nonce, source)) in sources.iter().enumerate() {
@@ -7142,6 +7129,47 @@ pub(crate) fn read_element_ahead(
         None => request,
     };
     provider.read_ahead(&request, true)
+}
+
+// sends for the sheets and scripts a parsed page names, which it then takes one after another
+fn read_page_ahead(
+    provider: Option<&dyn ResourceProvider>,
+    page: Option<&str>,
+    base: &AppUrl,
+    document: &Document,
+    sheets: &[SheetSource],
+    scripts: &[(NodeId, Option<String>, ScriptSource)],
+) {
+    let policies = document.content_security_policy();
+    let read = |directive, reference: &str, nonce: &Option<String>, asks: &ElementLoad| {
+        let element = Initiator {
+            nonce: nonce.as_deref(),
+            parser_inserted: true,
+        };
+        if let Ok(url) = base.resolve(reference)
+            && url.is_web()
+            && policies.url(directive, &url.to_string(), element).is_ok()
+        {
+            read_element_ahead(provider, page, &url, asks);
+        }
+    };
+    for (nonce, source, _, _, asks, _) in sheets {
+        if let StylesheetSource::External(reference) = source {
+            read(Directive::StyleElem, reference, nonce, asks);
+        }
+    }
+    for (node, nonce, source) in scripts {
+        let asks = || ElementLoad::of(document, *node);
+        match source {
+            ScriptSource::External(reference) => {
+                read(Directive::ScriptElem, reference, nonce, &asks());
+            }
+            ScriptSource::ExternalModule(reference) => {
+                read(Directive::ScriptElem, reference, nonce, &asks().module());
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(crate) struct ModuleLoader<'a> {
