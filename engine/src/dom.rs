@@ -4520,8 +4520,13 @@ impl TreeBuilder {
                     .element(open)
                     .is_some_and(|element| element.namespace == Namespace::MathMl)
             });
-        let in_integration = self.inside_html_integration_point(document);
-        if self.whole_document && !foreign && !in_integration {
+        // Once the body exists, ordinary tags cannot change the document structure.
+        // Leave the ancestor walk to the few tokens that still need that decision.
+        if self.whole_document
+            && !foreign
+            && (self.body.is_none() || matches!(name.as_str(), "html" | "head" | "body"))
+            && !self.inside_html_integration_point(document)
+        {
             match name.as_str() {
                 "html" => {
                     match self.html {
@@ -4668,12 +4673,13 @@ impl TreeBuilder {
     }
 
     fn end(&mut self, document: &mut Document, name: &str) {
-        let in_integration = self.inside_html_integration_point(document);
-        if self.whole_document && !in_integration && matches!(name, "html" | "body") {
-            return;
-        }
-        if self.whole_document && !in_integration && name == "head" {
-            self.leave_head(document);
+        if self.whole_document
+            && matches!(name, "html" | "head" | "body")
+            && !self.inside_html_integration_point(document)
+        {
+            if name == "head" {
+                self.leave_head(document);
+            }
             return;
         }
         if name == "p" && self.in_scope(document, &["p"], &["button"]).is_none() {
@@ -5332,6 +5338,28 @@ mod tests {
         let content = document.template_content(template).unwrap();
         assert_eq!(document.take_orphans(), vec![other, fragment, content]);
         assert_eq!(document.text_content(content), "c");
+    }
+
+    #[test]
+    fn ordinary_tags_keep_their_namespaces_across_svg_integration_points() {
+        let doc = Document::parse(concat!(
+            "<html><head><title>Card</title></head><body><main>",
+            "<svg><foreignObject><div id='inside'><svg><circle id='dot'/></svg></div>",
+            "</foreignObject><circle id='outer'/></svg><p id='after'>Done</p>",
+            "</main></body></html>"
+        ))
+        .unwrap();
+        for (id, namespace) in [
+            ("inside", Namespace::Html),
+            ("dot", Namespace::Svg),
+            ("outer", Namespace::Svg),
+            ("after", Namespace::Html),
+        ] {
+            let node = doc.find_element_by_id(id).unwrap();
+            assert_eq!(doc.element(node).unwrap().namespace, namespace);
+        }
+        assert_eq!(doc.title().as_deref(), Some("Card"));
+        assert_eq!(doc.text_content(doc.body().unwrap()), "Done");
     }
 
     #[test]
