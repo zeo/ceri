@@ -1030,8 +1030,9 @@ impl Document {
     pub fn parse(source: &str) -> Result<Self, ParseError> {
         let mut document = Self::new();
         let root = document.root;
-        document.parse_into(root, source, true)?;
-        document.attach_declarative_shadows(root);
+        if document.parse_into(root, source, true)? {
+            document.attach_declarative_shadows(root);
+        }
         document.orphans.clear();
         Ok(document)
     }
@@ -1140,12 +1141,13 @@ impl Document {
         Ok(fragment)
     }
 
+    // whether a possible declarative shadow template needs a second pass after the parse
     fn parse_into(
         &mut self,
         parent: NodeId,
         source: &str,
         whole_document: bool,
-    ) -> Result<(), ParseError> {
+    ) -> Result<bool, ParseError> {
         // the input stream's newline normalization: CR LF and lone CR become LF
         let normalized;
         let source = if source.contains('\r') {
@@ -1159,7 +1161,8 @@ impl Document {
             parent,
             whole_document,
             stack: Vec::new(),
-            created: Vec::new(),
+            last_created: None,
+            saw_shadow_template: false,
             html: None,
             head: None,
             body: None,
@@ -1168,10 +1171,7 @@ impl Document {
             builder.token(self, token);
         }
         builder.finish(self);
-        let created = builder.created;
-        let created_set: std::collections::HashSet<NodeId> = created.iter().copied().collect();
-        self.orphans.retain(|id| !created_set.contains(id));
-        Ok(())
+        Ok(builder.saw_shadow_template)
     }
 
     fn allocate(&mut self, kind: NodeKind) -> NodeId {
@@ -4220,7 +4220,8 @@ struct TreeBuilder {
     whole_document: bool,
     // open elements, with the node their children go into
     stack: Vec<(NodeId, NodeId)>,
-    created: Vec<NodeId>,
+    last_created: Option<NodeId>,
+    saw_shadow_template: bool,
     html: Option<NodeId>,
     head: Option<NodeId>,
     body: Option<NodeId>,
@@ -4332,15 +4333,22 @@ impl TreeBuilder {
         let void = is_void_element(&name);
         let template = name == "template";
         let script = name == "script";
-        let id = document.allocate(NodeKind::Element(Element {
-            name,
-            namespace,
-            attrs,
-        }));
+        if template && namespace == Namespace::Html && attrs.get("shadowrootmode").is_some() {
+            self.saw_shadow_template = true;
+        }
+        // Parser-created children attach immediately; only detached roots belong in orphans.
+        let id = document.allocate_inner(
+            NodeKind::Element(Element {
+                name,
+                namespace,
+                attrs,
+            }),
+            false,
+        );
         if script {
             document.started_scripts.insert(id);
         }
-        self.created.push(id);
+        self.last_created = Some(id);
         document.append_raw(target, id);
         if !(self_closing || void) {
             let content = if template {
@@ -4465,7 +4473,7 @@ impl TreeBuilder {
                 // stood between them
                 let last = document.children(target).last().copied();
                 if let Some(last) = last
-                    && self.created.last() == Some(&last)
+                    && self.last_created == Some(last)
                     && matches!(document.kind(last), Some(NodeKind::Text(_)))
                     && let Some(NodeKind::Text(existing)) =
                         document.data_mut(last).map(|data| &mut data.kind)
@@ -4476,13 +4484,13 @@ impl TreeBuilder {
                     }
                     return;
                 }
-                let id = document.allocate(NodeKind::Text(text));
-                self.created.push(id);
+                let id = document.allocate_inner(NodeKind::Text(text), false);
+                self.last_created = Some(id);
                 document.append_raw(target, id);
             }
             Token::Comment(text) => {
-                let id = document.allocate(NodeKind::Comment(text));
-                self.created.push(id);
+                let id = document.allocate_inner(NodeKind::Comment(text), false);
+                self.last_created = Some(id);
                 let target = self.target();
                 document.append_raw(target, id);
             }
@@ -5301,6 +5309,30 @@ mod tests {
         assert!(document.find_element_by_id("move").is_none());
         assert_eq!(document.append_child(stay, moved), Ok(vec![moved]));
         assert!(document.is_connected(moved));
+    }
+
+    #[test]
+    fn parsing_keeps_detached_roots_but_not_their_attached_children_in_orphans() {
+        let mut document = Document::new();
+        let other = document.create_element("aside");
+        let fragment = document
+            .parse_fragment("<p>a<!-- mark -->b</p><template><span>c</span></template>")
+            .expect("fragment");
+        let template = document.children(fragment)[1];
+        let content = document.template_content(template).unwrap();
+        assert_eq!(document.take_orphans(), vec![other, fragment, content]);
+        assert_eq!(document.text_content(content), "c");
+    }
+
+    #[test]
+    fn whole_document_parse_still_attaches_declarative_shadow_templates() {
+        let doc = Document::parse(
+            "<main id='host'><template shadowrootmode='open'><b>shadow</b></template>light</main>",
+        )
+        .expect("document");
+        let host = doc.find_element_by_id("host").unwrap();
+        assert_eq!(doc.text_content(host), "light");
+        assert_eq!(doc.text_content(doc.shadow_root(host).unwrap()), "shadow");
     }
 
     #[test]
