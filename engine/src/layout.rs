@@ -31865,6 +31865,7 @@ impl BidiBuilder {
         self.atomic_entries.push((slot, pos));
     }
 
+    // false where a block inside ended the line, with everything after it
     fn visit_inline(
         &mut self,
         node: Subject<'_>,
@@ -31872,10 +31873,10 @@ impl BidiBuilder {
         stylesheet: &Stylesheet,
         style_state: &StyleState,
         depth: usize,
-    ) {
+    ) -> bool {
         let style = stylesheet.style_for_rc(node.style_context(parent, style_state));
         if style.display == Display::None {
-            return;
+            return true;
         }
         if node.name() == "br" {
             let here = self.chars.len();
@@ -31886,10 +31887,13 @@ impl BidiBuilder {
                 self.edge_levels.push(0);
             }
             self.paragraph_break();
-            return;
+            return true;
         }
-        if style.float != Float::None && !style.position.is_out_of_flow() {
-            return;
+        if style.float != Float::None || style.position.is_out_of_flow() {
+            return true;
+        }
+        if !style.display.is_inline_level() {
+            return false;
         }
         if matches!(
             style.display,
@@ -31901,7 +31905,7 @@ impl BidiBuilder {
         ) || node.replaced(&style)
         {
             self.push_atomic();
-            return;
+            return true;
         }
         let font_size = style
             .font_size
@@ -31953,7 +31957,15 @@ impl BidiBuilder {
                 match child {
                     Child::Text(_, value) => self.push_text(value, style.space_collapse),
                     Child::Element(child) => {
-                        self.visit_inline(child, &child_parent, stylesheet, style_state, depth + 1);
+                        if !self.visit_inline(
+                            child,
+                            &child_parent,
+                            stylesheet,
+                            style_state,
+                            depth + 1,
+                        ) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -31989,6 +32001,7 @@ impl BidiBuilder {
             self.edge_entries
                 .push((close_slot, EdgeLevelRef::LastContent(start, content_end)));
         }
+        true
     }
 
     fn finish(mut self) -> ParagraphBidi {
@@ -32045,7 +32058,9 @@ fn attach_paragraph_bidi(
                 if !child_style.display.is_inline_level() {
                     break;
                 }
-                builder.visit_inline(el, parent, stylesheet, style_state, 0);
+                if !builder.visit_inline(el, parent, stylesheet, style_state, 0) {
+                    break;
+                }
             }
         }
     }
