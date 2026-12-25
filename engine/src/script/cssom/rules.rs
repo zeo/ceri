@@ -231,6 +231,10 @@ pub(super) fn split_rules(text: &str) -> Vec<String> {
                 }
                 current.push(' ');
             }
+            '\\' => {
+                current.push(character);
+                current.extend(chars.next());
+            }
             '"' | '\'' => {
                 current.push(character);
                 while let Some(next) = chars.next() {
@@ -635,6 +639,14 @@ mod tests {
                 ".x{color:red}",
                 "@import url(a.css);",
                 "@media (min-width: 1px) { .y { top: 0 } }"
+            ]
+        );
+        assert_eq!(
+            split_rules(r#".url\(\"a\"\){top:0}.it\'s{left:0}.y{color:red}"#),
+            [
+                r#".url\(\"a\"\){top:0}"#,
+                r".it\'s{left:0}",
+                ".y{color:red}"
             ]
         );
         for (source, text) in [
