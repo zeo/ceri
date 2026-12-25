@@ -19669,6 +19669,8 @@ struct KeptCounters {
     counts: CounterSnapshotMap,
     content: ContentSnapshotMap,
     walked: HashMap<NodeId, WalkedCounters>,
+    // when the tree last changed shape before the last walk
+    shape: u64,
     // the elements whose counters or content came out other than before
     changed: Vec<NodeId>,
 }
@@ -19785,6 +19787,7 @@ struct CounterSnapshotGuard {
     // whether the snapshot goes back to the kept answers
     lasting: bool,
     walked: HashMap<NodeId, WalkedCounters>,
+    shape: u64,
     previous: Option<CounterSnapshotMap>,
     previous_content: Option<ContentSnapshotMap>,
     previous_has_content: bool,
@@ -19801,6 +19804,7 @@ impl Drop for CounterSnapshotGuard {
                     counts: counts.unwrap_or_default(),
                     content: content.unwrap_or_default(),
                     walked: std::mem::take(&mut self.walked),
+                    shape: self.shape,
                     changed: Vec::new(),
                 };
             });
@@ -19828,6 +19832,15 @@ impl CounterSnapshotGuard {
             counters.counts.retain(|&node, _| document.contains(node));
             counters.content.retain(|&node, _| document.contains(node));
         }
+        let shape = document.structural_stamp();
+        if document.has_shadow_roots() && counters.shape != shape {
+            // the walk leaves shadow trees out, so nothing else drops what an element moved into
+            // one came to outside it
+            let walks = |node| document.tree_root(node) == document.root();
+            counters.counts.retain(|&node, _| walks(node));
+            counters.content.retain(|&node, _| walks(node));
+        }
+        counters.shape = shape;
         let mut walk = CounterWalk {
             document,
             stylesheet,
@@ -19866,6 +19879,7 @@ impl CounterSnapshotGuard {
             counts: map,
             content: content_map,
             walked,
+            shape,
             changed,
         } = walk.kept;
         if stamp.is_some() && !changed.is_empty() {
@@ -19892,6 +19906,7 @@ impl CounterSnapshotGuard {
         Self {
             lasting: stamp.is_some(),
             walked,
+            shape,
             previous,
             previous_content,
             previous_has_content,
@@ -37509,7 +37524,32 @@ mod tests {
             "x y z",
         ];
         let mut last = root;
+        let mut apart: Vec<NodeId> = Vec::new();
         for step in 0..steps {
+            // parts of the page also change while they are out of it, and come back elsewhere
+            if let Some(&part) = apart.first() {
+                let inside = document.subtree(part);
+                let node = inside[pick(inside.len())];
+                match pick(4) {
+                    0 if document.is_element(node) => {
+                        document.set_attribute(node, "class", CLASSES[pick(10)].to_string());
+                    }
+                    1 if !document.is_element(node) => {
+                        document.set_character_data(node, TEXTS[pick(4)].to_string());
+                    }
+                    2 => {
+                        let nodes = document.subtree(root);
+                        let into = nodes[pick(nodes.len())];
+                        if document.is_element(into) {
+                            document
+                                .append_child(into, part)
+                                .expect("part should append");
+                            apart.remove(0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let nodes = document.subtree(root);
             let elements = nodes
                 .iter()
@@ -37559,6 +37599,9 @@ mod tests {
                 }
                 5 if element != root && elements.len() > 6 => {
                     document.remove(element);
+                    if pick(2) == 0 {
+                        apart.push(element);
+                    }
                 }
                 6 => {
                     let shown = document.connected_elements().map(|(node, _)| node);
@@ -37605,6 +37648,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_element_moved_into_a_shadow_tree_leaves_its_generated_content_behind() {
+        let mut document = Document::parse_markup(
+            r#"<style>#in::before { content: attr(class) "before" }</style>
+            <div><p id="in">x</p></div>
+            <div id="host"><template shadowrootmode="open"><i>z</i></template></div>"#,
+        )
+        .expect("document should parse");
+        document.attach_declarative_shadows(document.root());
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let state = StyleState::default();
+        let id = |document: &Document, id| document.find_element_by_id(id).expect("element");
+        let (inner, host) = (id(&document, "in"), id(&document, "host"));
+        let generated = |document: &Document| {
+            let layout = layout_with_state(document, &stylesheet, viewport, &state);
+            layout.find_pseudo_box(inner, "::before").is_some()
+        };
+        assert!(generated(&document));
+        let shadow = document.shadow_root(host).expect("shadow root");
+        document
+            .append_child(shadow, inner)
+            .expect("element should append");
+        assert!(!generated(&document));
     }
 
     // the element under the pointer may be gone by the time the pointer moves on
