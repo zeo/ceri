@@ -1,21 +1,25 @@
 // the GLSL ES built-in functions: componentwise math on floats and integers, geometry, matrix
 // functions, vector relations, derivatives taken across a quad's lanes, and texture lookups
 
-use super::super::exec::{LANES, Lod, Machine, Op, SamplerKind};
-use super::{
-    BOOL, Base, Compiler, FLOAT, INT, Result, Stage, Ty, UINT, Value, as_f32, of_f32, run,
-};
+use super::super::code::{Function, Op, Word};
+use super::super::exec::{LANES, Lod, Machine, SamplerKind};
+use super::{BOOL, Base, Compiler, FLOAT, INT, Result, Stage, Ty, UINT, Value, copy, of_f32};
 
-// the argument codes and slots a built-in reads
-fn parts(values: Vec<Value>) -> (Vec<Option<Op>>, Vec<(usize, Ty)>, bool) {
+// the work that makes the arguments a built-in reads, and the slots they are in
+fn parts(values: Vec<Value>) -> (Vec<Op>, Vec<(usize, Ty)>, bool) {
     let constant = values.iter().all(|value| value.constant);
-    let mut codes = Vec::new();
+    let mut ops = Vec::new();
     let mut slots = Vec::new();
     for value in values {
         slots.push((value.slot, value.ty));
-        codes.push(value.code);
+        ops.extend(value.code);
     }
-    (codes, slots, constant)
+    (ops, slots, constant)
+}
+
+// the slots a built-in reads, as starts and lengths
+fn reads(slots: &[(usize, Ty)]) -> Vec<(usize, usize)> {
+    slots.iter().map(|(slot, ty)| (*slot, ty.slots())).collect()
 }
 
 fn is_gen_float(ty: &Ty) -> bool {
@@ -65,46 +69,59 @@ fn from_half(half: u32) -> f32 {
     }
 }
 
+// the arguments' work, then the built-in's own
+fn work(mut ops: Vec<Op>, own: Op) -> Option<Op> {
+    ops.push(own);
+    Some(Op::All(ops))
+}
+
 impl Compiler {
-    // a function of floats applied per component, where a scalar argument spreads over the
-    // vector size of the result
-    fn float_map(
+    // a function worked out for each component from the arguments' slots, where a scalar argument
+    // spreads over the vector size of the result; it gives the slot of its result
+    fn component_map(
         &mut self,
         values: Vec<Value>,
-        f: impl Fn(&[f32]) -> f32 + Send + Sync + 'static,
+        result: Base,
+        mut f: impl FnMut(&mut Compiler, &mut Vec<Op>, [usize; 3]) -> usize,
     ) -> Value {
         let size = values
             .iter()
             .map(|value| value.ty.size())
             .max()
             .unwrap_or(1);
-        let (codes, slots, constant) = parts(values);
+        let (mut ops, slots, constant) = parts(values);
         let out = self.allocate(usize::from(size));
-        let sources: Vec<(usize, bool)> = slots
-            .iter()
-            .map(|(slot, ty)| (*slot, ty.size() == 1))
-            .collect();
+        for component in 0..usize::from(size) {
+            let mut arguments = [0; 3];
+            for (argument, (slot, ty)) in arguments.iter_mut().zip(&slots) {
+                *argument = slot + if ty.size() == 1 { 0 } else { component };
+            }
+            let value = f(self, &mut ops, arguments);
+            ops.push(copy(value, out + component));
+        }
         Value {
-            ty: Ty::Vec(Base::Float, size),
+            ty: Ty::Vec(result, size),
             slot: out,
             constant,
-            code: Some(Box::new(move |m: &mut Machine| {
-                for code in &codes {
-                    run(code, m);
-                }
-                let mut arguments = [0.0_f32; 3];
-                for component in 0..usize::from(size) {
-                    for lane in 0..LANES {
-                        for (index, (slot, spread)) in sources.iter().enumerate() {
-                            arguments[index] =
-                                m.float(slot + if *spread { 0 } else { component }, lane);
-                        }
-                        let value = f(&arguments[..sources.len()]);
-                        m.set_float(out + component, lane, value);
-                    }
-                }
-            })),
+            code: Some(Op::All(ops)),
         }
+    }
+
+    fn call_function(&mut self, ops: &mut Vec<Op>, function: Function, from: [usize; 2]) -> usize {
+        let out = self.allocate(1);
+        ops.push(Op::Call(function, out, from));
+        out
+    }
+
+    fn absolute(&mut self, ops: &mut Vec<Op>, from: usize) -> usize {
+        let rest = self.word(!(1 << 31));
+        self.step(ops, Word::And, [from, rest, 0])
+    }
+
+    // held between two values, the lower where it is not a number
+    fn held(&mut self, ops: &mut Vec<Op>, [value, low, high]: [usize; 3]) -> usize {
+        let raised = self.step(ops, Word::Max, [value, low, 0]);
+        self.step(ops, Word::Min, [raised, high, 0])
     }
 
     // a function of words per component, for integers, with the result's base given
@@ -119,32 +136,30 @@ impl Compiler {
             .map(|value| value.ty.size())
             .max()
             .unwrap_or(1);
-        let (codes, slots, constant) = parts(values);
+        let (mut ops, slots, constant) = parts(values);
         let out = self.allocate(usize::from(size));
         let sources: Vec<(usize, bool)> = slots
             .iter()
             .map(|(slot, ty)| (*slot, ty.size() == 1))
             .collect();
+        let writes = vec![(out, usize::from(size))];
+        ops.push(Self::host(reads(&slots), writes, move |m| {
+            let mut arguments = [0_u32; 3];
+            for component in 0..usize::from(size) {
+                for lane in 0..LANES {
+                    for (index, (slot, spread)) in sources.iter().enumerate() {
+                        arguments[index] = m.get(slot + if *spread { 0 } else { component }, lane);
+                    }
+                    let value = f(&arguments[..sources.len()]);
+                    m.set(out + component, lane, value);
+                }
+            }
+        }));
         Value {
             ty: Ty::Vec(result, size),
             slot: out,
             constant,
-            code: Some(Box::new(move |m: &mut Machine| {
-                for code in &codes {
-                    run(code, m);
-                }
-                let mut arguments = [0_u32; 3];
-                for component in 0..usize::from(size) {
-                    for lane in 0..LANES {
-                        for (index, (slot, spread)) in sources.iter().enumerate() {
-                            arguments[index] =
-                                m.get(slot + if *spread { 0 } else { component }, lane);
-                        }
-                        let value = f(&arguments[..sources.len()]);
-                        m.set(out + component, lane, value);
-                    }
-                }
-            })),
+            code: Some(Op::All(ops)),
         }
     }
 
@@ -156,38 +171,35 @@ impl Compiler {
         f: impl Fn(&[&[f32]], &mut [f32]) + Send + Sync + 'static,
     ) -> Value {
         let count = result.slots();
-        let (codes, slots, constant) = parts(values);
+        let (mut ops, slots, constant) = parts(values);
         let out = self.allocate(count);
-        let sizes: Vec<(usize, usize)> =
-            slots.iter().map(|(slot, ty)| (*slot, ty.slots())).collect();
+        let sizes = reads(&slots);
+        ops.push(Self::host(reads(&slots), vec![(out, count)], move |m| {
+            // a matrix has at most 16 components, and no function takes more than 3 arguments
+            let mut output = [0.0_f32; 16];
+            let mut storage = [[0.0_f32; 16]; 3];
+            for lane in 0..LANES {
+                for (argument, (slot, size)) in storage.iter_mut().zip(&sizes) {
+                    for (index, value) in argument.iter_mut().enumerate().take(*size) {
+                        *value = m.float(slot + index, lane);
+                    }
+                }
+                let arguments: [&[f32]; 3] = std::array::from_fn(|index| {
+                    sizes
+                        .get(index)
+                        .map_or(&[][..], |(_, size)| &storage[index][..*size])
+                });
+                f(&arguments[..sizes.len()], &mut output[..count]);
+                for (index, value) in output[..count].iter().enumerate() {
+                    m.set_float(out + index, lane, *value);
+                }
+            }
+        }));
         Value {
             ty: result,
             slot: out,
             constant,
-            code: Some(Box::new(move |m: &mut Machine| {
-                for code in &codes {
-                    run(code, m);
-                }
-                // a matrix has at most 16 components, and no function takes more than 3 arguments
-                let mut output = [0.0_f32; 16];
-                let mut storage = [[0.0_f32; 16]; 3];
-                for lane in 0..LANES {
-                    for (argument, (slot, size)) in storage.iter_mut().zip(&sizes) {
-                        for (index, value) in argument.iter_mut().enumerate().take(*size) {
-                            *value = m.float(slot + index, lane);
-                        }
-                    }
-                    let arguments: [&[f32]; 3] = std::array::from_fn(|index| {
-                        sizes
-                            .get(index)
-                            .map_or(&[][..], |(_, size)| &storage[index][..*size])
-                    });
-                    f(&arguments[..sizes.len()], &mut output[..count]);
-                    for (index, value) in output[..count].iter().enumerate() {
-                        m.set_float(out + index, lane, *value);
-                    }
-                }
-            })),
+            code: Some(Op::All(ops)),
         }
     }
 
@@ -205,8 +217,6 @@ impl Compiler {
         let es3 = self.version >= 300;
         let same_or_scalar = |index: usize| types[index] == types[0] || types[index] == FLOAT;
         let unary: Option<fn(f32) -> f32> = match name {
-            "radians" => Some(|x| x.to_radians()),
-            "degrees" => Some(|x| x.to_degrees()),
             "sin" => Some(f32::sin),
             "cos" => Some(f32::cos),
             "tan" => Some(f32::tan),
@@ -216,46 +226,67 @@ impl Compiler {
             "log" => Some(f32::ln),
             "exp2" => Some(f32::exp2),
             "log2" => Some(f32::log2),
-            "sqrt" => Some(f32::sqrt),
-            "inversesqrt" => Some(|x| 1.0 / x.sqrt()),
-            "floor" => Some(f32::floor),
-            "ceil" => Some(f32::ceil),
-            "fract" => Some(|x| x - x.floor()),
             "sinh" if es3 => Some(f32::sinh),
             "cosh" if es3 => Some(f32::cosh),
             "tanh" if es3 => Some(f32::tanh),
             "asinh" if es3 => Some(f32::asinh),
             "acosh" if es3 => Some(f32::acosh),
             "atanh" if es3 => Some(f32::atanh),
-            "trunc" if es3 => Some(f32::trunc),
             "round" if es3 => Some(f32::round),
             "roundEven" if es3 => Some(round_even),
             _ => None,
         };
         if let Some(f) = unary {
             self.check(count == 1 && is_gen_float(&types[0]), name)?;
-            return Ok(self.float_map(values, move |x| f(x[0])));
+            return Ok(self.component_map(values, Base::Float, |c, ops, x| {
+                c.call_function(ops, Function::One(f), [x[0], x[0]])
+            }));
+        }
+        let word = match name {
+            "sqrt" => Some(Word::Sqrt),
+            "floor" => Some(Word::Floor),
+            "ceil" => Some(Word::Ceil),
+            "trunc" if es3 => Some(Word::Trunc),
+            _ => None,
+        };
+        if let Some(word) = word {
+            self.check(count == 1 && is_gen_float(&types[0]), name)?;
+            return Ok(self.component_map(values, Base::Float, |c, ops, x| c.step(ops, word, x)));
         }
         match name {
+            "radians" | "degrees" | "inversesqrt" | "fract" => {
+                self.check(count == 1 && is_gen_float(&types[0]), name)?;
+                Ok(self.component_map(values, Base::Float, |c, ops, [x, ..]| {
+                    let (word, from) = match name {
+                        "radians" => (Word::Mul, [x, c.float(1.0_f32.to_radians()), 0]),
+                        "degrees" => (Word::Mul, [x, c.float(1.0_f32.to_degrees()), 0]),
+                        "inversesqrt" => {
+                            let root = c.step(ops, Word::Sqrt, [x, 0, 0]);
+                            (Word::Div, [c.float(1.0), root, 0])
+                        }
+                        _ => (Word::Sub, [x, c.step(ops, Word::Floor, [x, 0, 0]), 0]),
+                    };
+                    c.step(ops, word, from)
+                }))
+            }
             "abs" | "sign" => {
                 self.check(count == 1, name)?;
+                let abs = name == "abs";
                 match &types[0] {
                     Ty::Vec(Base::Float, _) => {
-                        let abs = name == "abs";
-                        Ok(self.float_map(values, move |x| {
+                        Ok(self.component_map(values, Base::Float, |c, ops, [x, ..]| {
                             if abs {
-                                x[0].abs()
-                            } else if x[0] > 0.0 {
-                                1.0
-                            } else if x[0] < 0.0 {
-                                -1.0
-                            } else {
-                                0.0
+                                return c.absolute(ops, x);
                             }
+                            let (zero, one, minus) = (c.float(0.0), c.float(1.0), c.float(-1.0));
+                            let above = c.step(ops, Word::Less, [zero, x, 0]);
+                            let below = c.step(ops, Word::Less, [x, zero, 0]);
+                            let up = c.step(ops, Word::And, [above, one, 0]);
+                            let down = c.step(ops, Word::And, [below, minus, 0]);
+                            c.step(ops, Word::Or, [up, down, 0])
                         }))
                     }
                     Ty::Vec(Base::Int, _) if es3 => {
-                        let abs = name == "abs";
                         Ok(self.word_map(values, Base::Int, move |x| {
                             let value = x[0] as i32;
                             (if abs {
@@ -273,25 +304,36 @@ impl Compiler {
                     is_gen_float(&types[0]) && (count == 1 || (count == 2 && types[1] == types[0])),
                     name,
                 )?;
-                Ok(if count == 1 {
-                    self.float_map(values, |x| x[0].atan())
-                } else {
-                    self.float_map(values, |x| x[0].atan2(x[1]))
-                })
+                Ok(self.component_map(values, Base::Float, |c, ops, x| {
+                    if count == 1 {
+                        c.call_function(ops, Function::One(f32::atan), [x[0], x[0]])
+                    } else {
+                        c.call_function(ops, Function::Two(f32::atan2), [x[0], x[1]])
+                    }
+                }))
             }
             "pow" => {
                 self.check(
                     count == 2 && is_gen_float(&types[0]) && types[1] == types[0],
                     name,
                 )?;
-                Ok(self.float_map(values, |x| x[0].powf(x[1])))
+                Ok(self.component_map(values, Base::Float, |c, ops, x| {
+                    c.call_function(ops, Function::Two(f32::powf), [x[0], x[1]])
+                }))
             }
             "mod" => {
                 self.check(
                     count == 2 && is_gen_float(&types[0]) && same_or_scalar(1),
                     name,
                 )?;
-                Ok(self.float_map(values, |x| x[0] - x[1] * (x[0] / x[1]).floor()))
+                Ok(
+                    self.component_map(values, Base::Float, |c, ops, [x, y, _]| {
+                        let times = c.step(ops, Word::Div, [x, y, 0]);
+                        let whole = c.step(ops, Word::Floor, [times, 0, 0]);
+                        let taken = c.step(ops, Word::Mul, [y, whole, 0]);
+                        c.step(ops, Word::Sub, [x, taken, 0])
+                    }),
+                )
             }
             "min" | "max" => {
                 self.check(count == 2, name)?;
@@ -299,13 +341,9 @@ impl Compiler {
                 match &types[0] {
                     Ty::Vec(Base::Float, _) => {
                         self.check(same_or_scalar(1), name)?;
-                        Ok(self.float_map(values, move |x| {
-                            if minimum {
-                                x[0].min(x[1])
-                            } else {
-                                x[0].max(x[1])
-                            }
-                        }))
+                        let word = if minimum { Word::Min } else { Word::Max };
+                        Ok(self
+                            .component_map(values, Base::Float, |c, ops, x| c.step(ops, word, x)))
                     }
                     Ty::Vec(base @ (Base::Int | Base::Uint), _) if es3 => {
                         let base = *base;
@@ -327,7 +365,7 @@ impl Compiler {
                 match &types[0] {
                     Ty::Vec(Base::Float, _) => {
                         self.check(same_or_scalar(1) && types[2] == types[1], name)?;
-                        Ok(self.float_map(values, |x| x[0].max(x[1]).min(x[2])))
+                        Ok(self.component_map(values, Base::Float, Compiler::held))
                     }
                     Ty::Vec(base @ (Base::Int | Base::Uint), _) if es3 => {
                         let base = *base;
@@ -356,16 +394,24 @@ impl Compiler {
                     && es3
                     && types[2].size() == types[0].size()
                 {
-                    let mut values = values;
-                    let pick = values.pop().expect("three arguments");
-                    let converted = self.word_map(vec![pick], Base::Float, |x| {
-                        of_f32(if x[0] != 0 { 1.0 } else { 0.0 })
-                    });
-                    values.push(converted);
-                    return Ok(self.float_map(values, |x| if x[2] != 0.0 { x[1] } else { x[0] }));
+                    return Ok(
+                        self.component_map(values, Base::Float, |c, ops, [x, y, pick]| {
+                            let zero = c.word(0);
+                            let first = c.step(ops, Word::IntEqual, [pick, zero, 0]);
+                            c.step(ops, Word::Choose, [first, x, y])
+                        }),
+                    );
                 }
                 self.check(same_or_scalar(2), name)?;
-                Ok(self.float_map(values, |x| x[0] * (1.0 - x[2]) + x[1] * x[2]))
+                Ok(
+                    self.component_map(values, Base::Float, |c, ops, [x, y, part]| {
+                        let one = c.float(1.0);
+                        let rest = c.step(ops, Word::Sub, [one, part, 0]);
+                        let first = c.step(ops, Word::Mul, [x, rest, 0]);
+                        let second = c.step(ops, Word::Mul, [y, part, 0]);
+                        c.step(ops, Word::Add, [first, second, 0])
+                    }),
+                )
             }
             "step" => {
                 self.check(
@@ -374,7 +420,13 @@ impl Compiler {
                         && (types[0] == types[1] || types[0] == FLOAT),
                     name,
                 )?;
-                Ok(self.float_map(values, |x| if x[1] < x[0] { 0.0 } else { 1.0 }))
+                Ok(
+                    self.component_map(values, Base::Float, |c, ops, [edge, x, _]| {
+                        let one = c.float(1.0);
+                        let below = c.step(ops, Word::Less, [x, edge, 0]);
+                        c.step(ops, Word::Without, [below, one, 0])
+                    }),
+                )
             }
             "smoothstep" => {
                 self.check(
@@ -384,10 +436,20 @@ impl Compiler {
                         && (types[0] == types[2] || types[0] == FLOAT),
                     name,
                 )?;
-                Ok(self.float_map(values, |x| {
-                    let t = ((x[2] - x[0]) / (x[1] - x[0])).clamp(0.0, 1.0);
-                    t * t * (3.0 - 2.0 * t)
-                }))
+                Ok(
+                    self.component_map(values, Base::Float, |c, ops, [low, high, x]| {
+                        let (zero, one) = (c.float(0.0), c.float(1.0));
+                        let along = c.step(ops, Word::Sub, [x, low, 0]);
+                        let span = c.step(ops, Word::Sub, [high, low, 0]);
+                        let part = c.step(ops, Word::Div, [along, span, 0]);
+                        let t = c.held(ops, [part, zero, one]);
+                        let (two, three) = (c.float(2.0), c.float(3.0));
+                        let twice = c.step(ops, Word::Mul, [two, t, 0]);
+                        let rest = c.step(ops, Word::Sub, [three, twice, 0]);
+                        let square = c.step(ops, Word::Mul, [t, t, 0]);
+                        c.step(ops, Word::Mul, [square, rest, 0])
+                    }),
+                )
             }
             "length" | "normalize" | "dot" | "distance" | "faceforward" | "reflect" | "refract"
             | "cross" => self.geometric(name, values),
@@ -397,11 +459,20 @@ impl Compiler {
                     name,
                 )?;
                 let ty = types[0].clone();
-                Ok(self.vector_function(values, ty, |x, out| {
-                    for (index, slot) in out.iter_mut().enumerate() {
-                        *slot = x[0][index] * x[1][index];
-                    }
-                }))
+                let (mut ops, slots, constant) = parts(values);
+                let (a, b) = (slots[0].0, slots[1].0);
+                let size = ty.slots();
+                let out = self.allocate(size);
+                ops.extend(
+                    (0..size)
+                        .map(|index| Op::Word(Word::Mul, out + index, [a + index, b + index, 0])),
+                );
+                Ok(Value {
+                    ty,
+                    slot: out,
+                    constant,
+                    code: Some(Op::All(ops)),
+                })
             }
             "transpose" if es3 => {
                 let Some(Ty::Mat(columns, rows)) = types.first().cloned() else {
@@ -470,22 +541,27 @@ impl Compiler {
                     !(ordered && base == Base::Bool) && (es3 || base != Base::Uint),
                     name,
                 )?;
-                use std::cmp::Ordering;
-                let test: fn(Option<Ordering>) -> bool = match name {
-                    "lessThan" => |order| order.is_some_and(Ordering::is_lt),
-                    "lessThanEqual" => |order| order.is_some_and(Ordering::is_le),
-                    "greaterThan" => |order| order.is_some_and(Ordering::is_gt),
-                    "greaterThanEqual" => |order| order.is_some_and(Ordering::is_ge),
-                    "equal" => |order| order.is_some_and(Ordering::is_eq),
-                    _ => |order| order.is_none_or(Ordering::is_ne),
-                };
-                Ok(self.word_map(values, Base::Bool, move |x| {
-                    let order = match base {
-                        Base::Float => as_f32(x[0]).partial_cmp(&as_f32(x[1])),
-                        Base::Int => Some((x[0] as i32).cmp(&(x[1] as i32))),
-                        _ => Some(x[0].cmp(&x[1])),
+                Ok(self.component_map(values, Base::Bool, |c, ops, [x, y, _]| {
+                    let one = c.word(1);
+                    let (word, mask) = if ordered {
+                        let op = match name {
+                            "lessThan" => "<",
+                            "lessThanEqual" => "<=",
+                            "greaterThan" => ">",
+                            _ => ">=",
+                        };
+                        (Word::And, c.compare(ops, op, base, x, y))
+                    } else {
+                        let same = if base == Base::Float {
+                            Word::Equal
+                        } else {
+                            Word::IntEqual
+                        };
+                        let mask = c.step(ops, same, [x, y, 0]);
+                        let equal = name == "equal";
+                        (if equal { Word::And } else { Word::Without }, mask)
                     };
-                    u32::from(test(order))
+                    c.step(ops, word, [mask, one, 0])
                 }))
             }
             "any" | "all" => {
@@ -493,30 +569,23 @@ impl Compiler {
                     count == 1 && matches!(types[0], Ty::Vec(Base::Bool, 2..=4)),
                     name,
                 )?;
-                let any = name == "any";
+                // any fails where all of them do, and all where any does
+                let word = if name == "any" { Word::And } else { Word::Or };
                 let size = usize::from(types[0].size());
-                let (codes, slots, constant) = parts(values);
-                let source = slots[0].0;
-                let out = self.allocate(1);
+                let (mut ops, slots, constant) = parts(values);
+                let (zero, one) = (self.word(0), self.word(1));
+                let mut fails = self.step(&mut ops, Word::IntEqual, [slots[0].0, zero, 0]);
+                for index in 1..size {
+                    let slot = slots[0].0 + index;
+                    let next = self.step(&mut ops, Word::IntEqual, [slot, zero, 0]);
+                    fails = self.step(&mut ops, word, [fails, next, 0]);
+                }
+                let out = self.step(&mut ops, Word::Without, [fails, one, 0]);
                 Ok(Value {
                     ty: BOOL,
                     slot: out,
                     constant,
-                    code: Some(Box::new(move |m: &mut Machine| {
-                        for code in &codes {
-                            run(code, m);
-                        }
-                        for lane in 0..LANES {
-                            let mut values =
-                                (0..size).map(|index| m.get(source + index, lane) != 0);
-                            let result = if any {
-                                values.any(|value| value)
-                            } else {
-                                values.all(|value| value)
-                            };
-                            m.set(out, lane, u32::from(result));
-                        }
-                    })),
+                    code: Some(Op::All(ops)),
                 })
             }
             "not" => {
@@ -524,7 +593,11 @@ impl Compiler {
                     count == 1 && matches!(types[0], Ty::Vec(Base::Bool, 2..=4)),
                     name,
                 )?;
-                Ok(self.word_map(values, Base::Bool, |x| u32::from(x[0] == 0)))
+                Ok(self.component_map(values, Base::Bool, |c, ops, [x, ..]| {
+                    let (zero, one) = (c.word(0), c.word(1));
+                    let clear = c.step(ops, Word::IntEqual, [x, zero, 0]);
+                    c.step(ops, Word::And, [clear, one, 0])
+                }))
             }
             "dFdx" | "dFdy" | "fwidth" | "dFdxEXT" | "dFdyEXT" | "fwidthEXT" => {
                 self.check(count == 1 && is_gen_float(&types[0]), name)?;
@@ -541,48 +614,35 @@ impl Compiler {
                         "'{name}' : requires extension GL_OES_standard_derivatives"
                     ));
                 }
-                let pick: fn(f32, f32) -> f32 = match name.trim_end_matches("EXT") {
-                    "dFdx" => |dx, _| dx,
-                    "dFdy" => |_, dy| dy,
-                    _ => |dx, dy| dx.abs() + dy.abs(),
-                };
-                let size = usize::from(types[0].size());
-                let (codes, slots, _) = parts(values);
-                let source = slots[0].0;
-                let out = self.allocate(size);
-                Ok(Value {
-                    ty: types[0].clone(),
-                    slot: out,
-                    constant: false,
-                    code: Some(Box::new(move |m: &mut Machine| {
-                        for code in &codes {
-                            run(code, m);
+                let kind = name.trim_end_matches("EXT");
+                let mut value = self.component_map(values, Base::Float, |c, ops, [x, ..]| {
+                    // lanes 0 and 1 are the top row of the quad, 2 and 3 the bottom
+                    let corner = c.step(ops, Word::Spread(0), [x, 0, 0]);
+                    let along = |c: &mut Compiler, ops: &mut Vec<Op>, lane: u8| {
+                        let other = c.step(ops, Word::Spread(lane), [x, 0, 0]);
+                        c.step(ops, Word::Sub, [other, corner, 0])
+                    };
+                    match kind {
+                        "dFdx" => along(c, ops, 1),
+                        "dFdy" => along(c, ops, 2),
+                        _ => {
+                            let (dx, dy) = (along(c, ops, 1), along(c, ops, 2));
+                            let (dx, dy) = (c.absolute(ops, dx), c.absolute(ops, dy));
+                            c.step(ops, Word::Add, [dx, dy, 0])
                         }
-                        for component in 0..size {
-                            let lanes: [f32; LANES] =
-                                std::array::from_fn(|lane| m.float(source + component, lane));
-                            // lanes 0 and 1 are the top row of the quad, 2 and 3 the bottom
-                            let dx = lanes[1] - lanes[0];
-                            let dy = lanes[2] - lanes[0];
-                            let value = pick(dx, dy);
-                            for lane in 0..LANES {
-                                m.set_float(out + component, lane, value);
-                            }
-                        }
-                    })),
-                })
+                    }
+                });
+                value.constant = false;
+                Ok(value)
             }
             "floatBitsToInt" | "floatBitsToUint" if es3 => {
                 self.check(count == 1 && is_gen_float(&types[0]), name)?;
-                Ok(self.word_map(
-                    values,
-                    if name == "floatBitsToInt" {
-                        Base::Int
-                    } else {
-                        Base::Uint
-                    },
-                    |x| x[0],
-                ))
+                let base = if name == "floatBitsToInt" {
+                    Base::Int
+                } else {
+                    Base::Uint
+                };
+                Ok(self.component_map(values, base, |_, _, x| x[0]))
             }
             "intBitsToFloat" | "uintBitsToFloat" if es3 => {
                 let wanted = if name == "intBitsToFloat" {
@@ -596,17 +656,21 @@ impl Compiler {
                         && matches!(types[0], Ty::Vec(..)),
                     name,
                 )?;
-                Ok(self.word_map(values, Base::Float, |x| x[0]))
+                Ok(self.component_map(values, Base::Float, |_, _, x| x[0]))
             }
             "isnan" | "isinf" if es3 => {
                 self.check(count == 1 && is_gen_float(&types[0]), name)?;
                 let nan = name == "isnan";
-                Ok(self.word_map(values, Base::Bool, move |x| {
-                    u32::from(if nan {
-                        as_f32(x[0]).is_nan()
-                    } else {
-                        as_f32(x[0]).is_infinite()
-                    })
+                Ok(self.component_map(values, Base::Bool, |c, ops, [x, ..]| {
+                    let one = c.word(1);
+                    if nan {
+                        let number = c.step(ops, Word::Equal, [x, x, 0]);
+                        return c.step(ops, Word::Without, [number, one, 0]);
+                    }
+                    let size = c.absolute(ops, x);
+                    let endless = c.float(f32::INFINITY);
+                    let same = c.step(ops, Word::Equal, [size, endless, 0]);
+                    c.step(ops, Word::And, [same, one, 0])
                 }))
             }
             "packHalf2x16" | "packSnorm2x16" | "packUnorm2x16" if es3 => {
@@ -625,16 +689,16 @@ impl Compiler {
                     ty: UINT,
                     slot: out,
                     constant,
-                    code: Some(Box::new(move |m: &mut Machine| {
-                        for code in &codes {
-                            run(code, m);
-                        }
-                        for lane in 0..LANES {
-                            let word = pack(m.float(source, lane))
-                                | (pack(m.float(source + 1, lane)) << 16);
-                            m.set(out, lane, word);
-                        }
-                    })),
+                    code: work(
+                        codes,
+                        Self::host(reads(&slots), vec![(out, 1)], move |m| {
+                            for lane in 0..LANES {
+                                let word = pack(m.float(source, lane))
+                                    | (pack(m.float(source + 1, lane)) << 16);
+                                m.set(out, lane, word);
+                            }
+                        }),
+                    ),
                 })
             }
             "unpackHalf2x16" | "unpackSnorm2x16" | "unpackUnorm2x16" if es3 => {
@@ -653,18 +717,19 @@ impl Compiler {
                     ty: Ty::Vec(Base::Float, 2),
                     slot: out,
                     constant,
-                    code: Some(Box::new(move |m: &mut Machine| {
-                        for code in &codes {
-                            run(code, m);
-                        }
-                        for lane in 0..LANES {
-                            let word = m.get(source, lane);
-                            for (index, half) in [word & 0xffff, word >> 16].into_iter().enumerate()
-                            {
-                                m.set_float(out + index, lane, unpack(half));
+                    code: work(
+                        codes,
+                        Self::host(reads(&slots), vec![(out, 2)], move |m| {
+                            for lane in 0..LANES {
+                                let word = m.get(source, lane);
+                                for (index, half) in
+                                    [word & 0xffff, word >> 16].into_iter().enumerate()
+                                {
+                                    m.set_float(out + index, lane, unpack(half));
+                                }
                             }
-                        }
-                    })),
+                        }),
+                    ),
                 })
             }
             _ => self.texture_function(name, values),
@@ -680,21 +745,23 @@ impl Compiler {
         let size = values[0].ty.slots();
         let kept = self.allocate(size);
         let store = Self::store(whole, kept);
-        let target = values.pop().and_then(|value| value.code);
+        let mut ops: Vec<Op> = values
+            .pop()
+            .and_then(|value| value.code)
+            .into_iter()
+            .collect();
         let source = values[0].slot;
-        let mut fraction = self.float_map(values, |x| x[0] - x[0].trunc());
-        let code = fraction.code.take();
+        let mut fraction = self.component_map(values, Base::Float, |c, ops, [x, ..]| {
+            let whole = c.step(ops, Word::Trunc, [x, 0, 0]);
+            c.step(ops, Word::Sub, [x, whole, 0])
+        });
+        ops.extend(fraction.code.take());
+        ops.extend(
+            (0..size).map(|index| Op::Word(Word::Trunc, kept + index, [source + index, 0, 0])),
+        );
+        ops.push(store);
         fraction.constant = false;
-        fraction.code = Some(Box::new(move |m: &mut Machine| {
-            run(&target, m);
-            run(&code, m);
-            for index in 0..size {
-                for lane in 0..LANES {
-                    m.set_float(kept + index, lane, m.float(source + index, lane).trunc());
-                }
-            }
-            store(m);
-        }));
+        fraction.code = Some(Op::All(ops));
         Ok(fraction)
     }
 
@@ -703,65 +770,111 @@ impl Compiler {
         let all_same = types.iter().all(|ty| *ty == types[0]) && is_gen_float(&types[0]);
         let size = usize::from(types.first().map_or(0, Ty::size));
         let ty = types.first().cloned().unwrap_or(FLOAT);
-        match (name, values.len()) {
-            ("length", 1) if all_same => Ok(self.vector_function(values, FLOAT, |x, out| {
-                out[0] = x[0].iter().map(|v| v * v).sum::<f32>().sqrt()
-            })),
-            ("normalize", 1) if all_same => Ok(self.vector_function(values, ty, |x, out| {
-                let length = x[0].iter().map(|v| v * v).sum::<f32>().sqrt();
-                for (slot, value) in out.iter_mut().zip(x[0].iter()) {
-                    *slot = value / length;
-                }
-            })),
-            ("dot", 2) if all_same => Ok(self.vector_function(values, FLOAT, |x, out| {
-                out[0] = x[0].iter().zip(x[1].iter()).map(|(a, b)| a * b).sum()
-            })),
-            ("distance", 2) if all_same => Ok(self.vector_function(values, FLOAT, |x, out| {
-                out[0] = x[0]
-                    .iter()
-                    .zip(x[1].iter())
-                    .map(|(a, b)| (a - b) * (a - b))
-                    .sum::<f32>()
-                    .sqrt()
-            })),
-            ("cross", 2) if all_same && size == 3 => {
-                Ok(self.vector_function(values, ty, |x, out| {
-                    let (a, b) = (&x[0], &x[1]);
-                    out[0] = a[1] * b[2] - b[1] * a[2];
-                    out[1] = a[2] * b[0] - b[2] * a[0];
-                    out[2] = a[0] * b[1] - b[0] * a[1];
-                }))
+        let known = match (name, values.len()) {
+            ("length" | "normalize", 1) | ("dot" | "distance" | "reflect", 2) => all_same,
+            ("cross", 2) => all_same && size == 3,
+            ("faceforward", 3) => all_same,
+            ("refract", 3) => types[0] == types[1] && is_gen_float(&types[0]) && types[2] == FLOAT,
+            _ => false,
+        };
+        self.check(known, name)?;
+        let (mut list, slots, constant) = parts(values);
+        let ops = &mut list;
+        let slot = |argument: usize, index: usize| slots[argument].0 + index;
+        let out = self.allocate(size);
+        // the sum of the products of two arguments' components
+        let dot = |c: &mut Compiler, ops: &mut Vec<Op>, a: usize, b: usize| {
+            let sum = c.allocate(1);
+            c.products(
+                ops,
+                (0..size).map(|index| (slot(a, index), slot(b, index))),
+                sum,
+            );
+            sum
+        };
+        let mut result = ty;
+        match name {
+            "dot" => {
+                let sum = dot(self, ops, 0, 1);
+                ops.push(copy(sum, out));
+                result = FLOAT;
             }
-            ("faceforward", 3) if all_same => Ok(self.vector_function(values, ty, |x, out| {
-                let d: f32 = x[2].iter().zip(x[1].iter()).map(|(a, b)| a * b).sum();
-                for (slot, value) in out.iter_mut().zip(x[0].iter()) {
-                    *slot = if d < 0.0 { *value } else { -value };
-                }
-            })),
-            ("reflect", 2) if all_same => Ok(self.vector_function(values, ty, |x, out| {
-                let d: f32 = x[1].iter().zip(x[0].iter()).map(|(a, b)| a * b).sum();
-                for (index, slot) in out.iter_mut().enumerate() {
-                    *slot = x[0][index] - 2.0 * d * x[1][index];
-                }
-            })),
-            ("refract", 3)
-                if types[0] == types[1] && is_gen_float(&types[0]) && types[2] == FLOAT =>
-            {
-                Ok(self.vector_function(values, ty, |x, out| {
-                    let eta = x[2][0];
-                    let d: f32 = x[1].iter().zip(x[0].iter()).map(|(a, b)| a * b).sum();
-                    let k = 1.0 - eta * eta * (1.0 - d * d);
-                    for (index, slot) in out.iter_mut().enumerate() {
-                        *slot = if k < 0.0 {
-                            0.0
-                        } else {
-                            eta * x[0][index] - (eta * d + k.sqrt()) * x[1][index]
-                        };
-                    }
-                }))
+            "length" => {
+                let sum = dot(self, ops, 0, 0);
+                ops.push(Op::Word(Word::Sqrt, out, [sum, 0, 0]));
+                result = FLOAT;
             }
-            _ => self.fail(format!("'{name}' : no matching overloaded function found")),
+            "distance" => {
+                let apart: Vec<usize> = (0..size)
+                    .map(|index| self.step(ops, Word::Sub, [slot(0, index), slot(1, index), 0]))
+                    .collect();
+                let sum = self.allocate(1);
+                self.products(ops, apart.iter().map(|&at| (at, at)), sum);
+                ops.push(Op::Word(Word::Sqrt, out, [sum, 0, 0]));
+                result = FLOAT;
+            }
+            "normalize" => {
+                let sum = dot(self, ops, 0, 0);
+                let length = self.step(ops, Word::Sqrt, [sum, 0, 0]);
+                ops.extend(
+                    (0..size)
+                        .map(|index| Op::Word(Word::Div, out + index, [slot(0, index), length, 0])),
+                );
+            }
+            "cross" => {
+                for index in 0..3 {
+                    let (next, last) = ((index + 1) % 3, (index + 2) % 3);
+                    let first = self.step(ops, Word::Mul, [slot(0, next), slot(1, last), 0]);
+                    let second = self.step(ops, Word::Mul, [slot(1, next), slot(0, last), 0]);
+                    ops.push(Op::Word(Word::Sub, out + index, [first, second, 0]));
+                }
+            }
+            "faceforward" => {
+                let facing = dot(self, ops, 2, 1);
+                let (zero, sign) = (self.float(0.0), self.word(1 << 31));
+                let toward = self.step(ops, Word::Less, [facing, zero, 0]);
+                let flip = self.step(ops, Word::Without, [toward, sign, 0]);
+                ops.extend(
+                    (0..size)
+                        .map(|index| Op::Word(Word::Xor, out + index, [slot(0, index), flip, 0])),
+                );
+            }
+            "reflect" => {
+                let along = dot(self, ops, 1, 0);
+                let two = self.float(2.0);
+                let twice = self.step(ops, Word::Mul, [two, along, 0]);
+                for index in 0..size {
+                    let back = self.step(ops, Word::Mul, [twice, slot(1, index), 0]);
+                    ops.push(Op::Word(Word::Sub, out + index, [slot(0, index), back, 0]));
+                }
+            }
+            _ => {
+                let eta = slot(2, 0);
+                let along = dot(self, ops, 1, 0);
+                let (zero, one) = (self.float(0.0), self.float(1.0));
+                let square = self.step(ops, Word::Mul, [along, along, 0]);
+                let rest = self.step(ops, Word::Sub, [one, square, 0]);
+                let eta_squared = self.step(ops, Word::Mul, [eta, eta, 0]);
+                let bent = self.step(ops, Word::Mul, [eta_squared, rest, 0]);
+                let k = self.step(ops, Word::Sub, [one, bent, 0]);
+                let inside = self.step(ops, Word::Less, [k, zero, 0]);
+                let root = self.step(ops, Word::Sqrt, [k, 0, 0]);
+                let scaled = self.step(ops, Word::Mul, [eta, along, 0]);
+                let across = self.step(ops, Word::Add, [scaled, root, 0]);
+                for index in 0..size {
+                    let first = self.step(ops, Word::Mul, [eta, slot(0, index), 0]);
+                    let second = self.step(ops, Word::Mul, [across, slot(1, index), 0]);
+                    let sent = self.step(ops, Word::Sub, [first, second, 0]);
+                    ops.push(Op::Word(Word::Without, out + index, [inside, sent, 0]));
+                }
+            }
         }
+        Ok(Value {
+            ty: result,
+            slot: out,
+            constant,
+            code: Some(Op::All(list)),
+        })
     }
 
     // texture lookups, the GLSL ES 1.00 names and the 3.00 overloads alike
@@ -877,71 +990,75 @@ impl Compiler {
         let extra: Vec<usize> = slots[2..].iter().map(|(slot, _)| *slot).collect();
         let extra_sizes: Vec<usize> = slots[2..].iter().map(|(_, ty)| ty.slots()).collect();
         let stage_is_vertex = self.stage == Stage::Vertex;
-        let out = self.allocate(result.slots());
-        let scalar = result.slots() == 1;
+        let count = result.slots();
+        let out = self.allocate(count);
+        let scalar = count == 1;
         Ok(Value {
             ty: result,
             slot: out,
             constant: false,
-            code: Some(Box::new(move |m: &mut Machine| {
-                for code in &codes {
-                    run(code, m);
-                }
-                let unit = m.get(sampler, 0);
-                let mut lanes = [[0.0_f32; 4]; LANES];
-                for (lane, coordinate) in lanes.iter_mut().enumerate() {
-                    for (index, value) in coordinate.iter_mut().enumerate().take(coord_count.min(4))
-                    {
-                        *value = m.float(coords + index, lane);
-                    }
-                    if let Some(divisor) = projective {
-                        let w = coordinate[divisor];
-                        for value in coordinate.iter_mut().take(divisor) {
-                            *value /= w;
+            code: work(
+                codes,
+                Self::host(reads(&slots), vec![(out, count)], move |m| {
+                    let unit = m.get(sampler, 0);
+                    let mut lanes = [[0.0_f32; 4]; LANES];
+                    for (lane, coordinate) in lanes.iter_mut().enumerate() {
+                        for (index, value) in
+                            coordinate.iter_mut().enumerate().take(coord_count.min(4))
+                        {
+                            *value = m.float(coords + index, lane);
                         }
-                        if divisor == 3 {
-                            coordinate[2] = 0.0;
-                        }
-                    }
-                }
-                let lod = match mode {
-                    Mode::Implicit if stage_is_vertex => Lod::Explicit([0.0; LANES]),
-                    Mode::Implicit => Lod::Implicit(0.0),
-                    Mode::Bias if stage_is_vertex => Lod::Explicit([0.0; LANES]),
-                    Mode::Bias => Lod::Implicit(m.float(extra[0], 0)),
-                    Mode::Lod => Lod::Explicit(std::array::from_fn(|lane| m.float(extra[0], lane))),
-                    Mode::Grad => {
-                        let size = extra_sizes[0].min(3);
-                        let read = |slot: usize, lane: usize, m: &Machine| -> [f32; 3] {
-                            let mut value = [0.0; 3];
-                            for (index, item) in value.iter_mut().enumerate().take(size) {
-                                *item = m.float(slot + index, lane);
+                        if let Some(divisor) = projective {
+                            let w = coordinate[divisor];
+                            for value in coordinate.iter_mut().take(divisor) {
+                                *value /= w;
                             }
-                            value
-                        };
-                        Lod::Gradient(
-                            std::array::from_fn(|lane| read(extra[0], lane, m)),
-                            std::array::from_fn(|lane| read(extra[1], lane, m)),
-                        )
+                            if divisor == 3 {
+                                coordinate[2] = 0.0;
+                            }
+                        }
                     }
-                };
-                let mut texels = [[0.0_f32; 4]; LANES];
-                m.textures.sample(unit, kind, &lanes, lod, &mut texels);
-                for (lane, texel) in texels.iter().enumerate() {
-                    if scalar {
-                        m.set_float(out, lane, texel[0]);
-                        continue;
+                    let lod = match mode {
+                        Mode::Implicit if stage_is_vertex => Lod::Explicit([0.0; LANES]),
+                        Mode::Implicit => Lod::Implicit(0.0),
+                        Mode::Bias if stage_is_vertex => Lod::Explicit([0.0; LANES]),
+                        Mode::Bias => Lod::Implicit(m.float(extra[0], 0)),
+                        Mode::Lod => {
+                            Lod::Explicit(std::array::from_fn(|lane| m.float(extra[0], lane)))
+                        }
+                        Mode::Grad => {
+                            let size = extra_sizes[0].min(3);
+                            let read = |slot: usize, lane: usize, m: &Machine| -> [f32; 3] {
+                                let mut value = [0.0; 3];
+                                for (index, item) in value.iter_mut().enumerate().take(size) {
+                                    *item = m.float(slot + index, lane);
+                                }
+                                value
+                            };
+                            Lod::Gradient(
+                                std::array::from_fn(|lane| read(extra[0], lane, m)),
+                                std::array::from_fn(|lane| read(extra[1], lane, m)),
+                            )
+                        }
+                    };
+                    let mut texels = [[0.0_f32; 4]; LANES];
+                    m.textures.sample(unit, kind, &lanes, lod, &mut texels);
+                    for (lane, texel) in texels.iter().enumerate() {
+                        if scalar {
+                            m.set_float(out, lane, texel[0]);
+                            continue;
+                        }
+                        for (index, value) in texel.iter().enumerate() {
+                            let word = match base {
+                                Base::Float => of_f32(*value),
+                                Base::Int => (*value as i32) as u32,
+                                _ => *value as u32,
+                            };
+                            m.set(out + index, lane, word);
+                        }
                     }
-                    for (index, value) in texel.iter().enumerate() {
-                        let word = match base {
-                            Base::Float => of_f32(*value),
-                            Base::Int => (*value as i32) as u32,
-                            _ => *value as u32,
-                        };
-                        m.set(out + index, lane, word);
-                    }
-                }
-            })),
+                }),
+            ),
         })
     }
 
@@ -961,27 +1078,27 @@ impl Compiler {
             ty: Ty::Vec(base, 4),
             slot: out,
             constant: false,
-            code: Some(Box::new(move |m: &mut Machine| {
-                for code in &codes {
-                    run(code, m);
-                }
-                let unit = m.get(sampler, 0);
-                for lane in 0..LANES {
-                    let mut at = [0_i32; 4];
-                    for (index, item) in at.iter_mut().enumerate().take(count) {
-                        *item = m.get(coords + index, lane) as i32;
+            code: work(
+                codes,
+                Self::host(reads(&slots), vec![(out, 4)], move |m| {
+                    let unit = m.get(sampler, 0);
+                    for lane in 0..LANES {
+                        let mut at = [0_i32; 4];
+                        for (index, item) in at.iter_mut().enumerate().take(count) {
+                            *item = m.get(coords + index, lane) as i32;
+                        }
+                        let texel = m.textures.fetch(unit, kind, at, m.get(level, lane) as i32);
+                        for (index, value) in texel.iter().enumerate() {
+                            let word = match base {
+                                Base::Float => of_f32(*value),
+                                Base::Int => (*value as i32) as u32,
+                                _ => *value as u32,
+                            };
+                            m.set(out + index, lane, word);
+                        }
                     }
-                    let texel = m.textures.fetch(unit, kind, at, m.get(level, lane) as i32);
-                    for (index, value) in texel.iter().enumerate() {
-                        let word = match base {
-                            Base::Float => of_f32(*value),
-                            Base::Int => (*value as i32) as u32,
-                            _ => *value as u32,
-                        };
-                        m.set(out + index, lane, word);
-                    }
-                }
-            })),
+                }),
+            ),
         })
     }
 
@@ -1003,18 +1120,19 @@ impl Compiler {
             ty: Ty::Vec(Base::Int, size),
             slot: out,
             constant: false,
-            code: Some(Box::new(move |m: &mut Machine| {
-                for code in &codes {
-                    run(code, m);
-                }
-                let unit = m.get(sampler, 0);
-                for lane in 0..LANES {
-                    let dimensions = m.textures.size(unit, kind, m.get(level, lane) as i32);
-                    for (index, value) in dimensions.iter().enumerate().take(usize::from(size)) {
-                        m.set(out + index, lane, *value as u32);
+            code: work(
+                codes,
+                Self::host(reads(&slots), vec![(out, usize::from(size))], move |m| {
+                    let unit = m.get(sampler, 0);
+                    for lane in 0..LANES {
+                        let dimensions = m.textures.size(unit, kind, m.get(level, lane) as i32);
+                        for (index, value) in dimensions.iter().enumerate().take(usize::from(size))
+                        {
+                            m.set(out + index, lane, *value as u32);
+                        }
                     }
-                }
-            })),
+                }),
+            ),
         })
     }
 }

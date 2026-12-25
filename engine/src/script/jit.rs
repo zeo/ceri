@@ -33,22 +33,22 @@ const STATUS_CALLBACK_DONE: u32 = 5;
 const STATUS_FALLBACK: u32 = u32::MAX;
 
 // x86-64 register numbers
-const RAX: u8 = 0;
-const RCX: u8 = 1;
-const RDX: u8 = 2;
-const RBX: u8 = 3;
-const RSP: u8 = 4;
-const RBP: u8 = 5;
-const RSI: u8 = 6;
-const RDI: u8 = 7;
+pub(super) const RAX: u8 = 0;
+pub(super) const RCX: u8 = 1;
+pub(super) const RDX: u8 = 2;
+pub(super) const RBX: u8 = 3;
+pub(super) const RSP: u8 = 4;
+pub(super) const RBP: u8 = 5;
+pub(super) const RSI: u8 = 6;
+pub(super) const RDI: u8 = 7;
 const R8: u8 = 8;
 const R9: u8 = 9;
 const R10: u8 = 10;
 const R11: u8 = 11;
-const R12: u8 = 12;
-const R13: u8 = 13;
-const R14: u8 = 14;
-const R15: u8 = 15;
+pub(super) const R12: u8 = 12;
+pub(super) const R13: u8 = 13;
+pub(super) const R14: u8 = 14;
+pub(super) const R15: u8 = 15;
 
 // pinned callee-saved roles across generated code
 const R_RT: u8 = RBX;
@@ -63,7 +63,7 @@ const XMM1: u8 = 1;
 // condition codes for 0F 8x rel32
 const CC_B: u8 = 0x2;
 const CC_AE: u8 = 0x3;
-const CC_E: u8 = 0x4;
+pub(super) const CC_E: u8 = 0x4;
 const CC_NE: u8 = 0x5;
 const CC_BE: u8 = 0x6;
 const CC_A: u8 = 0x7;
@@ -311,6 +311,9 @@ const SCRATCH_SAVE0: i32 = 32;
 const SCRATCH_SAVE1: i32 = 40;
 const SCRATCH_SAVE2: i32 = 48;
 
+// what a slab holds before its first code
+pub(super) const SLAB_HEADER: usize = os_mem::UNWIND_HEADER;
+
 const SLAB_SIZE: usize = 65_536;
 const PAGE_SIZE: usize = 4_096;
 
@@ -473,7 +476,7 @@ mod os_mem {
     }
 }
 
-struct ExecSlab {
+pub(super) struct ExecSlab {
     base: *mut u8,
     cap: usize,
     used: Cell<usize>,
@@ -481,7 +484,7 @@ struct ExecSlab {
 }
 
 impl ExecSlab {
-    fn new(cap: usize) -> Option<Self> {
+    pub(super) fn new(cap: usize) -> Option<Self> {
         let base = os_mem::alloc_rw(cap)?;
         // safety: the fresh allocation is writable and at least a page long
         unsafe { os_mem::register_unwind(base, cap) };
@@ -494,7 +497,7 @@ impl ExecSlab {
     }
 
     // carves a 16-byte-aligned code slice with strict W^X transitions on touched pages only
-    fn alloc_slice(&self, code: &[u8]) -> Option<*const u8> {
+    pub(super) fn alloc_slice(&self, code: &[u8]) -> Option<*const u8> {
         let start = (self.used.get() + 15) & !15;
         let end = start.checked_add(code.len().max(1))?;
         if end > self.cap {
@@ -720,14 +723,14 @@ pub(super) enum JitOutcome {
     Error(ScriptError),
 }
 
-struct Asm {
-    code: Vec<u8>,
+pub(super) struct Asm {
+    pub(super) code: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, usize)>,
 }
 
 impl Asm {
-    fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
             code: Vec::with_capacity(capacity),
             labels: Vec::new(),
@@ -735,17 +738,17 @@ impl Asm {
         }
     }
 
-    fn label(&mut self) -> usize {
+    pub(super) fn label(&mut self) -> usize {
         let id = self.labels.len();
         self.labels.push(None);
         id
     }
 
-    fn bind(&mut self, label: usize) {
+    pub(super) fn bind(&mut self, label: usize) {
         self.labels[label] = Some(self.code.len());
     }
 
-    fn patch_labels(&mut self) {
+    pub(super) fn patch_labels(&mut self) {
         for &(patch_at, label) in &self.fixups {
             let target = self.labels[label].expect("all labels bound") as isize;
             let rel = (target - (patch_at as isize + 4)) as i32;
@@ -754,7 +757,7 @@ impl Asm {
     }
 
     #[inline(always)]
-    fn emit(&mut self, byte: u8) {
+    pub(super) fn emit(&mut self, byte: u8) {
         self.code.push(byte);
     }
 
@@ -780,7 +783,7 @@ impl Asm {
     }
 
     #[inline(always)]
-    fn rex_if(&mut self, w: u8, r: u8, x: u8, b: u8) {
+    pub(super) fn rex_if(&mut self, w: u8, r: u8, x: u8, b: u8) {
         let byte = 0x40 | (w << 3) | ((r >> 3) << 2) | ((x >> 3) << 1) | (b >> 3);
         if byte != 0x40 {
             self.emit(byte);
@@ -788,12 +791,12 @@ impl Asm {
     }
 
     #[inline(always)]
-    fn modrm(&mut self, mode: u8, reg: u8, rm: u8) {
+    pub(super) fn modrm(&mut self, mode: u8, reg: u8, rm: u8) {
         self.emit((mode << 6) | ((reg & 7) << 3) | (rm & 7));
     }
 
     // encodes [base + disp], handling RSP/R12 (SIB) and RBP/R13 (disp8=0) accurately
-    fn emit_mem(&mut self, reg: u8, base: u8, disp: i32) {
+    pub(super) fn emit_mem(&mut self, reg: u8, base: u8, disp: i32) {
         let b7 = base & 7;
         let need_sib = b7 == 4;
         if disp == 0 && b7 != 5 {
@@ -833,37 +836,37 @@ impl Asm {
         }
     }
 
-    fn push(&mut self, r: u8) {
+    pub(super) fn push(&mut self, r: u8) {
         if r >= 8 {
             self.emit(0x41);
         }
         self.emit(0x50 + (r & 7));
     }
 
-    fn pop(&mut self, r: u8) {
+    pub(super) fn pop(&mut self, r: u8) {
         if r >= 8 {
             self.emit(0x41);
         }
         self.emit(0x58 + (r & 7));
     }
 
-    fn ret(&mut self) {
+    pub(super) fn ret(&mut self) {
         self.emit(0xC3);
     }
 
-    fn mov_rr(&mut self, dst: u8, src: u8) {
+    pub(super) fn mov_rr(&mut self, dst: u8, src: u8) {
         self.rex(1, src, 0, dst);
         self.emit(0x89);
         self.modrm(3, src, dst);
     }
 
-    fn mov_ri64(&mut self, dst: u8, imm: u64) {
+    pub(super) fn mov_ri64(&mut self, dst: u8, imm: u64) {
         self.rex(1, 0, 0, dst);
         self.emit(0xB8 + (dst & 7));
         self.emit_u64(imm);
     }
 
-    fn mov_ri32(&mut self, dst: u8, imm: u32) {
+    pub(super) fn mov_ri32(&mut self, dst: u8, imm: u32) {
         self.rex_if(0, 0, 0, dst);
         self.emit(0xB8 + (dst & 7));
         self.emit_u32(imm);
@@ -942,7 +945,7 @@ impl Asm {
         self.emit_mem_sib(dst, base, index, scale_shift, disp);
     }
 
-    fn lea_mem(&mut self, dst: u8, base: u8, disp: i32) {
+    pub(super) fn lea_mem(&mut self, dst: u8, base: u8, disp: i32) {
         self.rex(1, dst, 0, base);
         self.emit(0x8D);
         self.emit_mem(dst, base, disp);
@@ -976,11 +979,11 @@ impl Asm {
         }
     }
 
-    fn add_ri(&mut self, r: u8, imm: i32) {
+    pub(super) fn add_ri(&mut self, r: u8, imm: i32) {
         self.alu_ri(0, r, imm);
     }
 
-    fn sub_ri(&mut self, r: u8, imm: i32) {
+    pub(super) fn sub_ri(&mut self, r: u8, imm: i32) {
         self.alu_ri(5, r, imm);
     }
 
@@ -1086,7 +1089,7 @@ impl Asm {
         }
     }
 
-    fn add_m64_imm(&mut self, base: u8, disp: i32, imm: i32) {
+    pub(super) fn add_m64_imm(&mut self, base: u8, disp: i32, imm: i32) {
         self.rex(1, 0, 0, base);
         if (-128..=127).contains(&imm) {
             self.emit(0x83);
@@ -1172,7 +1175,7 @@ impl Asm {
         self.emit_i32(imm);
     }
 
-    fn cmp_m64_imm(&mut self, base: u8, disp: i32, imm: i32) {
+    pub(super) fn cmp_m64_imm(&mut self, base: u8, disp: i32, imm: i32) {
         self.rex(1, 0, 0, base);
         if (-128..=127).contains(&imm) {
             self.emit(0x83);
@@ -1191,7 +1194,7 @@ impl Asm {
         self.modrm(3, b, a);
     }
 
-    fn test_r32(&mut self, a: u8, b: u8) {
+    pub(super) fn test_r32(&mut self, a: u8, b: u8) {
         self.rex_if(0, b, 0, a);
         self.emit(0x85);
         self.modrm(3, b, a);
@@ -1323,14 +1326,14 @@ impl Asm {
         self.modrm(3, xmm, r);
     }
 
-    fn jmp(&mut self, label: usize) {
+    pub(super) fn jmp(&mut self, label: usize) {
         self.emit(0xE9);
         let at = self.code.len();
         self.emit_i32(0);
         self.fixups.push((at, label));
     }
 
-    fn jcc(&mut self, cc: u8, label: usize) {
+    pub(super) fn jcc(&mut self, cc: u8, label: usize) {
         self.emit(0x0F);
         self.emit(0x80 + cc);
         let at = self.code.len();
@@ -1350,7 +1353,7 @@ impl Asm {
         self.modrm(3, 2, r);
     }
 
-    fn call_abs(&mut self, addr: usize) {
+    pub(super) fn call_abs(&mut self, addr: usize) {
         self.mov_ri64(RAX, addr as u64);
         self.call_r(RAX);
     }

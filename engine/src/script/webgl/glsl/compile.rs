@@ -1,10 +1,12 @@
-// type checking and code generation in one pass: each expression gets slots of its own and a
-// closure that fills them for all four lanes, each statement a closure that works under the
-// machine's lane mask, and the whole shader a module of main, its memory and its interface
+// type checking and code generation in one pass: each expression gets slots of its own and
+// operations that fill them for all four lanes, each statement operations that work on the
+// lanes still live, and the whole shader a module of its program, its memory and its interface
 
 mod builtins;
 
-use super::exec::{ALL, LANES, Machine, Op, SamplerKind};
+use super::code::{self, Host, Op, Program, Word, all};
+use super::exec::{LANES, Lanes, Machine, SamplerKind};
+use super::native::Native;
 use super::parse::{
     Declaration, Expr, ExprKind, External, Parameter, Stmt, Storage, SwitchItem, TypeSpec,
 };
@@ -221,7 +223,11 @@ pub(crate) struct Interface {
 
 pub(crate) struct Module {
     pub(crate) version: u32,
-    pub(crate) main: Arc<Op>,
+    pub(crate) program: Program,
+    // the same program as machine code, made when it first runs, where the processor allows
+    pub(crate) native: OnceLock<Option<Native>>,
+    // the slots whose values are read after a run
+    pub(crate) kept: code::Slots,
     pub(crate) initial: Vec<u32>,
     pub(crate) inputs: Vec<Interface>,
     pub(crate) outputs: Vec<Interface>,
@@ -286,17 +292,17 @@ pub(crate) struct Compiler {
     builtins: HashMap<&'static str, usize>,
     used_builtins: Vec<&'static str>,
     pub(crate) line: u32,
+    // the slots of words that operations need, by the word
+    words: HashMap<u32, usize>,
 }
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
-fn no_op() -> Option<Op> {
-    None
-}
-
-pub(crate) fn run(code: &Option<Op>, machine: &mut Machine) {
-    if let Some(code) = code {
-        code(machine);
+impl Value {
+    // the value with work to do before its own
+    fn after(mut self, first: Option<Op>) -> Value {
+        self.code = all([first, self.code]);
+        self
     }
 }
 
@@ -311,8 +317,6 @@ pub(crate) fn of_f32(value: f32) -> u32 {
 // a value converted from one base to another, as constructors do
 fn convert(word: u32, from: Base, to: Base) -> u32 {
     match (from, to) {
-        (a, b) if a == b => word,
-        (Base::Float, Base::Int) => (as_f32(word) as i32) as u32,
         (Base::Float, Base::Uint) => {
             let value = as_f32(word);
             if value < 0.0 {
@@ -321,12 +325,7 @@ fn convert(word: u32, from: Base, to: Base) -> u32 {
                 value as u32
             }
         }
-        (Base::Float, Base::Bool) => u32::from(as_f32(word) != 0.0),
-        (Base::Int, Base::Float) => of_f32(word as i32 as f32),
         (Base::Uint, Base::Float) => of_f32(word as f32),
-        (Base::Bool, Base::Float) => of_f32(if word != 0 { 1.0 } else { 0.0 }),
-        (_, Base::Bool) => u32::from(word != 0),
-        (Base::Bool, _) => u32::from(word != 0),
         _ => word,
     }
 }
@@ -354,28 +353,105 @@ impl Compiler {
         Value {
             ty,
             slot,
-            code: no_op(),
+            code: None,
             constant: true,
         }
     }
 
+    // the slot of a word that is the same in every lane
+    pub(crate) fn word(&mut self, word: u32) -> usize {
+        if let Some(slot) = self.words.get(&word) {
+            return *slot;
+        }
+        let slot = self.constant(UINT, &[word]).slot;
+        self.words.insert(word, slot);
+        slot
+    }
+
+    pub(crate) fn float(&mut self, value: f32) -> usize {
+        self.word(of_f32(value))
+    }
+
+    // one operation into a slot of its own, added to a list
+    pub(crate) fn step(&mut self, ops: &mut Vec<Op>, word: Word, from: [usize; 3]) -> usize {
+        let out = self.allocate(1);
+        ops.push(Op::Word(word, out, from));
+        out
+    }
+
+    // work for the engine itself, from slots to slots
+    pub(crate) fn host(
+        reads: Vec<(usize, usize)>,
+        writes: Vec<(usize, usize)>,
+        run: impl Fn(&mut Machine) + Send + Sync + 'static,
+    ) -> Op {
+        Op::Host(Arc::new(Host {
+            run: Box::new(move |m, _| run(m)),
+            reads,
+            writes,
+        }))
+    }
+
+    // converts a slot from one base to another into a slot already there
+    fn converted(&mut self, ops: &mut Vec<Op>, from: usize, base: Base, to: Base, out: usize) {
+        match (base, to) {
+            (a, b) if a == b => ops.push(copy(from, out)),
+            (Base::Float, Base::Int) => {
+                let limit = self.float(2_147_483_648.0);
+                ops.push(Op::Word(Word::ToInt, out, [from, limit, 0]));
+            }
+            (Base::Int, Base::Float) => ops.push(Op::Word(Word::FromInt, out, [from, 0, 0])),
+            (Base::Float, Base::Uint) | (Base::Uint, Base::Float) => {
+                ops.push(Self::host(vec![(from, 1)], vec![(out, 1)], move |m| {
+                    for lane in 0..LANES {
+                        let word = convert(m.get(from, lane), base, to);
+                        m.set(out, lane, word);
+                    }
+                }));
+            }
+            (Base::Bool, Base::Float) | (_, Base::Bool) | (Base::Bool, _) => {
+                let zero = self.word(0);
+                let one = if to == Base::Float {
+                    self.float(1.0)
+                } else {
+                    self.word(1)
+                };
+                let equal = if base == Base::Float {
+                    Word::Equal
+                } else {
+                    Word::IntEqual
+                };
+                let clear = self.step(ops, equal, [from, zero, 0]);
+                ops.push(Op::Word(Word::Without, out, [clear, one, 0]));
+            }
+            _ => ops.push(copy(from, out)),
+        }
+    }
+
+    // a bool from a mask
+    pub(crate) fn truth(&mut self, ops: &mut Vec<Op>, mask: usize, out: usize) {
+        let one = self.word(1);
+        ops.push(Op::Word(Word::And, out, [mask, one, 0]));
+    }
+
     // the words of a constant expression, run on a scratch machine over the initial memory
-    pub(crate) fn evaluate(&self, value: &Value) -> Option<Vec<u32>> {
+    pub(crate) fn evaluate(&mut self, value: &Value) -> Option<Vec<u32>> {
         if !value.constant {
             return None;
         }
+        let Some(code) = &value.code else {
+            let words = self.initial[value.slot * LANES..].chunks(LANES);
+            return Some(words.take(value.ty.slots()).map(|lanes| lanes[0]).collect());
+        };
+        let (ones, zero) = (self.word(u32::MAX), self.word(0));
+        let program = code::lower(code, self.initial.len() / LANES, ones, zero)?;
         let textures = super::exec::NoTextures;
         let mut machine = Machine {
-            memory: self.initial.clone(),
-            mask: ALL,
-            broken: 0,
-            continued: 0,
-            returned: 0,
-            discarded: 0,
+            memory: memory(&self.initial, program.slots),
             textures: &textures,
             budget: 1 << 20,
         };
-        run(&value.code, &mut machine);
+        program.run(&mut machine);
         Some(
             (0..value.ty.slots())
                 .map(|index| machine.get(value.slot + index, 0))
@@ -490,7 +566,7 @@ impl Compiler {
             return Value {
                 ty: place.ty,
                 slot: place.base,
-                code: no_op(),
+                code: None,
                 constant: false,
             };
         }
@@ -502,36 +578,36 @@ impl Compiler {
             components,
             ..
         } = place;
-        let code: Op = Box::new(move |m: &mut Machine| {
-            for (index, _, _) in &dynamic {
-                run(&index.code, m);
-            }
+        let picked = components.unwrap_or_else(|| (0..size).collect());
+        if dynamic.is_empty() {
+            return Value {
+                ty,
+                slot: out,
+                code: all(picked
+                    .iter()
+                    .enumerate()
+                    .map(|(target, component)| Some(copy(base + component, out + target)))),
+                constant: false,
+            };
+        }
+        let mut indexes = Indexes::new(base, dynamic, &picked);
+        let codes = std::mem::take(&mut indexes.codes);
+        let mut reads = indexes.slots();
+        reads.push((base, indexes.reach));
+        let read = Self::host(reads, vec![(out, size)], move |m| {
             for lane in 0..LANES {
-                let mut offset = base;
-                for (index, stride, length) in &dynamic {
-                    let at = (m.get(index.slot, lane) as i32).clamp(0, *length as i32 - 1) as usize;
-                    offset += at * stride;
-                }
-                match &components {
-                    Some(components) => {
-                        for (target, component) in components.iter().enumerate() {
-                            let value = m.get(offset + component, lane);
-                            m.set(out + target, lane, value);
-                        }
-                    }
-                    None => {
-                        for target in 0..size {
-                            let value = m.get(offset + target, lane);
-                            m.set(out + target, lane, value);
-                        }
-                    }
+                let from = indexes.at(m, lane);
+                for (target, component) in picked.iter().enumerate() {
+                    let word = m.get(from + component, lane);
+                    m.set(out + target, lane, word);
                 }
             }
         });
+        let code = all(codes.into_iter().chain([Some(read)]));
         Value {
             ty,
             slot: out,
-            code: Some(code),
+            code,
             constant: false,
         }
     }
@@ -547,7 +623,7 @@ impl Compiler {
                     Value {
                         ty: index.ty.clone(),
                         slot: index.slot,
-                        code: no_op(),
+                        code: None,
                         constant: false,
                     },
                     *stride,
@@ -575,35 +651,47 @@ impl Compiler {
             ..
         } = place;
         let size = ty.slots();
-        Box::new(move |m: &mut Machine| {
-            for (index, _, _) in &dynamic {
-                run(&index.code, m);
-            }
-            for lane in 0..LANES {
-                if m.mask & (1 << lane) == 0 {
-                    continue;
-                }
-                let mut offset = base;
-                for (index, stride, length) in &dynamic {
-                    let at = (m.get(index.slot, lane) as i32).clamp(0, *length as i32 - 1) as usize;
-                    offset += at * stride;
-                }
-                match &components {
-                    Some(components) => {
-                        for (source, component) in components.iter().enumerate() {
-                            let value = m.get(value_slot + source, lane);
-                            m.set(offset + component, lane, value);
-                        }
+        if dynamic.is_empty() {
+            return match components {
+                Some(components) => Op::All(
+                    components
+                        .iter()
+                        .enumerate()
+                        .map(|(source, component)| Op::Store {
+                            from: value_slot + source,
+                            to: base + component,
+                            count: 1,
+                        })
+                        .collect(),
+                ),
+                None => Op::Store {
+                    from: value_slot,
+                    to: base,
+                    count: size,
+                },
+            };
+        }
+        let picked = components.unwrap_or_else(|| (0..size).collect());
+        let mut indexes = Indexes::new(base, dynamic, &picked);
+        let mut codes = std::mem::take(&mut indexes.codes);
+        let mut reads = indexes.slots();
+        // whatever the store leaves alone keeps its value, so all of the place counts as read
+        reads.extend([(value_slot, size), (base, indexes.reach)]);
+        let writes = vec![(base, indexes.reach)];
+        codes.push(Some(Op::Host(Arc::new(Host {
+            run: Box::new(move |m, live| {
+                for lane in (0..LANES).filter(|lane| live >> lane & 1 != 0) {
+                    let to = indexes.at(m, lane);
+                    for (source, component) in picked.iter().enumerate() {
+                        let word = m.get(value_slot + source, lane);
+                        m.set(to + component, lane, word);
                     }
-                    None => {
-                        for index in 0..size {
-                            let value = m.get(value_slot + index, lane);
-                            m.set(offset + index, lane, value);
-                        }
-                    }
                 }
-            }
-        })
+            }),
+            reads,
+            writes,
+        }))));
+        Op::All(codes.into_iter().flatten().collect())
     }
 
     fn place(&mut self, expr: &Expr) -> Result<Place> {
@@ -756,12 +844,7 @@ impl Compiler {
             readonly: None,
         };
         let inner = value.code;
-        let mut loaded = self.load(place);
-        let read = loaded.code.take();
-        loaded.code = Some(Box::new(move |m: &mut Machine| {
-            run(&inner, m);
-            run(&read, m);
-        }));
+        let mut loaded = self.load(place).after(inner);
         loaded.constant = constant;
         Ok(loaded)
     }
@@ -797,7 +880,7 @@ impl Compiler {
                 Ok(Value {
                     ty: var.ty,
                     slot: var.slot,
-                    code: no_op(),
+                    code: None,
                     constant: var.constant,
                 })
             }
@@ -823,21 +906,14 @@ impl Compiler {
                         let picked = self.swizzle(field, size)?;
                         let out = self.allocate(picked.len());
                         let source = value.slot;
-                        let inner = value.code;
-                        let count = picked.len();
+                        let copies = picked.iter().enumerate().map(|(target, component)| {
+                            Some(copy(source + component, out + target))
+                        });
                         Ok(Value {
-                            ty: Ty::Vec(base, count as u8),
+                            ty: Ty::Vec(base, picked.len() as u8),
                             slot: out,
                             constant: value.constant,
-                            code: Some(Box::new(move |m: &mut Machine| {
-                                run(&inner, m);
-                                for (target, &component) in picked.iter().enumerate() {
-                                    for lane in 0..LANES {
-                                        let word = m.get(source + component, lane);
-                                        m.set(out + target, lane, word);
-                                    }
-                                }
-                            })),
+                            code: all([value.code].into_iter().chain(copies)),
                         })
                     }
                     other => self.fail(format!(
@@ -891,16 +967,10 @@ impl Compiler {
             ExprKind::Comma(left, right) => {
                 let left = self.expression(left)?;
                 let right = self.expression(right)?;
-                let (first, second) = (left.code, right.code);
-                Ok(Value {
-                    ty: right.ty,
-                    slot: right.slot,
-                    constant: left.constant && right.constant,
-                    code: Some(Box::new(move |m: &mut Machine| {
-                        run(&first, m);
-                        run(&second, m);
-                    })),
-                })
+                let constant = left.constant && right.constant;
+                let mut right = right.after(left.code);
+                right.constant = constant;
+                Ok(right)
             }
             ExprKind::Ternary(condition, then, otherwise) => {
                 let condition = self.expression(condition)?;
@@ -915,42 +985,29 @@ impl Compiler {
                 let size = then.ty.slots();
                 let out = self.allocate(size);
                 let constant = condition.constant && then.constant && otherwise.constant;
-                let (test, then_slot, else_slot) = (condition.slot, then.slot, otherwise.slot);
-                let (test_code, then_code, else_code) = (condition.code, then.code, otherwise.code);
+                let mut ops = Vec::new();
+                ops.extend(condition.code);
+                let zero = self.word(0);
+                let failing = self.step(&mut ops, Word::IntEqual, [condition.slot, zero, 0]);
+                if then.code.is_some() || otherwise.code.is_some() {
+                    ops.push(Op::If {
+                        test: condition.slot,
+                        then: then.code.map(Box::new),
+                        otherwise: otherwise.code.map(Box::new),
+                    });
+                }
+                for index in 0..size {
+                    ops.push(Op::Word(
+                        Word::Choose,
+                        out + index,
+                        [failing, otherwise.slot + index, then.slot + index],
+                    ));
+                }
                 Ok(Value {
                     ty: then.ty,
                     slot: out,
                     constant,
-                    code: Some(Box::new(move |m: &mut Machine| {
-                        run(&test_code, m);
-                        let saved = m.mask;
-                        let mut chosen = 0;
-                        for lane in 0..LANES {
-                            if m.get(test, lane) != 0 {
-                                chosen |= 1 << lane;
-                            }
-                        }
-                        m.mask = saved & chosen;
-                        if m.mask != 0 || saved == 0 {
-                            run(&then_code, m);
-                        }
-                        m.mask = saved & !chosen & ALL;
-                        if m.mask != 0 || saved == 0 {
-                            run(&else_code, m);
-                        }
-                        m.mask = saved;
-                        for lane in 0..LANES {
-                            let from = if chosen & (1 << lane) != 0 {
-                                then_slot
-                            } else {
-                                else_slot
-                            };
-                            for index in 0..size {
-                                let word = m.get(from + index, lane);
-                                m.set(out + index, lane, word);
-                            }
-                        }
-                    })),
+                    code: Some(Op::All(ops)),
                 })
             }
             ExprKind::Assign(op, target, source) => self.assignment(op, target, source),
@@ -974,39 +1031,36 @@ impl Compiler {
         if left.ty != BOOL || right.ty != BOOL {
             return self.fail(format!("'{op}' : wrong operand types"));
         }
-        let out = self.allocate(1);
-        let and = op == "&&";
         let constant = left.constant && right.constant;
-        let (a, b) = (left.slot, right.slot);
-        let (left_code, right_code) = (left.code, right.code);
+        let mut ops = Vec::new();
+        ops.extend(left.code);
+        let zero = self.word(0);
+        let failed = self.step(&mut ops, Word::IntEqual, [left.slot, zero, 0]);
+        let out = self.allocate(1);
+        let right_code = right.code.map(Box::new);
+        let and = op == "&&";
+        if right_code.is_some() {
+            let (then, otherwise) = if and {
+                (right_code, None)
+            } else {
+                (None, right_code)
+            };
+            ops.push(Op::If {
+                test: left.slot,
+                then,
+                otherwise,
+            });
+        }
+        let fails = self.step(&mut ops, Word::IntEqual, [right.slot, zero, 0]);
+        let word = if and { Word::Or } else { Word::And };
+        let failed = self.step(&mut ops, word, [failed, fails, 0]);
+        let one = self.word(1);
+        ops.push(Op::Word(Word::Without, out, [failed, one, 0]));
         Ok(Value {
             ty: BOOL,
             slot: out,
             constant,
-            code: Some(Box::new(move |m: &mut Machine| {
-                run(&left_code, m);
-                let saved = m.mask;
-                let mut needs = 0;
-                for lane in 0..LANES {
-                    if (m.get(a, lane) != 0) == and {
-                        needs |= 1 << lane;
-                    }
-                }
-                m.mask = saved & needs;
-                if m.mask != 0 || saved == 0 {
-                    run(&right_code, m);
-                }
-                m.mask = saved;
-                for lane in 0..LANES {
-                    let first = m.get(a, lane) != 0;
-                    let value = if and {
-                        first && m.get(b, lane) != 0
-                    } else {
-                        first || m.get(b, lane) != 0
-                    };
-                    m.set(out, lane, u32::from(value));
-                }
-            })),
+            code: Some(Op::All(ops)),
         })
     }
 
@@ -1046,10 +1100,7 @@ impl Compiler {
                 ty,
                 slot: out,
                 constant: false,
-                code: Some(Box::new(move |m: &mut Machine| {
-                    run(&compute, m);
-                    store(m);
-                })),
+                code: all([compute, Some(store)]),
             });
         };
         let ty = place.ty.clone();
@@ -1060,10 +1111,7 @@ impl Compiler {
             ty,
             slot: out,
             constant: false,
-            code: Some(Box::new(move |m: &mut Machine| {
-                run(&compute, m);
-                store(m);
-            })),
+            code: all([compute, Some(store)]),
         })
     }
 
@@ -1083,35 +1131,29 @@ impl Compiler {
         let current = self.load(reading);
         let old = self.allocate(size);
         let new = self.allocate(size);
-        let read = current.code;
-        let current_slot = current.slot;
-        let store = Self::store(writing, new);
-        let up = op == "++";
+        let one = if base == Base::Float {
+            self.float(1.0)
+        } else {
+            self.word(1)
+        };
+        let word = match (base, op) {
+            (Base::Float, "++") => Word::Add,
+            (Base::Float, _) => Word::Sub,
+            (_, "++") => Word::IntAdd,
+            _ => Word::IntSub,
+        };
+        let mut ops = Vec::new();
+        ops.extend(current.code);
+        for index in 0..size {
+            ops.push(copy(current.slot + index, old + index));
+            ops.push(Op::Word(word, new + index, [old + index, one, 0]));
+        }
+        ops.push(Self::store(writing, new));
         Ok(Value {
             ty,
             slot: if postfix { old } else { new },
             constant: false,
-            code: Some(Box::new(move |m: &mut Machine| {
-                run(&read, m);
-                m.copy_all(current_slot, old, size);
-                for index in 0..size {
-                    for lane in 0..LANES {
-                        let word = m.get(current_slot + index, lane);
-                        let next = match base {
-                            Base::Float => of_f32(as_f32(word) + if up { 1.0 } else { -1.0 }),
-                            _ => {
-                                if up {
-                                    word.wrapping_add(1)
-                                } else {
-                                    word.wrapping_sub(1)
-                                }
-                            }
-                        };
-                        m.set(new + index, lane, next);
-                    }
-                }
-                store(m);
-            })),
+            code: Some(Op::All(ops)),
         })
     }
 
@@ -1133,27 +1175,31 @@ impl Compiler {
         }
         let out = self.allocate(size);
         let source = value.slot;
-        let inner = value.code;
-        let apply: fn(u32) -> u32 = match (op, base) {
-            ("+", _) => |word| word,
-            ("-", Base::Float) => |word| of_f32(-as_f32(word)),
-            ("-", _) => u32::wrapping_neg,
-            ("!", _) => |word| u32::from(word == 0),
-            _ => |word| !word,
+        let mut ops = Vec::new();
+        ops.extend(value.code);
+        let (word, with) = match (op, base) {
+            ("+", _) => (Word::Copy, 0),
+            ("-", Base::Float) => (Word::Xor, self.word(1 << 31)),
+            ("-", _) => (Word::IntSub, self.word(0)),
+            ("!", _) => (Word::IntEqual, self.word(0)),
+            _ => (Word::Xor, self.word(u32::MAX)),
         };
+        for index in 0..size {
+            let from = source + index;
+            let from = match word {
+                Word::IntSub => [with, from, 0],
+                _ => [from, with, 0],
+            };
+            ops.push(Op::Word(word, out + index, from));
+        }
+        if op == "!" {
+            self.truth(&mut ops, out, out);
+        }
         Ok(Value {
             ty,
             slot: out,
             constant: value.constant,
-            code: Some(Box::new(move |m: &mut Machine| {
-                run(&inner, m);
-                for index in 0..size {
-                    for lane in 0..LANES {
-                        let word = m.get(source + index, lane);
-                        m.set(out + index, lane, apply(word));
-                    }
-                }
-            })),
+            code: Some(Op::All(ops)),
         })
     }
 
@@ -1166,37 +1212,33 @@ impl Compiler {
         };
         let constant = left.constant && right.constant;
         let (a, b) = (left.slot, right.slot);
-        let (left_code, right_code) = (left.code, right.code);
-        let prelude = move |m: &mut Machine| {
-            run(&left_code, m);
-            run(&right_code, m);
-        };
+        let mut ops = Vec::new();
+        ops.extend(left.code);
+        ops.extend(right.code);
         if matches!(op, "==" | "!=") {
             if lt != rt || lt.has_sampler() || matches!(lt, Ty::Void) {
                 return fail(self);
             }
-            let size = lt.slots();
             let out = self.allocate(1);
-            let equal = op == "==";
             let floats = float_mask(&lt);
+            let mut same = self.word(u32::MAX);
+            for (index, float) in floats.into_iter().enumerate() {
+                let word = if float { Word::Equal } else { Word::IntEqual };
+                let one = self.step(&mut ops, word, [a + index, b + index, 0]);
+                same = if index == 0 {
+                    one
+                } else {
+                    self.step(&mut ops, Word::And, [same, one, 0])
+                };
+            }
+            let one = self.word(1);
+            let word = if op == "==" { Word::And } else { Word::Without };
+            ops.push(Op::Word(word, out, [same, one, 0]));
             return Ok(Value {
                 ty: BOOL,
                 slot: out,
                 constant,
-                code: Some(Box::new(move |m: &mut Machine| {
-                    prelude(m);
-                    for lane in 0..LANES {
-                        let same = (0..size).all(|index| {
-                            let (x, y) = (m.get(a + index, lane), m.get(b + index, lane));
-                            if floats[index] {
-                                as_f32(x) == as_f32(y)
-                            } else {
-                                x == y
-                            }
-                        });
-                        m.set(out, lane, u32::from(same == equal));
-                    }
-                })),
+                code: Some(Op::All(ops)),
             });
         }
         if op == "^^" {
@@ -1204,17 +1246,16 @@ impl Compiler {
                 return fail(self);
             }
             let out = self.allocate(1);
+            let zero = self.word(0);
+            let first = self.step(&mut ops, Word::IntEqual, [a, zero, 0]);
+            let second = self.step(&mut ops, Word::IntEqual, [b, zero, 0]);
+            let differ = self.step(&mut ops, Word::Xor, [first, second, 0]);
+            self.truth(&mut ops, differ, out);
             return Ok(Value {
                 ty: BOOL,
                 slot: out,
                 constant,
-                code: Some(Box::new(move |m: &mut Machine| {
-                    prelude(m);
-                    for lane in 0..LANES {
-                        let value = (m.get(a, lane) != 0) != (m.get(b, lane) != 0);
-                        m.set(out, lane, u32::from(value));
-                    }
-                })),
+                code: Some(Op::All(ops)),
             });
         }
         if matches!(op, "<" | ">" | "<=" | ">=") {
@@ -1226,28 +1267,13 @@ impl Compiler {
             }
             let base = *base;
             let out = self.allocate(1);
-            let test: fn(std::cmp::Ordering) -> bool = match op {
-                "<" => std::cmp::Ordering::is_lt,
-                ">" => std::cmp::Ordering::is_gt,
-                "<=" => std::cmp::Ordering::is_le,
-                _ => std::cmp::Ordering::is_ge,
-            };
+            let mask = self.compare(&mut ops, op, base, a, b);
+            self.truth(&mut ops, mask, out);
             return Ok(Value {
                 ty: BOOL,
                 slot: out,
                 constant,
-                code: Some(Box::new(move |m: &mut Machine| {
-                    prelude(m);
-                    for lane in 0..LANES {
-                        let (x, y) = (m.get(a, lane), m.get(b, lane));
-                        let ordering = match base {
-                            Base::Float => as_f32(x).partial_cmp(&as_f32(y)),
-                            Base::Int => Some((x as i32).cmp(&(y as i32))),
-                            _ => Some(x.cmp(&y)),
-                        };
-                        m.set(out, lane, u32::from(ordering.is_some_and(test)));
-                    }
-                })),
+                code: Some(Op::All(ops)),
             });
         }
         // linear algebra
@@ -1256,45 +1282,35 @@ impl Compiler {
                 (Ty::Mat(columns, rows), Ty::Vec(Base::Float, size)) if *size == *columns => {
                     let (columns, rows) = (usize::from(*columns), usize::from(*rows));
                     let out = self.allocate(rows);
+                    for row in 0..rows {
+                        self.products(
+                            &mut ops,
+                            (0..columns).map(|column| (a + column * rows + row, b + column)),
+                            out + row,
+                        );
+                    }
                     return Ok(Value {
                         ty: Ty::Vec(Base::Float, rows as u8),
                         slot: out,
                         constant,
-                        code: Some(Box::new(move |m: &mut Machine| {
-                            prelude(m);
-                            for lane in 0..LANES {
-                                for row in 0..rows {
-                                    let mut sum = 0.0;
-                                    for column in 0..columns {
-                                        sum += m.float(a + column * rows + row, lane)
-                                            * m.float(b + column, lane);
-                                    }
-                                    m.set_float(out + row, lane, sum);
-                                }
-                            }
-                        })),
+                        code: Some(Op::All(ops)),
                     });
                 }
                 (Ty::Vec(Base::Float, size), Ty::Mat(columns, rows)) if *size == *rows => {
                     let (columns, rows) = (usize::from(*columns), usize::from(*rows));
                     let out = self.allocate(columns);
+                    for column in 0..columns {
+                        self.products(
+                            &mut ops,
+                            (0..rows).map(|row| (a + row, b + column * rows + row)),
+                            out + column,
+                        );
+                    }
                     return Ok(Value {
                         ty: Ty::Vec(Base::Float, columns as u8),
                         slot: out,
                         constant,
-                        code: Some(Box::new(move |m: &mut Machine| {
-                            prelude(m);
-                            for lane in 0..LANES {
-                                for column in 0..columns {
-                                    let mut sum = 0.0;
-                                    for row in 0..rows {
-                                        sum += m.float(a + row, lane)
-                                            * m.float(b + column * rows + row, lane);
-                                    }
-                                    m.set_float(out + column, lane, sum);
-                                }
-                            }
-                        })),
+                        code: Some(Op::All(ops)),
                     });
                 }
                 (Ty::Mat(left_columns, left_rows), Ty::Mat(right_columns, right_rows))
@@ -1306,25 +1322,20 @@ impl Compiler {
                         usize::from(*right_columns),
                     );
                     let out = self.allocate(rows * columns);
+                    for column in 0..columns {
+                        for row in 0..rows {
+                            self.products(
+                                &mut ops,
+                                (0..inner).map(|k| (a + k * rows + row, b + column * inner + k)),
+                                out + column * rows + row,
+                            );
+                        }
+                    }
                     return Ok(Value {
                         ty: Ty::Mat(columns as u8, rows as u8),
                         slot: out,
                         constant,
-                        code: Some(Box::new(move |m: &mut Machine| {
-                            prelude(m);
-                            for lane in 0..LANES {
-                                for column in 0..columns {
-                                    for row in 0..rows {
-                                        let mut sum = 0.0;
-                                        for k in 0..inner {
-                                            sum += m.float(a + k * rows + row, lane)
-                                                * m.float(b + column * inner + k, lane);
-                                        }
-                                        m.set_float(out + column * rows + row, lane, sum);
-                                    }
-                                }
-                            }
-                        })),
+                        code: Some(Op::All(ops)),
                     });
                 }
                 _ => {}
@@ -1358,25 +1369,125 @@ impl Compiler {
         let size = result.slots();
         let (left_spread, right_spread) = (lt.slots() == 1, rt.slots() == 1);
         let out = self.allocate(size);
-        let operation = operation(op, base);
+        for index in 0..size {
+            let x = a + if left_spread { 0 } else { index };
+            let y = b + if right_spread { 0 } else { index };
+            ops.push(component(op, base, x, y, out + index));
+        }
         Ok(Value {
             ty: result,
             slot: out,
             constant,
-            code: Some(Box::new(move |m: &mut Machine| {
-                prelude(m);
-                for index in 0..size {
-                    let (x_slot, y_slot) = (
-                        a + if left_spread { 0 } else { index },
-                        b + if right_spread { 0 } else { index },
-                    );
-                    for lane in 0..LANES {
-                        let (x, y) = (m.get(x_slot, lane), m.get(y_slot, lane));
-                        m.set(out + index, lane, operation(x, y));
-                    }
-                }
-            })),
+            code: Some(Op::All(ops)),
         })
+    }
+
+    // a mask of where two slots compare as the operator asks
+    pub(crate) fn compare(
+        &mut self,
+        ops: &mut Vec<Op>,
+        op: &str,
+        base: Base,
+        a: usize,
+        b: usize,
+    ) -> usize {
+        let (a, b) = if op.starts_with('>') { (b, a) } else { (a, b) };
+        let or_equal = op.ends_with('=');
+        if base == Base::Float {
+            let word = if or_equal {
+                Word::LessEqual
+            } else {
+                Word::Less
+            };
+            return self.step(ops, word, [a, b, 0]);
+        }
+        let (mut a, mut b) = (a, b);
+        if base == Base::Uint {
+            let top = self.word(1 << 31);
+            a = self.step(ops, Word::Xor, [a, top, 0]);
+            b = self.step(ops, Word::Xor, [b, top, 0]);
+        }
+        if or_equal {
+            let more = self.step(ops, Word::IntLess, [b, a, 0]);
+            let ones = self.word(u32::MAX);
+            return self.step(ops, Word::Without, [more, ones, 0]);
+        }
+        self.step(ops, Word::IntLess, [a, b, 0])
+    }
+
+    // the sum of products of pairs of slots
+    pub(crate) fn products(
+        &mut self,
+        ops: &mut Vec<Op>,
+        pairs: impl Iterator<Item = (usize, usize)>,
+        out: usize,
+    ) {
+        let mut sum = None;
+        for (a, b) in pairs {
+            let product = self.step(ops, Word::Mul, [a, b, 0]);
+            sum = Some(match sum {
+                Some(sum) => self.step(ops, Word::Add, [sum, product, 0]),
+                None => product,
+            });
+        }
+        ops.extend(sum.map(|sum| copy(sum, out)));
+    }
+}
+
+fn copy(from: usize, to: usize) -> Op {
+    Op::Word(Word::Copy, to, [from, 0, 0])
+}
+
+// a machine's memory: the shader's own slots, then the ones its program adds
+pub(crate) fn memory(words: &[u32], slots: usize) -> Vec<Lanes> {
+    let mut memory: Vec<Lanes> = words
+        .as_chunks()
+        .0
+        .iter()
+        .map(|lanes| Lanes(*lanes))
+        .collect();
+    memory.resize(slots, Lanes([0; LANES]));
+    memory
+}
+
+// the indexes of a place that only a run knows, held inside its bounds
+struct Indexes {
+    base: usize,
+    codes: Vec<Option<Op>>,
+    // the slot of each index, how far apart its elements are, and how many there are
+    steps: Vec<(usize, usize, usize)>,
+    // how many slots from the base the place can cover
+    reach: usize,
+}
+
+impl Indexes {
+    fn new(base: usize, dynamic: Vec<(Value, usize, usize)>, picked: &[usize]) -> Indexes {
+        let mut codes = Vec::new();
+        let mut steps = Vec::new();
+        let mut reach = picked.iter().max().map_or(0, |last| last + 1);
+        for (index, stride, length) in dynamic {
+            steps.push((index.slot, stride, length));
+            codes.push(index.code);
+            reach += stride * (length - 1);
+        }
+        Indexes {
+            base,
+            codes,
+            steps,
+            reach,
+        }
+    }
+
+    fn slots(&self) -> Vec<(usize, usize)> {
+        self.steps.iter().map(|(slot, ..)| (*slot, 1)).collect()
+    }
+
+    fn at(&self, m: &Machine, lane: usize) -> usize {
+        self.steps
+            .iter()
+            .fold(self.base, |at, (slot, stride, length)| {
+                at + (m.get(*slot, lane) as i32).clamp(0, *length as i32 - 1) as usize * stride
+            })
     }
 }
 
@@ -1394,42 +1505,50 @@ fn float_mask(ty: &Ty) -> Vec<bool> {
     }
 }
 
-// a binary operator on one component, picked once while compiling
-fn operation(op: &str, base: Base) -> fn(u32, u32) -> u32 {
-    match (base, op) {
-        (Base::Float, "+") => |x, y| of_f32(as_f32(x) + as_f32(y)),
-        (Base::Float, "-") => |x, y| of_f32(as_f32(x) - as_f32(y)),
-        (Base::Float, "*") => |x, y| of_f32(as_f32(x) * as_f32(y)),
-        (Base::Float, _) => |x, y| of_f32(as_f32(x) / as_f32(y)),
-        (Base::Int, "+") => |x, y| (x as i32).wrapping_add(y as i32) as u32,
-        (Base::Int, "-") => |x, y| (x as i32).wrapping_sub(y as i32) as u32,
-        (Base::Int, "*") => |x, y| (x as i32).wrapping_mul(y as i32) as u32,
-        (Base::Int, "/") => |x, y| {
-            if y == 0 {
-                0
-            } else {
-                (x as i32).wrapping_div(y as i32) as u32
-            }
-        },
-        (Base::Int, "%") => |x, y| {
-            if y == 0 {
-                0
-            } else {
-                (x as i32).wrapping_rem(y as i32) as u32
-            }
-        },
-        (Base::Int, ">>") => |x, y| (x as i32).wrapping_shr(y) as u32,
-        (_, "+") => u32::wrapping_add,
-        (_, "-") => u32::wrapping_sub,
-        (_, "*") => u32::wrapping_mul,
-        (_, "/") => |x, y| x.checked_div(y).unwrap_or(0),
-        (_, "%") => |x, y| x.checked_rem(y).unwrap_or(0),
-        (_, "&") => |x, y| x & y,
-        (_, "|") => |x, y| x | y,
-        (_, "^") => |x, y| x ^ y,
-        (_, "<<") => u32::wrapping_shl,
-        _ => u32::wrapping_shr,
-    }
+// a binary operator on one component
+fn component(op: &str, base: Base, x: usize, y: usize, out: usize) -> Op {
+    let word = match (base, op) {
+        (Base::Float, "+") => Word::Add,
+        (Base::Float, "-") => Word::Sub,
+        (Base::Float, "*") => Word::Mul,
+        (Base::Float, _) => Word::Div,
+        (_, "+") => Word::IntAdd,
+        (_, "-") => Word::IntSub,
+        (_, "*") => Word::IntMul,
+        (_, "&") => Word::And,
+        (_, "|") => Word::Or,
+        (_, "^") => Word::Xor,
+        _ => {
+            let operation: fn(u32, u32) -> u32 = match (base, op) {
+                (Base::Int, "/") => |x, y| {
+                    if y == 0 {
+                        0
+                    } else {
+                        (x as i32).wrapping_div(y as i32) as u32
+                    }
+                },
+                (Base::Int, "%") => |x, y| {
+                    if y == 0 {
+                        0
+                    } else {
+                        (x as i32).wrapping_rem(y as i32) as u32
+                    }
+                },
+                (Base::Int, ">>") => |x, y| (x as i32).wrapping_shr(y) as u32,
+                (_, "/") => |x, y| x.checked_div(y).unwrap_or(0),
+                (_, "%") => |x, y| x.checked_rem(y).unwrap_or(0),
+                (_, "<<") => u32::wrapping_shl,
+                _ => u32::wrapping_shr,
+            };
+            return Compiler::host(vec![(x, 1), (y, 1)], vec![(out, 1)], move |m| {
+                for lane in 0..LANES {
+                    let word = operation(m.get(x, lane), m.get(y, lane));
+                    m.set(out, lane, word);
+                }
+            });
+        }
+    };
+    Op::Word(word, out, [x, y, 0])
 }
 
 impl Compiler {
@@ -1518,50 +1637,30 @@ impl Compiler {
         let size = function.returns.slots();
         let out = self.allocate(size);
         let returns = function.returns.clone();
+        let mut ops = Vec::new();
         let mut copies_in = Vec::new();
         let mut copies_out = Vec::new();
-        let mut codes = Vec::new();
         for (((ty, storage, slot), value), place) in
             function.parameters.iter().zip(values).zip(places)
         {
-            codes.push(value.code);
+            ops.extend(value.code);
             if *storage != Storage::Out {
-                copies_in.push((value.slot, *slot, ty.slots()));
+                copies_in
+                    .extend((0..ty.slots()).map(|index| copy(value.slot + index, slot + index)));
             }
             if let Some(place) = place {
                 copies_out.push(Self::store(place, *slot));
             }
         }
-        let body = function.body.clone();
-        let return_slot = function.return_slot;
+        ops.extend(copies_in);
+        ops.push(Op::User(function.body.clone()));
+        ops.extend(copies_out);
+        ops.extend((0..size).map(|index| copy(function.return_slot + index, out + index)));
         Value {
             ty: returns,
             slot: out,
             constant: false,
-            code: Some(Box::new(move |m: &mut Machine| {
-                for code in &codes {
-                    run(code, m);
-                }
-                for &(from, to, count) in &copies_in {
-                    m.copy_all(from, to, count);
-                }
-                let (mask, returned, broken, continued) =
-                    (m.mask, m.returned, m.broken, m.continued);
-                m.returned = 0;
-                m.broken = 0;
-                m.continued = 0;
-                if let Some(body) = body.get() {
-                    body(m);
-                }
-                m.mask = mask & !m.discarded & ALL;
-                m.returned = returned;
-                m.broken = broken;
-                m.continued = continued;
-                for copy in &copies_out {
-                    copy(m);
-                }
-                m.copy_all(return_slot, out, size);
-            })),
+            code: Some(Op::All(ops)),
         }
     }
 
@@ -1571,7 +1670,10 @@ impl Compiler {
         let size = ty.slots();
         let out = self.allocate(size);
         let mut values = values;
-        let codes: Vec<Option<Op>> = values.iter_mut().map(|value| value.code.take()).collect();
+        let mut ops: Vec<Op> = values
+            .iter_mut()
+            .filter_map(|value| value.code.take())
+            .collect();
         let fail = |compiler: &Compiler| {
             compiler.fail::<Value>(format!("'{}' : constructor has wrong arguments", ty.name()))
         };
@@ -1610,28 +1712,16 @@ impl Compiler {
                     }
                 }
                 let target = *base;
-                let sources: Vec<(usize, Base)> = sources
-                    .into_iter()
-                    .map(|source| match source {
-                        Source::Slot(slot, base) => (slot, base),
-                        Source::Word(_) => unreachable!("vectors take slots"),
-                    })
-                    .collect();
+                for (index, source) in sources.into_iter().enumerate() {
+                    if let Source::Slot(slot, base) = source {
+                        self.converted(&mut ops, slot, base, target, out + index);
+                    }
+                }
                 return Ok(Value {
                     ty,
                     slot: out,
                     constant,
-                    code: Some(Box::new(move |m: &mut Machine| {
-                        for code in &codes {
-                            run(code, m);
-                        }
-                        for (index, (slot, from)) in sources.iter().enumerate() {
-                            for lane in 0..LANES {
-                                let word = convert(m.get(*slot, lane), *from, target);
-                                m.set(out + index, lane, word);
-                            }
-                        }
-                    })),
+                    code: Some(Op::All(ops)),
                 });
             }
             Ty::Mat(columns, rows) => {
@@ -1707,41 +1797,31 @@ impl Compiler {
             }
             _ => return fail(self),
         }
-        let sources: Vec<(Option<(usize, Base)>, u32)> = sources
-            .into_iter()
-            .map(|source| match source {
-                Source::Slot(slot, base) => (Some((slot, base)), 0),
-                Source::Word(word) => (None, word),
-            })
-            .collect();
         let target = ty.base().unwrap_or(Base::Uint);
+        for (index, source) in sources.into_iter().enumerate() {
+            let out = out + index;
+            match source {
+                Source::Slot(slot, base) if target == Base::Float => {
+                    self.converted(&mut ops, slot, base, Base::Float, out);
+                }
+                Source::Slot(slot, _) => ops.push(copy(slot, out)),
+                Source::Word(word) => {
+                    let from = self.word(word);
+                    ops.push(copy(from, out));
+                }
+            }
+        }
         Ok(Value {
             ty,
             slot: out,
             constant,
-            code: Some(Box::new(move |m: &mut Machine| {
-                for code in &codes {
-                    run(code, m);
-                }
-                for (index, (from, word)) in sources.iter().enumerate() {
-                    for lane in 0..LANES {
-                        let value = match from {
-                            Some((slot, base)) if target == Base::Float => {
-                                convert(m.get(*slot, lane), *base, Base::Float)
-                            }
-                            Some((slot, _)) => m.get(*slot, lane),
-                            None => *word,
-                        };
-                        m.set(out + index, lane, value);
-                    }
-                }
-            })),
+            code: Some(Op::All(ops)),
         })
     }
 }
 
 impl Compiler {
-    fn declare_variables(&mut self, declaration: &Declaration, global: bool) -> Result<Option<Op>> {
+    fn declare_variables(&mut self, declaration: &Declaration) -> Result<Option<Op>> {
         let base_ty = self.resolve_type(&declaration.ty)?;
         let storage = declaration.qualifiers.storage;
         let mut codes: Vec<Op> = Vec::new();
@@ -1817,11 +1897,9 @@ impl Compiler {
                     let size = ty.slots();
                     let from = init.slot;
                     let compute = init.code;
-                    codes.push(Box::new(move |m: &mut Machine| {
-                        run(&compute, m);
-                        let mask = if global { ALL } else { m.mask };
-                        m.copy_masked(from, slot, size, mask);
-                    }));
+                    codes.extend(compute);
+                    // no lane saw the variable before, so all of them may take the value
+                    codes.extend((0..size).map(|index| copy(from + index, slot + index)));
                 }
             } else if constant {
                 return self.fail(format!(
@@ -1865,15 +1943,7 @@ impl Compiler {
                 },
             )?;
         }
-        Ok(match codes.len() {
-            0 => None,
-            1 => codes.pop(),
-            _ => Some(Box::new(move |m: &mut Machine| {
-                for code in &codes {
-                    code(m);
-                }
-            })),
-        })
+        Ok(all(codes.into_iter().map(Some)))
     }
 
     fn statements(&mut self, statements: &[Stmt]) -> Result<Option<Op>> {
@@ -1884,16 +1954,8 @@ impl Compiler {
             }
         }
         Ok(match codes.len() {
-            0 => None,
-            1 => codes.pop(),
-            _ => Some(Box::new(move |m: &mut Machine| {
-                for code in &codes {
-                    if m.mask == 0 {
-                        return;
-                    }
-                    code(m);
-                }
-            })),
+            0 | 1 => codes.pop(),
+            _ => Some(Op::Steps(codes)),
         })
     }
 
@@ -1916,7 +1978,7 @@ impl Compiler {
                     }
                     return Ok(None);
                 }
-                self.declare_variables(declaration, false)
+                self.declare_variables(declaration)
             }
             Stmt::Block(statements) => {
                 self.scopes.push(HashMap::default());
@@ -1937,27 +1999,12 @@ impl Compiler {
                     None => None,
                 };
                 self.scopes.pop();
-                let test = condition.slot;
-                let compute = condition.code;
-                Ok(Some(Box::new(move |m: &mut Machine| {
-                    run(&compute, m);
-                    let saved = m.mask;
-                    let mut chosen = 0;
-                    for lane in 0..LANES {
-                        if m.get(test, lane) != 0 {
-                            chosen |= 1 << lane;
-                        }
-                    }
-                    m.mask = saved & chosen;
-                    if m.mask != 0 {
-                        run(&then, m);
-                    }
-                    m.mask = saved & !chosen & m.alive();
-                    if m.mask != 0 {
-                        run(&otherwise, m);
-                    }
-                    m.mask = saved & m.alive();
-                })))
+                let branch = Op::If {
+                    test: condition.slot,
+                    then: then.map(Box::new),
+                    otherwise: otherwise.map(Box::new),
+                };
+                Ok(all([condition.code, Some(branch)]))
             }
             Stmt::While(condition, body) => self.looping(None, Some(condition), None, body, false),
             Stmt::DoWhile(body, condition) => self.looping(None, Some(condition), None, body, true),
@@ -1977,28 +2024,19 @@ impl Compiler {
                         "'break' : break statement only allowed in loops and switch statements",
                     );
                 }
-                Ok(Some(Box::new(|m: &mut Machine| {
-                    m.broken |= m.mask;
-                    m.mask = 0;
-                })))
+                Ok(Some(Op::Break))
             }
             Stmt::Continue => {
                 if self.loops == 0 {
                     return self.fail("'continue' : continue statement only allowed in loops");
                 }
-                Ok(Some(Box::new(|m: &mut Machine| {
-                    m.continued |= m.mask;
-                    m.mask = 0;
-                })))
+                Ok(Some(Op::Continue))
             }
             Stmt::Discard => {
                 if self.stage != Stage::Fragment {
                     return self.fail("'discard' : supported in fragment shaders only");
                 }
-                Ok(Some(Box::new(|m: &mut Machine| {
-                    m.discarded |= m.mask;
-                    m.mask = 0;
-                })))
+                Ok(Some(Op::Discard))
             }
             Stmt::Return(value, line) => {
                 self.line = *line;
@@ -2022,15 +2060,12 @@ impl Compiler {
                 let (from, compute) = value
                     .map(|value| (value.slot, value.code))
                     .unwrap_or((0, None));
-                Ok(Some(Box::new(move |m: &mut Machine| {
-                    run(&compute, m);
-                    if size > 0 {
-                        let mask = m.mask;
-                        m.copy_masked(from, slot, size, mask);
-                    }
-                    m.returned |= m.mask;
-                    m.mask = 0;
-                })))
+                let leave = Op::Return {
+                    from,
+                    to: slot,
+                    count: size,
+                };
+                Ok(all([compute, Some(leave)]))
             }
             Stmt::Switch(selector, items) => self.switch(selector, items),
         }
@@ -2057,49 +2092,13 @@ impl Compiler {
         let body = self.statement(body)?;
         self.scopes.pop();
         self.loops -= 1;
-        let (test, test_code) = match condition {
-            Some(condition) => (Some(condition.slot), condition.code),
-            None => (None, None),
+        let looped = Op::Loop {
+            test: condition.map(|condition| (condition.slot, condition.code.map(Box::new))),
+            step: step.map(Box::new),
+            body: body.map(Box::new),
+            test_after,
         };
-        Ok(Some(Box::new(move |m: &mut Machine| {
-            run(&init, m);
-            let entry = m.mask;
-            let (saved_broken, saved_continued) = (m.broken, m.continued);
-            m.broken = 0;
-            let mut active = entry;
-            let mut first = true;
-            loop {
-                m.mask = active & !m.broken & !m.returned & !m.discarded & ALL;
-                if !(first && test_after)
-                    && let Some(test) = test
-                {
-                    run(&test_code, m);
-                    let mut passing = 0;
-                    for lane in 0..LANES {
-                        if m.get(test, lane) != 0 {
-                            passing |= 1 << lane;
-                        }
-                    }
-                    m.mask &= passing;
-                }
-                first = false;
-                if m.mask == 0 || m.budget == 0 {
-                    break;
-                }
-                m.budget -= 1;
-                m.continued = 0;
-                run(&body, m);
-                m.mask = (m.mask | m.continued) & !m.broken & !m.returned & !m.discarded & ALL;
-                m.continued = 0;
-                if m.mask != 0 {
-                    run(&step, m);
-                }
-                active = m.mask;
-            }
-            m.broken = saved_broken;
-            m.continued = saved_continued;
-            m.mask = entry & !m.returned & !m.discarded & ALL;
-        })))
+        Ok(all([init, Some(looped)]))
     }
 
     fn switch(&mut self, selector: &Expr, items: &[SwitchItem]) -> Result<Option<Op>> {
@@ -2111,7 +2110,7 @@ impl Compiler {
         self.switches += 1;
         self.scopes.push(HashMap::default());
         // each case label and the statements from it to the next
-        let mut labels: Vec<(Option<u32>, usize)> = Vec::new();
+        let mut labels: Vec<(Option<usize>, usize)> = Vec::new();
         let mut bodies: Vec<Option<Op>> = Vec::new();
         for item in items {
             match item {
@@ -2121,7 +2120,7 @@ impl Compiler {
                         return self
                             .fail("'case' : case label must be a constant integer expression");
                     };
-                    labels.push((Some(words[0]), bodies.len()));
+                    labels.push((Some(self.word(words[0])), bodies.len()));
                 }
                 SwitchItem::Default => labels.push((None, bodies.len())),
                 SwitchItem::Stmt(statement) => bodies.push(self.statement(statement)?),
@@ -2129,42 +2128,12 @@ impl Compiler {
         }
         self.scopes.pop();
         self.switches -= 1;
-        let slot = selector.slot;
-        let compute = selector.code;
-        Ok(Some(Box::new(move |m: &mut Machine| {
-            run(&compute, m);
-            let entry = m.mask;
-            let saved_broken = m.broken;
-            m.broken = 0;
-            // lanes that have entered the switch body, by the first statement they run
-            let mut entering = vec![0_u8; bodies.len() + 1];
-            for lane in 0..LANES {
-                if entry & (1 << lane) == 0 {
-                    continue;
-                }
-                let word = m.get(slot, lane);
-                let target = labels
-                    .iter()
-                    .find(|(value, _)| *value == Some(word))
-                    .or_else(|| labels.iter().find(|(value, _)| value.is_none()))
-                    .map(|(_, start)| *start);
-                if let Some(start) = target {
-                    entering[start] |= 1 << lane;
-                }
-            }
-            let mut active = 0;
-            for (index, body) in bodies.iter().enumerate() {
-                active |= entering[index];
-                active &= !m.broken & !m.returned & !m.discarded & !m.continued & ALL;
-                if active != 0 {
-                    m.mask = active;
-                    run(body, m);
-                    active = m.mask;
-                }
-            }
-            m.broken = saved_broken;
-            m.mask = entry & m.alive();
-        })))
+        let switch = Op::Switch {
+            selector: selector.slot,
+            labels,
+            bodies,
+        };
+        Ok(all([selector.code, Some(switch)]))
     }
 
     fn function_definition(&mut self, function: &super::parse::Function) -> Result<()> {
@@ -2261,7 +2230,7 @@ impl Compiler {
         self.structs.pop();
         let code: Op = match code {
             Some(code) => code,
-            None => Box::new(|_: &mut Machine| {}),
+            None => Op::Steps(Vec::new()),
         };
         let _ = declared.body.set(code);
         Ok(())
@@ -2377,6 +2346,7 @@ pub(crate) fn compile(source: &str, stage: Stage, extensions_allowed: &[&str]) -
         builtins: HashMap::default(),
         used_builtins: Vec::new(),
         line: 1,
+        words: HashMap::default(),
     };
     compiler.builtin_variables();
     compiler.scopes.push(HashMap::default());
@@ -2405,7 +2375,7 @@ pub(crate) fn compile(source: &str, stage: Stage, extensions_allowed: &[&str]) -
                         return compiler
                             .fail("'attribute'/'varying' are not allowed in GLSL ES 3.00");
                     }
-                    if let Some(code) = compiler.declare_variables(declaration, true)? {
+                    if let Some(code) = compiler.declare_variables(declaration)? {
                         global_code.push(code);
                     }
                 }
@@ -2423,20 +2393,38 @@ pub(crate) fn compile(source: &str, stage: Stage, extensions_allowed: &[&str]) -
     let Some(main) = main else {
         return Err("ERROR: 0:0: 'main' : function not defined\n".into());
     };
-    let body = main.body.clone();
-    let entry: Op = Box::new(move |m: &mut Machine| {
-        for code in &global_code {
-            code(m);
-        }
-        if let Some(body) = body.get() {
-            body(m);
-        }
-    });
+    let (ones, zero) = (compiler.word(u32::MAX), compiler.word(0));
+    global_code.push(Op::User(main.body.clone()));
+    let slots = compiler.initial.len() / LANES;
+    let Some(mut program) = code::lower(&Op::All(global_code), slots, ones, zero) else {
+        return Err("ERROR: 0:0: 'main' : shader too complex\n".into());
+    };
+    let mut kept = code::Slots::new(program.slots);
+    let mut varying = code::Slots::new(program.slots);
+    for var in compiler
+        .builtins
+        .keys()
+        .filter_map(|name| compiler.scopes[0].get(*name))
+    {
+        (var.slot..var.slot + var.ty.slots()).for_each(|slot| {
+            kept.insert(slot);
+            varying.insert(slot);
+        });
+    }
+    for output in &compiler.outputs {
+        (output.slot..output.slot + output.ty.slots()).for_each(|slot| kept.insert(slot));
+    }
+    for input in &compiler.inputs {
+        (input.slot..input.slot + input.ty.slots()).for_each(|slot| varying.insert(slot));
+    }
+    program.settle(&kept, &varying);
     Ok(Module {
         used_builtins: compiler.used_builtins,
         extensions: compiler.extensions,
         version: compiler.version,
-        main: Arc::new(entry),
+        program,
+        native: OnceLock::new(),
+        kept,
         initial: compiler.initial,
         inputs: compiler.inputs,
         outputs: compiler.outputs,

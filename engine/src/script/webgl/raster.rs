@@ -4,7 +4,7 @@
 // stencil and depth tests, blending and the color mask on its way into the attachments
 
 use super::constants::*;
-use super::glsl::{ALL, Base, LANES, Machine, Module, Textures};
+use super::glsl::{Base, LANES, Machine, Module, Textures};
 use super::texture::{Format, Kind, Level, SAMPLE_COUNT, TexelsMut, channels};
 
 // window coordinates keep this many steps to a pixel
@@ -397,9 +397,7 @@ fn read_attribute(source: &Source, vertex: u32, instance: u32, words: usize) -> 
 
 impl Draw<'_> {
     fn machine(&self, stage: &Stage) -> Machine<'_> {
-        let mut machine = stage.module.machine(self.textures);
-        machine.memory.copy_from_slice(stage.memory);
-        machine
+        stage.module.machine(stage.memory, self.textures)
     }
 
     // runs the vertex shader once per distinct vertex id of one instance
@@ -421,7 +419,9 @@ impl Draw<'_> {
         let vertex_id = module.builtins.get("gl_VertexID").copied();
         let instance_id = module.builtins.get("gl_InstanceID").copied();
         for batch in ids.chunks(LANES) {
-            for (lane, &id) in batch.iter().enumerate() {
+            // lanes past the last vertex work on it again, as every lane runs
+            for lane in 0..LANES {
+                let id = batch[lane.min(batch.len() - 1)];
                 for fetch in &self.fetches {
                     let value = read_attribute(&fetch.source, id, instance, fetch.words);
                     let value = match (&fetch.source, fetch.base) {
@@ -447,8 +447,7 @@ impl Draw<'_> {
                 }
                 machine.set_float(point_size, lane, 1.0);
             }
-            let mask = (1_u8 << batch.len()) - 1;
-            module.run(&mut machine, mask);
+            module.run(&mut machine);
             for lane in 0..batch.len() {
                 shaded.positions.push(std::array::from_fn(|index| {
                     machine.float(position + index, lane)
@@ -1311,7 +1310,7 @@ impl<'a, 't> Fragments<'a, 't> {
             }
         }
         let module = self.draw.fragment.module;
-        let discarded = module.run(&mut self.machine, ALL);
+        let discarded = module.run(&mut self.machine);
         let alive = mask & !discarded;
         for lane in 0..LANES {
             if alive & (1 << lane) == 0 {
@@ -1379,7 +1378,7 @@ impl<'a, 't> Fragments<'a, 't> {
             return;
         }
         let module = self.draw.fragment.module;
-        let discarded = module.run(&mut self.machine, ALL);
+        let discarded = module.run(&mut self.machine);
         // alpha to coverage reads the color going to the first draw buffer
         let alpha = self
             .draw

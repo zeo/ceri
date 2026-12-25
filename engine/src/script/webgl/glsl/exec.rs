@@ -1,6 +1,6 @@
-// how compiled shaders run: every value has four lanes, one per invocation of a 2x2 quad, so
-// derivatives are differences between lanes; memory is a flat array of 32-bit words, slot by
-// slot with the four lanes of a slot together, and control flow narrows a mask of live lanes
+// what compiled shaders run on: every value has four lanes, one per invocation of a 2x2 quad,
+// so derivatives are differences between lanes; memory is an array of slots, each a 32-bit word
+// for every lane
 
 pub(crate) const LANES: usize = 4;
 pub(crate) const ALL: u8 = 0b1111;
@@ -64,29 +64,27 @@ impl Textures for NoTextures {
     }
 }
 
+// the words of a slot, one per lane, aligned as vector instructions want them
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C, align(16))]
+pub(crate) struct Lanes(pub(crate) [u32; LANES]);
+
 pub(crate) struct Machine<'a> {
-    pub(crate) memory: Vec<u32>,
-    pub(crate) mask: u8,
-    pub(crate) broken: u8,
-    pub(crate) continued: u8,
-    pub(crate) returned: u8,
-    pub(crate) discarded: u8,
+    pub(crate) memory: Vec<Lanes>,
     pub(crate) textures: &'a (dyn Textures + Sync),
-    // loops left to run before a runaway shader is stopped
+    // turns of loops left to run before a runaway shader is stopped
     pub(crate) budget: u64,
 }
-
-pub(crate) type Op = Box<dyn Fn(&mut Machine) + Send + Sync>;
 
 impl Machine<'_> {
     #[inline]
     pub(crate) fn get(&self, slot: usize, lane: usize) -> u32 {
-        self.memory[slot * LANES + lane]
+        self.memory[slot].0[lane]
     }
 
     #[inline]
     pub(crate) fn set(&mut self, slot: usize, lane: usize, value: u32) {
-        self.memory[slot * LANES + lane] = value;
+        self.memory[slot].0[lane] = value;
     }
 
     #[inline]
@@ -99,26 +97,9 @@ impl Machine<'_> {
         self.set(slot, lane, value.to_bits());
     }
 
-    // the lanes not stopped by break, continue, return or discard
-    #[inline]
-    pub(crate) fn alive(&self) -> u8 {
-        !(self.broken | self.continued | self.returned | self.discarded) & ALL
-    }
-
-    // copies slots for the lanes in the mask
-    pub(crate) fn copy_masked(&mut self, from: usize, to: usize, count: usize, mask: u8) {
-        for slot in 0..count {
-            for lane in 0..LANES {
-                if mask & (1 << lane) != 0 {
-                    let value = self.get(from + slot, lane);
-                    self.set(to + slot, lane, value);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn copy_all(&mut self, from: usize, to: usize, count: usize) {
-        let (from, to) = (from * LANES, to * LANES);
-        self.memory.copy_within(from..from + count * LANES, to);
+    // the lanes whose word is not zero
+    pub(crate) fn lanes_set(&self, slot: usize) -> u8 {
+        let words = self.memory[slot].0;
+        (0..LANES).fold(0, |mask, lane| mask | u8::from(words[lane] != 0) << lane)
     }
 }

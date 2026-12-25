@@ -1,43 +1,79 @@
 // GLSL ES 1.00 and 3.00 for WebGL: the preprocessor and lexer, the parser, a compiler that
-// checks types while it builds closures, and the machine those closures run on
+// checks types while it builds a program, the program's steps and an interpreter for them, the
+// same steps as machine code, and the machine both run on
 
+mod code;
 mod compile;
 mod exec;
 mod lex;
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+mod native;
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+)))]
+mod native {
+    use super::code::{Program, Slots};
+    use super::exec::Machine;
+
+    pub(crate) enum Native {}
+
+    impl Native {
+        pub(crate) fn new(_: &Program, _: &Slots) -> Option<Native> {
+            None
+        }
+
+        pub(crate) fn run(&self, _: &mut Machine) {
+            match *self {}
+        }
+    }
+}
 mod parse;
 
 pub(crate) use compile::{Base, Module, Stage, Ty, compile};
 #[cfg(test)]
 pub(crate) use exec::NoTextures;
-pub(crate) use exec::{ALL, LANES, Lod, Machine, SamplerKind, Textures};
+use native::Native;
+
+pub(crate) use exec::{LANES, Lod, Machine, SamplerKind, Textures};
 
 impl Module {
-    // a machine with this module's memory, ready to run main
-    pub(crate) fn machine<'a>(&self, textures: &'a (dyn Textures + Sync)) -> Machine<'a> {
-        Machine {
-            memory: self.initial.clone(),
-            mask: ALL,
-            broken: 0,
-            continued: 0,
-            returned: 0,
-            discarded: 0,
+    // a machine with this module's memory as it is before main, or with uniforms set in it
+    pub(crate) fn machine<'a>(
+        &self,
+        memory: &[u32],
+        textures: &'a (dyn Textures + Sync),
+    ) -> Machine<'a> {
+        let mut machine = Machine {
+            memory: compile::memory(memory, self.program.slots),
             textures,
-            budget: 1 << 22,
-        }
+            budget: TURNS,
+        };
+        self.program.run_once(&mut machine);
+        machine
     }
 
     // runs main on the four lanes; the lanes left discarded come back
-    pub(crate) fn run(&self, machine: &mut Machine, mask: u8) -> u8 {
-        machine.mask = mask;
-        machine.broken = 0;
-        machine.continued = 0;
-        machine.returned = 0;
-        machine.discarded = 0;
-        machine.budget = 1 << 22;
-        (self.main)(machine);
-        machine.discarded
+    pub(crate) fn run(&self, machine: &mut Machine) -> u8 {
+        machine.budget = TURNS;
+        match self
+            .native
+            .get_or_init(|| Native::new(&self.program, &self.kept))
+        {
+            Some(native) => native.run(machine),
+            None => self.program.run(machine),
+        }
+        self.program
+            .discarded
+            .map_or(0, |slot| machine.lanes_set(slot))
     }
 }
+
+// how many turns of its loops a shader may take in one run
+const TURNS: u64 = 1 << 22;
 
 #[cfg(test)]
 mod tests {
@@ -54,8 +90,8 @@ mod tests {
         let module = compile(source, Stage::Fragment, &["GL_OES_standard_derivatives"])
             .unwrap_or_else(|log| panic!("{log}"));
         let textures = NoTextures;
-        let mut machine = module.machine(&textures);
-        module.run(&mut machine, ALL);
+        let mut machine = module.machine(&module.initial, &textures);
+        module.run(&mut machine);
         floats(&machine, module.builtins["gl_FragColor"], 4, 0)
     }
 
@@ -78,8 +114,8 @@ mod tests {
         )
         .unwrap_or_else(|log| panic!("{log}"));
         let textures = NoTextures;
-        let mut machine = module.machine(&textures);
-        module.run(&mut machine, ALL);
+        let mut machine = module.machine(&module.initial, &textures);
+        module.run(&mut machine);
         assert_eq!(
             floats(&machine, module.outputs[0].slot, 4, 2),
             [0.75, -0.5, 2.0, -1.0]
@@ -95,7 +131,7 @@ mod tests {
         )
         .expect("vertex shader compiles");
         let textures = NoTextures;
-        let mut machine = vertex.machine(&textures);
+        let mut machine = vertex.machine(&vertex.initial, &textures);
         let position = vertex
             .inputs
             .iter()
@@ -115,7 +151,7 @@ mod tests {
                 machine.set_float(scale + index, lane, *value);
             }
         }
-        vertex.run(&mut machine, ALL);
+        vertex.run(&mut machine);
         assert_eq!(
             floats(&machine, vertex.builtins["gl_Position"], 4, 3),
             [6.0, 3.0, 0.0, 1.0]
@@ -185,8 +221,8 @@ mod tests {
         )
         .unwrap_or_else(|log| panic!("{log}"));
         let textures = NoTextures;
-        let mut machine = version3.machine(&textures);
-        version3.run(&mut machine, ALL);
+        let mut machine = version3.machine(&version3.initial, &textures);
+        version3.run(&mut machine);
         let color = version3
             .outputs
             .iter()
@@ -213,7 +249,7 @@ mod tests {
         )
         .unwrap_or_else(|log| panic!("{log}"));
         let textures = NoTextures;
-        let mut machine = module.machine(&textures);
+        let mut machine = module.machine(&module.initial, &textures);
         let uv = module.inputs[0].slot;
         // a quad: x grows to the right, y downward
         for (lane, (x, y)) in [(0.25, 1.0), (0.75, 2.0), (0.25, 3.0), (0.75, 5.0)]
@@ -223,11 +259,98 @@ mod tests {
             machine.set_float(uv, lane, *x);
             machine.set_float(uv + 1, lane, *y);
         }
-        let discarded = module.run(&mut machine, ALL);
+        let discarded = module.run(&mut machine);
         assert_eq!(discarded, 0b1010);
         let color = module.builtins["gl_FragColor"];
         assert_eq!(floats(&machine, color, 4, 0), [2.0, 5.0, 2.0, 0.5]);
         assert_eq!(floats(&machine, color, 1, 2), [4.0]);
+    }
+
+    #[test]
+    fn machine_code_and_the_interpreter_agree() {
+        let bodies = [
+            // loops that break, continue, return and discard for some lanes
+            "float x = 0.0; for (int i = 0; i < 9; i++) { if (i == int(a.x)) continue; if (float(i) > a.y) break; if (a.z > 3.0 && i == 5) discard; x += float(i); } c = vec4(x, turns(a.y), turns(a.z), float(sum(int(a.w))));",
+            "int i = 0; float x = 1.0; do { x *= 1.5; i++; if (x > a.y + 4.0) break; } while (i < int(a.z)); while (x > 1.0) { x *= 0.5; if (x < a.x) continue; i++; } c = vec4(x, float(i), a.xy);",
+            // cases that fall through, share a body, return and are missed
+            "float x = a.y; for (int i = 0; i < 6; i++) { switch (int(a.x) + i) { case 0: x += 1.0; case 1: x += 2.0; break; case 2: case 3: x *= 1.5; if (x > 9.0) break; x -= 0.5; break; case 5: continue; default: x += 0.25; } x += 0.125; } c = vec4(x, kind(int(a.z)), kind(int(a.w)), 1.0);",
+            // indexes that differ by lane, read and written
+            "float t[5]; for (int i = 0; i < 5; i++) t[i] = float(i * i) + a.x; int k = clamp(int(a.y), 0, 4); t[k] += 10.0; mat3 m = mat3(a.xyz, a.yzw, a.zwx); m[k % 3][(k + 1) % 3] = 7.0; vec4 v = a; v[k % 4] -= 3.0; c = vec4(t[4 - k], dot(m * v.xyz, vec3(1.0)), v[(k + 2) % 4], t[k]);",
+            // whole numbers, their conversions and their edges
+            "int i = int(a.x * 1.0e10); uint u = uint(int(a.w)) * 2654435761u; ivec2 s = ivec2(a.xy * 100.0) << 3; c = vec4(float(i), float(u >> 7u), float(s.x / 7 % 5 ^ s.y), float((s.y & 255) | ~s.x)) + vec4(int(0.0 / (a.x - a.x)), 0, 0, 0); if (bool(i & 1) != (u > 7u)) c.x += float(-i / 3);",
+            // comparisons and choices, with values that are not numbers
+            "float n = sqrt(-1.0 - a.x * a.x); bvec4 b = lessThan(a, a.yzwx); c = vec4(min(n, a.x) + max(a.y, a.z), n < a.x ? 1.0 : 2.0, n != n ? 3.0 : 4.0, any(b) && !all(b) ? 5.0 : 6.0) + mix(a, a.wzyx, b); c = isnan(c.x) ? vec4(0.5, c.yzw) : c;",
+            // functions of many values, enough to run out of registers
+            "mat4 m = mat4(a, a.yzwx * 2.0, a.zwxy - 1.0, a.wxyz * a); mat4 n = inverse(m + mat4(5.0)) * transpose(m); vec3 r = reflect(normalize(a.xyz + 0.1), normalize(cross(a.yzx + 0.3, a.xyz))); c = n * a + vec4(r, determinant(m)) + smoothstep(0.0, 4.0, a) * fract(a * 1.3) + mod(a, 1.7) + pow(abs(a) + 0.1, vec4(1.3)) + vec4(floor(a.x), ceil(a.y), trunc(a.z * 0.7), round(a.w)); c += vec4(dFdx(a.x), dFdy(a.y), fwidth(a.zw)) + exp2(a * 0.1) * sin(a) - inversesqrt(a + 9.0);",
+        ];
+        let quads = [
+            [[0.5, 1.5, 2.5, 3.5]; LANES],
+            [
+                [0.0, 1.0, 2.0, 3.0],
+                [1.0, 8.0, 4.5, 1.0],
+                [2.25, -3.0, 0.0, 5.0],
+                [5.0, 4.0, 7.0, -2.0],
+            ],
+            [
+                [-1.0, 6.5, 3.5, 2.0],
+                [4.0, 4.0, 4.0, 4.0],
+                [3.0, 2.0, 1.0, 0.0],
+                [2.0, 9.0, 6.0, 7.0],
+            ],
+        ];
+        for body in bodies {
+            let source = format!(
+                "#version 300 es
+                 precision highp float; in vec4 a; out vec4 c;
+                 float turns(float n) {{ float t = 0.0; for (int i = 0; i < 20; i++) {{ t += 0.5; if (t > n) return t * 2.0; }} return -t; }}
+                 int sum(int n) {{ if (n <= 0) return -1; int s = 0; while (true) {{ s += n; if (--n == 0) return s; }} }}
+                 float kind(int k) {{ switch (k) {{ case 0: return 10.0; case 1: k += 5; case 2: k++; break; case 4: return 20.0; }} return float(k); }}
+                 void main() {{ {body} }}"
+            );
+            let module =
+                compile(&source, Stage::Fragment, &[]).unwrap_or_else(|log| panic!("{log}"));
+            let color = module.outputs[0].slot;
+            let input = module.inputs[0].slot;
+            let textures = NoTextures;
+            let mut machine = module.machine(&module.initial, &textures);
+            let mut interpreted = module.machine(&module.initial, &textures);
+            for quad in quads {
+                for machine in [&mut machine, &mut interpreted] {
+                    for (lane, values) in quad.iter().enumerate() {
+                        for (index, value) in values.iter().enumerate() {
+                            machine.set_float(input + index, lane, *value);
+                        }
+                    }
+                }
+                let discarded = module.run(&mut machine);
+                interpreted.budget = TURNS;
+                module.program.run(&mut interpreted);
+                let expected = module
+                    .program
+                    .discarded
+                    .map_or(0, |slot| interpreted.lanes_set(slot));
+                assert_eq!(discarded, expected, "{body}");
+                for lane in (0..LANES).filter(|lane| discarded >> lane & 1 == 0) {
+                    let bits = |machine: &Machine| {
+                        floats(machine, color, 4, lane)
+                            .iter()
+                            .map(|value| (!value.is_nan()).then_some(value.to_bits()))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(bits(&machine), bits(&interpreted), "lane {lane}: {body}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_runaway_shader_is_stopped() {
+        assert_eq!(
+            fragment(
+                "void main() { gl_FragColor = vec4(0.5); for (float i = 0.0; i < 1.0; i += 0.0) { gl_FragColor.x = 0.25; } }"
+            ),
+            [0.25, 0.5, 0.5, 0.5]
+        );
     }
 
     #[test]
