@@ -4,10 +4,12 @@
 use super::messaging::Message;
 use super::object::{Property, Slot};
 use super::reflect::ProxyData;
+use super::windows::{FarPlace, FarSide};
 use super::*;
 use crate::csp::{Directive, Initiator, Policies};
 use crate::navigation::FramePage;
 use std::rc::Weak;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // how many pages may stand one inside another
 const MAX_DEPTH: usize = 8;
@@ -44,11 +46,24 @@ pub(super) struct Posted {
     source: Rc<WindowLink>,
 }
 
+struct LinkId(u64);
+
+impl Default for LinkId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 // a window as those of other origins know it
 #[derive(Default)]
 pub(crate) struct WindowLink {
-    parent: Option<Weak<WindowLink>>,
-    name: String,
+    id: LinkId,
+    // where it is, for one that another browser runs
+    far: Option<FarPlace>,
+    parent: RefCell<Option<Weak<WindowLink>>>,
+    opener: RefCell<Option<Rc<WindowLink>>>,
+    name: RefCell<String>,
     page: RefCell<Option<AppUrl>>,
     frames: RefCell<Vec<Rc<WindowLink>>>,
     inbox: RefCell<VecDeque<Posted>>,
@@ -63,14 +78,103 @@ pub(crate) struct WindowLink {
 impl WindowLink {
     pub(super) fn within(parent: &Rc<Self>, name: String) -> Rc<Self> {
         Rc::new(Self {
-            parent: Some(Rc::downgrade(parent)),
-            name,
+            parent: RefCell::new(Some(Rc::downgrade(parent))),
+            name: RefCell::new(name),
             ..Self::default()
         })
     }
 
-    pub(super) fn name(&self) -> &str {
-        &self.name
+    pub(super) fn far(
+        side: Weak<FarSide>,
+        id: u64,
+        name: &str,
+        opener: Option<Rc<Self>>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            far: Some((side, id)),
+            opener: RefCell::new(opener),
+            name: RefCell::new(name.to_string()),
+            ..Self::default()
+        })
+    }
+
+    fn far_side(&self) -> Option<(Rc<FarSide>, u64)> {
+        let (side, id) = self.far.as_ref()?;
+        Some((side.upgrade()?, *id))
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id.0
+    }
+
+    pub(super) fn name(&self) -> String {
+        self.name.borrow().clone()
+    }
+
+    pub(crate) fn page(&self) -> Option<AppUrl> {
+        self.page.borrow().clone()
+    }
+
+    pub(super) fn frames(&self) -> Vec<Rc<Self>> {
+        self.frames.borrow().clone()
+    }
+
+    pub(super) fn opener(&self) -> Option<Rc<Self>> {
+        self.opener.borrow().clone()
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    // moves the copy of a window that another browser runs to where it is now
+    pub(super) fn place(&self, parent: Option<&Rc<Self>>, name: &str, page: Option<AppUrl>) {
+        self.parent.replace(parent.map(Rc::downgrade));
+        self.name.replace(name.to_string());
+        self.page.replace(page);
+    }
+
+    pub(crate) fn open_from(&self, name: &str, opener: Rc<Self>) {
+        self.name.replace(name.to_string());
+        self.opener.replace(Some(opener));
+    }
+
+    pub(crate) fn forget_opener(&self) {
+        self.opener.take();
+    }
+
+    // leaves nothing in the window of the page it showed before
+    pub(crate) fn renew(&self, url: Option<&AppUrl>) {
+        self.frames.take();
+        self.inbox.take();
+        self.sent_to.take();
+        self.page.replace(url.cloned());
+    }
+
+    pub(super) fn find(self: &Rc<Self>, id: u64) -> Option<Rc<Self>> {
+        if self.id() == id {
+            return Some(self.clone());
+        }
+        self.frames.borrow().iter().find_map(|frame| frame.find(id))
+    }
+
+    pub(super) fn take_message(
+        &self,
+        message: Message,
+        target: Option<String>,
+        origin: String,
+        source: Rc<Self>,
+    ) {
+        self.inbox.borrow_mut().push_back(Posted {
+            message,
+            target,
+            origin,
+            source,
+        });
+    }
+
+    pub(super) fn send_to(&self, url: String, referrer: String) {
+        self.sent_to.replace(Some((url, referrer)));
     }
 
     pub(crate) fn show(&self, url: &AppUrl) {
@@ -93,18 +197,18 @@ impl WindowLink {
         self.sandbox.get()
     }
 
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         self.closed.set(true);
         self.inbox.take();
     }
 
     // whether the page is in a frame of a page that runs apart from it
     pub(crate) fn is_framed(&self) -> bool {
-        self.parent.is_some()
+        self.parent.borrow().is_some()
     }
 
     pub(crate) fn parent(&self) -> Option<Rc<Self>> {
-        self.parent.as_ref()?.upgrade()
+        self.parent.borrow().as_ref()?.upgrade()
     }
 
     pub(crate) fn top(self: &Rc<Self>) -> Rc<Self> {
@@ -249,9 +353,14 @@ pub(super) enum RemoteMethod {
     Post(u32),
     Focus(u32),
     Navigate(u32),
-    Closed,
+    Read(u32, &'static str),
+    Close(u32),
     Nothing,
 }
+
+const LOCATION_PARTS: [&str; 8] = [
+    "href", "origin", "protocol", "host", "hostname", "pathname", "search", "hash",
+];
 
 const MEMBERS: [&str; 14] = [
     "window",
@@ -273,7 +382,7 @@ const MEMBERS: [&str; 14] = [
 impl ScriptRuntime {
     // stands this page in a frame of one that runs apart
     pub(crate) fn set_link(&mut self, link: Rc<WindowLink>) {
-        self.has_proxies |= link.is_framed();
+        self.has_proxies |= link.is_framed() || link.opener().is_some();
         self.link = link;
     }
 
@@ -328,18 +437,20 @@ impl ScriptRuntime {
             method(RemoteMethod::Navigate(id), "replace", 1),
         )]);
         if let Value::Object(object) = &location {
-            object.borrow_mut().define(
-                "href".into(),
-                Property {
-                    slot: Slot::accessor(
-                        Some(method(RemoteMethod::Closed, "get href", 0)),
-                        Some(method(RemoteMethod::Navigate(id), "set href", 1)),
-                    ),
-                    writable: false,
-                    enumerable: true,
-                    configurable: false,
-                },
-            );
+            for part in LOCATION_PARTS {
+                let read = method(RemoteMethod::Read(id, part), &format!("get {part}"), 0);
+                let write =
+                    (part == "href").then(|| method(RemoteMethod::Navigate(id), "set href", 1));
+                object.borrow_mut().define(
+                    part.into(),
+                    Property {
+                        slot: Slot::accessor(Some(read), write),
+                        writable: false,
+                        enumerable: true,
+                        configurable: false,
+                    },
+                );
+            }
         }
         let members = self.object_from_entries(vec![
             ("location".into(), location),
@@ -349,7 +460,7 @@ impl ScriptRuntime {
             ),
             ("focus".into(), method(RemoteMethod::Focus(id), "focus", 0)),
             ("blur".into(), method(RemoteMethod::Nothing, "blur", 0)),
-            ("close".into(), method(RemoteMethod::Nothing, "close", 0)),
+            ("close".into(), method(RemoteMethod::Close(id), "close", 0)),
         ]);
         let frame = (self.frame_windows.values())
             .find(|frame| Rc::ptr_eq(&frame.link, link))
@@ -397,7 +508,7 @@ impl ScriptRuntime {
             match super::runtime_array_property_index(key) {
                 Some(index) => frames.get(index).cloned(),
                 None => (frames.iter())
-                    .find(|frame| !key.is_empty() && frame.name == key)
+                    .find(|frame| !key.is_empty() && *frame.name.borrow() == key)
                     .cloned(),
             }
         };
@@ -414,7 +525,10 @@ impl ScriptRuntime {
                 "top" => return Ok(self.window_of(&link.top())),
                 "length" => return Ok(Value::Number(link.frames.borrow().len() as f64)),
                 "closed" => return Ok(Value::Bool(link.closed.get())),
-                "opener" => return Ok(Value::Null),
+                "opener" => {
+                    let opener = link.opener();
+                    return Ok(opener.map_or(Value::Null, |opener| self.window_of(&opener)));
+                }
                 "then" | "@@toStringTag" | "@@hasInstance" | "@@isConcatSpreadable" => {
                     return Ok(Value::Undefined);
                 }
@@ -450,9 +564,10 @@ impl ScriptRuntime {
             | RemoteMethod::Has(id)
             | RemoteMethod::Post(id)
             | RemoteMethod::Focus(id)
+            | RemoteMethod::Read(id, _)
+            | RemoteMethod::Close(id)
             | RemoteMethod::Navigate(id) => id,
             RemoteMethod::Nothing => return Ok(Value::Undefined),
-            RemoteMethod::Closed => return Err(self.closed_to_this_origin()),
         };
         let link = (self.remote_windows.borrow().get(&id)).map(|known| known.link.clone());
         let Some(link) = link else {
@@ -473,6 +588,13 @@ impl ScriptRuntime {
             }
             RemoteMethod::Set(_) => Err(self.closed_to_this_origin()),
             RemoteMethod::Post(_) => self.post_to_link(&link, &arguments),
+            RemoteMethod::Read(_, part) => self.read_address(&link, part),
+            RemoteMethod::Close(_) => {
+                if let Some((side, 0)) = link.far_side() {
+                    side.ask_to_close();
+                }
+                Ok(Value::Undefined)
+            }
             RemoteMethod::Focus(_) => {
                 let owner = (self.frame_windows.iter())
                     .find(|(_, frame)| Rc::ptr_eq(&frame.link, &link))
@@ -493,6 +615,39 @@ impl ScriptRuntime {
         }
     }
 
+    // reads a part of the address of a window that runs apart, which only its own origin may
+    fn read_address(&mut self, link: &Rc<WindowLink>, part: &str) -> Result<Value, ScriptError> {
+        let page = link
+            .page()
+            .filter(|page| page.origin() == self.link.origin());
+        let Some(page) = page else {
+            return Err(self.closed_to_this_origin());
+        };
+        let led = |sign: &str, text: &str| match text {
+            "" => String::new(),
+            text => format!("{sign}{text}"),
+        };
+        let host = page.host();
+        Ok(Value::String(
+            match part {
+                "href" => page.to_string(),
+                "origin" => page.origin().to_string(),
+                "protocol" => format!("{}:", page.scheme()),
+                "host" => host.to_string(),
+                "hostname" => match host.rsplit_once(':') {
+                    Some((name, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => {
+                        name.to_string()
+                    }
+                    _ => host.to_string(),
+                },
+                "pathname" => page.path().to_string(),
+                "search" => led("?", page.query().trim_start_matches('?')),
+                _ => led("#", page.fragment().trim_start_matches('#')),
+            }
+            .into(),
+        ))
+    }
+
     // sends a window that runs apart to an address relative to the code that asks
     pub(super) fn navigate_link(
         &mut self,
@@ -507,7 +662,11 @@ impl ScriptRuntime {
         }
         // a frame moves the pages inside it, and the outermost one once the user has acted
         let sandbox = self.link.sandbox();
-        let allowed = if link.is_framed() {
+        let far = link.far_side();
+        let allowed = if let Some((_, place)) = &far {
+            // of the windows elsewhere, only the pair's own one
+            *place == 0
+        } else if link.is_framed() {
             link.is_within(&self.link)
         } else {
             let acted = self.transiently_active();
@@ -524,7 +683,10 @@ impl ScriptRuntime {
         match base.resolve(reference.trim()) {
             Ok(url) => {
                 let referrer = self.referrer_to(None, Some(&url));
-                link.sent_to.replace(Some((url.to_string(), referrer)));
+                match far {
+                    Some((side, _)) => side.navigate(&url.to_string(), &referrer),
+                    None => link.send_to(url.to_string(), referrer),
+                }
             }
             Err(error) => self.report(format!("Failed to navigate to '{reference}': {error}")),
         }
@@ -564,13 +726,23 @@ impl ScriptRuntime {
             Some(owner) => self.frame_windows[&owner].link.clone(),
             None => self.link.clone(),
         };
-        if !link.closed.get() {
-            link.inbox.borrow_mut().push_back(Posted {
-                message,
-                target,
-                origin: own,
-                source,
-            });
+        if link.is_closed() {
+            return Ok(Value::Undefined);
+        }
+        let Some((side, to)) = link.far_side() else {
+            link.take_message(message, target, own, source);
+            return Ok(Value::Undefined);
+        };
+        let packet = message.into_plain().and_then(|value| {
+            FarSide::message(to, source.id(), target.as_deref(), &own, &value).ok()
+        });
+        match packet {
+            Some(packet) => side.send(packet),
+            None => {
+                return Err(data_clone_error(
+                    "the message cannot be handed to a window that runs elsewhere",
+                ));
+            }
         }
         Ok(Value::Undefined)
     }

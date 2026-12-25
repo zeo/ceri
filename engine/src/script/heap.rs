@@ -1913,6 +1913,7 @@ impl Tracer {
             | Builtin::WindowNoop
             | Builtin::WindowFocus
             | Builtin::WindowOpen
+            | Builtin::WindowClose
             | Builtin::WindowGetSelection
             | Builtin::ClipboardReadText
             | Builtin::ClipboardWriteText

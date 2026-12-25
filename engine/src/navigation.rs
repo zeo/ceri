@@ -28,6 +28,8 @@ mod embedded;
 mod frames;
 mod inspector;
 mod menu;
+mod opened;
+pub use opened::{WindowLine, WindowRequest};
 
 // a drag on a resize grip: the element, where the press was, the width and height it
 // computed to then, and the axes it resizes
@@ -1109,6 +1111,18 @@ pub trait LinkOpener {
     fn open_in_background(&self, url: &str) {
         self.open(url);
     }
+
+    // whether this opens windows that stay in touch with the page, through open_window
+    fn opens_windows(&self) -> bool {
+        false
+    }
+
+    // opens a window whose browser gets the line through Browser::with_opener; dropping the line
+    // tells the page that the window closed
+    fn open_window(&self, _request: &WindowRequest, _line: WindowLine) {}
+
+    // a page that another opened asks for its window to close
+    fn close_window(&self) {}
 }
 
 // keeps the screen on for a page's wake locks; without one they are refused
@@ -1508,6 +1522,7 @@ struct DocumentResponse {
     status: u16,
     policy: Option<String>,
     frame_options: Option<String>,
+    opener_policy: Option<String>,
     last_modified: Option<String>,
     referrer_policy: Option<String>,
     redirects: usize,
@@ -1520,6 +1535,7 @@ impl Default for DocumentResponse {
             status: 200,
             policy: None,
             frame_options: None,
+            opener_policy: None,
             last_modified: None,
             referrer_policy: None,
             redirects: 0,
@@ -1686,6 +1702,10 @@ fn load_provider_document_at(
         served.status = response.status();
         served.policy = response.headers().get("content-security-policy").cloned();
         served.frame_options = response.headers().get("x-frame-options").cloned();
+        served.opener_policy = response
+            .headers()
+            .get("cross-origin-opener-policy")
+            .cloned();
         served.last_modified = response.headers().get("last-modified").cloned();
         served.referrer_policy = response.headers().get("referrer-policy").cloned();
     }
@@ -1900,6 +1920,7 @@ pub struct Browser {
     web_session_storages: Rc<RefCell<BTreeMap<String, StorageHandle>>>,
     // the frame this browser runs the page of, when it is one
     embedding: Option<embedded::Embedding>,
+    windows: opened::Windows,
     // the iframe whose page the pointer is over, and the one it was pressed in
     embedded_hover: Option<NodeId>,
     embedded_press: Option<embedded::EmbeddedPress>,
@@ -2149,10 +2170,13 @@ impl Browser {
             self.host_runtime_info.clone(),
         ));
         runtime.set_web_mode(self.web_mode);
-        if let Some(embedding) = &self.embedding {
-            runtime.set_link(embedding.link.clone());
-        }
+        runtime.set_link(match &self.embedding {
+            Some(embedding) => embedding.link.clone(),
+            None => self.windows.link.clone(),
+        });
         runtime.show_address();
+        let handed = (self.link_opener.as_ref()).is_some_and(|opener| opener.opens_windows());
+        runtime.hand_back_windows(self.web_mode && handed);
         runtime
     }
 
@@ -2302,6 +2326,7 @@ impl Browser {
             web_local_storages: Rc::default(),
             web_session_storages: Rc::default(),
             embedding: None,
+            windows: opened::Windows::default(),
             embedded_hover: None,
             embedded_press: None,
             hovered_node: None,
@@ -2484,6 +2509,7 @@ impl Browser {
     // called from any thread when work for this browser arrives from outside it
     pub fn set_waker(&mut self, waker: crate::bridge::Waker) {
         self.waker = Some(waker);
+        self.wake_windows();
     }
 
     // milliseconds until the page next has work of its own: a due timer, an animation
@@ -3095,6 +3121,7 @@ impl Browser {
             )
         };
         self.resources = std::mem::take(&mut self.resources).with_new_loads();
+        self.meet_opener_policy(&url, response.opener_policy.as_deref());
         let mut runtime = self.alloc_page_runtime(document.clone(), url.clone());
         let inspecting = crate::devtools_serving() || self.inspection.attached();
         self.configure_page_runtime(&mut runtime, true, true, inspecting);
@@ -6319,6 +6346,7 @@ impl Browser {
 
     fn process_pending_navigation(&mut self) -> Result<Option<NavigationStatus>, NavigationError> {
         self.settle_embedded()?;
+        self.settle_windows()?;
         self.persist_storage()?;
         let status = self.follow_pending_navigations(0)?;
         // a page in a frame sent this one elsewhere, or the one around this one did
@@ -6930,6 +6958,9 @@ impl Browser {
         if let Some(embedding) = &self.embedding {
             runtime.set_link(embedding.link.clone());
             runtime.report(format!("Failed to load frame '{url}': {detail}"));
+        } else {
+            self.windows.link.renew(None);
+            runtime.set_link(self.windows.link.clone());
         }
         self.note_loaded();
         self.configure_page_runtime(&mut runtime, false, false, false);

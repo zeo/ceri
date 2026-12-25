@@ -74,6 +74,21 @@ pub(super) struct Message {
     canvases: Vec<offscreen::MovedCanvas>,
 }
 
+impl Message {
+    pub(super) fn plain(value: CloneValue) -> Self {
+        Self {
+            value,
+            ports: Vec::new(),
+            canvases: Vec::new(),
+        }
+    }
+
+    // the value of a message that hands nothing over with it
+    pub(super) fn into_plain(self) -> Option<CloneValue> {
+        (self.ports.is_empty() && self.canvases.is_empty()).then_some(self.value)
+    }
+}
+
 // the runtime and object a port lives in, and how to wake that runtime
 #[derive(Clone)]
 struct Home {

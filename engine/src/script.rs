@@ -166,6 +166,7 @@ mod webgpu;
 #[path = "script/off/webgpu.rs"]
 mod webgpu;
 mod websocket;
+pub(crate) mod windows;
 mod workers;
 mod xhr;
 mod xml;
@@ -1286,6 +1287,7 @@ enum Builtin {
     // close, blur, stop and the like, which a page in a tab has no say over
     WindowNoop,
     WindowOpen,
+    WindowClose,
     WindowGetSelection,
     ClipboardReadText,
     ClipboardWriteText,
@@ -1795,6 +1797,10 @@ pub struct ScriptRuntime {
     view_transition: Option<(Value, Rc<viewtransitions::ViewTransition>)>,
     // the viewport size the last resize steps saw, so a change fires resize
     reported_viewport: Option<(f32, f32)>,
+    hands_back_windows: bool,
+    opened_windows: Vec<windows::OpenedWindow>,
+    named_windows: Vec<Rc<remote::WindowLink>>,
+    close_requested: bool,
     timeline: perf_entries::Timeline,
     // PerformanceObservers that observe, kept alive while they do
     perf_observers: Vec<(ObjectHandle, Rc<perf_observers::PerfObserver>)>,
@@ -3236,6 +3242,10 @@ impl ScriptRuntime {
             service_workers: None,
             view_transition: None,
             reported_viewport: None,
+            hands_back_windows: false,
+            opened_windows: Vec::new(),
+            named_windows: Vec::new(),
+            close_requested: false,
             timeline: perf_entries::Timeline::default(),
             perf_observers: Vec::new(),
             event_targets: HashMap::default(),
@@ -6878,14 +6888,16 @@ impl ScriptRuntime {
             "self" | "window" | "frames" => Ok(Value::Window),
             "parent" if self.worker_sender.is_none() => Ok(self.parent_window()),
             "top" if self.worker_sender.is_none() => Ok(self.top_window()),
-            "opener" | "frameElement" if self.worker_sender.is_none() => Ok(Value::Null),
+            "opener" if self.worker_sender.is_none() => Ok(self.opener_window()),
+            "frameElement" if self.worker_sender.is_none() => Ok(Value::Null),
             "length" if self.worker_sender.is_none() => {
                 Ok(Value::Number(self.element_lists()[5].len() as f64))
             }
             "closed" if self.worker_sender.is_none() => Ok(Value::Bool(false)),
             "focus" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowFocus)),
-            "close" | "blur" | "stop" | "moveTo" | "moveBy" | "resizeTo" | "resizeBy"
-            | "captureEvents" | "releaseEvents"
+            "close" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowClose)),
+            "blur" | "stop" | "moveTo" | "moveBy" | "resizeTo" | "resizeBy" | "captureEvents"
+            | "releaseEvents"
                 if self.worker_sender.is_none() =>
             {
                 Ok(Value::builtin(Builtin::WindowNoop))
@@ -11105,6 +11117,7 @@ impl ScriptRuntime {
             | Builtin::WindowScrollTo
             | Builtin::WindowScrollBy
             | Builtin::WindowOpen
+            | Builtin::WindowClose
             | Builtin::WindowAlert
             | Builtin::WindowConfirm
             | Builtin::WindowPrompt
@@ -11533,19 +11546,11 @@ impl ScriptRuntime {
                 self.set_window_scroll(root, &arguments, true)?;
                 Ok(Value::Undefined)
             }
-            // the opened window is never handed back, as with noopener
-            Builtin::WindowOpen => {
-                let reference = match arguments.first() {
-                    Some(Value::Undefined) | None => String::new(),
-                    Some(reference) => self.coerce_string(reference.clone())?,
-                };
-                if !reference.is_empty() && reference != "about:blank" {
-                    self.queue_navigation(NavigationRequest::Open {
-                        reference,
-                        background: false,
-                    });
-                }
-                Ok(Value::Null)
+            Builtin::WindowOpen => self.open_window(&arguments),
+            Builtin::WindowClose => {
+                // a frame closes nothing, not even itself
+                self.close_requested |= self.script_frame().is_none();
+                Ok(Value::Undefined)
             }
             kind @ (Builtin::WindowAlert | Builtin::WindowConfirm | Builtin::WindowPrompt) => {
                 let message = match arguments.first() {
@@ -19101,6 +19106,10 @@ impl ScriptRuntime {
             service_workers: _,
             view_transition: _,
             reported_viewport: _,
+            hands_back_windows: _,
+            opened_windows: _,
+            named_windows: _,
+            close_requested: _,
             timeline: _,
             perf_observers: _,
             event_targets: _,
