@@ -2604,14 +2604,16 @@ struct StyleInputs {
 // inputs that uniquely determine a pure style computed from a shared cascade
 #[derive(PartialEq)]
 struct CascadeStyleKey {
-    stylesheet: *const Stylesheet,
-    state: *const StyleState,
+    stylesheet: u64,
+    document: u64,
     cascade: *const Cascade,
     // the parent's style, when a declaration takes a value from it with `inherit`
     inherited: *const Style,
     custom_properties: *const BTreeMap<String, String>,
     default_display: Display,
     default_tag: u8,
+    // the ratio of an outer svg's viewBox, by its bits
+    drawn_ratio: Option<u32>,
     hidden: bool,
     color_scheme: ColorScheme,
     reduced_motion: bool,
@@ -2631,6 +2633,7 @@ impl CascadeStyleKey {
         (self.custom_properties as usize).hash(&mut hasher);
         std::mem::discriminant(&self.default_display).hash(&mut hasher);
         self.default_tag.hash(&mut hasher);
+        self.drawn_ratio.hash(&mut hasher);
         self.hidden.hash(&mut hasher);
         (self.parent.0 + 0.0).to_bits().hash(&mut hasher);
         let color = self.parent.1;
@@ -2654,8 +2657,16 @@ pub(crate) fn inside_drawing(document: &Document, node: NodeId) -> bool {
             .is_some_and(|parent| !parent.name.eq_ignore_ascii_case("foreignobject"))
 }
 
+// the natural ratio an outer svg takes from its viewBox
+fn drawn_ratio(element: &Element) -> Option<f32> {
+    crate::svg::view_box(element)
+        .map(|view| view.2 / view.3)
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+}
+
 fn default_tag_kind(name: &str) -> u8 {
     match name {
+        "svg" => 10,
         "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => 1,
         "body" => 2,
         "table" => 3,
@@ -2714,8 +2725,85 @@ fn has_node_transition(state: &StyleState, node: NodeId) -> bool {
 
 // a style worked out under some inputs, with when it next changes and whether it moves
 type MemoizedStyle = (StyleInputs, Rc<Style>, Option<u64>, bool);
-// the cascade and the parent's style are held so that their addresses in the key stay theirs
-type CascadeStyleEntry = (CascadeStyleKey, Rc<Cascade>, Option<Rc<Style>>, Rc<Style>);
+
+// a style and the key it was worked out under; the cascade, the parent's style and the custom
+// properties are held so that their addresses in the key stay theirs
+struct CascadeStyle {
+    key: CascadeStyleKey,
+    style: Rc<Style>,
+    _cascade: Rc<Cascade>,
+    _inherited: Option<Rc<Style>>,
+    _custom_properties: Option<CustomMap>,
+}
+
+// the styles worked out from shared cascades, kept from one style pass to the next. a style
+// not asked for while the young ones fill up is dropped
+#[derive(Default)]
+struct KeptCascadeStyles {
+    // the style pass the rest was last checked in
+    pass: u64,
+    // what a style reads besides its key: the fonts, held so that their address stays theirs,
+    // how often they changed, the device scale and how many interned values gave way
+    under: Option<(Rc<crate::font::FontSet>, u64, u32, u64)>,
+    count: usize,
+    young: HashMap<u64, Vec<CascadeStyle>>,
+    old: HashMap<u64, Vec<CascadeStyle>>,
+}
+
+impl KeptCascadeStyles {
+    const YOUNG: usize = 1024;
+
+    fn check(&mut self) {
+        let pass = STYLE_PASS.with(std::cell::Cell::get);
+        let evicted = crate::intern::evictions();
+        if self.pass == pass && self.under.as_ref().is_some_and(|under| under.3 == evicted) {
+            return;
+        }
+        let fonts = crate::font::active_fonts();
+        let changes = fonts.web_face_changes();
+        let scale = crate::font::device_scale().to_bits();
+        let stands = self.under.as_ref().is_some_and(|under| {
+            Rc::ptr_eq(&under.0, &fonts) && (under.1, under.2, under.3) == (changes, scale, evicted)
+        });
+        if !stands {
+            *self = Self {
+                under: Some((fonts, changes, scale, evicted)),
+                ..Self::default()
+            };
+        }
+        self.pass = pass;
+    }
+
+    fn find(&mut self, hash: u64, key: &CascadeStyleKey) -> Option<Rc<Style>> {
+        self.check();
+        let find = |styles: &Vec<CascadeStyle>| styles.iter().position(|kept| kept.key == *key);
+        if let Some(styles) = self.young.get(&hash)
+            && let Some(index) = find(styles)
+        {
+            return Some(styles[index].style.clone());
+        }
+        let styles = self.old.get_mut(&hash)?;
+        let index = find(styles)?;
+        let kept = styles.swap_remove(index);
+        let style = kept.style.clone();
+        self.insert(hash, kept);
+        Some(style)
+    }
+
+    fn insert(&mut self, hash: u64, style: CascadeStyle) {
+        self.check();
+        if self.count >= Self::YOUNG {
+            self.old = std::mem::take(&mut self.young);
+            self.count = 0;
+        }
+        self.count += 1;
+        self.young.entry(hash).or_default().push(style);
+    }
+}
+
+thread_local! {
+    static KEPT_CASCADE_STYLES: RefCell<KeptCascadeStyles> = RefCell::default();
+}
 
 enum MemoSlot {
     One(MemoizedStyle),
@@ -2733,36 +2821,6 @@ impl MemoSlot {
 
     #[inline]
     fn push(&mut self, item: MemoizedStyle) {
-        match self {
-            Self::Many(many) => many.push(item),
-            Self::One(_) => {
-                let placeholder = Self::Many(Vec::new());
-                let prev = std::mem::replace(self, placeholder);
-                let Self::One(first) = prev else {
-                    unreachable!();
-                };
-                *self = Self::Many(vec![first, item]);
-            }
-        }
-    }
-}
-
-enum CascadeSlot {
-    One(CascadeStyleEntry),
-    Many(Vec<CascadeStyleEntry>),
-}
-
-impl CascadeSlot {
-    #[inline]
-    fn as_slice(&self) -> &[CascadeStyleEntry] {
-        match self {
-            Self::One(one) => std::slice::from_ref(one),
-            Self::Many(many) => many.as_slice(),
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, item: CascadeStyleEntry) {
         match self {
             Self::Many(many) => many.push(item),
             Self::One(_) => {
@@ -2806,8 +2864,6 @@ impl StyleSlot {
 #[derive(Default)]
 struct StyleMemo {
     entries: HashMap<(NodeId, u32), MemoSlot>,
-    // keeps the Rc<Cascade> alive so its pointer stays unique for the duration of the pass
-    by_cascade: HashMap<u64, CascadeSlot>,
     // the distinct styles of the pass by a hash of a few fields, so the many elements a page
     // styles alike hold one style between them
     shared: HashMap<u64, StyleSlot>,
@@ -3140,6 +3196,9 @@ struct Cascades {
     // the style pass the matching was last checked in
     pass: u64,
     entries: HashMap<(NodeId, u32), KeptCascade>,
+    // the cascades of elements in and around shadow trees, whose sheets and slots no selector
+    // version follows, so they stand while the document stays at this version
+    shadows: (u64, HashMap<(NodeId, u32), Rc<Cascade>>),
     // pseudo-elements present in entries, so localized invalidation removes them without scanning
     seen_pseudos: Vec<u32>,
     // the distinct cascades kept, by a hash of their declarations, so the many elements a
@@ -3385,6 +3444,8 @@ pub(crate) fn forget_custom_property_passes() {
             map.shrink_to_fit();
         }
     });
+    KEPT_CASCADE_STYLES.with(|kept| *kept.borrow_mut() = KeptCascadeStyles::default());
+    INHERITED_MOTION.with(|kept| *kept.borrow_mut() = InheritedMotion::default());
     TRANSITION_NODES_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.shared_id = 0;
@@ -6656,6 +6717,11 @@ fn mutate_scroll_timeline(style: &mut Style, edit: impl FnOnce(&mut ScrollTimeli
     style.scroll_timeline = intern_scroll_timeline(data);
 }
 
+thread_local! {
+    // counts the times the progress above was set or cleared
+    static SCROLL_TIMELINE_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct ScrollTimelineGuard;
 
 impl ScrollTimelineGuard {
@@ -6667,6 +6733,7 @@ impl ScrollTimelineGuard {
             slot.sort_unstable_by_key(|&(id, _)| id);
         });
         HAS_SCROLL_TIMELINE_PROGRESS.with(|flag| flag.set(!entries.is_empty()));
+        SCROLL_TIMELINE_CHANGES.with(|changes| changes.set(changes.get() + 1));
         Self
     }
 }
@@ -6674,6 +6741,7 @@ impl ScrollTimelineGuard {
 impl Drop for ScrollTimelineGuard {
     fn drop(&mut self) {
         HAS_SCROLL_TIMELINE_PROGRESS.with(|flag| flag.set(false));
+        SCROLL_TIMELINE_CHANGES.with(|changes| changes.set(changes.get() + 1));
         SCROLL_TIMELINE_PROGRESS.with(|slot| slot.borrow_mut().clear());
     }
 }
@@ -12359,33 +12427,125 @@ impl Stylesheet {
         None
     }
 
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn collect_inherited_animated_custom_properties(
+    // the custom properties the animations and transitions of an element's ancestors give it
+    fn inherited_motion(
         &self,
         document: &Document,
         node: NodeId,
         state: &StyleState,
-        into: &mut Option<BTreeMap<String, String>>,
-    ) {
-        for ancestor in document.ancestors(node) {
-            if document.element(ancestor).is_none() {
-                continue;
+    ) -> Option<Rc<MovingProperties>> {
+        if state.reduced_motion
+            || !(self.has_registered_properties || document.has_registered_properties())
+            || (state.transitions.is_empty()
+                && !self.has_custom_animations
+                && state.script_animations.is_empty()
+                && !(self.has_animations && has_active_scroll_timelines()))
+        {
+            return None;
+        }
+        // without a style memo the document and the state may differ from one call to the next
+        let kept = STYLE_MEMO.with(|memo| memo.borrow().is_some());
+        let under = (
+            STYLE_PASS.with(std::cell::Cell::get),
+            SCROLL_TIMELINE_CHANGES.with(std::cell::Cell::get),
+            self.identity,
+            std::ptr::from_ref(state) as usize,
+        );
+        let mut chain = Vec::new();
+        let mut inherited = None;
+        INHERITED_MOTION.with(|motion| {
+            let mut motion = motion.borrow_mut();
+            if !kept || motion.under != under {
+                *motion = InheritedMotion {
+                    under,
+                    ..InheritedMotion::default()
+                };
             }
-            let Some(anc_map) = self.own_animated_custom_properties(document, ancestor, state)
-            else {
-                continue;
-            };
-            for (prop, val) in anc_map {
-                let inherits = self
-                    .registered_property(document, &prop)
-                    .is_none_or(|reg| reg.inherits);
-                if inherits {
-                    into.get_or_insert_with(BTreeMap::new)
-                        .entry(prop)
-                        .or_insert(val);
+            for above in document.ancestors(node) {
+                if let Some(known) = motion.passed_down.get(&above) {
+                    inherited = known.clone();
+                    break;
+                }
+                if document.element(above).is_some() {
+                    chain.push(above);
                 }
             }
+        });
+        // each element adds its own to what it inherits and hands both to its children
+        while let Some(current) = chain.pop() {
+            let own = self
+                .own_animated_custom_properties(document, current, state)
+                .map(|own| {
+                    own.into_iter()
+                        .filter(|(property, _)| {
+                            self.registered_property(document, property)
+                                .is_none_or(|registered| registered.inherits)
+                        })
+                        .collect::<BTreeMap<_, _>>()
+                })
+                .filter(|own| !own.is_empty());
+            if let Some(mut own) = own {
+                if let Some(above) = &inherited {
+                    for (property, value) in &above.values {
+                        own.entry(property.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+                inherited = Some(Rc::new(MovingProperties {
+                    values: own,
+                    named: RefCell::default(),
+                }));
+            }
+            INHERITED_MOTION.with(|motion| {
+                let passed_down = &mut motion.borrow_mut().passed_down;
+                passed_down.insert(current, inherited.clone())
+            });
         }
+        inherited
+    }
+
+    // whether a declared value names a moving custom property, itself or through others
+    fn reads_motion(
+        &self,
+        cascaded: &Cascade,
+        custom_properties: &BTreeMap<String, String>,
+        motion: &MovingProperties,
+        passing: bool,
+    ) -> bool {
+        let reads = cascaded.iter().any(|(property, (_, _, value))| {
+            !property.starts_with("--")
+                && find_var_function(value).is_some()
+                && motion.named_in(value, custom_properties)
+        });
+        // a map made for one generated box may leave its address to the next
+        if passing {
+            motion.named.take();
+        }
+        reads
+    }
+
+    fn reads_inherited_motion(
+        &self,
+        context: &StyleContext<'_>,
+        cascaded: &Cascade,
+        custom_properties: Option<&CustomMap>,
+    ) -> bool {
+        let Some(motion) = self.inherited_motion(context.document, context.node, context.state)
+        else {
+            return false;
+        };
+        let empty = BTreeMap::new();
+        let own = context.pseudo.and_then(|_| {
+            with_own_custom_properties(
+                cascaded,
+                custom_properties,
+                context.state.custom_properties.id(),
+            )
+        });
+        let custom_properties = own
+            .as_ref()
+            .or(custom_properties)
+            .map_or(&empty, |map| &**map);
+        self.reads_motion(cascaded, custom_properties, &motion, own.is_some())
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -13017,23 +13177,8 @@ impl Stylesheet {
         let own_custom_properties = context.pseudo.and_then(|_| {
             with_own_custom_properties(&cascaded, custom_map, context.state.custom_properties.id())
         });
-        let has_reg_motion = (self.has_registered_properties
-            || context.document.has_registered_properties())
-            && !context.state.reduced_motion
-            && (!context.state.transitions.is_empty()
-                || self.has_animations
-                || !context.state.script_animations.is_empty()
-                || has_active_scroll_timelines());
-        let inline_has_attr = element.and_then(|el| el.attr("style")).is_some_and(|s| {
-            s.len() >= 5 && s.as_bytes().contains(&b'(') && contains_ascii_ci(s, b"attr(")
-        });
-        let eligible = !is_shadow_participant(context.document, context.node)
-            && context.state.forced_colors.is_none()
-            && name != "svg"
-            && !has_reg_motion
-            && !has_active_scroll_timelines()
-            && !self.has_attr_functions
-            && !inline_has_attr
+        let eligible = context.state.forced_colors.is_none()
+            && !self.reads_inherited_motion(&context, &cascaded, custom_map)
             && !(own.is_some_and(|node| self.may_replace_content(context.document, node))
                 && cascaded.get("content").is_some())
             && own.is_none_or(|node| {
@@ -13050,8 +13195,8 @@ impl Stylesheet {
             .flatten();
         let cascade_key = eligible.then(|| {
             let key = CascadeStyleKey {
-                stylesheet: self,
-                state: context.state,
+                stylesheet: self.identity,
+                document: context.document.identity(),
                 cascade: Rc::as_ptr(&cascaded),
                 inherited: inherited.as_ref().map_or(std::ptr::null(), Rc::as_ptr),
                 custom_properties: custom_properties.map_or(std::ptr::null(), std::ptr::from_ref),
@@ -13061,6 +13206,10 @@ impl Stylesheet {
                 } else {
                     default_tag_kind(name)
                 },
+                drawn_ratio: element
+                    .filter(|element| name == "svg" && element.namespace == Namespace::Svg)
+                    .and_then(drawn_ratio)
+                    .map(f32::to_bits),
                 hidden,
                 color_scheme: context.state.color_scheme,
                 reduced_motion: context.state.reduced_motion,
@@ -13079,26 +13228,22 @@ impl Stylesheet {
         });
         let mut inputs = Some(inputs);
         if let Some((hash, ref ckey)) = cascade_key {
-            let hit = STYLE_MEMO.with(|memo| {
-                let mut memo = memo.borrow_mut();
-                let memo = memo.as_mut()?;
-                let shared = memo
-                    .by_cascade
-                    .get(&hash)?
-                    .as_slice()
-                    .iter()
-                    .find(|(seen, ..)| seen == ckey)
-                    .map(|(.., style)| style.clone())?;
-                let item = (inputs.take().unwrap(), shared.clone(), None, false);
-                match memo.entries.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().push(item);
+            let known = KEPT_CASCADE_STYLES.with(|kept| kept.borrow_mut().find(hash, ckey));
+            let hit = known.and_then(|shared| {
+                STYLE_MEMO.with(|memo| {
+                    let mut memo = memo.borrow_mut();
+                    let memo = memo.as_mut()?;
+                    let item = (inputs.take().unwrap(), shared.clone(), None, false);
+                    match memo.entries.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            entry.get_mut().push(item);
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(MemoSlot::One(item));
+                        }
                     }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(MemoSlot::One(item));
-                    }
-                }
-                Some(shared)
+                    Some(shared)
+                })
             });
             if let Some(style) = hit {
                 if cfg!(feature = "recheck") {
@@ -13151,15 +13296,14 @@ impl Stylesheet {
                     && wake.is_none()
                     && let Some((hash, ckey)) = cascade_key
                 {
-                    let citem = (ckey, cascaded, inherited, shared.clone());
-                    match memo.by_cascade.entry(hash) {
-                        std::collections::hash_map::Entry::Occupied(mut entry) => {
-                            entry.get_mut().push(citem);
-                        }
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(CascadeSlot::One(citem));
-                        }
-                    }
+                    let kept = CascadeStyle {
+                        key: ckey,
+                        style: shared.clone(),
+                        _cascade: cascaded,
+                        _inherited: inherited,
+                        _custom_properties: own_custom_properties.or_else(|| custom_map.cloned()),
+                    };
+                    KEPT_CASCADE_STYLES.with(|styles| styles.borrow_mut().insert(hash, kept));
                 }
                 return Some(shared);
             }
@@ -13561,21 +13705,6 @@ impl Stylesheet {
             }
         }
         let mut custom_overrides: Option<BTreeMap<String, String>> = None;
-        // inherited animated custom properties from ancestors
-        if !state.reduced_motion
-            && (self.has_registered_properties || document.has_registered_properties())
-            && (!state.transitions.is_empty()
-                || self.has_custom_animations
-                || !state.script_animations.is_empty()
-                || has_active_scroll_timelines())
-        {
-            self.collect_inherited_animated_custom_properties(
-                document,
-                node,
-                state,
-                &mut custom_overrides,
-            );
-        }
         // a running transition replaces the declared value while it is in flight
         if let Some(node) = own
             && has_node_transition(state, node)
@@ -13651,12 +13780,25 @@ impl Stylesheet {
                     .insert(property.to_string(), value);
             }
         }
+        // animated custom properties of the ancestors, which an element that names none of
+        // them does not move with
+        let inherited_motion = self
+            .inherited_motion(document, node, state)
+            .filter(|motion| {
+                custom_overrides.is_some()
+                    || !effects.is_empty()
+                    || self.reads_motion(cascaded, custom_properties, motion, pseudo.is_some())
+            });
         let mut moving_properties = None;
-        if let Some(overrides) = custom_overrides {
+        if custom_overrides.is_some() || inherited_motion.is_some() {
             *shareable = false;
             report_moment();
             let mut properties = custom_properties.clone();
-            properties.extend(overrides);
+            if let Some(motion) = &inherited_motion {
+                let inherited = motion.values.iter();
+                properties.extend(inherited.map(|(name, value)| (name.clone(), value.clone())));
+            }
+            properties.extend(custom_overrides.into_iter().flatten());
             self.reapply_var_declarations(
                 &mut style,
                 cascaded,
@@ -13757,10 +13899,7 @@ impl Stylesheet {
             && name == "svg"
             && element.namespace == Namespace::Svg
         {
-            let ratio = crate::svg::view_box(element)
-                .map(|view| view.2 / view.3)
-                .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
-            if let Some(ratio) = ratio {
+            if let Some(ratio) = drawn_ratio(element) {
                 style.aspect_ratio.get_or_insert(ratio);
             } else {
                 style.natural = Some((300.0 * zoom, 150.0 * zoom));
@@ -14970,6 +15109,7 @@ impl Stylesheet {
 
     pub(crate) fn set_tree_links(&mut self, links: Vec<(NodeId, String)>) {
         self.tree_links = links;
+        self.cascades.borrow_mut().shadows.1.clear();
         self.shadow_sheets_by_root.take();
     }
 
@@ -16014,11 +16154,6 @@ impl Stylesheet {
         memo_live: bool,
     ) -> Rc<Cascade> {
         let cascade = || Rc::new(self.cascade(document, node, pseudo, state));
-        // a shadow tree's sheet is its style elements' text, which no version follows
-        if is_shadow_participant(document, node) {
-            crate::profile::count("style: cascade unkept, shadow roots");
-            return cascade();
-        }
         if !memo_live {
             crate::profile::count("style: cascade unkept, outside a style pass");
             return cascade();
@@ -16033,6 +16168,7 @@ impl Stylesheet {
         };
         let pseudo_key = pseudo_cache_key(pseudo);
         let key = (node, pseudo_key);
+        let in_shadows = is_shadow_participant(document, node);
         let cached = {
             let mut cascades = self.cascades.borrow_mut();
             let pass = STYLE_PASS.with(std::cell::Cell::get);
@@ -16069,6 +16205,7 @@ impl Stylesheet {
                         kept.count_differences(&matching);
                     }
                     cascades.entries.clear();
+                    cascades.shadows.1.clear();
                     cascades.seen_pseudos.clear();
                     cascades.has_answers.clear();
                     cascades.matching = Some(matching);
@@ -16076,6 +16213,7 @@ impl Stylesheet {
                 let hovered = state.hovered_chain(document);
                 if cascades.hovered != hovered {
                     cascades.has_answers.clear();
+                    cascades.shadows.1.clear();
                     match self.hover_reach(document, &cascades.hovered, &hovered) {
                         Some(roots) => {
                             let restyled = roots
@@ -16096,11 +16234,19 @@ impl Stylesheet {
                 cascades.pass = pass;
                 cascades.since = document.change_stamp();
             }
-            cascades
-                .entries
-                .get(&key)
-                .filter(|(kept, _)| kept.as_deref() == inline)
-                .map(|(_, values)| values.clone())
+            if in_shadows {
+                let version = document.version();
+                if cascades.shadows.0 != version {
+                    cascades.shadows = (version, HashMap::default());
+                }
+                cascades.shadows.1.get(&key).cloned()
+            } else {
+                cascades
+                    .entries
+                    .get(&key)
+                    .filter(|(kept, _)| kept.as_deref() == inline)
+                    .map(|(_, values)| values.clone())
+            }
         };
         if let Some(values) = cached {
             if cfg!(feature = "recheck") {
@@ -16110,6 +16256,10 @@ impl Stylesheet {
         }
         let values = self.cascade_shared(document, node, pseudo, state);
         let mut cascades = self.cascades.borrow_mut();
+        if in_shadows {
+            cascades.shadows.1.insert(key, values.clone());
+            return values;
+        }
         if pseudo_key != 0 && !cascades.seen_pseudos.contains(&pseudo_key) {
             cascades.seen_pseudos.push(pseudo_key);
         }
@@ -33494,6 +33644,63 @@ fn kept_custom_map(
     (own, font_size)
 }
 
+// animated custom properties and what they move
+struct MovingProperties {
+    values: BTreeMap<String, String>,
+    // whether each custom property of a map, by the map's address, comes out of a moving one
+    named: RefCell<HashMap<(usize, String), bool>>,
+}
+
+impl MovingProperties {
+    // any `--name` in the text counts, so a name in a string is taken for one that is read
+    fn named_in(&self, text: &str, properties: &BTreeMap<String, String>) -> bool {
+        let mut rest = text;
+        while let Some(at) = rest.find("--") {
+            let name = &rest[at..];
+            let end = name
+                .find(|letter: char| {
+                    letter.is_ascii_whitespace() || matches!(letter, ',' | ')' | '(' | ';' | '/')
+                })
+                .unwrap_or(name.len());
+            let (name, after) = name.split_at(end);
+            if name.contains('\\') || self.moves(name, properties) {
+                return true;
+            }
+            rest = after;
+        }
+        false
+    }
+
+    fn moves(&self, name: &str, properties: &BTreeMap<String, String>) -> bool {
+        if self.values.contains_key(name) {
+            return true;
+        }
+        let key = (std::ptr::from_ref(properties) as usize, name.to_string());
+        if let Some(&known) = self.named.borrow().get(&key) {
+            return known;
+        }
+        // a property that names itself through others counts as moving
+        self.named.borrow_mut().insert(key.clone(), true);
+        let moves = properties
+            .get(name)
+            .is_some_and(|value| self.named_in(value, properties));
+        self.named.borrow_mut().insert(key, moves);
+        moves
+    }
+}
+
+// what each element hands its children of the animated custom properties, under the style pass, the
+// scroll progress, the sheet and the state asked in
+#[derive(Default)]
+struct InheritedMotion {
+    under: (u64, u64, u64, usize),
+    passed_down: HashMap<NodeId, Option<Rc<MovingProperties>>>,
+}
+
+thread_local! {
+    static INHERITED_MOTION: RefCell<InheritedMotion> = RefCell::default();
+}
+
 // whether each element may animate, under the style pass, sheet and state asked in
 type MotionChecks = ((u64, u64, usize), HashMap<NodeId, bool>);
 
@@ -33614,19 +33821,14 @@ pub(crate) fn inherited_custom_map<'a>(
     if state.custom_properties.is_empty() {
         return None;
     }
-    if document.has_shadow_roots() {
-        let mut current = Some(node);
-        while let Some(candidate) = current {
-            if let Some(map) = state.custom_properties.get(&candidate) {
-                return Some(map);
-            }
-            current = document.composed_parent(candidate);
-        }
-        return None;
-    }
     let props_id = state.custom_properties.id();
     let doc_id = document.identity();
-    let version = document.selector_version();
+    // a host's shadow root is attached with no selector version moving
+    let version = if document.has_shadow_roots() {
+        document.version()
+    } else {
+        document.selector_version()
+    };
     let owner = INHERITED_CUSTOM_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.props_id != props_id
@@ -33673,7 +33875,7 @@ pub(crate) fn inherited_custom_map<'a>(
             };
             return Some(node);
         }
-        let Some(first_parent) = document.parent(node) else {
+        let Some(first_parent) = document.composed_parent(node) else {
             if idx >= cache.slots.len() {
                 cache.slots.resize(idx + 1, InheritedCustomSlot::default());
             }
@@ -33730,7 +33932,7 @@ pub(crate) fn inherited_custom_map<'a>(
             }
             chain.push(current);
             max_idx = max_idx.max(cur_idx);
-            let Some(parent) = document.parent(current) else {
+            let Some(parent) = document.composed_parent(current) else {
                 break;
             };
             current = parent;
@@ -40800,6 +41002,74 @@ mod tests {
             .resolve(0.0, style.font_size.resolve(0.0, 16.0).unwrap_or(16.0))
             .expect("line-height resolves");
         assert!((resolved - 28.0).abs() < 0.01, "got {resolved}");
+    }
+
+    #[test]
+    fn a_style_is_kept_between_passes_until_something_it_reads_changes() {
+        let sheet = Stylesheet::parse(
+            "div { width: 10vw; color: var(--tone, red) } svg { width: 20px } \
+             p::before { content: attr(title) }",
+        )
+        .unwrap();
+        let mut document = Document::parse_markup(
+            "<main><div id='a'></div><div id='b'></div><svg id='c' viewBox='0 0 4 2'></svg>\
+             <svg id='d' viewBox='0 0 2 4'></svg></main>",
+        )
+        .unwrap();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|id| document.find_element_by_id(id).unwrap());
+        let state = StyleState::default();
+        let style = |document: &Document, node| {
+            let _memo = memoize_styles();
+            sheet.style_for_rc(document_context(document, node, &state))
+        };
+        let first = style(&document, a);
+        assert!(Rc::ptr_eq(&first, &style(&document, a)));
+        assert!(Rc::ptr_eq(&first, &style(&document, b)));
+        assert_eq!(style(&document, c).aspect_ratio, Some(2.0));
+        assert_eq!(style(&document, d).aspect_ratio, Some(0.5));
+        document.set_attribute(a, "style", "height: 5px".to_string());
+        assert_eq!(style(&document, a).height, Length::px(5.0));
+        assert!(Rc::ptr_eq(&first, &style(&document, b)));
+        let _wider = use_layout_environment(LayoutEnvironment {
+            viewport: crate::layout::Size {
+                width: 400.0,
+                height: 600.0,
+            },
+            ..layout_environment()
+        });
+        assert!(!Rc::ptr_eq(&first, &style(&document, b)));
+    }
+
+    #[test]
+    fn an_element_that_names_no_moving_custom_property_does_not_move_with_its_ancestor() {
+        let sheet = Stylesheet::parse(
+            "@property --gap { syntax: '<length>'; inherits: true; initial-value: 0px } \
+             div { animation: gap 1s linear infinite; --still: 4px; --twice: calc(var(--gap) * 2) } \
+             @keyframes gap { from { --gap: 5px } to { --gap: 10px } } \
+             p { padding-left: var(--still) } b { padding-left: var(--twice) }",
+        )
+        .unwrap();
+        let document = Document::parse_markup("<div><p></p><b></b></div>").unwrap();
+        let find = |name: &str| {
+            document
+                .connected_elements()
+                .find(|(_, element)| element.name == name)
+                .unwrap()
+                .0
+        };
+        let mut state = StyleState {
+            clock: 500,
+            ..StyleState::default()
+        };
+        sheet.populate_custom_properties(&document, &mut state);
+        let _memo = memoize_styles();
+        let reports = moment_reports();
+        let still = sheet.style_for(document_context(&document, find("p"), &state));
+        assert_eq!(still.padding.left, Length::px(4.0));
+        assert_eq!(moment_reports(), reports);
+        let moving = sheet.style_for(document_context(&document, find("b"), &state));
+        assert_eq!(moving.padding.left.resolve(0.0, 16.0), Some(10.0));
+        assert!(moment_reports() > reports);
     }
 
     #[test]

@@ -8,6 +8,15 @@ use std::rc::Rc;
 // styles live for one layout pass, which never needs this many distinct values at once
 const CAPACITY: usize = 4096;
 
+thread_local! {
+    static EVICTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// how many values gave way so far in all of the thread's tables, for a caller that keeps ids
+pub(crate) fn evictions() -> u64 {
+    EVICTIONS.with(std::cell::Cell::get)
+}
+
 pub(crate) struct Table<T: ?Sized> {
     // each slot keeps the id that filled it, so a reused slot rejects the older id
     slots: Vec<(u32, Rc<str>, Rc<T>)>,
@@ -41,6 +50,7 @@ impl<T: ?Sized> Table<T> {
             Some(slot) => {
                 let (_, evicted, _) = std::mem::replace(slot, entry);
                 self.ids.remove(&evicted);
+                EVICTIONS.with(|evictions| evictions.set(evictions.get() + 1));
             }
             None => self.slots.push(entry),
         }

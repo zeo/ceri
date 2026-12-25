@@ -37394,6 +37394,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_under_moving_custom_properties() {
+        check_kept_layouts_after_writes(
+            r#"<style>
+            @property --gap { syntax: "<length>"; inherits: true; initial-value: 3px }
+            @property --own { syntax: "<length>"; inherits: false; initial-value: 2px }
+            #root { width: 300px; font-size: 14px; --twice: calc(var(--gap) * 2) }
+            .row { display: flex; gap: var(--gap) } .grid { display: grid; gap: 5px }
+            .wide { --edge: var(--twice); width: 80% } .tall { padding: var(--edge, 4px) }
+            .spin { animation: gap 1s infinite } .side { transition: --gap 1s; margin: var(--own) }
+            .hot { font-size: 18px } p::before { content: attr(class) "-"; padding-left: var(--gap) }
+            b::before { --edge: var(--gap); content: "b"; margin-left: var(--edge) }
+            u::before { --edge: 6px; content: "u"; margin-left: var(--edge) }
+            @keyframes gap { from { --gap: 0px; --own: 1px } to { --gap: 20px; --own: 9px } }
+            </style>
+            <div id="root"><div class="spin"><div class="row"><span>a</span><p>b</p></div><p class="tall">one</p><b>two</b><u>three</u></div><div class="wide"><div class="spin"><p class="tall">four</p><div id="host"><template shadowrootmode="open"><style>i { padding: var(--gap) } em { color: red }</style><i>x</i><em>y</em><slot></slot></template><p>five</p></div></div><div class="grid"><svg viewBox="0 0 4 2" width="20"><path d="M0 0"/></svg><svg viewBox="0 0 2 4" width="20"></svg></div></div><p>tail</p></div>"#,
+            600,
+        );
+    }
+
     fn check_kept_layouts_after_writes(markup: &str, steps: usize) {
         let mut document = Document::parse_markup(markup).expect("document should parse");
         document.attach_declarative_shadows(document.root());

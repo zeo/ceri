@@ -22,6 +22,7 @@ Most frames change little: a playhead moves, a counter ticks, the pointer crosse
 | Kept | Stands until |
 | --- | --- |
 | The cascade of each element and generated box | An element is added, removed or moved, or any attribute but `style` changes its value (the document's selector version); setting an attribute or a class to what it already is reaches observers and nothing else. Focus, the active element, checked and disabled sets, control values, the viewport, the color scheme, reduced motion, container sizes, the top layer or a forced pseudo-class changes. The element's own `style` text changes, which drops that one cascade. |
+| The computed style of each cascade, under the parent values it inherits | The fonts or their web faces or the device scale change, an interned value gives way to a newer one, or about a thousand other styles were worked out since it was last asked for. A style that reads an attribute, an animation, a transition or a moving custom property is worked out every time. |
 | Boxes and intrinsic widths | Anything in the node's subtree is written, or an ancestor itself is. The sheet, the fonts or their web faces, the device scale, or any part of the style state but the clock changes. A box that sampled an animation or a transition lasts one layout. A box that met a float from outside it is laid out each time; one that did not, and the floats it placed, stand while the floats before it end above what it asked about. |
 | The custom properties of the last two passes | The document or the state they read changes. |
 | The canvas | Never thrown away while the size holds: damaged areas are repainted over it. While the window still holds the last frame, the next one is painted over the frame before it, which first catches up on the areas it missed, so no frame is copied. |
@@ -33,7 +34,7 @@ A change of the hovered element is narrower than the rest of the state. Only the
 Some things one part of a page tells another need more than the change stamps:
 
 - A sheet that uses `:empty` or an attribute selector on `style` reads what changes without moving the selector version. After such a write, the elements those selectors can style are dropped along with the written one.
-- A write inside a shadow tree is reported to its host, and to what holds it. A change that restyles an element in a shadow tree drops the whole of the outermost host, as slots mix the two trees. Cascades in shadow trees are not kept.
+- A write inside a shadow tree is reported to its host, and to what holds it. A change that restyles an element in a shadow tree drops the whole of the outermost host, as slots mix the two trees. Cascades of elements in and around shadow trees stand until the next write anywhere in the document.
 - A kept box remembers the query containers inside it and writes their sizes down again when it is taken. A container that comes out at another size drops the boxes in it.
 - CSS counters and quotes are counted before the boxes are laid out, and an element whose numbers changed loses its box.
 - A scroll-driven animation needs a second pass, which lays out again only the boxes such an animation moves. Where nothing scrolls, the animation has no effect and there is no second pass.
