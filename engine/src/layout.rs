@@ -14973,7 +14973,7 @@ fn has_least_height(style: &Style) -> bool {
 }
 
 // how far below its border-box top a box's first baseline sits; a box with no line of text
-// takes its bottom edge
+// in its flow takes its bottom edge
 fn baseline_offset(layout: &LayoutBox) -> f32 {
     first_baseline(layout).map_or(layout.rect.height, |baseline| baseline - layout.rect.y)
 }
@@ -14998,7 +14998,7 @@ fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     }
     let child_shift = shift_y + layout.child_shift.1;
     for child in &layout.children {
-        if child.position.is_out_of_flow() {
+        if child.position.is_out_of_flow() || child.floated {
             continue;
         }
         if let Some(y) = first_baseline_at(child, child_shift) {
@@ -15023,7 +15023,7 @@ fn last_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     }
     let child_shift = shift_y + layout.child_shift.1;
     for child in &layout.children {
-        if child.position.is_out_of_flow() {
+        if child.position.is_out_of_flow() || child.floated {
             continue;
         }
         if let Some(y) = last_baseline_at(child, child_shift) {
@@ -39702,6 +39702,7 @@ mod tests {
         assert!((baseline(press) - baseline(run("2")) - (16.0 / 3.0 + 1.0)).abs() < 0.01);
         assert!((baseline(press) - baseline(run("up")) - 10.0).abs() < 0.01);
     }
+
     #[test]
     fn a_space_an_element_starts_with_is_not_added_to_the_element_before_it() {
         let width = |rest: &str| {
@@ -39725,6 +39726,26 @@ mod tests {
         assert_eq!(width(" <span>for more</span>"), alone);
     }
 
+    #[test]
+    fn an_inline_block_of_floats_stands_on_its_bottom_edge() {
+        let height = |float: &str| {
+            let document = Document::parse_markup(&format!(
+                "<style>* {{ margin: 0 }} main {{ font-size: 16px; line-height: 20px }} div {{ display: inline-block }} p {{ {float} height: 50px }}</style><main><div><p>text</p></div></main>"
+            ))
+            .expect("document should parse");
+            let result = layout(
+                &document,
+                &Stylesheet::parse(&document.style_text()).expect("css should parse"),
+                Size {
+                    width: 400.0,
+                    height: 200.0,
+                },
+            );
+            find_box(&result.root, "main").expect("main").rect.height
+        };
+        assert_eq!(height(""), 50.0);
+        assert!(height("float: left;") > 50.0);
+    }
 
     #[test]
     fn a_shrunk_box_fits_text_split_across_nodes_on_one_line() {
