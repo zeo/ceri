@@ -741,6 +741,34 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    // sends for the module an import() names, unless the page has it
+    pub(super) fn read_import_ahead(&mut self, pending: &PendingDynamicImport) -> Option<u64> {
+        if !self.web_mode || pending.type_attribute.is_some() {
+            return None;
+        }
+        let base = pending.base_url.as_ref()?;
+        let mapped = self.import_map.resolve(&pending.specifier, base);
+        let target = mapped.as_deref().unwrap_or(&pending.specifier);
+        let url = base.resolve(target).ok().filter(AppUrl::is_web)?;
+        let loaded = self.resolved_module_urls.get(&url.to_string());
+        let key = loaded.unwrap_or(&url).to_string();
+        let policies = self.content_security_policy();
+        let check = policies.url(
+            Directive::ScriptElem,
+            &url.to_string(),
+            Initiator::default(),
+        );
+        if self.module_cache.contains_key(&key) || check.is_err() {
+            return None;
+        }
+        crate::navigation::read_element_ahead(
+            self.resource_provider.as_deref(),
+            self.cors_page().as_deref(),
+            &url,
+            &cors::ElementLoad::default().module().imported_by(base),
+        )
+    }
+
     pub(super) fn run_pending_dynamic_import(
         &mut self,
         pending: &PendingDynamicImport,
@@ -997,6 +1025,21 @@ impl ScriptRuntime {
                 module_source: None,
             },
         );
+        for (specifier, kind, _) in &requested {
+            if *kind != ast::ImportKind::Script {
+                continue;
+            }
+            let mapped = self.import_map.resolve(specifier, &url);
+            let target = mapped.as_deref().unwrap_or(specifier);
+            let known = url.resolve(target).is_ok_and(|asked| {
+                let loaded = self.resolved_module_urls.get(&asked.to_string());
+                let key = module_cache_key(loaded.unwrap_or(&asked), kind);
+                graph.records.contains_key(&key) || self.module_cache.contains_key(&key)
+            });
+            if !known {
+                loader.read_ahead(&url, target);
+            }
+        }
         for (specifier, kind, deferred) in requested {
             if &*specifier == "<module source>"
                 && let Some(src_obj) = self.test262_module_source.clone()

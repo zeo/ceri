@@ -477,7 +477,8 @@ pub(super) fn integrity_failure(url: &AppUrl) -> String {
     )
 }
 
-pub(super) type Preflights = Rc<RefCell<HashMap<String, Instant>>>;
+// shared with the threads that fetch for the page
+pub(super) type Preflights = Arc<Mutex<HashMap<String, Instant>>>;
 
 // one fetch from a page on the open web, followed over its redirects
 pub(super) struct WebFetch {
@@ -571,7 +572,8 @@ impl WebFetch {
         let now = Instant::now();
         if self
             .preflights
-            .borrow()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .is_some_and(|end| *end > now)
         {
@@ -656,7 +658,7 @@ impl WebFetch {
             .and_then(|age| age.parse::<u64>().ok())
             .unwrap_or(PREFLIGHT_SECONDS)
             .min(MAX_PREFLIGHT_SECONDS);
-        let mut preflights = self.preflights.borrow_mut();
+        let mut preflights = self.preflights.lock().unwrap_or_else(|e| e.into_inner());
         if preflights.len() >= MAX_PREFLIGHTS {
             preflights.retain(|_, end| *end > now);
         }

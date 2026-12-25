@@ -777,6 +777,18 @@ pub trait ResourceProvider {
         false
     }
 
+    // a handle on this provider for other threads, which lets the requests of a page on the open
+    // web run side by side; without one the page's thread answers them one after another
+    fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+        None
+    }
+
+    // sends for an answer that provide_response will be asked for, ahead of others when urgent,
+    // and names it while it is on its way; the engine does this for a page over shared
+    fn read_ahead(&self, _request: &ResourceRequest, _urgent: bool) -> Option<u64> {
+        None
+    }
+
     fn provide_request(
         &self,
         request: &ResourceRequest,
@@ -849,6 +861,10 @@ impl ResourceProvider for LocalFiles {
         self.inner
             .as_ref()
             .is_some_and(|inner| inner.spawn_external(request, report))
+    }
+
+    fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+        self.inner.as_ref().and_then(|inner| inner.shared())
     }
 
     fn provide_request(
@@ -5638,6 +5654,19 @@ impl Browser {
             let mut pictures = BTreeMap::new();
             if let Some(base) = self.current_url.as_ref() {
                 let _profile = crate::profile::scope("frame: images");
+                self.read_pictures_ahead(
+                    page,
+                    base,
+                    lists[4].iter().filter_map(|&node| {
+                        if page.runtime.image_deferred(node) {
+                            return None;
+                        }
+                        let source = (page.runtime.chosen_image_source(node))
+                            .or_else(|| crate::script::image_reference(&document, node));
+                        let policy = crate::script::asked_policy(&document, node);
+                        Some((source?.0.to_string(), policy))
+                    }),
+                );
                 for &node in &lists[4] {
                     if page.runtime.image_deferred(node) {
                         continue;
@@ -6232,6 +6261,11 @@ impl Browser {
             }
             return;
         }
+        let backgrounds = sources.iter().filter_map(|(_, background)| {
+            let url = crate::image::image_source_url((*background)?)?;
+            Some((url.to_string(), ""))
+        });
+        self.read_pictures_ahead(page, base, backgrounds);
         let mut images = Vec::with_capacity(sources.len());
         for (element, background) in sources {
             let node = element.node;
@@ -6263,6 +6297,38 @@ impl Browser {
         }
         if layout.images != images {
             Rc::make_mut(layout).images = images;
+        }
+    }
+
+    // sends for the pictures image_for is about to load one after another, so that it waits for
+    // the slowest of them and not for each in turn
+    fn read_pictures_ahead(
+        &self,
+        page: &Page,
+        base: &AppUrl,
+        pictures: impl Iterator<Item = (String, &'static str)>,
+    ) {
+        let Some(provider) = page.runtime.resource_provider().filter(|_| self.web_mode) else {
+            return;
+        };
+        let base = page.runtime.document_base().unwrap_or_else(|| base.clone());
+        let policies = page.document.borrow().content_security_policy().clone();
+        for (reference, referrer_policy) in pictures {
+            let Some(key) = crate::script::image_key(&base, &reference) else {
+                continue;
+            };
+            if page.runtime.image_cache().borrow().contains_key(&key) {
+                continue;
+            }
+            if let Ok(url) = base.resolve(reference.trim())
+                && url.is_web()
+                && policies
+                    .url(Directive::Img, &key, Initiator::default())
+                    .is_ok()
+            {
+                let request = ResourceRequest::get(url).referred_by((None, referrer_policy));
+                provider.read_ahead(&request, false);
+            }
         }
     }
 
@@ -6733,6 +6799,27 @@ impl Browser {
             page: self.web_origin(page),
             failed: false,
         };
+        for (node, nonce, source) in sources {
+            if let ScriptSource::External(reference) | ScriptSource::ExternalModule(reference) =
+                source
+                && let Ok(url) = base.resolve(reference)
+                && url.is_web()
+            {
+                let element = Initiator {
+                    nonce: nonce.as_deref(),
+                    parser_inserted: true,
+                };
+                let check = policies.url(Directive::ScriptElem, &url.to_string(), element);
+                let mut asks = ElementLoad::of(&runtime.document().borrow(), *node);
+                if matches!(source, ScriptSource::ExternalModule(_)) {
+                    asks = asks.module();
+                }
+                if check.is_ok() {
+                    let page = module_loader.page.as_deref();
+                    read_element_ahead(module_loader.provider, page, &url, &asks);
+                }
+            }
+        }
         // modules run after classic scripts, so each kind keeps its own place in the source
         let mut cursors = [0, 0];
         for (index, (node, nonce, source)) in sources.iter().enumerate() {
@@ -7046,6 +7133,24 @@ fn fetch_for_element(
     }
 }
 
+// sends for what load_for_element will ask for, and names the answer while it is on its way
+pub(crate) fn read_element_ahead(
+    provider: Option<&dyn ResourceProvider>,
+    page: Option<&str>,
+    url: &AppUrl,
+    asks: &ElementLoad,
+) -> Option<u64> {
+    let provider = provider?;
+    let request = ResourceRequest::get(url.clone()).referred_by(asks.referral().clone());
+    let request = match page.zip(asks.request()) {
+        Some((page, (mode, credentials))) => {
+            crate::script::page_request(request, page, mode, credentials)?
+        }
+        None => request,
+    };
+    provider.read_ahead(&request, true)
+}
+
 pub(crate) struct ModuleLoader<'a> {
     pub(crate) resources: &'a ResourceBundle,
     pub(crate) provider: Option<&'a dyn ResourceProvider>,
@@ -7103,6 +7208,21 @@ impl ModuleLoader<'_> {
 }
 
 impl ModuleSourceLoader for ModuleLoader<'_> {
+    fn read_ahead(&self, referrer: &AppUrl, reference: &str) {
+        if let Ok(url) = referrer.resolve(reference)
+            && url.is_web()
+            && let check = self.policies.url(
+                Directive::ScriptElem,
+                &url.to_string(),
+                Initiator::default(),
+            )
+            && check.is_ok()
+        {
+            let asks = ElementLoad::default().module().imported_by(referrer);
+            read_element_ahead(self.provider, self.page.as_deref(), &url, &asks);
+        }
+    }
+
     fn load_module(
         &mut self,
         referrer: &AppUrl,

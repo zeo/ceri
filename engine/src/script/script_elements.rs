@@ -166,8 +166,55 @@ impl ScriptRuntime {
                     self.add_import_map(&text, &base);
                 }
             }
-            _ => self.schedule_native_task(Native::ScriptElement(node)),
+            _ => {
+                let id = self.read_script_ahead(node, &source);
+                let document = self.document.borrow();
+                let ordered = !self.html_dom.runs_when_loaded(node)
+                    && document.attribute(node, "async").is_none();
+                drop(document);
+                let task = Value::builtin(Builtin::native(Native::ScriptElement(node)));
+                self.schedule_after(id, Some(node), ordered, task);
+            }
         }
+    }
+
+    // sends for a script's file as soon as the element names it; a refusal is left for the load
+    // itself to find and report
+    fn read_script_ahead(&self, node: NodeId, source: &ScriptSource) -> Option<u64> {
+        let asks = cors::ElementLoad::of(&self.document.borrow(), node);
+        let (reference, asks) = match source {
+            ScriptSource::External(reference) => (reference, asks),
+            ScriptSource::ExternalModule(reference) => (reference, asks.module()),
+            _ => return None,
+        };
+        let url = self.node_base(node)?.resolve(reference.trim()).ok()?;
+        self.read_link_or_script_ahead(node, crate::csp::Directive::ScriptElem, &url, &asks)
+    }
+
+    fn read_link_or_script_ahead(
+        &self,
+        node: NodeId,
+        directive: crate::csp::Directive,
+        url: &AppUrl,
+        asks: &cors::ElementLoad,
+    ) -> Option<u64> {
+        if !self.web_mode || !url.is_web() {
+            return None;
+        }
+        let nonce = self.element_nonce(node);
+        let initiator = crate::csp::Initiator {
+            nonce: nonce.as_deref(),
+            parser_inserted: false,
+        };
+        self.script_policies(node)
+            .url(directive, &url.to_string(), initiator)
+            .ok()?;
+        crate::navigation::read_element_ahead(
+            self.resource_provider.as_deref(),
+            self.cors_page().as_deref(),
+            url,
+            asks,
+        )
     }
 
     // the nonce a script last set, while the attribute is still the one it saw, else the
@@ -372,7 +419,7 @@ impl ScriptRuntime {
     }
 
     pub(super) fn prepare_link(&mut self, node: NodeId) {
-        let key = {
+        let (key, ahead) = {
             let document = self.document.borrow();
             if !document.is_connected(node) {
                 return;
@@ -396,7 +443,10 @@ impl ScriptRuntime {
             } else {
                 href.to_string()
             };
-            format!("{directive:?} {rel} {url}")
+            let ahead = AppUrl::parse_web(&url)
+                .ok()
+                .map(|url| (directive, url, cors::ElementLoad::of(&document, node)));
+            (format!("{directive:?} {rel} {url}"), ahead)
         };
         if self
             .link_loads
@@ -408,7 +458,11 @@ impl ScriptRuntime {
         self.next_link_generation = self.next_link_generation.wrapping_add(1);
         let generation = self.next_link_generation;
         self.link_loads.insert(node, (generation, key));
-        self.schedule_native_task(Native::LinkElement(node, generation));
+        let id = ahead.and_then(|(directive, url, asks)| {
+            self.read_link_or_script_ahead(node, directive, &url, &asks)
+        });
+        let task = Value::builtin(Builtin::native(Native::LinkElement(node, generation)));
+        self.schedule_after(id, Some(node), false, task);
     }
 
     pub(super) fn run_link_element(

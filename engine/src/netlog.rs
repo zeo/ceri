@@ -102,6 +102,20 @@ pub(crate) fn set_recording(document: Option<(u64, String)>) {
     });
 }
 
+// what set_recording was given, for a thread that makes requests for this one
+pub(crate) fn recording() -> Option<(u64, String)> {
+    LOG.with_borrow(|log| log.recording.then(|| (log.loader, log.document.clone())))
+}
+
+// keeps what such a thread recorded
+pub(crate) fn adopt(exchanges: Vec<Exchange>) {
+    LOG.with_borrow_mut(|log| {
+        if log.recording {
+            log.pending.extend(exchanges);
+        }
+    });
+}
+
 pub(crate) fn send() -> Option<Sent> {
     LOG.with_borrow(|log| log.recording).then(|| Sent {
         at: now(),

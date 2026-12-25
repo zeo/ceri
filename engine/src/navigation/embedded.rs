@@ -95,7 +95,59 @@ impl Framed {
     }
 }
 
+// the same for other threads, with the pages as they stood when the request was made
+struct SharedFramed {
+    inner: Arc<dyn ResourceProvider + Send + Sync>,
+    around: Vec<String>,
+}
+
+impl SharedFramed {
+    fn framed(&self, request: &ResourceRequest) -> ResourceRequest {
+        match request.framing() {
+            [] => request.clone().framed_by(self.around.clone()),
+            _ => request.clone(),
+        }
+    }
+}
+
+impl ResourceProvider for SharedFramed {
+    fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+        self.provide_request(&ResourceRequest::get(url.clone()))
+    }
+
+    fn provide_external(
+        &self,
+        request: &ExternalRequest,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        match request.framing() {
+            [] => (self.inner).provide_external(&request.clone().framed_by(self.around.clone())),
+            _ => self.inner.provide_external(request),
+        }
+    }
+
+    fn provide_request(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<Resource>, NavigationError> {
+        self.inner.provide_request(&self.framed(request))
+    }
+
+    fn provide_response(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.inner.provide_response(&self.framed(request))
+    }
+}
+
 impl ResourceProvider for Framed {
+    fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+        Some(Arc::new(SharedFramed {
+            inner: self.inner.shared()?,
+            around: self.link.origins(),
+        }))
+    }
+
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
         self.provide_request(&ResourceRequest::get(url.clone()))
     }
@@ -804,6 +856,139 @@ mod tests {
 
     fn read(host: &mut EngineHost, source: &str) -> String {
         host.evaluate(source).expect("script")
+    }
+
+    type Named = std::sync::Mutex<Vec<(String, String)>>;
+
+    // a site that lets its requests run side by side, and notes the framing of each
+    #[derive(Clone)]
+    struct SideBySide {
+        named: Arc<Named>,
+        threads: Arc<std::sync::Mutex<BTreeMap<String, std::thread::ThreadId>>>,
+    }
+
+    impl ResourceProvider for SideBySide {
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+            Some(Arc::new(self.clone()))
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            let url = request.url().to_string();
+            (self.named.lock().unwrap()).push((url.clone(), request.framing().join(" ")));
+            if url.contains("/data") {
+                (self.threads.lock().unwrap()).insert(url.clone(), std::thread::current().id());
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            let mut headers = BTreeMap::new();
+            let (status, kind, body) = match url.as_str() {
+                "https://page.test/" => (
+                    200,
+                    "text/html",
+                    r#"<script>const heard = []; onmessage = e => heard.push(e.data);
+                    onload = () => heard.push("page load");</script>
+                    <iframe src="https://middle.test/"></iframe>"#,
+                ),
+                "https://middle.test/" => (
+                    200,
+                    "text/html",
+                    r#"<iframe src="https://inner.test/"></iframe>
+                    <script>fetch("/data/middle").then(() => top.postMessage("middle", "*"));</script>"#,
+                ),
+                "https://inner.test/" => (
+                    200,
+                    "text/html",
+                    r#"<script src="/data/parsed.js"></script><img src="/data/picture">
+                    <script>
+                    const x = new XMLHttpRequest();
+                    x.open("GET", "/data/xhr");
+                    x.onload = () => top.postMessage("xhr", "*");
+                    x.send();
+                    fetch("/data/moved").then(r => r.text()).then(t => top.postMessage(t, "*"));
+                    const added = document.createElement("script");
+                    added.src = "/data/added.js";
+                    document.head.append(added);
+                    </script>"#,
+                ),
+                "https://inner.test/data/moved" => {
+                    headers.insert("location".to_string(), "/data/there".to_string());
+                    (302, "text/plain", "")
+                }
+                "https://inner.test/data/added.js" => {
+                    (200, "text/javascript", "top.postMessage('added', '*')")
+                }
+                "https://inner.test/data/parsed.js" => {
+                    (200, "text/javascript", "top.postMessage('parsed', '*')")
+                }
+                "https://inner.test/data/picture" => (
+                    200,
+                    "image/svg+xml",
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#,
+                ),
+                _ => (200, "text/plain", "there"),
+            };
+            ResourceResponse::new(status, kind, headers, body.as_bytes()).map(Some)
+        }
+    }
+
+    #[test]
+    fn requests_sent_side_by_side_from_a_frame_name_the_pages_around_it() {
+        let site = SideBySide {
+            named: Arc::default(),
+            threads: Arc::default(),
+        };
+        let provider = Rc::new(site.clone());
+        let browser = Browser::with_resource_provider(ResourceBundle::default(), provider)
+            .with_web_mode(true);
+        let mut host = EngineHost::new(browser, VIEW);
+        host.navigate("https://page.test/").expect("page");
+        let started = std::time::Instant::now();
+        while read(&mut host, "heard.length") != "6" {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "{}",
+                read(&mut host, "heard.join()")
+            );
+            host.input(InputEvent::AdvanceTime(10)).expect("time");
+            host.render().expect("render");
+        }
+        let heard = read(&mut host, "heard.sort().join()");
+        assert_eq!(heard, "added,middle,page load,parsed,there,xhr");
+        let named = site.named.lock().unwrap();
+        for (url, framing) in named.iter() {
+            let within = match url.split('/').nth(2) {
+                Some("page.test") => "",
+                Some("middle.test") if url.contains("/data") => {
+                    "https://middle.test https://page.test"
+                }
+                Some("middle.test") => "https://page.test",
+                _ if url.contains("/data") => {
+                    "https://inner.test https://middle.test https://page.test"
+                }
+                _ => "https://middle.test https://page.test",
+            };
+            assert_eq!(framing, within, "{url}");
+        }
+        for path in ["moved", "there", "xhr", "added.js", "parsed.js", "picture"] {
+            let url = format!("https://inner.test/data/{path}");
+            let times = named.iter().filter(|(asked, _)| *asked == url).count();
+            assert_eq!(times, 1, "{url}");
+        }
+        let own = std::thread::current().id();
+        let threads = site.threads.lock().unwrap();
+        for path in [
+            "inner.test/data/moved",
+            "inner.test/data/there",
+            "inner.test/data/xhr",
+        ] {
+            assert_ne!(threads[&format!("https://{path}")], own, "{path}");
+        }
     }
 
     // reports what it is told by the frame in its title

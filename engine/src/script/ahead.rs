@@ -1,0 +1,603 @@
+// requests a page makes on threads of their own: the answers sent for before the page's thread
+// asks for them, and the lines that hold a page to so many requests to one origin at a time
+
+use super::*;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+// what browsers keep open to one origin over http/1.1
+const PER_ORIGIN: usize = 6;
+
+const QUEUED: u8 = 0;
+const SENT: u8 = 1;
+const CALLED_OFF: u8 = 2;
+
+type Job = Box<dyn FnOnce() + Send>;
+type Answer = Result<Option<ResourceResponse>, NavigationError>;
+
+#[derive(Default)]
+struct Line {
+    running: usize,
+    urgent: VecDeque<Job>,
+    rest: VecDeque<Job>,
+}
+
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<HashMap<String, Line>>>);
+
+impl Lines {
+    // false when the system gives no thread, and the job is gone
+    fn run(&self, origin: String, urgent: bool, job: Job) -> bool {
+        {
+            let mut lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let line = lines.entry(origin.clone()).or_default();
+            if line.running >= PER_ORIGIN {
+                match urgent {
+                    true => line.urgent.push_back(job),
+                    false => line.rest.push_back(job),
+                }
+                return true;
+            }
+            line.running += 1;
+        }
+        let lines = self.clone();
+        let own = origin.clone();
+        let spawned = std::thread::Builder::new()
+            .name("page request".to_string())
+            .spawn(move || {
+                let mut next = Some(job);
+                while let Some(job) = next {
+                    // whoever waits for a job that panicked sees its answer never come
+                    let _ = catch_unwind(AssertUnwindSafe(job));
+                    next = lines.next(&own);
+                }
+            });
+        if spawned.is_err() {
+            self.next(&origin);
+        }
+        spawned.is_ok()
+    }
+
+    // the job a thread that is done with one goes on to, or none, which ends it
+    fn next(&self, origin: &str) -> Option<Job> {
+        let mut lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let line = lines.get_mut(origin)?;
+        let next = line.urgent.pop_front().or_else(|| line.rest.pop_front());
+        if next.is_none() {
+            line.running -= 1;
+            if line.running == 0 {
+                lines.remove(origin);
+            }
+        }
+        next
+    }
+}
+
+// what a thread will answer with. dropping it calls off a request that has not been sent
+pub(super) struct Incoming<T> {
+    answer: Receiver<T>,
+    stage: Arc<AtomicU8>,
+    // sent even when nobody waits for it any more
+    pub(super) kept: bool,
+}
+
+impl<T> Incoming<T> {
+    // none while it is on its way, and an error when it will never come
+    pub(super) fn poll(&self) -> Option<Result<T, ()>> {
+        match self.answer.try_recv() {
+            Ok(answer) => Some(Ok(answer)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(())),
+        }
+    }
+
+    // whether this kept the request from being sent
+    fn call_off(&self) -> bool {
+        self.stage
+            .compare_exchange(QUEUED, CALLED_OFF, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+impl<T> Drop for Incoming<T> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.call_off();
+        }
+    }
+}
+
+struct Early {
+    id: u64,
+    request: ResourceRequest,
+    incoming: Incoming<Answer>,
+    arrived: Option<Result<Answer, ()>>,
+}
+
+#[derive(Default)]
+pub(super) struct Ahead {
+    lines: Lines,
+    early: RefCell<Vec<Early>>,
+    next_id: Cell<u64>,
+    waker: RefCell<Option<crate::bridge::Waker>>,
+}
+
+// the referrer is already among the headers
+fn same_request(a: &ResourceRequest, b: &ResourceRequest) -> bool {
+    a.url() == b.url()
+        && a.method() == b.method()
+        && a.headers() == b.headers()
+        && a.body() == b.body()
+        && a.cache_mode() == b.cache_mode()
+        && a.sends_credentials() == b.sends_credentials()
+        && a.is_top_level() == b.is_top_level()
+        && a.framing() == b.framing()
+}
+
+impl Ahead {
+    pub(super) fn set_waker(&self, waker: Option<crate::bridge::Waker>) {
+        *self.waker.borrow_mut() = waker;
+    }
+
+    // does work on another thread once its origin has room for it, then wakes the page
+    pub(super) fn run<T: Send + 'static>(
+        &self,
+        origin: &str,
+        urgent: bool,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<Incoming<T>> {
+        let (sender, answer) = channel();
+        let stage = Arc::new(AtomicU8::new(QUEUED));
+        let waker = self.waker.borrow().clone();
+        let own = stage.clone();
+        let job = Box::new(move || {
+            if own
+                .compare_exchange(QUEUED, SENT, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let answer = catch_unwind(AssertUnwindSafe(work));
+            if let Ok(answer) = answer {
+                let _ = sender.send(answer);
+            }
+            drop(sender);
+            if let Some(wake) = waker {
+                wake();
+            }
+        });
+        self.lines
+            .run(origin.to_string(), urgent, job)
+            .then_some(Incoming {
+                answer,
+                stage,
+                kept: false,
+            })
+    }
+
+    // sends for an answer the page will ask for, one time for all who will ask alike
+    pub(super) fn send(
+        &self,
+        provider: Arc<dyn ResourceProvider + Send + Sync>,
+        request: ResourceRequest,
+        urgent: bool,
+    ) -> Option<u64> {
+        let sent = |early: &&Early| same_request(&early.request, &request);
+        if let Some(early) = self.early.borrow().iter().find(sent) {
+            return Some(early.id);
+        }
+        let asked = request.clone();
+        let incoming = self.run(request.url().origin(), urgent, move || {
+            provider.provide_response(&asked)
+        })?;
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        self.early.borrow_mut().push(Early {
+            id,
+            request,
+            incoming,
+            arrived: None,
+        });
+        Some(id)
+    }
+
+    pub(super) fn is_coming(&self, id: u64) -> bool {
+        self.early
+            .borrow_mut()
+            .iter_mut()
+            .find(|early| early.id == id)
+            .is_some_and(|early| {
+                if early.arrived.is_none() {
+                    early.arrived = early.incoming.poll();
+                }
+                early.arrived.is_none()
+            })
+    }
+
+    // the answer sent for earlier, waited for when it is still on its way; none when there is
+    // none, or it has yet to be sent and is quicker asked for in place
+    pub(super) fn take(&self, request: &ResourceRequest) -> Option<Answer> {
+        let mut early = {
+            let mut waiting = self.early.borrow_mut();
+            let index = waiting
+                .iter()
+                .position(|early| same_request(&early.request, request))?;
+            waiting.remove(index)
+        };
+        if let Some(arrived) = early.arrived.take() {
+            return arrived.ok();
+        }
+        if early.incoming.call_off() {
+            return None;
+        }
+        early.incoming.answer.recv().ok()
+    }
+}
+
+// what waits for an answer sent for early before its task is queued
+pub(super) struct Awaiting {
+    id: u64,
+    // the script or link element it is for, which the page's load event waits for
+    node: Option<NodeId>,
+    // runs in the order it was added among others like it
+    ordered: bool,
+    callback: Value,
+}
+
+impl Awaiting {
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        tracer.trace_value(&self.callback);
+    }
+
+    pub(super) fn node(&self) -> Option<NodeId> {
+        self.node
+    }
+}
+
+impl ScriptRuntime {
+    // queues a task for when the answer it asks for has come, at once when none is on its way
+    pub(super) fn schedule_after(
+        &mut self,
+        id: Option<u64>,
+        node: Option<NodeId>,
+        ordered: bool,
+        callback: Value,
+    ) {
+        match id {
+            Some(id) => self.awaiting.push(Awaiting {
+                id,
+                node,
+                ordered,
+                callback,
+            }),
+            None => self.schedule_callback(callback, Vec::new()),
+        }
+    }
+
+    // whether the load event has to wait for an element's answer
+    pub(super) fn element_pending(&self) -> bool {
+        self.awaiting.iter().any(|awaiting| awaiting.node.is_some())
+    }
+
+    pub(super) fn pump_awaiting(&mut self) -> usize {
+        if self.awaiting.is_empty() {
+            return 0;
+        }
+        let mut held_up = false;
+        let mut ready = Vec::new();
+        let ahead = self.ahead.clone();
+        self.awaiting.retain(|awaiting| {
+            let waits = (awaiting.ordered && held_up) || ahead.is_coming(awaiting.id);
+            held_up |= awaiting.ordered && waits;
+            if !waits {
+                ready.push(awaiting.callback.clone());
+            }
+            waits
+        });
+        let count = ready.len();
+        for callback in ready {
+            self.schedule_callback(callback, Vec::new());
+        }
+        if count > 0 {
+            self.release_page_load();
+        }
+        count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::navigation::{
+        AppUrl, Browser, NavigationError, Resource, ResourceBundle, ResourceProvider,
+        ResourceRequest, ResourceResponse,
+    };
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct Seen {
+        out: usize,
+        most: usize,
+        asked: Vec<String>,
+    }
+
+    // a site whose every answer but the page's takes as long as its address says
+    #[derive(Clone)]
+    struct Site {
+        page: String,
+        seen: Arc<Mutex<Seen>>,
+        shares: bool,
+    }
+
+    impl Site {
+        fn new(page: &str) -> Self {
+            Self {
+                page: page.to_string(),
+                seen: Arc::default(),
+                shares: true,
+            }
+        }
+
+        fn asked(&self, part: &str) -> usize {
+            let seen = self.seen.lock().unwrap();
+            seen.asked.iter().filter(|url| url.contains(part)).count()
+        }
+
+        fn open(&self) -> Browser {
+            let resources = ResourceBundle::default();
+            let mut browser = Browser::with_resource_provider(resources, Rc::new(self.clone()))
+                .with_web_mode(true);
+            browser
+                .navigate("https://site.test/")
+                .expect("the page should load");
+            browser
+        }
+    }
+
+    impl ResourceProvider for Site {
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+            self.shares.then(|| Arc::new(self.clone()) as _)
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            let url = request.url().to_string();
+            let path = request.url().path().to_string();
+            {
+                let mut seen = self.seen.lock().unwrap();
+                seen.out += 1;
+                seen.most = seen.most.max(seen.out);
+                seen.asked.push(format!("{} {url}", request.method()));
+            }
+            let wait = url.split("ms=").nth(1).and_then(|ms| ms.parse().ok());
+            std::thread::sleep(Duration::from_millis(wait.unwrap_or(0)));
+            self.seen.lock().unwrap().out -= 1;
+            let mut headers = BTreeMap::new();
+            let open = url.starts_with("https://open.test/");
+            if open {
+                headers.insert("access-control-allow-origin".to_string(), "*".to_string());
+                headers.insert(
+                    "access-control-allow-headers".to_string(),
+                    "x-a".to_string(),
+                );
+            }
+            let (status, mime_type, body) = match path.as_str() {
+                "/" => (200, "text/html", self.page.clone()),
+                "/moved" => {
+                    headers.insert("location".to_string(), "/data".to_string());
+                    (302, "text/plain", String::new())
+                }
+                path if path.ends_with(".js") => {
+                    let name = path.trim_matches('/').trim_end_matches(".js");
+                    (200, "text/javascript", script(name))
+                }
+                "/failed" => return Err(NavigationError::ResourceProvider("down".to_string())),
+                _ => (200, "text/plain", format!("{} data", request.method())),
+            };
+            ResourceResponse::new(status, mime_type, headers, body.into_bytes()).map(Some)
+        }
+    }
+
+    fn script(name: &str) -> String {
+        match name {
+            "tree" => "import '/leaf1.js?ms=150'; import '/leaf2.js?ms=150'; \
+                       import '/leaf3.js?ms=150'; log.push('tree'); export const n = 5;"
+                .to_string(),
+            name => format!("log.push('{name}');"),
+        }
+    }
+
+    // turns the page over until the expression is true, and gives what its log then holds
+    fn settle(browser: &mut Browser, done: &str) -> String {
+        let started = Instant::now();
+        while browser.evaluate_script(done).expect("a condition") != "true" {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{done} never came true: {:?} {:?}",
+                browser.evaluate_script("log.join('|')"),
+                browser.console_logs()
+            );
+            browser.pump().expect("the pump should run");
+            browser.advance_time(1).expect("tasks should run");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        browser.evaluate_script("log.join('|')").expect("a log")
+    }
+
+    #[test]
+    fn fetches_run_side_by_side_while_the_page_goes_on() {
+        let site = Site::new(
+            "<script>const log = []; for (const n of [1, 2, 3])
+                fetch('/data' + n + '?ms=300').then(r => r.text()).then(t => log.push(t));
+            log.push('on');</script>",
+        );
+        let started = Instant::now();
+        let mut browser = site.open();
+        assert_eq!(browser.evaluate_script("log.join()").unwrap(), "on");
+        assert!(started.elapsed() < Duration::from_millis(290));
+        let log = settle(&mut browser, "log.length === 4");
+        assert_eq!(log, "on|GET data|GET data|GET data");
+        assert_eq!(site.seen.lock().unwrap().most, 3);
+    }
+
+    #[test]
+    fn one_origin_gets_six_requests_at_a_time_and_all_are_answered() {
+        let site = Site::new(
+            "<script>const log = []; for (let n = 0; n < 20; n++)
+                fetch('/data' + n + '?ms=30').then(() => log.push(n));</script>",
+        );
+        let mut browser = site.open();
+        settle(&mut browser, "log.length === 20");
+        assert_eq!(site.seen.lock().unwrap().most, 6);
+    }
+
+    #[test]
+    fn a_fetch_apart_keeps_the_cors_checks_redirects_and_failures() {
+        let site = Site::new(
+            "<script>const log = [];
+            const say = (name, promise) => promise.then(
+                async r => log.push([name, r.type, r.redirected, r.url, await r.text()].join()),
+                e => log.push(name + ' ' + e.name + ' ' + e.message));
+            (async () => {
+                await say('closed', fetch('https://closed.test/data'));
+                await say('open', fetch('https://open.test/data'));
+                await say('asked', fetch('https://open.test/data', { headers: { 'x-a': '1' } }));
+                await say('refused', fetch('https://open.test/data', { headers: { 'x-b': '1' } }));
+                await say('opaque', fetch('https://closed.test/data', { mode: 'no-cors' }));
+                await say('moved', fetch('/moved'));
+                await say('failed', fetch('/failed'));
+                await say('posted', fetch('/data', { method: 'POST', body: 'x' }));
+                log.push('end');
+            })();</script>",
+        );
+        let mut browser = site.open();
+        let log = settle(&mut browser, "log.at(-1) === 'end'");
+        assert_eq!(
+            log.split('|').collect::<Vec<_>>(),
+            [
+                "closed TypeError Failed to fetch",
+                "open,cors,false,https://open.test/data,GET data",
+                "asked,cors,false,https://open.test/data,GET data",
+                "refused TypeError Failed to fetch",
+                "opaque,opaque,false,,",
+                "moved,basic,true,https://site.test/data,GET data",
+                "failed TypeError Failed to fetch",
+                "posted,basic,false,https://site.test/data,POST data",
+                "end",
+            ]
+        );
+        assert_eq!(site.asked("OPTIONS"), 2);
+    }
+
+    #[test]
+    fn an_aborted_fetch_rejects_at_once() {
+        let site = Site::new(
+            "<script>const log = []; const stop = new AbortController();
+            fetch('/data?ms=400', { signal: stop.signal }).catch(e => log.push(e.name));
+            stop.abort();</script>",
+        );
+        let mut browser = site.open();
+        let started = Instant::now();
+        assert_eq!(settle(&mut browser, "log.length === 1"), "AbortError");
+        assert!(started.elapsed() < Duration::from_millis(390));
+    }
+
+    #[test]
+    fn xhr_reports_when_its_answer_comes_and_stays_in_place_when_synchronous() {
+        let site = Site::new(
+            "<script>const log = [];
+            const ask = (path, wait) => {
+                const xhr = new XMLHttpRequest();
+                xhr.open('GET', path, wait);
+                for (const type of ['load', 'error', 'abort'])
+                    xhr.addEventListener(type, () => log.push(type + ' ' + xhr.responseText));
+                xhr.send();
+                return xhr;
+            };
+            ask('/data?ms=100', true); ask('/failed', true);
+            const gone = ask('/gone?ms=100', true); gone.abort();
+            const again = ask('/old?ms=1', true);
+            again.open('GET', '/new?ms=50'); again.send();
+            log.push('sync ' + ask('/data', false).status);
+            </script>",
+        );
+        let mut browser = site.open();
+        let log = settle(&mut browser, "log.length === 6");
+        let mut log: Vec<&str> = log.split('|').collect();
+        assert_eq!(log[..3], ["abort ", "load GET data", "sync 200"]);
+        log[3..].sort_unstable();
+        assert_eq!(log[3..], ["error ", "load GET data", "load GET data"]);
+    }
+
+    #[test]
+    fn added_scripts_load_together_run_in_their_order_and_hold_the_load_event() {
+        let site = Site::new(
+            "<body><script>const log = [];
+            addEventListener('load', () => log.push('loaded'));
+            const add = (src, ordered) => {
+                const script = document.createElement('script');
+                if (ordered) script.async = false;
+                script.src = src;
+                document.body.append(script);
+            };
+            add('/slow.js?ms=300', true); add('/quick.js?ms=20', true);
+            add('/free.js?ms=100', false); add('/last.js?ms=200', false);
+            </script></body>",
+        );
+        let started = Instant::now();
+        let mut browser = site.open();
+        let log = settle(&mut browser, "log.includes('loaded')");
+        assert!(started.elapsed() < Duration::from_millis(600));
+        assert_eq!(log, "free|last|slow|quick|loaded");
+        assert_eq!(site.asked(".js"), 4, "each file is asked for once");
+    }
+
+    #[test]
+    fn a_modules_imports_load_together() {
+        let site = Site::new(
+            "<script>const log = [];
+            import('/tree.js').then(m => log.push('n ' + m.n)); log.push('on');</script>",
+        );
+        let mut browser = site.open();
+        let log = settle(&mut browser, "log.length === 6");
+        assert_eq!(log, "on|leaf1|leaf2|leaf3|tree|n 5");
+        assert_eq!(site.seen.lock().unwrap().most, 3);
+        assert_eq!(site.asked(".js"), 4, "each file is asked for once");
+    }
+
+    #[test]
+    fn a_pages_pictures_load_together() {
+        let site = Site::new(
+            "<body><script>const log = [];</script>
+            <img src='/a?ms=150' onerror='log.push(1)'><img src='/b?ms=150' onerror='log.push(2)'>
+            <img src='/c?ms=150' onerror='log.push(3)'></body>",
+        );
+        let mut browser = site.open();
+        settle(&mut browser, "log.length === 3");
+        assert_eq!(site.seen.lock().unwrap().most, 3);
+    }
+
+    #[test]
+    fn a_provider_that_shares_nothing_answers_in_place() {
+        let site = Site {
+            shares: false,
+            ..Site::new(
+                "<script>const log = []; for (const n of [1, 2])
+                    fetch('/data' + n + '?ms=20').then(() => log.push(n));</script>",
+            )
+        };
+        let mut browser = site.open();
+        assert_eq!(settle(&mut browser, "log.length === 2"), "1|2");
+        assert_eq!(site.seen.lock().unwrap().most, 1);
+    }
+}

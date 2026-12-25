@@ -574,8 +574,13 @@ impl ScriptRuntime {
             .any(|(owner, target)| self.foreign_target(owner) == Some(target))
     }
 
-    fn release_page_load(&mut self) {
-        if self.load_held && !self.foreign_pending() {
+    // whether the page's own load event has to wait for a frame or an element
+    pub(super) fn page_load_waits(&self) -> bool {
+        self.foreign_pending() || self.element_pending()
+    }
+
+    pub(super) fn release_page_load(&mut self) {
+        if self.load_held && !self.page_load_waits() {
             self.load_held = false;
             self.schedule_native_task(Native::PageLoad);
         }

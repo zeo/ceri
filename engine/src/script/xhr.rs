@@ -273,9 +273,13 @@ impl ScriptRuntime {
         self.xhr_event(id, "readystatechange", None)
     }
 
-    // runs the request now; the answer waits in the state until it is reported
-    fn perform_xhr(&mut self, id: u32, body: Value) -> Result<XhrResponse, ()> {
+    // sends the request; the answer waits in the state until it is reported, and is none while
+    // the request is still out
+    fn perform_xhr(&mut self, id: u32, body: Value) -> Option<Result<XhrResponse, ()>> {
         let xhr = &self.xhr[&id];
+        let asker = xhr
+            .asynchronous
+            .then_some(super::netfetch::Asker::Xhr(id, xhr.generation));
         let headers = plain_object(
             xhr.headers
                 .iter()
@@ -305,17 +309,25 @@ impl ScriptRuntime {
             init.push(("body".to_string(), body));
         }
         let url = Value::String(xhr.url.clone().into());
-        let promise = self.fetch(
+        let promise = self.fetch_for(
             &[url, plain_object(init)],
             crate::csp::Directive::Connect,
             "XHR",
             false,
+            asker,
         );
-        let outcome = match &promise.borrow().outcome {
-            PromiseOutcome::Fulfilled(Value::Response(response)) => Ok(response.clone()),
-            _ => Err(()),
+        let answer = match &promise.borrow().outcome {
+            PromiseOutcome::Fulfilled(response) => Some(response.clone()),
+            PromiseOutcome::Rejected(_) => None,
+            PromiseOutcome::Pending => return None,
         };
-        let response = outcome?;
+        Some(Self::xhr_response(answer))
+    }
+
+    fn xhr_response(answer: Option<Value>) -> Result<XhrResponse, ()> {
+        let Some(Value::Response(response)) = answer else {
+            return Err(());
+        };
         let body = response.body.borrow().bytes.clone();
         let mut headers = response.headers.borrow().values.clone();
         // packaged resources carry their type beside the headers rather than in them
@@ -370,6 +382,14 @@ impl ScriptRuntime {
             }
         }
         Ok(())
+    }
+
+    // an answer that came while the page went on, reported from a task of its own
+    pub(super) fn xhr_answered(&mut self, id: u32, generation: u64, answer: Option<Value>) {
+        if let Some(xhr) = (self.xhr.get_mut(&id)).filter(|xhr| xhr.generation == generation) {
+            xhr.pending = Some(Self::xhr_response(answer));
+        }
+        self.schedule_native_task(Native::XhrDeliver(id, generation));
     }
 
     // the task an asynchronous send() queued
@@ -464,7 +484,8 @@ impl ScriptRuntime {
                 xhr.pending = None;
                 xhr.failed = false;
                 xhr.generation += 1;
-                if xhr.ready_state != 1 {
+                self.forget_xhr_fetch(id);
+                if state(self) != 1 {
                     self.set_ready_state(id, 1)?;
                 }
                 Value::Undefined
@@ -506,13 +527,17 @@ impl ScriptRuntime {
                 if asynchronous {
                     let xhr = self.xhr.get_mut(&id).expect("checked by this_xhr");
                     xhr.sending = true;
-                    xhr.pending = Some(answer);
+                    let answered = answer.is_some();
+                    xhr.pending = answer;
                     let generation = xhr.generation;
                     // a request in flight keeps its object alive until it reports
                     self.held_targets.insert(id, object);
                     self.xhr_event(id, "loadstart", Some((0, false)))?;
-                    self.schedule_native_task(Native::XhrDeliver(id, generation));
+                    if answered {
+                        self.schedule_native_task(Native::XhrDeliver(id, generation));
+                    }
                 } else {
+                    let answer = answer.unwrap_or(Err(()));
                     self.finish_xhr(id, answer, false)?;
                     if self.xhr[&id].failed {
                         return Err(self.xhr_failure(
@@ -531,6 +556,7 @@ impl ScriptRuntime {
                 xhr.pending = None;
                 xhr.response = None;
                 xhr.sending = false;
+                self.forget_xhr_fetch(id);
                 if (current == 1 && sending) || current == 2 || current == 3 {
                     self.set_ready_state(id, 4)?;
                     self.xhr_event(id, "abort", Some((0, false)))?;

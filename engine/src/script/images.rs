@@ -161,7 +161,39 @@ impl ScriptRuntime {
         }
         // a missing src reports nothing, an empty or unusable one reports an error
         if source.is_some() {
+            self.read_image_ahead(node);
             self.schedule_native_task(Native::ImageDeliver(node, generation));
+        }
+    }
+
+    // sends for a picture that is wanted now, as the page's code and layout take it in place
+    fn read_image_ahead(&self, node: NodeId) {
+        let Some(load) = (self.image_loads.get(&node))
+            .filter(|load| self.web_mode && load.pending && !load.deferred)
+        else {
+            return;
+        };
+        let document = self.document.borrow();
+        if document.attribute(node, "crossorigin").is_some() {
+            return;
+        }
+        if let Some(url) = load
+            .url
+            .as_ref()
+            .and_then(|url| AppUrl::parse_web(url).ok())
+            && url.is_web()
+            && let Some(provider) = &self.resource_provider
+            && let policies = self.content_security_policy()
+            && let check = policies.url(
+                crate::csp::Directive::Img,
+                &url.to_string(),
+                crate::csp::Initiator::default(),
+            )
+            && check.is_ok()
+        {
+            let policy = super::referrer::asked_policy(&document, node);
+            let request = ResourceRequest::get(url).referred_by((None, policy));
+            provider.read_ahead(&request, false);
         }
     }
 

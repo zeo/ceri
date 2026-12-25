@@ -10,6 +10,87 @@ use std::cell::Cell;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Instant;
 
+// who a fetch that is out answers to: the page's promise, or a request object as it was then
+pub(super) enum Asker {
+    Page,
+    Xhr(u32, u64),
+}
+
+// a fetch as the page made it
+pub(super) struct Asked {
+    pub(super) url: AppUrl,
+    pub(super) request: ResourceRequest,
+    pub(super) policy: cors::RequestPolicy,
+    pub(super) kind: &'static str,
+}
+
+// all that sending a fetch takes, on whichever thread
+pub(super) struct Sending {
+    pub(super) resources: ResourceBundle,
+    pub(super) request: ResourceRequest,
+    pub(super) redirect: FetchRedirectMode,
+    pub(super) web: Option<cors::WebFetch>,
+    pub(super) kind: &'static str,
+}
+
+pub(super) struct Answered {
+    pub(super) resolved: Result<Option<ResolvedRuntimeResponse>, ScriptError>,
+    pub(super) web: Option<cors::WebFetch>,
+    pub(super) started: Instant,
+    pub(super) ended: Instant,
+}
+
+impl Sending {
+    // goes through the preflight, the redirects and their checks to the final answer
+    pub(super) fn send(mut self, provider: Option<&dyn ResourceProvider>) -> Answered {
+        let sent = crate::netlog::send();
+        let started = Instant::now();
+        let resolved = resolve_runtime_response_with_redirects(
+            &self.resources,
+            provider,
+            &self.request,
+            self.redirect,
+            self.web.as_mut(),
+        );
+        let ended = Instant::now();
+        crate::netlog::record(sent, &self.request, Some(self.kind), || match &resolved {
+            Ok(Some(resolved)) => Ok(crate::netlog::Reply::response(
+                &resolved.url,
+                &resolved.response,
+            )),
+            Ok(None) => Ok(crate::netlog::Reply::status(self.request.url(), 404)),
+            Err(error) => Err(error.message.clone()),
+        });
+        Answered {
+            resolved,
+            web: self.web,
+            started,
+            ended,
+        }
+    }
+}
+
+type Exchanges = Vec<crate::netlog::Exchange>;
+
+// a fetch that a thread of the engine's own has out
+pub(super) struct ApartFetch {
+    id: u32,
+    asked: Asked,
+    asker: Asker,
+    incoming: ahead::Incoming<(Answered, Exchanges)>,
+    promise: PromiseHandle,
+    signal: Option<AbortSignalHandle>,
+}
+
+impl ApartFetch {
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        tracer.trace_promise(&self.promise);
+        if let Some(signal) = &self.signal {
+            tracer.trace_abort_signal(signal);
+        }
+    }
+}
+
 // a response body as it streams in, and the flag its cancel sets
 pub(super) type ArrivingBody = (Rc<RefCell<Readable>>, Rc<Cell<bool>>);
 
@@ -37,6 +118,97 @@ impl PendingFetch {
 }
 
 impl ScriptRuntime {
+    // sends a fetch on another thread; its answer settles the promise at a later pump
+    pub(super) fn fetch_apart(
+        &mut self,
+        provider: Arc<dyn ResourceProvider + Send + Sync>,
+        sending: Sending,
+        asked: Asked,
+        asker: Asker,
+        signal: Option<AbortSignalHandle>,
+    ) -> PromiseHandle {
+        let recording = crate::netlog::recording();
+        let origin = asked.request.url().origin().to_string();
+        let sent = self.ahead.run(&origin, true, move || {
+            // the thread may go on to another page's request, so it starts and ends with none
+            crate::netlog::set_recording(recording);
+            let answered = sending.send(Some(&*provider));
+            let exchanges = crate::netlog::take();
+            crate::netlog::set_recording(None);
+            (answered, exchanges)
+        });
+        let Some(mut incoming) = sent else {
+            return self.rejected_promise("Failed to fetch");
+        };
+        incoming.kept = asked.policy.keepalive;
+        let promise = Self::pending_promise();
+        let id = self.next_fetch_id.get();
+        self.next_fetch_id.set(id.wrapping_add(1));
+        if let Some(signal) = &signal {
+            let listener = self.native_function(Native::FetchAbort(id), "", 1);
+            signal.borrow_mut().steps.push(listener);
+        }
+        self.apart.push(ApartFetch {
+            id,
+            asked,
+            asker,
+            incoming,
+            promise: promise.clone(),
+            signal,
+        });
+        promise
+    }
+
+    // settles the fetches whose answers have come since the last turn
+    pub(super) fn pump_apart(&mut self) -> usize {
+        let mut settled = 0;
+        let mut index = 0;
+        while let Some(fetch) = self.apart.get(index) {
+            let Some(answer) = fetch.incoming.poll() else {
+                index += 1;
+                continue;
+            };
+            let fetch = self.apart.remove(index);
+            settled += 1;
+            let outcome = match answer {
+                Ok((answered, exchanges)) => {
+                    crate::netlog::adopt(exchanges);
+                    self.conclude_fetch(fetch.asked, answered)
+                }
+                Err(()) => Err("Failed to fetch".to_string()),
+            };
+            match fetch.asker {
+                Asker::Page => {
+                    let outcome = match outcome {
+                        Ok(response) => PromiseOutcome::Fulfilled(response),
+                        Err(reason) => {
+                            PromiseOutcome::Rejected(self.make_error("TypeError", &reason))
+                        }
+                    };
+                    self.settle_promise(&fetch.promise, outcome);
+                }
+                Asker::Xhr(id, generation) => self.xhr_answered(id, generation, outcome.ok()),
+            }
+        }
+        settled
+    }
+
+    // after open() or abort() nobody waits for what the request object had out
+    pub(super) fn forget_xhr_fetch(&mut self, id: u32) {
+        let mut forgotten = None;
+        self.apart.retain(|fetch| match fetch.asker {
+            Asker::Xhr(asker, generation) if asker == id => {
+                forgotten = Some(generation);
+                false
+            }
+            _ => true,
+        });
+        // the task finds nothing to report and lets go of the request object
+        if let Some(generation) = forgotten {
+            self.schedule_native_task(Native::XhrDeliver(id, generation));
+        }
+    }
+
     // hands the request to the host's thread when it takes one; none leaves it to be answered in place
     pub(super) fn spawn_fetch(
         &self,
@@ -186,6 +358,14 @@ impl ScriptRuntime {
                 .map(|index| fetches.remove(index))
         };
         let Some(fetch) = found else {
+            let Some(index) = self.apart.iter().position(|fetch| fetch.id == id) else {
+                return Ok(Value::Undefined);
+            };
+            let fetch = self.apart.remove(index);
+            let reason = (fetch.signal.as_ref())
+                .and_then(|signal| signal.borrow().reason.clone())
+                .unwrap_or_else(abort_error_value);
+            self.settle_promise(&fetch.promise, PromiseOutcome::Rejected(reason));
             return Ok(Value::Undefined);
         };
         let reason = fetch

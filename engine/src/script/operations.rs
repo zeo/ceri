@@ -3843,6 +3843,7 @@ impl ScriptRuntime {
                     defer_phase,
                     result: result.clone(),
                 });
+                let id = self.read_import_ahead(&pending);
                 let callback = self.native_function(
                     super::realm::Native::Promise(Rc::new(
                         super::promises::PromiseFunction::DynamicImportRun(pending),
@@ -3852,7 +3853,7 @@ impl ScriptRuntime {
                 );
                 // the module loads as a task, as a fetch would, so it cannot preempt the module
                 // graph being evaluated nor the scripts that run once parsing ends
-                self.schedule_callback(callback, vec![Value::Undefined]);
+                self.schedule_after(id, None, false, callback);
                 Value::Promise(result)
             }
             Err(error) => {

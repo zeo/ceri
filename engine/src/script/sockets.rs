@@ -153,6 +153,7 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn set_socket_waker(&mut self, waker: Option<crate::bridge::Waker>) {
+        self.ahead.set_waker(waker.clone());
         self.sockets.waker = waker;
     }
 

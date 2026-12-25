@@ -131,6 +131,10 @@ impl ResourceProvider for WorkerResourceProvider {
             .unwrap_or(false)
     }
 
+    fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+        self.ask(|provider| provider.shared()).ok().flatten()
+    }
+
     fn provide_request(
         &self,
         request: &ResourceRequest,

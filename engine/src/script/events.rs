@@ -1580,8 +1580,8 @@ impl ScriptRuntime {
             self.schedule_native_task(Native::PageLoad);
             return Ok(Value::Undefined);
         }
-        // the browser opens these between tasks, and calls for the event again after
-        if self.foreign_pending() {
+        // what is waited for calls for the event again once it is there
+        if self.page_load_waits() {
             self.load_held = true;
             return Ok(Value::Undefined);
         }

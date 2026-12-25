@@ -26,6 +26,11 @@ impl HtmlDom {
         });
         self.async_scripts.retain(|&node| !gone(node));
     }
+
+    // a script that code made runs once its file is here, whatever others wait for
+    pub(super) fn runs_when_loaded(&self, node: NodeId) -> bool {
+        self.async_scripts.contains(&node)
+    }
 }
 
 // the integer an attribute's value starts with, past white space

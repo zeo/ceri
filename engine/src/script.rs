@@ -1,6 +1,7 @@
 pub(crate) use select::Choices;
 
 mod activation;
+mod ahead;
 mod animations;
 mod arrays;
 mod ast;
@@ -212,8 +213,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::rc::Weak;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -1978,6 +1979,11 @@ pub struct ScriptRuntime {
     registries: Vec<std::rc::Weak<RefCell<collections::Registry>>>,
     // outside fetches the host runs off this thread, and the id the next one takes
     fetches: RefCell<Vec<netfetch::PendingFetch>>,
+    // fetches of a page on the open web that threads of the engine's own have out
+    apart: Vec<netfetch::ApartFetch>,
+    // answers sent for early, the tasks that wait for one
+    ahead: Rc<ahead::Ahead>,
+    awaiting: Vec<ahead::Awaiting>,
     event_sources: HashMap<u32, eventsource::SourceState>,
     // when the user last pressed or typed into the page, for navigator.userActivation
     activated_at: Option<u64>,
@@ -2049,6 +2055,9 @@ pub struct ScriptRuntime {
 }
 
 pub(crate) trait ModuleSourceLoader {
+    // sends for a module that load_module will be asked for
+    fn read_ahead(&self, _referrer: &AppUrl, _reference: &str) {}
+
     fn load_module(
         &mut self,
         referrer: &AppUrl,
@@ -2108,6 +2117,23 @@ pub(crate) fn load_as_page(
         )
     });
     resolve_runtime_request(resources, provider, request, web.as_mut())
+}
+
+// the request load_as_page makes first, to send for its answer early
+pub(crate) fn page_request(
+    request: ResourceRequest,
+    page: &str,
+    mode: &'static str,
+    credentials: &'static str,
+) -> Option<ResourceRequest> {
+    let policy = cors::RequestPolicy {
+        mode,
+        credentials,
+        ..Default::default()
+    };
+    cors::WebFetch::new(page.to_string(), &policy, cors::Preflights::default())
+        .prepare(request, None)
+        .ok()
 }
 
 fn resolve_runtime_resource(
@@ -3371,6 +3397,9 @@ impl ScriptRuntime {
             template_cache: HashMap::default(),
             registries: Vec::new(),
             fetches: RefCell::new(Vec::new()),
+            apart: Vec::new(),
+            ahead: Rc::default(),
+            awaiting: Vec::new(),
             event_sources: HashMap::default(),
             activated_at: None,
             left: false,
@@ -3693,6 +3722,7 @@ impl ScriptRuntime {
                 let mut document = self.document.borrow_mut();
                 let handles = self.node_handles.borrow();
                 let mut busy = document.range_nodes().into_iter().collect::<HashSet<_>>();
+                busy.extend(self.awaiting.iter().filter_map(ahead::Awaiting::node));
                 // keep detached nodes alive while a scheduled task still targets them
                 for task in &self.tasks {
                     if let Value::Builtin(b) = &task.callback
@@ -8045,6 +8075,8 @@ impl ScriptRuntime {
             + self.pump_audio()?
             + self.pump_sockets()?
             + self.pump_fetches()?
+            + self.pump_apart()
+            + self.pump_awaiting()
             + self.pump_event_sources()?
             + self.pump_notices()?
             + self.pump_media()
@@ -12417,11 +12449,12 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         match builtin {
-            Builtin::Fetch => Ok(Value::Promise(self.fetch(
+            Builtin::Fetch => Ok(Value::Promise(self.fetch_for(
                 &arguments,
                 Directive::Connect,
                 "Fetch",
                 false,
+                Some(netfetch::Asker::Page),
             ))),
             Builtin::CryptoGetRandomValues => {
                 let fail = "Failed to execute 'getRandomValues' on 'Crypto'";
@@ -13784,6 +13817,19 @@ impl ScriptRuntime {
         // sends the page's origin to another origin, as a cors request does
         cors: bool,
     ) -> PromiseHandle {
+        self.fetch_for(arguments, destination, kind, cors, None)
+    }
+
+    // with someone to answer, a page on the open web goes on while the request is out and the
+    // promise is still pending; without, the answer is in it already
+    fn fetch_for(
+        &mut self,
+        arguments: &[Value],
+        destination: Directive,
+        kind: &'static str,
+        cors: bool,
+        asker: Option<netfetch::Asker>,
+    ) -> PromiseHandle {
         let input = arguments
             .first()
             .cloned()
@@ -13887,24 +13933,57 @@ impl ScriptRuntime {
             .filter(|_| destination == Directive::Connect)
             .map(|page| cors::WebFetch::new(page, &options.policy, self.preflights.clone()));
         let resources = self.resources.clone().unwrap_or_default();
-        let sent = crate::netlog::send();
-        let started = Instant::now();
-        let resolved = resolve_runtime_response_with_redirects(
-            &resources,
-            self.resource_provider.as_deref(),
-            &request,
-            options.policy.redirect,
-            web.as_mut(),
-        );
-        crate::netlog::record(sent, &request, Some(kind), || match &resolved {
-            Ok(Some(resolved)) => Ok(crate::netlog::Reply::response(
-                &resolved.url,
-                &resolved.response,
-            )),
-            Ok(None) => Ok(crate::netlog::Reply::status(request.url(), 404)),
-            Err(error) => Err(error.message.clone()),
-        });
+        let sending = netfetch::Sending {
+            resources,
+            request: request.clone(),
+            redirect: options.policy.redirect,
+            web: web.take(),
+            kind,
+        };
+        let asked = netfetch::Asked {
+            url,
+            request,
+            policy: options.policy,
+            kind,
+        };
+        if let Some(asker) = asker
+            && self.web_mode
+            && asked.request.url().is_web()
+            && let Some(shared) = self
+                .resource_provider
+                .as_ref()
+                .and_then(|provider| provider.shared())
+        {
+            return self.fetch_apart(shared, sending, asked, asker, options.signal);
+        }
+        let answered = sending.send(self.resource_provider.as_deref());
+        match self.conclude_fetch(asked, answered) {
+            Ok(response) => self.fulfilled_promise(response),
+            Err(reason) => self.rejected_promise(reason),
+        }
+    }
+
+    // what the page gets of an answer, or the message its fetch fails with
+    fn conclude_fetch(
+        &mut self,
+        asked: netfetch::Asked,
+        answered: netfetch::Answered,
+    ) -> Result<Value, String> {
+        let netfetch::Asked {
+            url,
+            request,
+            policy,
+            kind,
+        } = asked;
+        let netfetch::Answered {
+            resolved,
+            web,
+            started,
+            ended,
+        } = answered;
         let mut load = Load::begun(started, request.url().to_string(), initiator_of(kind));
+        load.answered = ended;
+        load.ended = ended;
         let shared = match &resolved {
             Ok(Some(found)) => {
                 let response = &found.response;
@@ -13923,13 +14002,13 @@ impl ScriptRuntime {
         let own = page
             .as_deref()
             .is_none_or(|page| page == request.url().origin());
-        load.readable = own || options.policy.mode != "no-cors";
+        load.readable = own || policy.mode != "no-cors";
         load.timed = own || timing_allowed(shared.as_deref(), page.as_deref());
         self.note_load(load);
         let response = match resolved {
             Ok(Some(response)) => response,
             Ok(None) => {
-                return self.fulfilled_promise(Value::Response(Rc::new(response_data(
+                return Ok(Value::Response(Rc::new(response_data(
                     url.to_string(),
                     404,
                     String::new(),
@@ -13945,26 +14024,26 @@ impl ScriptRuntime {
             // the page learns only that it failed, and the console says why
             Err(error) if web.is_some() => {
                 self.report(error.message);
-                return self.rejected_promise("Failed to fetch");
+                return Err("Failed to fetch".to_string());
             }
-            Err(error) => return self.rejected_promise(error.message),
+            Err(error) => return Err(error.message),
         };
-        if !options.policy.integrity.is_empty()
-            && !cors::integrity_holds(&options.policy.integrity, response.response.body())
+        if !policy.integrity.is_empty()
+            && !cors::integrity_holds(&policy.integrity, response.response.body())
         {
             self.report(cors::integrity_failure(&response.url));
-            return self.rejected_promise("Failed to fetch");
+            return Err("Failed to fetch".to_string());
         }
         if let Some(web) = &web {
-            let manual = matches!(options.policy.redirect, FetchRedirectMode::Manual);
-            return self.fulfilled_promise(Value::Response(Rc::new(web.filter(response, manual))));
+            let manual = matches!(policy.redirect, FetchRedirectMode::Manual);
+            return Ok(Value::Response(Rc::new(web.filter(response, manual))));
         }
         let cross_origin = self.web_mode
             && self
                 .base_url
                 .as_ref()
                 .is_some_and(|base| response.url.origin() != base.origin());
-        self.fulfilled_promise(Value::Response(Rc::new(response_data(
+        Ok(Value::Response(Rc::new(response_data(
             response.url.to_string(),
             response.response.status(),
             String::new(),
@@ -19234,6 +19313,9 @@ impl ScriptRuntime {
             template_cache: _,
             registries: _,
             fetches: _,
+            apart: _,
+            ahead: _,
+            awaiting: _,
             event_sources: _,
             activated_at: _,
             left: _,
@@ -19518,6 +19600,12 @@ impl ScriptRuntime {
         }
         for (_, function) in self.window_functions.borrow().values() {
             tracer.trace_value(function);
+        }
+        for fetch in &self.apart {
+            fetch.trace(tracer);
+        }
+        for awaiting in &self.awaiting {
+            awaiting.trace(tracer);
         }
         if let Some(obj) = &*self.font_set.borrow() {
             tracer.mark_object(obj.clone());

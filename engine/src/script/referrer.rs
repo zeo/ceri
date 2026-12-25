@@ -119,6 +119,7 @@ fn told(policy: &str, from: &AppUrl, to: Option<&AppUrl>) -> String {
 // hop of a redirect comes through here on its own
 struct Referring {
     inner: Rc<dyn ResourceProvider>,
+    ahead: Rc<ahead::Ahead>,
     page: LocationHandle,
     document: Rc<RefCell<Document>>,
     policy: Rc<Cell<&'static str>>,
@@ -129,25 +130,78 @@ impl Referring {
         if request.headers().contains_key("referer") {
             return None;
         }
-        let (from, policy) = request.referral();
-        let from = from
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| self.page.borrow().clone());
-        let policy = match *policy {
-            "" => self
-                .document
-                .try_borrow()
-                .ok()
-                .and_then(|document| by_meta(&document, document.root()))
-                .unwrap_or(self.policy.get()),
+        let policy = match request.referral().1 {
+            "" => self.page_policy(),
             policy => policy,
         };
-        let referrer = match from.is_web() {
-            true => told(policy, &from, Some(request.url())),
-            false => String::new(),
+        Some(sign(request, &self.page.borrow(), policy))
+    }
+
+    fn page_policy(&self) -> &'static str {
+        self.document
+            .try_borrow()
+            .ok()
+            .and_then(|document| by_meta(&document, document.root()))
+            .unwrap_or(self.policy.get())
+    }
+}
+
+// a request that says where it came from, the page when it names nothing else
+fn sign(request: &ResourceRequest, page: &AppUrl, policy: &str) -> ResourceRequest {
+    let from = request.referral().0.as_deref().unwrap_or(page);
+    let referrer = match from.is_web() {
+        true => told(policy, from, Some(request.url())),
+        false => String::new(),
+    };
+    request.clone().led_from(&referrer)
+}
+
+// the same for other threads, with the page as it was when the request was made
+struct SharedReferring {
+    inner: Arc<dyn ResourceProvider + Send + Sync>,
+    page: AppUrl,
+    policy: &'static str,
+}
+
+impl SharedReferring {
+    fn signed(&self, request: &ResourceRequest) -> Option<ResourceRequest> {
+        if request.headers().contains_key("referer") {
+            return None;
+        }
+        let policy = match request.referral().1 {
+            "" => self.policy,
+            policy => policy,
         };
-        Some(request.clone().led_from(&referrer))
+        Some(sign(request, &self.page, policy))
+    }
+}
+
+impl ResourceProvider for SharedReferring {
+    fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+        self.inner.provide(url)
+    }
+
+    fn provide_external(
+        &self,
+        request: &ExternalRequest,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.inner.provide_external(request)
+    }
+
+    fn provide_request(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<Resource>, NavigationError> {
+        self.inner
+            .provide_request(self.signed(request).as_ref().unwrap_or(request))
+    }
+
+    fn provide_response(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.inner
+            .provide_response(self.signed(request).as_ref().unwrap_or(request))
     }
 }
 
@@ -167,6 +221,23 @@ impl ResourceProvider for Referring {
         self.inner.spawn_external(request, report)
     }
 
+    fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+        Some(Arc::new(SharedReferring {
+            inner: self.inner.shared()?,
+            page: self.page.borrow().clone(),
+            policy: self.page_policy(),
+        }))
+    }
+
+    fn read_ahead(&self, request: &ResourceRequest, urgent: bool) -> Option<u64> {
+        if !request.url().is_web() {
+            return None;
+        }
+        let shared = self.inner.shared()?;
+        let signed = self.signed(request).unwrap_or_else(|| request.clone());
+        self.ahead.send(shared, signed, urgent)
+    }
+
     fn provide_request(
         &self,
         request: &ResourceRequest,
@@ -179,8 +250,12 @@ impl ResourceProvider for Referring {
         &self,
         request: &ResourceRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
-        self.inner
-            .provide_response(self.signed(request).as_ref().unwrap_or(request))
+        let signed = self.signed(request);
+        let request = signed.as_ref().unwrap_or(request);
+        match self.ahead.take(request) {
+            Some(answer) => answer,
+            None => self.inner.provide_response(request),
+        }
     }
 
     fn media(&self, url: &AppUrl) -> Option<crate::MediaSource> {
@@ -203,6 +278,7 @@ impl ScriptRuntime {
         self.resource_provider = self.resource_provider.take().map(|inner| {
             Rc::new(Referring {
                 inner,
+                ahead: self.ahead.clone(),
                 page: self.location.clone(),
                 document: self.document.clone(),
                 policy: self.referrer.policy.clone(),
