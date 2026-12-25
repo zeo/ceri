@@ -4582,6 +4582,7 @@ fn resolve_single_anchor_target(
 
 #[derive(Clone, Copy)]
 struct ScrollerRecord {
+    node: NodeId,
     scrollport: Rect,
     scroll_content: Size,
     scroll_offset: (f32, f32),
@@ -4672,13 +4673,12 @@ fn collect_scroll_timelines(
 ) {
     let mut self_scroller = None;
     let mut active_scroller = nearest_scroller;
-    let mut box_wm = crate::css::WritingMode::HorizontalTb;
 
     // working a style out costs a walk up the tree, so only the boxes that need one do it
     let scrolls = is_scroll_container_box(layout);
     let style_opt = if !layout.is_document()
         && !layout.tag.starts_with("::")
-        && (scrolls || stylesheet.names_timeline(document, layout.node, style_state))
+        && stylesheet.names_timeline(document, layout.node, style_state)
     {
         style_of_box(
             document,
@@ -4692,19 +4692,18 @@ fn collect_scroll_timelines(
     } else {
         None
     };
-    if let Some(style) = &style_opt {
-        box_wm = style.writing_mode;
-    }
 
     if scrolls {
         let scrollport = scrollbar_metrics(layout).scrollport;
         let idx = scratch.scrollers.len();
         scratch.scrollers.push(ScrollerRecord {
+            node: layout.node,
             scrollport,
             scroll_content: layout.scroll_content,
             from_right: layout.from_right,
             scroll_offset: layout.scroll_offset,
-            writing_mode: box_wm,
+            // asked for once an animation follows this scroller
+            writing_mode: crate::css::WritingMode::HorizontalTb,
         });
         self_scroller = Some(idx);
         active_scroller = idx;
@@ -5109,6 +5108,21 @@ fn resolve_scroll_driven_animations(
         if scratch.targets.is_empty() || scratch.scrollers.is_empty() {
             return;
         }
+        let in_its_mode = |mut scroller: ScrollerRecord| {
+            if document.is_element(scroller.node)
+                && let Some((style, _)) = style_of_box(
+                    document,
+                    stylesheet,
+                    style_state,
+                    root_font,
+                    scroller.node,
+                    None,
+                )
+            {
+                scroller.writing_mode = style.writing_mode;
+            }
+            scroller
+        };
         for idx in 0..scratch.targets.len() {
             let target = &scratch.targets[idx];
             let target_node = target.node;
@@ -5123,13 +5137,18 @@ fn resolve_scroll_driven_animations(
                         crate::css::ScrollSource::SelfElement => target.self_scroller,
                         crate::css::ScrollSource::Nearest => Some(target.nearest_scroller),
                     };
-                    match sc_idx.and_then(|i| scratch.scrollers.get(i).copied()) {
+                    match sc_idx.and_then(|i| scratch.scrollers.get(i).copied().map(in_its_mode)) {
                         Some(sc) => eval_scroll_progress(sc, *axis, range, target.font_size),
                         None => f32::NAN,
                     }
                 }
                 Some(crate::css::AnimationTimeline::View { axis, inset }) => {
-                    match scratch.scrollers.get(target.nearest_scroller).copied() {
+                    match scratch
+                        .scrollers
+                        .get(target.nearest_scroller)
+                        .copied()
+                        .map(in_its_mode)
+                    {
                         Some(sc) => eval_view_progress(
                             sc,
                             target.rect,
@@ -5147,6 +5166,7 @@ fn resolve_scroll_driven_animations(
                             .scrollers
                             .get(sc_idx)
                             .copied()
+                            .map(in_its_mode)
                             .map_or(f32::NAN, |sc| {
                                 eval_scroll_progress(sc, axis, range, target.font_size)
                             }),
@@ -5160,6 +5180,7 @@ fn resolve_scroll_driven_animations(
                             .scrollers
                             .get(sc_idx)
                             .copied()
+                            .map(in_its_mode)
                             .map_or(f32::NAN, |sc| {
                                 eval_view_progress(sc, subj_rect, axis, inset, range, subj_font)
                             }),
