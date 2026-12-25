@@ -9,8 +9,8 @@ use super::raster::{
     View, coverage_mask,
 };
 use super::texture::{
-    Bound, Format, Kind, Layout, Level, Params, SAMPLE_COUNT, Texture, channels, pack_pixel,
-    pixel_size, unpack,
+    Bound, Format, Kind, Layout, Level, Params, SAMPLE_COUNT, Texture, channels, nearest,
+    pack_pixel, pixel_size, unpack,
 };
 use crate::hashing::HashMap;
 use std::collections::BTreeMap;
@@ -751,7 +751,28 @@ impl Context {
         };
         let mut pixels = Vec::with_capacity(width as usize * height as usize);
         for y in (0..height).rev() {
+            // a premultiplied color with no or full alpha needs no division
+            let start = (y * width) as usize;
+            let row = color
+                .bytes()
+                .map(|texels| &texels[start..start + width as usize]);
             for x in 0..width {
+                if let Some(&[red, green, blue, alpha]) = row.map(|row| &row[x as usize]) {
+                    let whole = !self.alpha || alpha == 255;
+                    if whole || self.premultiplied && alpha == 0 {
+                        pixels.push(if whole {
+                            crate::css::Color {
+                                red,
+                                green,
+                                blue,
+                                alpha: 255,
+                            }
+                        } else {
+                            crate::css::Color::BLACK.scale_alpha(0.0)
+                        });
+                        continue;
+                    }
+                }
                 let [r, g, b, a] = color.texel(x, y, 0);
                 let a = if self.alpha { a } else { 1.0 };
                 let (r, g, b) = if self.premultiplied && a > 0.0 && self.alpha {
@@ -761,7 +782,7 @@ impl Context {
                 } else {
                     (r, g, b)
                 };
-                let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let byte = |value: f32| nearest(value.clamp(0.0, 1.0) * 255.0) as u8;
                 pixels.push(crate::css::Color {
                     red: byte(r),
                     green: byte(g),

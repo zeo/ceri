@@ -4,8 +4,10 @@
 // stencil and depth tests, blending and the color mask on its way into the attachments
 
 use super::constants::*;
-use super::glsl::{Base, LANES, Machine, Module, Textures};
+use super::glsl::{Base, LANES, Lanes, Machine, Module, Textures};
 use super::texture::{Format, Kind, Level, SAMPLE_COUNT, TexelsMut, channels};
+use crate::hashing::HashMap;
+use std::cmp::Ordering;
 
 // window coordinates keep this many steps to a pixel
 const SUBPIXEL: f32 = 256.0;
@@ -270,6 +272,10 @@ pub(crate) struct Outcome {
 struct Shaded {
     stride: usize,
     positions: Vec<[f32; 4]>,
+    // the planes each vertex is outside of, and where it is in the window when it is outside
+    // of none that primitives are clipped to
+    outside: Vec<u8>,
+    places: Vec<Place>,
     sizes: Vec<f32>,
     words: Vec<u32>,
     captured: Vec<u32>,
@@ -409,6 +415,8 @@ impl Draw<'_> {
         let mut shaded = Shaded {
             stride,
             positions: Vec::with_capacity(ids.len()),
+            outside: Vec::new(),
+            places: Vec::new(),
             sizes: Vec::with_capacity(ids.len()),
             words: Vec::with_capacity(ids.len() * stride),
             captured: Vec::with_capacity(ids.len() * capture_stride),
@@ -473,7 +481,7 @@ impl Draw<'_> {
         // distinct ids, so a vertex shared by many triangles is shaded once
         let mut order: Vec<u32> = Vec::new();
         let mut places: Vec<u32> = Vec::with_capacity(self.indices.len());
-        let mut seen: std::collections::HashMap<u32, u32> = std::collections::HashMap::default();
+        let mut seen: HashMap<u32, u32> = HashMap::default();
         for &id in self.indices {
             if id == u32::MAX {
                 places.push(u32::MAX);
@@ -490,10 +498,10 @@ impl Draw<'_> {
             .iter()
             .flat_map(|link| std::iter::repeat_n(link.flat, link.count))
             .collect();
-        let mut batches: Vec<(Shaded, Vec<Primitive>)> = Vec::new();
+        let primitives = assemble(self.mode, &places);
+        let mut batches: Vec<Shaded> = Vec::new();
         for instance in 0..self.instances {
-            let shaded = self.shade_vertices(&order, instance);
-            let primitives = assemble(self.mode, &places);
+            let mut shaded = self.shade_vertices(&order, instance);
             outcome.primitives += primitives.len() as u64;
             if !self.capture.is_empty() {
                 for primitive in &primitives {
@@ -506,19 +514,25 @@ impl Draw<'_> {
                 }
             }
             if !pipeline.rasterizer_discard {
-                batches.push((shaded, primitives));
+                shaded.outside = shaded.positions.iter().map(planes_outside).collect();
+                shaded.places = shaded
+                    .positions
+                    .iter()
+                    .map(|clip| pipeline.place(clip))
+                    .collect();
+                batches.push(shaded);
             }
         }
         if batches.is_empty() {
             return outcome;
         }
-        let workers = (estimate_area(&batches, pipeline) / PIXELS_PER_WORKER)
+        let workers = (estimate_area(&batches, &primitives, pipeline) / PIXELS_PER_WORKER)
             .clamp(1, max_workers() as u64) as usize;
         // every band sees every primitive in order, so blending keeps the draw order
         let rasterize = |rows: [i32; 2], band: Target| -> u64 {
             let mut fragments = Fragments::new(self, pipeline, band, &flat_words, rows);
-            for (shaded, primitives) in &batches {
-                for primitive in primitives {
+            for shaded in &batches {
+                for primitive in &primitives {
                     match *primitive {
                         Primitive::Point(a) => fragments.point(shaded, a as usize),
                         Primitive::Line(a, b) => fragments.line(shaded, a as usize, b as usize),
@@ -559,12 +573,13 @@ enum Primitive {
 }
 
 impl Primitive {
-    fn vertices(&self) -> Vec<u32> {
-        match *self {
-            Primitive::Point(a) => vec![a],
-            Primitive::Line(a, b) => vec![a, b],
-            Primitive::Triangle(a, b, c) => vec![a, b, c],
-        }
+    fn vertices(&self) -> impl Iterator<Item = u32> + Clone {
+        let (vertices, count) = match *self {
+            Primitive::Point(a) => ([a; 3], 1),
+            Primitive::Line(a, b) => ([a, b, b], 2),
+            Primitive::Triangle(a, b, c) => ([a, b, c], 3),
+        };
+        vertices.into_iter().take(count)
     }
 }
 
@@ -614,37 +629,28 @@ fn assemble(mode: u32, places: &[u32]) -> Vec<Primitive> {
 
 // how many pixels the primitives may touch, from their window-space bounding boxes; a
 // primitive reaching behind the eye counts as the whole viewport
-fn estimate_area(batches: &[(Shaded, Vec<Primitive>)], pipeline: &Pipeline) -> u64 {
+fn estimate_area(batches: &[Shaded], primitives: &[Primitive], pipeline: &Pipeline) -> u64 {
     let [_, _, width, height] = pipeline.viewport;
     let (width, height) = (width.max(0) as f32, height.max(0) as f32);
     let full = (width * height) as u64;
-    let window = |clip: [f32; 4]| -> Option<(f32, f32)> {
-        (clip[3] > 0.0).then(|| {
-            (
-                (clip[0] / clip[3] + 1.0) * 0.5 * width,
-                (clip[1] / clip[3] + 1.0) * 0.5 * height,
-            )
-        })
-    };
+    let [left, bottom, ..] = pipeline.viewport.map(|value| value as f32);
     let mut total = 0_u64;
-    for (shaded, primitives) in batches {
+    for shaded in batches {
         for primitive in primitives {
-            let corners: Vec<Option<(f32, f32)>> = primitive
+            let planes = primitive
                 .vertices()
-                .iter()
-                .map(|&place| window(shaded.positions[place as usize]))
-                .collect();
-            let area = match (
-                primitive,
-                corners.iter().copied().collect::<Option<Vec<_>>>(),
-            ) {
-                (Primitive::Point(a), _) => {
-                    shaded.sizes[*a as usize].clamp(1.0, 1024.0).powi(2) as u64
-                }
-                (_, None) => full,
-                (_, Some(points)) => {
+                .map(|place| shaded.outside[place as usize]);
+            if planes.clone().fold(u8::MAX, |all, planes| all & planes) != 0 {
+                continue;
+            }
+            let area = match primitive {
+                Primitive::Point(a) => shaded.sizes[*a as usize].clamp(1.0, 1024.0).powi(2) as u64,
+                _ if planes.fold(0, |any, planes| any | planes) & CLIPPED != 0 => full,
+                _ => {
                     let (mut low, mut high) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
-                    for (x, y) in points {
+                    for place in primitive.vertices() {
+                        let place = &shaded.places[place as usize];
+                        let (x, y) = (place.x - left, place.y - bottom);
                         low = (low.0.min(x), low.1.min(y));
                         high = (high.0.max(x), high.1.max(y));
                     }
@@ -666,14 +672,60 @@ struct Corner {
     words: Vec<u32>,
 }
 
-// a vertex after the viewport transform: window x, y, z and 1/w
-#[derive(Clone)]
-struct Windowed {
+// a point after the viewport transform: window x, y, z and 1/w
+#[derive(Clone, Copy)]
+struct Place {
     x: f32,
     y: f32,
     z: f32,
     inverse_w: f32,
-    words: Vec<u32>,
+}
+
+// a vertex in the window with its varying words
+#[derive(Clone, Copy)]
+struct Windowed<'a> {
+    x: f32,
+    y: f32,
+    z: f32,
+    inverse_w: f32,
+    words: &'a [u32],
+}
+
+impl Place {
+    fn with(self, words: &[u32]) -> Windowed<'_> {
+        let Place { x, y, z, inverse_w } = self;
+        Windowed {
+            x,
+            y,
+            z,
+            inverse_w,
+            words,
+        }
+    }
+}
+
+impl Pipeline {
+    // whether a fragment's color stands in place of the one before
+    fn overwrites(&self) -> bool {
+        self.blend.is_none() && self.color_mask == [true; 4]
+    }
+
+    fn place(&self, clip: &[f32; 4]) -> Place {
+        let [x, y, width, height] = self.viewport;
+        let [near, far] = self.depth_range;
+        let inverse_w = 1.0 / clip[3];
+        let (nx, ny, nz) = (
+            clip[0] * inverse_w,
+            clip[1] * inverse_w,
+            clip[2] * inverse_w,
+        );
+        Place {
+            x: (nx + 1.0) * 0.5 * width as f32 + x as f32,
+            y: (ny + 1.0) * 0.5 * height as f32 + y as f32,
+            z: nz * 0.5 * (far - near) + 0.5 * (near + far),
+            inverse_w,
+        }
+    }
 }
 
 fn lerp_corner(a: &Corner, b: &Corner, t: f32, flat: &[bool]) -> Corner {
@@ -698,6 +750,23 @@ fn lerp_corner(a: &Corner, b: &Corner, t: f32, flat: &[bool]) -> Corner {
 
 // the near, far and w > 0 planes, as distances that are positive inside
 const PLANES: [fn(&[f32; 4]) -> f32; 3] = [|p| p[2] + p[3], |p| p[3] - p[2], |p| p[3] - 1e-6];
+
+// a bit for each side of the view a vertex is outside of. the first three are the planes that
+// primitives are clipped to
+fn planes_outside(clip: &[f32; 4]) -> u8 {
+    let [x, y, _, w] = *clip;
+    let mut outside = 0;
+    for (index, plane) in PLANES.iter().enumerate() {
+        let inside = plane(clip) >= 0.0;
+        outside |= u8::from(!inside) << index;
+    }
+    for (index, beyond) in [x > w, x < -w, y > w, y < -w].into_iter().enumerate() {
+        outside |= u8::from(beyond) << (index + PLANES.len());
+    }
+    outside
+}
+
+const CLIPPED: u8 = (1 << PLANES.len()) - 1;
 
 fn clip_polygon(mut polygon: Vec<Corner>, flat: &[bool]) -> Vec<Corner> {
     for plane in PLANES {
@@ -820,29 +889,22 @@ impl<'a, 't> Fragments<'a, 't> {
         }
     }
 
-    fn window(&self, corner: Corner) -> Windowed {
-        let [x, y, width, height] = self.pipeline.viewport;
-        let [near, far] = self.pipeline.depth_range;
-        let inverse_w = 1.0 / corner.clip[3];
-        let (nx, ny, nz) = (
-            corner.clip[0] * inverse_w,
-            corner.clip[1] * inverse_w,
-            corner.clip[2] * inverse_w,
-        );
-        Windowed {
-            x: (nx + 1.0) * 0.5 * width as f32 + x as f32,
-            y: (ny + 1.0) * 0.5 * height as f32 + y as f32,
-            z: nz * 0.5 * (far - near) + 0.5 * (near + far),
-            inverse_w,
-            words: corner.words,
-        }
+    fn window<'c>(&self, corner: &'c Corner) -> Windowed<'c> {
+        self.pipeline.place(&corner.clip).with(&corner.words)
     }
 
     fn triangle(&mut self, shaded: &Shaded, places: [usize; 3]) {
-        let mut corners: Vec<Corner> = places
-            .iter()
-            .map(|&place| Self::corner(shaded, place))
-            .collect();
+        let outside = places.map(|place| shaded.outside[place]);
+        if outside[0] & outside[1] & outside[2] != 0 {
+            return;
+        }
+        let clipped = (outside[0] | outside[1] | outside[2]) & CLIPPED != 0;
+        if !clipped && !self.flat.contains(&true) {
+            let words = |place: usize| &shaded.words[place * shaded.stride..][..shaded.stride];
+            let corners = places.map(|place| shaded.places[place].with(words(place)));
+            return self.fill(corners.each_ref());
+        }
+        let mut corners = places.map(|place| Self::corner(shaded, place)).to_vec();
         // flat varyings come from the last vertex, the provoking one
         for (index, &flat) in self.flat.iter().enumerate() {
             if flat {
@@ -852,22 +914,19 @@ impl<'a, 't> Fragments<'a, 't> {
             }
         }
         let polygon = clip_polygon(corners, self.flat);
-        if polygon.len() < 3 {
+        if polygon.is_empty() {
             return;
         }
-        let windowed: Vec<Windowed> = polygon
-            .into_iter()
-            .map(|corner| self.window(corner))
-            .collect();
-        for index in 1..windowed.len() - 1 {
-            self.fill([&windowed[0], &windowed[index], &windowed[index + 1]]);
+        for index in 1..polygon.len() - 1 {
+            let corners = [0, index, index + 1].map(|index| self.window(&polygon[index]));
+            self.fill(corners.each_ref());
         }
     }
 
     // rasterizes one triangle in window space with 8 bits of subpixel precision and the
     // top-left rule, so triangles that share an edge cover each pixel, or each sample of a
     // multisampled one, once
-    fn fill(&mut self, corners: [&Windowed; 3]) {
+    fn fill(&mut self, corners: [&Windowed<'_>; 3]) {
         let fixed = |value: f32| (value * SUBPIXEL).round() as i64;
         let points: [(i64, i64); 3] = corners.map(|corner| (fixed(corner.x), fixed(corner.y)));
         let area = (points[1].0 - points[0].0) * (points[2].1 - points[0].1)
@@ -920,40 +979,20 @@ impl<'a, 't> Fragments<'a, 't> {
             let (dzdx, dzdy) = depth_slope(&c);
             factor * dzdx.abs().max(dzdy.abs()) + units * self.depth_unit
         });
-        let half = (SUBPIXEL / 2.0) as i64;
-        let evaluate = |x: i32, y: i32| -> [i64; 3] {
-            let (px, py) = (
-                i64::from(x) * SUBPIXEL as i64 + half,
-                i64::from(y) * SUBPIXEL as i64 + half,
-            );
-            edges.map(|(a, b, constant)| a * px + b * py + constant)
-        };
-        let mut y = y0 & !1;
-        while y < y1 {
-            let mut x = x0 & !1;
-            while x < x1 {
-                let positions = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
-                let mut mask = 0_u8;
-                let mut weights = [[0.0_f32; 3]; LANES];
-                for (lane, &(px, py)) in positions.iter().enumerate() {
-                    let values = evaluate(px, py);
-                    let inside = px >= x0
-                        && px < x1
-                        && py >= y0
-                        && py < y1
-                        && values.iter().all(|&value| value >= 0);
-                    if inside {
-                        mask |= 1 << lane;
-                    }
-                    weights[lane] = weights_at(&p, px, py, scale);
-                }
-                if mask != 0 {
-                    self.shade_quad(&positions, mask, &weights, &c, front, offset, None);
-                }
-                x += 2;
+        let bounds = [x0, y0, x1, y1];
+        quads(&edges, bounds, |x, y, whole| {
+            let positions = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
+            let mut mask = 0_u8;
+            for (lane, &position) in positions.iter().enumerate() {
+                let inside = within(bounds, position)
+                    && (whole || covers(&edges, center(position.0), center(position.1)));
+                mask |= u8::from(inside) << lane;
             }
-            y += 2;
-        }
+            if mask != 0 {
+                let weights = positions.map(|(px, py)| weights_at(&p, px, py, scale));
+                self.shade_quad(&positions, mask, &weights, &c, front, offset, None);
+            }
+        });
     }
 
     // the same triangle on a multisampled target: a pixel is shaded when any of its samples
@@ -963,8 +1002,8 @@ impl<'a, 't> Fragments<'a, 't> {
         &mut self,
         edges: &[(i64, i64, i64); 3],
         p: &[(i64, i64); 3],
-        c: &[&Windowed; 3],
-        [x0, y0, x1, y1]: [i32; 4],
+        c: &[&Windowed<'_>; 3],
+        bounds: [i32; 4],
         front: bool,
         scale: f32,
     ) {
@@ -973,30 +1012,25 @@ impl<'a, 't> Fragments<'a, 't> {
         let offset = self.pipeline.polygon_offset.map_or(0.0, |[factor, units]| {
             factor * dzdx.abs().max(dzdy.abs()) + units * self.depth_unit
         });
-        let mut y = y0 & !1;
-        while y < y1 {
-            let mut x = x0 & !1;
-            while x < x1 {
-                let positions = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
-                let mut mask = 0_u8;
-                let mut weights = [[0.0_f32; 3]; LANES];
-                for (lane, &(px, py)) in positions.iter().enumerate() {
-                    let covered = if px >= x0 && px < x1 && py >= y0 && py < y1 {
-                        covered_samples(edges, px, py)
-                    } else {
-                        0
-                    };
-                    self.coverage[lane] = covered;
-                    mask |= u8::from(covered != 0) << lane;
-                    weights[lane] = weights_at(p, px, py, scale);
-                }
-                if mask != 0 {
-                    self.shade_samples(&positions, mask, &weights, c, front, offset, None);
-                }
-                x += 2;
+        quads(edges, bounds, |x, y, whole| {
+            let positions = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)];
+            let mut mask = 0_u8;
+            for (lane, &position) in positions.iter().enumerate() {
+                let covered = if !within(bounds, position) {
+                    0
+                } else if whole {
+                    0b1111
+                } else {
+                    covered_samples(edges, position.0, position.1)
+                };
+                self.coverage[lane] = covered;
+                mask |= u8::from(covered != 0) << lane;
             }
-            y += 2;
-        }
+            if mask != 0 {
+                let weights = positions.map(|(px, py)| weights_at(p, px, py, scale));
+                self.shade_samples(&positions, mask, &weights, c, front, offset, None);
+            }
+        });
     }
 
     fn line(&mut self, shaded: &Shaded, a: usize, b: usize) {
@@ -1019,7 +1053,7 @@ impl<'a, 't> Fragments<'a, 't> {
                 end = lerp_corner(&start, &end, d0 / (d0 - d1), self.flat);
             }
         }
-        let (start, end) = (self.window(start), self.window(end));
+        let (start, end) = (self.window(&start), self.window(&end));
         if self.multisampled {
             return self.line_samples(&start, &end);
         }
@@ -1154,7 +1188,7 @@ impl<'a, 't> Fragments<'a, 't> {
             return;
         }
         let size = shaded.sizes[place].clamp(1.0, 1024.0);
-        let center = self.window(corner);
+        let center = self.window(&corner);
         let (left, bottom) = (center.x - size / 2.0, center.y - size / 2.0);
         let bounds = self.wide_bounds;
         let multisampled = self.multisampled;
@@ -1216,65 +1250,71 @@ impl<'a, 't> Fragments<'a, 't> {
         }
     }
 
-    // fills the fragment shader's inputs for a quad and gives the depth of each lane
+    // the depth of each lane of a quad
+    #[inline(always)]
+    fn depths(
+        weights: &[[f32; 3]; LANES],
+        corners: &[&Windowed<'_>; 3],
+        offset: f32,
+    ) -> [f32; LANES] {
+        weights.map(|w| {
+            let z = w[0] * corners[0].z + w[1] * corners[1].z + w[2] * corners[2].z + offset;
+            z.clamp(0.0, 1.0)
+        })
+    }
+
+    // fills the fragment shader's inputs for a quad
     #[inline(always)]
     fn interpolate(
         &mut self,
         positions: &[(i32, i32); LANES],
         weights: &[[f32; 3]; LANES],
-        corners: &[&Windowed; 3],
+        depths: &[f32; LANES],
+        corners: &[&Windowed<'_>; 3],
         front: bool,
-        offset: f32,
         point: Option<[[f32; 2]; LANES]>,
-    ) -> [f32; LANES] {
-        let mut depths = [0.0_f32; LANES];
-        for lane in 0..LANES {
-            let w = weights[lane];
-            let inverse_w = w[0] * corners[0].inverse_w
-                + w[1] * corners[1].inverse_w
-                + w[2] * corners[2].inverse_w;
-            let z = w[0] * corners[0].z + w[1] * corners[1].z + w[2] * corners[2].z + offset;
-            depths[lane] = z.clamp(0.0, 1.0);
-            let (x, y) = positions[lane];
-            self.machine.set_float(self.coord, lane, x as f32 + 0.5);
-            self.machine.set_float(self.coord + 1, lane, y as f32 + 0.5);
-            self.machine.set_float(self.coord + 2, lane, depths[lane]);
-            self.machine.set_float(self.coord + 3, lane, inverse_w);
-            self.machine.set(self.front_facing, lane, u32::from(front));
-            if let Some(coords) = point {
-                self.machine
-                    .set_float(self.point_coord, lane, coords[lane][0]);
-                self.machine
-                    .set_float(self.point_coord + 1, lane, coords[lane][1]);
-            }
-            // perspective-correct weights
-            let perspective = if inverse_w != 0.0 {
-                [
-                    w[0] * corners[0].inverse_w / inverse_w,
-                    w[1] * corners[1].inverse_w / inverse_w,
-                    w[2] * corners[2].inverse_w / inverse_w,
-                ]
-            } else {
-                w
-            };
-            let mut word = 0;
-            for link in &self.draw.links {
-                for index in 0..link.count {
-                    let value = if self.flat[word] {
-                        corners[0].words[word]
-                    } else {
-                        let read = |corner: &Windowed| f32::from_bits(corner.words[word]);
-                        (perspective[0] * read(corners[0])
-                            + perspective[1] * read(corners[1])
-                            + perspective[2] * read(corners[2]))
-                        .to_bits()
-                    };
-                    self.machine.set(link.to + index, lane, value);
-                    word += 1;
+    ) {
+        let memory = &mut self.machine.memory;
+        let mut set = |slot: usize, values: [f32; LANES]| {
+            memory[slot] = Lanes(values.map(f32::to_bits));
+        };
+        let inverse_w = weights.map(|w| {
+            w[0] * corners[0].inverse_w + w[1] * corners[1].inverse_w + w[2] * corners[2].inverse_w
+        });
+        set(self.coord, positions.map(|(x, _)| x as f32 + 0.5));
+        set(self.coord + 1, positions.map(|(_, y)| y as f32 + 0.5));
+        set(self.coord + 2, *depths);
+        set(self.coord + 3, inverse_w);
+        if let Some(coords) = point {
+            set(self.point_coord, coords.map(|coord| coord[0]));
+            set(self.point_coord + 1, coords.map(|coord| coord[1]));
+        }
+        // perspective-correct weights, one corner after the other
+        let shares: [[f32; LANES]; 3] = std::array::from_fn(|corner| {
+            std::array::from_fn(|lane| {
+                let weight = weights[lane][corner];
+                if inverse_w[lane] != 0.0 {
+                    weight * corners[corner].inverse_w / inverse_w[lane]
+                } else {
+                    weight
                 }
+            })
+        });
+        let mut word = 0;
+        for link in &self.draw.links {
+            for index in 0..link.count {
+                memory[link.to + index] = if link.flat {
+                    Lanes([corners[0].words[word]; LANES])
+                } else {
+                    let [a, b, c] = corners.map(|corner| f32::from_bits(corner.words[word]));
+                    Lanes(std::array::from_fn(|lane| {
+                        (shares[0][lane] * a + shares[1][lane] * b + shares[2][lane] * c).to_bits()
+                    }))
+                };
+                word += 1;
             }
         }
-        depths
+        memory[self.front_facing] = Lanes([u32::from(front); LANES]);
     }
 
     // shades a quad and sends the covered lanes on
@@ -1284,12 +1324,12 @@ impl<'a, 't> Fragments<'a, 't> {
         positions: &[(i32, i32); LANES],
         mask: u8,
         weights: &[[f32; 3]; LANES],
-        corners: &[&Windowed; 3],
+        corners: &[&Windowed<'_>; 3],
         front: bool,
         offset: f32,
         point: Option<[[f32; 2]; LANES]>,
     ) {
-        let depths = self.interpolate(positions, weights, corners, front, offset, point);
+        let depths = Self::depths(weights, corners, offset);
         let mut mask = mask;
         // with no shader depth and no stencil, fragments that fail the depth test need no shading
         if self.draw.frag_depth.is_none()
@@ -1309,6 +1349,7 @@ impl<'a, 't> Fragments<'a, 't> {
                 return;
             }
         }
+        self.interpolate(positions, weights, &depths, corners, front, point);
         let module = self.draw.fragment.module;
         let discarded = module.run(&mut self.machine);
         let alive = mask & !discarded;
@@ -1335,12 +1376,12 @@ impl<'a, 't> Fragments<'a, 't> {
         positions: &[(i32, i32); LANES],
         mask: u8,
         weights: &[[f32; 3]; LANES],
-        corners: &[&Windowed; 3],
+        corners: &[&Windowed<'_>; 3],
         front: bool,
         offset: f32,
         point: Option<[[f32; 2]; LANES]>,
     ) {
-        let depths = self.interpolate(positions, weights, corners, front, offset, point);
+        let depths = Self::depths(weights, corners, offset);
         let pipeline = self.pipeline;
         let mut coverage = self.coverage;
         for (lane, covered) in coverage.iter_mut().enumerate() {
@@ -1377,6 +1418,7 @@ impl<'a, 't> Fragments<'a, 't> {
         if coverage == [0; LANES] {
             return;
         }
+        self.interpolate(positions, weights, &depths, corners, front, point);
         let module = self.draw.fragment.module;
         let discarded = module.run(&mut self.machine);
         // alpha to coverage reads the color going to the first draw buffer
@@ -1420,6 +1462,13 @@ impl<'a, 't> Fragments<'a, 't> {
                 let Some(Some(level)) = self.target.colors.get_mut(buffer) else {
                     continue;
                 };
+                if pipeline.overwrites() {
+                    let texel = color(&self.machine, pipeline, slot, lane, level.format, [0.0; 4]);
+                    for sample in samples(kept) {
+                        level.set_sample(x, y, sample, texel);
+                    }
+                    continue;
+                }
                 // samples that hold the same color, as most of a pixel's do, blend alike
                 let mut last: Option<([f32; 4], [f32; 4])> = None;
                 for sample in samples(kept) {
@@ -1463,7 +1512,11 @@ impl<'a, 't> Fragments<'a, 't> {
             let Some(Some(level)) = self.target.colors.get_mut(buffer) else {
                 continue;
             };
-            let destination = level.get(x, y);
+            let destination = if pipeline.overwrites() {
+                [0.0; 4]
+            } else {
+                level.get(x, y)
+            };
             let texel = color(
                 &self.machine,
                 pipeline,
@@ -1477,19 +1530,67 @@ impl<'a, 't> Fragments<'a, 't> {
     }
 }
 
+// whether a pixel is inside of [left, bottom, right, top]
+#[inline]
+fn within([x0, y0, x1, y1]: [i32; 4], (x, y): (i32, i32)) -> bool {
+    x >= x0 && x < x1 && y >= y0 && y < y1
+}
+
+#[inline]
+fn center(pixel: i32) -> i64 {
+    i64::from(pixel) * SUBPIXEL as i64 + (SUBPIXEL / 2.0) as i64
+}
+
+#[inline]
+fn covers(edges: &[(i64, i64, i64); 3], x: i64, y: i64) -> bool {
+    edges
+        .iter()
+        .all(|&(a, b, constant)| a * x + b * y + constant >= 0)
+}
+
+// calls back with the 2x2 quads of a rectangle that a triangle may touch, and whether all of
+// the quad is inside of the triangle
+#[inline(always)]
+fn quads(
+    edges: &[(i64, i64, i64); 3],
+    [x0, y0, x1, y1]: [i32; 4],
+    mut quad: impl FnMut(i32, i32, bool),
+) {
+    let pixel = SUBPIXEL as i64;
+    // how much an edge function changes from the middle of a quad to its farthest corner
+    let reach = edges.map(|(a, b, _)| (a.abs() + b.abs()) * pixel);
+    let (left, bottom) = (x0 & !1, y0 & !1);
+    let last = i64::from(x1 - left - 1) / 2;
+    for y in (bottom..y1).step_by(2) {
+        // the first and the last quad of the row that no edge has all of outside
+        let (mut from, mut to) = (0, last);
+        let middles = std::array::from_fn::<_, 3, _>(|index| {
+            let (a, b, constant) = edges[index];
+            let middle = a * i64::from(left + 1) * pixel + b * i64::from(y + 1) * pixel + constant;
+            let (step, most) = (a * 2 * pixel, middle + reach[index]);
+            match step.cmp(&0) {
+                Ordering::Greater => from = from.max((step - 1 - most).div_euclid(step)),
+                Ordering::Less => to = to.min(most.div_euclid(-step)),
+                Ordering::Equal if most < 0 => to = -1,
+                Ordering::Equal => {}
+            }
+            (middle, step)
+        });
+        for index in from..=to {
+            let whole = middles
+                .iter()
+                .zip(reach)
+                .all(|((middle, step), reach)| middle + step * index >= reach);
+            quad(left + index as i32 * 2, y, whole);
+        }
+    }
+}
+
 // which samples of a pixel are inside a triangle's edges
 fn covered_samples(edges: &[(i64, i64, i64); 3], x: i32, y: i32) -> u8 {
-    let (step, half) = (SUBPIXEL as i64, (SUBPIXEL / 2.0) as i64);
     let mut covered = 0_u8;
     for (sample, (ox, oy)) in SAMPLE_OFFSETS.iter().enumerate() {
-        let (px, py) = (
-            i64::from(x) * step + half + ox,
-            i64::from(y) * step + half + oy,
-        );
-        let within = edges
-            .iter()
-            .all(|&(a, b, constant)| a * px + b * py + constant >= 0);
-        covered |= u8::from(within) << sample;
+        covered |= u8::from(covers(edges, center(x) + ox, center(y) + oy)) << sample;
     }
     covered
 }
@@ -1510,7 +1611,7 @@ fn weights_at(p: &[(i64, i64); 3], px: i32, py: i32, scale: f32) -> [f32; 3] {
 
 // how depth changes over a pixel in x and y, from the plane through the three corners
 #[inline(always)]
-fn depth_slope(c: &[&Windowed; 3]) -> (f32, f32) {
+fn depth_slope(c: &[&Windowed<'_>; 3]) -> (f32, f32) {
     let (ax, ay, az) = (c[1].x - c[0].x, c[1].y - c[0].y, c[1].z - c[0].z);
     let (bx, by, bz) = (c[2].x - c[0].x, c[2].y - c[0].y, c[2].z - c[0].z);
     let determinant = ax * by - bx * ay;

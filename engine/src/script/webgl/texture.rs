@@ -394,7 +394,7 @@ impl Format {
                         return value;
                     }
                     let scale = ((1_u64 << bits) - 1) as f32;
-                    (value * scale).round() / scale
+                    nearest(value * scale) / scale
                 }
                 Kind::Snorm => {
                     let scale = ((1_u32 << (bits - 1)) - 1) as f32;
@@ -470,6 +470,25 @@ pub(crate) fn is_type(kind: u32) -> bool {
     )
 }
 
+// what `round` gives for a number of zero or more, without the call it takes on processors
+// that may lack an instruction for it
+#[inline]
+pub(crate) fn nearest(value: f32) -> f32 {
+    let whole = value as i64 as f32;
+    if value - whole >= 0.5 {
+        whole + 1.0
+    } else {
+        whole
+    }
+}
+
+// the same for `floor`, of any number, as an integer
+#[inline]
+fn floor(value: f32) -> i64 {
+    let whole = value as i64;
+    whole.saturating_sub(i64::from(whole as f32 > value))
+}
+
 pub(crate) fn half(value: f32) -> f32 {
     super::super::typed::half_value(super::super::typed::half_bits(f64::from(value))) as f32
 }
@@ -491,10 +510,12 @@ pub(crate) fn from_srgb(encoded: f32) -> f32 {
 }
 
 // the stored texels of a level: four bytes each for a format of eight bits or fewer per
-// channel, as a GPU keeps it, and four floats for the rest; sRGB bytes hold encoded values
+// channel, as a GPU keeps it, a depth with a stencil value, and four floats for the rest; sRGB
+// bytes hold encoded values
 #[derive(Clone)]
 pub(crate) enum Texels {
     Bytes(Vec<[u8; 4]>),
+    Depths(Vec<[f32; 2]>),
     Floats(Vec<[f32; 4]>),
 }
 
@@ -505,12 +526,21 @@ pub(crate) const SAMPLE_COUNT: u32 = 4;
 // a run of a level's texels to read and write, such as a band of an attachment
 pub(crate) enum TexelsMut<'a> {
     Bytes(&'a mut [[u8; 4]]),
+    Depths(&'a mut [[f32; 2]]),
     Floats(&'a mut [[f32; 4]]),
 }
 
 // whether a format's values fit a byte per channel
 fn compact(format: Format) -> bool {
     matches!(format.kind, Kind::Unorm | Kind::Srgb) && format.bits.iter().all(|&bits| bits <= 8)
+}
+
+fn from_depth([depth, stencil]: [f32; 2]) -> [f32; 4] {
+    [depth, stencil, 0.0, 1.0]
+}
+
+fn to_depth([depth, stencil, ..]: [f32; 4]) -> [f32; 2] {
+    [depth, stencil]
 }
 
 fn srgb_table() -> &'static [f32; 256] {
@@ -561,6 +591,7 @@ impl TexelsMut<'_> {
     pub(crate) fn get(&self, index: usize, srgb: bool) -> [f32; 4] {
         match self {
             TexelsMut::Bytes(texels) => from_bytes(texels[index], srgb),
+            TexelsMut::Depths(texels) => from_depth(texels[index]),
             TexelsMut::Floats(texels) => texels[index],
         }
     }
@@ -569,6 +600,7 @@ impl TexelsMut<'_> {
     pub(crate) fn set(&mut self, index: usize, value: [f32; 4], srgb: bool) {
         match self {
             TexelsMut::Bytes(texels) => texels[index] = to_bytes(value, srgb),
+            TexelsMut::Depths(texels) => texels[index] = to_depth(value),
             TexelsMut::Floats(texels) => texels[index] = value,
         }
     }
@@ -579,6 +611,7 @@ impl<'a> TexelsMut<'a> {
     pub(crate) fn chunks(self, size: usize) -> Vec<TexelsMut<'a>> {
         match self {
             TexelsMut::Bytes(texels) => texels.chunks_mut(size).map(TexelsMut::Bytes).collect(),
+            TexelsMut::Depths(texels) => texels.chunks_mut(size).map(TexelsMut::Depths).collect(),
             TexelsMut::Floats(texels) => texels.chunks_mut(size).map(TexelsMut::Floats).collect(),
         }
     }
@@ -610,6 +643,8 @@ impl Level {
         let count = width as usize * height as usize * depth as usize;
         let texels = if compact(format) {
             Texels::Bytes(vec![to_bytes(blank, format.kind == Kind::Srgb); count])
+        } else if !format.is_color() {
+            Texels::Depths(vec![to_depth(blank); count])
         } else {
             Texels::Floats(vec![blank; count])
         };
@@ -638,6 +673,8 @@ impl Level {
                     .map(|texel| to_bytes(texel, srgb))
                     .collect(),
             )
+        } else if !format.is_color() {
+            Texels::Depths(texels.into_iter().map(to_depth).collect())
         } else {
             Texels::Floats(texels)
         };
@@ -664,6 +701,7 @@ impl Level {
     pub(crate) fn get(&self, index: usize) -> [f32; 4] {
         match &self.texels {
             Texels::Bytes(texels) => from_bytes(texels[index], self.srgb()),
+            Texels::Depths(texels) => from_depth(texels[index]),
             Texels::Floats(texels) => texels[index],
         }
     }
@@ -673,6 +711,7 @@ impl Level {
         let srgb = self.srgb();
         match &mut self.texels {
             Texels::Bytes(texels) => texels[index] = to_bytes(value, srgb),
+            Texels::Depths(texels) => texels[index] = to_depth(value),
             Texels::Floats(texels) => texels[index] = value,
         }
     }
@@ -686,6 +725,7 @@ impl Level {
         let srgb = self.srgb();
         match &mut self.texels {
             Texels::Bytes(texels) => texels.fill(to_bytes(value, srgb)),
+            Texels::Depths(texels) => texels.fill(to_depth(value)),
             Texels::Floats(texels) => texels.fill(value),
         }
     }
@@ -706,6 +746,11 @@ impl Level {
                     texels[row + x0..row + x1].fill(bytes);
                 }
             }
+            Texels::Depths(texels) => {
+                for row in rows {
+                    texels[row + x0..row + x1].fill(to_depth(value));
+                }
+            }
             Texels::Floats(texels) => {
                 for row in rows {
                     texels[row + x0..row + x1].fill(value);
@@ -720,6 +765,7 @@ impl Level {
         let range = layer as usize * plane..(layer as usize + 1) * plane;
         match &mut self.texels {
             Texels::Bytes(texels) => TexelsMut::Bytes(&mut texels[range]),
+            Texels::Depths(texels) => TexelsMut::Depths(&mut texels[range]),
             Texels::Floats(texels) => TexelsMut::Floats(&mut texels[range]),
         }
     }
@@ -728,6 +774,7 @@ impl Level {
     pub(crate) fn samples_mut(&mut self) -> TexelsMut<'_> {
         match &mut self.texels {
             Texels::Bytes(texels) => TexelsMut::Bytes(texels),
+            Texels::Depths(texels) => TexelsMut::Depths(texels),
             Texels::Floats(texels) => TexelsMut::Floats(texels),
         }
     }
@@ -735,7 +782,23 @@ impl Level {
     // a multisampled level as one sample a pixel: the average of a color's samples, in
     // linear light, and the first sample of a depth or stencil value
     pub(crate) fn resolved(&self) -> Level {
-        let count = SAMPLE_COUNT as usize;
+        const COUNT: usize = SAMPLE_COUNT as usize;
+        // most pixels have one color in every sample, which is then their mean
+        let bytes = |texels: &[[u8; 4]], mean: &dyn Fn(&[[u8; 4]; COUNT]) -> [u8; 4]| {
+            let pixels = texels.as_chunks::<COUNT>().0.iter();
+            Texels::Bytes(
+                pixels
+                    .map(|samples| {
+                        let whole = samples.map(u32::from_ne_bytes);
+                        if whole == [whole[0]; COUNT] {
+                            samples[0]
+                        } else {
+                            mean(samples)
+                        }
+                    })
+                    .collect(),
+            )
+        };
         // pairwise, so four equal samples average to exactly their value
         let mean = |samples: [[f32; 4]; 4]| -> [f32; 4] {
             std::array::from_fn(|channel| {
@@ -746,41 +809,24 @@ impl Level {
             })
         };
         let texels = match &self.texels {
-            Texels::Bytes(texels) if self.srgb() => Texels::Bytes(
-                texels
-                    .chunks_exact(count)
-                    .map(|samples| {
-                        to_bytes(
-                            mean(std::array::from_fn(|sample| {
-                                from_bytes(samples[sample], true)
-                            })),
-                            true,
-                        )
-                    })
-                    .collect(),
-            ),
-            Texels::Bytes(texels) => Texels::Bytes(
-                texels
-                    .chunks_exact(count)
-                    .map(|samples| {
-                        std::array::from_fn(|channel| {
-                            let sum: u32 = samples
-                                .iter()
-                                .map(|sample| u32::from(sample[channel]))
-                                .sum();
-                            ((sum + 2) / 4) as u8
-                        })
-                    })
-                    .collect(),
-            ),
-            Texels::Floats(texels) if self.format.is_color() => Texels::Floats(
-                texels
-                    .chunks_exact(count)
-                    .map(|samples| mean(std::array::from_fn(|sample| samples[sample])))
-                    .collect(),
-            ),
+            Texels::Bytes(texels) if self.srgb() => bytes(texels, &|samples| {
+                to_bytes(mean(samples.map(|sample| from_bytes(sample, true))), true)
+            }),
+            Texels::Bytes(texels) => bytes(texels, &|samples| {
+                std::array::from_fn(|channel| {
+                    let sum: u32 = samples
+                        .iter()
+                        .map(|sample| u32::from(sample[channel]))
+                        .sum();
+                    ((sum + 2) / 4) as u8
+                })
+            }),
             Texels::Floats(texels) => {
-                Texels::Floats(texels.iter().step_by(count).copied().collect())
+                let pixels = texels.as_chunks::<COUNT>().0.iter();
+                Texels::Floats(pixels.map(|samples| mean(*samples)).collect())
+            }
+            Texels::Depths(texels) => {
+                Texels::Depths(texels.iter().step_by(COUNT).copied().collect())
             }
         };
         Level {
@@ -790,12 +836,21 @@ impl Level {
         }
     }
 
+    // the texels of a level that keeps plain bytes
+    pub(crate) fn bytes(&self) -> Option<&[[u8; 4]]> {
+        match &self.texels {
+            Texels::Bytes(texels) if !self.srgb() => Some(texels),
+            _ => None,
+        }
+    }
+
     // one layer as a level of its own
     pub(crate) fn layer(&self, layer: u32) -> Level {
         let plane = self.width as usize * self.height as usize;
         let range = layer as usize * plane..(layer as usize + 1) * plane;
         let texels = match &self.texels {
             Texels::Bytes(texels) => Texels::Bytes(texels[range].to_vec()),
+            Texels::Depths(texels) => Texels::Depths(texels[range].to_vec()),
             Texels::Floats(texels) => Texels::Floats(texels[range].to_vec()),
         };
         Level {
@@ -1079,6 +1134,9 @@ pub(crate) struct Bound<'a> {
 }
 
 fn wrap(coordinate: i64, size: u32, mode: u32) -> u32 {
+    if (0..i64::from(size)).contains(&coordinate) {
+        return coordinate as u32;
+    }
     let size = i64::from(size);
     (match mode {
         REPEAT => coordinate.rem_euclid(size),
@@ -1197,28 +1255,18 @@ impl Bound<'_> {
         if three {
             let w = r * level.depth as f32;
             if !linear {
-                let z = wrap(w.floor() as i64, level.depth, self.params.wrap[2]);
-                return reference_test(self.fetch_level(
-                    level,
-                    u.floor() as i64,
-                    v.floor() as i64,
-                    z,
-                ));
+                let z = wrap(floor(w), level.depth, self.params.wrap[2]);
+                return reference_test(self.fetch_level(level, floor(u), floor(v), z));
             }
             let (u, v, w) = (u - 0.5, v - 0.5, w - 0.5);
-            let (x0, y0, z0) = (u.floor(), v.floor(), w.floor());
-            let (fx, fy, fz) = (u - x0, v - y0, w - z0);
+            let (x0, y0, z0) = (floor(u), floor(v), floor(w));
+            let (fx, fy, fz) = (u - x0 as f32, v - y0 as f32, w - z0 as f32);
             let mut sum = [0.0_f32; 4];
             for (dz, wz) in [(0, 1.0 - fz), (1, fz)] {
-                let z = wrap(z0 as i64 + dz, level.depth, self.params.wrap[2]);
+                let z = wrap(z0 + dz, level.depth, self.params.wrap[2]);
                 for (dy, wy) in [(0, 1.0 - fy), (1, fy)] {
                     for (dx, wx) in [(0, 1.0 - fx), (1, fx)] {
-                        let texel = reference_test(self.fetch_level(
-                            level,
-                            x0 as i64 + dx,
-                            y0 as i64 + dy,
-                            z,
-                        ));
+                        let texel = reference_test(self.fetch_level(level, x0 + dx, y0 + dy, z));
                         let weight = wx * wy * wz;
                         for channel in 0..4 {
                             sum[channel] += texel[channel] * weight;
@@ -1234,28 +1282,16 @@ impl Bound<'_> {
             0
         };
         if !linear {
-            return reference_test(self.fetch_level(level, u.floor() as i64, v.floor() as i64, z));
+            return reference_test(self.fetch_level(level, floor(u), floor(v), z));
         }
         let (u, v) = (u - 0.5, v - 0.5);
-        let (x0, y0) = (u.floor(), v.floor());
-        let (fx, fy) = (u - x0, v - y0);
+        let (x0, y0) = (floor(u), floor(v));
+        let (fx, fy) = (u - x0 as f32, v - y0 as f32);
         let corners = [
-            (
-                self.fetch_level(level, x0 as i64, y0 as i64, z),
-                (1.0 - fx) * (1.0 - fy),
-            ),
-            (
-                self.fetch_level(level, x0 as i64 + 1, y0 as i64, z),
-                fx * (1.0 - fy),
-            ),
-            (
-                self.fetch_level(level, x0 as i64, y0 as i64 + 1, z),
-                (1.0 - fx) * fy,
-            ),
-            (
-                self.fetch_level(level, x0 as i64 + 1, y0 as i64 + 1, z),
-                fx * fy,
-            ),
+            (self.fetch_level(level, x0, y0, z), (1.0 - fx) * (1.0 - fy)),
+            (self.fetch_level(level, x0 + 1, y0, z), fx * (1.0 - fy)),
+            (self.fetch_level(level, x0, y0 + 1, z), (1.0 - fx) * fy),
+            (self.fetch_level(level, x0 + 1, y0 + 1, z), fx * fy),
         ];
         let mut sum = [0.0_f32; 4];
         for (texel, weight) in corners {

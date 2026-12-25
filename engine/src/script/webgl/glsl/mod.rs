@@ -38,7 +38,7 @@ pub(crate) use compile::{Base, Module, Stage, Ty, compile};
 pub(crate) use exec::NoTextures;
 use native::Native;
 
-pub(crate) use exec::{LANES, Lod, Machine, SamplerKind, Textures};
+pub(crate) use exec::{LANES, Lanes, Lod, Machine, SamplerKind, Textures};
 
 impl Module {
     // a machine with this module's memory as it is before main, or with uniforms set in it
