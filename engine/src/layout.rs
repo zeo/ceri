@@ -10645,7 +10645,8 @@ struct TableAutoRowMeta {
 struct KeptAnswers {
     // none where no answer outlives its pass; the font set is held so its address stays its
     under: Option<(KeptUnder, Rc<crate::font::FontSet>)>,
-    hovered: Option<NodeId>,
+    // the hovered element and all that held it then
+    hovered: Vec<NodeId>,
     transitions: Shared<BTreeMap<(NodeId, AnimatableProperty), TransitionState>>,
     animation_clocks: Shared<BTreeMap<NodeId, crate::css::RunClocks>>,
     passes: u64,
@@ -10922,6 +10923,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             && !stylesheet.has_container_queries()
             && !crate::css::is_print_media()
             && !stylesheet.has_css_counters();
+        let hovered_chain = state.hovered_chain(document);
         let fonts = crate::font::active_fonts();
         let under = lasting.then(|| KeptUnder {
             stylesheet: stylesheet.identity(),
@@ -10948,10 +10950,10 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         } else {
             // a pointer move restyles a few subtrees, and with them the chain above each, as
             // does an element that starts or stops moving
-            let hovered = if kept.hovered == state.hovered {
+            let hovered = if kept.hovered == hovered_chain {
                 Some(Vec::new())
             } else {
-                stylesheet.hover_reach(document, kept.hovered, state.hovered)
+                stylesheet.hover_reach(document, &kept.hovered, &hovered_chain)
             };
             match hovered {
                 Some(mut roots) => {
@@ -10985,7 +10987,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         if kept.under.is_some() {
             drop_reached_answers(&mut kept, document, stylesheet);
         }
-        kept.hovered = state.hovered;
+        kept.hovered = hovered_chain;
         kept.transitions = state.transitions.clone();
         kept.animation_clocks = state.animation_clocks.clone();
         kept.passes += 1;
@@ -37017,6 +37019,35 @@ mod tests {
                 assert_eq!((rect.x, rect.y), (90.0, 20.0), "{id} in {display}");
             }
         }
+    }
+
+    // the element under the pointer may be gone by the time the pointer moves on
+    #[test]
+    fn what_held_a_removed_element_stops_being_hovered() {
+        let mut document = Document::parse_markup(
+            r#"<style>#outer:hover { height: 30px }</style>
+            <div id="outer"><div><p id="in">x</p></div></div>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let id = |document: &Document, id| document.find_element_by_id(id).expect("element");
+        let (outer, inner) = (id(&document, "outer"), id(&document, "in"));
+        let mut state = StyleState {
+            hovered: Some(inner),
+            ..StyleState::default()
+        };
+        let height = |document: &Document, state: &StyleState| {
+            let layout = layout_with_state(document, &stylesheet, viewport, state);
+            layout.find_node_boxes(outer)[0].rect.height
+        };
+        assert_eq!(height(&document, &state), 30.0);
+        document.remove(inner);
+        state.hovered = None;
+        assert_eq!(height(&document, &state), 0.0);
     }
 
     // what stands below or beside a change is moved, save where a box in it is placed against

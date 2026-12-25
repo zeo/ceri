@@ -3135,7 +3135,8 @@ struct Cascades {
     matching: Option<Matching>,
     // the document's change stamp when the matching was last checked
     since: u64,
-    hovered: Option<NodeId>,
+    // the hovered element and all that held it then
+    hovered: Vec<NodeId>,
     // the style pass the matching was last checked in
     pass: u64,
     entries: HashMap<(NodeId, u32), KeptCascade>,
@@ -5069,6 +5070,11 @@ impl StyleState {
         self.forced
             .get(&node)
             .is_some_and(|classes| classes.contains(class))
+    }
+
+    // the hovered element and all that holds it, innermost first
+    pub(crate) fn hovered_chain(&self, document: &Document) -> Vec<NodeId> {
+        std::iter::successors(self.hovered, |&node| document.event_parent(node)).collect()
     }
 
     fn is_hovered(&self, document: &Document, node: NodeId) -> bool {
@@ -15342,13 +15348,9 @@ impl Stylesheet {
     pub(crate) fn hover_reach(
         &self,
         document: &Document,
-        from: Option<NodeId>,
-        to: Option<NodeId>,
+        left: &[NodeId],
+        entered: &[NodeId],
     ) -> Option<Vec<NodeId>> {
-        let chain = |node: Option<NodeId>| {
-            std::iter::successors(node, |&node| document.event_parent(node)).collect::<Vec<_>>()
-        };
-        let (left, entered) = (chain(from), chain(to));
         let changed = left
             .iter()
             .filter(|node| !entered.contains(node))
@@ -15990,9 +15992,10 @@ impl Stylesheet {
                     cascades.has_answers.clear();
                     cascades.matching = Some(matching);
                 }
-                if cascades.hovered != state.hovered {
+                let hovered = state.hovered_chain(document);
+                if cascades.hovered != hovered {
                     cascades.has_answers.clear();
-                    match self.hover_reach(document, cascades.hovered, state.hovered) {
+                    match self.hover_reach(document, &cascades.hovered, &hovered) {
                         Some(roots) => {
                             let restyled = roots
                                 .iter()
@@ -16008,7 +16011,7 @@ impl Stylesheet {
                         }
                     }
                 }
-                cascades.hovered = state.hovered;
+                cascades.hovered = hovered;
                 cascades.pass = pass;
                 cascades.since = document.change_stamp();
             }
