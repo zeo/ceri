@@ -3237,6 +3237,35 @@ const AHEAD: usize = 3;
 const NEAR: f64 = 0.0005;
 // short forward seeks step through the active stream instead of flushing the codec
 const FORWARD_STEP: f64 = 0.5;
+// how long the decoder follows the playback clock on its own while the page is busy
+const UNWATCHED: std::time::Duration = std::time::Duration::from_secs(2);
+
+// where playback stood when the page last looked, so frames a busy page misses are let go in
+// time rather than held until it looks again
+#[derive(Clone, Copy)]
+pub(crate) struct PlaybackClock {
+    pub(crate) at: std::time::Instant,
+    pub(crate) time: f64,
+    pub(crate) rate: f64,
+    // playback goes no further than this until more is buffered
+    pub(crate) limit: f64,
+}
+
+impl PlaybackClock {
+    fn now(&self) -> f64 {
+        let gone = self.at.elapsed().min(UNWATCHED).as_secs_f64();
+        (self.time + gone * self.rate).min(self.limit)
+    }
+
+    // how long until a frame is due, none when the clock stops before it
+    fn until(&self, time: f64) -> Option<std::time::Duration> {
+        if self.rate <= 0.0 || time > self.limit {
+            return None;
+        }
+        let due = std::time::Duration::try_from_secs_f64((time - self.time) / self.rate).ok()?;
+        (due <= UNWATCHED).then(|| due.saturating_sub(self.at.elapsed()))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Seek {
@@ -3266,6 +3295,10 @@ pub(crate) struct TrackState {
     closed: bool,
     // the last paint showed the frames as a plane, so a surface needs no reading back
     pub(crate) planed: bool,
+    // set while a live page plays the frames
+    pub(crate) clock: Option<PlaybackClock>,
+    // frames whose time passed before the page took them
+    pub(crate) dropped: u64,
 }
 
 impl TrackState {
@@ -3275,8 +3308,19 @@ impl TrackState {
             target,
             forward: false,
         });
+        self.clock = None;
         self.frames.clear();
         self.ended = false;
+    }
+
+    // lets go of frames that a later one already due stands in for
+    fn drop_late(&mut self) {
+        let Some(clock) = self.clock else { return };
+        let now = clock.now();
+        while self.frames.get(1).is_some_and(|(at, _)| *at <= now + NEAR) {
+            self.frames.pop_front();
+            self.dropped += 1;
+        }
     }
 
     // the newest frame due at time, or the first one after a seek when the seek just landed
@@ -3290,6 +3334,8 @@ impl TrackState {
             .front()
             .is_some_and(|(at, _)| *at <= time + NEAR)
         {
+            // what a seek steps over was never meant to show
+            self.dropped += u64::from(!first && taken.is_some());
             taken = self.frames.pop_front();
         }
         taken
@@ -3348,6 +3394,7 @@ impl Track {
             0.0
         };
         let mut state = self.lock();
+        state.clock = None;
         if state.wanted.is_none()
             && let (Some((front, _)), Some((back, _))) = (state.frames.front(), state.frames.back())
             && *front <= seconds + NEAR
@@ -3414,14 +3461,32 @@ fn decode(opened: Result<Box<dyn VideoReader>, String>, shared: &Shared, waker: 
     loop {
         let (wanted, planed, revision) = {
             let mut state = shared.lock();
-            while !state.closed
-                && state.wanted.is_none()
-                && (state.ended || state.frames.len() >= AHEAD)
-            {
-                state = shared
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+            loop {
+                state.drop_late();
+                if state.closed
+                    || state.wanted.is_some()
+                    || !(state.ended || state.frames.len() >= AHEAD)
+                {
+                    break;
+                }
+                let next_due = match (state.clock, state.frames.get(1)) {
+                    (Some(clock), Some((at, _))) if !state.ended => clock.until(*at),
+                    _ => None,
+                };
+                state = match next_due {
+                    Some(due) => {
+                        let due = due.max(std::time::Duration::from_millis(1));
+                        shared
+                            .changed
+                            .wait_timeout(state, due)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0
+                    }
+                    None => shared
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner),
+                };
             }
             if state.closed {
                 return;
@@ -9758,6 +9823,56 @@ mod tests {
             state.reached == 3 && !state.frames.is_empty()
         });
         assert_eq!(seeks.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn frames_a_busy_page_misses_are_dropped_and_counted_by_the_decoder() {
+        let track = Track::open(
+            Arc::new(CountingDecoder {
+                seeks: Arc::new(AtomicUsize::new(0)),
+                frames: 600,
+                step: 0.01,
+            }),
+            MediaSource::Bytes {
+                body: Vec::new().into(),
+                mime_type: "video/mp4".into(),
+            },
+            None,
+        );
+        wait_until(|| track.lock().frames.len() >= AHEAD);
+        // nothing moves on without a clock
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(track.lock().frames.front().expect("a frame").0, 0.0);
+
+        track.lock().clock = Some(PlaybackClock {
+            at: std::time::Instant::now(),
+            time: 0.0,
+            rate: 1.0,
+            limit: 0.3,
+        });
+        // the page looks at nothing, and the frame for the end of what is buffered waits for it
+        wait_until(|| track.0.lock().dropped == 30);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut state = track.lock();
+        assert_eq!(state.dropped, 30);
+        let (at, _) = state.take_frame(0.3, false).expect("the due frame");
+        assert!((at - 0.3).abs() < 1e-6, "{at}");
+        assert_eq!(state.dropped, 30);
+    }
+
+    #[test]
+    fn late_frames_count_as_dropped_except_those_a_seek_steps_over() {
+        for (first, dropped) in [(false, 2), (true, 0)] {
+            let mut state = TrackState::default();
+            for index in 0..4 {
+                let image = Arc::new(Image::new(1, 1));
+                let at = f64::from(index) * 0.1;
+                state.frames.push_back((at, Picture::from_image(image)));
+            }
+            let (at, _) = state.take_frame(0.25, first).expect("the due frame");
+            assert!((at - 0.2).abs() < 1e-6, "{at}");
+            assert_eq!(state.dropped, dropped);
+        }
     }
 
     #[test]

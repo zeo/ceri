@@ -14,8 +14,8 @@ use crate::layout::ImageLayer;
 use crate::media_controls::{Action, Display as ControlDisplay, Kind as ControlKind};
 use crate::sound::{AudioChunk, AudioInfo, AudioReader, Sound};
 use crate::video::{
-    MediaBytes, MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Picture, Track, VideoFrame,
-    VideoReader, VideoSurface,
+    MediaBytes, MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Picture, PlaybackClock, Track,
+    VideoFrame, VideoReader, VideoSurface,
 };
 
 mod hls;
@@ -419,6 +419,8 @@ struct MediaElement {
     waiters: Vec<PromiseHandle>,
     // frames shown since the element was made, and the callbacks waiting on the next one
     presented: u64,
+    // frames whose time passed before they could show
+    dropped: u64,
     frame_callbacks: Vec<(u64, Value)>,
     text_tracks: Option<ObjectHandle>,
     added_tracks: Vec<ObjectHandle>,
@@ -466,6 +468,7 @@ impl MediaElement {
             reported: 0,
             waiters: Vec::new(),
             presented: 0,
+            dropped: 0,
             frame_callbacks: Vec::new(),
             text_tracks: None,
             added_tracks: Vec::new(),
@@ -722,6 +725,7 @@ impl MediaElement {
                     }
                     done = state.exhausted();
                 }
+                self.dropped += std::mem::take(&mut state.dropped);
                 exhausted &= done;
                 landed &= self.shown || done;
             }
@@ -814,6 +818,20 @@ impl MediaElement {
     }
 
     // the speakers open while it plays and follow its clock while that runs
+    // tells the decoder thread where playback stands, or that nothing plays the frames
+    fn pace_pictures(&self, now: u64, followed: bool) {
+        let Some(track) = &self.track else { return };
+        let clock = (followed && self.anchor.is_some()).then(|| PlaybackClock {
+            at: std::time::Instant::now(),
+            time: self.current_time(now),
+            rate: self.rate,
+            limit: self
+                .window()
+                .map_or(f64::INFINITY, |stream| stream.limit(self.position)),
+        });
+        track.lock().clock = clock;
+    }
+
     fn follow_sound(&mut self, now: u64, muted: bool, audio: &AudioState) {
         let time = self.current_time(now);
         let clock = self.anchor.map(|anchor| (self.position, anchor, self.rate));
@@ -1965,6 +1983,7 @@ impl ScriptRuntime {
             .map(|(node, _)| *node)
             .collect::<Vec<_>>();
         let windowed = self.picture_in_picture_element();
+        let (live, visible) = (self.page_time.live, self.visible);
         let mut frames = 0;
         for node in nodes {
             let (connected, autoplay, looped, muted) = {
@@ -2011,6 +2030,8 @@ impl ScriptRuntime {
             let audio = &self.audio;
             let effective_muted = self.host_muted || muted;
             element.follow_sound(now, effective_muted, audio);
+            // a stepped host decides what time it is, and a hidden page shows no pictures
+            element.pace_pictures(now, live && (visible || windowed == Some(node)));
             // one that plays in a window of its own changes nothing on the page
             if windowed != Some(node) {
                 frames += step.frames;
@@ -2377,11 +2398,12 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("getVideoPlaybackQuality", Call) => {
-                let presented = element.presented as f64;
+                let dropped = element.dropped as f64;
+                let total = element.presented as f64 + dropped;
                 self.object_from_entries(vec![
                     ("creationTime".into(), Value::Number(now as f64)),
-                    ("totalVideoFrames".into(), Value::Number(presented)),
-                    ("droppedVideoFrames".into(), Value::Number(0.0)),
+                    ("totalVideoFrames".into(), Value::Number(total)),
+                    ("droppedVideoFrames".into(), Value::Number(dropped)),
                     ("corruptedVideoFrames".into(), Value::Number(0.0)),
                 ])
             }
