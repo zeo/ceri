@@ -10,10 +10,12 @@ use std::cell::Cell;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Instant;
 
-// who a fetch that is out answers to: the page's promise, or a request object as it was then
+// who a fetch that is out answers to: the page's promise, or a request object or a media
+// element as it was then
 pub(super) enum Asker {
     Page,
     Xhr(u32, u64),
+    Media(crate::dom::NodeId, u64),
 }
 
 // a fetch as the page made it
@@ -83,6 +85,14 @@ pub(super) struct ApartFetch {
 }
 
 impl ApartFetch {
+    // the element that waits for it
+    pub(super) fn node(&self) -> Option<crate::dom::NodeId> {
+        match self.asker {
+            Asker::Media(node, _) => Some(node),
+            _ => None,
+        }
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         tracer.trace_promise(&self.promise);
         if let Some(signal) = &self.signal {
@@ -188,6 +198,13 @@ impl ScriptRuntime {
                     self.settle_promise(&fetch.promise, outcome);
                 }
                 Asker::Xhr(id, generation) => self.xhr_answered(id, generation, outcome.ok()),
+                Asker::Media(node, generation) => {
+                    let answer = match outcome {
+                        Ok(response) => PromiseOutcome::Fulfilled(response),
+                        Err(reason) => PromiseOutcome::Rejected(Value::String(reason.into())),
+                    };
+                    self.media_answered(node, generation, answer);
+                }
             }
         }
         settled
@@ -207,6 +224,11 @@ impl ScriptRuntime {
         if let Some(generation) = forgotten {
             self.schedule_native_task(Native::XhrDeliver(id, generation));
         }
+    }
+
+    pub(super) fn forget_media_fetch(&mut self, node: crate::dom::NodeId) {
+        self.apart
+            .retain(|fetch| !matches!(fetch.asker, Asker::Media(asker, _) if asker == node));
     }
 
     // hands the request to the host's thread when it takes one; none leaves it to be answered in place

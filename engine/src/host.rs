@@ -9749,6 +9749,63 @@ b
         worker.shutdown();
     }
 
+    // a page with a video that takes a while to come and turns out to be missing
+    #[derive(Clone, Copy)]
+    struct VideoSite;
+
+    impl ResourceProvider for VideoSite {
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            if url.path() != "/" {
+                thread::sleep(Duration::from_millis(600));
+                return Ok(None);
+            }
+            let body = "<video id=clip src='/clip.mp4'></video><script>
+                let turns = 0;
+                let failed = '';
+                setInterval(() => turns++, 20);
+                clip.onerror = () => failed = turns + ' ' + clip.error.code;
+                </script>";
+            let body = body.as_bytes().to_vec();
+            Ok(Some(Resource::new("text/html", body)))
+        }
+
+        fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+            Some(Arc::new(*self))
+        }
+    }
+
+    #[test]
+    fn a_page_goes_on_while_its_video_is_on_its_way() {
+        let page = || {
+            let resources = ResourceBundle::default();
+            Ok(Browser::with_resource_provider(resources, Rc::new(VideoSite)).with_web_mode(true))
+        };
+        let view = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        let mut worker = EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker");
+        let started = Instant::now();
+        worker.navigate("https://video.test/").expect("navigate");
+        let failed = loop {
+            worker.evaluate("failed").expect("evaluate");
+            let failed = wait_for(&mut worker, |event| match event {
+                EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+                _ => None,
+            });
+            let failed = failed.expect("an answer");
+            if !failed.is_empty() {
+                break failed;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(20));
+        };
+        let (turns, code) = failed.split_once(' ').expect("both");
+        assert_eq!(code, "4");
+        assert!(turns.parse::<u32>().expect("a count") >= 5, "{turns}");
+        worker.shutdown();
+    }
+
     #[test]
     fn one_wake_is_queued_however_much_work_arrives() {
         let (commands, queue) = mpsc::sync_channel(2);

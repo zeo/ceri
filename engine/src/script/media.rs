@@ -903,6 +903,40 @@ fn is_source(document: &Document, node: NodeId) -> bool {
         .is_some_and(|el| el.namespace == Namespace::Html && el.name == "source")
 }
 
+fn media_answer(
+    outcome: &PromiseOutcome,
+    range: Option<&std::ops::Range<usize>>,
+) -> Option<(String, MediaSource)> {
+    let PromiseOutcome::Fulfilled(Value::Response(response)) = outcome else {
+        return None;
+    };
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    let body = response.body.borrow();
+    let mut bytes = body.bytes.as_slice();
+    if let Some(range) = range {
+        if response.status == 206 {
+            let expected = format!("bytes {}-{}/", range.start, range.end - 1);
+            let headers = response.headers.borrow();
+            if bytes.len() != range.len()
+                || !headers.values.get("content-range")?.starts_with(&expected)
+            {
+                return None;
+            }
+        } else {
+            bytes = bytes.get(range.clone())?;
+        }
+    }
+    Some((
+        response.url.clone(),
+        MediaSource::Bytes {
+            body: MediaBytes::Shared(Arc::from(bytes)),
+            mime_type: response.mime_type.clone(),
+        },
+    ))
+}
+
 fn source_child(document: &Document, node: NodeId, start: usize) -> Option<(usize, NodeId)> {
     document
         .children(node)
@@ -1602,6 +1636,7 @@ impl ScriptRuntime {
         };
         let url = if direct { self.media_url(node) } else { None };
         self.detach_stream(node);
+        self.forget_media_fetch(node);
         let element = self
             .media
             .elements
@@ -1690,23 +1725,51 @@ impl ScriptRuntime {
         } else {
             element.url.clone()
         };
-        let pictures = self
-            .document
-            .borrow()
-            .element(node)
-            .is_some_and(|element| element.name == "video");
+        let pictures = self.shows_pictures(node);
         let url = url.filter(|url| self.permits_media(url));
         if let Some(url) = &url
             && self.attach_stream(node, url, pictures)
         {
             return Ok(Value::Undefined);
         }
-        let source = url.and_then(|url| self.media_source(&url, None, false));
+        let source = match &url {
+            Some(url) => match self.held_media(url, None) {
+                Some(held) => held,
+                None => {
+                    let asker = netfetch::Asker::Media(node, generation);
+                    let answer = self.fetch_media(url, None, false, Some(asker));
+                    if matches!(answer.borrow().outcome, PromiseOutcome::Pending) {
+                        return Ok(Value::Undefined);
+                    }
+                    media_answer(&answer.borrow().outcome, None)
+                }
+            },
+            None => None,
+        };
+        self.open_media(node, generation, source);
+        Ok(Value::Undefined)
+    }
+
+    // the answer to a load that was sent on another thread, unless a newer one replaced it
+    pub(super) fn media_answered(&mut self, node: NodeId, generation: u64, answer: PromiseOutcome) {
+        self.open_media(node, generation, media_answer(&answer, None));
+    }
+
+    fn open_media(&mut self, node: NodeId, generation: u64, source: Option<(String, MediaSource)>) {
+        if self
+            .media
+            .elements
+            .get(&node)
+            .is_none_or(|element| element.generation != generation)
+        {
+            return;
+        }
+        let pictures = self.shows_pictures(node);
         if let Some((base, MediaSource::Bytes { body, mime_type })) = &source
             && (body.starts_with(b"#EXTM3U") || hls::is_playlist_type(mime_type))
         {
             self.open_playlist(node, base, body, pictures);
-            return Ok(Value::Undefined);
+            return;
         }
         let waker = self.media.waker.clone();
         let (connected, muted_attribute) = {
@@ -1722,11 +1785,11 @@ impl ScriptRuntime {
             .get_mut(&node)
             .filter(|element| element.generation == generation)
         else {
-            return Ok(Value::Undefined);
+            return;
         };
         let Some((_, source)) = source else {
             self.fail_media(node);
-            return Ok(Value::Undefined);
+            return;
         };
         let decoder = self
             .media
@@ -1739,7 +1802,7 @@ impl ScriptRuntime {
         if removed {
             element.dormant = true;
             self.media.reap_detached = true;
-            return Ok(Value::Undefined);
+            return;
         }
         element.dormant = false;
         let muted = element.muted.unwrap_or(muted_attribute);
@@ -1755,7 +1818,6 @@ impl ScriptRuntime {
             element.sound_deferred = false;
             element.sound = Some(Sound::open(decoder, source, waker));
         }
-        Ok(Value::Undefined)
     }
 
     fn open_deferred_sound(&mut self, node: NodeId) {
@@ -1879,6 +1941,10 @@ impl ScriptRuntime {
         self.queue_cues(node, vec![Cue::Event("error")]);
     }
 
+    fn shows_pictures(&self, node: NodeId) -> bool {
+        (self.document.borrow().element(node)).is_some_and(|element| element.name == "video")
+    }
+
     fn permits_media(&mut self, url: &str) -> bool {
         let check = self.content_security_policy().url(
             crate::csp::Directive::Media,
@@ -1895,38 +1961,50 @@ impl ScriptRuntime {
         range: Option<&std::ops::Range<usize>>,
         reload: bool,
     ) -> Option<(String, MediaSource)> {
+        if let Some(held) = self.held_media(url, range) {
+            return held;
+        }
+        let answer = self.fetch_media(url, range, reload, None);
+        let answer = answer.borrow();
+        media_answer(&answer.outcome, range)
+    }
+
+    // none when it has to be fetched
+    fn held_media(
+        &self,
+        url: &str,
+        range: Option<&std::ops::Range<usize>>,
+    ) -> Option<Option<(String, MediaSource)>> {
+        let sliced = |body, mime_type| {
+            let body = hls::slice(body, range)?;
+            Some((url.to_owned(), MediaSource::Bytes { body, mime_type }))
+        };
         if url
             .get(..5)
             .is_some_and(|s| s.eq_ignore_ascii_case("blob:") || s.eq_ignore_ascii_case("data:"))
         {
-            let (mime_type, bytes) =
-                crate::image::decode_data_url(url).or_else(|| self.object_url(url))?;
-            return Some((
-                url.to_owned(),
-                MediaSource::Bytes {
-                    body: hls::slice(bytes.into(), range)?,
-                    mime_type,
-                },
-            ));
+            let held = crate::image::decode_data_url(url).or_else(|| self.object_url(url));
+            return Some(held.and_then(|(mime_type, bytes)| sliced(bytes.into(), mime_type)));
         }
         let parsed = self
             .base_url
             .as_ref()
             .and_then(|base| base.resolve(url).ok())
             .or_else(|| AppUrl::parse_web(url).ok())
-            .or_else(|| AppUrl::parse(url).ok());
-        if let (Some(parsed), Some(provider)) = (&parsed, &self.resource_provider)
-            && let Some(source) = provider.media(parsed)
-        {
-            let source = match source {
-                MediaSource::Bytes { body, mime_type } => MediaSource::Bytes {
-                    body: hls::slice(body, range)?,
-                    mime_type,
-                },
-                file => file,
-            };
-            return Some((url.to_owned(), source));
+            .or_else(|| AppUrl::parse(url).ok())?;
+        match self.resource_provider.as_ref()?.media(&parsed)? {
+            MediaSource::Bytes { body, mime_type } => Some(sliced(body, mime_type)),
+            file => Some(Some((url.to_owned(), file))),
         }
+    }
+
+    fn fetch_media(
+        &mut self,
+        url: &str,
+        range: Option<&std::ops::Range<usize>>,
+        reload: bool,
+        asker: Option<netfetch::Asker>,
+    ) -> PromiseHandle {
         let mut args = vec![Value::String(url.to_string().into())];
         if let Some(range) = range {
             let value = format!("bytes={}-{}", range.start, range.end - 1);
@@ -1938,37 +2016,7 @@ impl ScriptRuntime {
                 self.object_from_entries(vec![("cache".into(), Value::String("reload".into()))]),
             );
         }
-        let promise = self.fetch(&args, crate::csp::Directive::Media, "Media", false);
-        let response = match &promise.borrow().outcome {
-            PromiseOutcome::Fulfilled(Value::Response(response))
-                if (200..300).contains(&response.status) =>
-            {
-                Some(response.clone())
-            }
-            _ => None,
-        }?;
-        let body = response.body.borrow();
-        let mut bytes = body.bytes.as_slice();
-        if let Some(range) = range {
-            if response.status == 206 {
-                let expected = format!("bytes {}-{}/", range.start, range.end - 1);
-                let headers = response.headers.borrow();
-                if bytes.len() != range.len()
-                    || !headers.values.get("content-range")?.starts_with(&expected)
-                {
-                    return None;
-                }
-            } else {
-                bytes = bytes.get(range.clone())?;
-            }
-        }
-        Some((
-            response.url.clone(),
-            MediaSource::Bytes {
-                body: MediaBytes::Shared(Arc::from(bytes)),
-                mime_type: response.mime_type.clone(),
-            },
-        ))
+        self.fetch_for(&args, crate::csp::Directive::Media, "Media", false, asker)
     }
 
     // takes up what the decoder threads did; the count is of frames that changed what shows

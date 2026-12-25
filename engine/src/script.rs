@@ -3764,6 +3764,7 @@ impl ScriptRuntime {
                 let handles = self.node_handles.borrow();
                 let mut busy = document.range_nodes().into_iter().collect::<HashSet<_>>();
                 busy.extend(self.awaiting.iter().filter_map(ahead::Awaiting::node));
+                busy.extend(self.apart.iter().filter_map(netfetch::ApartFetch::node));
                 // keep detached nodes alive while a scheduled task still targets them
                 for task in &self.tasks {
                     if let Value::Builtin(b) = &task.callback
