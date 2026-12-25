@@ -7566,10 +7566,18 @@ fn collect_image_sources<'a>(
 }
 
 fn error_page_source(status: u16, url: &str, detail: &str) -> String {
+    let heading = match status {
+        404 => "This page was not found",
+        _ => "This page could not be opened",
+    };
     format!(
-        r#"<main id="recovery" data-status="{status}" style="margin: 32px; padding: 24px; color: #d7e3ec; background-color: #122332; border: 2px solid #e06c75"><h1>ceri recovery {status}</h1><p>{}</p><p>{}</p></main>"#,
+        r#"<body style="margin: 0; background-color: #161616; color: #e8e8e8; font: 12px/1.5 system-ui, sans-serif"><main id="recovery" data-status="{status}" style="box-sizing: border-box; min-height: 100vh; padding: 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center"><h1 style="margin: 0 0 8px; font-size: 16px; font-weight: 400">{heading}</h1><p style="margin: 0 0 12px; max-width: 100%; color: #a8a8a8; overflow-wrap: anywhere">{}</p><p style="margin: 0; max-width: 560px; padding: 5px 10px; border: 1px solid #2e2e2e; border-radius: 4px; color: #a8a8a8; overflow-wrap: anywhere">{}</p></main></body>"#,
         escape_html(url),
-        escape_html(detail)
+        escape_html(
+            detail
+                .strip_prefix("resource provider failed: ")
+                .unwrap_or(detail)
+        )
     )
 }
 
