@@ -55,7 +55,7 @@ fn part(held: &Declaration, longhand: &str) -> Option<String> {
     let Some(Some(place)) = place else {
         return held.part(longhand);
     };
-    if held.value.contains("var(") {
+    if crate::css::find_var_function(&held.value).is_some() {
         return None;
     }
     let words = crate::css::split_words(&held.value);

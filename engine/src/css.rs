@@ -18227,7 +18227,7 @@ impl Declaration {
         if CSS_WIDE_KEYWORDS.contains(&value.to_ascii_lowercase().as_str()) {
             return Some(value.clone());
         }
-        if value.contains("var(") {
+        if find_var_function(value).is_some() {
             return None;
         }
         declared_longhand(&self.property, value, longhand).or_else(|| {
@@ -34490,6 +34490,7 @@ fn resolve_custom_value<'a>(
     };
     // borrow directly without allocating when the entire value is a single non-nested var()
     if first == 0
+        && !names_env(value)
         && value.as_bytes().last() == Some(&b')')
         && let Some(close) = matching_parenthesis(value, 3)
         && close + 1 == value.len()
@@ -34947,7 +34948,13 @@ fn resolve_custom_value_into<'a>(
         push_var_literal(output, prev_was_var, &value[cursor..start]);
         let open = start + 3;
         let close = matching_parenthesis(value, open)?;
-        let (name, fallback) = parse_var_arguments(&value[open + 1..close])?;
+        let env = names_env(&value[start..]);
+        let arguments = &value[open + 1..close];
+        let (name, fallback) = if env {
+            parse_env_arguments(arguments)?
+        } else {
+            parse_var_arguments(arguments)?
+        };
         let write_resolved =
             |raw: &'a str, stack: &mut Vec<&'a str>, out: &mut String| match find_var_function(raw)
             {
@@ -34966,7 +34973,12 @@ fn resolve_custom_value_into<'a>(
                 }
             };
         let sub_start = output.len();
-        if stack.contains(&name) {
+        if env {
+            match environment_variable(name) {
+                Some(known) => output.push_str(known),
+                None => write_resolved(fallback?, stack, output)?,
+            }
+        } else if stack.contains(&name) {
             write_resolved(fallback?, stack, output)?;
         } else if let Some(raw) = properties.get(name) {
             stack.push(name);
@@ -34996,7 +35008,8 @@ fn resolve_custom_value_into<'a>(
     Some(())
 }
 
-fn find_var_function(value: &str) -> Option<usize> {
+// where the first var() or env() starts, whose names are equally long
+pub(crate) fn find_var_function(value: &str) -> Option<usize> {
     let bytes = value.as_bytes();
     if bytes.len() < 5 {
         return None;
@@ -35006,7 +35019,8 @@ fn find_var_function(value: &str) -> Option<usize> {
         let rel = value[pos..].find('(')?;
         let open = pos + rel;
         if open >= 3
-            && bytes[open - 3..open].eq_ignore_ascii_case(b"var")
+            && (bytes[open - 3..open].eq_ignore_ascii_case(b"var")
+                || bytes[open - 3..open].eq_ignore_ascii_case(b"env"))
             && (open == 3
                 || !(bytes[open - 4].is_ascii_alphabetic()
                     || matches!(bytes[open - 4], b'_' | b'-')))
@@ -35016,6 +35030,38 @@ fn find_var_function(value: &str) -> Option<usize> {
         pos = open + 1;
     }
     None
+}
+
+fn names_env(function: &str) -> bool {
+    function
+        .get(..3)
+        .is_some_and(|name| name.eq_ignore_ascii_case("env"))
+}
+
+// a window with nothing cut out of it and no keyboard drawn over it
+fn environment_variable(name: &str) -> Option<&'static str> {
+    [
+        "safe-area-inset-",
+        "safe-area-max-inset-",
+        "keyboard-inset-",
+    ]
+    .iter()
+    .find_map(|area| name.strip_prefix(area))
+    .filter(|side| {
+        matches!(*side, "top" | "right" | "bottom" | "left")
+            || (name.starts_with("keyboard") && matches!(*side, "width" | "height"))
+    })
+    .map(|_| "0px")
+}
+
+// a name, the numbers that pick one of several values, and what stands in for an unknown name
+fn parse_env_arguments(value: &str) -> Option<(&str, Option<&str>)> {
+    let (named, fallback) = split_first_top_level_comma(value);
+    let mut words = named.split_ascii_whitespace();
+    let name = words.next()?;
+    words
+        .all(|index| index.parse::<u32>().is_ok())
+        .then(|| (name, fallback.map(str::trim)))
 }
 
 fn matching_parenthesis(value: &str, open: usize) -> Option<usize> {
@@ -40070,6 +40116,46 @@ mod tests {
             .as_deref(),
             Some("#123456")
         );
+    }
+
+    #[test]
+    fn env_reads_the_window_insets_or_its_fallback() {
+        let properties = BTreeMap::from([
+            (
+                "--inset".to_string(),
+                "env(safe-area-inset-bottom)".to_string(),
+            ),
+            ("--w".to_string(), "11px".to_string()),
+        ]);
+        let resolved = |value: &str| {
+            resolve_custom_value(value, &properties).map(std::borrow::Cow::into_owned)
+        };
+        for (value, expected) in [
+            ("env(safe-area-inset-top)", Some("0px")),
+            ("ENV(safe-area-inset-top, 9px)", Some("0px")),
+            ("max(20px, var(--inset))", Some("max(20px, 0px)")),
+            ("env(unknown, 7px)", Some("7px")),
+            ("env(unknown, var(--w))", Some("11px")),
+            ("env(viewport-segment-width 0 0, 40vw)", Some("40vw")),
+            (
+                "calc(100vh - env(keyboard-inset-height) - 2px)",
+                Some("calc(100vh - 0px - 2px)"),
+            ),
+            ("env(unknown)", None),
+            ("env(safe-area-inset-width, 3px)", Some("3px")),
+        ] {
+            assert_eq!(resolved(value).as_deref(), expected, "{value}");
+        }
+        let document =
+            Document::parse_markup("<div id='card'></div>").expect("document should parse");
+        let stylesheet = Stylesheet::parse(
+            "#card { padding: max(4px, env(safe-area-inset-top)) env(unknown, 6px); }",
+        )
+        .expect("stylesheet should parse");
+        let card = document.find_element_by_id("card").expect("card exists");
+        let style = stylesheet.style_for(document_context(&document, card, &StyleState::default()));
+        assert_eq!(style.padding.top.resolve(100.0, 16.0), Some(4.0));
+        assert_eq!(style.padding.right.resolve(100.0, 16.0), Some(6.0));
     }
 
     #[test]
