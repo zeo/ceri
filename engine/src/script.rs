@@ -2385,6 +2385,8 @@ struct HistoryData {
     length: usize,
     index: usize,
     overrides: HashMap<String, Value>,
+    // the iframe and the document in it that this is the history of, for one of a frame
+    frame: Option<(NodeId, u32)>,
 }
 
 // starts the localStorage of a storage directory that has none yet with what another browser
@@ -3183,6 +3185,7 @@ impl ScriptRuntime {
             length: 0,
             index: 0,
             overrides: HashMap::default(),
+            frame: None,
         }));
         Self::init_global_window_bindings(
             &global,
@@ -6493,31 +6496,7 @@ impl ScriptRuntime {
             ..HistoryState::default()
         };
         let current = self.location.borrow().clone();
-        let url = match rest.first().map(Value::resolve) {
-            None | Some(Value::Undefined | Value::Null) => current,
-            Some(value) => {
-                let reference = self.coerce_string(value)?;
-                if reference.is_empty() {
-                    current
-                } else {
-                    let own = crate::weburl::Url::parse(&current.to_string(), None);
-                    let target = self.resolve_document_url(&reference);
-                    let shown = target.as_ref().map_or(reference, ToString::to_string);
-                    match current.resolve(&shown) {
-                        Ok(url) if navigation_api::same_site(own.as_ref(), target.as_ref()) => url,
-                        _ => {
-                            return Err(self.throw_value(dom_exception(
-                                "SecurityError",
-                                &format!(
-                                    "Failed to execute '{name}' on 'History': A history state object with URL '{shown}' cannot be created in a document with origin '{}' and URL '{current}'.",
-                                    current.origin()
-                                ),
-                            )));
-                        }
-                    }
-                }
-            }
-        };
+        let url = self.history_url(name, rest.first(), current, None)?;
         if self.fire_navigate(navigation_api::Proposal {
             kind: if replace { "replace" } else { "push" },
             url: url.clone(),
@@ -6530,6 +6509,43 @@ impl ScriptRuntime {
             self.commit_same_document()?;
         }
         Ok(Value::Undefined)
+    }
+
+    // the url an entry asks for, which must stay on the site of the document, a page or the one
+    // a frame shows
+    fn history_url(
+        &mut self,
+        name: &str,
+        asked: Option<&Value>,
+        current: AppUrl,
+        frame: Option<NodeId>,
+    ) -> Result<AppUrl, ScriptError> {
+        let reference = match asked.map(Value::resolve) {
+            None | Some(Value::Undefined | Value::Null) => return Ok(current),
+            Some(value) => self.coerce_string(value)?,
+        };
+        if reference.is_empty() {
+            return Ok(current);
+        }
+        let own = crate::weburl::Url::parse(&current.to_string(), None);
+        let target = match frame.and_then(|owner| self.frame_base(owner)) {
+            Some(base) => {
+                let base = crate::weburl::Url::parse(&base.to_string(), None);
+                crate::weburl::Url::parse(&reference, base.as_ref())
+            }
+            None => self.resolve_document_url(&reference),
+        };
+        let shown = target.as_ref().map_or(reference, ToString::to_string);
+        match current.resolve(&shown) {
+            Ok(url) if navigation_api::same_site(own.as_ref(), target.as_ref()) => Ok(url),
+            _ => Err(self.throw_value(dom_exception(
+                "SecurityError",
+                &format!(
+                    "Failed to execute '{name}' on 'History': A history state object with URL '{shown}' cannot be created in a document with origin '{}' and URL '{current}'.",
+                    current.origin()
+                ),
+            ))),
+        }
     }
 
     pub(crate) fn dispatch_popstate(&mut self) -> Result<bool, ScriptError> {
@@ -7382,15 +7398,20 @@ impl ScriptRuntime {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn member_history(
+        &self,
         history: &HistoryHandle,
         property: &str,
-        builtins_only: bool,
     ) -> Result<Value, ScriptError> {
         let borrow = history.borrow();
-        if (!builtins_only || property == "scrollRestoration")
+        if (!self.builtins_only.get() || property == "scrollRestoration")
             && let Some(value) = borrow.overrides.get(property)
         {
             return Ok(value.clone());
+        }
+        if let Some((owner, id)) = borrow.frame
+            && let Some(value) = self.frame_history_member(owner, id, property)
+        {
+            return Ok(value);
         }
         match property {
             "state" => Ok(borrow.state.clone()),
@@ -7519,9 +7540,7 @@ impl ScriptRuntime {
                 Some(method) => Ok(method),
                 None => Self::member_location(&url, property),
             },
-            Value::History(history) => {
-                Self::member_history(&history, property, self.builtins_only.get())
-            }
+            Value::History(history) => self.member_history(&history, property),
             Value::Storage(storage) => match property {
                 "length" => Ok(Value::Number(storage.borrow().values.len() as f64)),
                 "key" => Ok(Value::builtin(Builtin::StorageKey(storage))),

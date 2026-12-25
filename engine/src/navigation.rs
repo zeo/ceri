@@ -21022,6 +21022,57 @@ b</code></pre>
     }
 
     #[test]
+    fn a_frame_has_a_history_of_its_own() {
+        let logs = framed(
+            vec![
+                (
+                    "/",
+                    "",
+                    "",
+                    "<iframe id=f src=/in></iframe><iframe id=blank></iframe>",
+                ),
+                (
+                    "/in",
+                    "",
+                    "",
+                    "<script>
+                         const log = (...all) => parent.console.log(...all);
+                         log(history !== parent.history, history instanceof History,
+                             history.length === parent.history.length);
+                         history.replaceState({ a: 1 }, '', '#x');
+                         log(history.state.a, location.pathname + location.hash);
+                         history.pushState({ b: 2 }, '', 'other?q=1');
+                         log(history.state.b, document.URL);
+                         History.prototype.replaceState.call(history, 5, '');
+                         log(history.state);
+                         const refused = (run) => { try { run() } catch (error) { log(error.name) } };
+                         refused(() => history.replaceState(1, '', 'https://other.example/'));
+                         refused(() => history.pushState(1));
+                         refused(() => history.pushState(() => 1, ''));
+                     </script>",
+                ),
+            ],
+            "blank.contentWindow.history.replaceState(3, '');
+             setTimeout(() => console.log(
+                 location.pathname + location.hash, history.state,
+                 f.contentWindow.location.pathname, blank.contentWindow.history.state), 40);",
+        );
+        assert_eq!(
+            logs,
+            [
+                "true true true",
+                "1 /in#x",
+                "2 https://media.example/other?q=1",
+                "5",
+                "SecurityError",
+                "TypeError",
+                "DataCloneError",
+                "/ null /other 3",
+            ]
+        );
+    }
+
+    #[test]
     fn links_and_forms_open_in_the_frame_they_name() {
         let logs = framed(
             vec![

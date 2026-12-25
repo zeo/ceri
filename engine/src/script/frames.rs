@@ -136,6 +136,8 @@ pub(super) enum FrameMethod {
     Href(NodeId, u32),
     Navigate(NodeId, u32),
     Reload(NodeId, u32),
+    PushState(NodeId, u32),
+    ReplaceState(NodeId, u32),
 }
 
 impl ScriptRuntime {
@@ -849,6 +851,52 @@ impl ScriptRuntime {
         })
     }
 
+    // what a frame's history has apart from the page's: a state and an address of its own.
+    // the entries are the page's, so going back and forward moves the page
+    pub(super) fn frame_history_member(&self, owner: NodeId, id: u32, name: &str) -> Option<Value> {
+        let method = match name {
+            "length" => return Some(Value::Number(self.history.borrow().length as f64)),
+            "pushState" => FrameMethod::PushState(owner, id),
+            "replaceState" => FrameMethod::ReplaceState(owner, id),
+            _ => return None,
+        };
+        Some(self.native_function(Native::Frame(method), name, 2))
+    }
+
+    // gives a frame's document a new state and address; it adds no entry to go back to
+    fn set_frame_history(
+        &mut self,
+        owner: NodeId,
+        id: u32,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let [state, _, rest @ ..] = arguments else {
+            return Err(self.type_error(format!(
+                "Failed to execute '{name}' on 'History': 2 arguments required, but only {} present.",
+                arguments.len()
+            )));
+        };
+        if !self.live_frame_target(owner, id) {
+            return Ok(Value::Undefined);
+        }
+        let state = super::clone_for_storage(&state.resolve())?;
+        let page = self.frame_windows[&owner].page_location().cloned();
+        // a srcdoc or blank document keeps its address
+        if let Some(page) = page {
+            let current = page.borrow().clone();
+            let url = self.history_url(name, rest.first(), current, Some(owner))?;
+            self.frame_windows[&owner].link.show(&url);
+            page.replace(url);
+        }
+        let inner = self.frame_windows[&owner].inner.clone();
+        let history = inner.borrow().get("history").cloned();
+        if let Some(Value::History(history)) = history {
+            history.borrow_mut().state = state.into_value()?;
+        }
+        Ok(Value::Undefined)
+    }
+
     pub(super) fn set_frame_location(
         &mut self,
         location: &LocationHandle,
@@ -1282,8 +1330,15 @@ impl ScriptRuntime {
                     let method = FrameMethod::GetSelection(owner);
                     self.native_function(Native::Frame(method), name, 0)
                 }
+                "history" => Value::History(Rc::new(RefCell::new(super::HistoryData {
+                    state: Value::Null,
+                    length: 0,
+                    index: 0,
+                    overrides: Default::default(),
+                    frame: Some((owner, self.frame_windows[&owner].target)),
+                }))),
                 // these would rewrite the page's address
-                "history" | "navigation" | "event" => continue,
+                "navigation" | "event" => continue,
                 _ => match self.member_window(name) {
                     Ok(value) => value,
                     Err(_) => continue,
@@ -1741,6 +1796,12 @@ impl ScriptRuntime {
             | FrameMethod::Navigate(owner, id)
             | FrameMethod::Reload(owner, id) => {
                 return self.call_location_method(method, owner, id, arguments);
+            }
+            FrameMethod::PushState(owner, id) => {
+                return self.set_frame_history(owner, id, "pushState", &arguments);
+            }
+            FrameMethod::ReplaceState(owner, id) => {
+                return self.set_frame_history(owner, id, "replaceState", &arguments);
             }
             FrameMethod::Width(owner) | FrameMethod::Height(owner) => {
                 let size = self.frame_viewport(owner);
