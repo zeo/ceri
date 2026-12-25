@@ -25667,12 +25667,9 @@ fn collect_table_structure<'a>(
     );
     let mut group_order = (0..groups.len()).collect::<Vec<_>>();
     group_order.sort_by_key(|group| groups[*group].1);
-    rows.sort_by_key(|row| {
-        group_order
-            .iter()
-            .position(|group| *group == row.group)
-            .unwrap_or(0)
-    });
+    // The stable group sort above keeps equal kinds in insertion order. Use the same
+    // order directly rather than looking up each row's group for every comparison.
+    rows.sort_by_key(|row| (groups[row.group].1, row.group));
     TableStructure {
         captions,
         positioned,
