@@ -1381,6 +1381,26 @@ impl Position {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ScrollbarGutter {
+    #[default]
+    Auto,
+    Stable,
+    // the same room again on the side across from the bar
+    BothEdges,
+}
+
+impl ScrollbarGutter {
+    pub(crate) fn is_stable(self) -> bool {
+        self != Self::Auto
+    }
+
+    // how many bars wide the room is, once there is any
+    pub(crate) fn edges(self) -> f32 {
+        if self == Self::BothEdges { 2.0 } else { 1.0 }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScrollbarWidth {
     Auto,
@@ -7908,7 +7928,7 @@ pub(crate) struct Style {
     pub(crate) text_fill: Option<Color>,
     pub scrollbar_width: ScrollbarWidth,
     // room for a vertical scrollbar is kept whether or not one shows
-    pub(crate) scrollbar_gutter: bool,
+    pub(crate) scrollbar_gutter: ScrollbarGutter,
     pub(crate) filter: Option<FilterList>,
     pub(crate) backdrop_filter: Option<FilterList>,
     // horizontal and vertical
@@ -8340,7 +8360,7 @@ impl Style {
             scrollbar_color: parent_text.scrollbar_color,
             text_fill: parent_text.text_fill,
             scrollbar_width: ScrollbarWidth::Auto,
-            scrollbar_gutter: false,
+            scrollbar_gutter: ScrollbarGutter::Auto,
             filter: None,
             backdrop_filter: None,
             border_spacing: parent_text.border_spacing,
@@ -29478,9 +29498,16 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             };
         }
         "scrollbar-gutter" => {
-            style.scrollbar_gutter = value
-                .split_ascii_whitespace()
-                .any(|word| word.eq_ignore_ascii_case("stable"));
+            let names = |name: &str| {
+                value
+                    .split_ascii_whitespace()
+                    .any(|word| word.eq_ignore_ascii_case(name))
+            };
+            style.scrollbar_gutter = match (names("stable"), names("both-edges")) {
+                (false, _) => ScrollbarGutter::Auto,
+                (true, false) => ScrollbarGutter::Stable,
+                (true, true) => ScrollbarGutter::BothEdges,
+            };
         }
         "filter" => {
             if value.trim().eq_ignore_ascii_case("none") {

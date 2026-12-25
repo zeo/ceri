@@ -272,7 +272,7 @@ pub struct LayoutBox {
     pub(crate) svg: Option<Rc<crate::svg::Scene>>,
     pub(crate) scrollbar: Scrollbar,
     // scrollbar-gutter: stable, which keeps the room of a vertical bar that is not showing
-    pub(crate) stable_gutter: bool,
+    pub(crate) stable_gutter: crate::css::ScrollbarGutter,
     // content starts at the right, and scrolls to negative offsets from there
     pub(crate) from_right: bool,
     // mutually exclusive flow metadata: flex row baseline or block margin collapse state
@@ -2837,11 +2837,13 @@ fn positioned_block_of(
     content_width: f32,
 ) -> ContainingBlock {
     let mut block = padding_block(layout);
-    if style.overflow_axes()[1].scrolls() || style.scrollbar_gutter {
+    if style.overflow_axes()[1].scrolls() || style.scrollbar_gutter.is_stable() {
         let width = block
             .width
             .min((content_width + padding.left + padding.right).max(0.0));
-        if style.runs_from_right() {
+        if style.scrollbar_gutter == crate::css::ScrollbarGutter::BothEdges {
+            block.x += (block.width - width) / 2.0;
+        } else if style.runs_from_right() {
             block.x += block.width - width;
         }
         block.width = width;
@@ -3033,7 +3035,7 @@ fn lay_out_document(
         scroll_snap: None,
         svg: None,
         scrollbar: Scrollbar::default(),
-        stable_gutter: false,
+        stable_gutter: crate::css::ScrollbarGutter::Auto,
         from_right: false,
         flow_meta: BoxFlowMeta::None,
         margin: ResolvedEdges::default(),
@@ -3067,13 +3069,17 @@ fn lay_out_document(
             style_state,
         ));
         canvas_base = style.color_scheme.canvas_colors(style_state).canvas;
-        root_keeps_gutter = style.scrollbar_gutter || style.overflow_axes()[1] == Overflow::Scroll;
+        root_keeps_gutter =
+            style.scrollbar_gutter.is_stable() || style.overflow_axes()[1] == Overflow::Scroll;
         // the viewport scrolls whatever the root's own overflow
         let style = Style {
             overflow: Overflow::Auto,
             ..style
         };
-        root.stable_gutter = style.scrollbar_gutter;
+        // a page starts at its left edge, so it keeps the room of the bar alone
+        if style.scrollbar_gutter.is_stable() {
+            root.stable_gutter = crate::css::ScrollbarGutter::Stable;
+        }
         root.scrollbar =
             scrollbar_for(stylesheet, (document, html), &style, font_size, style_state);
         root.overscroll_behavior = style.overscroll_behavior;
@@ -8000,7 +8006,7 @@ fn scrollbar_for(
     font_size: f32,
     state: &StyleState,
 ) -> Scrollbar {
-    if style.overflow != Overflow::Auto && !style.scrollbar_gutter {
+    if style.overflow != Overflow::Auto && !style.scrollbar_gutter.is_stable() {
         return Scrollbar::Native;
     }
     // chromium's bars in a dark color scheme, as (thumb, track)
@@ -8154,11 +8160,16 @@ pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
     };
     // a page keeps its bar at the right whichever way it runs
     let bar_on_left = layout.from_right && !layout.is_document();
-    let before = if bar_on_left { vertical_width } else { 0.0 };
+    let edges = layout.stable_gutter.edges();
+    let before = if bar_on_left || edges > 1.0 {
+        vertical_width
+    } else {
+        0.0
+    };
     let scrollport = Rect {
         x: rect.x + before,
         y: rect.y,
-        width: (rect.width - vertical_width).max(0.0),
+        width: (rect.width - vertical_width * edges).max(0.0),
         height: (rect.height - horizontal_height).max(0.0),
     };
     // a resize grip keeps the corner even beside a single bar
@@ -8179,7 +8190,7 @@ pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
     let horizontal_track = horizontal.then_some(Rect {
         x: inner.x + before,
         y: inner.y + inner.height - horizontal_height,
-        width: (inner.width - corner(horizontal_height, vertical_width)).max(0.0),
+        width: (inner.width - corner(horizontal_height, vertical_width * edges)).max(0.0),
         height: horizontal_height,
     });
     ScrollbarMetrics {
@@ -8310,7 +8321,7 @@ pub(crate) fn thumb_placement(
 // whether a box holds the room of its vertical bar without showing it, which one that clips
 // what overflows does too
 fn keeps_gutter(layout: &LayoutBox) -> bool {
-    layout.stable_gutter
+    layout.stable_gutter.is_stable()
         && (user_scroll_axes(layout)[1] || layout.overflow_axes[1] == Overflow::Hidden)
 }
 
@@ -11903,7 +11914,7 @@ fn lay_out_styled_element(input: ElementLayoutInput<'_, '_>, style: &Style) -> O
                     .is_some_and(|&(x, y)| x != 0.0 || y != 0.0)
             }));
     let axes = style.overflow_axes();
-    let holds_gutter = style.scrollbar_gutter && axes[1] == Overflow::Hidden;
+    let holds_gutter = style.scrollbar_gutter.is_stable() && axes[1] == Overflow::Hidden;
     if !holds_gutter && !axes.iter().any(|axis| axis.scrolls()) {
         let bars = ScrollbarRoom::default();
         if !may_clamp_scroll {
@@ -12063,15 +12074,14 @@ fn measured_scrollbar(
     let scrolls = style.overflow_axes()[1];
     let boxless = matches!(style.display, Display::Inline | Display::TableRow)
         && style.float == crate::css::Float::None;
-    let holds_gutter = style.scrollbar_gutter && scrolls == Overflow::Hidden;
+    let holds_gutter = style.scrollbar_gutter.is_stable() && scrolls == Overflow::Hidden;
     if !(scrolls.scrolls() || holds_gutter) || boxless {
         return 0.0;
     }
-    if scrolls == Overflow::Scroll || style.scrollbar_gutter {
+    if scrolls == Overflow::Scroll || style.scrollbar_gutter.is_stable() {
         let place = (node.document, node.node);
-        return scrollbar_for(stylesheet, place, style, font_size, state)
-            .thickness()
-            .0;
+        let bar = scrollbar_for(stylesheet, place, style, font_size, state);
+        return bar.thickness().0 * style.scrollbar_gutter.edges();
     }
     MEASURED_BARS.with(|bars| {
         bars.borrow_mut()
@@ -12106,7 +12116,7 @@ impl ScrollbarRoom {
                 }
             },
             |bar| bar.width,
-        );
+        ) * layout.stable_gutter.edges();
         Self {
             width: if (scrolls_y || keeps_gutter(layout)) && layout.rect.width > width {
                 width
@@ -12624,7 +12634,13 @@ fn layout_element_with_clamp(
             (stylesheet, style_state),
         );
     }
-    let bar_before = if style.runs_from_right() { gutter } else { 0.0 };
+    let bar_before = if style.scrollbar_gutter == crate::css::ScrollbarGutter::BothEdges {
+        gutter / 2.0
+    } else if style.runs_from_right() {
+        gutter
+    } else {
+        0.0
+    };
     let local_containing_block = ContainingBlock {
         x: rect.x + border.left + bar_before,
         y: rect.y + border.top,
@@ -14488,7 +14504,7 @@ fn anonymous_box(
         scroll_snap: None,
         svg: None,
         scrollbar: Scrollbar::default(),
-        stable_gutter: false,
+        stable_gutter: crate::css::ScrollbarGutter::Auto,
         from_right: false,
         flow_meta: BoxFlowMeta::None,
         margin: ResolvedEdges::default(),
@@ -41250,6 +41266,10 @@ mod tests {
         assert_eq!(
             width("stable; overflow: hidden"),
             200.0 - SCROLLBAR_THICKNESS
+        );
+        assert_eq!(
+            width("stable both-edges"),
+            200.0 - 2.0 * SCROLLBAR_THICKNESS
         );
         assert_eq!(width("stable; overflow: clip"), 200.0);
     }
