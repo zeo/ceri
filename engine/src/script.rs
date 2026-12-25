@@ -5482,18 +5482,9 @@ impl ScriptRuntime {
 
     // an element's own queries take it as :scope, while a document or fragment leaves :scope
     // to its root element
-    fn select_scoped(
-        &self,
-        node: NodeId,
-        selector: &str,
-        state: &StyleState,
-    ) -> Option<Vec<NodeId>> {
+    fn with_query_scope<T>(&self, node: NodeId, read: impl FnOnce(&Document) -> T) -> T {
         let document = self.document.borrow();
-        let select = || {
-            crate::css::with_exact_names(self.is_xml(node), || {
-                document.select_within(node, selector, state)
-            })
-        };
+        let select = || crate::css::with_exact_names(self.is_xml(node), || read(&document));
         if document.element(node).is_some() {
             crate::css::with_scope_root(node, select)
         } else {
@@ -11382,8 +11373,7 @@ impl ScriptRuntime {
                 Ok(self
                     .document
                     .borrow()
-                    .select_within(root, &selector, &state)
-                    .and_then(|found| found.first().copied())
+                    .select_first_within(root, &selector, &state)
                     .map_or(Value::Null, |node| self.node_value(node)))
             }
             Builtin::DocumentQuerySelectorAll => {
@@ -13309,10 +13299,10 @@ impl ScriptRuntime {
                     .unwrap_or_default();
                 let node = handle.id;
                 let state = self.selector_state(self.hovered_node);
-                let found = self.select_scoped(node, &selector, &state);
-                Ok(found
-                    .and_then(|found| found.first().copied())
-                    .map_or(Value::Null, |node| self.node_value(node)))
+                let found = self.with_query_scope(node, |document| {
+                    document.select_first_within(node, &selector, &state)
+                });
+                Ok(found.map_or(Value::Null, |node| self.node_value(node)))
             }
             Builtin::ElementQuerySelectorAll(handle) => {
                 let selector = arguments
@@ -13322,8 +13312,10 @@ impl ScriptRuntime {
                     .unwrap_or_default();
                 let node = handle.id;
                 let state = self.selector_state(self.hovered_node);
-                let nodes = self
-                    .select_scoped(node, &selector, &state)
+                let found = self.with_query_scope(node, |document| {
+                    document.select_within(node, &selector, &state)
+                });
+                let nodes = found
                     .unwrap_or_default()
                     .into_iter()
                     .map(|node| self.node_handle(node))
@@ -21802,6 +21794,41 @@ mod tests {
                 "true|https://app.ceri.invalid/a|true|false|true|false|true|id|id||true\
                  |true|true|true|[object ValidityState]"
             )
+        );
+    }
+
+    #[test]
+    fn first_selector_match_obeys_tree_order_scope_and_current_state() {
+        let document = document(
+            r#"<main><i class="hit" id="outside"></i><div id="mount"><b class="hit" id="early"></b><label><input id="toggle" type="checkbox"></label><b class="hit" id="late"></b></div><p id="status"></p></main>"#,
+        );
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r##"
+                const mount = document.getElementById("mount");
+                const toggle = document.getElementById("toggle");
+                const checks = [
+                    document.querySelector("#late, .hit").id,
+                    mount.querySelector("#late, :scope > .hit").id,
+                    mount.querySelector("#mount") === null,
+                    mount.querySelector(":checked") === null,
+                    mount.querySelector("label input").id,
+                    mount.querySelector(".absent") === null,
+                    document.querySelectorAll(".hit").length,
+                    mount.querySelectorAll(":scope > .hit").length
+                ];
+                toggle.checked = true;
+                checks.push(mount.querySelector(":checked") === toggle);
+                const xml = new DOMParser().parseFromString("<R><X id='upper'/><x id='lower'/></R>", "application/xml");
+                checks.push(xml.documentElement.querySelector("x").getAttribute("id"));
+                document.getElementById("status").textContent = checks.join("|");
+                "##,
+            )
+            .unwrap();
+        assert_eq!(
+            status_text(&document).as_deref(),
+            Some("outside|early|true|true|toggle|true|3|2|true|lower")
         );
     }
 

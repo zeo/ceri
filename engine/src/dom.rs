@@ -3702,18 +3702,36 @@ impl Document {
                 .any(|selector| selector.matches(self, node, None, state))
     }
 
+    fn matching_within<'a>(
+        &'a self,
+        scope: NodeId,
+        selector: &str,
+        state: &'a crate::css::StyleState,
+    ) -> Option<impl Iterator<Item = NodeId> + 'a> {
+        let selectors = crate::css::Selector::parse_list(selector).ok()?;
+        Some(
+            self.descendants(scope)
+                .filter(move |&node| self.matches_selectors_in(node, &selectors, state)),
+        )
+    }
+
+    pub(crate) fn select_first_within(
+        &self,
+        scope: NodeId,
+        selector: &str,
+        state: &crate::css::StyleState,
+    ) -> Option<NodeId> {
+        self.matching_within(scope, selector, state)?.next()
+    }
+
     pub(crate) fn select_within(
         &self,
         scope: NodeId,
         selector: &str,
         state: &crate::css::StyleState,
     ) -> Option<Vec<NodeId>> {
-        let selectors = crate::css::Selector::parse_list(selector).ok()?;
-        Some(
-            self.descendants(scope)
-                .filter(|&node| self.matches_selectors_in(node, &selectors, state))
-                .collect(),
-        )
+        self.matching_within(scope, selector, state)
+            .map(Iterator::collect)
     }
 
     pub fn accessibility_tree(&self) -> AccessibilityNode {
