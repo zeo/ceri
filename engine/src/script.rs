@@ -2695,7 +2695,7 @@ pub(crate) enum NavigationRequest {
         state: HistoryState,
     },
     Submit {
-        request: ResourceRequest,
+        request: Box<ResourceRequest>,
         state: HistoryState,
     },
     PushState {
@@ -11002,7 +11002,10 @@ impl ScriptRuntime {
                     referrer,
                     ..HistoryState::default()
                 };
-                self.queue_navigation(NavigationRequest::Submit { request, state });
+                self.queue_navigation(NavigationRequest::Submit {
+                    request: Box::new(request),
+                    state,
+                });
             }
         }
         Ok(())
