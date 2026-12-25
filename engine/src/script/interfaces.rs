@@ -3529,7 +3529,7 @@ impl ScriptRuntime {
             }
             ("sheet", Access::Get) => self.style_sheet_of(node),
             ("disabled", Access::Get) if self.owns_style_sheet(node) => {
-                Value::Bool(self.document.borrow().sheet_disabled(node))
+                Value::Bool(self.document.borrow().sheet_owner_disabled(node))
             }
             ("disabled", Access::Set) if self.owns_style_sheet(node) => {
                 self.document

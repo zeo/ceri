@@ -502,7 +502,7 @@ impl ScriptRuntime {
                 let asks = cors::ElementLoad::of(&self.document.borrow(), node);
                 let inputs = self.layout_inputs.as_ref().map(|inputs| inputs.borrow());
                 let loaded = inputs.iter().flat_map(|inputs| &inputs.sheets).find(
-                    |((_, source, _, _, asked), _)| {
+                    |((_, source, _, _, asked, _), _)| {
                         *asked == asks
                             && matches!(source, crate::dom::StylesheetSource::External(reference)
                                 if Some(reference) == href.as_ref())

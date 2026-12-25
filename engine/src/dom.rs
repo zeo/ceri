@@ -772,8 +772,10 @@ pub struct Document {
     sheet_rules: HashMap<NodeId, (String, Vec<String>)>,
     // the text of the sheets script adopted, for the document and for each shadow root
     adopted_sheets: HashMap<NodeId, Vec<String>>,
-    // style elements whose sheet script disabled
+    // explicit CSSOM choices take precedence over the initially preferred sheet set
     disabled_sheets: HashSet<NodeId>,
+    enabled_sheets: HashSet<NodeId>,
+    preferred_sheet_title: std::cell::OnceCell<String>,
     // faces script added through document.fonts, and a count of the changes to them
     script_fonts: Vec<ScriptFont>,
     script_fonts_stamp: u64,
@@ -1012,6 +1014,8 @@ impl Document {
             sheet_rules: HashMap::default(),
             adopted_sheets: HashMap::default(),
             disabled_sheets: HashSet::default(),
+            enabled_sheets: HashSet::default(),
+            preferred_sheet_title: std::cell::OnceCell::new(),
             script_fonts: Vec::new(),
             script_fonts_stamp: 0,
             has_inline_content_visibility: false,
@@ -1103,6 +1107,9 @@ impl Document {
     // layout needs an independent root, without serializing script edits back to markup
     pub(crate) fn snapshot_document(&self, root: NodeId) -> Self {
         let mut document = Self::new();
+        if root == self.root {
+            document.preferred_sheet_title = self.preferred_sheet_title.clone();
+        }
         let mut pending = vec![(root, document.root)];
         while let Some((parent, copy)) = pending.pop() {
             for &child in self.children(parent) {
@@ -1117,6 +1124,9 @@ impl Document {
                 }
                 if self.disabled_sheets.contains(&child) {
                     document.disabled_sheets.insert(node);
+                }
+                if self.enabled_sheets.contains(&child) {
+                    document.enabled_sheets.insert(node);
                 }
                 if let Some(&shadow) = self.shadow_roots.get(&child)
                     && let Some(target) = document.attach_shadow(node, self.shadow_hosts[&shadow].1)
@@ -2647,9 +2657,11 @@ impl Document {
 
     pub(crate) fn set_sheet_disabled(&mut self, node: NodeId, disabled: bool) {
         let changed = if disabled {
-            self.disabled_sheets.insert(node)
+            let removed = self.enabled_sheets.remove(&node);
+            self.disabled_sheets.insert(node) || removed
         } else {
-            self.disabled_sheets.remove(&node)
+            let removed = self.disabled_sheets.remove(&node);
+            self.enabled_sheets.insert(node) || removed
         };
         if changed {
             self.version += 1;
@@ -2669,8 +2681,71 @@ impl Document {
         self.version += 1;
     }
 
+    // The disabled property of an owner element keeps its explicit state, unlike the
+    // CSSStyleSheet's flag, which is also set for initially inactive named stylesheets.
+    pub(crate) fn sheet_owner_disabled(&self, node: NodeId) -> bool {
+        if self.element(node).is_some_and(|el| el.name == "style") {
+            self.sheet_disabled(node)
+        } else {
+            self.disabled_sheets.contains(&node)
+        }
+    }
+
+    // The first non-alternate, enabled named sheet establishes the document's preferred
+    // set. The name persists through later CSSOM enable/disable operations.
+    pub(crate) fn prepare_stylesheet_set(&self, sheets: &[(NodeId, StylesheetSource)]) {
+        if self.preferred_sheet_title.get().is_some() {
+            return;
+        }
+        for &(node, _) in sheets {
+            let Some(title) = self.sheet_set_title(node) else {
+                continue;
+            };
+            let alternate = self.attribute(node, "rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("alternate"))
+            });
+            if !alternate && self.attribute(node, "disabled").is_none() {
+                let _ = self.preferred_sheet_title.set(title.to_owned());
+                return;
+            }
+        }
+    }
+
+    fn sheet_set_title(&self, node: NodeId) -> Option<&str> {
+        // A shadow sheet does not belong to a page's named sheet set.
+        let title = self
+            .attribute(node, "title")
+            .filter(|title| !title.is_empty())?;
+        (self.tree_root(node) == self.root).then_some(title)
+    }
+
+    // A caller gathering all sheets has already established the preferred set.
+    pub(crate) fn sheet_disabled_in_set(&self, node: NodeId) -> bool {
+        if self.disabled_sheets.contains(&node) {
+            return true;
+        }
+        if self.enabled_sheets.contains(&node) {
+            return false;
+        }
+        if self
+            .element(node)
+            .is_some_and(|el| el.name == "link" && el.attr("disabled").is_some())
+        {
+            return true;
+        }
+        self.sheet_set_title(node).is_some_and(|title| {
+            self.preferred_sheet_title
+                .get()
+                .is_none_or(|preferred| preferred != title)
+        })
+    }
+
     pub(crate) fn sheet_disabled(&self, node: NodeId) -> bool {
-        self.disabled_sheets.contains(&node)
+        if self.preferred_sheet_title.get().is_none() && self.sheet_set_title(node).is_some() {
+            self.prepare_stylesheet_set(&self.stylesheet_elements());
+        }
+        self.sheet_disabled_in_set(node)
     }
 
     // document order of two nodes in one tree; nodes in different trees order by id
@@ -2936,6 +3011,9 @@ impl Document {
             self.selector_version = next_stamp();
         }
         for &node in &freed {
+            if !self.enabled_sheets.is_empty() {
+                self.enabled_sheets.remove(&node);
+            }
             self.template_contents.remove(&node);
             if let Some(root) = self.shadow_roots.remove(&node) {
                 self.shadow_hosts.remove(&root);
@@ -3433,8 +3511,11 @@ impl Document {
     }
 
     pub fn stylesheet_sources(&self) -> Vec<StylesheetSource> {
-        self.stylesheet_elements()
+        let sheets = self.stylesheet_elements();
+        self.prepare_stylesheet_set(&sheets);
+        sheets
             .into_iter()
+            .filter(|(node, _)| !self.sheet_disabled_in_set(*node))
             .map(|(_, source)| source)
             .collect()
     }

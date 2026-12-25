@@ -6201,6 +6201,7 @@ impl Browser {
             .borrow()
             .sheets
             .iter()
+            .filter(|(source, _)| source.5)
             .map(|(_, text)| text.clone())
             .collect();
         Ok(PrintInputs {
@@ -7267,19 +7268,22 @@ fn is_html(resource: &Resource) -> bool {
 pub(crate) type LoadResource<'a> =
     &'a dyn Fn(&AppUrl, &ElementLoad) -> Result<Resource, NavigationError>;
 // the fourth is the shadow root a sheet is inside, whose style rules reach that tree and its
-// host and nothing in the page; then what a link asks of its load
+// host and nothing in the page; then what a link asks of its load, and whether the sheet
+// participates in the cascade. Inactive named sheets still load and keep their CSSOM rules.
 pub(crate) type SheetSource = (
     Option<String>,
     StylesheetSource,
     Option<String>,
     Option<NodeId>,
     ElementLoad,
+    bool,
 );
 
 // the stylesheet elements a document has, with their nonces and media, in tree order
 pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
-    document
-        .stylesheet_elements()
+    let sheets = document.stylesheet_elements();
+    document.prepare_stylesheet_set(&sheets);
+    sheets
         .into_iter()
         .map(|(node, source)| {
             // rules a script wrote into a link's sheet stand in for what the link loaded
@@ -7301,6 +7305,7 @@ pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
                 document.attribute(node, "media").map(str::to_string),
                 scoped,
                 asks,
+                !document.sheet_disabled_in_set(node),
             )
         })
         .collect()
@@ -7386,7 +7391,7 @@ pub(crate) fn document_base(url: &AppUrl, document: &Document, root: NodeId) -> 
 fn load_sheet(
     load: LoadResource,
     base: &AppUrl,
-    (nonce, source, _, _, asks): &SheetSource,
+    (nonce, source, _, _, asks, _): &SheetSource,
     policies: &Policies,
 ) -> Result<Option<String>, NavigationError> {
     let element = Initiator {
@@ -7449,7 +7454,10 @@ fn page_sheet(
     stylesheet.set_tree_links(
         sheets
             .iter()
-            .filter_map(|((_, source, media, root, _), text)| {
+            .filter_map(|((_, source, media, root, _, active), text)| {
+                if !active {
+                    return None;
+                }
                 let linked = matches!(source, StylesheetSource::External(_)) && !text.is_empty();
                 let text = under_media(media.as_deref(), text.as_str().into())?;
                 linked.then_some(((*root)?, text.into_owned()))
@@ -7470,8 +7478,8 @@ fn sheet_parts(
 ) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
     sheets
         .iter()
-        .filter(|(_, text)| !text.is_empty())
-        .filter_map(|((_, _, media, scoped, _), text)| {
+        .filter(|(source, text)| source.5 && !text.is_empty())
+        .filter_map(|((_, _, media, scoped, _, _), text)| {
             // a shadow tree's sheet still names keyframes and fonts for the page and tells
             // it what moves, while its style rules are held to a scope nothing is in
             let text: std::borrow::Cow<'_, str> = match scoped {
@@ -7731,7 +7739,13 @@ pub(crate) fn refresh_stylesheet(
             .sheets
             .iter()
             .chain(inputs.unparsed_sheets.iter().flatten());
-        let text = match known.find(|(old, _)| *old == source) {
+        let text = match known.find(|(old, _)| {
+            old.0 == source.0
+                && old.1 == source.1
+                && old.2 == source.2
+                && old.3 == source.3
+                && old.4 == source.4
+        }) {
             Some((_, text)) => text.clone(),
             None => load_sheet(load, base, &source, &policies)
                 .unwrap_or_else(|error| {
@@ -22075,6 +22089,139 @@ A</div>
             ),
             [60.0, 70.0]
         );
+    }
+
+    #[test]
+    fn preferred_and_alternate_stylesheet_sets_keep_inactive_rules_and_allow_toggles() {
+        let mut resources = bundle(
+            r##"<!doctype html>
+            <style>div { width: 40px; height: 7px }</style>
+            <link id="same" rel="ALTERNATE StyleSheet" title="Main" href="/same.css">
+            <link id="preferred" rel="stylesheet" title="Main" href="/main.css">
+            <style title="Main">#persistent { width: 45px }</style>
+            <link id="alternate" rel="alternate stylesheet" title="Other" href="/alternate.css">
+            <link id="other" rel="stylesheet" title="main" href="/other.css">
+            <div id="box"></div><div id="matched"></div><div id="persistent"></div>"##,
+        );
+        for (path, css) in [
+            ("/same.css", "#matched { width: 50px }"),
+            ("/main.css", "#box { width: 60px }"),
+            ("/alternate.css", "#box { width: 90px }"),
+            ("/other.css", "#matched { width: 100px }"),
+        ] {
+            resources
+                .insert(path, "text/css", css.as_bytes().to_vec())
+                .unwrap();
+        }
+        let mut browser = Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let widths = |browser: &Browser| -> Vec<f32> {
+            browser
+                .layout(Size {
+                    width: 600.0,
+                    height: 400.0,
+                })
+                .unwrap()
+                .body()
+                .children
+                .iter()
+                .map(|child| child.rect.width)
+                .collect()
+        };
+        assert_eq!(widths(&browser), [60.0, 50.0, 45.0]);
+        let observed = browser
+            .evaluate_script(
+                r##"
+            const same = document.getElementById("same");
+            const preferred = document.getElementById("preferred");
+            const alternate = document.getElementById("alternate");
+            const other = document.getElementById("other");
+            [same.sheet.disabled, preferred.sheet.disabled, alternate.sheet.disabled,
+             other.sheet.disabled, alternate.disabled,
+             alternate.sheet.cssRules.length,
+             [...document.styleSheets].includes(alternate.sheet)].join("|")
+        "##,
+            )
+            .unwrap();
+        assert_eq!(observed, "false|false|true|true|false|1|true");
+        let step = |browser: &mut Browser, script: &str| {
+            browser.evaluate_script(script).unwrap();
+            widths(browser)
+        };
+        assert_eq!(
+            step(
+                &mut browser,
+                r#"document.getElementById("alternate").sheet.disabled = false"#
+            ),
+            [90.0, 50.0, 45.0]
+        );
+        assert_eq!(
+            step(
+                &mut browser,
+                r#"document.getElementById("alternate").sheet.disabled = true"#
+            ),
+            [60.0, 50.0, 45.0]
+        );
+        assert_eq!(
+            step(
+                &mut browser,
+                r#"document.getElementById("other").sheet.disabled = false"#
+            ),
+            [60.0, 100.0, 45.0]
+        );
+        assert_eq!(
+            step(
+                &mut browser,
+                r#"document.getElementById("other").sheet.disabled = true"#
+            ),
+            [60.0, 50.0, 45.0]
+        );
+        assert_eq!(
+            step(
+                &mut browser,
+                r#"document.getElementById("preferred").sheet.disabled = true"#
+            ),
+            [40.0, 50.0, 45.0]
+        );
+        assert_eq!(
+            step(
+                &mut browser,
+                r#"document.getElementById("preferred").sheet.disabled = false"#
+            ),
+            [60.0, 50.0, 45.0]
+        );
+    }
+
+    #[test]
+    fn titled_inline_style_can_establish_the_preferred_set_and_an_alternate_alone_does_not() {
+        for (markup, expected) in [
+            (
+                r##"<style>div{width:35px;height:7px}</style>
+                <link rel="alternate stylesheet" title="First" href="/alt.css">
+                <style title="First">div{height:9px}</style>
+                <style title="Second">div{width:120px}</style><div></div>"##,
+                70.0,
+            ),
+            (
+                r##"<style>div{width:35px;height:7px}</style>
+                <link rel="alternate stylesheet" title="First" href="/alt.css"><div></div>"##,
+                35.0,
+            ),
+        ] {
+            let mut resources = bundle(markup);
+            resources
+                .insert("/alt.css", "text/css", b"div{width:70px}".to_vec())
+                .unwrap();
+            let mut browser = Browser::new(resources);
+            browser.navigate("https://app.ceri.invalid/").unwrap();
+            let layout = browser
+                .layout(Size {
+                    width: 400.0,
+                    height: 240.0,
+                })
+                .unwrap();
+            assert_eq!(layout.body().children[0].rect.width, expected);
+        }
     }
 
     #[test]

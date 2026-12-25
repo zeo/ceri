@@ -35,6 +35,7 @@ struct Sheet {
 
 // a style element or stylesheet link, with the text the page's stylesheet was built from
 struct Listed {
+    active: bool,
     owner: NodeId,
     inline: bool,
     url: String,
@@ -114,10 +115,11 @@ impl Browser {
         let mut added = Vec::new();
         for sheet in listed {
             let print = fingerprint(&sheet.text);
-            let kept = sheets
-                .entries
-                .iter()
-                .position(|held| held.owner == sheet.owner && held.print == print);
+            let kept = sheets.entries.iter().position(|held| {
+                held.owner == sheet.owner
+                    && held.print == print
+                    && held.header["disabled"] == !sheet.active
+            });
             match kept {
                 Some(index) => entries.push(sheets.entries.remove(index)),
                 None => {
@@ -158,7 +160,7 @@ impl Browser {
             .stylesheet_elements()
             .into_iter()
             .zip(&inputs.sheets)
-            .map(|((owner, source), (_, text))| {
+            .map(|((owner, source), (sheet_source, text))| {
                 let (inline, url) = match source {
                     StylesheetSource::Inline(_) | StylesheetSource::Cssom(_) => {
                         (true, self.document_url())
@@ -171,6 +173,7 @@ impl Browser {
                     }
                 };
                 Listed {
+                    active: sheet_source.5,
                     owner,
                     inline,
                     url,
@@ -185,7 +188,7 @@ impl Browser {
         self.listed_sheets(page)
             .into_iter()
             .map(|sheet| {
-                let at = (!sheet.text.is_empty()).then(|| {
+                let at = (sheet.active && !sheet.text.is_empty()).then(|| {
                     let at = start;
                     start += sheet.text.len() + 1;
                     at
@@ -448,6 +451,7 @@ impl Browser {
         }
         inputs.stylesheet = Rc::new(stylesheet);
         let text = inputs.sheets[index].1.clone();
+        let active = inputs.sheets[index].0.5;
         drop(inputs);
         if let Some(sheet) = self
             .inspection
@@ -458,6 +462,7 @@ impl Browser {
         {
             let url = sheet.header["sourceURL"].as_str().unwrap_or_default();
             let listed = Listed {
+                active,
                 owner,
                 inline: sheet.header["isInline"] == true,
                 url: url.to_string(),
@@ -538,7 +543,7 @@ fn header(id: u64, sheet: &Listed) -> Json {
         "sourceURL": sheet.url,
         "origin": "regular",
         "title": "",
-        "disabled": false,
+        "disabled": !sheet.active,
         "hasSourceURL": false,
         "isInline": sheet.inline,
         "isMutable": false,
