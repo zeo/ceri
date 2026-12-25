@@ -114,7 +114,10 @@ impl Image {
     pub(crate) fn level(&self, index: usize) -> &Image {
         let mut current = self;
         for _ in 0..index {
-            let Some(next) = current.levels.0.get_or_init(|| current.halved().map(Box::new))
+            let Some(next) = current
+                .levels
+                .0
+                .get_or_init(|| current.halved().map(Box::new))
             else {
                 break;
             };
@@ -678,10 +681,8 @@ mod tests {
                     let mut sum = [0_u32; 4];
                     for y in 0..2 {
                         for x in 0..2 {
-                            let c = image.pixel(
-                                (col * 2 + x).min(width - 1),
-                                (row * 2 + y).min(height - 1),
-                            );
+                            let c = image
+                                .pixel((col * 2 + x).min(width - 1), (row * 2 + y).min(height - 1));
                             let a = u32::from(c.alpha);
                             for (i, v) in [c.red, c.green, c.blue].into_iter().enumerate() {
                                 sum[i] += u32::from(v) * a;
@@ -690,9 +691,8 @@ mod tests {
                         }
                     }
                     let channel = |i: usize| ((sum[i] + sum[3] / 2) / sum[3].max(1)) as u8;
-                    let expected = Color::rgba(
-                        channel(0), channel(1), channel(2), ((sum[3] + 2) / 4) as u8,
-                    );
+                    let expected =
+                        Color::rgba(channel(0), channel(1), channel(2), ((sum[3] + 2) / 4) as u8);
                     assert_eq!(mip.pixel(col, row), expected);
                 }
             }
