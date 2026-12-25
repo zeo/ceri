@@ -39,7 +39,7 @@ Some things one part of a page tells another need more than the change stamps:
 - CSS counters and quotes are counted before the boxes are laid out, and an element whose numbers changed loses its box.
 - A scroll-driven animation needs a second pass, which lays out again only the boxes such an animation moves. Where nothing scrolls, the animation has no effect and there is no second pass.
 
-Kept boxes hold their whole subtree, so only what recent work used stays: the boxes beside the chain that changed, and not the ones inside them. An answer goes once two layouts that worked something out have not asked for it; layouts that find nothing changed, as a frame's does after a script has measured, age nothing. The engine thread drops the kept layout answers and the second canvas one second after the last frame.
+Kept boxes hold their whole subtree, so only what recent work used stays: the boxes beside the chain that changed, and not the ones inside them. An answer goes once two layouts that worked something out have not asked for it; layouts that find nothing changed, as a frame's does after a script has measured, age nothing. What a kept box looks like once moved to its place on the page, or scrolled, is kept as well, for as long as the box is. The engine thread drops the kept layout answers and the second canvas one second after the last frame.
 
 ## Measuring
 

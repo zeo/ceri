@@ -10505,7 +10505,7 @@ impl Origin {
             return None;
         }
         let mut moved = LayoutBox::clone(layout);
-        flush_child_shifts(&mut moved, (x, y));
+        translate_layout_box(&mut moved, x, y);
         Some(Rc::new(moved))
     }
 }
@@ -10800,6 +10800,24 @@ struct KeptAnswers {
     table_auto_rows: KeptMap<NodeId, TableAutoRowInputs, TableAutoRowMeta>,
     counters: KeptCounters,
     writes: Writes,
+    // what shared boxes looked like once moved, by the address of the box and whether a
+    // scroller moved it
+    moved: crate::hashing::HashMap<(*const LayoutBox, bool), MovedBox>,
+}
+
+// how the boxes inside a box follow it: by the shifts left for them on the way, or with what a
+// scroller holds, where it matters whether an absolute box inside belongs to it
+#[derive(Clone, Copy, PartialEq)]
+enum Move {
+    Flush([u32; 2]),
+    Scroll([u32; 2], bool),
+}
+
+struct MovedBox {
+    // held so its address stays its
+    from: Rc<LayoutBox>,
+    how: Move,
+    to: Rc<LayoutBox>,
 }
 
 impl KeptAnswers {
@@ -10809,6 +10827,7 @@ impl KeptAnswers {
         self.table_rows.clear();
         self.table_auto_rows.clear();
         self.counters = KeptCounters::default();
+        self.moved.clear();
     }
 
     fn forget_nodes(&mut self, stale: &crate::hashing::HashSet<NodeId>) {
@@ -11053,6 +11072,9 @@ impl Drop for KeptPass {
             prune(&mut kept.widths, works);
             prune(&mut kept.table_rows, works);
             prune(&mut kept.table_auto_rows, works);
+            // a box only held here belongs to no answer any more
+            kept.moved
+                .retain(|_, moved| Rc::strong_count(&moved.from) > 1);
         });
     }
 }
@@ -31461,13 +31483,48 @@ fn scroll_contents(layout: &mut LayoutBox, contains_absolute: bool, shift: (f32,
         {
             continue;
         }
-        let child = Rc::make_mut(child);
-        child.cached_extent.clear();
-        child.rect.x += shift.0;
-        child.rect.y += shift.1;
-        let contains_absolute = contains_absolute || child.anchoring.contains_absolute();
-        scroll_contents(child, contains_absolute, shift);
+        let how = Move::Scroll([shift.0.to_bits(), shift.1.to_bits()], contains_absolute);
+        move_shared(child, how, |child| {
+            child.cached_extent.clear();
+            child.rect.x += shift.0;
+            child.rect.y += shift.1;
+            let contains_absolute = contains_absolute || child.anchoring.contains_absolute();
+            scroll_contents(child, contains_absolute, shift);
+        });
     }
+}
+
+// moves a box that others may hold too. the copy that takes is kept for the next pass, as a kept
+// answer is mostly moved the same way each time
+fn move_shared(layout: &mut Rc<LayoutBox>, how: Move, apply: impl Fn(&mut LayoutBox)) {
+    if layout.children.is_empty() || Rc::strong_count(layout) == 1 {
+        apply(Rc::make_mut(layout));
+        return;
+    }
+    let key = (Rc::as_ptr(layout), matches!(how, Move::Scroll(..)));
+    let known = KEPT.with(|kept| {
+        let kept = kept.borrow();
+        let known = kept.moved.get(&key).filter(|known| known.how == how)?;
+        Some(known.to.clone())
+    });
+    if let Some(known) = known {
+        if cfg!(feature = "recheck") {
+            let mut fresh = LayoutBox::clone(layout);
+            apply(&mut fresh);
+            assert!(fresh == *known, "a box moved before came out differently");
+        }
+        *layout = known;
+        return;
+    }
+    let from = layout.clone();
+    apply(Rc::make_mut(layout));
+    KEPT.with(|kept| {
+        let kept = &mut *kept.borrow_mut();
+        if kept.pass.is_some() && kept.under.is_some() {
+            let to = layout.clone();
+            kept.moved.insert(key, MovedBox { from, how, to });
+        }
+    });
 }
 
 fn translate_text(layout: &mut LayoutBox, (x, y): (f32, f32)) {
@@ -31512,15 +31569,11 @@ fn flush_child_shifts(layout: &mut LayoutBox, shift: (f32, f32)) {
     );
     layout.child_shift = (0.0, 0.0);
     layout.has_child_shift = false;
-    if child_shift != (0.0, 0.0) {
-        for child in &mut layout.children {
-            flush_child_shifts(Rc::make_mut(child), child_shift);
-        }
-    } else {
-        for child in &mut layout.children {
-            if child.has_child_shift {
-                flush_child_shifts(Rc::make_mut(child), (0.0, 0.0));
-            }
+    let moves = child_shift != (0.0, 0.0);
+    let how = Move::Flush([child_shift.0.to_bits(), child_shift.1.to_bits()]);
+    for child in &mut layout.children {
+        if moves || child.has_child_shift {
+            move_shared(child, how, |child| flush_child_shifts(child, child_shift));
         }
     }
 }
@@ -37782,6 +37835,50 @@ mod tests {
             let after = origins();
             assert!(Rc::ptr_eq(&after.0, &before.0), "{height}");
             assert!(Rc::ptr_eq(&after.1, &before.1), "{height}");
+        }
+    }
+
+    // a page reads the same boxes at the same place in most layouts, scrolled or not
+    #[test]
+    fn a_box_moved_the_same_way_again_is_not_copied_again() {
+        let mut document = Document::parse_markup(
+            r#"<style>
+            body { margin: 0 } #page { display: flex; padding-top: 20px } .tall { height: 900px }
+            </style>
+            <div id="page"><div class="tall"><div><p id="time">0:00</p></div>
+            <div id="list"><p>one</p><p>two</p></div></div></div>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let mut state = StyleState::default();
+        let id = |document: &Document, id| document.find_element_by_id(id).expect("element");
+        let (time, list) = (id(&document, "time"), id(&document, "list"));
+        let words = document.children(time)[0];
+        fn find(layout: &Rc<LayoutBox>, node: NodeId) -> Option<Rc<LayoutBox>> {
+            if layout.node == node {
+                return Some(layout.clone());
+            }
+            layout.children.iter().find_map(|child| find(child, node))
+        }
+        for scroll in [0.0, 50.0, 0.0, 70.0] {
+            state
+                .scroll_offsets
+                .make_mut()
+                .insert(document.root(), (0.0, scroll));
+            let mut last = None;
+            for step in 0..4 {
+                document.set_character_data(words, format!("0:0{step}"));
+                let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+                let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+                assert!(same_after_move(&fresh.root, &kept.root), "{scroll} {step}");
+                let list = find(&Rc::new(kept.root), list).expect("list");
+                let last = last.replace(list.clone());
+                assert!(last.is_none_or(|last| Rc::ptr_eq(&last, &list)), "{scroll}");
+            }
         }
     }
 
