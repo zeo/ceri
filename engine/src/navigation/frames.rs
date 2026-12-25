@@ -1,7 +1,6 @@
 use super::{
     AppUrl, Browser, ElementLoad, NavigationError, Page, StyleState, animation_layers,
-    collect_image_sources, join_with_user_css, joined_sheets, page_sheet, refresh_stylesheet,
-    size_markers,
+    collect_image_sources, page_sheet, refresh_stylesheet, size_markers,
 };
 use crate::css::{Shared, Stylesheet};
 use crate::dom::{Document, NodeId};
@@ -176,8 +175,7 @@ impl Browser {
             }
             (_, Some(user)) => {
                 let inputs = paint.inputs.borrow();
-                let text = join_with_user_css(&joined_sheets(&inputs.sheets), Some(user));
-                Rc::new(page_sheet(&text, &inputs.sheets).0)
+                Rc::new(page_sheet(&inputs.sheets, Some(user)).0)
             }
             (_, None) => sheet.clone(),
         };

@@ -3444,6 +3444,7 @@ pub(crate) fn forget_custom_property_passes() {
             map.shrink_to_fit();
         }
     });
+    KEPT_PARTS.with(|kept| *kept.borrow_mut() = KeptParts::default());
     KEPT_CASCADE_STYLES.with(|kept| *kept.borrow_mut() = KeptCascadeStyles::default());
     INHERITED_MOTION.with(|kept| *kept.borrow_mut() = InheritedMotion::default());
     TRANSITION_NODES_CACHE.with(|cache| {
@@ -8524,7 +8525,7 @@ fn all_rule_selectors<'a>(
 fn hover_uses(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<Vec<HoverUse>> {
     let mut uses = Vec::new();
     for rule in rules {
-        for selector in &rule.selectors {
+        for selector in rule.selectors.iter() {
             for (index, part) in selector.parts.iter().enumerate() {
                 let compound = &part.compound;
                 for class in &compound.pseudo_classes {
@@ -8801,7 +8802,7 @@ fn collect_selector_has_anchors(
 fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<Vec<HasAnchor>> {
     let mut anchors = Vec::new();
     for rule in rules {
-        for selector in &rule.selectors {
+        for selector in rule.selectors.iter() {
             collect_selector_has_anchors(
                 selector,
                 HasEffect::SelfSubtree,
@@ -8900,7 +8901,7 @@ fn sibling_keys(
 
 fn styled_pseudo_elements(rules: &[Rule]) -> Vec<PseudoElement> {
     let mut found = Vec::new();
-    for selector in rules.iter().flat_map(|rule| &rule.selectors) {
+    for selector in rules.iter().flat_map(|rule| rule.selectors.iter()) {
         if let Some(pseudo) = selector
             .parts
             .last()
@@ -9319,7 +9320,7 @@ impl RuleIndex {
         // count class occurrences on subjects first so multi-class subjects bucket under their rarest class
         let mut class_counts: HashMap<&str, usize> = HashMap::default();
         for &position in positions {
-            for selector in &rules[position].selectors {
+            for selector in rules[position].selectors.iter() {
                 if let Some(subject) = selector.parts.last().map(|part| &part.compound)
                     && subject.id.is_none()
                     && subject.classes.len() > 1
@@ -9332,7 +9333,7 @@ impl RuleIndex {
         }
         if !class_counts.is_empty() {
             for &position in positions {
-                for selector in &rules[position].selectors {
+                for selector in rules[position].selectors.iter() {
                     if let Some(subject) = selector.parts.last().map(|part| &part.compound)
                         && subject.id.is_none()
                         && subject.classes.len() == 1
@@ -10924,7 +10925,8 @@ impl Stylesheet {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn from_parsed(parsed: ParsedSheet) -> Self {
+    fn from_parsed(mut parsed: ParsedSheet) -> Self {
+        parsed.rank_layers();
         let ParsedSheet {
             rules,
             keyframes,
@@ -10934,6 +10936,7 @@ impl Stylesheet {
             page_rules,
             counter_styles,
             registered_properties,
+            ..
         } = parsed;
         let (slotted_selectors, part_selectors) = collect_shadow_selectors(&rules);
         let motion_rules = motion_rules(&rules);
@@ -11128,19 +11131,31 @@ impl Stylesheet {
     }
 
     pub fn parse(source: &str) -> Result<Self, String> {
-        let (source, shifts) = strip_comments(source);
-        let mut parsed = parse_stylesheet(&source, None)?;
-        unshift_rules(&mut parsed.rules, &shifts);
-        Ok(Self::from_parsed(parsed))
+        Ok(Self::from_parsed(parse_stylesheet(source, None)?))
     }
 
     // page rendering follows CSS error handling: an unsupported rule is dropped, the rest applies
     pub fn parse_recovering(source: &str) -> (Self, Vec<String>) {
-        let (source, shifts) = strip_comments(source);
         let mut dropped = Vec::new();
-        let mut parsed = parse_stylesheet(&source, Some(&mut dropped)).unwrap_or_default();
-        unshift_rules(&mut parsed.rules, &shifts);
+        let parsed = parse_stylesheet(source, Some(&mut dropped)).unwrap_or_default();
         (Self::from_parsed(parsed), dropped)
+    }
+
+    // parses texts that each end where they end as one sheet of them with a line break between
+    // two, taking what is known of a text from the last time it was part of a sheet
+    pub(crate) fn parse_parts<'a>(
+        parts: impl IntoIterator<Item = Cow<'a, str>>,
+    ) -> (Self, Vec<String>) {
+        let mut sheet = ParsedSheet::default();
+        let mut dropped = Vec::new();
+        let mut offset = 0;
+        for text in parts {
+            let (part, lost) = parsed_part(&text);
+            sheet.append(&part, offset);
+            dropped.extend(lost.iter().cloned());
+            offset += text.len() + 1;
+        }
+        (Self::from_parsed(sheet), dropped)
     }
 
     pub fn register_property(
@@ -15146,7 +15161,7 @@ impl Stylesheet {
         if let Some(sheet) = sheets.get(&text) {
             return Some(sheet.clone());
         }
-        let sheet = Rc::new(Stylesheet::parse_recovering(&text).0);
+        let sheet = Rc::new(Stylesheet::parse_parts([Cow::Borrowed(text.as_str())]).0);
         if sheet.has_replacing_content {
             self.shadow_replaces_content.set(true);
         }
@@ -15917,7 +15932,7 @@ impl Stylesheet {
                 && self
                     .rules
                     .iter()
-                    .flat_map(|rule| &rule.declarations)
+                    .flat_map(|rule| rule.declarations.iter())
                     .any(reads_class))
                 || self
                     .keyframes
@@ -15928,7 +15943,7 @@ impl Stylesheet {
                 || self
                     .position_tries
                     .iter()
-                    .flat_map(|rule| &rule.declarations)
+                    .flat_map(|rule| rule.declarations.iter())
                     .any(reads_class)
             {
                 keys.exact.insert("[class]".to_string());
@@ -17355,8 +17370,8 @@ pub(crate) struct MatchedRule {
 
 #[derive(Clone, Debug)]
 struct Rule {
-    selectors: Vec<Selector>,
-    declarations: Vec<Declaration>,
+    selectors: Rc<[Selector]>,
+    declarations: Rc<[Declaration]>,
     // where the selector the rule was written under and its declaration block sit in the text
     // it was parsed from
     header: Range<usize>,
@@ -21587,7 +21602,7 @@ fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
 fn rules_use_css_counters(rules: &[Rule]) -> bool {
     let mut content_uses_var = false;
     for rule in rules {
-        for decl in &rule.declarations {
+        for decl in rule.declarations.iter() {
             if matches!(
                 decl.property.as_str(),
                 "counter-reset" | "counter-increment" | "counter-set"
@@ -22627,19 +22642,7 @@ impl RuleSink<'_> {
 }
 
 struct RuleSink<'a> {
-    rules: Vec<Rule>,
-    next_order: usize,
-    keyframes: Vec<Keyframes>,
-    layer_names: Vec<String>,
-    // layer ids from lowest to highest precedence
-    layer_order: Vec<usize>,
-    anonymous_layers: usize,
-    font_faces: Vec<FontFaceRule>,
-    scope_chains: Vec<Box<[Rc<ScopeBlock>]>>,
-    position_tries: Vec<PositionTryRule>,
-    page_rules: Vec<PageRule>,
-    counter_styles: Vec<CounterStyleRule>,
-    registered_properties: BTreeMap<String, PropertyRegistration>,
+    sheet: ParsedSheet,
     dropped: Option<&'a mut Vec<String>>,
     // where the text being parsed starts, so a slice of it gives its place
     base: usize,
@@ -22936,14 +22939,16 @@ fn absolutize_image_set_strings(source: &str, resolve: &dyn Fn(&str) -> Option<S
 }
 
 impl RuleSink<'_> {
+    fn drop_or_fail(&mut self, error: String) -> Result<(), String> {
+        drop_or_fail(self.dropped.as_deref_mut(), error)
+    }
+}
+
+impl ParsedSheet {
     fn take_order(&mut self) -> usize {
         let order = self.next_order;
         self.next_order += 1;
         order
-    }
-
-    fn drop_or_fail(&mut self, error: String) -> Result<(), String> {
-        drop_or_fail(self.dropped.as_deref_mut(), error)
     }
 
     // a sublayer sits below its parent's own rules, after the sublayers before it
@@ -22972,34 +22977,146 @@ impl RuleSink<'_> {
         self.scope_chains.len() as u32
     }
 
-    fn finish(mut self) -> ParsedSheet {
-        let ranks = self
-            .layer_order
+    // adds what another text parsed to, which sits this far into the whole
+    fn append(&mut self, part: &ParsedSheet, offset: usize) {
+        let first_anonymous = self.anonymous_layers;
+        let layers = part
+            .layer_names
             .iter()
-            .enumerate()
-            .map(|(rank, id)| (*id, rank as u32))
-            .collect::<HashMap<_, _>>();
-        for rule in &mut self.rules {
-            rule.layer = if rule.layer == UNLAYERED {
-                UNLAYERED
-            } else {
-                ranks
-                    .get(&(rule.layer as usize))
-                    .map_or(UNLAYERED - 1, |rank| rank + 1)
-                    .min(UNLAYERED - 1)
-            };
-        }
-        ParsedSheet {
-            rules: self.rules,
-            keyframes: self.keyframes,
-            font_faces: self.font_faces,
-            scope_chains: self.scope_chains,
-            position_tries: self.position_tries,
-            page_rules: self.page_rules,
-            counter_styles: self.counter_styles,
-            registered_properties: self.registered_properties,
+            .map(|name| self.layer(&renumbered_layer(name, first_anonymous)) as u32)
+            .collect::<Vec<_>>();
+        self.anonymous_layers += part.anonymous_layers;
+        let first_order = self.next_order;
+        self.next_order += part.next_order;
+        let first_scope = self.scope_chains.len() as u32;
+        self.scope_chains.extend(part.scope_chains.iter().cloned());
+        self.rules.extend(part.rules.iter().map(|rule| Rule {
+            header: rule.header.start + offset..rule.header.end + offset,
+            block: rule.block.start + offset..rule.block.end + offset,
+            order: rule.order + first_order,
+            scopes: match rule.scopes {
+                0 => 0,
+                scopes => scopes + first_scope,
+            },
+            layer: match rule.layer {
+                UNLAYERED => UNLAYERED,
+                layer => layers[layer as usize],
+            },
+            ..rule.clone()
+        }));
+        self.keyframes.extend(part.keyframes.iter().cloned());
+        self.font_faces.extend(part.font_faces.iter().cloned());
+        self.position_tries
+            .extend(part.position_tries.iter().cloned());
+        self.page_rules.extend(part.page_rules.iter().cloned());
+        self.counter_styles
+            .extend(part.counter_styles.iter().cloned());
+        for (name, registered) in &part.registered_properties {
+            self.registered_properties
+                .insert(name.clone(), registered.clone());
         }
     }
+
+    // turns the layer each rule names into the layer's rank
+    fn rank_layers(&mut self) {
+        let mut ranks = vec![UNLAYERED - 1; self.layer_names.len()];
+        for (rank, id) in self.layer_order.iter().enumerate() {
+            ranks[*id] = (rank as u32 + 1).min(UNLAYERED - 1);
+        }
+        for rule in &mut self.rules {
+            if rule.layer != UNLAYERED {
+                rule.layer = ranks[rule.layer as usize];
+            }
+        }
+    }
+}
+
+// a layer's name with its anonymous layers numbered on from the ones of the text before
+fn renumbered_layer(name: &str, first: usize) -> Cow<'_, str> {
+    if first == 0 || !name.contains(ANONYMOUS_LAYER) {
+        return Cow::Borrowed(name);
+    }
+    name.split('.')
+        .map(|part| {
+            match part
+                .strip_prefix(ANONYMOUS_LAYER)
+                .and_then(|number| number.parse::<usize>().ok())
+            {
+                Some(number) => format!("{ANONYMOUS_LAYER}{}", number + first),
+                None => part.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+        .into()
+}
+
+// what the text of one sheet parsed to, kept for the next time the page's sheets are read, as
+// a script that adds a rule or a sheet leaves the others as they were
+struct KeptPart {
+    text: Box<str>,
+    parsed: Rc<ParsedSheet>,
+    dropped: Rc<[String]>,
+}
+
+// a text not asked for while the young ones fill up is dropped
+#[derive(Default)]
+struct KeptParts {
+    size: usize,
+    young: HashMap<u64, Vec<KeptPart>>,
+    old: HashMap<u64, Vec<KeptPart>>,
+}
+
+impl KeptParts {
+    const YOUNG: usize = 2 << 20;
+
+    fn find(&mut self, hash: u64, text: &str) -> Option<(Rc<ParsedSheet>, Rc<[String]>)> {
+        let find = |parts: &Vec<KeptPart>| parts.iter().position(|kept| *kept.text == *text);
+        if let Some(parts) = self.young.get(&hash)
+            && let Some(index) = find(parts)
+        {
+            return Some((parts[index].parsed.clone(), parts[index].dropped.clone()));
+        }
+        let parts = self.old.get_mut(&hash)?;
+        let index = find(parts)?;
+        let kept = parts.swap_remove(index);
+        let found = (kept.parsed.clone(), kept.dropped.clone());
+        self.insert(hash, kept);
+        Some(found)
+    }
+
+    fn insert(&mut self, hash: u64, part: KeptPart) {
+        if self.size >= Self::YOUNG {
+            self.old = std::mem::take(&mut self.young);
+            self.size = 0;
+        }
+        self.size += part.text.len();
+        self.young.entry(hash).or_default().push(part);
+    }
+}
+
+thread_local! {
+    static KEPT_PARTS: RefCell<KeptParts> = RefCell::default();
+}
+
+fn parsed_part(text: &str) -> (Rc<ParsedSheet>, Rc<[String]>) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = crate::hashing::Fast::default();
+    text.hash(&mut hasher);
+    let hash = hasher.finish();
+    if let Some(found) = KEPT_PARTS.with(|kept| kept.borrow_mut().find(hash, text)) {
+        return found;
+    }
+    let mut dropped = Vec::new();
+    let parsed = Rc::new(parse_stylesheet(text, Some(&mut dropped)).unwrap_or_default());
+    let dropped = Rc::<[String]>::from(dropped);
+    let part = KeptPart {
+        text: text.into(),
+        parsed: parsed.clone(),
+        dropped: dropped.clone(),
+    };
+    KEPT_PARTS.with(|kept| kept.borrow_mut().insert(hash, part));
+    (parsed, dropped)
 }
 
 #[derive(Clone, Default)]
@@ -23013,10 +23130,16 @@ struct RuleScope {
     starting_style: bool,
 }
 
+// a text's rules, whose layers are ids into its layer names until they are ranked
 #[derive(Default)]
 struct ParsedSheet {
     rules: Vec<Rule>,
+    next_order: usize,
     keyframes: Vec<Keyframes>,
+    layer_names: Vec<String>,
+    // layer ids from lowest to highest precedence
+    layer_order: Vec<usize>,
+    anonymous_layers: usize,
     font_faces: Vec<FontFaceRule>,
     scope_chains: Vec<Box<[Rc<ScopeBlock>]>>,
     position_tries: Vec<PositionTryRule>,
@@ -23029,25 +23152,20 @@ fn parse_stylesheet(
     source: &str,
     dropped: Option<&mut Vec<String>>,
 ) -> Result<ParsedSheet, String> {
+    let (source, shifts) = strip_comments(source);
     let mut sink = RuleSink {
-        rules: Vec::new(),
-        next_order: 0,
-        keyframes: Vec::new(),
-        layer_names: Vec::new(),
-        layer_order: Vec::new(),
-        anonymous_layers: 0,
-        font_faces: Vec::new(),
-        scope_chains: Vec::new(),
-        position_tries: Vec::new(),
-        page_rules: Vec::new(),
-        counter_styles: Vec::new(),
-        registered_properties: BTreeMap::new(),
+        sheet: ParsedSheet::default(),
         dropped,
         base: source.as_ptr() as usize,
     };
-    parse_rules(source, &RuleScope::default(), &mut sink)?;
-    Ok(sink.finish())
+    parse_rules(&source, &RuleScope::default(), &mut sink)?;
+    let mut sheet = sink.sheet;
+    unshift_rules(&mut sheet.rules, &shifts);
+    Ok(sheet)
 }
+
+// no name in a sheet starts with a space
+const ANONYMOUS_LAYER: &str = " anonymous ";
 
 fn parse_rules(source: &str, scope: &RuleScope, sink: &mut RuleSink<'_>) -> Result<(), String> {
     let mut cursor = 0;
@@ -23084,7 +23202,7 @@ fn parse_statement(text: &str, scope: &RuleScope, sink: &mut RuleSink<'_>) -> Re
                 .map(str::trim)
                 .filter(|layer| !layer.is_empty())
             {
-                sink.layer(&scoped_layer(scope, layer));
+                sink.sheet.layer(&scoped_layer(scope, layer));
             }
             Ok(())
         }
@@ -23142,7 +23260,7 @@ fn parse_at_rule(
             else {
                 return sink.drop_or_fail(format!("unsupported @scope prelude: {header}"));
             };
-            inner.scopes = sink.push_scope(inner.scopes, Rc::new(block));
+            inner.scopes = sink.sheet.push_scope(inner.scopes, Rc::new(block));
             return parse_scope_body(sink.span(header), body, &inner, sink);
         }
         "supports" => {
@@ -23152,46 +23270,46 @@ fn parse_at_rule(
         }
         "layer" => {
             let layer = if prelude.is_empty() {
-                sink.anonymous_layers += 1;
-                format!(" anonymous {}", sink.anonymous_layers)
+                sink.sheet.anonymous_layers += 1;
+                format!("{ANONYMOUS_LAYER}{}", sink.sheet.anonymous_layers)
             } else {
                 prelude.to_string()
             };
             let full = scoped_layer(scope, &layer);
-            sink.layer(&full);
+            sink.sheet.layer(&full);
             inner.layer = Some(full);
         }
         "font-face" => {
             match parse_font_face(body) {
-                Some(rule) => sink.font_faces.push(rule),
+                Some(rule) => sink.sheet.font_faces.push(rule),
                 None => sink.drop_or_fail(format!("unusable @font-face rule: {header}"))?,
             }
             return Ok(());
         }
         "keyframes" | "-webkit-keyframes" => {
             match parse_keyframes(prelude, body) {
-                Some(frames) => sink.keyframes.push(frames),
+                Some(frames) => sink.sheet.keyframes.push(frames),
                 None => sink.drop_or_fail(format!("unsupported keyframes rule: {header}"))?,
             }
             return Ok(());
         }
         "position-try" => {
             match parse_position_try_rule(prelude, body) {
-                Some(rule) => sink.position_tries.push(rule),
+                Some(rule) => sink.sheet.position_tries.push(rule),
                 None => sink.drop_or_fail(format!("unsupported @position-try rule: {header}"))?,
             }
             return Ok(());
         }
         "page" => {
             match parse_page_rule(prelude, body, &scope.conditions) {
-                Some(rule) => sink.page_rules.push(rule),
+                Some(rule) => sink.sheet.page_rules.push(rule),
                 None => sink.drop_or_fail(format!("unsupported @page rule: {header}"))?,
             }
             return Ok(());
         }
         "counter-style" => {
             match parse_counter_style_rule(prelude, body) {
-                Some(rule) => sink.counter_styles.push(rule),
+                Some(rule) => sink.sheet.counter_styles.push(rule),
                 None => sink.drop_or_fail(format!("unsupported @counter-style rule: {header}"))?,
             }
             return Ok(());
@@ -23199,7 +23317,9 @@ fn parse_at_rule(
         "property" => {
             // invalid @property descriptors are silently ignored per css properties and values
             if let Some(reg) = parse_property_rule(prelude, body) {
-                sink.registered_properties.insert(reg.name.clone(), reg);
+                sink.sheet
+                    .registered_properties
+                    .insert(reg.name.clone(), reg);
             }
             return Ok(());
         }
@@ -25260,17 +25380,19 @@ fn parse_scope_body(
     sink: &mut RuleSink<'_>,
 ) -> Result<(), String> {
     let layer = match &scope.layer {
-        Some(name) => sink.layer(name) as u32,
+        Some(name) => sink.sheet.layer(name) as u32,
         None => UNLAYERED,
     };
     let flush_direct = |decls: &mut Vec<Declaration>, sink: &mut RuleSink<'_>| {
         if decls.is_empty() {
             return;
         }
-        let order = sink.take_order();
-        sink.rules.push(Rule {
-            selectors: Selector::parse_list(":where(:scope)").unwrap_or_default(),
-            declarations: std::mem::take(decls),
+        let order = sink.sheet.take_order();
+        sink.sheet.rules.push(Rule {
+            selectors: Selector::parse_list(":where(:scope)")
+                .unwrap_or_default()
+                .into(),
+            declarations: std::mem::take(decls).into(),
             header: header_span.clone(),
             block: sink.span(body),
             order,
@@ -25372,23 +25494,23 @@ fn parse_rule_body(
     sink: &mut RuleSink<'_>,
 ) -> Result<(), String> {
     let selectors = match Selector::parse_list(selector) {
-        Ok(selectors) => selectors,
+        Ok(selectors) => Rc::<[Selector]>::from(selectors),
         Err(error) => return sink.drop_or_fail(format!("{selector}: {error}")),
     };
     let layer = match &scope.layer {
-        Some(name) => sink.layer(name) as u32,
+        Some(name) => sink.sheet.layer(name) as u32,
         None => UNLAYERED,
     };
-    let first_slot = sink.rules.len();
+    let first_slot = sink.sheet.rules.len();
     let mut used_first_slot = false;
     let mut flush_decls = |decls: &mut Vec<Declaration>, sink: &mut RuleSink<'_>| {
         if decls.is_empty() {
             return;
         }
-        let order = sink.take_order();
+        let order = sink.sheet.take_order();
         let rule = Rule {
             selectors: selectors.clone(),
-            declarations: std::mem::take(decls),
+            declarations: std::mem::take(decls).into(),
             header: header.clone(),
             block: sink.span(body),
             order,
@@ -25399,9 +25521,9 @@ fn parse_rule_body(
         };
         if !used_first_slot {
             used_first_slot = true;
-            sink.rules.insert(first_slot, rule);
+            sink.sheet.rules.insert(first_slot, rule);
         } else {
-            sink.rules.push(rule);
+            sink.sheet.rules.push(rule);
         }
     };
     let mut declarations = Vec::new();
@@ -40039,6 +40161,47 @@ mod tests {
                 .width,
             Length::Px(10.0)
         );
+    }
+
+    #[test]
+    fn sheets_parsed_apart_match_their_joined_text() {
+        let parts = [
+            "/* first */ @layer base, theme; p { color: red; & b { color: blue; } }
+             @layer theme { p { margin: 1px } } @layer { i { top: 1px } @layer { i { top: 2px } } }
+             @property --a { syntax: '<length>'; inherits: false; initial-value: 1px }",
+            "@media (min-width: 10px) { @scope (.card) to (.end) { :scope { color: red } p { top: 0 } } }
+             @layer late { @layer { u { left: 1px } } } bad { color: ; width: 5px }",
+            "",
+            "@layer theme.dark, base { } @layer { i { top: 3px } } @scope (.a) { b { top: 1px } }
+             @keyframes k { to { top: 1px } } @page { margin: 1cm }",
+            "/* é */ @layer base { p { /* inside */ color: green } } @layer late { a { top: 1px } }
+             @property --a { syntax: '*'; inherits: true } @position-try --t { top: 1px }
+             @counter-style c { system: cyclic; symbols: x } @starting-style { p { top: 9px } }
+             @font-face { font-family: f; src: url(a.woff2) } bad { width: bogus }",
+        ];
+        let read = |(sheet, dropped): (Stylesheet, Vec<String>)| {
+            format!(
+                "{:#?}",
+                (
+                    &sheet.rules,
+                    &sheet.scope_chains,
+                    &sheet.keyframes,
+                    &sheet.font_faces,
+                    &sheet.position_tries,
+                    &sheet.page_rules,
+                    &sheet.counter_styles,
+                    &sheet.registered_properties,
+                    dropped,
+                )
+            )
+        };
+        let joined = read(Stylesheet::parse_recovering(&parts.join("\n")));
+        for _ in 0..2 {
+            assert_eq!(
+                read(Stylesheet::parse_parts(parts.map(Cow::Borrowed))),
+                joined
+            );
+        }
     }
 
     #[test]

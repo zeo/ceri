@@ -2838,11 +2838,7 @@ impl Browser {
         };
         if needs_merge {
             let mut inputs = page.layout_inputs.borrow_mut();
-            let text = join_with_user_css(
-                &joined_sheets(&inputs.sheets),
-                self.user_stylesheet.as_deref(),
-            );
-            let (parsed, _) = page_sheet(&text, &inputs.sheets);
+            let (parsed, _) = page_sheet(&inputs.sheets, self.user_stylesheet.as_deref());
             let merged = Rc::new(parsed);
             inputs.stylesheet = merged.clone();
             *page.applied_user_stylesheet.borrow_mut() = self
@@ -3192,8 +3188,8 @@ impl Browser {
             runtime.report(failure);
         }
         runtime.report_refusals();
-        let css_text = join_with_user_css(&joined_sheets(&sheets), self.user_stylesheet.as_deref());
-        let (parsed_stylesheet, dropped_rules) = page_sheet(&css_text, &sheets);
+        let (parsed_stylesheet, dropped_rules) =
+            page_sheet(&sheets, self.user_stylesheet.as_deref());
         for dropped in dropped_rules {
             runtime.report(format!("dropped CSS rule: {dropped}"));
         }
@@ -3378,11 +3374,7 @@ impl Browser {
         }
         if let Some(page) = &self.page {
             let mut inputs = page.layout_inputs.borrow_mut();
-            let text = join_with_user_css(
-                &joined_sheets(&inputs.sheets),
-                self.user_stylesheet.as_deref(),
-            );
-            let (parsed, _) = page_sheet(&text, &inputs.sheets);
+            let (parsed, _) = page_sheet(&inputs.sheets, self.user_stylesheet.as_deref());
             let merged = Rc::new(parsed);
             inputs.stylesheet = merged.clone();
             *page.applied_user_stylesheet.borrow_mut() = self
@@ -7447,8 +7439,13 @@ fn place_in(html: &str, offset: usize) -> (u32, u32) {
 
 // the page's sheet from its text, knowing which shadow tree each link inside one styles; a
 // style element inside one is read from the tree itself
-fn page_sheet(text: &str, sheets: &[(SheetSource, String)]) -> (Stylesheet, Vec<String>) {
-    let (mut stylesheet, dropped) = Stylesheet::parse_recovering(text);
+fn page_sheet(
+    sheets: &[(SheetSource, String)],
+    user_css: Option<&str>,
+) -> (Stylesheet, Vec<String>) {
+    let user_css = user_css.map(str::trim).filter(|css| !css.is_empty());
+    let (mut stylesheet, dropped) =
+        Stylesheet::parse_parts(sheet_parts(sheets).chain(user_css.map(Into::into)));
     stylesheet.set_tree_links(
         sheets
             .iter()
@@ -7462,8 +7459,15 @@ fn page_sheet(text: &str, sheets: &[(SheetSource, String)]) -> (Stylesheet, Vec<
     (stylesheet, dropped)
 }
 
-// the sheets as one text, each inside its element's media query when that has one
+// the sheets as one text
 fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
+    sheet_parts(sheets).collect::<Vec<_>>().join("\n")
+}
+
+// the text of each sheet, inside its element's media query when that has one
+fn sheet_parts(
+    sheets: &[(SheetSource, String)],
+) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
     sheets
         .iter()
         .filter(|(_, text)| !text.is_empty())
@@ -7476,8 +7480,6 @@ fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
             };
             under_media(media.as_deref(), text)
         })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 // a sheet's text held to its element's media attribute, or nothing where that is no query
@@ -7492,14 +7494,6 @@ fn under_media<'a>(
         Some(media) if media.contains(['{', '}', ';']) => return None,
         Some(media) => format!("@media {media} {{\n{text}\n}}").into(),
     })
-}
-
-fn join_with_user_css(base: &str, user_css: Option<&str>) -> String {
-    match user_css.map(str::trim).filter(|css| !css.is_empty()) {
-        Some(css) if base.is_empty() => css.to_string(),
-        Some(css) => format!("{base}\n{css}"),
-        None => base.to_string(),
-    }
 }
 
 fn origin_storage_key(origin: &str) -> String {
@@ -7750,7 +7744,7 @@ pub(crate) fn refresh_stylesheet(
         };
         sheets.push((source, text));
     }
-    let (stylesheet, dropped) = page_sheet(&joined_sheets(&sheets), &sheets);
+    let (stylesheet, dropped) = page_sheet(&sheets, None);
     inputs.notes.extend(
         dropped
             .into_iter()
