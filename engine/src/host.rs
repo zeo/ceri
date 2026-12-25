@@ -86,6 +86,7 @@ pub enum InputEvent {
     // the window was shown, or hidden or minimised
     Visible(bool),
     ExitFullscreen,
+    PictureInPicture(crate::PictureInPictureAction),
     PointerMove {
         x: f32,
         y: f32,
@@ -669,6 +670,8 @@ pub struct EngineHost {
     active_touches: Vec<crate::navigation::TouchEventPoint>,
     touch_tap_start: Option<(i64, f32, f32)>,
     touch_prevented: bool,
+    // the host has a video in a window of its own to close when the page lets go of it
+    picture_in_picture: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -788,6 +791,9 @@ pub enum EngineWorkerEvent {
         request_id: u64,
         result: Result<Vec<u8>, String>,
     },
+    // the next frame of a video in a window of its own, answered with
+    // PictureInPictureAction::Shown to get another, or none once the window should close
+    PictureInPicture(Option<crate::PictureInPictureFrame>),
     // a live worker's page changed on its own and has a new frame to render
     Invalidated,
     // a live worker's own clock failed
@@ -1614,6 +1620,11 @@ fn run_live_engine_worker(
         {
             break;
         }
+        if let Some(frame) = host.take_picture_in_picture()
+            && !send(EngineWorkerEvent::PictureInPicture(frame))
+        {
+            break;
+        }
         let mut console_broken = false;
         for (level, message) in host.browser.take_console_logs() {
             if !send(EngineWorkerEvent::Console { level, message }) {
@@ -2055,6 +2066,7 @@ impl EngineHost {
             active_touches: Vec::new(),
             touch_tap_start: None,
             touch_prevented: false,
+            picture_in_picture: false,
         }
     }
 
@@ -2329,6 +2341,15 @@ impl EngineHost {
                 handled: self.browser.exit_fullscreen()?,
                 ..InputResult::default()
             },
+            InputEvent::PictureInPicture(action) => {
+                // a frame that was shown changes nothing on the page
+                let handled = self.browser.picture_in_picture_action(action)?
+                    && action != crate::PictureInPictureAction::Shown;
+                InputResult {
+                    handled,
+                    ..InputResult::default()
+                }
+            }
             InputEvent::Visible(visible) => {
                 self.visible = visible;
                 if !visible {
@@ -2859,6 +2880,16 @@ impl EngineHost {
             }
             _ => Ok(false),
         }
+    }
+
+    // the next EngineWorkerEvent::PictureInPicture, for hosts without a worker
+    pub fn take_picture_in_picture(&mut self) -> Option<Option<crate::PictureInPictureFrame>> {
+        if !self.browser.picture_in_picture() {
+            return std::mem::take(&mut self.picture_in_picture).then_some(None);
+        }
+        let frame = self.browser.picture_in_picture_frame()?;
+        self.picture_in_picture = true;
+        Some(Some(frame))
     }
 
     pub fn render(&mut self) -> Result<Option<Frame>, NavigationError> {

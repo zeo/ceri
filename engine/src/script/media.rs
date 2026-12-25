@@ -21,6 +21,7 @@ use crate::video::{
 mod hls;
 pub(super) mod live;
 pub(super) mod mse;
+pub(super) mod picture_in_picture;
 mod vtt;
 
 const NETWORK_EMPTY: u8 = 0;
@@ -1263,6 +1264,9 @@ impl ScriptRuntime {
     }
 
     pub(super) fn video_layer(&self, node: NodeId) -> Option<ImageLayer> {
+        if let Some(layer) = self.picture_in_picture_layer(node) {
+            return Some(layer);
+        }
         Some(ImageLayer {
             node,
             image: self.media.elements.get(&node)?.frame.as_ref()?.image(),
@@ -1327,6 +1331,9 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn video_surface(&self, node: NodeId) -> Option<Arc<dyn VideoSurface>> {
+        if self.picture_in_picture_element() == Some(node) {
+            return None;
+        }
         self.media.elements.get(&node)?.frame.as_ref()?.surface()
     }
 
@@ -1957,6 +1964,7 @@ impl ScriptRuntime {
             })
             .map(|(node, _)| *node)
             .collect::<Vec<_>>();
+        let windowed = self.picture_in_picture_element();
         let mut frames = 0;
         for node in nodes {
             let (connected, autoplay, looped, muted) = {
@@ -2003,7 +2011,10 @@ impl ScriptRuntime {
             let audio = &self.audio;
             let effective_muted = self.host_muted || muted;
             element.follow_sound(now, effective_muted, audio);
-            frames += step.frames;
+            // one that plays in a window of its own changes nothing on the page
+            if windowed != Some(node) {
+                frames += step.frames;
+            }
             if step.frames > 0 && !element.frame_callbacks.is_empty() {
                 self.run_video_frame_callbacks(node);
             }
@@ -2155,6 +2166,9 @@ impl ScriptRuntime {
                 ))
             };
             return Ok(Some(Value::Promise(answer)));
+        }
+        if access == Call && name == "requestPictureInPicture" {
+            return self.request_picture_in_picture(node).map(Some);
         }
         if access == Call && name == "addTextTrack" {
             let kind = match arguments.first() {

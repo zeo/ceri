@@ -65,6 +65,7 @@ pub(super) enum NavFunction {
     // a posted task's delay is over
     RunTask(Rc<PostedTask>),
     WakeLock(WakeLockMember),
+    PictureInPictureSize { height: bool },
     MediaInfo { encoding: bool },
     Gamepad(GamepadMember),
     CryptoKey(&'static str),
@@ -121,6 +122,8 @@ pub(super) struct NavigatorInterfaces {
     pub(super) media_metadata: ObjectHandle,
     pub(super) wake_lock: ObjectHandle,
     pub(super) wake_lock_sentinel: ObjectHandle,
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
+    pub(super) picture_in_picture_window: ObjectHandle,
     pub(super) clipboard: ObjectHandle,
     pub(super) custom_elements: ObjectHandle,
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
@@ -347,6 +350,11 @@ pub(super) fn create(
         NavFunction::WakeLock(WakeLockMember::Release),
         0,
     );
+    let picture_in_picture_window = plain(event_target, "PictureInPictureWindow");
+    for (name, height) in [("width", false), ("height", true)] {
+        let get = native(NavFunction::PictureInPictureSize { height });
+        build.getter(&picture_in_picture_window, name, get, None);
+    }
     let crypto_key = plain(object_prototype, "CryptoKey");
     for name in ["type", "extractable", "algorithm", "usages"] {
         build.getter(
@@ -455,6 +463,7 @@ pub(super) fn create(
         (&scheduler, "Scheduler"),
         (&wake_lock, "WakeLock"),
         (&wake_lock_sentinel, "WakeLockSentinel"),
+        (&picture_in_picture_window, "PictureInPictureWindow"),
         (&media_devices, "MediaDevices"),
         (&cookie_store, "CookieStore"),
         (&service_workers, "ServiceWorkerContainer"),
@@ -501,6 +510,7 @@ pub(super) fn create(
         media_metadata,
         wake_lock: super::wake_lock::instance(&wake_lock),
         wake_lock_sentinel,
+        picture_in_picture_window,
         clipboard,
         custom_elements,
         media_error,
@@ -1113,6 +1123,14 @@ impl ScriptRuntime {
                 Ok(self.media_capabilities_info(encoding, &this, &first))
             }
             NavFunction::WakeLock(member) => self.call_wake_lock(member, &this, &first),
+            NavFunction::PictureInPictureSize { height } => {
+                let size = self.picture_in_picture_size(&this)?;
+                Ok(Value::Number(f64::from(if height {
+                    size.1
+                } else {
+                    size.0
+                })))
+            }
             NavFunction::Cookies(member) => self.call_cookie_store(member, &this, &arguments),
             NavFunction::CryptoKey(member) => self.crypto_key_member(member, &this),
             NavFunction::Gamepad(member) => self.call_gamepad(member, &this, &arguments),

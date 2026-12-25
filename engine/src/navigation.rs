@@ -1875,6 +1875,7 @@ pub struct Browser {
     zoom: f32,
     muted: bool,
     pointer_lock: bool,
+    picture_in_picture: bool,
     user_stylesheet: Option<String>,
     console_logs: std::collections::VecDeque<(String, String)>,
     last_script_ms: Cell<f64>,
@@ -2174,6 +2175,7 @@ impl Browser {
         runtime.set_microphones(self.microphones.clone());
         runtime.set_host_muted(self.muted);
         runtime.allow_pointer_lock(self.pointer_lock);
+        runtime.allow_picture_in_picture(self.picture_in_picture);
         runtime.set_screen_wake(self.screen_wake.clone());
         runtime.set_gamepads(self.gamepads.clone());
         runtime.set_media_controls(self.media_controls.clone());
@@ -2277,6 +2279,7 @@ impl Browser {
             zoom: 1.0,
             muted: false,
             pointer_lock: false,
+            picture_in_picture: false,
             user_stylesheet: None,
             console_logs: std::collections::VecDeque::new(),
             last_script_ms: Cell::new(0.0),
@@ -2405,6 +2408,12 @@ impl Browser {
 
     pub fn with_media_encoder(mut self, encoder: Arc<dyn crate::MediaEncoder>) -> Self {
         self.media_encoder = Some(encoder);
+        self
+    }
+
+    // the host shows the frames EngineWorkerEvent::PictureInPicture carries in a window
+    pub fn with_picture_in_picture(mut self, allowed: bool) -> Self {
+        self.picture_in_picture = allowed;
         self
     }
 
@@ -3560,6 +3569,31 @@ impl Browser {
         self.page
             .as_ref()
             .is_some_and(|page| page.runtime.fullscreen_requested())
+    }
+
+    pub fn picture_in_picture(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|page| page.runtime.picture_in_picture_element().is_some())
+    }
+
+    pub(crate) fn picture_in_picture_action(
+        &mut self,
+        mut action: crate::PictureInPictureAction,
+    ) -> Result<bool, NavigationError> {
+        if let crate::PictureInPictureAction::Toggle { at: Some(at) } = &mut action {
+            *at = self.unzoom_point(at.0, at.1);
+        }
+        let Some(page) = self.page.as_mut() else {
+            return Ok(false);
+        };
+        page.runtime
+            .picture_in_picture_action(action)
+            .map_err(script_error)
+    }
+
+    pub(crate) fn picture_in_picture_frame(&mut self) -> Option<crate::PictureInPictureFrame> {
+        self.page.as_mut()?.runtime.picture_in_picture_frame()
     }
 
     pub(crate) fn exit_pointer_lock(&mut self) -> Result<bool, NavigationError> {
@@ -14216,6 +14250,172 @@ return r.join(' | ');
         browser.key_down("f").unwrap();
         browser.click_at(viewport, 266.0, 121.0).unwrap();
         assert!(!browser.fullscreen());
+    }
+
+    #[cfg(feature = "media")]
+    fn picture_in_picture_page(markup: &str, allowed: bool) -> crate::EngineHost {
+        let mut resources = bundle(&format!(
+            r#"{markup}<p id="status"></p><button id="go">go</button><script>
+                const log = [];
+                const v = document.getElementById("v");
+                const note = (event) => log.push([event.type, event.target.id, event.bubbles, event instanceof PictureInPictureEvent, event.pictureInPictureWindow.width].join(":"));
+                v.addEventListener("enterpictureinpicture", note);
+                v.onleavepictureinpicture = note;
+                const ask = () => v.requestPictureInPicture().then((w) => {{ window.pip = w; w.onresize = () => log.push("resize:" + w.width + "x" + w.height); log.push("window:" + w.width + "x" + w.height); }}, (error) => log.push(error.name));
+                document.getElementById("go").onclick = ask;
+                v.onloadeddata = () => {{ v.play(); document.getElementById("status").textContent = "loaded"; }};
+            </script>"#
+        ));
+        resources
+            .insert("/reel.mp4", "video/mp4", b"reel".to_vec())
+            .expect("video should be accepted");
+        let mut browser = Browser::new(resources)
+            .with_media_decoder(Arc::new(Reel))
+            .with_picture_in_picture(allowed);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("video page should load");
+        assert_eq!(play_until_status(&mut browser), "loaded");
+        crate::EngineHost::new(
+            browser,
+            Size {
+                width: 200.0,
+                height: 120.0,
+            },
+        )
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn a_page_puts_its_video_in_a_window_after_a_press_and_takes_it_back() {
+        use crate::{InputEvent, PictureInPictureAction as Action};
+        let mut host = picture_in_picture_page(
+            r#"<video id="v" src="/reel.mp4" muted loop style="display: block; width: 40px; height: 20px"></video>"#,
+            true,
+        );
+        let act = |host: &mut crate::EngineHost, action| {
+            host.input(InputEvent::PictureInPicture(action))
+                .expect("the action runs")
+                .handled
+        };
+        host.evaluate("ask()").expect("script runs");
+        assert_eq!(host.evaluate("log.join()").unwrap(), "NotAllowedError");
+        assert!(host.take_picture_in_picture().is_none());
+        host.browser_mut().set_pointer_button(0, true);
+        host.browser_mut().click_id("go").expect("click should run");
+        host.browser_mut().set_pointer_button(0, false);
+        assert_eq!(
+            host.evaluate("log.splice(0).join() + [document.pictureInPictureElement === v, document.pictureInPictureEnabled, pip instanceof PictureInPictureWindow]").unwrap(),
+            "NotAllowedError,enterpictureinpicture:v:true:true:4,window:4x2true,true,true"
+        );
+        let frame = host.take_picture_in_picture().flatten().expect("a frame");
+        assert_eq!((frame.video, frame.width, frame.height), ((4, 2), 4, 2));
+        assert_eq!(frame.rgba.len(), 4 * 2 * 4);
+        assert_eq!(frame.rgba[3], 255);
+        assert!(frame.playing && frame.muted && frame.duration == 1.0);
+        let next = |host: &mut crate::EngineHost| {
+            for _ in 0..2000 {
+                host.input(InputEvent::AdvanceTime(16)).expect("time runs");
+                if let Some(frame) = host.take_picture_in_picture() {
+                    return Some(frame);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            None
+        };
+        for _ in 0..20 {
+            host.input(InputEvent::AdvanceTime(16)).expect("time runs");
+            assert!(host.take_picture_in_picture().is_none(), "one at a time");
+        }
+        act(&mut host, Action::Shown);
+        assert!(next(&mut host).flatten().is_some());
+        act(&mut host, Action::Shown);
+        // the page shows a black box while the frames go elsewhere
+        let canvas = host.render().unwrap().expect("a frame").canvas;
+        assert_eq!(pixel_at(&canvas, 2, 2), [0, 0, 0, 255]);
+
+        act(
+            &mut host,
+            Action::Resize {
+                css: (2, 1),
+                device: (2, 1),
+            },
+        );
+        let frame = next(&mut host).flatten().expect("a smaller frame");
+        assert_eq!((frame.video, frame.width, frame.height), ((4, 2), 2, 1));
+        act(&mut host, Action::Shown);
+        assert!(act(&mut host, Action::TogglePlay));
+        assert_eq!(host.evaluate("v.paused").unwrap(), "true");
+        act(&mut host, Action::SeekTo(0.5));
+        assert_eq!(host.evaluate("v.currentTime").unwrap(), "0.5");
+        act(&mut host, Action::SeekBy(-9.0));
+        assert_eq!(host.evaluate("v.currentTime").unwrap(), "0");
+        act(&mut host, Action::ToggleMute);
+        assert_eq!(host.evaluate("v.muted").unwrap(), "false");
+        act(&mut host, Action::TogglePlay);
+
+        assert!(act(&mut host, Action::Close { pause: true }));
+        assert!(matches!(host.take_picture_in_picture(), Some(None)));
+        assert!(host.take_picture_in_picture().is_none());
+        assert_eq!(
+            host.evaluate("log.join() + [document.pictureInPictureElement, pip.width, v.paused]")
+                .unwrap(),
+            "resize:2x1,leavepictureinpicture:v:true:true:0,0,true"
+        );
+        assert_eq!(
+            host.evaluate("log.length = 0; document.exitPictureInPicture().catch((error) => log.push(error.name)); 0").unwrap(),
+            "0"
+        );
+        assert_eq!(host.evaluate("log.join()").unwrap(), "InvalidStateError");
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn the_user_opens_the_playing_video_unless_the_page_forbids_it() {
+        use crate::{InputEvent, PictureInPictureAction as Action};
+        let markup = r#"<video id="other" muted src="/reel.mp4" style="display: block; width: 100px; height: 50px"></video><video id="v" src="/reel.mp4" muted loop style="display: block; width: 40px; height: 20px"></video>"#;
+        let toggle = |host: &mut crate::EngineHost, at| {
+            host.input(InputEvent::PictureInPicture(Action::Toggle { at }))
+                .expect("the action runs")
+                .handled
+        };
+        let shown = "document.pictureInPictureElement && document.pictureInPictureElement.id";
+        let mut host = picture_in_picture_page(markup, true);
+        for _ in 0..200 {
+            host.input(InputEvent::AdvanceTime(1)).expect("time runs");
+            if host.evaluate("other.readyState").unwrap() == "4" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        host.render().expect("the page lays out");
+        assert!(toggle(&mut host, None));
+        assert_eq!(host.evaluate(shown).unwrap(), "v");
+        assert!(toggle(&mut host, None));
+        assert_eq!(host.evaluate(shown).unwrap(), "null");
+        assert!(toggle(&mut host, Some((50.0, 25.0))));
+        assert_eq!(host.evaluate(shown).unwrap(), "other");
+        host.evaluate("other.remove()").expect("script runs");
+        assert_eq!(host.evaluate(shown).unwrap(), "null");
+        assert!(toggle(&mut host, None));
+        host.evaluate("v.disablePictureInPicture = true")
+            .expect("script runs");
+        assert_eq!(host.evaluate(shown).unwrap(), "null");
+        assert!(!toggle(&mut host, None));
+        host.evaluate("v.disablePictureInPicture = false")
+            .expect("script runs");
+        assert!(toggle(&mut host, None));
+        assert!(host.take_picture_in_picture().flatten().is_some());
+        host.navigate("https://app.ceri.invalid/")
+            .expect("the page loads again");
+        assert!(matches!(host.take_picture_in_picture(), Some(None)));
+
+        let mut host = picture_in_picture_page(markup, false);
+        assert!(!toggle(&mut host, None));
+        assert_eq!(
+            host.evaluate("document.pictureInPictureEnabled").unwrap(),
+            "false"
+        );
     }
 
     #[test]

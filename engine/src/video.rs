@@ -89,6 +89,50 @@ pub struct VideoFrame {
     pub surface: Option<Arc<dyn VideoSurface>>,
 }
 
+// what a video in a window of its own shows, for the host that owns the window
+#[derive(Clone, Default)]
+pub struct PictureInPictureFrame {
+    // the video's own size, zero when this only moves the playback state along
+    pub video: (u32, u32),
+    pub width: u32,
+    pub height: u32,
+    // opaque rows top to bottom, empty when the last picture stands
+    pub rgba: Arc<[u8]>,
+    pub playing: bool,
+    pub muted: bool,
+    // seconds; a live stream's duration is infinite or grows
+    pub position: f64,
+    pub duration: f64,
+}
+
+impl std::fmt::Debug for PictureInPictureFrame {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PictureInPictureFrame")
+            .field("video", &self.video)
+            .field("size", &(self.width, self.height))
+            .field("playing", &self.playing)
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PictureInPictureAction {
+    // opens the window on the video under a point in the viewport, else on the one that plays,
+    // or closes the one that is open
+    Toggle { at: Option<(f32, f32)> },
+    // the window put the last frame up and can take another
+    Shown,
+    Resize { css: (u32, u32), device: (u32, u32) },
+    Close { pause: bool },
+    TogglePlay,
+    ToggleMute,
+    SeekBy(f64),
+    // a share of the duration
+    SeekTo(f64),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoColorSpace {
     Bt601Limited,

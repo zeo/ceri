@@ -1980,6 +1980,7 @@ pub struct ScriptRuntime {
     // the element the page asked to show fullscreen, which the window follows
     fullscreen_element: Option<NodeId>,
     pointer_lock: pointer_lock::PointerLock,
+    picture_in_picture: media::picture_in_picture::PictureInPicture,
     wake_locks: wake_lock::WakeLocks,
     media_session: media_session::MediaSession,
     // what the running task, or the task that began the running reaction, was posted with
@@ -3365,6 +3366,7 @@ impl ScriptRuntime {
             left: false,
             fullscreen_element: None,
             pointer_lock: pointer_lock::PointerLock::default(),
+            picture_in_picture: Default::default(),
             wake_locks: wake_lock::WakeLocks::default(),
             media_session: media_session::MediaSession::default(),
             posting: None,
@@ -13682,6 +13684,9 @@ impl ScriptRuntime {
             {
                 self.leave_pointer_lock(false)?;
             }
+            if self.picture_in_picture_ended() {
+                self.leave_picture_in_picture()?;
+            }
             // mutation observers are notified from the microtask queue, ahead of what follows
             if self.document.borrow().has_mutations() || self.mutation_records_waiting() {
                 self.notify_mutation_observers()?;
@@ -19225,6 +19230,7 @@ impl ScriptRuntime {
             left: _,
             fullscreen_element: _,
             pointer_lock: _,
+            picture_in_picture: _,
             wake_locks: _,
             media_session: _,
             posting: _,
@@ -19522,6 +19528,7 @@ impl ScriptRuntime {
             }
         }
         self.wake_locks.trace(tracer);
+        self.picture_in_picture.trace(tracer);
         self.media_session.trace(tracer);
         self.microphones.trace(tracer);
         self.gamepads.trace(tracer);

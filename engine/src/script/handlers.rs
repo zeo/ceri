@@ -79,6 +79,7 @@ const HANDLERS: &[(&str, &[&str])] = &[
     ("OfflineAudioContext", &["oncomplete"]),
     ("Performance", &["onresourcetimingbufferfull"]),
     ("PermissionStatus", &["onchange"]),
+    ("PictureInPictureWindow", &["onresize"]),
     ("WakeLockSentinel", &["onrelease"]),
     ("Screen", &["onchange"]),
     ("ScreenOrientation", &["onchange"]),

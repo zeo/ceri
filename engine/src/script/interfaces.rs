@@ -696,6 +696,7 @@ static INTERFACES: &[Interface] = &[
             ("activeElement", ReadOnly),
             ("pointerLockElement", ReadOnly),
             ("fullscreenElement", ReadOnly),
+            ("pictureInPictureElement", ReadOnly),
             ("elementFromPoint", Method(2)),
             ("elementsFromPoint", Method(2)),
             ("getSelection", OwnCall(0)),
@@ -743,6 +744,9 @@ static INTERFACES: &[Interface] = &[
             ("exitFullscreen", Method(0)),
             ("pointerLockElement", ReadOnly),
             ("exitPointerLock", Method(0)),
+            ("pictureInPictureEnabled", ReadOnly),
+            ("pictureInPictureElement", ReadOnly),
+            ("exitPictureInPicture", Method(0)),
             ("children", ReadOnly),
             ("firstElementChild", ReadOnly),
             ("lastElementChild", ReadOnly),
@@ -1658,6 +1662,9 @@ static INTERFACES: &[Interface] = &[
             ("videoHeight", ReadOnly),
             ("poster", Url("poster")),
             ("disablePictureInPicture", Flag("disablepictureinpicture")),
+            ("requestPictureInPicture", Method(0)),
+            ("onenterpictureinpicture", Handler),
+            ("onleavepictureinpicture", Handler),
             ("playsInline", Flag("playsinline")),
             ("requestVideoFrameCallback", Method(1)),
             ("cancelVideoFrameCallback", Method(1)),
@@ -3552,6 +3559,18 @@ impl ScriptRuntime {
                 } else {
                     Value::Promise(self.rejected_promise("Document not active"))
                 }
+            }
+            ("pictureInPictureEnabled", Access::Get) if on_document => {
+                Value::Bool(self.picture_in_picture_enabled())
+            }
+            ("pictureInPictureElement", Access::Get) => {
+                let element = self
+                    .picture_in_picture_element()
+                    .and_then(|element| self.seen_from(node, element));
+                self.optional_node(element)
+            }
+            ("exitPictureInPicture", Access::Call) if on_document => {
+                self.exit_picture_in_picture()?
             }
             ("timeline", Access::Get) if on_document => self.document_timeline(),
             ("fullscreenElement", Access::Get) => {

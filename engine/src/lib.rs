@@ -461,11 +461,12 @@ pub use video::{
     DecodedAudioData, DecodedVideoFrame, DecoderQueueMetrics, DecoderQueueState, DemuxedMedia,
     EncodedAudioChunk, EncodedAudioPacket, EncodedChunkKind, EncodedVideoChunk, EncodedVideoPacket,
     EncoderQueueMetrics, EncoderQueueState, HardwareAcceleration, MediaBytes, MediaCodec,
-    MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Nv12SurfaceInfo, VideoColorSpace,
-    VideoDecoderConfig, VideoDecoderQueue, VideoDecoderSupport, VideoEncodeOptions,
-    VideoEncoderConfig, VideoEncoderHost, VideoEncoderSupport, VideoFrame, VideoPacketDecoder,
-    VideoPacketEncoder, VideoReader, VideoSurface, can_play_mime, check_audio_decoder_support,
-    check_audio_encoder_support, check_video_decoder_support, check_video_encoder_support,
+    MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Nv12SurfaceInfo, PictureInPictureAction,
+    PictureInPictureFrame, VideoColorSpace, VideoDecoderConfig, VideoDecoderQueue,
+    VideoDecoderSupport, VideoEncodeOptions, VideoEncoderConfig, VideoEncoderHost,
+    VideoEncoderSupport, VideoFrame, VideoPacketDecoder, VideoPacketEncoder, VideoReader,
+    VideoSurface, can_play_mime, check_audio_decoder_support, check_audio_encoder_support,
+    check_video_decoder_support, check_video_encoder_support,
 };
 #[cfg(feature = "windowed")]
 pub use window::{

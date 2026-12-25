@@ -2815,6 +2815,7 @@ impl AppWindow {
                 | EngineWorkerEvent::Metrics { .. }
                 | EngineWorkerEvent::DomTree { .. }
                 | EngineWorkerEvent::NodeInspected { .. }
+                | EngineWorkerEvent::PictureInPicture(_)
                 | EngineWorkerEvent::Pdf { .. } => {}
             }
         }

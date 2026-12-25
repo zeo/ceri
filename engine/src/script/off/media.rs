@@ -40,6 +40,15 @@ pub(super) fn create_text_tracks(
     TextTrackInterfaces
 }
 
+pub(super) mod picture_in_picture {
+    #[derive(Default)]
+    pub(in crate::script) struct PictureInPicture;
+
+    impl PictureInPicture {
+        pub(in crate::script) fn trace(&self, _: &mut super::super::heap::Tracer) {}
+    }
+}
+
 impl ScriptRuntime {
     pub(super) fn can_play_type(&self, _mime: &str) -> &'static str {
         ""
@@ -96,6 +105,47 @@ impl ScriptRuntime {
     pub(super) fn move_media(&mut self, _node: NodeId, _time: f64) {}
 
     pub(super) fn sync_media_mute(&mut self) {}
+
+    pub(crate) fn allow_picture_in_picture(&mut self, _allowed: bool) {}
+
+    pub(super) fn picture_in_picture_enabled(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn picture_in_picture_element(&self) -> Option<NodeId> {
+        None
+    }
+
+    pub(super) fn picture_in_picture_size(&mut self, _: &Value) -> Result<(u32, u32), ScriptError> {
+        Err(self.type_error("Illegal invocation"))
+    }
+
+    pub(crate) fn leave_picture_in_picture(&mut self) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    pub(super) fn exit_picture_in_picture(&mut self) -> Result<Value, ScriptError> {
+        Ok(Value::Promise(self.rejected_promise(
+            "There is no Picture-in-Picture element in this document.",
+        )))
+    }
+
+    pub(super) fn picture_in_picture_ended(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn picture_in_picture_action(
+        &mut self,
+        _: crate::video::PictureInPictureAction,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    pub(crate) fn picture_in_picture_frame(
+        &mut self,
+    ) -> Option<crate::video::PictureInPictureFrame> {
+        None
+    }
 
     pub(crate) fn video_layers(&self) -> Vec<ImageLayer> {
         Vec::new()

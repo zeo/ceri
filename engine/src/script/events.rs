@@ -413,6 +413,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         members: &[("media", Text), ("matches", Flag)],
     },
     EventInterface {
+        name: "PictureInPictureEvent",
+        parent: "Event",
+        members: &[("pictureInPictureWindow", Any)],
+    },
+    EventInterface {
         name: "SubmitEvent",
         parent: "Event",
         members: &[("submitter", Any)],
