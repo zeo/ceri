@@ -5177,8 +5177,19 @@ fn resolve_scroll_driven_animations(
                     }
                 }
             };
+            // an inactive timeline, as one of a box with nothing to scroll, drives no effect
+            if progress.is_nan() {
+                continue;
+            }
             scratch.progress.push((target_node, progress));
         }
+        if scratch.progress.is_empty() {
+            return;
+        }
+        let ScrollTimelineScratch {
+            targets, progress, ..
+        } = &mut *scratch;
+        targets.retain(|target| progress.iter().any(|&(node, _)| node == target.node));
         let mut all_paint_only = true;
         for target in &scratch.targets {
             if !stylesheet.scroll_animation_paint_only(document, target.node, style_state) {
@@ -37353,6 +37364,34 @@ mod tests {
             <div id="root"><div class="side"><div class="row"><span>a</span><p>b</p></div><p class="hot">one</p><p class="tall">two</p></div><div class="grid"><div class="side"><b>x</b></div><p>three</p></div><div class="spin"><p>six</p></div><p>tail</p></div>"#,
             600,
         );
+    }
+
+    #[test]
+    fn a_timeline_with_nothing_to_scroll_drives_no_animation() {
+        for (height, width) in [("5px", 50.0), ("60px", 10.0)] {
+            let document = Document::parse_markup(&format!(
+                r#"<style>
+                #box {{ overflow: auto; scrollbar-width: none; width: 50px; height: 30px;
+                    animation: grow linear both; animation-timeline: scroll(self) }}
+                #in {{ height: {height} }}
+                @keyframes grow {{ from {{ width: 10px }} to {{ width: 90px }} }}
+                </style><div id="box"><div id="in"></div></div>"#
+            ))
+            .expect("document should parse");
+            let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+            let viewport = Size {
+                width: 400.0,
+                height: 300.0,
+            };
+            let state = StyleState::default();
+            let layout = layout_with_state(&document, &stylesheet, viewport, &state);
+            let node = document.find_element_by_id("box").expect("box");
+            assert_eq!(
+                layout.find_node_boxes(node)[0].rect.width,
+                width,
+                "{height}"
+            );
+        }
     }
 
     fn check_kept_layouts_after_writes(markup: &str, steps: usize) {

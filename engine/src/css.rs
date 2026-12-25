@@ -13610,9 +13610,6 @@ impl Stylesheet {
                 .and_then(|h| h.data().animation_timeline.clone())
                 .is_some_and(|timeline| !matches!(timeline, AnimationTimeline::Auto));
             let timeline = own.and_then(scroll_timeline_progress_for);
-            if scrolled {
-                report_moment();
-            }
             if timeline.is_some() || !scrolled {
                 css_effects = self.css_effects(
                     &animations,

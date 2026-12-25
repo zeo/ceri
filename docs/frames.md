@@ -36,7 +36,7 @@ Some things one part of a page tells another need more than the change stamps:
 - A write inside a shadow tree is reported to its host, and to what holds it. A change that restyles an element in a shadow tree drops the whole of the outermost host, as slots mix the two trees. Cascades in shadow trees are not kept.
 - A kept box remembers the query containers inside it and writes their sizes down again when it is taken. A container that comes out at another size drops the boxes in it.
 - CSS counters and quotes are counted before the boxes are laid out, and an element whose numbers changed loses its box.
-- A scroll-driven animation needs a second pass, which lays out again only the boxes such an animation moves.
+- A scroll-driven animation needs a second pass, which lays out again only the boxes such an animation moves. Where nothing scrolls, the animation has no effect and there is no second pass.
 
 Kept boxes hold their whole subtree, so only what recent work used stays: the boxes beside the chain that changed, and not the ones inside them. An answer goes once two layouts that worked something out have not asked for it; layouts that find nothing changed, as a frame's does after a script has measured, age nothing. The engine thread drops the kept layout answers and the second canvas one second after the last frame.
 
