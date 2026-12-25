@@ -11529,7 +11529,9 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     let reads_height = [style.height, style.min_height, style.max_height]
         .into_iter()
         .any(Length::has_percent)
-        || relative && (style.inset.top.has_percent() || style.inset.bottom.has_percent());
+        || relative && (style.inset.top.has_percent() || style.inset.bottom.has_percent())
+        // its lines run down and wrap at that height
+        || style.writing_mode.is_vertical();
     if !reads_height {
         inputs.heights.0 = Some(ANY_DIM);
     }
