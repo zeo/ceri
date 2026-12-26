@@ -248,13 +248,22 @@ const CALL_IC_SIZE: i32 = std::mem::size_of::<CallIc>() as i32;
 struct CallIcPair {
     entries: [CallIc; CALL_IC_ENTRIES],
     next: u8,
+    misses: u16,
 }
 
 impl CallIcPair {
     const EMPTY: Self = Self {
         entries: [CallIc::EMPTY; CALL_IC_ENTRIES],
         next: 0,
+        misses: 0,
     };
+
+    // a place that calls ever new functions fills entries in vain, so it does less often
+    #[inline(always)]
+    fn worth_filling(&mut self) -> bool {
+        self.misses = self.misses.wrapping_add(1);
+        self.misses < 32 || self.misses.is_multiple_of(16)
+    }
 
     #[inline(always)]
     fn select_slot(&mut self, handle: u64) -> &mut CallIc {
@@ -7380,7 +7389,7 @@ unsafe fn populate_call_ic_new(
     ctor_shape_id: u32,
     proto_slot_idx: u32,
 ) {
-    if call_ic.is_null() {
+    if call_ic.is_null() || !unsafe { (*call_ic).worth_filling() } {
         return;
     }
     let (scope_ptr0, scope_len0, scope_ptr1, scope_len1) =
@@ -7420,6 +7429,7 @@ unsafe fn populate_call_ic_js(
         || count_usize > closure.code.param_slots.len()
         || closure.code.registers > 255
         || closure.code.max_pushes > 4095
+        || !unsafe { (*call_ic).worth_filling() }
     {
         return;
     }
@@ -7508,7 +7518,11 @@ unsafe fn populate_call_ic_scoped(
 ) {
     // a cached scoped call binds arguments straight into slots, which parameter expressions
     // cannot take: they read their arguments as an array
-    if call_ic.is_null() || closure.code.max_pushes > 4095 || !closure.code.simple_params {
+    if call_ic.is_null()
+        || closure.code.max_pushes > 4095
+        || !closure.code.simple_params
+        || !unsafe { (*call_ic).worth_filling() }
+    {
         return;
     }
     let (flags, bound_bits) = if let Some(bt) = bound_this {
