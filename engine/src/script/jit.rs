@@ -2157,7 +2157,7 @@ extern "sysv64-unwind" fn helper_ic_set_leaf(
         };
         if pop != 0 {
             let val = std::ptr::read(val_ptr);
-            match target.ic_set_fast(handle, heap, &*ic, val) {
+            match target.ic_set_fast(heap, &*ic, val) {
                 Ok(()) => 1,
                 Err(val) => {
                     std::ptr::write(val_ptr, val);
@@ -2166,7 +2166,7 @@ extern "sysv64-unwind" fn helper_ic_set_leaf(
             }
         } else {
             let val = (*val_ptr).clone();
-            if target.ic_set_fast(handle, heap, &*ic, val).is_ok() {
+            if target.ic_set_fast(heap, &*ic, val).is_ok() {
                 // obj_ptr holds Copy Value::Object; replace with value from val_ptr
                 std::ptr::write(obj_ptr, std::ptr::read(val_ptr));
                 1

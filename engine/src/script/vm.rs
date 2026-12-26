@@ -5534,7 +5534,7 @@ impl ScriptRuntime {
                         let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
                         unsafe { (&*heap_ptr).object_mut(handle) }.is_some_and(|target| {
                             target
-                                .ic_set_fast(handle, unsafe { &*heap_ptr }, cache, value)
+                                .ic_set_fast(unsafe { &*heap_ptr }, cache, value)
                                 .is_ok()
                         })
                     }
@@ -5558,7 +5558,7 @@ impl ScriptRuntime {
             Value::Object(handle) => {
                 let heap = unsafe { &*heap_ptr };
                 match unsafe { heap.object_mut(handle) } {
-                    Some(target) => target.ic_set_fast(handle, heap, cache, value),
+                    Some(target) => target.ic_set_fast(heap, cache, value),
                     None => Err(value),
                 }
             }
@@ -7367,7 +7367,7 @@ impl ScriptRuntime {
             let object = pop_fast(&mut self.vm_stack);
             let missed = match &object {
                 Value::Object(handle) => match unsafe { heap.object_mut(handle) } {
-                    Some(target) => target.ic_set_fast(handle, heap, cache, value),
+                    Some(target) => target.ic_set_fast(heap, cache, value),
                     None => Err(value),
                 },
                 _ => Err(value),
@@ -7383,9 +7383,8 @@ impl ScriptRuntime {
                 && match unsafe { self.vm_stack.get_unchecked(len - 2) } {
                     Value::Object(handle) => {
                         let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
-                        unsafe { heap.object_mut(handle) }.is_some_and(|target| {
-                            target.ic_set_fast(handle, heap, cache, value).is_ok()
-                        })
+                        unsafe { heap.object_mut(handle) }
+                            .is_some_and(|target| target.ic_set_fast(heap, cache, value).is_ok())
                     }
                     _ => false,
                 };

@@ -1202,7 +1202,8 @@ enum IcEntry {
     OwnAdd {
         from: ShapePin,
         to: ShapePin,
-        proto: Option<Box<ProtoGuard>>,
+        // the whole prototype chain, none of it holding the key
+        chain: Box<[(ObjectWeak, ShapePin)]>,
     },
     ProtoData {
         receiver: Option<ShapePin>,
@@ -2604,7 +2605,6 @@ impl JsObject {
                             heap,
                             &self.prototype,
                             proto.as_deref(),
-                            None,
                         ) =>
                 {
                     return Some(IcGetHit::Missing);
@@ -2628,7 +2628,6 @@ impl JsObject {
     #[inline]
     pub(super) fn ic_set_fast(
         &mut self,
-        receiver: &ObjectHandle,
         heap: &super::heap::Heap,
         ic: &PropIc,
         value: Value,
@@ -2667,16 +2666,17 @@ impl JsObject {
                         return Ok(());
                     }
                 }
-                IcEntry::OwnAdd { from, to, proto } => {
+                IcEntry::OwnAdd { from, to, chain } => {
                     if from.matches(shape_ptr)
                         && self.extensible
                         && !self.is_orphan()
-                        && Self::check_missing_proto_fast(
-                            heap,
-                            &self.prototype,
-                            proto.as_deref(),
-                            Some(receiver),
-                        )
+                        && match &self.prototype {
+                            None => chain.is_empty(),
+                            Some(prototype) => {
+                                !chain.is_empty()
+                                    && Self::check_deep_missing_fast(heap, prototype, chain)
+                            }
+                        }
                         && let Some(next_shape) = to.upgrade()
                     {
                         let length = self.properties.len();
@@ -2758,7 +2758,6 @@ impl JsObject {
         heap: &super::heap::Heap,
         prototype: &Option<ObjectHandle>,
         guard: Option<&ProtoGuard>,
-        exclude: Option<&ObjectHandle>,
     ) -> bool {
         match (prototype, guard) {
             (None, None) => true,
@@ -2766,10 +2765,6 @@ impl JsObject {
                 if !guard.holder.matches(proto) {
                     return false;
                 }
-                if exclude.is_some_and(|ex| ObjectHandle::ptr_eq(ex, proto)) {
-                    return false;
-                }
-                // safety: non-reentrant read; exclude guarantees no alias with a mutable receiver
                 let Some(borrowed) = (unsafe { heap.object_ref(proto) }) else {
                     return false;
                 };
@@ -3084,6 +3079,32 @@ impl JsObject {
         ic.note_uncacheable();
     }
 
+    // the prototype chain when nothing on it answers to the key, so adding it needs only the
+    // same chain again
+    fn chain_without(&self, key: &str) -> Option<Box<[(ObjectWeak, ShapePin)]>> {
+        let mut chain = Vec::new();
+        let mut next = self.prototype.clone();
+        while let Some(prototype) = next {
+            let borrowed = prototype.try_borrow().ok()?;
+            if chain.len() == 6
+                || borrowed.is_orphan()
+                || matches!(
+                    borrowed.class,
+                    ObjectClass::Proxy(_)
+                        | ObjectClass::String(_)
+                        | ObjectClass::ArrayProto(_)
+                        | ObjectClass::TypedArrayProto(_)
+                )
+                || borrowed.contains_key(key)
+            {
+                return None;
+            }
+            chain.push((prototype.downgrade(), ShapePin::new(&borrowed.shape)));
+            next = borrowed.prototype.clone();
+        }
+        Some(chain.into())
+    }
+
     pub(super) fn record_set_ic(&self, key: &str, from_shape: Option<Rc<Shape>>, ic: &PropIc) {
         if self.shape.own || !matches!(self.class, ObjectClass::Ordinary) {
             return;
@@ -3105,43 +3126,20 @@ impl JsObject {
             && index == from.keys.len()
             && attrs == ATTR_DATA
             && !self.is_orphan()
+            && let Some(chain) = self.chain_without(key)
         {
-            let proto_guard = match &self.prototype {
-                None => Some(None),
-                Some(proto) => proto.try_borrow().ok().and_then(|borrowed| {
-                    (borrowed.prototype.is_none()
-                        && !borrowed.is_orphan()
-                        && !borrowed.shape.own
-                        && !matches!(
-                            borrowed.class,
-                            ObjectClass::Proxy(_)
-                                | ObjectClass::String(_)
-                                | ObjectClass::ArrayProto(_)
-                                | ObjectClass::TypedArrayProto(_)
-                        )
-                        && !borrowed.contains_key(key))
-                    .then(|| {
-                        Some(Box::new(ProtoGuard {
-                            holder: proto.downgrade(),
-                            shape: ShapePin::new(&borrowed.shape),
-                        }))
-                    })
-                }),
-            };
-            if let Some(proto) = proto_guard {
-                let from_ptr = Rc::as_ptr(&from);
-                ic.replace_or_insert(
-                    |existing| {
-                        matches!(existing, IcEntry::OwnAdd { from, .. } if from.matches(from_ptr))
-                    },
-                    IcEntry::OwnAdd {
-                        from: ShapePin::new(&from),
-                        to: ShapePin::new(&self.shape),
-                        proto,
-                    },
-                );
-                return;
-            }
+            let from_ptr = Rc::as_ptr(&from);
+            ic.replace_or_insert(
+                |existing| {
+                    matches!(existing, IcEntry::OwnAdd { from, .. } if from.matches(from_ptr))
+                },
+                IcEntry::OwnAdd {
+                    from: ShapePin::new(&from),
+                    to: ShapePin::new(&self.shape),
+                    chain,
+                },
+            );
+            return;
         }
         let shape_ptr = Rc::as_ptr(&self.shape);
         ic.replace_or_insert(
