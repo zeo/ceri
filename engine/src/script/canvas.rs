@@ -580,11 +580,57 @@ fn keyword(value: &str, known: &[&'static str]) -> Option<&'static str> {
     known.iter().copied().find(|name| *name == value)
 }
 
-// how much of each of the bitmap's pixels drawing may reach, and the box outside which it is none
+// how much of each pixel in a box of the bitmap drawing may reach, row by row; outside the
+// box it is none
 struct Clip {
     values: Vec<u8>,
     columns: std::ops::Range<usize>,
     rows: std::ops::Range<usize>,
+}
+
+impl Clip {
+    fn at(&self, column: usize, row: usize) -> u8 {
+        if self.columns.contains(&column) && self.rows.contains(&row) {
+            let across = self.columns.len();
+            self.values[(row - self.rows.start) * across + column - self.columns.start]
+        } else {
+            0
+        }
+    }
+}
+
+// calls paint with each covered pixel, its place on the bitmap and how much of it is covered
+fn each_covered(coverage: &Coverage, mut paint: impl FnMut(usize, usize, u8)) {
+    const STEP: usize = 32;
+    if coverage.width == 0 {
+        return;
+    }
+    let left = coverage.left as usize;
+    for (y, row) in (coverage.top as usize..).zip(coverage.values.chunks_exact(coverage.width)) {
+        for (from, values) in (left..).step_by(STEP).zip(row.chunks(STEP)) {
+            // most of a line's box is empty
+            if values.iter().fold(0, |any, value| any | value) == 0 {
+                continue;
+            }
+            for (x, &value) in (from..).zip(values) {
+                if value != 0 {
+                    paint(x, y, value);
+                }
+            }
+        }
+    }
+}
+
+// how much of a covered pixel to paint once the global alpha and the clip have thinned it
+fn thinned(value: u8, alpha: f32, clip: Option<&Clip>, (x, y): (usize, usize)) -> u32 {
+    match clip {
+        Some(clip) => {
+            let reach = f32::from(clip.at(x, y));
+            crate::font::nearest(f32::from(value) * alpha * reach / 255.0)
+        }
+        None if alpha == 1.0 => u32::from(value),
+        None => crate::font::nearest(f32::from(value) * alpha),
+    }
 }
 
 // the drawing state save pushes and restore pops
@@ -1383,53 +1429,25 @@ impl CanvasContextData {
         if coverage.width == 0 || coverage.values.is_empty() {
             return;
         }
-        let alpha = self.state.alpha;
-        let composite = self.state.composite;
+        let (alpha, composite) = (self.state.alpha, self.state.composite);
         let stride = self.bitmap.width as usize;
-        let left = coverage.left as usize;
-        let top = coverage.top as usize;
-        let width = coverage.width;
         if let Paint::Color(color) = paint {
             let premultiplied = premultiply([color.red, color.green, color.blue, color.alpha]);
             let clip = self.state.clip.clone();
             let pixels = Rc::make_mut(&mut self.bitmap.pixels);
-            if alpha == 1.0 && clip.is_none() && composite == Composite::SourceOver {
-                for (row_offset, row_values) in coverage.values.chunks_exact(width).enumerate() {
-                    let row_start = (top + row_offset) * stride + left;
-                    let dst_row = &mut pixels[row_start..row_start + width];
-                    for (pixel, &value) in dst_row.iter_mut().zip(row_values) {
-                        if value != 0 {
-                            source_over(pixel, scale(premultiplied, u32::from(value)));
-                        }
-                    }
+            each_covered(&coverage, |x, y, value| {
+                let amount = thinned(value, alpha, clip.as_deref(), (x, y));
+                if amount == 0 {
+                    return;
                 }
-                self.snapshot = None;
-                return;
-            }
-            for (row_offset, row_values) in coverage.values.chunks_exact(width).enumerate() {
-                let y = top + row_offset;
-                let row_start = y * stride + left;
-                for (col_offset, &value) in row_values.iter().enumerate() {
-                    if value == 0 {
-                        continue;
-                    }
-                    let at = row_start + col_offset;
-                    let amount = if let Some(clip) = &clip {
-                        let reach = f32::from(clip.values[at]);
-                        (f32::from(value) * alpha * reach / 255.0).round() as u32
-                    } else if alpha == 1.0 {
-                        u32::from(value)
-                    } else {
-                        (f32::from(value) * alpha).round() as u32
-                    };
-                    if amount == 0 {
-                        continue;
-                    }
-                    let source = scale(premultiplied, amount);
-                    let pixel = &mut pixels[at];
+                let source = scale(premultiplied, amount);
+                let pixel = &mut pixels[y * stride + x];
+                if composite == Composite::SourceOver {
+                    source_over(pixel, source);
+                } else {
                     composite.blend(source, pixel);
                 }
-            }
+            });
             self.snapshot = None;
             return;
         }
@@ -1450,11 +1468,11 @@ impl CanvasContextData {
         let stride = (self.bitmap.width as usize).max(1);
         let pixels = Rc::make_mut(&mut self.bitmap.pixels);
         for (at, pixel) in pixels.iter_mut().enumerate() {
-            let reach = clip.as_ref().map_or(255, |clip| clip.values[at]);
+            let (x, y) = (at % stride, at / stride);
+            let reach = clip.as_ref().map_or(255, |clip| clip.at(x, y));
             if reach == 0 {
                 continue;
             }
-            let (x, y) = (at % stride, at / stride);
             let value = coverage.as_ref().map_or(0, |coverage| {
                 x.checked_sub(coverage.left as usize)
                     .filter(|&column| column < coverage.width)
@@ -1483,11 +1501,6 @@ impl CanvasContextData {
         coverage: &Coverage,
         pixel_at: impl Fn((f32, f32)) -> Option<[u8; 4]>,
     ) {
-        let (left, top, width) = (
-            coverage.left as usize,
-            coverage.top as usize,
-            coverage.width,
-        );
         let (alpha, composite) = (self.state.alpha, self.state.composite);
         let stride = self.bitmap.width as usize;
         let Some(back) = inverse(self.state.transform) else {
@@ -1495,35 +1508,16 @@ impl CanvasContextData {
         };
         let clip = self.state.clip.clone();
         let pixels = Rc::make_mut(&mut self.bitmap.pixels);
-        for (row_offset, row_values) in coverage.values.chunks_exact(width).enumerate() {
-            let y = top + row_offset;
-            let row_start = y * stride + left;
-            for (col_offset, &value) in row_values.iter().enumerate() {
-                if value == 0 {
-                    continue;
-                }
-                let x = left + col_offset;
-                let at = row_start + col_offset;
-                let amount = if let Some(clip) = &clip {
-                    let reach = f32::from(clip.values[at]);
-                    (f32::from(value) * alpha * reach / 255.0).round() as u32
-                } else if alpha == 1.0 {
-                    u32::from(value)
-                } else {
-                    (f32::from(value) * alpha).round() as u32
-                };
-                if amount == 0 {
-                    continue;
-                }
-                let point = crate::svg::map(back, (x as f32 + 0.5, y as f32 + 0.5));
-                let Some(premultiplied) = pixel_at(point) else {
-                    continue;
-                };
-                let source = scale(premultiplied, amount);
-                let pixel = &mut pixels[at];
-                composite.blend(source, pixel);
+        each_covered(coverage, |x, y, value| {
+            let amount = thinned(value, alpha, clip.as_deref(), (x, y));
+            if amount == 0 {
+                return;
             }
-        }
+            let point = crate::svg::map(back, (x as f32 + 0.5, y as f32 + 0.5));
+            if let Some(premultiplied) = pixel_at(point) {
+                composite.blend(scale(premultiplied, amount), &mut pixels[y * stride + x]);
+            }
+        });
         self.snapshot = None;
     }
 
@@ -1606,9 +1600,8 @@ impl CanvasContextData {
 
     // the clip shrinks to where it and the path's inside both reach
     fn clip_to(&mut self, path: &[Segment], even_odd: bool) {
-        let (width, height) = self.size();
         let mut next = Clip {
-            values: vec![0_u8; width as usize * height as usize],
+            values: Vec::new(),
             columns: 0..0,
             rows: 0..0,
         };
@@ -1618,16 +1611,13 @@ impl CanvasContextData {
             let (left, top) = (coverage.left as usize, coverage.top as usize);
             next.columns = left..left + coverage.width;
             next.rows = top..top + coverage.values.len() / coverage.width;
-            for (index, &value) in coverage.values.iter().enumerate() {
-                let x = left + index % coverage.width;
-                let y = top + index / coverage.width;
-                let at = y * width as usize + x;
-                let reach = self
-                    .state
-                    .clip
-                    .as_ref()
-                    .map_or(255, |clip| u32::from(clip.values[at]));
-                next.values[at] = mul255(value.into(), reach) as u8;
+            next.values = coverage.values;
+            if let Some(clip) = &self.state.clip {
+                for (y, row) in (top..).zip(next.values.chunks_exact_mut(coverage.width)) {
+                    for (x, value) in (left..).zip(row) {
+                        *value = mul255(u32::from(*value), clip.at(x, y).into()) as u8;
+                    }
+                }
             }
         }
         self.state.clip = Some(Rc::new(next));
@@ -1648,14 +1638,16 @@ impl CanvasContextData {
         if columns.is_empty() || rows.is_empty() {
             return None;
         }
-        let values = rows
-            .clone()
-            .flat_map(|row| {
-                let start = (row - top) * coverage.width;
-                &coverage.values[start + columns.start - left..start + columns.end - left]
-            })
-            .copied()
-            .collect();
+        if columns.len() == coverage.width && rows.len() == height {
+            return Some(coverage);
+        }
+        let mut values = Vec::with_capacity(columns.len() * rows.len());
+        for row in rows.clone() {
+            let start = (row - top) * coverage.width;
+            values.extend_from_slice(
+                &coverage.values[start + columns.start - left..start + columns.end - left],
+            );
+        }
         Some(Coverage {
             left: columns.start as i32,
             top: rows.start as i32,
@@ -2077,11 +2069,17 @@ impl Bitmap {
         let pixels = Rc::make_mut(&mut self.pixels);
         for row in rows {
             let vertical = overlap(top, bottom, row);
+            // every pixel between the first and the last is covered from side to side
+            let within = crate::font::nearest(vertical * 255.0);
+            let start = row as usize * self.width as usize;
             for column in columns.clone() {
-                let coverage = (overlap(left, right, column) * vertical * 255.0).round() as u32;
+                let coverage = if column == columns.start || column + 1 == columns.end {
+                    crate::font::nearest(overlap(left, right, column) * vertical * 255.0)
+                } else {
+                    within
+                };
                 if coverage > 0 {
-                    let index = row as usize * self.width as usize + column as usize;
-                    paint(&mut pixels[index], coverage, column, row);
+                    paint(&mut pixels[start + column as usize], coverage, column, row);
                 }
             }
         }
@@ -3312,15 +3310,11 @@ impl ScriptRuntime {
                         let stride = size.0 as usize;
                         let clip = context.state.clip.clone();
                         let pixels = Rc::make_mut(&mut context.bitmap.pixels);
-                        for (index, &value) in coverage.values.iter().enumerate() {
-                            let x = coverage.left as usize + index % coverage.width;
-                            let y = coverage.top as usize + index / coverage.width;
-                            let at = y * stride + x;
-                            let reach =
-                                clip.as_ref().map_or(255, |clip| u32::from(clip.values[at]));
-                            let pixel = &mut pixels[at];
-                            *pixel = scale(*pixel, 255 - mul255(value.into(), reach));
-                        }
+                        each_covered(&coverage, |x, y, value| {
+                            let reach = clip.as_ref().map_or(255, |clip| clip.at(x, y));
+                            let pixel = &mut pixels[y * stride + x];
+                            *pixel = scale(*pixel, 255 - mul255(value.into(), reach.into()));
+                        });
                         context.snapshot = None;
                     }
                 }
