@@ -2012,6 +2012,16 @@ type FallbackCache = HashMap<(char, FontStyle), Option<Rc<FontFace>>>;
 // colour glyphs by glyph and the text colour their foreground layers take
 type ColorGlyphCache = HashMap<(GlyphKey, [u8; 4]), Option<Rc<ColorGlyph>>>;
 
+// what text comes to in a set of faces
+#[derive(Default)]
+pub(crate) struct FontAnswers {
+    // the faces a stack's families supply, in order
+    stacks: RefCell<HashMap<(FontStack, FontStyle), FaceList>>,
+    primaries: RefCell<HashMap<(FontStack, FontStyle), Option<PrimaryFace>>>,
+    fallbacks: RefCell<FallbackCache>,
+    shaped: RefCell<HashMap<ShapeKey, Rc<ShapedRun>>>,
+}
+
 // text metrics and rasterized glyphs for the whole engine, cached per face and size
 pub struct FontSet {
     source: Option<Rc<dyn FontSource>>,
@@ -2023,11 +2033,9 @@ pub struct FontSet {
     has_usable_web_face: Cell<Option<bool>>,
     // counts the changes to the web faces, which change what text measures
     web_face_changes: Cell<u64>,
-    // the faces a stack's families supply, in order
-    stacks: RefCell<HashMap<(FontStack, FontStyle), FaceList>>,
-    primaries: RefCell<HashMap<(FontStack, FontStyle), Option<PrimaryFace>>>,
-    fallbacks: RefCell<FallbackCache>,
-    shaped: RefCell<HashMap<ShapeKey, Rc<ShapedRun>>>,
+    answers: RefCell<Rc<FontAnswers>>,
+    // the answers while there are no web faces, shared by a page and the frames in it
+    without_web_faces: Rc<FontAnswers>,
     glyphs: RefCell<HashMap<GlyphKey, Option<Rc<GlyphBitmap>>>>,
     color_glyphs: RefCell<ColorGlyphCache>,
 }
@@ -2079,6 +2087,10 @@ const FAMILIES_WITHOUT_AVERAGE: [&str; 34] = [
 impl FontSet {
     // the bitmap fallback keeps deterministic metrics when no font file is supplied
     pub fn builtin() -> Self {
+        Self::answering(Rc::default())
+    }
+
+    fn answering(answers: Rc<FontAnswers>) -> Self {
         Self {
             source: None,
             web_faces: RefCell::default(),
@@ -2086,10 +2098,8 @@ impl FontSet {
             web_font_sender: RefCell::default(),
             has_usable_web_face: Cell::new(None),
             web_face_changes: Cell::new(0),
-            stacks: RefCell::default(),
-            primaries: RefCell::default(),
-            fallbacks: RefCell::default(),
-            shaped: RefCell::default(),
+            answers: RefCell::new(answers.clone()),
+            without_web_faces: answers,
             glyphs: RefCell::default(),
             color_glyphs: RefCell::default(),
         }
@@ -2147,17 +2157,23 @@ impl FontSet {
     fn forget_answers(&self) {
         self.has_usable_web_face.set(None);
         self.web_face_changes.set(self.web_face_changes.get() + 1);
-        self.stacks.borrow_mut().clear();
-        self.primaries.borrow_mut().clear();
-        self.fallbacks.borrow_mut().clear();
-        self.shaped.borrow_mut().clear();
+        *self.answers.borrow_mut() = if self.web_faces.borrow().is_empty() {
+            self.without_web_faces.clone()
+        } else {
+            Rc::default()
+        };
+    }
+
+    // stands for the faces there are: another once they change
+    pub(crate) fn answers(&self) -> Rc<FontAnswers> {
+        self.answers.borrow().clone()
     }
 
     // the same system faces with no page's web fonts, for a page that runs apart
     pub(crate) fn without_web_faces(&self) -> Self {
-        match &self.source {
-            Some(source) => Self::from_source(source.clone()),
-            None => Self::builtin(),
+        Self {
+            source: self.source.clone(),
+            ..Self::answering(self.without_web_faces.clone())
         }
     }
 
@@ -2311,12 +2327,14 @@ impl FontSet {
     // releases shape and rasterized glyph caches that regenerate on demand
     pub(crate) fn trim_caches(&self) {
         {
-            let mut stacks = self.stacks.borrow_mut();
+            let answers = self.answers();
+            let mut stacks = answers.stacks.borrow_mut();
             stacks.clear();
             stacks.shrink_to_fit();
         }
         {
-            let mut shaped = self.shaped.borrow_mut();
+            let answers = self.answers();
+            let mut shaped = answers.shaped.borrow_mut();
             shaped.clear();
             shaped.shrink_to_fit();
         }
@@ -2371,7 +2389,7 @@ impl FontSet {
     ) -> Rc<ShapedRun> {
         let size = drawn_size(size);
         let key = (text.to_string(), stack, size.to_bits(), style, ligatures);
-        if let Some(cached) = self.shaped.borrow().get(&key) {
+        if let Some(cached) = self.answers.borrow().shaped.borrow().get(&key) {
             return cached.clone();
         }
         let characters = text.chars().collect::<Vec<_>>();
@@ -2460,7 +2478,8 @@ impl FontSet {
             start = end;
         }
         let run = Rc::new(ShapedRun { glyphs, width: x });
-        let mut shaped = self.shaped.borrow_mut();
+        let answers = self.answers();
+        let mut shaped = answers.shaped.borrow_mut();
         if shaped.len() >= MAX_SHAPED_RUNS {
             shaped.clear();
         }
@@ -2716,7 +2735,13 @@ impl FontSet {
     }
 
     fn primary(&self, stack: FontStack, style: FontStyle) -> Option<Rc<FontFace>> {
-        if let Some(cached) = self.primaries.borrow().get(&(stack, style)) {
+        if let Some(cached) = self
+            .answers
+            .borrow()
+            .primaries
+            .borrow()
+            .get(&(stack, style))
+        {
             return cached.as_ref().map(|(face, _)| face.clone());
         }
         let faces = self.stack_faces(stack, style);
@@ -2730,11 +2755,18 @@ impl FontSet {
         style: FontStyle,
         faces: &[StackFace],
     ) -> Option<PrimaryFace> {
-        if let Some(cached) = self.primaries.borrow().get(&(stack, style)) {
+        if let Some(cached) = self
+            .answers
+            .borrow()
+            .primaries
+            .borrow()
+            .get(&(stack, style))
+        {
             return cached.clone();
         }
         let entry = self.primary_from(faces);
-        self.primaries
+        self.answers()
+            .primaries
             .borrow_mut()
             .insert((stack, style), entry.clone());
         entry
@@ -2755,7 +2787,13 @@ impl FontSet {
     }
 
     fn fallback(&self, character: char, style: FontStyle) -> Option<Rc<FontFace>> {
-        if let Some(cached) = self.fallbacks.borrow().get(&(character, style)) {
+        if let Some(cached) = self
+            .answers
+            .borrow()
+            .fallbacks
+            .borrow()
+            .get(&(character, style))
+        {
             return cached.clone();
         }
         let face = self
@@ -2768,7 +2806,8 @@ impl FontSet {
                 face.has_glyph(character).then_some(face)
             })
             .or_else(|| self.source.as_ref()?.fallback(character, style));
-        self.fallbacks
+        self.answers()
+            .fallbacks
             .borrow_mut()
             .insert((character, style), face.clone());
         face
@@ -2781,7 +2820,7 @@ impl FontSet {
             features: FontFeatures::default(),
             ..style
         };
-        if let Some(cached) = self.stacks.borrow().get(&(stack, style)) {
+        if let Some(cached) = self.answers.borrow().stacks.borrow().get(&(stack, style)) {
             return cached.clone();
         }
         let mut faces: Vec<StackFace> = Vec::new();
@@ -2817,7 +2856,8 @@ impl FontSet {
             }
         }
         let faces: FaceList = faces.into();
-        self.stacks
+        self.answers()
+            .stacks
             .borrow_mut()
             .insert((stack, style), faces.clone());
         faces
@@ -3537,6 +3577,22 @@ pub(crate) mod tests {
             kerned(&hvar.instance(weight(900), weights(100, 900))),
             vec![600.0, 650.0]
         );
+    }
+
+    #[test]
+    fn frames_share_what_is_known_of_text_while_they_have_no_web_faces() {
+        let page = FontSet::new(Rc::new(fixture("ceri-test.ttf")), None);
+        let frame = page.without_web_faces();
+        let stack = FontStack::default();
+        let shape = |fonts: &FontSet| fonts.shape("AB", stack, 10.0, FontStyle::NORMAL, true);
+        let known = shape(&page);
+        assert!(Rc::ptr_eq(&known, &shape(&frame)));
+        let face = Rc::new(fixture("ceri-features.ttf"));
+        frame.add_web_face("Own", FaceRange::default(), Vec::new(), face);
+        assert!(!Rc::ptr_eq(&known, &shape(&frame)));
+        assert!(Rc::ptr_eq(&known, &shape(&page)));
+        frame.clear_web_faces();
+        assert!(Rc::ptr_eq(&known, &shape(&frame)));
     }
 
     #[test]

@@ -44,10 +44,7 @@ impl LayoutInputs {
 
     // a frame starts with no sheet of its own and the page's fonts
     pub(crate) fn for_frame(page: &Self) -> Self {
-        let fonts = page
-            .fonts
-            .source()
-            .map_or_else(FontSet::builtin, FontSet::from_source);
+        let fonts = page.fonts.without_web_faces();
         fonts.set_web_font_fetcher(page.fonts.web_font_fetcher());
         Self {
             stylesheet: Rc::new(Stylesheet::default()),

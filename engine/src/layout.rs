@@ -37589,9 +37589,8 @@ struct KernKey {
 }
 
 struct TextWidthCache {
-    // weak handle pins the FontSet allocation so pointer equality cannot suffer ABA reuse
-    font: std::rc::Weak<crate::font::FontSet>,
-    changes: u64,
+    // weak handle pins the allocation so pointer equality cannot suffer ABA reuse
+    font: std::rc::Weak<crate::font::FontAnswers>,
     // FontSet::shape cuts size to device pixels before choosing glyph positions.
     scale_bits: u32,
     slots: Box<[TextWidthSlot]>,
@@ -37607,7 +37606,6 @@ impl TextWidthCache {
     fn new() -> Self {
         Self {
             font: std::rc::Weak::new(),
-            changes: 0,
             scale_bits: 0,
             slots: text_width_slots(TEXT_WIDTH_SLOTS),
             kerns: crate::hashing::HashMap::default(),
@@ -37656,12 +37654,10 @@ fn with_text_widths<R>(
     fonts: &Rc<crate::font::FontSet>,
     read: impl FnOnce(&mut TextWidthCache) -> R,
 ) -> R {
-    let changes = fonts.web_face_changes();
+    let answers = fonts.answers();
     let scale_bits = crate::font::device_scale().to_bits();
     let kept = |cache: &TextWidthCache| {
-        std::ptr::eq(cache.font.as_ptr(), Rc::as_ptr(fonts))
-            && cache.changes == changes
-            && cache.scale_bits == scale_bits
+        std::ptr::eq(cache.font.as_ptr(), Rc::as_ptr(&answers)) && cache.scale_bits == scale_bits
     };
     TEXT_WIDTH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -37671,8 +37667,7 @@ fn with_text_widths<R>(
             });
         }
         if !kept(&cache) {
-            cache.font = Rc::downgrade(fonts);
-            cache.changes = changes;
+            cache.font = Rc::downgrade(&answers);
             cache.scale_bits = scale_bits;
             for slot in &mut cache.slots {
                 slot.filled = false;
