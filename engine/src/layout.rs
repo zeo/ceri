@@ -506,6 +506,10 @@ pub(crate) enum BoxFlowMeta {
     RowBaseline(f32),
     // a table on a line of its own, which has a first baseline but no last one
     TableBaseline(f32),
+    // the baseline of a block's one line, or of the last of its lines, where they hold boxes:
+    // those can stand on a line by something other than their own baseline
+    LineBaseline(f32),
+    LastLineBaseline(f32),
     BottomMarginNeg(f32),
     SelfCollapsing(f32),
     // the height of a table cell's content, which its row may stretch the cell past
@@ -864,6 +868,8 @@ struct InlineLine {
     floats: Option<Rc<FloatArea>>,
     // inline elements seen in this block, and those still open at the start of the line
     decorations: Vec<InlineDecoration>,
+    // where the first and last line ended so far have their baselines
+    baselines: Option<(f32, f32)>,
     open_inlines: Vec<usize>,
     // the inline elements being filled, outermost first
     nesting: Vec<usize>,
@@ -5522,6 +5528,7 @@ fn layout_document_children(
                 floats: Some(root_floats.clone()),
                 decorations: Vec::new(),
                 nesting: Vec::new(),
+                baselines: None,
                 open_inlines: Vec::new(),
                 trailing_space: false,
                 trailing_space_level: 0,
@@ -10800,6 +10807,8 @@ fn same_after_move(fresh: &LayoutBox, kept: &LayoutBox) -> bool {
             BoxFlowMeta::RowBaseline(a) | BoxFlowMeta::TableBaseline(a),
             BoxFlowMeta::RowBaseline(b) | BoxFlowMeta::TableBaseline(b),
         )
+        | (BoxFlowMeta::LineBaseline(a), BoxFlowMeta::LineBaseline(b))
+        | (BoxFlowMeta::LastLineBaseline(a), BoxFlowMeta::LastLineBaseline(b))
         | (BoxFlowMeta::BottomMarginNeg(a), BoxFlowMeta::BottomMarginNeg(b))
         | (BoxFlowMeta::SelfCollapsing(a), BoxFlowMeta::SelfCollapsing(b))
         | (BoxFlowMeta::CellContent(a), BoxFlowMeta::CellContent(b)) =
@@ -13084,6 +13093,7 @@ fn layout_element_with_clamp(
         floats: Some(float_area.clone()),
         decorations: Vec::new(),
         nesting: Vec::new(),
+        baselines: None,
         open_inlines: Vec::new(),
         fragments: Vec::new(),
         placed: Vec::new(),
@@ -13790,6 +13800,7 @@ fn layout_element_with_clamp(
     if let Some(clamp) = clamp.as_ref().filter(|clamp| clamp.followed.get()) {
         line.y = clamp.bottom.get().unwrap_or(line.y);
     }
+    let mut line_shift = 0.0;
     // only a block's own lines are cut, and not those of blocks in it
     if style.text_box_trim != [false, false]
         && has_in_flow_content
@@ -13799,6 +13810,7 @@ fn layout_element_with_clamp(
         let [over, under] = text_box_cut(style, line_height, font_size);
         if over != 0.0 {
             shift_content(&mut text, &mut children, &positioned, -over);
+            line_shift -= over;
         }
         line.y -= over + under;
         flow_height -= over + under;
@@ -13832,8 +13844,19 @@ fn layout_element_with_clamp(
         let offset = (free * scale * 32.0).trunc() / 64.0 / scale;
         if offset != 0.0 {
             shift_content(&mut text, &mut children, &positioned, offset);
+            line_shift += offset;
         }
     }
+    let line_baselines = line.baselines.filter(|_| {
+        !has_in_flow_block
+            && children
+                .iter()
+                .any(|child| !child.inline && !child.floated && !child.position.is_out_of_flow())
+    });
+    let line_baselines = line_baselines.map(|(first, last)| {
+        let offset = line_shift - rect.y;
+        (first + offset, last + offset)
+    });
     let border_box_height = content_height + vertical_inner;
     let rect = Rect {
         height: border_box_height,
@@ -13855,6 +13878,7 @@ fn layout_element_with_clamp(
         content_width,
         content_height,
         flow_height,
+        line_baselines,
         border,
         padding,
         margin,
@@ -14237,6 +14261,7 @@ struct BlockBoxFinish<'a> {
     content_height: f32,
     // how far down the lines and blocks inside reach, whatever height the box was given
     flow_height: f32,
+    line_baselines: Option<(f32, f32)>,
     border: ResolvedEdges,
     padding: ResolvedEdges,
     margin: ResolvedEdges,
@@ -14278,6 +14303,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         content_width,
         content_height,
         flow_height,
+        line_baselines,
         border,
         padding,
         margin,
@@ -14485,7 +14511,11 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         } else if bottom_collapse_neg < 0.0 {
             BoxFlowMeta::BottomMarginNeg(bottom_collapse_neg)
         } else {
-            BoxFlowMeta::None
+            match line_baselines {
+                Some((first, last)) if first == last => BoxFlowMeta::LineBaseline(last),
+                Some((_, last)) => BoxFlowMeta::LastLineBaseline(last),
+                None => BoxFlowMeta::None,
+            }
         },
         scrollbar: scrollbar_for(
             stylesheet,
@@ -14912,6 +14942,7 @@ fn layout_text_item(
         floats: None,
         decorations: Vec::new(),
         nesting: Vec::new(),
+        baselines: None,
         open_inlines: Vec::new(),
         trailing_space: false,
         trailing_space_level: u8::from(context.text.rtl),
@@ -15214,6 +15245,9 @@ fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     if let Some(offset) = layout.row_baseline() {
         return Some(layout.rect.y + shift_y + offset);
     }
+    if let BoxFlowMeta::LineBaseline(only) = layout.flow_meta {
+        return Some(layout.rect.y + shift_y + only);
+    }
     let fonts = crate::font::active_fonts();
     let mut best: Option<f32> = None;
     for run in &layout.text {
@@ -15240,6 +15274,10 @@ fn last_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     }
     if let Some(offset) = layout.row_baseline() {
         return Some(layout.rect.y + shift_y + offset);
+    }
+    if let BoxFlowMeta::LineBaseline(last) | BoxFlowMeta::LastLineBaseline(last) = layout.flow_meta
+    {
+        return Some(layout.rect.y + shift_y + last);
     }
     let fonts = crate::font::active_fonts();
     let mut best: Option<f32> = None;
@@ -21680,6 +21718,7 @@ fn layout_multicol_element(
         floats: None,
         decorations: Vec::new(),
         nesting: Vec::new(),
+        baselines: None,
         open_inlines: Vec::new(),
         fragments: Vec::new(),
         placed: Vec::new(),
@@ -35582,6 +35621,8 @@ fn flush_line_inner(
     }
     let height = (above + below).max(pinned);
     let baseline_y = line.y + above;
+    let opening_baseline = line.baselines.map_or(baseline_y, |(first, _)| first);
+    line.baselines = Some((opening_baseline, baseline_y));
     let mut active = line.open_inlines.clone();
     let mut sides: [HashMap<usize, (f32, f32)>; 2] = Default::default();
     let mut closed = Vec::new();
@@ -42729,6 +42770,7 @@ mod tests {
             floats: None,
             decorations: Vec::new(),
             nesting: Vec::new(),
+            baselines: None,
             open_inlines: Vec::new(),
             trailing_space: false,
             trailing_space_level: 0,
@@ -43670,6 +43712,31 @@ mod tests {
         )
         .map(|(_, y, _, height)| (y, height));
         assert_eq!(boxes, [(0.0, 20.0), (20.0, 80.0)]);
+    }
+
+    #[test]
+    fn a_block_of_boxes_stands_on_the_baseline_of_its_line() {
+        let height = |content: &str| {
+            let [(.., height)] = boxes_of(
+                &format!(
+                    "<style>body {{ margin: 0 }} p {{ margin: 0; line-height: 40px }} \
+                     span {{ display: inline-block }} \
+                     i {{ display: inline-block; width: 10px; height: 10px; vertical-align: middle }}</style>\
+                     <p id=line>{content}</p>"
+                ),
+                ["line"],
+            );
+            height
+        };
+        assert_eq!(height("<span><i></i></span>"), 40.0);
+        assert_eq!(
+            height("x<span style='line-height: 0'><i>y</i></span>"),
+            40.0
+        );
+        assert_eq!(
+            height("<span><i style='vertical-align: top; height: 30px'></i></span>"),
+            40.0
+        );
     }
 
     #[test]
