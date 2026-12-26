@@ -26221,8 +26221,14 @@ rustup</i></span></p>
             .runtime
             .measure_layout()
             .unwrap();
-        assert!(Rc::ptr_eq(&before_active, &after_active), "bench-compete active toggle must reuse measured layout (took {active_ms:.2}ms)");
-        assert!(active_ms < 50.0, "active toggle took {active_ms:.2}ms even in debug");
+        assert!(
+            Rc::ptr_eq(&before_active, &after_active),
+            "bench-compete active toggle must reuse measured layout (took {active_ms:.2}ms)"
+        );
+        assert!(
+            active_ms < 50.0,
+            "active toggle took {active_ms:.2}ms even in debug"
+        );
     }
 
     #[test]

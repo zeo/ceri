@@ -82,22 +82,22 @@ pub(super) fn match_prop_sum_loop(
         return None;
     }
     let ops = &code.ops;
-    let (idx_reg, arr_reg, len_ic, exit_pc) = match (ops[head_pc], ops[head_pc + 1], ops[head_pc + 2])
-    {
-        (
-            Op::GetReg { reg: idx_reg, .. },
-            Op::GetRegProp {
-                reg: arr_reg,
-                ic: len_ic,
-                ..
-            },
-            Op::JumpIfNotCompare {
-                op: BinaryOperator::Less,
-                target,
-            },
-        ) => (idx_reg, arr_reg, len_ic, target as usize),
-        _ => return None,
-    };
+    let (idx_reg, arr_reg, len_ic, exit_pc) =
+        match (ops[head_pc], ops[head_pc + 1], ops[head_pc + 2]) {
+            (
+                Op::GetReg { reg: idx_reg, .. },
+                Op::GetRegProp {
+                    reg: arr_reg,
+                    ic: len_ic,
+                    ..
+                },
+                Op::JumpIfNotCompare {
+                    op: BinaryOperator::Less,
+                    target,
+                },
+            ) => (idx_reg, arr_reg, len_ic, target as usize),
+            _ => return None,
+        };
 
     if arr_reg == idx_reg || exit_pc <= head_pc + 2 || exit_pc > ops.len() {
         return None;

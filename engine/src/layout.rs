@@ -16352,14 +16352,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         if item.style.height == Length::Auto {
             item.layout = measured.flatten();
         }
-        item.hypothetical = item
-            .base
-            .min(item.max_main)
-            .max(if item.deferred_min {
-                0.0
-            } else {
-                item.min_main
-            });
+        item.hypothetical = item.base.min(item.max_main).max(if item.deferred_min {
+            0.0
+        } else {
+            item.min_main
+        });
         item.target = item.hypothetical;
     }
 
@@ -42639,10 +42636,11 @@ mod tests {
 
     #[test]
     fn flex_row_deferred_min_matches_flex_1_and_explicit_basis_with_long_word() {
-        let word = measured_in_squares(
-            "<i style='display: block; width: max-content'>AAAAAAAAAA</i>",
-        )[0][2];
-        let short = measured_in_squares("<i style='display: block; width: max-content'>B</i>")[0][2];
+        let word =
+            measured_in_squares("<i style='display: block; width: max-content'>AAAAAAAAAA</i>")[0]
+                [2];
+        let short =
+            measured_in_squares("<i style='display: block; width: max-content'>B</i>")[0][2];
         let flex_1 = measured_in_squares(
             "<div style='display: flex; width: 20px'><i style='flex: 1'>AAAAAAAAAA</i><i style='flex: 1'>B</i></div>",
         );
@@ -42665,9 +42663,9 @@ mod tests {
 
     #[test]
     fn flex_row_shrinking_and_wrapping_enforce_auto_min_width() {
-        let word = measured_in_squares(
-            "<i style='display: block; width: max-content'>AAAAAAAAAA</i>",
-        )[0][2];
+        let word =
+            measured_in_squares("<i style='display: block; width: max-content'>AAAAAAAAAA</i>")[0]
+                [2];
         let shrunk = measured_in_squares(
             "<div style='display: flex; width: 20px'><i>AAAAAAAAAA</i><i style='width: 50px'></i></div>",
         );
