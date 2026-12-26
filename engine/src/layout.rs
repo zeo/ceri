@@ -29454,9 +29454,10 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         if cfg!(feature = "recheck") {
             let reported = crate::css::moment_reports();
             let mut fresh_input = input;
+            // a cell's style is worked out under its row, which is not the parent given here
             fresh_input.pre_style = fresh_input
                 .pre_style
-                .filter(|(style, _)| style.border[0].style == BorderStyle::Shared);
+                .filter(|(style, _)| style.display == Display::TableCell);
             let fresh = measure_intrinsic_width(fresh_input, minimum);
             assert!(fresh == width, "a kept width went stale: {node:?}");
             assert!(
