@@ -2195,6 +2195,7 @@ impl ScriptRuntime {
             self.sample_script();
         }
         self.collect_at_safepoint();
+        crate::host::between::pause();
         Ok(self.safepoint_target(sampling))
     }
 

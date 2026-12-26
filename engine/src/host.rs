@@ -2,13 +2,13 @@ use crate::AccessibilityNode;
 use crate::bridge::Waker;
 use crate::layout::Size;
 use crate::navigation::{
-    Browser, NavigationError, NavigationFailure, NavigationStatus, UserPreferences,
+    Browser, LastFrame, NavigationError, NavigationFailure, NavigationStatus, UserPreferences,
 };
 use crate::paint::Canvas;
 pub use crate::script::KeyModifiers;
 use crate::script::{Incoming, PauseSource};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{
@@ -20,11 +20,14 @@ use std::time::{Duration, Instant};
 
 mod a11y;
 mod automation;
+pub(crate) mod between;
 pub mod gpu;
 pub mod image_decoder;
 pub mod pdf;
 #[cfg(all(target_os = "windows", feature = "windowed"))]
 pub(crate) mod uia;
+
+use between::{Between, Held};
 
 pub use a11y::{
     A11yNode, AccessibilityAction, AccessibilityDiff, AccessibilitySnapshot, LiveAnnouncement,
@@ -662,6 +665,8 @@ pub struct EngineHost {
     planes: bool,
     // in-flight discrete wheel scroll easing toward its target offset
     smooth_scroll: Option<SmoothScroll>,
+    // the page was scrolled by the next wheel before it could be told of it
+    wheel_taken: bool,
     // bitmask matching w3c mouse event buttons (1=primary, 2=secondary, 4=auxiliary)
     pointer_buttons: u8,
     // original viewport/scale/display saved before cdp Emulation.setDeviceMetricsOverride
@@ -687,6 +692,41 @@ struct SmoothScroll {
     node: crate::dom::NodeId,
     remaining_x: f32,
     remaining_y: f32,
+    // when it last moved, by the clock of a page that keeps real time
+    at: Instant,
+}
+
+impl SmoothScroll {
+    fn new(node: crate::dom::NodeId, remaining_x: f32, remaining_y: f32) -> Self {
+        Self {
+            node,
+            remaining_x,
+            remaining_y,
+            at: Instant::now(),
+        }
+    }
+
+    fn add(&mut self, delta_x: f32, delta_y: f32) {
+        merge_scroll_axis(&mut self.remaining_x, delta_x);
+        merge_scroll_axis(&mut self.remaining_y, delta_y);
+    }
+
+    fn take_step(&mut self, milliseconds: f32, scale: f32) -> (f32, f32) {
+        self.at = Instant::now();
+        let alpha = 1.0 - (-milliseconds.min(1000.0) / SMOOTH_SCROLL_TAU_MS).exp();
+        (
+            take_scroll_step(&mut self.remaining_x, alpha, scale),
+            take_scroll_step(&mut self.remaining_y, alpha, scale),
+        )
+    }
+
+    fn since_last_step(&self) -> f32 {
+        self.at.elapsed().as_secs_f32() * 1000.0
+    }
+
+    fn is_done(&self) -> bool {
+        self.remaining_x == 0.0 && self.remaining_y == 0.0
+    }
 }
 
 // exponential decay time constant for smooth wheel scrolling; refresh-rate independent
@@ -1413,7 +1453,7 @@ fn run_live_engine_worker(
         queued: queued.clone(),
     }));
     // enqueue the event before waking the ui loop so a woken non-blocking poll never misses it
-    let send = |event| {
+    let send = move |event| {
         if events.send(event).is_ok() {
             notify();
             true
@@ -1421,6 +1461,10 @@ fn run_live_engine_worker(
             false
         }
     };
+    let breaks = Between::new(commands.clone(), queued.clone(), Box::new(send.clone()));
+    // the last frame but for its pixels, and the wheels that were scrolled by ahead of the page
+    let mut shown_frame: Option<Frame> = None;
+    let mut taken = HashSet::new();
     let mut last_tick = Instant::now();
     let mut nav_at = last_tick;
     // whether the page as it loaded, or as its last scripts left it, has yet to be drawn
@@ -1534,9 +1578,15 @@ fn run_live_engine_worker(
         woken |= wakes.take(command.as_ref());
         // only the newest of a run of queued pointer moves matters, so a fast mouse cannot
         // queue more work than one frame needs
-        let command = match command {
+        let next = || {
+            queued
+                .borrow_mut()
+                .pop_front()
+                .or_else(|| commands.try_recv().ok())
+        };
+        let mut command = match command {
             Some(mut command) if is_pointer_move(&command) => {
-                while let Ok(next) = commands.try_recv() {
+                while let Some(next) = next() {
                     if let Some(next) = fold_command(&mut command, next) {
                         held = Some(next);
                         break;
@@ -1598,7 +1648,17 @@ fn run_live_engine_worker(
             );
             let between = turn_ended.map_or(Duration::ZERO, |at| at.elapsed());
             let time = (!whole).then(|| (between * 5).clamp(SCRIPTS_TURN, SCRIPTS_TURN * 5));
-            if let Err(error) = host.finish_page(time) {
+            let turns = Turns {
+                between: &breaks,
+                shown: shown_frame.as_ref(),
+                held: &mut held,
+                queued: &queued,
+                deferred: &mut deferred,
+                announced: &mut announced,
+                last_frame: &mut last_frame,
+                taken: &mut taken,
+            };
+            if let Err(error) = turns.during(host, |host| host.finish_page(time)) {
                 send(EngineWorkerEvent::Failed(error));
                 break;
             }
@@ -1636,9 +1696,24 @@ fn run_live_engine_worker(
             } else {
                 gone
             };
+            // the page's turn may take long enough for the frame to come from between its work
+            if let Some(EngineWorkerCommand::Render { request_id }) = command {
+                deferred.push_back(request_id);
+                command = None;
+            }
+            let turns = Turns {
+                between: &breaks,
+                shown: shown_frame.as_ref(),
+                held: &mut held,
+                queued: &queued,
+                deferred: &mut deferred,
+                announced: &mut announced,
+                last_frame: &mut last_frame,
+                taken: &mut taken,
+            };
             // the clock starts with the first page
             if host.browser.current_url().is_some()
-                && let Err(error) = host.tick(elapsed)
+                && let Err(error) = turns.during(host, |host| host.tick(elapsed))
             {
                 send(EngineWorkerEvent::Failed(error));
                 break;
@@ -1686,6 +1761,28 @@ fn run_live_engine_worker(
         );
         let event = match command {
             Some(EngineWorkerCommand::Shutdown) => break,
+            Some(EngineWorkerCommand::Input { request_id, event }) => {
+                host.wheel_taken = taken.remove(&request_id);
+                // others may start, stop or turn a scroll themselves
+                let apart = host.wheel_taken || matches!(event, InputEvent::PointerMove { .. });
+                let turns = Turns {
+                    between: &breaks,
+                    shown: shown_frame.as_ref(),
+                    held: &mut held,
+                    queued: &queued,
+                    deferred: &mut deferred,
+                    announced: &mut announced,
+                    last_frame: &mut last_frame,
+                    taken: &mut taken,
+                };
+                Some(EngineWorkerEvent::Input {
+                    request_id,
+                    result: match apart {
+                        true => turns.during(host, |host| host.input(event)),
+                        false => host.input(event),
+                    },
+                })
+            }
             Some(command) => answer(host, command, &accessibility),
             None => None,
         };
@@ -1696,6 +1793,7 @@ fn run_live_engine_worker(
         if is_nav_cmd {
             nav_at = last_tick;
             last_frame = None;
+            shown_frame = None;
             fresh = true;
             failed_at = None;
         }
@@ -1731,7 +1829,13 @@ fn run_live_engine_worker(
             if let EngineWorkerEvent::Frame { result, .. } = &event {
                 announced = false;
                 failed_at = result.is_err().then_some(started);
-                if matches!(result, Ok(Some(_))) {
+                if let Ok(Some(frame)) = result {
+                    // without the pixels, which the next frame can be painted over once nobody
+                    // holds them
+                    shown_frame = Some(Frame {
+                        canvas: Arc::new(Canvas::new(1, 1, crate::css::Color::WHITE)),
+                        ..frame.clone()
+                    });
                     undrawn = None;
                     shown = true;
                     if fresh {
@@ -1779,6 +1883,64 @@ fn run_live_engine_worker(
         }
     }
     hold_fine_timer(&mut fine_timer, false);
+}
+
+// what the loop of a live worker shares with the turns taken between the page's own work
+struct Turns<'a> {
+    between: &'a Rc<Between>,
+    shown: Option<&'a Frame>,
+    held: &'a mut Option<EngineWorkerCommand>,
+    queued: &'a RefCell<VecDeque<EngineWorkerCommand>>,
+    deferred: &'a mut VecDeque<u64>,
+    announced: &'a mut bool,
+    last_frame: &'a mut Option<Instant>,
+    taken: &'a mut HashSet<u64>,
+}
+
+impl Turns<'_> {
+    // runs the page's work, with scrolling going on meanwhile
+    fn during<T>(
+        self,
+        host: &mut EngineHost,
+        work: impl FnOnce(&mut EngineHost) -> Result<T, NavigationError>,
+    ) -> Result<T, NavigationError> {
+        let last = self
+            .shown
+            .and_then(|frame| Some((host.last_frame()?, frame.clone())));
+        if last.is_none() {
+            let result = work(host)?;
+            host.scroll_in_time(BTreeMap::new())?;
+            return Ok(result);
+        }
+        let page = host.browser.document_id();
+        // the order they came in
+        if let Some(command) = self.held.take() {
+            self.queued.borrow_mut().push_front(command);
+        }
+        let opened = self.between.open(
+            last,
+            Held {
+                scroll: host.smooth_scroll,
+                deferred: std::mem::take(self.deferred),
+                announced: *self.announced,
+                last_frame: *self.last_frame,
+                moved: BTreeMap::new(),
+                taken: std::mem::take(self.taken),
+            },
+        );
+        let result = work(host);
+        let (held, sequence) = opened.close();
+        *self.deferred = held.deferred;
+        *self.announced = held.announced;
+        *self.last_frame = held.last_frame;
+        *self.taken = held.taken;
+        host.next_frame = sequence.map_or(host.next_frame, |last| host.next_frame.max(last + 1));
+        if host.browser.document_id() == page {
+            host.smooth_scroll = held.scroll;
+            host.scroll_in_time(held.moved)?;
+        }
+        result
+    }
 }
 
 // subtracts time already spent since the last clock advance so render, script, and cdp work
@@ -2196,6 +2358,7 @@ impl EngineHost {
             drag_spent: false,
             planes: false,
             smooth_scroll: None,
+            wheel_taken: false,
             pointer_buttons: 0,
             emulated_metrics: None,
             active_touches: Vec::new(),
@@ -2768,7 +2931,12 @@ impl EngineHost {
                     let (wheel_handled, prevented) =
                         self.browser
                             .wheel_at(self.viewport, x, y, delta_x, delta_y)?;
-                    if prevented {
+                    if std::mem::take(&mut self.wheel_taken) {
+                        InputResult {
+                            handled: true,
+                            ..InputResult::default()
+                        }
+                    } else if prevented {
                         self.smooth_scroll = None;
                         InputResult {
                             handled: wheel_handled,
@@ -2790,18 +2958,13 @@ impl EngineHost {
                         let was_idle = self.smooth_scroll.is_none();
                         self.smooth_scroll = match self.smooth_scroll {
                             Some(mut state) => {
-                                merge_scroll_axis(&mut state.remaining_x, delta_x);
-                                merge_scroll_axis(&mut state.remaining_y, delta_y);
+                                state.add(delta_x, delta_y);
                                 Some(state)
                             }
                             None => self
                                 .browser
                                 .scroller_at(self.viewport, x, y, delta_x, delta_y)?
-                                .map(|(node, remaining_x, remaining_y)| SmoothScroll {
-                                    node,
-                                    remaining_x,
-                                    remaining_y,
-                                }),
+                                .map(|(node, x, y)| SmoothScroll::new(node, x, y)),
                         };
                         let moved = if was_idle {
                             let step_ms = self.browser.frame_interval().max(1);
@@ -2878,7 +3041,7 @@ impl EngineHost {
                     true => self.browser.advance_tick(milliseconds)?,
                     false => self.browser.advance_time(milliseconds)?,
                 };
-                let scrolled = self.step_smooth_scroll(milliseconds)?;
+                let scrolled = !self.ticking && self.step_smooth_scroll(milliseconds)?;
                 InputResult {
                     tasks_run,
                     frame_requested: scrolled || self.browser.motion_due(),
@@ -3099,18 +3262,67 @@ impl EngineHost {
         browser.into_iter().chain(scroll).min()
     }
 
+    // what a turn between the page's own work needs, none where a frame takes more than moving
+    // pixels
+    fn last_frame(&self) -> Option<LastFrame> {
+        let own = self.visible && !self.planes && !self.browser.user_preferences().reduced_motion;
+        own.then(|| self.browser.last_frame())?
+    }
+
     fn step_smooth_scroll(&mut self, milliseconds: u64) -> Result<bool, NavigationError> {
         if milliseconds == 0 {
             return Ok(false);
         }
+        self.scroll_on(milliseconds as f32)
+    }
+
+    pub(crate) fn tick_in_time(
+        &mut self,
+        milliseconds: u64,
+    ) -> Result<InputResult, NavigationError> {
+        let ticked = self.tick(milliseconds)?;
+        self.scroll_in_time(BTreeMap::new())?;
+        Ok(InputResult {
+            frame_requested: self.dirty,
+            ..ticked
+        })
+    }
+
+    // the scroll of a page that keeps real time goes on by a clock of its own, as it also moves
+    // in the middle of the page's work, by as much as `moved`. ticks come more often than
+    // frames, and a step is at least a pixel
+    fn scroll_in_time(
+        &mut self,
+        mut moved: BTreeMap<crate::dom::NodeId, (f32, f32)>,
+    ) -> Result<(), NavigationError> {
+        let mut going = None;
+        if let Some(mut state) = self.smooth_scroll {
+            let gone = state.since_last_step();
+            if gone * 2.0 >= self.browser.frame_interval() as f32 {
+                let step = state.take_step(gone, self.browser.effective_dpr(self.scale));
+                let way = moved.entry(state.node).or_default();
+                *way = (way.0 + step.0, way.1 + step.1);
+                self.smooth_scroll = (!state.is_done()).then_some(state);
+                going = Some(state.node);
+            }
+        }
+        // one layout for both
+        for (node, (x, y)) in moved {
+            if self.browser.scroll_by(self.viewport, node, x, y)? {
+                self.dirty = true;
+            } else if going == Some(node) {
+                self.smooth_scroll = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn scroll_on(&mut self, gone: f32) -> Result<bool, NavigationError> {
         let Some(mut state) = self.smooth_scroll else {
             return Ok(false);
         };
-        let dt = (milliseconds as f32).min(1000.0);
-        let alpha = 1.0 - (-dt / SMOOTH_SCROLL_TAU_MS).exp();
         let scale = self.browser.effective_dpr(self.scale);
-        let step_x = take_scroll_step(&mut state.remaining_x, alpha, scale);
-        let step_y = take_scroll_step(&mut state.remaining_y, alpha, scale);
+        let (step_x, step_y) = state.take_step(gone, scale);
         if step_x == 0.0 && step_y == 0.0 {
             self.smooth_scroll = None;
             return Ok(false);
@@ -3118,7 +3330,7 @@ impl EngineHost {
         let moved = self
             .browser
             .scroll_by(self.viewport, state.node, step_x, step_y)?;
-        if !moved || (state.remaining_x == 0.0 && state.remaining_y == 0.0) {
+        if !moved || state.is_done() {
             self.smooth_scroll = None;
         } else {
             self.smooth_scroll = Some(state);

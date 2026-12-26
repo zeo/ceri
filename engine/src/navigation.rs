@@ -2039,7 +2039,7 @@ pub struct Browser {
     // wall time and page clock of the last full layout, for expiring layout caches during idle animations
     last_full_layout: Cell<Option<(std::time::Instant, u64)>>,
     // the last frame and what it was painted from, so the next paints only what changed
-    painted: RefCell<Option<Painted>>,
+    painted: Rc<RefCell<Option<Painted>>>,
 }
 
 struct Painted {
@@ -2056,6 +2056,79 @@ struct Painted {
     behind: Vec<crate::layout::Rect>,
     planes: bool,
     generation: u64,
+    // where the scrollers of the page were asked to be
+    offsets: Shared<BTreeMap<NodeId, (f32, f32)>>,
+}
+
+// the last frame painted, for a page that is busy: it can be scrolled on without the page
+pub(crate) struct LastFrame {
+    painted: Rc<RefCell<Option<Painted>>>,
+    fonts: Rc<FontSet>,
+    pub(crate) scale: f32,
+    zoom: f32,
+    pub(crate) interval: std::time::Duration,
+    // a wheel may be called off by the page, which has to be asked first
+    pub(crate) wheels_wait: bool,
+}
+
+pub(crate) enum Scrolled {
+    By((f32, f32), Arc<Canvas>),
+    AtEnd,
+    // it shows more than moved pixels, which takes the page
+    NotAlone,
+}
+
+impl LastFrame {
+    pub(crate) fn scroller_at(
+        &self,
+        (x, y): (f32, f32),
+        delta: (f32, f32),
+    ) -> Option<(NodeId, f32, f32)> {
+        let painted = self.painted.try_borrow().ok()?;
+        let layout = &painted.as_ref()?.layout;
+        let (x, y) = (x / self.zoom, y / self.zoom);
+        // what a frame scrolls is in a layout of its own
+        if layout.is_frame_at(x, y) {
+            return None;
+        }
+        let (target, (x, y)) = layout.scroll_target(x, y, delta)?;
+        Some((target.node, x, y))
+    }
+
+    pub(crate) fn scroll(&self, node: NodeId, step: (f32, f32)) -> Scrolled {
+        let Ok(mut painted) = self.painted.try_borrow_mut() else {
+            return Scrolled::NotAlone;
+        };
+        let Some(last) = painted.as_mut() else {
+            return Scrolled::NotAlone;
+        };
+        let Some((target, _)) = last.layout.scroll_box(node) else {
+            return Scrolled::NotAlone;
+        };
+        let from = target.offset;
+        let to = target.span.clamp((from.0 + step.0, from.1 + step.1));
+        if to == from {
+            return Scrolled::AtEnd;
+        }
+        let _fonts = crate::font::use_fonts(self.fonts.clone(), self.scale);
+        let mut offsets = last.offsets.clone();
+        offsets.make_mut().insert(node, to);
+        let moved = Some(crate::layout::rescroll_for_now(&last.layout, &offsets))
+            .filter(|layout| (layout.scroll_box(node)).is_some_and(|(now, _)| now.offset == to));
+        let plan = moved
+            .as_ref()
+            .and_then(|moved| crate::paint::scroll_repaint(&last.canvas, &last.layout, moved));
+        let (Some(moved), Some(plan)) = (moved, plan) else {
+            return Scrolled::NotAlone;
+        };
+        let canvas = Arc::make_mut(&mut last.canvas);
+        crate::paint::scroll(canvas, plan, &moved, &last.canvases, Vec::new());
+        last.layout = Rc::new(moved);
+        last.offsets = offsets;
+        last.spare = None;
+        last.behind.clear();
+        Scrolled::By((to.0 - from.0, to.1 - from.1), last.canvas.clone())
+    }
 }
 
 // a stylesheet compared by identity; holding it keeps the next sheet from reusing a replaced
@@ -2448,7 +2521,7 @@ impl Browser {
             selection_unit: None,
             layout_cache: RefCell::new(None),
             last_full_layout: Cell::new(None),
-            painted: RefCell::new(None),
+            painted: Rc::default(),
         }
     }
 
@@ -2787,6 +2860,31 @@ impl Browser {
                 height: (viewport.height / self.zoom).max(1.0),
             }
         }
+    }
+
+    pub(crate) fn document_id(&self) -> Option<u64> {
+        self.current_document_id
+    }
+
+    // none where the frame shows something that is not kept with it, such as an open menu
+    pub(crate) fn last_frame(&self) -> Option<LastFrame> {
+        let page = self.page.as_ref()?;
+        if page.menu.is_some() || self.inspection.fills().is_some() {
+            return None;
+        }
+        let scale = self.effective_dpr(self.viewport.device_pixel_ratio);
+        let painted = self.painted.borrow();
+        if painted.as_ref()?.scale != scale {
+            return None;
+        }
+        Some(LastFrame {
+            painted: self.painted.clone(),
+            fonts: self.fonts.clone(),
+            scale,
+            zoom: self.zoom,
+            interval: std::time::Duration::from_millis(self.frame_interval),
+            wheels_wait: self.pointer_locked() || page.runtime.may_refuse_wheels(),
+        })
     }
 
     pub(crate) fn effective_dpr(&self, device_pixel_ratio: f32) -> f32 {
@@ -5628,7 +5726,7 @@ impl Browser {
         let executed = executed
             + self.each_embedded(|host| {
                 let result = match one_frame {
-                    true => host.tick(milliseconds),
+                    true => host.tick_in_time(milliseconds),
                     false => host.input(InputEvent::AdvanceTime(milliseconds)),
                 }?;
                 Ok(result.tasks_run)
@@ -6365,6 +6463,9 @@ impl Browser {
         if let Some(page) = &self.page {
             page.runtime.mark_planes(canvas.planes());
         }
+        let offsets = (self.layout_cache.borrow().as_ref())
+            .map(|cached| cached.key.state.scroll_offsets.clone())
+            .unwrap_or_default();
         *painted = Some(Painted {
             layout,
             canvases,
@@ -6376,6 +6477,7 @@ impl Browser {
             behind,
             planes,
             generation,
+            offsets,
         });
         // the highlight and a select's menu go on a copy, so the kept frame repaints and scrolls
         // without them

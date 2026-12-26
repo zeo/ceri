@@ -1,0 +1,399 @@
+// scrolling goes on while the page keeps its thread: script and layout stop here every so often,
+// and once a frame is due the last one is drawn again further along its scroll
+
+use super::*;
+use crate::navigation::{LastFrame, Scrolled};
+use std::cell::Cell;
+
+thread_local! {
+    static OPEN: Cell<bool> = const { Cell::new(false) };
+    static TURN: RefCell<Option<Rc<Between>>> = const { RefCell::new(None) };
+}
+
+// called where the page's own work can be left for a moment, with nothing borrowed that
+// painting needs
+#[inline]
+pub(crate) fn pause() {
+    if OPEN.get() {
+        take_turn();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn take_turn() {
+    let Some(between) = TURN.with_borrow(Clone::clone) else {
+        return;
+    };
+    if Instant::now() >= between.due.get() {
+        OPEN.set(false);
+        between.turn();
+        OPEN.set(true);
+    }
+}
+
+// what the worker's loop knows and the turns go on with
+#[derive(Default)]
+pub(super) struct Held {
+    pub(super) scroll: Option<SmoothScroll>,
+    // renders asked for that have no frame yet, and whether the window was told of a new one
+    pub(super) deferred: VecDeque<u64>,
+    pub(super) announced: bool,
+    pub(super) last_frame: Option<Instant>,
+    // how far each scroller went meanwhile, which the page has yet to hear of
+    pub(super) moved: BTreeMap<crate::dom::NodeId, (f32, f32)>,
+    // the queued wheels whose way is already in the scroll
+    pub(super) taken: HashSet<u64>,
+}
+
+pub(super) struct Between {
+    commands: Rc<Receiver<EngineWorkerCommand>>,
+    queued: Rc<RefCell<VecDeque<EngineWorkerCommand>>>,
+    send: Box<dyn Fn(EngineWorkerEvent) -> bool>,
+    due: Cell<Instant>,
+    held: RefCell<Held>,
+    // the last frame, and what goes with its pixels
+    shown: RefCell<Option<(LastFrame, Frame)>>,
+}
+
+impl Between {
+    pub(super) fn new(
+        commands: Rc<Receiver<EngineWorkerCommand>>,
+        queued: Rc<RefCell<VecDeque<EngineWorkerCommand>>>,
+        send: Box<dyn Fn(EngineWorkerEvent) -> bool>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            commands,
+            queued,
+            send,
+            due: Cell::new(Instant::now()),
+            held: RefCell::default(),
+            shown: RefCell::default(),
+        })
+    }
+
+    // the page works from here until the guard goes, and scrolling takes its turns in between
+    pub(super) fn open(self: &Rc<Self>, shown: Option<(LastFrame, Frame)>, held: Held) -> Opened {
+        let interval = shown.as_ref().map(|(last, _)| last.interval);
+        let since = held.last_frame.unwrap_or_else(Instant::now);
+        self.due.set(since + interval.unwrap_or_default());
+        self.shown.replace(shown);
+        self.held.replace(held);
+        if interval.is_some() {
+            TURN.set(Some(self.clone()));
+            OPEN.set(true);
+        }
+        Opened(self.clone())
+    }
+
+    fn turn(&self) {
+        while let Ok(command) = self.commands.try_recv() {
+            self.queued.borrow_mut().push_back(command);
+        }
+        let mut shown = self.shown.borrow_mut();
+        let mut held = self.held.borrow_mut();
+        let Some((last, frame)) = &mut *shown else {
+            return;
+        };
+        self.take_wheels(last, &mut held);
+        // a frame no scroll is behind can wait for the page
+        let now = Instant::now();
+        self.due.set(now + last.interval);
+        let Some(mut scroll) = held.scroll else {
+            return;
+        };
+        let asked = held.deferred.pop_front().or_else(|| self.take_render());
+        let Some(request_id) = asked else {
+            if !held.announced {
+                held.announced = (self.send)(EngineWorkerEvent::Invalidated);
+            }
+            self.due.set(now + Duration::from_millis(1));
+            return;
+        };
+        let step = scroll.take_step(scroll.since_last_step(), last.scale);
+        let (moved, canvas) = match last.scroll(scroll.node, step) {
+            Scrolled::By(moved, canvas) => (moved, canvas),
+            ended => {
+                held.deferred.push_front(request_id);
+                if matches!(ended, Scrolled::AtEnd) {
+                    held.scroll = None;
+                } else {
+                    // the page draws it, however long that takes
+                    self.due.set(now + Duration::from_secs(3600));
+                }
+                return;
+            }
+        };
+        let way = held.moved.entry(scroll.node).or_default();
+        *way = (way.0 + moved.0, way.1 + moved.1);
+        held.scroll = (!scroll.is_done()).then_some(scroll);
+        held.announced = false;
+        held.last_frame = Some(now);
+        frame.sequence += 1;
+        let result = Ok(Some(Frame {
+            canvas,
+            ..frame.clone()
+        }));
+        (self.send)(EngineWorkerEvent::Frame { request_id, result });
+    }
+
+    // the wheels that wait behind nothing the page has to answer first
+    fn take_wheels(&self, last: &LastFrame, held: &mut Held) {
+        if last.wheels_wait {
+            return;
+        }
+        for command in self.queued.borrow().iter() {
+            match command {
+                EngineWorkerCommand::Render { .. } | EngineWorkerCommand::Wake => {}
+                command if is_pointer_move(command) => {}
+                EngineWorkerCommand::Input {
+                    request_id,
+                    event:
+                        InputEvent::SmoothScroll {
+                            x,
+                            y,
+                            delta_x,
+                            delta_y,
+                        },
+                } if delta_x.is_finite() && delta_y.is_finite() => {
+                    if held.taken.contains(request_id) {
+                        continue;
+                    }
+                    if let Some(scroll) = &mut held.scroll {
+                        scroll.add(*delta_x, *delta_y);
+                    } else if let Some((node, x, y)) =
+                        last.scroller_at((*x, *y), (*delta_x, *delta_y))
+                    {
+                        held.scroll = Some(SmoothScroll::new(node, x, y));
+                    } else {
+                        return;
+                    }
+                    held.taken.insert(*request_id);
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn take_render(&self) -> Option<u64> {
+        let mut queued = self.queued.borrow_mut();
+        let at = queued
+            .iter()
+            .position(|command| matches!(command, EngineWorkerCommand::Render { .. }))?;
+        match queued.remove(at)? {
+            EngineWorkerCommand::Render { request_id } => Some(request_id),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct Opened(Rc<Between>);
+
+impl Opened {
+    // what the turns made of what they were given, and the number of the last frame shown
+    pub(super) fn close(self) -> (Held, Option<u64>) {
+        let shown = self.0.shown.take();
+        (self.0.held.take(), shown.map(|(_, frame)| frame.sequence))
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        OPEN.set(false);
+        TURN.set(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::navigation::ResourceBundle;
+
+    const VIEW: Size = Size {
+        width: 200.0,
+        height: 200.0,
+    };
+
+    struct Window {
+        worker: EngineWorker,
+        // when each frame with new pixels came
+        frames: Vec<(Instant, Frame)>,
+        answers: Vec<String>,
+    }
+
+    impl Window {
+        fn open(page: &str) -> Self {
+            let mut resources = ResourceBundle::default();
+            resources.insert("/", "text/html", page).expect("a page");
+            let page = move || Ok(Browser::new(resources));
+            let mut worker =
+                EngineWorker::spawn_live(VIEW, page, Arc::new(|| {})).expect("a worker");
+            worker
+                .navigate("https://app.ceri.invalid/")
+                .expect("navigate");
+            worker.render().expect("render");
+            let mut window = Self {
+                worker,
+                frames: Vec::new(),
+                answers: Vec::new(),
+            };
+            window.look_until(|window| !window.frames.is_empty());
+            window
+        }
+
+        fn look(&mut self) {
+            for event in self.worker.poll() {
+                match event {
+                    EngineWorkerEvent::Invalidated => {
+                        self.worker.render().expect("render");
+                    }
+                    EngineWorkerEvent::Frame {
+                        result: Ok(Some(frame)),
+                        ..
+                    } => self.frames.push((Instant::now(), frame)),
+                    EngineWorkerEvent::Evaluated { result, .. } => {
+                        self.answers.push(result.expect("an answer"));
+                    }
+                    EngineWorkerEvent::Failed(error) => panic!("{error}"),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        fn look_until(&mut self, done: impl Fn(&Self) -> bool) {
+            let started = Instant::now();
+            while !done(self) {
+                assert!(started.elapsed() < Duration::from_secs(20), "it never came");
+                self.look();
+            }
+        }
+
+        fn ask(&mut self, script: &str) -> String {
+            self.answers.clear();
+            self.worker.evaluate(script).expect("evaluate");
+            self.look_until(|window| !window.answers.is_empty());
+            self.answers.remove(0)
+        }
+
+        fn wheel(&mut self, delta_y: f32) {
+            let wheel = InputEvent::SmoothScroll {
+                x: 50.0,
+                y: 150.0,
+                delta_x: 0.0,
+                delta_y,
+            };
+            self.worker.input(wheel).expect("a wheel");
+        }
+
+        // scrolls while a timer of the page keeps it busy, and gives the frames from then
+        fn scroll_a_busy_page(&mut self) -> Vec<Frame> {
+            self.ask("setTimeout(work, 1); ''");
+            thread::sleep(Duration::from_millis(100));
+            self.look();
+            self.frames.clear();
+            self.wheel(100.0);
+            let sent = Instant::now();
+            while sent.elapsed() < Duration::from_millis(500) {
+                self.look();
+            }
+            let frames = std::mem::take(&mut self.frames);
+            frames.into_iter().map(|(_, frame)| frame).collect()
+        }
+    }
+
+    fn row_color(frame: &Frame, y: usize) -> [u8; 3] {
+        let at = y * frame.canvas.bytes_per_row() + 5 * 4;
+        frame.canvas.rgba_pixels()[at..at + 3]
+            .try_into()
+            .expect("three channels")
+    }
+
+    // a hundred rows, each of its own colour, under a bar that stays; its work takes 800 ms
+    fn rows(rest: &str) -> String {
+        format!(
+            "<style>body {{ margin: 0 }} p {{ height: 20px; margin: 0 }}
+             #bar {{ position: sticky; top: 0; height: 30px; background: rgb(9, 9, 9) }}</style>
+             <div id=bar></div><script>
+             for (let row = 0; row < 100; row++) {{
+                 const line = document.createElement('p');
+                 line.style.background = `rgb(${{row}}, 200, 100)`;
+                 document.body.append(line);
+             }}
+             const log = [];
+             onscroll = () => log.push('scroll');
+             function work() {{
+                 const until = performance.now() + 800;
+                 const from = scrollY;
+                 while (performance.now() < until) bar.offsetWidth;
+                 log.push('moved ' + (scrollY - from));
+             }}
+             {rest}</script>"
+        )
+    }
+
+    #[test]
+    fn a_page_scrolls_on_while_its_script_runs() {
+        let mut window = Window::open(&rows("addEventListener('wheel', () => log.push('wheel'));"));
+        let frames = window.scroll_a_busy_page();
+        assert!(frames.len() > 1, "{} frames", frames.len());
+        let last = frames.last().expect("a frame");
+        // the rows went up by 100 px, and the bar stayed
+        assert_eq!(row_color(last, 10), [9, 9, 9]);
+        assert_eq!(row_color(last, 35), [5, 200, 100]);
+        assert_eq!(row_color(last, 199), [13, 200, 100]);
+        // the page finds itself scrolled once it is done, and hears of the wheel then
+        let started = Instant::now();
+        while window.ask("String(log.length > 2 && scrollY)") != "100" {
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
+        assert_eq!(
+            window.ask("[log[0], [...log].sort().at(-1), scrollY].join()"),
+            "moved 0,wheel,100"
+        );
+        let (_, last) = window.frames.last().expect("a frame");
+        assert_eq!(row_color(last, 35), [5, 200, 100]);
+        window.worker.shutdown();
+    }
+
+    #[test]
+    fn a_page_that_may_call_off_a_wheel_is_asked_first() {
+        let listener = "document.querySelector('p').addEventListener('wheel',
+            event => event.preventDefault());";
+        let mut window = Window::open(&rows(listener));
+        let frames = window.scroll_a_busy_page();
+        assert_eq!(frames.len(), 0);
+        window.worker.shutdown();
+    }
+
+    #[test]
+    fn a_listener_on_the_whole_page_does_not_hold_a_wheel_unless_it_says_so() {
+        for (listener, refused) in [
+            ("addEventListener('wheel', refuse)", false),
+            ("document.addEventListener('wheel', refuse)", false),
+            ("document.body.addEventListener('wheel', refuse, {})", false),
+            (
+                "addEventListener('wheel', refuse, { passive: false })",
+                true,
+            ),
+            (
+                "document.querySelector('p').addEventListener('wheel', refuse)",
+                true,
+            ),
+        ] {
+            let mut resources = ResourceBundle::default();
+            let page = rows(&format!(
+                "function refuse(e) {{ e.preventDefault() }} {listener};"
+            ));
+            resources.insert("/", "text/html", page).expect("a page");
+            let mut browser = Browser::new(resources);
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("navigate");
+            let (_, prevented) = browser
+                .wheel_at(VIEW, 50.0, 35.0, 0.0, 10.0)
+                .expect("wheel");
+            assert_eq!(prevented, refused, "{listener}");
+        }
+    }
+}

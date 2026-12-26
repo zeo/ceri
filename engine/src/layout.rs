@@ -2947,6 +2947,7 @@ pub fn layout_with_state(
     viewport: Size,
     style_state: &StyleState,
 ) -> LayoutDocument {
+    crate::host::between::pause();
     let layout = lay_out_document(document, stylesheet, viewport, style_state);
     // a box as wide as its content widens by the scrollbar it turned out to need
     if remeasure_scrollers(document, viewport) {
@@ -7746,6 +7747,11 @@ impl LayoutDocument {
         None
     }
 
+    pub(crate) fn is_frame_at(&self, x: f32, y: f32) -> bool {
+        hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
+            .is_some_and(|hit| hit.within.tag == "iframe")
+    }
+
     // a node's box when it scrolls, with where in the viewport its content shows
     pub(crate) fn scroll_box(&self, node: NodeId) -> Option<(ScrollTarget, Rect)> {
         find_scroll_box(&self.root, node, (0.0, 0.0))
@@ -11607,6 +11613,7 @@ fn take_moved_box(
 }
 
 fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutBox>> {
+    crate::host::between::pause();
     let floats = input.floats.clone();
     // the lines of a box in a clamp count toward it, so the box is laid out each time
     if floats
@@ -31582,6 +31589,15 @@ pub(crate) fn rescroll(
         return None;
     }
     scroll_boxes(document, offsets, true)
+}
+
+// the same for a frame shown until the page has its next one ready: what follows a scroll by
+// more than moving along stays as it is
+pub(crate) fn rescroll_for_now(
+    document: &LayoutDocument,
+    offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
+) -> LayoutDocument {
+    scroll_boxes(document, offsets, false).unwrap_or_else(|| document.clone())
 }
 
 fn scroll_boxes(

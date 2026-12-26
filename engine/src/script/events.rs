@@ -1416,6 +1416,7 @@ impl ScriptRuntime {
             ));
         }
         let (capture, once, passive, signal) = self.listener_flags(arguments.get(2))?;
+        let passive = passive.unwrap_or_else(|| self.passive_unless_told(target, &event));
         if signal
             .as_ref()
             .is_some_and(|signal| signal.borrow().aborted)
@@ -1458,21 +1459,41 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    // capture, once, passive and signal from a boolean or an options object
+    // a listener on the whole page that watches the user scroll does not hold it up
+    fn passive_unless_told(&self, target: ListenerTarget, event: &str) -> bool {
+        if !matches!(event, "wheel" | "mousewheel" | "touchstart" | "touchmove") {
+            return false;
+        }
+        match target {
+            ListenerTarget::Window => true,
+            ListenerTarget::Node(node) => {
+                let document = self.document.borrow();
+                node == document.root()
+                    || document.document_element() == Some(node)
+                    || document.body() == Some(node)
+            }
+            ListenerTarget::Object(_) => false,
+        }
+    }
+
+    // capture, once, passive if it says so, and signal from a boolean or an options object
     fn listener_flags(
         &mut self,
         options: Option<&Value>,
-    ) -> Result<(bool, bool, bool, Option<AbortSignalHandle>), ScriptError> {
+    ) -> Result<(bool, bool, Option<bool>, Option<AbortSignalHandle>), ScriptError> {
         let options = options.map(Value::resolve).unwrap_or(Value::Undefined);
         if is_primitive(&options) {
-            return Ok((options.truthy(), false, false, None));
+            return Ok((options.truthy(), false, None, None));
         }
         let flag = |runtime: &mut Self, name: &str| -> Result<bool, ScriptError> {
             Ok(runtime.get_property(&options, name)?.truthy())
         };
         let capture = flag(self, "capture")?;
         let once = flag(self, "once")?;
-        let passive = flag(self, "passive")?;
+        let passive = match self.get_property(&options, "passive")? {
+            Value::Undefined => None,
+            value => Some(value.truthy()),
+        };
         let signal = match self.get_property(&options, "signal")? {
             Value::Undefined => None,
             Value::AbortSignal(signal) => Some(signal),
@@ -1713,6 +1734,13 @@ impl ScriptRuntime {
         }
         node.and_then(|node| self.attribute_handler(node, event))
             .unwrap_or(Value::Null)
+    }
+
+    // whether a listener could call off what a wheel does
+    pub(crate) fn may_refuse_wheels(&self) -> bool {
+        (self.event_listeners.values().flatten()).any(|listener| {
+            listener.event == "wheel" && !listener.passive && listener.callback.is_some()
+        })
     }
 
     // whether script added a listener to the target, its on* handlers aside
