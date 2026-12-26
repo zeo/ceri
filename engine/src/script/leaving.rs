@@ -59,7 +59,7 @@ impl ScriptRuntime {
             && self.wake_locks.is_idle()
             && self.media_recorder.is_idle()
             && self.fullscreen_element.is_none()
-            && !self.is_playing()
+            && !self.plays_on()
     }
 
     // the page is shown again as it was left
@@ -102,6 +102,9 @@ impl ScriptRuntime {
             self.leave_frame(owner);
         }
         self.script_dialogs = dialogs;
+        if rests {
+            self.hold_media();
+        }
     }
 
     // whether the page was told that it may be shown again

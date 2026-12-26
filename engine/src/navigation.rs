@@ -13708,7 +13708,7 @@ r.join('|')"#
     }
 
     // ten frames a second for a second, each four by two and as red as ten times its number
-    struct Reel;
+    pub(super) struct Reel;
 
     struct ReelReader(usize);
 

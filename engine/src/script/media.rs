@@ -1067,9 +1067,36 @@ impl ScriptRuntime {
             .min()
     }
 
-    pub(super) fn is_playing(&self) -> bool {
+    // whether something plays that cannot stop and go on later unnoticed, as silent videos can
+    pub(super) fn plays_on(&self) -> bool {
         self.audio.is_playing_audio()
-            || (self.media.elements.values()).any(|element| !element.paused && !element.ended)
+            || self.media_has_active_audio()
+            || self.picture_in_picture_element().is_some()
+            || (self.media.elements.values()).any(|element| {
+                !element.paused
+                    && !element.ended
+                    && (element.live.is_some() || element.hls.is_some())
+            })
+    }
+
+    // the page's clock stands still while it rests, and what decodes and sounds stops with it.
+    // both take the clock up again as the page goes on
+    pub(super) fn hold_media(&mut self) {
+        let (now, audio) = (self.clock, &self.audio);
+        for element in self.media.elements.values_mut() {
+            element.pace_pictures(now, false);
+            if let Some(sound) = &mut element.sound {
+                let time = element.position;
+                sound.follow(
+                    false,
+                    None,
+                    time,
+                    0.0,
+                    element.preserves_pitch,
+                    |rate, render| audio.open_media(None, rate, render),
+                );
+            }
+        }
     }
 
     pub(super) fn media_has_active_audio(&self) -> bool {

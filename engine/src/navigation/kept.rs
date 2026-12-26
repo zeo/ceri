@@ -266,6 +266,10 @@ mod tests {
                 return ResourceResponse::new(200, "font/woff2", BTreeMap::new(), font.to_vec())
                     .map(Some);
             }
+            if request.url().path() == "/reel.mp4" {
+                return ResourceResponse::new(200, "video/mp4", BTreeMap::new(), b"reel".to_vec())
+                    .map(Some);
+            }
             let Some((html, caching)) = self.pages.get(request.url().path()) else {
                 return Ok(None);
             };
@@ -513,5 +517,38 @@ mod tests {
         assert!(browser.forward().expect("forward"));
         assert!(browser.is_unfinished());
         assert_eq!(site.asked.borrow().len(), 3);
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn a_silent_video_stands_still_while_its_page_is_kept_and_a_heard_one_is_loaded_again() {
+        const VIDEO: &str = "<video id=v src=/reel.mp4 muted loop></video>";
+        for (muted, asked) in [(true, 2), (false, 3)] {
+            let (browser, site) = site(VIDEO, None);
+            let decoder = std::sync::Arc::new(super::super::tests::Reel);
+            let mut browser = browser.with_media_decoder(decoder);
+            browser.reload().expect("the page takes up the decoder");
+            site.asked.borrow_mut().pop();
+            let play = format!("v.muted = {muted}; v.play(); 0");
+            browser.evaluate_script(&play).expect("it plays");
+            let until = Instant::now() + Duration::from_secs(10);
+            while browser.evaluate_script("v.currentTime > 0.2").as_deref() != Ok("true") {
+                assert!(Instant::now() < until, "the video does not start");
+                std::thread::sleep(Duration::from_millis(1));
+                browser.pump().expect("media pumps");
+                browser.advance_time(10).expect("home runs");
+            }
+            let time = browser.evaluate_script("v.currentTime");
+            browser.navigate("https://a.test/next").expect("next loads");
+            browser.advance_time(700).expect("next runs");
+            browser.back().expect("back");
+            assert_eq!(site.asked.borrow().len(), asked);
+            if muted {
+                assert_eq!(browser.evaluate_script("v.currentTime"), time);
+                assert_eq!(browser.evaluate_script("v.paused").as_deref(), Ok("false"));
+                browser.advance_time(50).expect("home goes on");
+                assert_ne!(browser.evaluate_script("v.currentTime"), time);
+            }
+        }
     }
 }
