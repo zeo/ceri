@@ -120,6 +120,8 @@ pub(super) enum FrameMethod {
     Has(NodeId, u32),
     Width(NodeId),
     Height(NodeId),
+    Event(NodeId),
+    SetEvent(NodeId),
     MatchMedia(NodeId),
     ScrollX(NodeId),
     ScrollY(NodeId),
@@ -1337,8 +1339,16 @@ impl ScriptRuntime {
                     overrides: Default::default(),
                     frame: Some((owner, self.frame_windows[&owner].target)),
                 }))),
-                // these would rewrite the page's address
-                "navigation" | "event" => continue,
+                "event" => {
+                    let getter = Native::Frame(FrameMethod::Event(owner));
+                    let setter = Native::Frame(FrameMethod::SetEvent(owner));
+                    let getter = self.native_function(getter, "get event", 0);
+                    let setter = self.native_function(setter, "set event", 1);
+                    members.push((name, Slot::accessor(Some(getter), Some(setter))));
+                    continue;
+                }
+                // this would rewrite the page's address
+                "navigation" => continue,
                 _ => match self.member_window(name) {
                     Ok(value) => value,
                     Err(_) => continue,
@@ -1812,6 +1822,25 @@ impl ScriptRuntime {
                 };
                 return Ok(Value::Number(f64::from(side.round())));
             }
+            FrameMethod::Event(owner) => {
+                let realm = self.frame_windows.get(&owner).and_then(|frame| frame.realm);
+                return Ok(realm.map_or(Value::Undefined, |realm| self.current_event(realm)));
+            }
+            FrameMethod::SetEvent(owner) => {
+                if let Some(frame) = self.frame_windows.get(&owner) {
+                    let value = arguments.into_iter().next().unwrap_or(Value::Undefined);
+                    frame.inner.borrow_mut().define(
+                        "event".into(),
+                        Property {
+                            slot: Slot::Data(value),
+                            writable: true,
+                            enumerable: true,
+                            configurable: true,
+                        },
+                    );
+                }
+                return Ok(Value::Undefined);
+            }
             FrameMethod::ScrollX(owner) | FrameMethod::ScrollY(owner) => {
                 let (x, y) = (self.frame_paint_root(owner))
                     .map_or((0.0, 0.0), |root| self.scroll_position(root));
@@ -2035,6 +2064,48 @@ mod tests {
                 "ready",
                 "window load",
                 "out 1 3 8 undefined undefined false false true true false true false",
+            ]
+        );
+    }
+
+    #[test]
+    fn window_event_is_the_event_a_listener_of_that_window_hears() {
+        let (_, logs) = page(
+            r#"<b id="b"></b><span id="host"></span><iframe id="f"></iframe>"#,
+            "const seen = [];
+            const fire = (target, type) => target.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
+            const tell = () => console.log(seen.splice(0).join());
+            seen.push(typeof event, 'event' in window);
+            b.addEventListener('outer', (e) => {
+                b.addEventListener('inner', { handleEvent: (n) => seen.push(event === n) });
+                fire(b, 'inner');
+                seen.push(event === e);
+            });
+            fire(b, 'outer');
+            b.onclick = (e) => seen.push(window.event === e);
+            fire(b, 'click');
+            seen.push(typeof event);
+            tell();
+            const inside = host.attachShadow({ mode: 'open' }).appendChild(document.createElement('u'));
+            inside.addEventListener('shade', () => seen.push(typeof event));
+            host.addEventListener('shade', (e) => seen.push(event === e));
+            fire(inside, 'shade');
+            tell();
+            const w = f.contentWindow;
+            window.report = (...values) => seen.push(...values);
+            b.addEventListener('both', w.eval('(e) => parent.report(event === e, typeof parent.event)'));
+            b.addEventListener('both', (e) => seen.push(event === e, typeof w.event));
+            fire(b, 'both');
+            w.eval('event = 5');
+            seen.push(w.event);
+            tell();",
+        );
+        assert_eq!(
+            logs,
+            [
+                "undefined,true,true,true,true,undefined",
+                "undefined,true",
+                "true,undefined,true,undefined,5",
             ]
         );
     }

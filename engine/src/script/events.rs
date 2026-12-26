@@ -2078,7 +2078,7 @@ impl ScriptRuntime {
             let handler = self.event_handler(target, event_type);
             if !matches!(handler, Value::Null) {
                 invoked = true;
-                self.call_listener(event, &handler, &current, handler_kind)?;
+                self.call_listener(event, target, &handler, &current, handler_kind)?;
             }
         }
         let snapshot = self
@@ -2128,7 +2128,7 @@ impl ScriptRuntime {
             } else {
                 CallbackKind::Listener
             };
-            let step = self.call_listener(event, &callback, &current, kind);
+            let step = self.call_listener(event, target, &callback, &current, kind);
             event.state.borrow_mut().passive = false;
             if let Err(error) = step {
                 outcome = Err(error);
@@ -2142,7 +2142,41 @@ impl ScriptRuntime {
         outcome.map(|_| invoked)
     }
 
+    // window.event answers with the event while its listener runs, except for one in a shadow tree
     fn call_listener(
+        &mut self,
+        event: &Rc<EventRecord>,
+        target: ListenerTarget,
+        callback: &Value,
+        current: &Value,
+        kind: CallbackKind,
+    ) -> Result<(), ScriptError> {
+        let shadowed = matches!(target, ListenerTarget::Node(node) if {
+            let document = self.document.borrow();
+            document.has_shadow_roots() && document.shadow_host(document.tree_root(node)).is_some()
+        });
+        if shadowed || self.worker_sender.is_some() {
+            return self.run_listener(event, callback, current, kind);
+        }
+        let realm = match callback {
+            Value::Object(object) if !is_callable(callback) => self.object_realm(object),
+            _ => self.get_function_realm(callback).unwrap_or(0),
+        };
+        self.current_events.push((realm, event.clone()));
+        let outcome = self.run_listener(event, callback, current, kind);
+        self.current_events.pop();
+        outcome
+    }
+
+    pub(super) fn current_event(&self, realm: u16) -> Value {
+        self.current_events
+            .iter()
+            .rev()
+            .find(|(shown, _)| *shown == realm)
+            .map_or(Value::Undefined, |(_, event)| Value::Event(event.clone()))
+    }
+
+    fn run_listener(
         &mut self,
         event: &Rc<EventRecord>,
         callback: &Value,

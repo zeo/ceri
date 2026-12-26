@@ -1847,6 +1847,8 @@ pub struct ScriptRuntime {
     images: images::ImageCache,
     // what URL.createObjectURL has handed out and not taken back: the type and bytes by url
     object_urls: HashMap<String, (String, Vec<u8>)>,
+    // the event each running listener was called with, and the realm whose window shows it
+    current_events: Vec<(u16, Rc<events::EventRecord>)>,
     image_loads: HashMap<NodeId, images::ImageLoad>,
     link_loads: HashMap<NodeId, (u64, String)>,
     next_link_generation: u64,
@@ -3334,6 +3336,7 @@ impl ScriptRuntime {
             audio: audio::AudioState::default(),
             images: RefCell::default(),
             object_urls: HashMap::default(),
+            current_events: Vec::new(),
             image_loads: HashMap::default(),
             link_loads: HashMap::default(),
             next_link_generation: 0,
@@ -7024,12 +7027,11 @@ impl ScriptRuntime {
                 .borrow()
                 .get(property)
                 .unwrap_or_else(|| Value::String("".into()))),
-            // the event being dispatched, which this engine does not track, so none
             "event" if self.worker_sender.is_none() => Ok(self
-                .global
+                .page_global()
                 .borrow()
                 .get(property)
-                .unwrap_or(Value::Undefined)),
+                .unwrap_or_else(|| self.current_event(0))),
             "clientInformation" if self.worker_sender.is_none() => Ok(Value::Navigator),
             "originAgentCluster" => Ok(Value::Bool(false)),
             "webkitURL" => Ok(self.lookup_global("URL").unwrap_or(Value::Undefined)),
@@ -19355,6 +19357,8 @@ impl ScriptRuntime {
             audio: _,
             images: _,
             object_urls: _,
+            // held by their dispatch in temp_roots
+            current_events: _,
             image_loads: _,
             current_script: _,
             unparsed: _,
