@@ -656,6 +656,14 @@ impl ScriptRuntime {
         proposal: Proposal,
         entry: Option<Rc<Entry>>,
     ) -> Result<bool, ScriptError> {
+        self.holding(|runtime| runtime.announce_held_navigation(proposal, entry))
+    }
+
+    fn announce_held_navigation(
+        &mut self,
+        proposal: Proposal,
+        entry: Option<Rc<Entry>>,
+    ) -> Result<bool, ScriptError> {
         let next = std::mem::take(&mut self.navigation.next);
         // a submit handler can begin a navigation of its own during the click
         let user_initiated = self.navigation.by_user && (next.source.is_some() || entry.is_some());

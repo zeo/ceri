@@ -702,7 +702,7 @@ impl ScriptRuntime {
         observer: Value,
     ) -> Result<(), ScriptError> {
         let prev_gc = self.gc_safepoint_allowed;
-        self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
+        self.gc_safepoint_allowed = self.outermost();
         let outcome = self.call_function(callback, observer.clone(), vec![entries, observer]);
         self.gc_safepoint_allowed = prev_gc;
         match outcome {

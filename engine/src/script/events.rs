@@ -2178,7 +2178,7 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         let argument = Value::Event(event.clone());
         let prev_gc = self.gc_safepoint_allowed;
-        self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
+        self.gc_safepoint_allowed = self.outermost();
         let outcome = if kind == CallbackKind::ErrorHandler && is_callable(callback) {
             let field = |name: &str, fallback: Value| event.field(name).unwrap_or(fallback);
             let arguments = vec![

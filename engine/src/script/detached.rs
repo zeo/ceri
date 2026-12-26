@@ -228,7 +228,7 @@ impl ScriptRuntime {
     // only for points where no change to the page is still to be reported, as those name
     // their nodes without holding them
     pub(super) fn relieve_memory(&mut self) {
-        if self.gc_inhibit != 0 {
+        if !self.outermost() {
             return;
         }
         let crowded = self.document.borrow().node_count() >= self.node_ceiling;

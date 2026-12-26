@@ -1762,6 +1762,8 @@ pub struct ScriptRuntime {
     heap_id: u16,
     gc_safepoint_allowed: bool,
     gc_inhibit: usize,
+    // the native calls in progress that may hold values the tracer cannot see
+    holders: usize,
     temp_roots: Vec<Value>,
     // targets a weak ref was made for or read back in the current job, held until the
     // microtask checkpoint ends
@@ -3280,6 +3282,7 @@ impl ScriptRuntime {
             heap_id,
             gc_safepoint_allowed: false,
             gc_inhibit: 0,
+            holders: 0,
             temp_roots: Vec::new(),
             kept_objects: HashSet::default(),
             active_microtasks: Vec::new(),
@@ -3798,8 +3801,7 @@ impl ScriptRuntime {
             }
             if !still_retained.is_empty()
                 && !gc_retried
-                && self.nested_runs == 0
-                && self.gc_inhibit == 0
+                && self.outermost()
                 && (has_detached_media
                     || heap::gc_due(self.heap_id)
                     || (heap::live_count(self.heap_id) < 16_384
@@ -6836,7 +6838,7 @@ impl ScriptRuntime {
             }
             let _profile = crate::profile::scope("script: callback");
             let prev_gc = self.gc_safepoint_allowed;
-            self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
+            self.gc_safepoint_allowed = self.outermost();
             self.in_idle_callback = idle;
             let outcome = self.call(callback, arguments);
             self.gc_safepoint_allowed = prev_gc;
@@ -13928,7 +13930,7 @@ impl ScriptRuntime {
             } else {
                 self.active_microtasks.push(task.kind);
                 let prev_gc = self.gc_safepoint_allowed;
-                self.gc_safepoint_allowed = self.gc_inhibit == 0;
+                self.gc_safepoint_allowed = self.outermost();
                 let outer = std::mem::replace(&mut self.posting, task.posting);
                 let outcome = self.call_function(task.callback, task.this, task.arguments);
                 self.posting = outer;
@@ -13964,7 +13966,7 @@ impl ScriptRuntime {
         self.sync_selection_change()?;
         self.kept_objects.clear();
         self.indexed_db.settle();
-        if self.gc_inhibit == 0
+        if self.outermost()
             && (heap::gc_due(self.heap_id) || heap::allocs_since_gc(self.heap_id) >= 3_145_728)
         {
             let held = heap::held_bytes();
@@ -19274,6 +19276,7 @@ impl ScriptRuntime {
             heap_id: _,
             gc_safepoint_allowed: _,
             gc_inhibit: _,
+            holders: _,
             temp_roots: _,
             kept_objects: _,
             active_microtasks: _,
@@ -31393,6 +31396,36 @@ mod tests {
             )
             .expect("the script should run");
         assert_eq!(result, "2,t");
+    }
+
+    #[test]
+    fn stored_records_outlive_collections_while_their_events_run() {
+        let mut runtime = ScriptRuntime::new(document("<p></p>"));
+        runtime
+            .execute(
+                r#"
+                const open = indexedDB.open("kept", 1);
+                open.onupgradeneeded = () => open.result.createObjectStore("s", { autoIncrement: true });
+                open.onsuccess = () => {
+                    const store = open.result.transaction("s", "readwrite").objectStore("s");
+                    store.put({ deep: ["one"] });
+                    store.getAll().onsuccess = ({ target: { result } }) => {
+                        for (let i = 0; i < 200000; i++) ({ i });
+                        console.log(result[0].deep[0]);
+                    };
+                };
+                "#,
+            )
+            .expect("the script should run");
+        for _ in 0..200 {
+            runtime
+                .advance_time(1)
+                .expect("requests should be answered");
+            if !runtime.logs().is_empty() {
+                break;
+            }
+        }
+        assert_eq!(runtime.logs(), ["one"]);
     }
 }
 

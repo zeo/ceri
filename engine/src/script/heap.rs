@@ -2523,7 +2523,7 @@ impl ScriptRuntime {
         if self.nested_runs > 1 || self.gc_inhibit != 0 || !gc_due(self.heap_id) {
             return 0;
         }
-        if self.nested_runs == 1 && !self.gc_safepoint_allowed {
+        if self.holders != 0 || (self.nested_runs == 1 && !self.gc_safepoint_allowed) {
             return 0;
         }
         self.collect_garbage()
@@ -2534,7 +2534,9 @@ impl ScriptRuntime {
         if self.gc_inhibit != 0 || !gc_due(self.heap_id) {
             return 0;
         }
-        if self.nested_runs == 0 || (self.nested_runs == 1 && self.gc_safepoint_allowed) {
+        if self.holders == 0
+            && (self.nested_runs == 0 || (self.nested_runs == 1 && self.gc_safepoint_allowed))
+        {
             return self.collect_garbage();
         }
         // native code under this run may hold anything made before it began, out of sight of

@@ -800,7 +800,7 @@ impl ScriptRuntime {
             Vec::new(),
         );
         let prev_gc = self.gc_safepoint_allowed;
-        self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
+        self.gc_safepoint_allowed = self.outermost();
         let outcome = self.run(frame);
         self.gc_safepoint_allowed = prev_gc;
         match outcome? {
@@ -850,7 +850,7 @@ impl ScriptRuntime {
         );
         frame.scope = Some(scope);
         let prev_gc = self.gc_safepoint_allowed;
-        self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
+        self.gc_safepoint_allowed = self.outermost();
         let outcome = self.run(frame);
         self.gc_safepoint_allowed = prev_gc;
         match outcome? {
@@ -1039,10 +1039,24 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         let _heap = super::heap::enter(self.heap_id);
-        match self.prepare_call(callee, this, arguments, None)? {
+        let prepared = self.holding(|runtime| runtime.prepare_call(callee, this, arguments, None));
+        match prepared? {
             Prepared::Done(value) => Ok(value),
             Prepared::Frame(frame) => self.run_to_value(frame),
         }
+    }
+
+    // runs native code that calls script while it holds values the tracer cannot see
+    pub(super) fn holding<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        self.holders += 1;
+        let result = work(self);
+        self.holders -= 1;
+        result
+    }
+
+    // whether script called now has no native code above it that may hold values
+    pub(super) fn outermost(&self) -> bool {
+        self.nested_runs == 0 && self.gc_inhibit == 0 && self.holders == 0
     }
 
     // checks whether callee is an ordinary JS closure eligible for direct stack-frame entry
