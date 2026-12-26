@@ -676,6 +676,8 @@ struct NodeListData {
     // what a live list shows, read again when its inputs change
     live: Option<LiveQuery>,
     version: Cell<u64>,
+    // what the page added to the list
+    added: std::cell::OnceCell<ObjectHandle>,
 }
 
 enum LiveQuery {
@@ -839,6 +841,7 @@ impl NodeListData {
             nodes: RefCell::new(nodes),
             live: None,
             version: Cell::new(0),
+            added: std::cell::OnceCell::new(),
         })
     }
 
@@ -847,6 +850,7 @@ impl NodeListData {
             nodes: RefCell::default(),
             live: Some(query),
             version: Cell::new(u64::MAX),
+            added: std::cell::OnceCell::new(),
         })
     }
 

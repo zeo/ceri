@@ -1828,7 +1828,7 @@ impl ScriptRuntime {
             }
             Value::NodeList(list) => {
                 let list = list.clone();
-                self.set_list_member(&list, key, value)
+                self.set_list_member(&list, key, value, strict)
             }
             Value::Element(_)
             | Value::Document

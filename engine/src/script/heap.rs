@@ -1894,6 +1894,9 @@ impl Tracer {
                     for handle in list.current().iter() {
                         self.trace_element(handle);
                     }
+                    if let Some(added) = list.added.get() {
+                        self.trace_value(&Value::Object(added.clone()));
+                    }
                 }
             }
             Value::Iterator(iter) => {
@@ -2123,13 +2126,7 @@ impl Tracer {
             | Builtin::NodeListForEach(list)
             | Builtin::NodeListKeys(list)
             | Builtin::NodeListValues(list)
-            | Builtin::NodeListEntries(list) => {
-                if self.visit_rc(list) {
-                    for handle in list.current().iter() {
-                        self.trace_element(handle);
-                    }
-                }
-            }
+            | Builtin::NodeListEntries(list) => self.trace_value(&Value::NodeList(list.clone())),
             Builtin::IteratorNext(iter) | Builtin::IteratorJoin(iter) => {
                 if self.visit_rc(iter) {
                     for value in &iter.borrow().values {

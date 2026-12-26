@@ -526,6 +526,7 @@ impl ScriptRuntime {
         list: &NodeListHandle,
         key: &str,
         value: Value,
+        strict: bool,
     ) -> Result<(), ScriptError> {
         match (list.select(), key) {
             (Some(select), "length") => {
@@ -558,7 +559,15 @@ impl ScriptRuntime {
                 }
                 Ok(())
             }
-            _ => self.assign_member(Value::NodeList(list.clone()), key, value),
+            _ => {
+                let target = Value::NodeList(list.clone());
+                if self.set_added(&target, key, &value, strict)? || !strict {
+                    return Ok(());
+                }
+                Err(self.type_error(format!(
+                    "Cannot assign to read only property '{key}' of object"
+                )))
+            }
         }
     }
 
