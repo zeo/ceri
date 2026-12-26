@@ -23,7 +23,12 @@ const META_GEN_MASK: u32 = 0x00FF_FFFF;
 const META_ALIVE: u32 = 1 << 24;
 const META_MARKED: u32 = 1 << 25;
 const META_PINNED: u32 = 1 << 26;
+const META_OLD: u32 = 1 << 27;
+const META_DIRTY: u32 = 1 << 28;
+const META_CACHED_SCOPE: u32 = 1 << 29;
+const META_IN_INTERIOR: u32 = 1 << 30;
 
+const NURSERY_THRESHOLD: usize = 131_072;
 const MINIMUM_THRESHOLD: usize = 524_288;
 
 #[derive(Debug)]
@@ -110,6 +115,9 @@ struct Slab<T> {
     // keep the size compiled code steps through them by
     births: UnsafeCell<Vec<Vec<u64>>>,
     next_birth: Cell<u64>,
+    young: UnsafeCell<Vec<u32>>,
+    dirty: UnsafeCell<Vec<*const Entry<T>>>,
+    old_interior: UnsafeCell<Vec<*const Entry<T>>>,
 }
 
 impl<T> Default for Slab<T> {
@@ -124,6 +132,9 @@ impl<T> Default for Slab<T> {
             pinned_chunks: Cell::new(0),
             births: UnsafeCell::new(Vec::new()),
             next_birth: Cell::new(0),
+            young: UnsafeCell::new(Vec::new()),
+            dirty: UnsafeCell::new(Vec::new()),
+            old_interior: UnsafeCell::new(Vec::new()),
         }
     }
 }
@@ -167,6 +178,7 @@ impl<T> Slab<T> {
         self.next_birth.set(self.next_birth.get() + 1);
         entry.meta.set(epoch | META_ALIVE);
         self.live.set(self.live.get() + 1);
+        unsafe { (&mut *self.young.get()).push(index) };
         (index, epoch)
     }
 
@@ -311,6 +323,7 @@ impl<T> Slab<T> {
         let entry = self.entry_live(index, epoch);
         let state = unsafe { (*entry).borrow.get() };
         assert!(state == 0, "already borrowed");
+        self.mark_dirty(entry);
         unsafe { (*entry).borrow.set(-1) };
         self.active_borrows.set(self.active_borrows.get() + 1);
         GcRefMut {
@@ -320,35 +333,197 @@ impl<T> Slab<T> {
         }
     }
 
+    #[inline(always)]
+    fn mark_dirty(&self, entry: *const Entry<T>) {
+        let meta = unsafe { (*entry).meta.get() };
+        if (meta & (META_OLD | META_DIRTY)) == META_OLD {
+            self.mark_dirty_cold(entry, meta);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_dirty_cold(&self, entry: *const Entry<T>, meta: u32) {
+        if (meta & (META_ALIVE | META_OLD | META_DIRTY)) == (META_ALIVE | META_OLD) {
+            unsafe {
+                (*entry).meta.set(meta | META_DIRTY);
+                (&mut *self.dirty.get()).push(entry);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn mark_in_interior(&self, entry: *const Entry<T>) {
+        let meta = unsafe { (*entry).meta.get() };
+        if (meta & (META_ALIVE | META_OLD | META_IN_INTERIOR)) == (META_ALIVE | META_OLD) {
+            unsafe {
+                (*entry).meta.set(meta | META_IN_INTERIOR);
+                (&mut *self.old_interior.get()).push(entry);
+            }
+        }
+    }
+
     #[inline]
     fn is_alive(&self, index: u32, epoch: u32) -> bool {
         self.entry_if_alive(index, epoch).is_some()
     }
 
     #[inline]
-    fn is_marked(&self, index: u32, epoch: u32) -> bool {
+    fn is_marked(&self, index: u32, epoch: u32, minor: bool) -> bool {
         let Some(entry) = self.entry_if_alive(index, epoch) else {
             return false;
         };
         let meta = unsafe { (*entry).meta.get() };
-        (meta & (META_MARKED | META_PINNED)) != 0
+        let mask = if minor {
+            META_MARKED | META_OLD | META_PINNED
+        } else {
+            META_MARKED | META_PINNED
+        };
+        (meta & mask) != 0
     }
 
-    fn pin_all(&self) {
+    fn pin_all(&self, needs_interior: impl Fn(&T) -> bool) -> usize {
         let chunks = unsafe { &*self.chunks.get() };
         self.pinned_chunks.set(chunks.len());
+        unsafe {
+            (&mut *self.young.get()).clear();
+            (&mut *self.dirty.get()).clear();
+        }
+        let mut pinned = 0usize;
+        let old_interior = unsafe { &mut *self.old_interior.get() };
         for &ptr in chunks {
             if ptr.is_null() {
                 continue;
             }
             for offset in 0..CHUNK_SIZE {
-                let entry = unsafe { &*ptr.add(offset) };
+                let entry_ptr = unsafe { ptr.add(offset) };
+                let entry = unsafe { &*entry_ptr };
                 let meta = entry.meta.get();
                 if (meta & META_ALIVE) != 0 {
-                    entry.meta.set(meta | META_PINNED);
+                    let mut next_meta = (meta & !META_DIRTY) | META_PINNED | META_OLD;
+                    if (next_meta & META_IN_INTERIOR) == 0 {
+                        let wants_interior = (next_meta & META_CACHED_SCOPE) != 0
+                            || unsafe { (*entry.value.get()).as_ref() }
+                                .is_some_and(&needs_interior);
+                        if wants_interior {
+                            next_meta |= META_IN_INTERIOR;
+                            old_interior.push(entry_ptr);
+                        }
+                    }
+                    entry.meta.set(next_meta);
+                    pinned += 1;
                 }
             }
         }
+        pinned
+    }
+
+    fn push_dirty_and_interior(&self, out: &mut Vec<*const Entry<T>>) {
+        let dirty = unsafe { &mut *self.dirty.get() };
+        for entry in dirty.drain(..) {
+            let meta = unsafe { (*entry).meta.get() };
+            if (meta & (META_ALIVE | META_OLD)) == (META_ALIVE | META_OLD) {
+                unsafe { (*entry).meta.set(meta & !META_DIRTY) };
+                // skip entries already in old_interior so each old root is pushed once
+                if (meta & META_IN_INTERIOR) == 0 {
+                    out.push(entry);
+                }
+            }
+        }
+        let old_interior = unsafe { &mut *self.old_interior.get() };
+        old_interior.retain(|&entry| {
+            let meta = unsafe { (*entry).meta.get() };
+            if (meta & (META_ALIVE | META_OLD)) == (META_ALIVE | META_OLD) {
+                out.push(entry);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn push_young_born_before(&self, floor: u64, out: &mut Vec<*const Entry<T>>) {
+        let chunks = unsafe { &*self.chunks.get() };
+        let births = unsafe { &*self.births.get() };
+        let young = unsafe { &*self.young.get() };
+        for &index in young {
+            let chunk = (index as usize) >> CHUNK_SHIFT;
+            let offset = (index as usize) & CHUNK_MASK;
+            let base = unsafe { *chunks.get_unchecked(chunk) };
+            if base.is_null() {
+                continue;
+            }
+            let entry = unsafe { base.add(offset) };
+            let meta = unsafe { (*entry).meta.get() };
+            if (meta & (META_ALIVE | META_OLD | META_PINNED | META_MARKED)) == META_ALIVE
+                && unsafe { *births.get_unchecked(chunk).get_unchecked(offset) } < floor
+            {
+                unsafe { (*entry).meta.set(meta | META_MARKED) };
+                out.push(entry);
+            }
+        }
+    }
+
+    fn sweep_young(
+        &self,
+        needs_interior: impl Fn(&T) -> bool,
+        mut on_dead: impl FnMut(&mut T),
+    ) -> (usize, usize) {
+        if self.active_borrows.get() != 0 {
+            return (0, 0);
+        }
+        let chunks = unsafe { &*self.chunks.get() };
+        let free_list = unsafe { &mut *self.free_list.get() };
+        let old_interior = unsafe { &mut *self.old_interior.get() };
+        let mut young = std::mem::take(unsafe { &mut *self.young.get() });
+        let mut swept = 0usize;
+        let mut promoted = 0usize;
+        let mut live = self.live.get();
+        for index in young.drain(..) {
+            let chunk = (index as usize) >> CHUNK_SHIFT;
+            let offset = (index as usize) & CHUNK_MASK;
+            let base = unsafe { *chunks.get_unchecked(chunk) };
+            if base.is_null() {
+                continue;
+            }
+            let entry_ptr = unsafe { base.add(offset) };
+            let entry = unsafe { &*entry_ptr };
+            let meta = entry.meta.get();
+            if (meta & (META_ALIVE | META_OLD | META_PINNED)) != META_ALIVE {
+                continue;
+            }
+            if (meta & META_MARKED) != 0 {
+                let mut next_meta = (meta & !(META_MARKED | META_DIRTY)) | META_OLD;
+                if (next_meta & META_IN_INTERIOR) == 0 {
+                    let wants_interior = (next_meta & META_CACHED_SCOPE) != 0
+                        || unsafe { (*entry.value.get()).as_ref() }.is_some_and(&needs_interior);
+                    if wants_interior {
+                        next_meta |= META_IN_INTERIOR;
+                        old_interior.push(entry_ptr);
+                    }
+                }
+                entry.meta.set(next_meta);
+                promoted += 1;
+            } else {
+                unsafe {
+                    if let Some(val) = (*entry.value.get()).as_mut() {
+                        on_dead(val);
+                    }
+                    *entry.value.get() = None;
+                }
+                let mut next_gen = ((meta & META_GEN_MASK) + 1) & META_GEN_MASK;
+                if next_gen == 0 {
+                    next_gen = 1;
+                }
+                entry.meta.set(next_gen);
+                free_list.push(index);
+                live -= 1;
+                swept += 1;
+            }
+        }
+        unsafe { *self.young.get() = young };
+        self.live.set(live);
+        (swept, promoted)
     }
 
     fn push_pinned(&self, out: &mut Vec<*const Entry<T>>) {
@@ -391,10 +566,20 @@ impl<T> Slab<T> {
         }
     }
 
-    fn sweep_with(&self, mut on_dead: impl FnMut(&mut T)) -> usize {
+    fn sweep_with(
+        &self,
+        needs_interior: impl Fn(&T) -> bool,
+        mut on_dead: impl FnMut(&mut T),
+    ) -> usize {
         if self.active_borrows.get() != 0 {
             return 0;
         }
+        unsafe {
+            (&mut *self.young.get()).clear();
+            (&mut *self.dirty.get()).clear();
+        }
+        let old_interior = unsafe { &mut *self.old_interior.get() };
+        old_interior.clear();
         let chunks = unsafe { &mut *self.chunks.get() };
         let chunk_gen = unsafe { &mut *self.chunk_gen.get() };
         let births = unsafe { &mut *self.births.get() };
@@ -415,7 +600,8 @@ impl<T> Slab<T> {
             let mut survivors = 0usize;
             let mut max_gen = chunk_gen[chunk_idx];
             for offset in 0..CHUNK_SIZE {
-                let entry = unsafe { &*base.add(offset) };
+                let entry_ptr = unsafe { base.add(offset) };
+                let entry = unsafe { &*entry_ptr };
                 let meta = entry.meta.get();
                 if (meta & META_ALIVE) == 0 {
                     unsafe {
@@ -426,7 +612,14 @@ impl<T> Slab<T> {
                     continue;
                 }
                 if (meta & (META_MARKED | META_PINNED)) != 0 {
-                    entry.meta.set(meta & !META_MARKED);
+                    let mut next_meta = (meta & !(META_MARKED | META_DIRTY | META_IN_INTERIOR)) | META_OLD;
+                    let wants_interior = (next_meta & META_CACHED_SCOPE) != 0
+                        || unsafe { (*entry.value.get()).as_ref() }.is_some_and(&needs_interior);
+                    if wants_interior {
+                        next_meta |= META_IN_INTERIOR;
+                        old_interior.push(entry_ptr);
+                    }
+                    entry.meta.set(next_meta);
                     survivors += 1;
                 } else {
                     unsafe {
@@ -500,6 +693,8 @@ pub(super) struct Heap {
     allocs_since_gc: Cell<usize>,
     swept: Cell<bool>,
     gc_threshold: Cell<usize>,
+    old_threshold: Cell<usize>,
+    old_live: Cell<usize>,
     // the held bytes past which a collection is due
     held_ceiling: Cell<usize>,
     // size-bucketed recycled scope slot vectors (caps 4/8/16/32) avoiding reallocs on reuse
@@ -567,7 +762,9 @@ impl Heap {
             allocs_since_gc: Cell::new(0),
             realm: Cell::new(0),
             swept: Cell::new(false),
-            gc_threshold: Cell::new(MINIMUM_THRESHOLD),
+            gc_threshold: Cell::new(NURSERY_THRESHOLD),
+            old_threshold: Cell::new(MINIMUM_THRESHOLD),
+            old_live: Cell::new(0),
             held_ceiling: Cell::new(HELD_HEADROOM),
             slot_pool: UnsafeCell::new([const { Vec::new() }; 4]),
             prop_slot4_pool: UnsafeCell::new(Vec::new()),
@@ -809,6 +1006,7 @@ impl Heap {
                 if unsafe { (*entry).borrow.get() } != 0 {
                     return None;
                 }
+                self.scopes.mark_dirty(entry);
                 return Some(unsafe { (*(*entry).value.get()).as_mut().unwrap_unchecked() });
             }
             if unsafe { (*entry).borrow.get() } < 0 {
@@ -833,6 +1031,13 @@ impl Heap {
         if unsafe { (*entry).borrow.get() } != 0 {
             return None;
         }
+        let meta = unsafe { (*entry).meta.get() };
+        if (meta & META_CACHED_SCOPE) == 0 {
+            unsafe { (*entry).meta.set(meta | META_CACHED_SCOPE) };
+        }
+        if (meta & META_OLD) != 0 {
+            self.scopes.mark_in_interior(entry);
+        }
         let scope = unsafe { (*(*entry).value.get()).as_mut().unwrap_unchecked() };
         if scope.layout.grows {
             Some((std::ptr::null_mut(), 0, scope.parent.clone()))
@@ -843,6 +1048,32 @@ impl Heap {
                 scope.parent.clone(),
             ))
         }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn mark_scope_cached(&self, scope_ref: &ScopeRef) {
+        let (heap_id, epoch, index) = unpack_handle(scope_ref.0);
+        if heap_id != self.id {
+            return;
+        }
+        let entry = self.scopes.entry_live(index, epoch);
+        let meta = unsafe { (*entry).meta.get() };
+        if (meta & META_CACHED_SCOPE) == 0 {
+            unsafe { (*entry).meta.set(meta | META_CACHED_SCOPE) };
+        }
+        if (meta & META_OLD) != 0 {
+            self.scopes.mark_in_interior(entry);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn mark_object_dirty(&self, entry: *const ()) {
+        self.objects.mark_dirty(entry.cast::<Entry<JsObject>>());
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn mark_array_dirty(&self, entry: *const ()) {
+        self.arrays.mark_dirty(entry.cast::<Entry<ArrayData>>());
     }
 
     #[inline(always)]
@@ -869,6 +1100,7 @@ impl Heap {
         if unsafe { (*entry).borrow.get() } != 0 {
             return None;
         }
+        self.objects.mark_dirty(entry);
         Some(unsafe { (*(*entry).value.get()).as_mut().unwrap_unchecked() })
     }
 
@@ -896,6 +1128,7 @@ impl Heap {
         if unsafe { (*entry).borrow.get() } != 0 {
             return None;
         }
+        self.arrays.mark_dirty(entry);
         Some(unsafe { (*(*entry).value.get()).as_mut().unwrap_unchecked() })
     }
 
@@ -1149,9 +1382,10 @@ pub(super) fn destroy_heap(id: u16) -> usize {
 pub(super) fn pin_current(id: u16) {
     if let Some(ptr) = heap_for(id) {
         let heap = unsafe { &*ptr };
-        heap.objects.pin_all();
-        heap.arrays.pin_all();
-        heap.scopes.pin_all();
+        let pinned = heap.objects.pin_all(object_needs_old_interior)
+            + heap.arrays.pin_all(array_needs_old_interior)
+            + heap.scopes.pin_all(scope_needs_old_interior);
+        heap.old_live.set(heap.old_live.get().saturating_add(pinned));
         heap.allocs_since_gc.set(0);
     }
 }
@@ -1465,6 +1699,7 @@ type RcSet =
 pub(super) struct Tracer {
     heap: *const Heap,
     heap_id: u16,
+    minor: bool,
     obj_chunks_ptr: *const *mut Entry<JsObject>,
     obj_chunks_len: usize,
     arr_chunks_ptr: *const *mut Entry<ArrayData>,
@@ -1561,6 +1796,7 @@ unsafe fn mark_chunk_entry<T>(
     chunks_len: usize,
     index: u32,
     epoch: u32,
+    minor: bool,
 ) -> Option<*const Entry<T>> {
     let chunk = (index as usize) >> CHUNK_SHIFT;
     if chunk >= chunks_len {
@@ -1572,8 +1808,13 @@ unsafe fn mark_chunk_entry<T>(
     }
     let entry = unsafe { base.add((index as usize) & CHUNK_MASK) };
     let meta = unsafe { (*entry).meta.get() };
-    // most edges hit already-marked objects, so exit before checking generation
-    if (meta & META_MARKED) != 0 {
+    // most edges hit already-marked objects (or old objects during minor gc), so exit early
+    let skip_mask = if minor {
+        META_MARKED | META_OLD | META_PINNED
+    } else {
+        META_MARKED
+    };
+    if (meta & skip_mask) != 0 {
         return None;
     }
     if (meta & (META_ALIVE | META_GEN_MASK)) == (META_ALIVE | epoch) {
@@ -1588,6 +1829,7 @@ impl Tracer {
     fn new(
         heap: *const Heap,
         heap_id: u16,
+        minor: bool,
         object_proto_raw: u64,
         function_proto_raw: u64,
     ) -> Self {
@@ -1612,6 +1854,7 @@ impl Tracer {
         Self {
             heap,
             heap_id,
+            minor,
             obj_chunks_ptr: obj_ptr,
             obj_chunks_len: obj_len,
             arr_chunks_ptr: arr_ptr,
@@ -1647,9 +1890,9 @@ impl Tracer {
         }
         let index = (bits & INDEX_MASK) as u32;
         let epoch = ((bits >> GEN_SHIFT) & GEN_MASK) as u32;
-        if let Some(entry) =
-            unsafe { mark_chunk_entry(self.obj_chunks_ptr, self.obj_chunks_len, index, epoch) }
-        {
+        if let Some(entry) = unsafe {
+            mark_chunk_entry(self.obj_chunks_ptr, self.obj_chunks_len, index, epoch, self.minor)
+        } {
             self.objects.push(entry);
         }
     }
@@ -1661,9 +1904,9 @@ impl Tracer {
         }
         let index = (bits & INDEX_MASK) as u32;
         let epoch = ((bits >> GEN_SHIFT) & GEN_MASK) as u32;
-        if let Some(entry) =
-            unsafe { mark_chunk_entry(self.arr_chunks_ptr, self.arr_chunks_len, index, epoch) }
-        {
+        if let Some(entry) = unsafe {
+            mark_chunk_entry(self.arr_chunks_ptr, self.arr_chunks_len, index, epoch, self.minor)
+        } {
             self.arrays.push(entry);
         }
     }
@@ -1678,9 +1921,9 @@ impl Tracer {
         }
         let index = (bits & INDEX_MASK) as u32;
         let epoch = ((bits >> GEN_SHIFT) & GEN_MASK) as u32;
-        if let Some(entry) =
-            unsafe { mark_chunk_entry(self.scope_chunks_ptr, self.scope_chunks_len, index, epoch) }
-        {
+        if let Some(entry) = unsafe {
+            mark_chunk_entry(self.scope_chunks_ptr, self.scope_chunks_len, index, epoch, self.minor)
+        } {
             self.scopes.push(entry);
         }
         self.last_marked_scope_raw = bits;
@@ -1721,7 +1964,7 @@ impl Tracer {
         if heap_id != self.heap_id {
             return true;
         }
-        unsafe { (*self.heap).objects.is_marked(index, epoch) }
+        unsafe { (*self.heap).objects.is_marked(index, epoch, self.minor) }
     }
 
     #[inline(always)]
@@ -2567,6 +2810,121 @@ impl Tracer {
     }
 }
 
+#[inline(always)]
+fn value_has_interior(value: &Value) -> bool {
+    !matches!(
+        value,
+        Value::Undefined
+            | Value::Null
+            | Value::Uninitialized
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::Object(_)
+            | Value::Array(_)
+            | Value::ArrayIter(_)
+            | Value::String(_)
+            | Value::Symbol(_)
+            | Value::BigInt(_)
+            | Value::Element(_)
+    )
+}
+
+#[inline(always)]
+fn slot_has_interior(slot: &Slot) -> bool {
+    match slot {
+        Slot::Data(value) => value_has_interior(value),
+        Slot::Accessor(accessors) => {
+            accessors.get.as_ref().is_some_and(value_has_interior)
+                || accessors.set.as_ref().is_some_and(value_has_interior)
+        }
+    }
+}
+
+fn class_has_interior(class: &ObjectClass) -> bool {
+    !matches!(
+        class,
+        ObjectClass::Ordinary
+            | ObjectClass::Arguments(None)
+            | ObjectClass::Arguments(Some(_))
+            | ObjectClass::RawJson
+            | ObjectClass::ModuleNamespace
+            | ObjectClass::DeferredModuleNamespace(_)
+            | ObjectClass::Locale(_)
+            | ObjectClass::DisplayNames(_)
+            | ObjectClass::DurationFormat(_)
+            | ObjectClass::UrlPattern(_)
+            | ObjectClass::Temporal(_)
+            | ObjectClass::Boolean(_)
+            | ObjectClass::Number(_)
+            | ObjectClass::String(_)
+            | ObjectClass::Symbol(_)
+            | ObjectClass::BigInt(_)
+            | ObjectClass::Error
+            | ObjectClass::RegExp(_)
+            | ObjectClass::Date(_)
+            | ObjectClass::SyncReader
+            | ObjectClass::Observer(_)
+            | ObjectClass::DataView(_)
+            | ObjectClass::TextDecoder(_)
+            | ObjectClass::Intl(_)
+            | ObjectClass::UrlSearchParams(_)
+            | ObjectClass::Promise
+            | ObjectClass::ImageData
+            | ObjectClass::Path(_)
+            | ObjectClass::Matrix(_)
+            | ObjectClass::Segmenter(_)
+            | ObjectClass::TypedArray(_)
+            | ObjectClass::ImageBitmap(_)
+            | ObjectClass::FileSystem(_)
+            | ObjectClass::EventTarget(_)
+            | ObjectClass::Caches(_)
+            | ObjectClass::Offscreen(_)
+            | ObjectClass::Navigation(_)
+            | ObjectClass::Bound(_)
+            | ObjectClass::StaticRange(_)
+            | ObjectClass::PerfEntries(_)
+            | ObjectClass::PerfEntry(_)
+            | ObjectClass::RuleList(_)
+            | ObjectClass::MediaList(_)
+            | ObjectClass::NamedNodeMap(_)
+            | ObjectClass::ArrayProto(_)
+            | ObjectClass::FontFace(_)
+            | ObjectClass::CryptoKey(_)
+            | ObjectClass::Gamepad(_)
+            | ObjectClass::Internals(_)
+            | ObjectClass::CustomStates(_)
+            | ObjectClass::WeakRef(_)
+    )
+}
+
+fn object_needs_old_interior(object: &JsObject) -> bool {
+    if (object.jit_flags & super::object::JIT_FLAG_ORDINARY) == 0
+        && class_has_interior(&object.class)
+    {
+        return true;
+    }
+    object.properties.len != 0
+        && object.properties.cap != super::object::SHARED_PRIMITIVE_CAP
+        && object.slots().iter().any(slot_has_interior)
+}
+
+fn array_needs_old_interior(array: &ArrayData) -> bool {
+    array.values.as_slice().iter().any(value_has_interior)
+        || array
+            .extra
+            .as_ref()
+            .is_some_and(|extra| {
+            extra
+                .properties
+                .iter()
+                .any(|(_, p)| slot_has_interior(&p.slot))
+        })
+}
+
+fn scope_needs_old_interior(scope: &Scope) -> bool {
+    scope.slots.iter().any(value_has_interior)
+}
+
 impl ScriptRuntime {
     pub(super) fn collect_if_due(&mut self) -> usize {
         if self.nested_runs > 1 || self.gc_inhibit != 0 || !gc_due(self.heap_id) {
@@ -2575,7 +2933,7 @@ impl ScriptRuntime {
         if self.holders != 0 || (self.nested_runs == 1 && !self.gc_safepoint_allowed) {
             return 0;
         }
-        self.collect_garbage()
+        self.collect_auto()
     }
 
     // for the vm loop only, where no native frame sits above the innermost run
@@ -2586,22 +2944,31 @@ impl ScriptRuntime {
         if self.holders == 0
             && (self.nested_runs == 0 || (self.nested_runs == 1 && self.gc_safepoint_allowed))
         {
-            return self.collect_garbage();
+            return self.collect_auto();
         }
         // native code under this run may hold anything made before it began, out of sight of
         // the tracer, so only what the run made itself may go
         match self.young_floors.get(self.nested_runs - 1) {
-            Some(&floor) => self.collect_from(Some(floor)),
+            Some(&floor) => self.collect_minor(Some(floor)),
             None => 0,
         }
     }
 
-    pub(crate) fn collect_garbage(&mut self) -> usize {
-        self.collect_from(None)
+    fn collect_auto(&mut self) -> usize {
+        let Some(heap_ptr) = heap_for(self.heap_id) else {
+            return 0;
+        };
+        let heap = unsafe { &*heap_ptr };
+        if heap.old_live.get() >= heap.old_threshold.get() || held_bytes() >= heap.held_ceiling.get()
+        {
+            self.collect_with(None, &mut None)
+        } else {
+            self.collect_minor(None)
+        }
     }
 
-    fn collect_from(&mut self, young_from: Option<[u64; 3]>) -> usize {
-        self.collect_with(young_from, &mut None)
+    pub(crate) fn collect_garbage(&mut self) -> usize {
+        self.collect_with(None, &mut None)
     }
 
     // a collection that holds these detached trees only as far as the page reaches them
@@ -2612,6 +2979,120 @@ impl ScriptRuntime {
         let mut detached = Some(detached);
         self.collect_with(None, &mut detached);
         detached.expect("the collection gives the trees back")
+    }
+
+    fn collect_minor(&mut self, young_from: Option<[u64; 3]>) -> usize {
+        let Some(heap_ptr) = heap_for(self.heap_id) else {
+            return 0;
+        };
+        let heap = unsafe { &*heap_ptr };
+        if heap.active_borrows() != 0 {
+            return 0;
+        }
+        let object_proto_raw = self.intrinsics.object_prototype.raw_bits();
+        let function_proto_raw = self.intrinsics.function_prototype.raw_bits();
+        let mut tracer =
+            Tracer::new(heap_ptr, self.heap_id, true, object_proto_raw, function_proto_raw);
+        tracer.host_objects = self.host_objects.take();
+        for id in self.signals.keys().chain(self.xhr.keys()) {
+            let target = events::ListenerTarget::Object(*id);
+            if let Some(listeners) = self.event_listeners.remove(&target) {
+                tracer.target_listeners.insert(*id, listeners);
+            }
+        }
+        if !self.xhr.is_empty() {
+            let own = |(target, _): &(events::ListenerTarget, String), _: &mut Value| matches!(target, events::ListenerTarget::Object(id) if self.xhr.contains_key(id));
+            for ((target, event), handler) in self.event_handlers.extract_if(own) {
+                if let events::ListenerTarget::Object(id) = target {
+                    let handlers = tracer.target_handlers.entry(id).or_default();
+                    handlers.push((event, handler));
+                }
+            }
+        }
+        heap.objects.push_dirty_and_interior(&mut tracer.objects);
+        heap.arrays.push_dirty_and_interior(&mut tracer.arrays);
+        heap.scopes.push_dirty_and_interior(&mut tracer.scopes);
+        if let Some([objects, arrays, scopes]) = young_from {
+            heap.objects
+                .push_young_born_before(objects, &mut tracer.objects);
+            heap.arrays
+                .push_young_born_before(arrays, &mut tracer.arrays);
+            heap.scopes
+                .push_young_born_before(scopes, &mut tracer.scopes);
+        }
+        self.trace_roots(&mut tracer);
+        {
+            let mut buffer_objects = self.intrinsics.buffer_objects.borrow_mut();
+            buffer_objects.retain(|_, (weak, object)| {
+                if weak.strong_count() > 0 {
+                    tracer.mark_object(object.clone());
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        {
+            let mut buffer_flags = self.intrinsics.buffer_flags.borrow_mut();
+            if !buffer_flags.is_empty() {
+                buffer_flags.retain(|_, (weak, _)| weak.strong_count() > 0);
+            }
+        }
+        tracer.mark_reachable();
+        let weak_maps = std::mem::take(&mut tracer.weak_maps);
+        for (id, listeners) in std::mem::take(&mut tracer.target_listeners) {
+            self.event_listeners
+                .insert(events::ListenerTarget::Object(id), listeners);
+        }
+        for (id, handlers) in std::mem::take(&mut tracer.target_handlers) {
+            let target = events::ListenerTarget::Object(id);
+            self.event_handlers.extend(
+                handlers
+                    .into_iter()
+                    .map(|(event, handler)| ((target, event), handler)),
+            );
+        }
+        let mut host_objects = std::mem::take(&mut tracer.host_objects);
+        host_objects.retain(|_, (_, object)| tracer.is_object_marked(object.downgrade()));
+        self.host_objects.replace(host_objects);
+        drop(tracer);
+
+        // invalidate JIT GetGlobal inline caches before sweeping any handles
+        self.global.bump_version();
+        let (obj_swept, obj_promoted) = heap
+            .objects
+            .sweep_young(object_needs_old_interior, |obj| obj.properties.recycle_into(heap));
+        let (arr_swept, arr_promoted) = heap
+            .arrays
+            .sweep_young(array_needs_old_interior, |array| array.values.recycle_into(heap));
+        let (scope_swept, scope_promoted) = heap.scopes.sweep_young(
+            scope_needs_old_interior,
+            |scope| heap.recycle_scope_slots(std::mem::take(&mut scope.slots)),
+        );
+        let cleared = obj_swept + arr_swept + scope_swept;
+        let promoted = obj_promoted + arr_promoted + scope_promoted;
+        let stacks = unsafe { &mut *heap.error_stacks.get() };
+        if !stacks.is_empty() {
+            stacks.retain(|&raw, _| {
+                let (_, epoch, index) = unpack_handle(raw);
+                heap.objects.entry_if_alive(index, epoch).is_some()
+            });
+        }
+        heap.old_live.set(heap.old_live.get().saturating_add(promoted));
+        heap.allocs_since_gc.set(0);
+        heap.swept.set(true);
+        let targets = &self.event_targets;
+        self.xhr.retain(|id, _| {
+            targets
+                .get(id)
+                .is_some_and(super::object::ObjectWeak::is_alive)
+        });
+        for collection in weak_maps {
+            if let Ok(mut collection) = collection.try_borrow_mut() {
+                collection.prune();
+            }
+        }
+        cleared
     }
 
     fn collect_with(
@@ -2628,7 +3109,8 @@ impl ScriptRuntime {
         }
         let object_proto_raw = self.intrinsics.object_prototype.raw_bits();
         let function_proto_raw = self.intrinsics.function_prototype.raw_bits();
-        let mut tracer = Tracer::new(heap_ptr, self.heap_id, object_proto_raw, function_proto_raw);
+        let mut tracer =
+            Tracer::new(heap_ptr, self.heap_id, false, object_proto_raw, function_proto_raw);
         tracer.host_objects = self.host_objects.take();
         tracer.detached = detached.take();
         for id in self.signals.keys().chain(self.xhr.keys()) {
@@ -2714,13 +3196,13 @@ impl ScriptRuntime {
         self.global.bump_version();
         let cleared = heap
             .objects
-            .sweep_with(|obj| obj.properties.recycle_into(heap))
+            .sweep_with(object_needs_old_interior, |obj| obj.properties.recycle_into(heap))
             + heap
                 .arrays
-                .sweep_with(|array| array.values.recycle_into(heap))
-            + heap
-                .scopes
-                .sweep_with(|scope| heap.recycle_scope_slots(std::mem::take(&mut scope.slots)));
+                .sweep_with(array_needs_old_interior, |array| array.values.recycle_into(heap))
+            + heap.scopes.sweep_with(scope_needs_old_interior, |scope| {
+                heap.recycle_scope_slots(std::mem::take(&mut scope.slots))
+            });
         let stacks = unsafe { &mut *heap.error_stacks.get() };
         if !stacks.is_empty() {
             stacks.retain(|&raw, _| {
@@ -2729,11 +3211,13 @@ impl ScriptRuntime {
             });
         }
         let survivors = heap.live_count();
+        heap.old_live.set(survivors);
         heap.allocs_since_gc.set(0);
         heap.swept.set(true);
         // nested runs cannot collect pre-floor garbage, so do not ratchet the threshold on it
         if young_from.is_none() {
-            heap.gc_threshold
+            heap.gc_threshold.set(NURSERY_THRESHOLD);
+            heap.old_threshold
                 .set(survivors.saturating_mul(2).max(MINIMUM_THRESHOLD));
         }
         // a request nothing reaches gives up its response now, so it is not counted as held
@@ -3204,5 +3688,63 @@ mod tests {
         assert_eq!(page.xhr.len(), 1);
         page.execute("idle.dispatchEvent(new Event('error')); if (!idle.onload || seen.at(-1) !== 'error') throw new Error('lost');")
             .expect("a request the page still holds keeps its listeners");
+    }
+
+    #[test]
+    fn minor_gc_preserves_old_to_young_edges_and_collects_young_garbage() {
+        let document = crate::dom::Document::parse("<p></p>").expect("document should parse");
+        let mut page = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        page.execute(
+            r#"
+            globalThis.oldObj = { slot: null, count: 0 };
+            globalThis.oldArr = [null, 1, 2];
+            globalThis.setProp = function (o, v) { o.slot = v; };
+            globalThis.setElem = function (a, i, v) { a[i] = v; };
+            globalThis.makeScope = function (initial) {
+                let held = initial;
+                return {
+                    set(v) { held = v; },
+                    get() { return held; },
+                };
+            };
+            globalThis.oldScope = makeScope("start");
+            for (let i = 0; i < 64; i++) {
+                setProp(oldObj, { n: i });
+                setElem(oldArr, 0, { k: i });
+                oldScope.set({ s: i });
+            }
+            "#,
+        )
+        .expect("setup should run");
+        // promote objects, array, and cached closure scope into old generation
+        page.collect_garbage();
+        page.execute(
+            r#"
+            for (let i = 0; i < 5000; i++) {
+                const trash = { i, arr: [i, i + 1] };
+                if (i === 4999) {
+                    setProp(oldObj, { tag: "obj-young", v: trash.i });
+                    setElem(oldArr, 0, { tag: "arr-young", v: trash.arr[1] });
+                    oldScope.set({ tag: "scope-young", v: 77 });
+                }
+            }
+            "#,
+        )
+        .expect("mutations should run");
+        let before = live_count(page.heap_id);
+        let cleared = page.collect_minor(None);
+        assert!(cleared >= 4000, "minor gc should sweep dead young objects, cleared={cleared}, before={before}");
+        page.execute(
+            r#"
+            if (oldObj.slot.tag !== "obj-young" || oldObj.slot.v !== 4999) throw new Error("oldObj lost");
+            if (oldArr[0].tag !== "arr-young" || oldArr[0].v !== 5000) throw new Error("oldArr lost");
+            if (oldScope.get().tag !== "scope-young" || oldScope.get().v !== 77) throw new Error("oldScope lost");
+            "#,
+        )
+        .expect("promoted edges should survive minor gc");
+        // minor gc leaves overwritten old objects for the next full gc
+        let full_cleared = page.collect_garbage();
+        assert!(full_cleared <= 4, "unexpected survivors left after minor gc: {full_cleared}");
+        assert_eq!(page.collect_garbage(), 0);
     }
 }

@@ -2720,7 +2720,7 @@ struct CascadeStyleKey {
     cascade: *const Cascade,
     // the parent's style, when a declaration takes a value from it with `inherit`
     inherited: *const Style,
-    custom_properties: *const BTreeMap<String, String>,
+    custom_properties: *const CustomProps,
     default_display: Display,
     default_tag: u8,
     // the ratio of an outer svg's viewBox, by its bits
@@ -12448,7 +12448,6 @@ impl Stylesheet {
         let pseudo_quotes = values
             .get("quotes")
             .and_then(|(_, _, qv)| Quotes::parse(qv));
-        let empty = BTreeMap::new();
         let inherited_map = inherited_custom_map(context.state, context.document, context.node);
         let inherited = inherited_map.map(|map| &**map);
         // a pseudo-element's own custom properties matter only to a content that reads one
@@ -12461,7 +12460,9 @@ impl Stylesheet {
                 )
             })
             .flatten();
-        let custom_properties = own.as_deref().or(inherited).unwrap_or(&empty);
+        let custom_properties = CustomPropsRef::Props(
+            own.as_deref().or(inherited).unwrap_or(&EMPTY_PROPS),
+        );
         let Some(resolved) = resolve_custom_value(raw, custom_properties) else {
             return ContentResult::Normal;
         };
@@ -12563,7 +12564,7 @@ impl Stylesheet {
         &self,
         style: &mut Style,
         name: &str,
-        custom_properties: Option<&BTreeMap<String, String>>,
+        custom_properties: Option<&CustomProps>,
     ) -> bool {
         let Some(rule) = self
             .position_tries
@@ -12573,8 +12574,7 @@ impl Stylesheet {
         else {
             return false;
         };
-        let empty = BTreeMap::new();
-        let props = custom_properties.unwrap_or(&empty);
+        let props = CustomPropsRef::Props(custom_properties.unwrap_or(&EMPTY_PROPS));
         let rtl = style.rtl;
         for declaration in &rule.declarations {
             let Some(resolved) = resolve_custom_value(&declaration.value, props) else {
@@ -13086,7 +13086,8 @@ impl Stylesheet {
             while let Some(id) = current {
                 if let Some(map) = properties.get(&id) {
                     let raw = map.get(name)?;
-                    return resolve_custom_value(raw, map).map(std::borrow::Cow::into_owned);
+                    return resolve_custom_value(raw, CustomPropsRef::Props(map))
+                        .map(std::borrow::Cow::into_owned);
                 }
                 current = document.parent(id);
             }
@@ -13099,7 +13100,8 @@ impl Stylesheet {
             self.populate_custom_properties(document, &mut probe_state);
             let map = inherited_custom_properties(&probe_state, document, node)?;
             let raw = map.get(name)?;
-            return resolve_custom_value(raw, map).map(std::borrow::Cow::into_owned);
+            return resolve_custom_value(raw, CustomPropsRef::Props(map))
+                .map(std::borrow::Cow::into_owned);
         }
         let mut chain = std::iter::once(node)
             .chain(document.ancestors(node))
@@ -13142,7 +13144,7 @@ impl Stylesheet {
         }
         let map = collected?;
         let raw = map.get(name)?;
-        resolve_custom_value(raw, &map).map(std::borrow::Cow::into_owned)
+        resolve_custom_value(raw, CustomPropsRef::Map(&map)).map(std::borrow::Cow::into_owned)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -13156,8 +13158,8 @@ impl Stylesheet {
             return None;
         }
         let mut out: Option<BTreeMap<String, String>> = None;
-        let empty = BTreeMap::new();
-        let custom_props = inherited_custom_properties(state, document, node).unwrap_or(&empty);
+        let custom_props =
+            inherited_custom_properties(state, document, node).unwrap_or(&EMPTY_PROPS);
         if !state.transitions.is_empty() && has_node_transition(state, node) {
             let range =
                 (node, AnimatableProperty::CUSTOM_FIRST)..=(node, AnimatableProperty::CUSTOM_LAST);
@@ -13199,12 +13201,12 @@ impl Stylesheet {
         let script = state.script_animations.get(&node);
         for effect in effects.iter().chain(script.into_iter().flatten()) {
             let underlying = Underlying {
-                value: &|name| custom_props.get(name).cloned(),
+                value: &|name| custom_props.get(name).map(str::to_string),
                 syntax: &|name| {
                     self.registered_property(document, name)
                         .map(|registered| &registered.syntax)
                 },
-                substitute: &|value| substituted(value, custom_props),
+                substitute: &|value| substituted(value, CustomPropsRef::Props(custom_props)),
             };
             for (name, value) in effect.values(state.clock, true, &underlying) {
                 out.get_or_insert_with(BTreeMap::new)
@@ -13334,7 +13336,7 @@ impl Stylesheet {
     fn reads_motion(
         &self,
         cascaded: &Cascade,
-        custom_properties: &BTreeMap<String, String>,
+        custom_properties: &CustomProps,
         motion: &MovingProperties,
         passing: bool,
     ) -> bool {
@@ -13360,7 +13362,6 @@ impl Stylesheet {
         else {
             return false;
         };
-        let empty = BTreeMap::new();
         let own = context.pseudo.and_then(|_| {
             with_own_custom_properties(
                 cascaded,
@@ -13371,7 +13372,7 @@ impl Stylesheet {
         let custom_properties = own
             .as_ref()
             .or(custom_properties)
-            .map_or(&empty, |map| &**map);
+            .map_or(&*EMPTY_PROPS, |map| &**map);
         self.reads_motion(cascaded, custom_properties, &motion, own.is_some())
     }
 
@@ -13381,7 +13382,7 @@ impl Stylesheet {
         &self,
         style: &mut Style,
         cascaded: &Cascade,
-        properties: &BTreeMap<String, String>,
+        properties: CustomPropsRef<'_>,
         scheme_scope: &mut ColorSchemeScope,
         host_scheme: ColorScheme,
         element: Option<&Element>,
@@ -13450,9 +13451,11 @@ impl Stylesheet {
         let Some(map) = inherited_custom_properties(state, document, node) else {
             return BTreeMap::new();
         };
-        map.iter()
+        let props = CustomPropsRef::Props(map);
+        map.to_btree_map()
+            .into_iter()
             .filter_map(|(name, raw)| {
-                Some((name.clone(), resolve_custom_value(raw, map)?.into_owned()))
+                Some((name, resolve_custom_value(&raw, props)?.into_owned()))
             })
             .collect()
     }
@@ -13616,7 +13619,7 @@ impl Stylesheet {
             let (own, _) = kept_custom_map(inherited, &declared_custom, is_top, None, make);
             let font_size = custom_font_size(
                 font_size_raw,
-                own.as_deref().unwrap_or(inherited),
+                CustomPropsRef::Props(own.as_deref().unwrap_or(inherited)),
                 parent_font_size,
             );
             (own, font_size)
@@ -13890,7 +13893,8 @@ impl Stylesheet {
         self.may_replace_content(document, node)
             && replacing_image(
                 &self.cascaded_values(document, node, None, state),
-                inherited_custom_map(state, document, node).map(|map| &**map),
+                inherited_custom_map(state, document, node)
+                    .map(|map| CustomPropsRef::Props(&**map)),
             )
             .is_some()
     }
@@ -14329,7 +14333,7 @@ impl Stylesheet {
         context: &StyleContext<'_>,
         base: &Style,
         values: &[(u8, Specificity, usize, &str, &str)],
-        custom_properties: &BTreeMap<String, String>,
+        custom_properties: CustomPropsRef<'_>,
         shareable: &mut bool,
     ) -> f32 {
         let parent_font_size = context.parent_font_size;
@@ -14373,7 +14377,7 @@ impl Stylesheet {
         name: &str,
         hidden: bool,
         cascaded: &Cascade,
-        custom_properties: Option<&BTreeMap<String, String>>,
+        custom_properties: Option<&CustomProps>,
         shareable: &mut bool,
     ) -> Style {
         let _profile = crate::profile::scope("style: compute");
@@ -14419,8 +14423,8 @@ impl Stylesheet {
         }
         let mut scheme_scope =
             ColorSchemeScope::enter(style.color_scheme.resolve(state.color_scheme), state);
-        let empty_properties = BTreeMap::new();
-        let custom_properties = custom_properties.unwrap_or(&empty_properties);
+        let custom_properties = custom_properties.unwrap_or(&EMPTY_PROPS);
+        let custom_props_ref = CustomPropsRef::Props(custom_properties);
         // motion state belongs to the element itself, not to its generated boxes
         let own = pseudo.is_none().then_some(node);
         let element = own.and_then(|id| document.element(id));
@@ -14508,7 +14512,7 @@ impl Stylesheet {
                 .iter()
                 .any(|&(_, _, _, prop, _)| prop == "font" || prop == "font-size")
             {
-                self.resolve_attr_font_size(context, &style, &values, custom_properties, shareable)
+                self.resolve_attr_font_size(context, &style, &values, custom_props_ref, shareable)
             } else {
                 style
                     .font_size
@@ -14557,13 +14561,13 @@ impl Stylesheet {
                         context,
                         &style,
                         &values,
-                        custom_properties,
+                        custom_props_ref,
                         shareable,
                     )
                 })
             });
         for (_, rank, _, property, declared) in values {
-            let Some(mut value) = resolve_custom_value(declared, custom_properties) else {
+            let Some(mut value) = resolve_custom_value(declared, custom_props_ref) else {
                 continue;
             };
             if may_have_attr {
@@ -14702,9 +14706,9 @@ impl Stylesheet {
         };
         for effect in &effects {
             let underlying = Underlying {
-                value: &|property| custom_properties.get(property).cloned(),
+                value: &|property| custom_properties.get(property).map(str::to_string),
                 syntax: &syntax,
-                substitute: &|value| substituted(value, custom_properties),
+                substitute: &|value| substituted(value, custom_props_ref),
             };
             for (property, value) in effect.values(state.clock, true, &underlying) {
                 custom_overrides
@@ -14721,28 +14725,42 @@ impl Stylesheet {
                     || !effects.is_empty()
                     || self.reads_motion(cascaded, custom_properties, motion, pseudo.is_some())
             });
-        let mut moving_properties = None;
+        let mut moving_over: Vec<(&str, Option<&str>)> = Vec::new();
         if custom_overrides.is_some() || inherited_motion.is_some() {
             *shareable = false;
             report_moment();
-            let mut properties = custom_properties.clone();
             if let Some(motion) = &inherited_motion {
-                let inherited = motion.values.iter();
-                properties.extend(inherited.map(|(name, value)| (name.clone(), value.clone())));
+                for (name, value) in &motion.values {
+                    moving_over.push((name.as_str(), Some(value.as_str())));
+                }
             }
-            properties.extend(custom_overrides.into_iter().flatten());
+            if let Some(overrides) = &custom_overrides {
+                for (name, value) in overrides {
+                    moving_over.push((name.as_str(), Some(value.as_str())));
+                }
+            }
+            let moving_props = CustomPropsRef::Overlay {
+                base: custom_properties,
+                over: &moving_over,
+            };
             self.reapply_var_declarations(
                 &mut style,
                 cascaded,
-                &properties,
+                moving_props,
                 &mut scheme_scope,
                 state.color_scheme,
                 element,
                 parent_font_size,
             );
-            moving_properties = Some(properties);
         }
-        let custom_properties = moving_properties.as_ref().unwrap_or(custom_properties);
+        let custom_properties = if moving_over.is_empty() {
+            custom_props_ref
+        } else {
+            CustomPropsRef::Overlay {
+                base: custom_properties,
+                over: &moving_over,
+            }
+        };
         let color = style.color;
         for effect in effects {
             let underlying = Underlying {
@@ -15351,13 +15369,11 @@ impl Stylesheet {
             }
             let props = inherited_custom_properties(state, document, node);
             let resolve_val = |raw: &str| -> Option<String> {
-                match props {
-                    Some(map) => resolve_custom_value(raw, map).map(Cow::into_owned),
-                    None => {
-                        let empty = BTreeMap::new();
-                        resolve_custom_value(raw, &empty).map(Cow::into_owned)
-                    }
-                }
+                resolve_custom_value(
+                    raw,
+                    CustomPropsRef::Props(props.unwrap_or(&EMPTY_PROPS)),
+                )
+                .map(Cow::into_owned)
             };
             if let Some(raw) = wm_raw
                 && let Some(val) = resolve_val(raw)
@@ -15535,13 +15551,13 @@ impl Stylesheet {
             context.pseudo,
             context.state,
         );
-        let empty = BTreeMap::new();
         let inherited_map = inherited_custom_map(context.state, context.document, context.node);
         let inherited = inherited_map.map(|map| &**map);
         let own = context.pseudo.and_then(|_| {
             with_own_custom_properties(&values, inherited_map, context.state.custom_properties.id())
         });
-        let custom_properties = own.as_deref().or(inherited).unwrap_or(&empty);
+        let custom_properties =
+            CustomPropsRef::Props(own.as_deref().or(inherited).unwrap_or(&EMPTY_PROPS));
         let mut declared: BTreeMap<String, String> = values
             .iter()
             .filter_map(|(property, (_, _, raw))| {
@@ -17734,8 +17750,8 @@ impl Stylesheet {
         STYLE_QUERY_DEPTH.with(|d| d.set(depth + 1));
         let cascaded = self.cascaded_values(document, node, None, state);
         STYLE_QUERY_DEPTH.with(|d| d.set(depth));
-        let empty = BTreeMap::new();
-        let props = inherited_custom_properties(state, document, node).unwrap_or(&empty);
+        let props =
+            CustomPropsRef::Props(inherited_custom_properties(state, document, node).unwrap_or(&EMPTY_PROPS));
         let name_decl = cascaded.get("container-name");
         let short_decl = cascaded.get("container");
         let winning = match (name_decl, short_decl) {
@@ -18148,14 +18164,15 @@ impl Stylesheet {
         })
     }
 
-    fn collect_slotted_declarations(
+    fn collect_slotted_declarations<'a>(
         &self,
         document: &Document,
         nodes: (NodeId, NodeId),
         pseudo: Option<PseudoElement>,
         state: &StyleState,
         depth: u32,
-        out: &mut HashMap<String, (u32, Specificity, usize, String)>,
+        values: &mut BorrowedCascade<'a>,
+        depths: &mut HashMap<Cow<'a, str>, u32>,
     ) {
         let (slotted, slot) = nodes;
         for &(rule_idx, sel_idx) in &self.slotted_selectors {
@@ -18186,19 +18203,20 @@ impl Stylesheet {
             let specificity = selector.specificity();
             for (position, declaration) in rule.declarations.iter().enumerate() {
                 insert_shadow_declaration(
-                    out,
-                    &declaration.property,
+                    values,
+                    depths,
+                    Cow::Owned(declaration.property.clone()),
                     depth,
                     specificity.ranked(declaration.important, rule.layer),
                     proximity | (rule.order << 16) | position,
-                    &declaration.value,
+                    Cow::Owned(declaration.value.clone()),
                 );
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_part_declarations(
+    fn collect_part_declarations<'a>(
         &self,
         document: &Document,
         part_node: NodeId,
@@ -18207,7 +18225,8 @@ impl Stylesheet {
         pseudo: Option<PseudoElement>,
         state: &StyleState,
         depth: u32,
-        out: &mut HashMap<String, (u32, Specificity, usize, String)>,
+        values: &mut BorrowedCascade<'a>,
+        depths: &mut HashMap<Cow<'a, str>, u32>,
     ) {
         for &(rule_idx, sel_idx) in &self.part_selectors {
             let Some(rule) = self.rules.get(rule_idx as usize) else {
@@ -18253,12 +18272,13 @@ impl Stylesheet {
             let specificity = selector.specificity();
             for (position, declaration) in rule.declarations.iter().enumerate() {
                 insert_shadow_declaration(
-                    out,
-                    &declaration.property,
+                    values,
+                    depths,
+                    Cow::Owned(declaration.property.clone()),
                     depth,
                     specificity.ranked(declaration.important, rule.layer),
                     proximity | (rule.order << 16) | position,
-                    &declaration.value,
+                    Cow::Owned(declaration.value.clone()),
                 );
             }
         }
@@ -18275,12 +18295,13 @@ impl Stylesheet {
         state: &StyleState,
         values: &mut BorrowedCascade<'a>,
     ) {
-        let mut scoped: HashMap<String, (u32, Specificity, usize, String)> = HashMap::default();
+        debug_assert!(values.is_empty());
+        let mut depths: HashMap<Cow<'a, str>, u32> = HashMap::default();
         // user agent rules sit below every author declaration regardless of shadow depth
         for (property, (spec, order, value)) in
             ua.borrowed_declarations(element, document, node, pseudo, state, false)
         {
-            insert_shadow_declaration(&mut scoped, &property, 0, spec, order, &value);
+            insert_shadow_declaration(values, &mut depths, property, 0, spec, order, value);
         }
         let root = document.tree_root(node);
         let node_depth = document.shadow_depth(node);
@@ -18291,12 +18312,13 @@ impl Stylesheet {
                     sheet.matched_declarations(element, document, node, pseudo, state, false)
                 {
                     insert_shadow_declaration(
-                        &mut scoped,
-                        &property,
+                        values,
+                        &mut depths,
+                        Cow::Owned(property),
                         node_depth,
                         spec,
                         order,
-                        &value,
+                        Cow::Owned(value),
                     );
                 }
             }
@@ -18304,7 +18326,7 @@ impl Stylesheet {
             for (property, (spec, order, value)) in
                 self.borrowed_declarations(element, document, node, pseudo, state, false)
             {
-                insert_shadow_declaration(&mut scoped, &property, 0, spec, order, &value);
+                insert_shadow_declaration(values, &mut depths, property, 0, spec, order, value);
             }
         }
         // :host rules inside a host's shadow root belong to the inner shadow context
@@ -18315,12 +18337,13 @@ impl Stylesheet {
                 sheet.matched_declarations(element, document, node, pseudo, state, true)
             {
                 insert_shadow_declaration(
-                    &mut scoped,
-                    &property,
+                    values,
+                    &mut depths,
+                    Cow::Owned(property),
                     node_depth + 1,
                     spec,
                     order,
-                    &value,
+                    Cow::Owned(value),
                 );
             }
         }
@@ -18339,7 +18362,8 @@ impl Stylesheet {
                     pseudo,
                     state,
                     slot_depth,
-                    &mut scoped,
+                    values,
+                    &mut depths,
                 );
             }
             assigned = document.assigned_slot(slot);
@@ -18367,7 +18391,8 @@ impl Stylesheet {
                             pseudo,
                             state,
                             host_depth,
-                            &mut scoped,
+                            values,
+                            &mut depths,
                         );
                     }
                 } else if !self.part_selectors.is_empty() {
@@ -18379,7 +18404,8 @@ impl Stylesheet {
                         pseudo,
                         state,
                         host_depth,
-                        &mut scoped,
+                        values,
+                        &mut depths,
                     );
                 }
                 let Some(host_el) = document.element(host) else {
@@ -18403,14 +18429,15 @@ impl Stylesheet {
         if pseudo.is_none() {
             let author = Specificity(1 << LAYER_SHIFT, 0, 0);
             for (property, value) in attribute_hints(document, node, element) {
-                if scoped
+                if values
                     .get(property)
-                    .is_none_or(|current| current.1 < author)
+                    .is_none_or(|current| current.0 < author)
                 {
-                    scoped.insert(
-                        property.to_string(),
-                        (node_depth, PRESENTATION_HINT, 0, value.into_owned()),
+                    values.insert(
+                        Cow::Borrowed(property),
+                        (PRESENTATION_HINT, 0, Cow::Owned(value.into_owned())),
                     );
+                    depths.remove(property);
                 }
             }
         }
@@ -18428,17 +18455,15 @@ impl Stylesheet {
                     Specificity::INLINE
                 };
                 insert_shadow_declaration(
-                    &mut scoped,
-                    &declaration.property,
+                    values,
+                    &mut depths,
+                    Cow::Owned(declaration.property),
                     node_depth,
                     specificity,
                     INLINE_ORDER + position,
-                    &declaration.value,
+                    Cow::Owned(declaration.value),
                 );
             }
-        }
-        for (property, (_, spec, order, value)) in scoped {
-            values.insert(Cow::Owned(property), (spec, order, Cow::Owned(value)));
         }
     }
 
@@ -18601,24 +18626,32 @@ fn shadow_declaration_wins(
     (c_spec, c_order) >= (e_spec, e_order)
 }
 
-fn insert_shadow_declaration(
-    scoped: &mut HashMap<String, (u32, Specificity, usize, String)>,
-    property: &str,
+fn insert_shadow_declaration<'a>(
+    values: &mut BorrowedCascade<'a>,
+    depths: &mut HashMap<Cow<'a, str>, u32>,
+    property: Cow<'a, str>,
     depth: u32,
     spec: Specificity,
     order: usize,
-    value: &str,
+    value: Cow<'a, str>,
 ) {
-    let wins = scoped
-        .get(property)
-        .is_none_or(|&(e_depth, e_spec, e_order, _)| {
-            shadow_declaration_wins((depth, spec, order), (e_depth, e_spec, e_order))
-        });
-    if wins {
-        scoped.insert(
-            property.to_string(),
-            (depth, spec, order, value.to_string()),
-        );
+    let is_ua = (spec.0 & IMPORTANT) == 0 && spec.0 < (1 << LAYER_SHIFT);
+    if let Some(entry) = values.get_mut(&*property) {
+        let e_depth = depths.get(&*property).copied().unwrap_or(0);
+        if !shadow_declaration_wins((depth, spec, order), (e_depth, entry.0, entry.1)) {
+            return;
+        }
+        *entry = (spec, order, value);
+        if !is_ua && depth != 0 {
+            depths.insert(property, depth);
+        } else {
+            depths.remove(&*property);
+        }
+    } else {
+        if !is_ua && depth != 0 {
+            depths.insert(property.clone(), depth);
+        }
+        values.insert(property, (spec, order, value));
     }
 }
 
@@ -23719,7 +23752,7 @@ fn initial_style(zoom: f32) -> Style {
 fn effective_zoom(
     context: &StyleContext<'_>,
     cascaded: &Cascade,
-    custom_properties: Option<&BTreeMap<String, String>>,
+    custom_properties: Option<&CustomProps>,
     shareable: &mut bool,
 ) -> f32 {
     if let Some(zoom) = layout_environment().zoom {
@@ -23750,8 +23783,10 @@ fn effective_zoom(
                 .is_none_or(|(all_rank, all_order, _)| (rank, order) > (all_rank, all_order))
         })
         .and_then(|(_, _, value)| {
-            let empty = BTreeMap::new();
-            let value = resolve_custom_value(value, custom_properties.unwrap_or(&empty))?;
+            let value = resolve_custom_value(
+                value,
+                CustomPropsRef::Props(custom_properties.unwrap_or(&EMPTY_PROPS)),
+            )?;
             crate::zoom::parse_factor(&value)
         });
     inherited * own.unwrap_or(1.0)
@@ -23839,11 +23874,13 @@ fn may_be_image(value: &str) -> bool {
 // the one picture an element's content names, which more than one or any text leaves alone
 fn replacing_image(
     values: &Cascade,
-    custom_properties: Option<&BTreeMap<String, String>>,
+    custom_properties: Option<CustomPropsRef<'_>>,
 ) -> Option<(LayerList, crate::image::ImageSource, f32)> {
     let (_, _, raw) = values.get("content")?;
-    let empty = BTreeMap::new();
-    let resolved = resolve_custom_value(raw, custom_properties.unwrap_or(&empty))?;
+    let resolved = resolve_custom_value(
+        raw,
+        custom_properties.unwrap_or(CustomPropsRef::Props(&EMPTY_PROPS)),
+    )?;
     let image = whole_image("content", strip_content_alt_text(resolved.trim()))??;
     let layer = image.layers().into_iter().next()?;
     match layer.image {
@@ -24448,19 +24485,19 @@ fn container_custom_props_for(
     document: &Document,
     container: NodeId,
     state: &StyleState,
-) -> Option<BTreeMap<String, String>> {
+) -> Option<CustomMap> {
     let from_populating = POPULATING_ANCESTORS.with(|stack| {
         let stack = stack.borrow();
         stack
             .iter()
             .rev()
             .find(|(id, _)| *id == container)
-            .map(|(_, map)| (**map).clone())
+            .map(|(_, map)| map.clone())
     });
     if from_populating.is_some() {
         return from_populating;
     }
-    if let Some(map) = inherited_custom_properties(state, document, container) {
+    if let Some(map) = inherited_custom_map(state, document, container) {
         return Some(map.clone());
     }
     let depth = STYLE_QUERY_DEPTH.with(|d| d.get());
@@ -24472,7 +24509,7 @@ fn container_custom_props_for(
     let mut probe = state.clone();
     sheet.populate_custom_properties(document, &mut probe);
     STYLE_QUERY_DEPTH.with(|d| d.set(depth));
-    inherited_custom_properties(&probe, document, container).cloned()
+    inherited_custom_map(&probe, document, container).cloned()
 }
 
 fn eval_style_query_expr(
@@ -24494,17 +24531,17 @@ fn eval_style_query_expr(
             .iter()
             .any(|item| eval_style_query_expr(item, sheet, document, container, state)),
         StyleQueryExpr::CustomProp { name, value } => {
-            let empty = BTreeMap::new();
-            let props =
-                container_custom_props_for(sheet, document, container, state).unwrap_or(empty);
+            let props = container_custom_props_for(sheet, document, container, state);
+            let props_ref =
+                CustomPropsRef::Props(props.as_deref().unwrap_or(&EMPTY_PROPS));
             let reg = sheet.registered_property(document, name);
             let reg_initial = reg.and_then(|r| r.initial_value.as_deref());
             let actual = sheet
                 .animated_custom_property_value(document, container, name, state)
                 .or_else(|| {
-                    props
+                    props_ref
                         .get(name)
-                        .and_then(|raw| resolve_custom_value(raw, &props).map(Cow::into_owned))
+                        .and_then(|raw| resolve_custom_value(raw, props_ref).map(Cow::into_owned))
                 })
                 .or_else(|| reg_initial.map(str::to_string));
             match value {
@@ -24529,7 +24566,8 @@ fn eval_style_query_expr(
                     let Some(actual_val) = actual else {
                         return false;
                     };
-                    let Some(expected_resolved) = resolve_custom_value(expected_raw, &props) else {
+                    let Some(expected_resolved) = resolve_custom_value(expected_raw, props_ref)
+                    else {
                         return false;
                     };
                     let expected_final = if let Some(r) = reg {
@@ -35176,21 +35214,23 @@ impl CascadeIdentity {
         &'a self,
         property: &str,
         cutoff: Option<(Specificity, usize)>,
-        custom_properties: Option<&'a BTreeMap<String, String>>,
+        custom_properties: Option<&'a CustomProps>,
     ) -> Option<(Specificity, usize, Cow<'a, str>)> {
-        static EMPTY: BTreeMap<String, String> = BTreeMap::new();
         let (rank, order, raw) = self.0.get(property)?;
         if cutoff.is_some_and(|cut| (*rank, *order) <= cut) {
             return None;
         }
-        let resolved = resolve_custom_value(raw, custom_properties.unwrap_or(&EMPTY))?;
+        let resolved = resolve_custom_value(
+            raw,
+            CustomPropsRef::Props(custom_properties.unwrap_or(&EMPTY_PROPS)),
+        )?;
         Some((*rank, *order, resolved))
     }
 
     pub(crate) fn value<'a>(
         &'a self,
         property: &str,
-        custom_properties: Option<&'a BTreeMap<String, String>>,
+        custom_properties: Option<&'a CustomProps>,
     ) -> Option<Cow<'a, str>> {
         let cutoff = self.all_cutoff();
         let mut best: Option<(&str, Specificity, usize, Cow<'a, str>)> = self
@@ -35198,8 +35238,9 @@ impl CascadeIdentity {
             .map(|(rank, order, value)| (property, rank, order, value));
         if property.starts_with("--") {
             return best.map(|(_, _, _, value)| value).or_else(|| {
-                let raw = custom_properties?.get(property)?;
-                resolve_custom_value(raw, custom_properties?)
+                let props = custom_properties?;
+                let raw = props.get(property)?;
+                resolve_custom_value(raw, CustomPropsRef::Props(props))
             });
         }
         for &shorthand in covering_shorthands(property) {
@@ -35267,7 +35308,7 @@ impl CascadeIdentity {
 
     pub(crate) fn transitions(
         &self,
-        custom_properties: Option<&BTreeMap<String, String>>,
+        custom_properties: Option<&CustomProps>,
     ) -> [Option<Transition>; MAX_TRANSITIONS] {
         let cutoff = self.all_cutoff();
         let shorthand = self.raw_entry("transition", cutoff, custom_properties);
@@ -35381,7 +35422,7 @@ impl CascadeIdentity {
 
     pub(crate) fn animations(
         &self,
-        custom_properties: Option<&BTreeMap<String, String>>,
+        custom_properties: Option<&CustomProps>,
     ) -> Vec<Animation> {
         if !self.0.contains_key("animation") && !self.0.contains_key("animation-name") {
             return Vec::new();
@@ -35416,7 +35457,7 @@ impl CascadeIdentity {
     // what drives each of the animations; the shorthand resets it to the clock
     fn animation_timelines(
         &self,
-        custom_properties: Option<&BTreeMap<String, String>>,
+        custom_properties: Option<&CustomProps>,
     ) -> Vec<AnimationTimeline> {
         let cutoff = self.all_cutoff();
         let entry = |property| self.raw_entry(property, cutoff, custom_properties);
@@ -35583,42 +35624,48 @@ struct InheritedCustomCache {
 // against. With no registered property declared the map follows from the inherited map, the
 // registrations and the declarations alone, so elements that agree on those share one
 fn registered_custom_map(
-    inherited: &BTreeMap<String, String>,
+    inherited: &CustomMap,
     regs: &BTreeMap<&str, &PropertyRegistration>,
     parent_font_size: f32,
     is_top: bool,
     font_size_raw: Option<&str>,
     declared_custom: &[(&str, &str)],
-) -> (Option<BTreeMap<String, String>>, f32) {
-    let mut own: Option<BTreeMap<String, String>> = None;
+) -> (Option<CustomMap>, f32) {
+    let mut resets: Vec<(&str, Option<&str>)> = Vec::new();
     // reset non-inherited registered properties to their initial value unless parent already matches
     for (&name, &reg) in regs {
         if reg.inherits {
             continue;
         }
-        let parent_val = inherited.get(name).map(String::as_str);
+        let parent_val = inherited.get(name);
         let init_val = reg.initial_value.as_deref();
         if parent_val != init_val {
-            let properties = own.get_or_insert_with(|| inherited.clone());
-            match init_val {
-                Some(v) => {
-                    properties.insert(name.to_string(), v.to_string());
-                }
-                None => {
-                    properties.remove(name);
-                }
-            }
+            resets.push((name, init_val));
         }
     }
-    if is_top && !inherited.is_empty() && own.is_none() {
-        own = Some(inherited.clone());
-    }
     if declared_custom.is_empty() {
-        let font_size = custom_font_size(
-            font_size_raw,
-            own.as_ref().unwrap_or(inherited),
-            parent_font_size,
-        );
+        let props = if resets.is_empty() {
+            CustomPropsRef::Props(inherited)
+        } else {
+            CustomPropsRef::Overlay {
+                base: inherited,
+                over: &resets,
+            }
+        };
+        let font_size = custom_font_size(font_size_raw, props, parent_font_size);
+        let own = if !resets.is_empty() {
+            CustomProps::layer(
+                inherited,
+                resets
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.map(str::to_string))),
+            )
+            .map(Rc::new)
+        } else if is_top && !inherited.is_empty() {
+            Some(inherited.clone())
+        } else {
+            None
+        };
         return (own, font_size);
     }
     let fallback_for = |prop: &str| -> Option<String> {
@@ -35626,18 +35673,18 @@ fn registered_custom_map(
             if reg.inherits {
                 inherited
                     .get(prop)
-                    .cloned()
+                    .map(str::to_string)
                     .or_else(|| reg.initial_value.clone())
             } else {
                 reg.initial_value.clone()
             }
         } else {
-            inherited.get(prop).cloned()
+            inherited.get(prop).map(str::to_string)
         }
     };
     // what a declaration leaves a property at before a registered one is checked
     fn declared_value_ref<'a>(
-        inherited: &'a BTreeMap<String, String>,
+        inherited: &'a CustomProps,
         regs: &'a BTreeMap<&str, &PropertyRegistration>,
         prop: &str,
         raw: &'a str,
@@ -35646,19 +35693,16 @@ fn registered_custom_map(
         if keyword.eq_ignore_ascii_case("initial") {
             regs.get(prop).and_then(|reg| reg.initial_value.as_deref())
         } else if keyword.eq_ignore_ascii_case("inherit") {
-            inherited.get(prop).map(String::as_str)
+            inherited.get(prop)
         } else if keyword.eq_ignore_ascii_case("unset") {
             if let Some(&reg) = regs.get(prop) {
                 if reg.inherits {
-                    inherited
-                        .get(prop)
-                        .map(String::as_str)
-                        .or(reg.initial_value.as_deref())
+                    inherited.get(prop).or(reg.initial_value.as_deref())
                 } else {
                     reg.initial_value.as_deref()
                 }
             } else {
-                inherited.get(prop).map(String::as_str)
+                inherited.get(prop)
             }
         } else {
             Some(raw)
@@ -35674,42 +35718,47 @@ fn registered_custom_map(
             && font_size_raw.is_some_and(|font| reads_var(font, prop))
             && font_relative(raw)
     };
+    let base_ref = if resets.is_empty() {
+        CustomPropsRef::Props(inherited)
+    } else {
+        CustomPropsRef::Overlay {
+            base: inherited,
+            over: &resets,
+        }
+    };
     // stage raw declarations only when sibling var(--other) resolution needs a changed value
     let needs_stage = font_size_raw.is_some_and(|raw| find_var_function(raw).is_some())
         || declared_custom
             .iter()
             .any(|&(prop, raw)| regs.contains_key(prop) && find_var_function(raw).is_some());
-    let base_for_stage = own.as_ref().unwrap_or(inherited);
-    let staged = (needs_stage
+    let staged: Option<Vec<(&str, Option<&str>)>> = (needs_stage
         && declared_custom.iter().any(|&(prop, raw)| {
-            base_for_stage.get(prop).map(String::as_str)
-                != declared_value_ref(inherited, regs, prop, raw)
+            base_ref.get(prop) != declared_value_ref(inherited, regs, prop, raw)
         }))
     .then(|| {
-        let mut staged = base_for_stage.clone();
+        let mut over = Vec::with_capacity(resets.len() + declared_custom.len());
+        over.extend_from_slice(&resets);
         for &(prop, raw) in declared_custom {
-            match declared_value_ref(inherited, regs, prop, raw) {
-                Some(value) => {
-                    if staged.get(prop).map(String::as_str) != Some(value) {
-                        staged.insert(prop.to_string(), value.to_string());
-                    }
-                }
-                None => {
-                    staged.remove(prop);
-                }
-            }
+            over.push((prop, declared_value_ref(inherited, regs, prop, raw)));
         }
-        staged
+        over
     });
+    let stage_ref = match &staged {
+        Some(over) => CustomPropsRef::Overlay {
+            base: inherited,
+            over,
+        },
+        None => base_ref,
+    };
     let font_size = if declared_custom.iter().any(|&(prop, raw)| cyclic(prop, raw)) {
         parent_font_size
     } else {
-        custom_font_size(
-            font_size_raw,
-            staged.as_ref().or(own.as_ref()).unwrap_or(inherited),
-            parent_font_size,
-        )
+        custom_font_size(font_size_raw, stage_ref, parent_font_size)
     };
+    let mut changes: Vec<(String, Option<String>)> = resets
+        .iter()
+        .map(|&(k, v)| (k.to_string(), v.map(str::to_string)))
+        .collect();
     for &(prop, raw) in declared_custom {
         let keyword = raw.trim();
         let checked = regs.get(prop).filter(|_| {
@@ -35719,25 +35768,29 @@ fn registered_custom_map(
         });
         let value = match checked {
             _ if cyclic(prop, raw) => fallback_for(prop),
-            Some(reg) => {
-                resolve_custom_value(raw, staged.as_ref().or(own.as_ref()).unwrap_or(inherited))
-                    .as_deref()
-                    .and_then(|sub| validate_registered_value(&reg.syntax, sub, false, font_size))
-                    .or_else(|| fallback_for(prop))
-            }
+            Some(reg) => resolve_custom_value(raw, stage_ref)
+                .as_deref()
+                .and_then(|sub| validate_registered_value(&reg.syntax, sub, false, font_size))
+                .or_else(|| fallback_for(prop)),
             None => declared_value(prop, raw),
         };
-        // most elements declare what they already inherit, and a map with thousands of
-        // properties is copied only for one that changes something
-        if own.as_ref().unwrap_or(inherited).get(prop) == value.as_ref() {
+        let current = changes
+            .iter()
+            .rev()
+            .find(|(k, _)| k == prop)
+            .map(|(_, v)| v.as_deref())
+            .unwrap_or_else(|| inherited.get(prop));
+        if current == value.as_deref() {
             continue;
         }
-        let properties = own.get_or_insert_with(|| inherited.clone());
-        match value {
-            Some(value) => properties.insert(prop.to_string(), value),
-            None => properties.remove(prop),
-        };
+        changes.push((prop.to_string(), value));
     }
+    let own = if !changes.is_empty() {
+        CustomProps::layer(inherited, changes).map(Rc::new)
+    } else {
+        None
+    };
+    let own = own.or_else(|| (is_top && !inherited.is_empty()).then(|| inherited.clone()));
     (own, font_size)
 }
 
@@ -35769,11 +35822,7 @@ fn font_relative(value: &str) -> bool {
 }
 
 // the font size an element's registered lengths resolve against
-fn custom_font_size(
-    raw: Option<&str>,
-    properties: &BTreeMap<String, String>,
-    parent_font_size: f32,
-) -> f32 {
+fn custom_font_size(raw: Option<&str>, properties: CustomPropsRef<'_>, parent_font_size: f32) -> f32 {
     raw.and_then(|raw| resolve_custom_value(raw, properties))
         .and_then(|resolved| parse_length(&resolved))
         .and_then(|length| length.resolve(parent_font_size, parent_font_size))
@@ -35782,37 +35831,22 @@ fn custom_font_size(
 }
 
 // an element's own map where no property is registered
-fn custom_map(
-    inherited: &BTreeMap<String, String>,
-    declared_custom: &[(&str, &str)],
-) -> Option<BTreeMap<String, String>> {
+fn custom_map(inherited: &CustomMap, declared_custom: &[(&str, &str)]) -> Option<CustomMap> {
     // most elements declare none or repeat inherited values and pass on the inherited map
     if declared_custom.is_empty() {
         return None;
     }
-    let changes = declared_custom.iter().any(|&(property, value)| {
+    let changes = declared_custom.iter().filter_map(|&(property, value)| {
         let kw = value.trim();
         if kw.eq_ignore_ascii_case("inherit") || kw.eq_ignore_ascii_case("unset") {
-            false
+            None
         } else if kw.eq_ignore_ascii_case("initial") {
-            inherited.contains_key(property)
+            Some((property.to_string(), None))
         } else {
-            inherited.get(property).map(String::as_str) != Some(value)
+            Some((property.to_string(), Some(value.to_string())))
         }
     });
-    if !changes {
-        return None;
-    }
-    let mut properties = inherited.clone();
-    for &(property, value) in declared_custom {
-        let kw = value.trim();
-        if kw.eq_ignore_ascii_case("initial") {
-            properties.remove(property);
-        } else if !kw.eq_ignore_ascii_case("inherit") && !kw.eq_ignore_ascii_case("unset") {
-            properties.insert(property.to_string(), value.to_string());
-        }
-    }
-    Some(properties)
+    CustomProps::layer(inherited, changes).map(Rc::new)
 }
 
 // the custom properties an element's cascade declares, in an order that does not depend on
@@ -35828,7 +35862,284 @@ fn declared_custom_properties(cascaded: Option<&Cascade>) -> Vec<(&str, &str)> {
     declared
 }
 
-pub(crate) type CustomMap = Rc<BTreeMap<String, String>>;
+const MAX_CUSTOM_DEPTH: u16 = 16;
+
+struct EmptyCustomProps(CustomProps);
+
+// safety: holds only an immutable empty Flat(BTreeMap::new()) with no Rc
+unsafe impl Sync for EmptyCustomProps {}
+
+impl std::ops::Deref for EmptyCustomProps {
+    type Target = CustomProps;
+    fn deref(&self) -> &CustomProps {
+        &self.0
+    }
+}
+
+static EMPTY_PROPS: EmptyCustomProps = EmptyCustomProps(CustomProps {
+    repr: CustomPropsRepr::Flat(BTreeMap::new()),
+    len: 0,
+});
+
+#[derive(Debug)]
+enum CustomPropsRepr {
+    Flat(BTreeMap<String, String>),
+    Delta {
+        parent: CustomMap,
+        entries: Box<[(String, Option<String>)]>,
+        depth: u16,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct CustomProps {
+    repr: CustomPropsRepr,
+    len: usize,
+}
+
+impl Default for CustomProps {
+    fn default() -> Self {
+        Self {
+            repr: CustomPropsRepr::Flat(BTreeMap::new()),
+            len: 0,
+        }
+    }
+}
+
+impl CustomProps {
+    pub(crate) fn from_map(map: BTreeMap<String, String>) -> Self {
+        let len = map.len();
+        Self {
+            repr: CustomPropsRepr::Flat(map),
+            len,
+        }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        let mut current = self;
+        loop {
+            match &current.repr {
+                CustomPropsRepr::Flat(map) => return map.get(name).map(String::as_str),
+                CustomPropsRepr::Delta {
+                    parent, entries, ..
+                } => {
+                    if let Ok(index) = entries.binary_search_by(|(key, _)| key.as_str().cmp(name)) {
+                        return entries[index].1.as_deref();
+                    }
+                    current = parent;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn eq_flat(&self, map: &BTreeMap<String, String>) -> bool {
+        if self.len != map.len() {
+            return false;
+        }
+        match &self.repr {
+            CustomPropsRepr::Flat(own) => own == map,
+            CustomPropsRepr::Delta { .. } => {
+                map.iter().all(|(k, v)| self.get(k) == Some(v.as_str()))
+            }
+        }
+    }
+
+    pub(crate) fn to_btree_map(&self) -> BTreeMap<String, String> {
+        let mut chain = Vec::new();
+        let mut current = self;
+        let mut map = loop {
+            match &current.repr {
+                CustomPropsRepr::Flat(base) => break base.clone(),
+                CustomPropsRepr::Delta {
+                    parent, entries, ..
+                } => {
+                    chain.push(&**entries);
+                    current = parent;
+                }
+            }
+        };
+        for entries in chain.into_iter().rev() {
+            for (key, value) in entries {
+                match value {
+                    Some(value) => {
+                        map.insert(key.clone(), value.clone());
+                    }
+                    None => {
+                        map.remove(key);
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    pub(crate) fn layer(
+        parent: &CustomMap,
+        changes: impl IntoIterator<Item = (String, Option<String>)>,
+    ) -> Option<Self> {
+        let mut raw: Vec<(String, Option<String>)> = changes.into_iter().collect();
+        if raw.is_empty() {
+            return None;
+        }
+        if raw.len() > 1 {
+            // stable sort preserves declaration order so duplicate keys keep the last winner
+            raw.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let mut iter = raw.into_iter();
+        let mut last = iter.next()?;
+        let mut entries: Vec<(String, Option<String>)> = Vec::new();
+        let mut len = parent.len;
+        let mut push_effective = |key: String, value: Option<String>| {
+            let prev = parent.get(&key);
+            if prev == value.as_deref() {
+                return;
+            }
+            match (prev, &value) {
+                (None, Some(_)) => len += 1,
+                (Some(_), None) => len -= 1,
+                _ => {}
+            }
+            entries.push((key, value));
+        };
+        for item in iter {
+            if item.0 == last.0 {
+                last = item;
+            } else {
+                push_effective(last.0, last.1);
+                last = item;
+            }
+        }
+        push_effective(last.0, last.1);
+        if entries.is_empty() {
+            return None;
+        }
+        let parent_depth = match &parent.repr {
+            CustomPropsRepr::Flat(_) => 0,
+            CustomPropsRepr::Delta { depth, .. } => *depth,
+        };
+        let depth = parent_depth.saturating_add(1);
+        let mut chain_entries = 0usize;
+        let mut cursor = &**parent;
+        let base_len = loop {
+            match &cursor.repr {
+                CustomPropsRepr::Flat(base) => break base.len(),
+                CustomPropsRepr::Delta {
+                    parent: next,
+                    entries: frame,
+                    ..
+                } => {
+                    chain_entries = chain_entries.saturating_add(frame.len());
+                    cursor = next;
+                }
+            }
+        };
+        let flatten = parent.is_empty()
+            || depth >= MAX_CUSTOM_DEPTH
+            || entries
+                .len()
+                .saturating_add(chain_entries)
+                .saturating_mul(2)
+                >= base_len;
+        if flatten {
+            let mut map = parent.to_btree_map();
+            for (key, value) in entries {
+                match value {
+                    Some(value) => {
+                        map.insert(key, value);
+                    }
+                    None => {
+                        map.remove(&key);
+                    }
+                }
+            }
+            debug_assert_eq!(map.len(), len);
+            Some(Self::from_map(map))
+        } else {
+            Some(Self {
+                repr: CustomPropsRepr::Delta {
+                    parent: parent.clone(),
+                    entries: entries.into_boxed_slice(),
+                    depth,
+                },
+                len,
+            })
+        }
+    }
+}
+
+impl PartialEq for CustomProps {
+    fn eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        if self.len != other.len {
+            return false;
+        }
+        match (&self.repr, &other.repr) {
+            (CustomPropsRepr::Flat(a), CustomPropsRepr::Flat(b)) => a == b,
+            (CustomPropsRepr::Flat(a), CustomPropsRepr::Delta { .. }) => other.eq_flat(a),
+            (CustomPropsRepr::Delta { .. }, CustomPropsRepr::Flat(b)) => self.eq_flat(b),
+            (
+                CustomPropsRepr::Delta {
+                    parent: pa,
+                    entries: ea,
+                    ..
+                },
+                CustomPropsRepr::Delta {
+                    parent: pb,
+                    entries: eb,
+                    ..
+                },
+            ) if Rc::ptr_eq(pa, pb) => ea == eb,
+            _ => self.to_btree_map() == other.to_btree_map(),
+        }
+    }
+}
+
+impl Eq for CustomProps {}
+
+#[derive(Clone, Copy)]
+enum CustomPropsRef<'a> {
+    Props(&'a CustomProps),
+    Map(&'a BTreeMap<String, String>),
+    Overlay {
+        base: &'a CustomProps,
+        over: &'a [(&'a str, Option<&'a str>)],
+    },
+}
+
+impl<'a> CustomPropsRef<'a> {
+    #[inline]
+    fn get(self, name: &str) -> Option<&'a str> {
+        match self {
+            Self::Props(props) => props.get(name),
+            Self::Map(map) => map.get(name).map(String::as_str),
+            Self::Overlay { base, over } => {
+                if let Some(&(_, value)) = over.iter().rev().find(|&&(key, _)| key == name) {
+                    value
+                } else {
+                    base.get(name)
+                }
+            }
+        }
+    }
+}
+
+pub(crate) type CustomMap = Rc<CustomProps>;
 
 // one map the last pass made, and what it was made from
 struct MadeCustomMap {
@@ -35906,8 +36217,11 @@ fn begin_custom_maps(under: (u64, u64, usize), initial: BTreeMap<String, String>
         });
         kept.pass += 1;
         match &kept.initial {
-            Some(last) if **last == initial => last.clone(),
-            _ => kept.initial.insert(Rc::new(initial)).clone(),
+            Some(last) if last.eq_flat(&initial) => last.clone(),
+            _ => kept
+                .initial
+                .insert(Rc::new(CustomProps::from_map(initial)))
+                .clone(),
         }
     })
 }
@@ -35922,10 +36236,9 @@ fn end_custom_maps(whole: bool) {
             made.retain(|made| {
                 made.pass == pass
                     || !whole
-                        && made
-                            .own
-                            .as_ref()
-                            .is_some_and(|own| Rc::strong_count(own) > 1)
+                        && made.own.as_ref().is_some_and(|own| {
+                            !Rc::ptr_eq(own, &made.inherited) && Rc::strong_count(own) > 1
+                        })
             });
             !made.is_empty()
         });
@@ -35937,7 +36250,7 @@ fn kept_custom_map(
     declared: &[(&str, &str)],
     is_top: bool,
     sized: Option<SizedBy>,
-    make: impl FnOnce() -> (Option<BTreeMap<String, String>>, f32),
+    make: impl FnOnce() -> (Option<CustomMap>, f32),
 ) -> (Option<CustomMap>, f32) {
     use std::hash::{Hash, Hasher};
     let mut hasher = crate::hashing::Fast::default();
@@ -35968,7 +36281,7 @@ fn kept_custom_map(
             let (own, font_size) = make();
             assert_eq!(
                 kept.0.as_deref(),
-                own.as_ref(),
+                own.as_deref(),
                 "a kept custom property map went stale"
             );
             if sized.is_some() {
@@ -35985,7 +36298,6 @@ fn kept_custom_map(
     if own.is_some() {
         crate::profile::count("style: custom property map made");
     }
-    let own = own.map(Rc::new);
     KEPT_CUSTOM_MAPS.with(|kept| {
         let mut kept = kept.borrow_mut();
         let pass = kept.pass;
@@ -36014,7 +36326,7 @@ struct MovingProperties {
 
 impl MovingProperties {
     // any `--name` in the text counts, so a name in a string is taken for one that is read
-    fn named_in(&self, text: &str, properties: &BTreeMap<String, String>) -> bool {
+    fn named_in(&self, text: &str, properties: &CustomProps) -> bool {
         let mut rest = text;
         while let Some(at) = rest.find("--") {
             let name = &rest[at..];
@@ -36032,7 +36344,7 @@ impl MovingProperties {
         false
     }
 
-    fn moves(&self, name: &str, properties: &BTreeMap<String, String>) -> bool {
+    fn moves(&self, name: &str, properties: &CustomProps) -> bool {
         if self.values.contains_key(name) {
             return true;
         }
@@ -36123,19 +36435,31 @@ fn with_own_custom_properties(
             kept.1.push(entry);
             return Some(merged);
         }
-        let mut properties = inherited.map(|map| (**map).clone()).unwrap_or_default();
-        for &(property, value) in &own {
+        let changes = own.iter().filter_map(|&(property, value)| {
             match value.trim().to_ascii_lowercase().as_str() {
-                "initial" => {
-                    properties.remove(property);
-                }
-                "inherit" | "unset" => {}
-                _ => {
-                    properties.insert(property.clone(), value.clone());
-                }
+                "initial" => Some((property.clone(), None)),
+                "inherit" | "unset" => None,
+                _ => Some((property.clone(), Some(value.clone()))),
             }
-        }
-        let merged = Rc::new(properties);
+        });
+        let merged = match inherited {
+            Some(base) => match CustomProps::layer(base, changes) {
+                Some(layered) => Rc::new(layered),
+                None => return None,
+            },
+            None => {
+                let mut map = BTreeMap::new();
+                for (property, value) in changes {
+                    if let Some(value) = value {
+                        map.insert(property, value);
+                    }
+                }
+                if map.is_empty() {
+                    return None;
+                }
+                Rc::new(CustomProps::from_map(map))
+            }
+        };
         // each kept map is a whole copy of what its element inherits, and the hits are an
         // element's ::after following its ::before, so two are enough
         if kept.1.len() == OWN_CUSTOM_MAPS_KEPT {
@@ -36170,7 +36494,7 @@ pub(crate) fn inherited_custom_properties<'a>(
     state: &'a StyleState,
     document: &Document,
     node: NodeId,
-) -> Option<&'a BTreeMap<String, String>> {
+) -> Option<&'a CustomProps> {
     inherited_custom_map(state, document, node).map(|map| &**map)
 }
 
@@ -36318,13 +36642,13 @@ pub(crate) fn inherited_custom_map<'a>(
     state.custom_properties.get(&owner)
 }
 
-fn substituted(value: &str, properties: &BTreeMap<String, String>) -> Option<String> {
+fn substituted(value: &str, properties: CustomPropsRef<'_>) -> Option<String> {
     resolve_custom_value(value, properties).map(Cow::into_owned)
 }
 
 fn resolve_custom_value<'a>(
     value: &'a str,
-    properties: &'a BTreeMap<String, String>,
+    properties: CustomPropsRef<'a>,
 ) -> Option<Cow<'a, str>> {
     let Some(first) = find_var_function(value) else {
         return Some(Cow::Borrowed(value));
@@ -36790,7 +37114,7 @@ const MAX_SUBSTITUTED: usize = 1 << 20;
 fn resolve_custom_value_into<'a>(
     value: &'a str,
     first: usize,
-    properties: &'a BTreeMap<String, String>,
+    properties: CustomPropsRef<'a>,
     stack: &mut Vec<&'a str>,
     budget: &mut usize,
     output: &mut String,
@@ -36840,7 +37164,7 @@ fn resolve_custom_value_into<'a>(
             write_resolved(fallback?, stack, output)?;
         } else if let Some(raw) = properties.get(name) {
             stack.push(name);
-            let ok = write_resolved(raw.as_str(), stack, output);
+            let ok = write_resolved(raw, stack, output);
             stack.pop();
             if ok.is_none() {
                 write_resolved(fallback?, stack, output)?;
@@ -42040,7 +42364,7 @@ mod tests {
         assert_eq!(
             resolve_custom_value(
                 "var(--loop, #abcdef)",
-                state.custom_properties.get(&card).expect("card variables")
+                CustomPropsRef::Props(state.custom_properties.get(&card).expect("card variables"))
             )
             .as_deref(),
             Some("#123456")
@@ -42057,7 +42381,8 @@ mod tests {
             ("--w".to_string(), "11px".to_string()),
         ]);
         let resolved = |value: &str| {
-            resolve_custom_value(value, &properties).map(std::borrow::Cow::into_owned)
+            resolve_custom_value(value, CustomPropsRef::Map(&properties))
+                .map(std::borrow::Cow::into_owned)
         };
         for (value, expected) in [
             ("env(safe-area-inset-top)", Some("0px")),
@@ -43803,10 +44128,192 @@ mod tests {
                 format!("var(--p{last}) var(--p{last})"),
             );
         }
-        assert_eq!(resolve_custom_value("var(--p63)", &properties), None);
         assert_eq!(
-            resolve_custom_value("var(--p1)", &properties).as_deref(),
+            resolve_custom_value("var(--p63)", CustomPropsRef::Map(&properties)),
+            None
+        );
+        assert_eq!(
+            resolve_custom_value("var(--p1)", CustomPropsRef::Map(&properties)).as_deref(),
             Some("aaaaaaaa aaaaaaaa")
         );
+    }
+
+    #[test]
+    fn custom_props_delta_layering_and_equality() {
+        let base_map: BTreeMap<String, String> = (0..20)
+            .map(|i| (format!("--k{i}"), format!("v{i}")))
+            .collect();
+        let base = Rc::new(CustomProps::from_map(base_map.clone()));
+        assert_eq!(base.len(), 20);
+        assert!(base.eq_flat(&base_map));
+
+        // no-op returns None
+        assert!(CustomProps::layer(&base, [("--k0".into(), Some("v0".into()))]).is_none());
+        assert!(CustomProps::layer(&base, [("--absent".into(), None)]).is_none());
+
+        // shadow, add, delete, duplicate last-winner
+        let child = Rc::new(
+            CustomProps::layer(
+                &base,
+                [
+                    ("--k0".into(), Some("old".into())),
+                    ("--k0".into(), Some("new".into())),
+                    ("--k1".into(), None),
+                    ("--added".into(), Some("a".into())),
+                ],
+            )
+            .expect("effective delta"),
+        );
+        assert!(matches!(
+            child.repr,
+            CustomPropsRepr::Delta { depth: 1, .. }
+        ));
+        assert_eq!(child.len(), 20);
+        assert_eq!(child.get("--k0"), Some("new"));
+        assert!(!child.contains_key("--k1"));
+        assert_eq!(child.get("--added"), Some("a"));
+
+        // re-add deleted key
+        let grandchild = Rc::new(
+            CustomProps::layer(&child, [("--k1".into(), Some("back".into()))])
+                .expect("re-add delta"),
+        );
+        assert_eq!(grandchild.len(), 21);
+        assert_eq!(grandchild.get("--k1"), Some("back"));
+
+        // representation-independent equality (delta vs flat, same parent, different parents)
+        let mut expected_map = base_map.clone();
+        expected_map.insert("--k0".into(), "new".into());
+        expected_map.remove("--k1");
+        expected_map.insert("--added".into(), "a".into());
+        let flat_child = CustomProps::from_map(expected_map.clone());
+        assert_eq!(*child, flat_child);
+        assert_eq!(flat_child, *child);
+        assert!(child.eq_flat(&expected_map));
+
+        let same_parent_child = CustomProps::layer(
+            &base,
+            [
+                ("--added".into(), Some("a".into())),
+                ("--k1".into(), None),
+                ("--k0".into(), Some("new".into())),
+            ],
+        )
+        .expect("same delta");
+        assert_eq!(*child, same_parent_child);
+
+        let diff_parent = Rc::new(CustomProps::from_map(expected_map));
+        let same_as_grandchild =
+            CustomProps::layer(&diff_parent, [("--k1".into(), Some("back".into()))])
+                .expect("delta from diff parent");
+        assert_eq!(*grandchild, same_as_grandchild);
+    }
+
+    #[test]
+    fn custom_props_flattens_at_thresholds() {
+        // empty parent always flattens
+        let empty = Rc::new(CustomProps::default());
+        let one = CustomProps::layer(&empty, [("--a".into(), Some("1".into()))]).unwrap();
+        assert!(matches!(one.repr, CustomPropsRepr::Flat(_)));
+
+        // half-base threshold flattens: 10-entry base with 5 changes -> (5+0)*2 >= 10
+        let ten: BTreeMap<String, String> = (0..10)
+            .map(|i| (format!("--k{i}"), format!("v{i}")))
+            .collect();
+        let ten = Rc::new(CustomProps::from_map(ten));
+        let half = CustomProps::layer(
+            &ten,
+            (0..5).map(|i| (format!("--k{i}"), Some("x".into()))),
+        )
+        .unwrap();
+        assert!(matches!(half.repr, CustomPropsRepr::Flat(_)));
+
+        // depth threshold flattens at MAX_CUSTOM_DEPTH
+        let big: BTreeMap<String, String> = (0..100)
+            .map(|i| (format!("--k{i}"), format!("v{i}")))
+            .collect();
+        let mut cur = Rc::new(CustomProps::from_map(big));
+        for d in 1..MAX_CUSTOM_DEPTH {
+            cur = Rc::new(
+                CustomProps::layer(&cur, [(format!("--d{d}"), Some("1".into()))]).unwrap(),
+            );
+            assert!(matches!(cur.repr, CustomPropsRepr::Delta { depth, .. } if depth == d));
+        }
+        let flattened =
+            CustomProps::layer(&cur, [("--last".into(), Some("1".into()))]).unwrap();
+        assert!(matches!(flattened.repr, CustomPropsRepr::Flat(_)));
+        assert_eq!(flattened.len(), 100 + MAX_CUSTOM_DEPTH as usize);
+    }
+
+    #[test]
+    fn custom_props_overlay_and_end_custom_maps_evicts_shared_inherited() {
+        let base = Rc::new(CustomProps::from_map(BTreeMap::from([
+            ("--a".into(), "1".into()),
+            ("--b".into(), "2".into()),
+        ])));
+        let over = [("--b", Some("9")), ("--a", None), ("--b", Some("3"))];
+        let view = CustomPropsRef::Overlay {
+            base: &base,
+            over: &over,
+        };
+        assert_eq!(view.get("--a"), None);
+        assert_eq!(view.get("--b"), Some("3"));
+
+        // is_top entry where own is Rc::clone(&inherited) must not stay pinned by self-ref
+        let under = (9_999_999, 9_999_999, 0);
+        let init = begin_custom_maps(under, BTreeMap::from([("--r".into(), "1".into())]));
+        let (own, _) = kept_custom_map(&init, &[], true, None, || (Some(init.clone()), 16.0));
+        assert!(Rc::ptr_eq(own.as_ref().unwrap(), &init));
+        drop(own);
+        // simulate next partial pass without touching this entry
+        begin_custom_maps(under, BTreeMap::from([("--r".into(), "1".into())]));
+        end_custom_maps(false);
+        let still_cached = KEPT_CUSTOM_MAPS.with(|kept| !kept.borrow().made.is_empty());
+        assert!(!still_cached);
+    }
+
+    #[test]
+    fn shadow_cascade_clears_stale_depth_when_light_beats_shadow() {
+        let mut values: BorrowedCascade<'_> = HashMap::default();
+        let mut depths: HashMap<Cow<'_, str>, u32> = HashMap::default();
+        let shadow_low = Specificity(1 << LAYER_SHIFT, 0, 1);
+        let light_normal = Specificity(1 << LAYER_SHIFT, 0, 0);
+        let shadow_high = Specificity(1 << LAYER_SHIFT, 1, 0);
+
+        insert_shadow_declaration(
+            &mut values,
+            &mut depths,
+            Cow::Borrowed("color"),
+            1,
+            shadow_low,
+            1,
+            Cow::Borrowed("red"),
+        );
+        assert_eq!(depths.get("color").copied(), Some(1));
+
+        // light-DOM normal beats shadow normal and removes stale depth entry
+        insert_shadow_declaration(
+            &mut values,
+            &mut depths,
+            Cow::Borrowed("color"),
+            0,
+            light_normal,
+            2,
+            Cow::Borrowed("green"),
+        );
+        assert_eq!(values["color"].2.as_ref(), "green");
+        assert!(!depths.contains_key("color"));
+
+        // another higher-specificity shadow normal must still lose to depth 0 light normal
+        insert_shadow_declaration(
+            &mut values,
+            &mut depths,
+            Cow::Borrowed("color"),
+            1,
+            shadow_high,
+            3,
+            Cow::Borrowed("blue"),
+        );
+        assert_eq!(values["color"].2.as_ref(), "green");
     }
 }

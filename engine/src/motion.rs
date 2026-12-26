@@ -933,7 +933,7 @@ impl Pass<'_> {
     }
 }
 
-fn displays_none(cascade: &CascadeIdentity, custom: Option<&BTreeMap<String, String>>) -> bool {
+fn displays_none(cascade: &CascadeIdentity, custom: Option<&crate::css::CustomProps>) -> bool {
     cascade
         .value("display", custom)
         .is_some_and(|display| display.eq_ignore_ascii_case("none"))

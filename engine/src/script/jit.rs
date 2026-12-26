@@ -1685,6 +1685,7 @@ pub(super) unsafe fn refresh_scope_cache(ctx: &mut JitCtx, rt: &ScriptRuntime) {
         let Some(scope) = (unsafe { heap.scope_at_mut(scope_ref, 0) }) else {
             break;
         };
+        unsafe { heap.mark_scope_cached(scope_ref) };
         if scope.layout.grows {
             unsafe {
                 *ctx.scope_ptrs.get_unchecked_mut(depth) = std::ptr::null_mut();
@@ -2478,6 +2479,14 @@ extern "sysv64-unwind" fn helper_get_index_replace(
             IndexLeafOutcome::Miss => 0,
         }
     }
+}
+
+extern "sysv64-unwind" fn helper_dirty_object(heap: *const Heap, entry: *const ()) {
+    unsafe { (*heap).mark_object_dirty(entry) };
+}
+
+extern "sysv64-unwind" fn helper_dirty_array(heap: *const Heap, entry: *const ()) {
+    unsafe { (*heap).mark_array_dirty(entry) };
 }
 
 extern "sysv64-unwind" fn helper_set_index_leaf(
@@ -4413,6 +4422,150 @@ unsafe fn try_fast_leaf_array(
                     return true;
                 }
             }
+            super::arrays::ArrayMethod::Slice if count_usize <= 2 => {
+                if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
+                    && let Some(array) = heap.array_ref(arr_h)
+                    && array.is_plain_in((*ctx.rt).active_realm)
+                    && (&*ctx.rt).array_protos_clean(heap)
+                    && heap
+                        .object_ref(&(*ctx.rt).intrinsics.array_prototype)
+                        .is_some_and(|p| p.array_constructor_intact(heap))
+                {
+                    let len = array.values.len();
+                    let len_f = len as f64;
+                    let start_opt = if count_usize == 0 {
+                        Some(0.0)
+                    } else {
+                        match &*stack_ptr.add(arg_start) {
+                            Value::Undefined => Some(0.0),
+                            Value::Number(n) => Some(fast_trunc(*n)),
+                            _ => None,
+                        }
+                    };
+                    let end_opt = if count_usize < 2 {
+                        Some(len_f)
+                    } else {
+                        match &*stack_ptr.add(arg_start + 1) {
+                            Value::Undefined => Some(len_f),
+                            Value::Number(n) => Some(fast_trunc(*n)),
+                            _ => None,
+                        }
+                    };
+                    if let (Some(raw_s), Some(raw_e)) = (start_opt, end_opt) {
+                        let start = if raw_s < 0.0 {
+                            (len_f + raw_s).max(0.0)
+                        } else {
+                            raw_s.min(len_f)
+                        } as usize;
+                        let end = if raw_e < 0.0 {
+                            (len_f + raw_e).max(0.0)
+                        } else {
+                            raw_e.min(len_f)
+                        } as usize;
+                        if start >= end
+                            || array.values[start..end]
+                                .iter()
+                                .all(|v| !matches!(v, Value::Uninitialized))
+                        {
+                            let picked = if start < end {
+                                array.values[start..end].to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            std::ptr::write(
+                                stack_ptr.add(return_base),
+                                Value::Array(heap.alloc_array_fast(ArrayData::from(picked))),
+                            );
+                            ctx.sp = stack_ptr.add(return_base + 1);
+                            return true;
+                        }
+                    }
+                }
+            }
+            super::arrays::ArrayMethod::Concat => {
+                let rt = &*ctx.rt;
+                let protos_exact = heap
+                    .object_ref(&rt.intrinsics.array_prototype)
+                    .is_some_and(|p| {
+                        p.shape_id == rt.intrinsics.array_proto_shape
+                            && p.own_prototype().is_some_and(|proto| {
+                                ObjectHandle::ptr_eq(proto, &rt.intrinsics.object_prototype)
+                            })
+                            && p.array_constructor_intact(heap)
+                    })
+                    && heap
+                        .object_ref(&rt.intrinsics.object_prototype)
+                        .is_some_and(|o| {
+                            o.shape_id == rt.intrinsics.object_proto_shape
+                                && o.own_prototype().is_none()
+                        });
+                if protos_exact
+                    && let Value::Array(recv_h) = &*stack_ptr.add(return_base)
+                {
+                    let mut total_len = heap.array_ref(recv_h).and_then(|recv| {
+                        (recv.is_plain_in(rt.active_realm)
+                            && recv
+                                .values
+                                .iter()
+                                .all(|v| !matches!(v, Value::Uninitialized)))
+                        .then_some(recv.values.len())
+                    });
+                    if let Some(ref mut len) = total_len {
+                        let mut ok = true;
+                        for i in 0..count_usize {
+                            let add = match &*stack_ptr.add(arg_start + i) {
+                                Value::Array(arr_h) => heap.array_ref(arr_h).and_then(|arr| {
+                                    (arr.is_plain_in(rt.active_realm)
+                                        && arr
+                                            .values
+                                            .iter()
+                                            .all(|v| !matches!(v, Value::Uninitialized)))
+                                    .then_some(arr.values.len())
+                                }),
+                                v if super::operations::is_primitive(v)
+                                    && !matches!(v, Value::Uninitialized) =>
+                                {
+                                    Some(1)
+                                }
+                                _ => None,
+                            };
+                            match add.and_then(|n| len.checked_add(n)) {
+                                Some(next) if next <= MAX_RUNTIME_ARRAY_LENGTH => *len = next,
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            let mut result = Vec::with_capacity(*len);
+                            if let Some(recv) = heap.array_ref(recv_h) {
+                                result.extend(recv.values.iter().cloned());
+                            }
+                            for i in 0..count_usize {
+                                let slot = stack_ptr.add(arg_start + i);
+                                match &*slot {
+                                    Value::Array(arr_h) => {
+                                        if let Some(arr) = heap.array_ref(arr_h) {
+                                            result.extend(arr.values.iter().cloned());
+                                        }
+                                    }
+                                    _ => {
+                                        // primitive arg is moved directly into result without cloning or dropping
+                                        result.push(std::ptr::read(slot));
+                                    }
+                                }
+                            }
+                            std::ptr::write(
+                                stack_ptr.add(return_base),
+                                Value::Array(heap.alloc_array_fast(ArrayData::from(result))),
+                            );
+                            ctx.sp = stack_ptr.add(return_base + 1);
+                            return true;
+                        }
+                    }
+                }
+            }
             super::arrays::ArrayMethod::Join if count_usize <= 1 => {
                 if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
                     && !(*ctx.rt)
@@ -5477,6 +5630,8 @@ fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8
             | AM::IndexOf
             | AM::Includes
             | AM::Join
+            | AM::Slice
+            | AM::Concat
             | AM::ForEach
             | AM::Map
             | AM::Filter
@@ -9457,6 +9612,12 @@ enum Stub {
         reg_pair: Option<(u16, u16)>,
         cont: usize,
     },
+    SetIndexLeaf {
+        label: usize,
+        op_pc: usize,
+        pop_all: bool,
+        cont: usize,
+    },
     TypeofSlow {
         label: usize,
         cont: usize,
@@ -10494,7 +10655,7 @@ impl<'a> Compiler<'a> {
         self.asm.bind(done);
     }
 
-    fn emit_array_entry_lookup(&mut self, miss: usize) {
+    fn emit_array_entry_lookup(&mut self, require_mut: bool, miss: usize) {
         self.asm.mov_rr(RAX, RCX);
         self.asm.shr_ri(RAX, 48);
         self.asm.cmp_r16_mem(RAX, R_HEAP, OFF_HEAP_ID);
@@ -10512,7 +10673,11 @@ impl<'a> Compiler<'a> {
         self.asm.shl_ri(RAX, 3);
         self.asm.add_rr(R8, RAX);
         self.asm.cmp_m32_imm(R8, OFF_ARR_ENTRY_BORROW, 0);
-        self.asm.jcc(CC_L, miss);
+        if require_mut {
+            self.asm.jcc(CC_NE, miss);
+        } else {
+            self.asm.jcc(CC_L, miss);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10669,7 +10834,7 @@ impl<'a> Compiler<'a> {
         self.asm.bind(array_len);
         let array_len_slow = self.asm.label();
         self.asm.mov_r_mem(RCX, recv_base, recv_disp + 8);
-        self.emit_array_entry_lookup(array_len_slow);
+        self.emit_array_entry_lookup(false, array_len_slow);
         self.asm.cmp_m64_imm(R8, OFF_ARR_EXTRA, 0);
         self.asm.jcc(CC_NE, array_len_slow);
         self.asm.mov_r32_mem(RAX, R8, OFF_ARR_LEN);
@@ -10690,7 +10855,7 @@ impl<'a> Compiler<'a> {
 
         self.asm.bind(array_matched);
         self.asm.mov_r_mem(RCX, recv_base, recv_disp + 8);
-        self.emit_array_entry_lookup(miss);
+        self.emit_array_entry_lookup(false, miss);
         self.asm.cmp_m64_imm(R8, OFF_ARR_EXTRA, 0);
         self.asm.jcc(CC_NE, miss);
         self.asm.movzx_r_m16(RAX, R8, OFF_ARR_REALM);
@@ -10775,6 +10940,18 @@ impl<'a> Compiler<'a> {
         self.asm.bind(done);
     }
 
+    fn emit_write_barrier(&mut self, helper: usize) {
+        let barrier_done = self.asm.label();
+        self.asm.movzx_r_m8(RAX, R8, 3);
+        self.asm.and_r32_imm(RAX, 0x18);
+        self.asm.cmp_r8_imm(RAX, 0x08);
+        self.asm.jcc(CC_NE, barrier_done);
+        self.asm.mov_rr(RDI, R_HEAP);
+        self.asm.mov_rr(RSI, R8);
+        self.asm.call_abs(helper);
+        self.asm.bind(barrier_done);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_mono_ic_set(
         &mut self,
@@ -10824,10 +11001,13 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(CC_A, non_copy);
         self.asm.movdqu_load(XMM1, val_base, val_disp);
         self.asm.movdqu_store(R10, 0, XMM1);
+        if !pop_both {
+            self.asm.movdqu_store(obj_base, obj_disp, XMM1);
+        }
+        self.emit_write_barrier(helper_dirty_object as *const () as usize);
         if pop_both {
             self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
         } else {
-            self.asm.movdqu_store(obj_base, obj_disp, XMM1);
             self.asm.movzx_r_m8(RAX, obj_base, obj_disp);
             self.emit_clone_value(obj_base, obj_disp);
             self.asm.sub_ri(R_SP, VAL_SIZE);
@@ -10851,10 +11031,13 @@ impl<'a> Compiler<'a> {
         self.asm.movdqu_store(RSP, SCRATCH_VAL, XMM0);
         self.asm.movdqu_load(XMM1, val_base, val_disp);
         self.asm.movdqu_store(R10, 0, XMM1);
+        if !pop_both {
+            self.asm.movdqu_store(obj_base, obj_disp, XMM1);
+        }
+        self.emit_write_barrier(helper_dirty_object as *const () as usize);
         if pop_both {
             self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
         } else {
-            self.asm.movdqu_store(obj_base, obj_disp, XMM1);
             self.asm.movzx_r_m8(RAX, obj_base, obj_disp);
             self.emit_clone_value(obj_base, obj_disp);
             self.asm.sub_ri(R_SP, VAL_SIZE);
@@ -12232,7 +12415,7 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_NE, slow_leaf);
                 self.asm.mov_rr(R9, RAX);
                 self.asm.mov_r_mem(RCX, R_SP, -2 * VAL_SIZE + 8);
-                self.emit_array_entry_lookup(slow_leaf);
+                self.emit_array_entry_lookup(false, slow_leaf);
                 self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, slow_leaf);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
@@ -12270,7 +12453,7 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_NE, slow_leaf);
                 self.asm.mov_rr(R9, RAX);
                 self.asm.mov_r_mem(RCX, R_REGS, aoff + 8);
-                self.emit_array_entry_lookup(slow_leaf);
+                self.emit_array_entry_lookup(false, slow_leaf);
                 self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, slow_leaf);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
@@ -12284,33 +12467,77 @@ impl<'a> Compiler<'a> {
                 self.emit_clone_value(R_SP, 0);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
-            Op::SetIndex => {
-                let slow = self.defer_step_op(op_pc, false, next_label);
-                self.asm.mov_rr(RDI, R_RT);
-                self.asm.mov_rr(RSI, R_HEAP);
-                self.asm.lea_mem(RDX, R_SP, -3 * VAL_SIZE);
-                self.asm.lea_mem(RCX, R_SP, -2 * VAL_SIZE);
-                self.asm.lea_mem(R8, R_SP, -VAL_SIZE);
-                self.asm.mov_ri32(R9, 0);
-                self.asm
-                    .call_abs(helper_set_index_leaf as *const () as usize);
+            Op::SetIndex | Op::SetIndexPop => {
+                let pop_all = matches!(op, Op::SetIndexPop);
+                let slow_leaf = self.asm.label();
+                self.stubs.push(Stub::SetIndexLeaf {
+                    label: slow_leaf,
+                    op_pc,
+                    pop_all,
+                    cont: next_label,
+                });
+                self.asm.cmp_m8_imm(R_SP, -3 * VAL_SIZE, VALUE_TAG_ARRAY);
+                self.asm.jcc(CC_NE, slow_leaf);
+                self.asm.cmp_m8_imm(R_SP, -2 * VAL_SIZE, VALUE_TAG_NUMBER);
+                self.asm.jcc(CC_NE, slow_leaf);
+                self.asm.movsd_load(XMM0, R_SP, -2 * VAL_SIZE + 8);
+                self.asm.cvttsd2si_r32(RAX, XMM0);
                 self.asm.test_r32(RAX, RAX);
-                self.asm.jcc(CC_E, slow);
-                self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
-            }
-            Op::SetIndexPop => {
-                let slow = self.defer_step_op(op_pc, false, next_label);
-                self.asm.mov_rr(RDI, R_RT);
-                self.asm.mov_rr(RSI, R_HEAP);
-                self.asm.lea_mem(RDX, R_SP, -3 * VAL_SIZE);
-                self.asm.lea_mem(RCX, R_SP, -2 * VAL_SIZE);
-                self.asm.lea_mem(R8, R_SP, -VAL_SIZE);
-                self.asm.mov_ri32(R9, 1);
-                self.asm
-                    .call_abs(helper_set_index_leaf as *const () as usize);
-                self.asm.test_r32(RAX, RAX);
-                self.asm.jcc(CC_E, slow);
-                self.asm.sub_ri(R_SP, 3 * VAL_SIZE);
+                self.asm.jcc(CC_S, slow_leaf);
+                self.asm.cvtsi2sd_r32(XMM1, RAX);
+                self.asm.ucomisd(XMM0, XMM1);
+                self.asm.jcc(CC_P, slow_leaf);
+                self.asm.jcc(CC_NE, slow_leaf);
+                self.asm.mov_rr(R9, RAX);
+                self.asm.mov_r_mem(RCX, R_SP, -3 * VAL_SIZE + 8);
+                self.emit_array_entry_lookup(true, slow_leaf);
+                self.asm.cmp_m64_imm(R8, OFF_ARR_EXTRA, 0);
+                self.asm.jcc(CC_NE, slow_leaf);
+                self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
+                self.asm.jcc(CC_AE, slow_leaf);
+                self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
+                self.asm.shl_ri(R9, 4);
+                self.asm.add_rr(R10, R9);
+                self.asm.movzx_r_m8(RAX, R10, 0);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
+                self.asm.jcc(CC_E, slow_leaf);
+                let non_copy = self.asm.label();
+                let done = self.asm.label();
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY_ITER);
+                self.asm.jcc(CC_A, non_copy);
+                self.asm.movdqu_load(XMM1, R_SP, -VAL_SIZE);
+                self.asm.movdqu_store(R10, 0, XMM1);
+                if !pop_all {
+                    self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM1);
+                }
+                self.emit_write_barrier(helper_dirty_array as *const () as usize);
+                if pop_all {
+                    self.asm.sub_ri(R_SP, 3 * VAL_SIZE);
+                } else {
+                    self.asm.movzx_r_m8(RAX, R_SP, -3 * VAL_SIZE);
+                    self.emit_clone_value(R_SP, -3 * VAL_SIZE);
+                    self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
+                }
+                self.asm.jmp(done);
+                self.asm.bind(non_copy);
+                self.asm.movdqu_load(XMM0, R10, 0);
+                self.asm.movdqu_store(RSP, SCRATCH_VAL, XMM0);
+                self.asm.movdqu_load(XMM1, R_SP, -VAL_SIZE);
+                self.asm.movdqu_store(R10, 0, XMM1);
+                if !pop_all {
+                    self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM1);
+                }
+                self.emit_write_barrier(helper_dirty_array as *const () as usize);
+                if pop_all {
+                    self.asm.sub_ri(R_SP, 3 * VAL_SIZE);
+                } else {
+                    self.asm.movzx_r_m8(RAX, R_SP, -3 * VAL_SIZE);
+                    self.emit_clone_value(R_SP, -3 * VAL_SIZE);
+                    self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
+                }
+                self.asm.movzx_r_m8(RAX, RSP, SCRATCH_VAL);
+                self.emit_drop_value(RSP, SCRATCH_VAL);
+                self.asm.bind(done);
             }
             Op::PushHandler { catch, finally } => {
                 // compute current stack_len = (R_SP - stack_ptr) / 16
@@ -12388,7 +12615,7 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_r32_imm(R9, -1);
                 self.asm.jcc(CC_E, push_undef);
                 self.asm.mov_r_mem(RCX, R11, 0);
-                self.emit_array_entry_lookup(slow);
+                self.emit_array_entry_lookup(false, slow);
                 self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, mark_exhausted);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
@@ -12428,7 +12655,7 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_r32_imm(R9, -1);
                 self.asm.jcc(CC_E, done_iter);
                 self.asm.mov_r_mem(RCX, R11, 0);
-                self.emit_array_entry_lookup(slow);
+                self.emit_array_entry_lookup(false, slow);
                 self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, mark_done);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
@@ -13684,6 +13911,31 @@ impl<'a> Compiler<'a> {
                         self.asm.sub_ri(R_SP, VAL_SIZE);
                         self.asm.jmp(cont);
                     }
+                    self.asm.bind(full_slow);
+                    self.emit_step_op_call(op_pc, false);
+                    self.asm.jmp(cont);
+                }
+                Stub::SetIndexLeaf {
+                    label,
+                    op_pc,
+                    pop_all,
+                    cont,
+                } => {
+                    self.asm.bind(label);
+                    let full_slow = self.asm.label();
+                    self.asm.mov_rr(RDI, R_RT);
+                    self.asm.mov_rr(RSI, R_HEAP);
+                    self.asm.lea_mem(RDX, R_SP, -3 * VAL_SIZE);
+                    self.asm.lea_mem(RCX, R_SP, -2 * VAL_SIZE);
+                    self.asm.lea_mem(R8, R_SP, -VAL_SIZE);
+                    self.asm.mov_ri32(R9, u32::from(pop_all));
+                    self.asm
+                        .call_abs(helper_set_index_leaf as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_E, full_slow);
+                    self.asm
+                        .sub_ri(R_SP, if pop_all { 3 * VAL_SIZE } else { 2 * VAL_SIZE });
+                    self.asm.jmp(cont);
                     self.asm.bind(full_slow);
                     self.emit_step_op_call(op_pc, false);
                     self.asm.jmp(cont);
@@ -16747,5 +16999,118 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "-1951|1,-1,true,true,-1,0,-43,2147483647,-1661992961");
+    }
+
+    #[test]
+    fn jit_dense_set_index_and_array_slice_concat_leaves() {
+        let out = run_js(
+            r##"
+            function writePop(a, i, v) { a[i] = v; }
+            function writeVal(a, i, v) { return (a[i] = v); }
+            function doSlice(a, s, e) { return a.slice(s, e); }
+            function doSlice1(a, s) { return a.slice(s); }
+            function doSlice0(a) { return a.slice(); }
+            function doConcat(a, b, c) { return a.concat(b, c); }
+
+            const dense = [1, 2, 3, 4];
+            let retCheck = "";
+            for (let i = 0; i < 64; i++) {
+                const idx = i & 3;
+                writePop(dense, idx, i);
+                writePop(dense, idx, "s" + i);
+                writePop(dense, idx, { k: i });
+                writePop(dense, idx, dense[idx]);
+                const r = writeVal(dense, idx, i & 1 ? "v" + i : i);
+                if (i === 63) retCheck = String(r);
+            }
+            const denseSnap = dense.join(",");
+
+            const hole = [1, , 3];
+            const append = [10, 20];
+            const oob = [1, 2];
+            const neg = [1, 2];
+            const flt = [1, 2];
+            const frozen = Object.freeze([5, 6]);
+            for (let i = 0; i < 32; i++) {
+                writePop(hole, 1, 9);
+                writePop(append, append.length, i);
+                writePop(oob, 10, 7);
+                writePop(neg, -1, 99);
+                writePop(flt, 1.5, 42);
+                writePop(frozen, 0, 88);
+            }
+            const fallbacks = [
+                hole.join(","),
+                append.length,
+                oob.length + ":" + oob[10],
+                neg[-1],
+                flt[1.5],
+                frozen[0],
+            ].join("|");
+
+            const base = [10, 20, 30, 40, 50];
+            const sparse = [1, , 3];
+            let sPos = "";
+            let sNeg = "";
+            let sOmit = "";
+            let sOut = "";
+            let sSparseHole = false;
+            for (let i = 0; i < 64; i++) {
+                sPos = doSlice(base, 1, 3).join(",");
+                sNeg = doSlice(base, -3, -1).join(",");
+                sOmit = doSlice0(base).join(",") + ";" + doSlice1(base, -2).join(",") + ";" + doSlice(base, undefined, 2).join(",");
+                sOut = doSlice(base, 10, 20).join(",") + ";" + doSlice(base, 3, 1).join(",");
+                sSparseHole = !(1 in doSlice(sparse, 0, 3));
+            }
+
+            const unspreadable = [7, 8];
+            unspreadable[Symbol.isConcatSpreadable] = false;
+            const spreadObj = { 0: "a", 1: "b", length: 2, [Symbol.isConcatSpreadable]: true };
+            let cBasic = "";
+            let cNested = "";
+            let cOverride = "";
+            let cSparseHole = false;
+            for (let i = 0; i < 64; i++) {
+                cBasic = doConcat([1, 2], [3, 4], "x").join(",");
+                const nested = doConcat([1], [[2, 3]], null);
+                cNested = nested.length + ":" + Array.isArray(nested[1]) + ":" + nested[1].join("-") + ":" + nested[2];
+                const ov1 = doConcat([0], unspreadable, spreadObj);
+                cOverride = ov1.length + ":" + Array.isArray(ov1[1]) + ":" + ov1[2] + ":" + ov1[3];
+                cSparseHole = !(1 in doConcat(sparse, [4], 5));
+            }
+
+            let cProtoOverride = "";
+            Array.prototype[Symbol.isConcatSpreadable] = false;
+            try {
+                for (let i = 0; i < 32; i++) {
+                    const po = doConcat([1, 2], [3], 4);
+                    cProtoOverride = po.length + ":" + Array.isArray(po[0]) + ":" + Array.isArray(po[1]) + ":" + po[2];
+                }
+            } finally {
+                delete Array.prototype[Symbol.isConcatSpreadable];
+            }
+
+            document.getElementById("out").textContent = [
+                retCheck,
+                denseSnap,
+                fallbacks,
+                sPos,
+                sNeg,
+                sOmit,
+                sOut,
+                sSparseHole,
+                cBasic,
+                cNested,
+                cOverride,
+                cSparseHole,
+                cProtoOverride,
+            ].join("#");
+            "##,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "v63#60,v61,62,v63#1,9,3|34|11:7|99|42|5#20,30#30,40#10,20,30,40,50;40,50;10,20#;#true#1,2,3,4,x#3:true:2-3:null#4:true:a:b#true#3:true:true:4"
+        );
     }
 }

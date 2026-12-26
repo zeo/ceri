@@ -4510,7 +4510,7 @@ fn collect_anchor_candidates(
     target: &AnchoredTarget,
     base_style: &Style,
     base_data: &crate::css::AnchorStyleData,
-    custom_properties: Option<&std::collections::BTreeMap<String, String>>,
+    custom_properties: Option<&crate::css::CustomProps>,
 ) -> Vec<(Box<Style>, crate::css::AnchorStyleData)> {
     let mut candidates: Vec<(Box<Style>, crate::css::AnchorStyleData)> =
         Vec::with_capacity(1 + base_data.try_fallbacks.len());
