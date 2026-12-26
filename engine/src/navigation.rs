@@ -13736,6 +13736,59 @@ r.join('|')"#
     }
 
     #[test]
+    fn observers_look_again_once_the_layout_or_what_they_observe_changes() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } div { height: 50px } #far { margin-top: 2000px }</style><div id="near"></div><div id="hidden" style="display: none"></div><div id="far"></div><p id="status">idle</p><script>
+                const get = (id) => document.getElementById(id);
+                globalThis.log = [];
+                globalThis.sizes = new ResizeObserver((entries) => entries.forEach((entry) => log.push(entry.target.id + "=" + entry.contentRect.height)));
+                globalThis.seen = new IntersectionObserver((entries) => entries.forEach((entry) => log.push(entry.target.id + ":" + entry.isIntersecting)));
+                for (const id of ["hidden", "far"]) { sizes.observe(get(id)); seen.observe(get(id)); }
+            </script>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("observer page should load");
+        for (step, expected) in [
+            ("", "far=50,hidden:false,far:false"),
+            ("", ""),
+            (
+                "sizes.observe(get('near')); seen.observe(get('near'))",
+                "near=50,near:true",
+            ),
+            (
+                "get('hidden').style.display = 'block'",
+                "hidden=50,hidden:true",
+            ),
+            ("scrollTo(0, 1900)", "hidden:false,far:true,near:false"),
+            ("", ""),
+        ] {
+            let page = browser.page.as_mut().expect("page should be loaded");
+            page.runtime.execute(step).expect("step should run");
+            browser.advance_time(16).expect("rendering step");
+            let page = browser.page.as_mut().expect("page should be loaded");
+            page.runtime
+                .execute("get('status').firstChild.data = log.splice(0).join(',')")
+                .expect("log should be read");
+            let document = browser.document().expect("document should exist");
+            let document = document.borrow();
+            let status = document.find_element_by_id("status").expect("status");
+            assert_eq!(
+                document.element_text_content(status).as_deref(),
+                Some(expected),
+                "after {step:?}"
+            );
+        }
+    }
+
+    #[test]
     fn intersection_observers_all_read_one_layout_before_their_callbacks() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } div { height: 10px }</style><div id="one"></div><div id="two"></div><div id="three"></div><p id="status">idle</p><script>

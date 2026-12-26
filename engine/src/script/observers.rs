@@ -6,7 +6,7 @@ use super::realm::{Builder, Native};
 use super::*;
 use crate::css::{ContentVisibility, Display, Position};
 use crate::dom::{Mutation, MutationEntry};
-use crate::layout::{BoxGeometry, Rect};
+use crate::layout::{BoxGeometry, LayoutDocument, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObserverKind {
@@ -151,6 +151,8 @@ pub(super) struct ObserverRecord {
     observations: Vec<Observation>,
     queue: Vec<Value>,
     intersection: IntersectionConfig,
+    // the layout every observed element was last looked at in
+    looked: Weak<LayoutDocument>,
 }
 
 impl ObserverRecord {
@@ -284,6 +286,7 @@ impl ScriptRuntime {
                 observations: Vec::new(),
                 queue: Vec::new(),
                 intersection,
+                looked: Weak::new(),
             },
         );
         Ok(Value::Object(object))
@@ -517,7 +520,10 @@ impl ScriptRuntime {
                         record.observations[index] = observation;
                     }
                     (Some(_), _) => {}
-                    (None, _) => record.observations.push(observation),
+                    (None, _) => {
+                        record.observations.push(observation);
+                        record.looked = Weak::new();
+                    }
                 }
                 record.held = record.object.upgrade();
             }
@@ -816,7 +822,30 @@ impl ScriptRuntime {
         self.drain_microtasks()
     }
 
+    // whether an observer may find something new: what it reports follows from the layout alone,
+    // but for the elements of a frame, which has a layout of its own
+    fn looks_again(&mut self, id: u32) -> bool {
+        let layout = self.measure_layout();
+        let record = &self.observers[&id];
+        if layout
+            .as_ref()
+            .is_some_and(|layout| std::ptr::eq(record.looked.as_ptr(), Rc::as_ptr(layout)))
+        {
+            return false;
+        }
+        let framed = (record.observations.iter())
+            .any(|observation| self.frame_of_node(observation.node()).is_some());
+        let looked = layout.filter(|_| !framed);
+        if let Some(record) = self.observers.get_mut(&id) {
+            record.looked = looked.as_ref().map(Rc::downgrade).unwrap_or_default();
+        }
+        true
+    }
+
     fn resize_entries(&mut self, id: u32) -> Vec<Value> {
+        if !self.looks_again(id) {
+            return Vec::new();
+        }
         let nodes = self.observers[&id]
             .observations
             .iter()
@@ -954,16 +983,16 @@ impl ScriptRuntime {
 
     // where an inline element with nothing in it stands: it makes no box, but pages put one
     // after a list to learn when its end comes into view
-    fn empty_place(&self, node: NodeId) -> Option<Rect> {
-        let shown = |node: NodeId| {
-            self.with_style(node, |style, _| {
+    fn empty_place(&mut self, node: NodeId) -> Option<Rect> {
+        let shown = |runtime: &mut Self, node: NodeId| {
+            runtime.with_computed_styles(Some(node), |stylesheet, document, state| {
+                let (style, _) = stylesheet.computed_style(document, node, state)?;
                 (style.display != Display::None
                     && style.content_visibility == ContentVisibility::Visible)
                     .then_some(style.display)
             })
-            .flatten()
         };
-        if shown(node)? != Display::Inline {
+        if shown(self, node)? != Display::Inline {
             return None;
         }
         let (before, holders) = {
@@ -984,7 +1013,7 @@ impl ScriptRuntime {
         };
         let mut start = None;
         for holder in holders {
-            shown(holder)?;
+            shown(self, holder)?;
             if let Some(rect) = self.bounding_box(holder) {
                 start = Some((rect.x, rect.y));
                 break;
@@ -1004,6 +1033,9 @@ impl ScriptRuntime {
     }
 
     fn intersection_entries(&mut self, id: u32) -> Vec<Value> {
+        if !self.looks_again(id) {
+            return Vec::new();
+        }
         let config = self.observers[&id].intersection.clone();
         let nodes = self.observers[&id]
             .observations
