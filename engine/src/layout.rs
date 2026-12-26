@@ -15823,12 +15823,14 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let wraps_at = available_main.or(Some(most_main).filter(|most| most.is_finite()));
     match wraps_at.filter(|_| wrap) {
         Some(limit) => {
+            // the sum lands a rounding error past a container measured from the same items
+            let slack = 1.0 / 64.0 / crate::font::device_scale();
             let mut start = 0_usize;
             let mut used = 0.0;
             for (index, item) in items.iter().enumerate() {
                 let outer = item.outer_hypothetical(row);
                 let gap = if index == start { 0.0 } else { main_gap };
-                if index > start && used + gap + outer > limit {
+                if index > start && used + gap + outer > limit + slack {
                     lines.push(start..index);
                     start = index;
                     used = outer;
@@ -41337,6 +41339,16 @@ mod tests {
                 "<i style='display: block; width: 15px; word-break: break-all'>AAA</i>"
             ),
             [[0.0, 0.0, 15.0, 20.0]]
+        );
+    }
+
+    #[test]
+    fn items_that_fill_a_wrapping_row_to_a_rounding_error_stay_in_it() {
+        assert_eq!(
+            measured_in_squares(
+                "<div style='display: flex; flex-wrap: wrap; column-gap: 4px; width: 347.7045px'><i style='width: 258.5468px; height: 5px'></i><i style='width: 85.1579px'></i></div>"
+            )[1][1],
+            0.0
         );
     }
 
