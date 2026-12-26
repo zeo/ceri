@@ -7759,6 +7759,36 @@ b
         clipboard.text.borrow().clone()
     }
 
+    #[test]
+    fn a_press_on_what_covers_a_text_field_stays_out_of_the_field() {
+        let (mut host, _) = prose_host(
+            "<style>body { margin: 0 } textarea { position: absolute; left: 0; top: 0; \
+             width: 200px; height: 80px } i { position: absolute; left: 0; top: 0; width: 40px; \
+             height: 80px; user-select: none } .through { pointer-events: none }</style>\
+             <textarea id=field>some words</textarea><i id=cover></i>",
+            320.0,
+            120.0,
+        );
+        let mut focused = |x: f32, clicks: usize| {
+            said(&mut host, "document.activeElement.blur()");
+            for _ in 0..clicks {
+                press(&mut host, (x, 10.0));
+                release(&mut host, (x, 10.0));
+            }
+            said(&mut host, "document.activeElement.id")
+        };
+        assert_eq!(focused(20.0, 1), "");
+        assert_eq!(focused(20.0, 2), "");
+        assert_eq!(focused(60.0, 1), "field");
+        said(
+            &mut host,
+            "document.activeElement.blur(); cover.className = 'through'",
+        );
+        press(&mut host, (20.0, 10.0));
+        release(&mut host, (20.0, 10.0));
+        assert_eq!(said(&mut host, "document.activeElement.id"), "field");
+    }
+
     const TWO_PARAGRAPHS: &str = "<style>p { margin: 0 0 8px; font-size: 16px; }</style><script>const hidden = 'script text';</script><p>first para</p><p>second line</p>";
 
     #[test]

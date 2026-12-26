@@ -4510,7 +4510,7 @@ impl Browser {
         let (frame, (px, py)) =
             (inner.as_ref()).map_or((None, (x, y)), |inner| (Some(inner.owner), inner.point));
         let caret = self.read_document(viewport, frame, |layout, document, nodes| {
-            let (node, offset) = layout.control_text_offset_at(px, py).or_else(|| {
+            let (node, offset) = layout.pressed_control_at(document, px, py).or_else(|| {
                 let (host, _) = host?;
                 let host = nodes.map_or(Some(host), |nodes| nodes.copy(host))?;
                 let place = layout.host_place_at(document, host, px, py)?;
@@ -4707,7 +4707,7 @@ impl Browser {
         };
         // a control and a point off every box start no selection of the document's text
         let pressed = self.read_document(viewport, frame, |layout, document, nodes| {
-            if layout.control_text_offset_at(x_in, y_in).is_some() {
+            if layout.pressed_control_at(document, x_in, y_in).is_some() {
                 return Some((true, None));
             }
             let Some(hit) =
@@ -4777,7 +4777,12 @@ impl Browser {
             return Ok(false);
         };
         let found = self.read_document(viewport, frame, |layout, document, nodes| {
-            if let Some((node, offset)) = layout.control_text_offset_at(x, y) {
+            let control = if extend {
+                layout.control_text_offset_at(x, y)
+            } else {
+                layout.pressed_control_at(document, x, y)
+            };
+            if let Some((node, offset)) = control {
                 return Some(TextHit::Control(page_node(nodes, node)?, offset));
             }
             let (node, offset) = layout.prose_text_offset_at(x, y, extend).or_else(|| {
@@ -4842,7 +4847,7 @@ impl Browser {
             return Ok(false);
         };
         let found = self.read_document(viewport, frame, |layout, document, nodes| {
-            if let Some((node, offset)) = layout.control_text_offset_at(x, y) {
+            if let Some((node, offset)) = layout.pressed_control_at(document, x, y) {
                 return Some(TextHit::Control(page_node(nodes, node)?, offset));
             }
             let (node, offset) = layout.prose_text_offset_at(x, y, false)?;

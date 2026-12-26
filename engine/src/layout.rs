@@ -6181,6 +6181,20 @@ impl LayoutDocument {
         ))
     }
 
+    // the same for a press, which reaches no control under something else
+    pub(crate) fn pressed_control_at(
+        &self,
+        document: &Document,
+        x: f32,
+        y: f32,
+    ) -> Option<(NodeId, usize)> {
+        let found = self.control_text_offset_at(x, y)?;
+        let hit = self.hit_test_where(x, y, |node| is_inert(document, node))?;
+        document
+            .is_inclusive_ancestor(found.0, hit)
+            .then_some(found)
+    }
+
     // the x of a caret in a text area, in the space of its runs
     pub(crate) fn caret_x(&self, node: NodeId, caret: usize) -> Option<f32> {
         let runs = runs_with_bases(&find_control(&self.root, node)?.text);
