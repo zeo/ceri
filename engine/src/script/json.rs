@@ -129,6 +129,8 @@ impl<'a> JsonParser<'a> {
     #[inline]
     fn build_object_inline4(&self, shape: Rc<Shape>, values: [Value; 4], len: usize) -> JsObject {
         if let (Some(heap), Some(proto)) = (self.heap, self.object_proto) {
+            // from_shape_raw_values moves values[0..len] out via ptr::read
+            let values = std::mem::ManuallyDrop::new(values);
             return unsafe {
                 JsObject::from_shape_raw_values(
                     heap,

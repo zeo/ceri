@@ -191,9 +191,10 @@ impl<'a> Tokenizer<'a> {
     }
 
     // where the needle is at or after an offset, or the end of the source
-    fn find(&self, from: usize, needle: char) -> usize {
-        self.source[from..]
-            .find(needle)
+    fn find(&self, from: usize, needle: u8) -> usize {
+        self.source.as_bytes()[from..]
+            .iter()
+            .position(|&byte| byte == needle)
             .map_or(self.source.len(), |found| from + found)
     }
 
@@ -201,10 +202,10 @@ impl<'a> Tokenizer<'a> {
     pub(super) fn next(&mut self, cdata: bool) -> Option<Token<'a>> {
         loop {
             let start = self.at;
-            let mut open = self.find(start, '<');
+            let mut open = self.find(start, b'<');
             // a < that starts nothing is text
             while open < self.source.len() && !self.starts_markup(open) {
-                open = self.find(open + 1, '<');
+                open = self.find(open + 1, b'<');
             }
             if open > start {
                 self.at = open;
@@ -259,7 +260,7 @@ impl<'a> Tokenizer<'a> {
 
     // a comment of everything up to the next >
     fn bogus_comment(&mut self, from: usize) -> Token<'a> {
-        let close = self.find(from, '>');
+        let close = self.find(from, b'>');
         self.at = close + 1;
         self.end_at_most(close);
         Token::Comment(without_nul(&self.source[from..close]).into_owned())
@@ -366,7 +367,7 @@ impl<'a> Tokenizer<'a> {
             }
             _ => broken = self.byte(cursor) != Some(b'>'),
         }
-        let close = self.find(cursor.min(self.source.len()), '>');
+        let close = self.find(cursor.min(self.source.len()), b'>');
         self.at = close + 1;
         self.end_at_most(close);
         Token::Doctype {
@@ -450,7 +451,7 @@ impl<'a> Tokenizer<'a> {
             self.skip_space(&mut after);
             match self.byte(after) {
                 Some(quote @ (b'"' | b'\'')) => {
-                    let close = self.find(after + 1, quote as char);
+                    let close = self.find(after + 1, quote);
                     value = &self.source[after + 1..close];
                     after = close + 1;
                 }
@@ -489,7 +490,7 @@ impl<'a> Tokenizer<'a> {
             _ => {
                 let mut cursor = start;
                 loop {
-                    let open = self.find(cursor, '<');
+                    let open = self.find(cursor, b'<');
                     if open == self.source.len() {
                         break None;
                     }
@@ -537,7 +538,7 @@ impl<'a> Tokenizer<'a> {
     fn script_end(&self, start: usize) -> Option<usize> {
         let mut cursor = start;
         loop {
-            let open = self.find(cursor, '<');
+            let open = self.find(cursor, b'<');
             if self.closes(open, "script") {
                 return Some(open);
             }
@@ -555,7 +556,7 @@ impl<'a> Tokenizer<'a> {
             let mut inside = open + 4;
             let mut nested = false;
             while inside < comment_end {
-                let tag = self.find(inside, '<').min(comment_end);
+                let tag = self.find(inside, b'<').min(comment_end);
                 if tag == comment_end {
                     break;
                 }

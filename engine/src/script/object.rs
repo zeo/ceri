@@ -1319,6 +1319,16 @@ impl PropIc {
     }
 
     #[inline]
+    pub(super) fn mono_own_data0(&self) -> Option<(u32, u16)> {
+        let entry = unsafe { (*self.0.get()).mono.entries[0] };
+        if entry.kind == MONO_OWN_DATA && entry.shape_id != 0 {
+            Some((entry.shape_id, entry.index))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub(super) fn is_string_length(&self) -> bool {
         let inner = unsafe { &*self.0.get() };
         if inner.mono.entries[0].kind == MONO_STRING_LENGTH {
@@ -1828,6 +1838,29 @@ impl JsObject {
     ) -> Self {
         debug_assert_eq!(shape.keys.len(), 4);
         let shape_id = shape.id;
+        Self {
+            shape,
+            properties,
+            prototype,
+            shape_id,
+            jit_flags: JIT_FLAG_ORDINARY,
+            extensible: true,
+            realm: 0,
+            class: ObjectClass::Ordinary,
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn from_shape_raw_up_to4(
+        heap: &super::heap::Heap,
+        shape: Rc<Shape>,
+        src: *const Value,
+        prototype: Option<ObjectHandle>,
+    ) -> Self {
+        let count = shape.keys.len();
+        debug_assert!(count <= 4);
+        let shape_id = shape.id;
+        let properties = unsafe { Properties::from_raw_values_up_to4(heap, src, count) };
         Self {
             shape,
             properties,

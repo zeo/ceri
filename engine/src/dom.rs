@@ -179,6 +179,16 @@ impl Attributes {
         self.class_index = std::num::NonZeroU32::new((index + 1) as u32);
         let raw = self.entries[index].1.as_str();
         let bytes = raw.as_bytes();
+        if bytes.is_empty() {
+            self.class_bloom = 0;
+            self.class_spans = ClassSpans::Empty;
+            return;
+        }
+        if !bytes.iter().any(u8::is_ascii_whitespace) {
+            self.class_bloom = class_bloom_mask(raw);
+            self.class_spans = ClassSpans::One(0, bytes.len() as u32);
+            return;
+        }
         let mut cursor = 0usize;
         let mut bloom = 0u64;
         let mut first: Option<(u32, u32)> = None;
@@ -5327,6 +5337,41 @@ mod tests {
             tokens::decode_text("a & b &rsquo;c&unknown; &nbsp;d", tokens::Nul::Dropped),
             "a & b \u{2019}c&unknown; \u{00a0}d"
         );
+    }
+
+    #[test]
+    fn class_cache_handles_empty_single_and_whitespace_only_values() {
+        let mut element = Element::new("div");
+        element.attrs.insert("class".to_string(), String::new());
+        assert_eq!(element.class_bloom(), 0);
+        assert!(element.classes().next().is_none());
+
+        element
+            .attrs
+            .insert("class".to_string(), "solo".to_string());
+        assert_eq!(element.class_bloom(), class_bloom_mask("solo"));
+        assert_eq!(element.classes().collect::<Vec<_>>(), vec!["solo"]);
+        assert!(element.has_class("solo"));
+        assert!(!element.has_class("other"));
+
+        element
+            .attrs
+            .insert("class".to_string(), " \t\n\r\u{000c}".to_string());
+        assert_eq!(element.class_bloom(), 0);
+        assert!(element.classes().next().is_none());
+    }
+
+    #[test]
+    fn tokenizer_byte_find_handles_multibyte_utf8_and_quotes() {
+        let document = Document::parse_markup(
+            "<p id='p' title=\"caf\u{00e9} \u{2603} > ok\" data-alt='a \u{4e2d} b'>x < y \u{1f600} z</p>",
+        )
+        .expect("document should parse");
+        let p = document.find_element_by_id("p").expect("p");
+        let element = document.element(p).expect("element");
+        assert_eq!(element.attr("title"), Some("caf\u{00e9} \u{2603} > ok"));
+        assert_eq!(element.attr("data-alt"), Some("a \u{4e2d} b"));
+        assert_eq!(document.text_content(p), "x < y \u{1f600} z");
     }
 
     #[test]

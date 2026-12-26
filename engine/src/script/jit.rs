@@ -59,6 +59,8 @@ pub(super) const R_CTX: u8 = R15;
 
 pub(super) const XMM0: u8 = 0;
 pub(super) const XMM1: u8 = 1;
+pub(super) const XMM2: u8 = 2;
+pub(super) const XMM3: u8 = 3;
 
 // condition codes for 0F 8x rel32
 pub(super) const CC_O: u8 = 0x0;
@@ -77,16 +79,16 @@ pub(super) const CC_G: u8 = 0xF;
 
 // layout constants checked at compile time and verified by heap::tests
 pub(super) const VAL_SIZE: i32 = 16;
-const ENTRY_OBJ_SIZE: usize = std::mem::size_of::<Entry<JsObject>>();
-const OFF_ENTRY_BORROW: i32 = offset_of!(Entry<JsObject>, borrow) as i32;
+pub(super) const ENTRY_OBJ_SIZE: usize = std::mem::size_of::<Entry<JsObject>>();
+pub(super) const OFF_ENTRY_BORROW: i32 = offset_of!(Entry<JsObject>, borrow) as i32;
 const OFF_ENTRY_VAL: i32 = offset_of!(Entry<JsObject>, value) as i32;
-const OFF_OBJ_PROPS_PTR: i32 =
+pub(super) const OFF_OBJ_PROPS_PTR: i32 =
     OFF_ENTRY_VAL + offset_of!(JsObject, properties) as i32 + offset_of!(Properties, ptr) as i32;
 const OFF_OBJ_PROPS_CAP: i32 =
     OFF_ENTRY_VAL + offset_of!(JsObject, properties) as i32 + offset_of!(Properties, cap) as i32;
 const OFF_OBJ_PROTOTYPE: i32 = OFF_ENTRY_VAL + offset_of!(JsObject, prototype) as i32;
-const OFF_OBJ_SHAPE_ID: i32 = OFF_ENTRY_VAL + offset_of!(JsObject, shape_id) as i32;
-const OFF_OBJ_JIT_FLAGS: i32 = OFF_ENTRY_VAL + offset_of!(JsObject, jit_flags) as i32;
+pub(super) const OFF_OBJ_SHAPE_ID: i32 = OFF_ENTRY_VAL + offset_of!(JsObject, shape_id) as i32;
+pub(super) const OFF_OBJ_JIT_FLAGS: i32 = OFF_ENTRY_VAL + offset_of!(JsObject, jit_flags) as i32;
 
 const MONO_ENTRY_SIZE: i32 = std::mem::size_of::<MonoEntry>() as i32;
 const OFF_MONO_SHAPE_ID: i32 = offset_of!(MonoEntry, shape_id) as i32;
@@ -95,17 +97,17 @@ const OFF_MONO_INDEX: i32 = offset_of!(MonoEntry, index) as i32;
 const OFF_MONO_KIND: i32 = offset_of!(MonoEntry, kind) as i32;
 const OFF_MONO_WRITABLE: i32 = offset_of!(MonoEntry, writable) as i32;
 
-const OFF_HEAP_ID: i32 = Heap::OFF_ID as i32;
-const OFF_HEAP_OBJ_CHUNKS: i32 = Heap::OFF_OBJECTS_CHUNKS as i32;
-const OFF_HEAP_ARR_CHUNKS: i32 = Heap::OFF_ARRAYS_CHUNKS as i32;
-const ENTRY_ARR_SIZE: usize = std::mem::size_of::<Entry<ArrayData>>();
-const OFF_ARR_ENTRY_BORROW: i32 = offset_of!(Entry<ArrayData>, borrow) as i32;
+pub(super) const OFF_HEAP_ID: i32 = Heap::OFF_ID as i32;
+pub(super) const OFF_HEAP_OBJ_CHUNKS: i32 = Heap::OFF_OBJECTS_CHUNKS as i32;
+pub(super) const OFF_HEAP_ARR_CHUNKS: i32 = Heap::OFF_ARRAYS_CHUNKS as i32;
+pub(super) const ENTRY_ARR_SIZE: usize = std::mem::size_of::<Entry<ArrayData>>();
+pub(super) const OFF_ARR_ENTRY_BORROW: i32 = offset_of!(Entry<ArrayData>, borrow) as i32;
 const OFF_ARR_ENTRY_VAL: i32 = offset_of!(Entry<ArrayData>, value) as i32;
-const OFF_ARR_PTR: i32 =
+pub(super) const OFF_ARR_PTR: i32 =
     OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, values) as i32 + offset_of!(ArrayVec, ptr) as i32;
-const OFF_ARR_LEN: i32 =
+pub(super) const OFF_ARR_LEN: i32 =
     OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, values) as i32 + offset_of!(ArrayVec, len) as i32;
-const OFF_ARR_EXTRA: i32 = OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, extra) as i32;
+pub(super) const OFF_ARR_EXTRA: i32 = OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, extra) as i32;
 const OFF_ARR_REALM: i32 = OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, realm) as i32;
 
 pub(super) const MAX_FAST_FRAMES: usize = 64;
@@ -573,6 +575,7 @@ pub(super) struct JitCode {
     _slab: Rc<ExecSlab>,
     _call_ics: Box<[std::cell::UnsafeCell<CallIcPair>]>,
     _global_ics: Box<[std::cell::UnsafeCell<GlobalIc>]>,
+    _shapes: Box<[Rc<super::object::Shape>]>,
     ptr: *const u8,
     pc_offsets: Box<[u32]>,
 }
@@ -902,7 +905,7 @@ impl Asm {
         }
     }
 
-    fn mov_r32_mem(&mut self, dst: u8, base: u8, disp: i32) {
+    pub(super) fn mov_r32_mem(&mut self, dst: u8, base: u8, disp: i32) {
         self.rex_if(0, dst, 0, base);
         self.emit(0x8B);
         self.emit_mem(dst, base, disp);
@@ -957,7 +960,7 @@ impl Asm {
         self.emit_mem(src, base, disp);
     }
 
-    fn mov_r_sib(&mut self, dst: u8, base: u8, index: u8, scale_shift: u8, disp: i32) {
+    pub(super) fn mov_r_sib(&mut self, dst: u8, base: u8, index: u8, scale_shift: u8, disp: i32) {
         self.rex(1, dst, index, base);
         self.emit(0x8B);
         self.emit_mem_sib(dst, base, index, scale_shift, disp);
@@ -969,7 +972,7 @@ impl Asm {
         self.emit_mem(dst, base, disp);
     }
 
-    fn lea_sib(&mut self, dst: u8, base: u8, index: u8, scale_shift: u8, disp: i32) {
+    pub(super) fn lea_sib(&mut self, dst: u8, base: u8, index: u8, scale_shift: u8, disp: i32) {
         self.rex(1, dst, index, base);
         self.emit(0x8D);
         self.emit_mem_sib(dst, base, index, scale_shift, disp);
@@ -1005,7 +1008,7 @@ impl Asm {
         self.alu_ri(5, r, imm);
     }
 
-    fn add_rr(&mut self, dst: u8, src: u8) {
+    pub(super) fn add_rr(&mut self, dst: u8, src: u8) {
         self.rex(1, src, 0, dst);
         self.emit(0x01);
         self.modrm(3, src, dst);
@@ -1128,21 +1131,21 @@ impl Asm {
         self.modrm(3, src, dst);
     }
 
-    fn shl_ri(&mut self, r: u8, n: u8) {
+    pub(super) fn shl_ri(&mut self, r: u8, n: u8) {
         self.rex(1, 0, 0, r);
         self.emit(0xC1);
         self.modrm(3, 4, r);
         self.emit(n);
     }
 
-    fn shr_ri(&mut self, r: u8, n: u8) {
+    pub(super) fn shr_ri(&mut self, r: u8, n: u8) {
         self.rex(1, 0, 0, r);
         self.emit(0xC1);
         self.modrm(3, 5, r);
         self.emit(n);
     }
 
-    fn shr_r32_ri(&mut self, r: u8, n: u8) {
+    pub(super) fn shr_r32_ri(&mut self, r: u8, n: u8) {
         self.rex_if(0, 0, 0, r);
         self.emit(0xC1);
         self.modrm(3, 5, r);
@@ -1246,14 +1249,14 @@ impl Asm {
         self.emit_mem(r, base, disp);
     }
 
-    fn cmp_r16_mem(&mut self, r: u8, base: u8, disp: i32) {
+    pub(super) fn cmp_r16_mem(&mut self, r: u8, base: u8, disp: i32) {
         self.emit(0x66);
         self.rex_if(0, r, 0, base);
         self.emit(0x3B);
         self.emit_mem(r, base, disp);
     }
 
-    fn cmp_r32_mem(&mut self, r: u8, base: u8, disp: i32) {
+    pub(super) fn cmp_r32_mem(&mut self, r: u8, base: u8, disp: i32) {
         self.rex_if(0, r, 0, base);
         self.emit(0x3B);
         self.emit_mem(r, base, disp);
@@ -1272,7 +1275,7 @@ impl Asm {
         self.emit(imm);
     }
 
-    fn cmp_m32_imm(&mut self, base: u8, disp: i32, imm: i32) {
+    pub(super) fn cmp_m32_imm(&mut self, base: u8, disp: i32, imm: i32) {
         self.rex_if(0, 0, 0, base);
         self.emit(0x81);
         self.emit_mem(7, base, disp);
@@ -1304,7 +1307,7 @@ impl Asm {
         self.modrm(3, b, a);
     }
 
-    fn test_m8_imm(&mut self, base: u8, disp: i32, imm: u8) {
+    pub(super) fn test_m8_imm(&mut self, base: u8, disp: i32, imm: u8) {
         self.rex_if(0, 0, 0, base);
         self.emit(0xF6);
         self.emit_mem(0, base, disp);
@@ -1358,7 +1361,7 @@ impl Asm {
         self.modrm(3, dst, src);
     }
 
-    fn addsd(&mut self, dst: u8, src: u8) {
+    pub(super) fn addsd(&mut self, dst: u8, src: u8) {
         self.sse_sd(0x58, dst, src);
     }
 
@@ -1806,6 +1809,14 @@ extern "sysv64-unwind" fn helper_clone_in_place(ptr: *mut Value) {
     unsafe {
         let copy = (*ptr).clone();
         std::ptr::write(ptr, copy);
+    }
+}
+
+pub(super) extern "sysv64-unwind" fn helper_copy_slot(dst: *mut Value, src: *const Value) {
+    unsafe {
+        let copy = (*src).clone();
+        drop_slot_fast(dst);
+        std::ptr::write(dst, copy);
     }
 }
 
@@ -2563,17 +2574,27 @@ extern "sysv64-unwind" fn helper_new_object(
     }
 }
 
-extern "sysv64-unwind" fn helper_make_object(
+extern "sysv64-unwind" fn helper_make_object4(
     rt: *const ScriptRuntime,
     heap: *const Heap,
-    code: *const Code,
-    template: u32,
+    shape_ptr: *const super::object::Shape,
     src_ptr: *mut Value,
-    out_ptr: *mut Value,
 ) {
     unsafe {
-        let obj = (*rt).jit_make_object(&*heap, &*code, template, src_ptr);
-        std::ptr::write(out_ptr, obj);
+        let obj = (*rt).jit_make_object4(&*heap, shape_ptr, src_ptr);
+        std::ptr::write(src_ptr, obj);
+    }
+}
+
+extern "sysv64-unwind" fn helper_make_object_pre(
+    rt: *const ScriptRuntime,
+    heap: *const Heap,
+    shape_ptr: *const super::object::Shape,
+    src_ptr: *mut Value,
+) {
+    unsafe {
+        let obj = (*rt).jit_make_object_pre(&*heap, shape_ptr, src_ptr);
+        std::ptr::write(src_ptr, obj);
     }
 }
 
@@ -9605,6 +9626,7 @@ struct Compiler<'a> {
     call_ic_next: usize,
     global_ics: Box<[std::cell::UnsafeCell<GlobalIc>]>,
     global_ic_next: usize,
+    shapes: Vec<Rc<super::object::Shape>>,
     stubs: Vec<Stub>,
     block_start: usize,
 }
@@ -9799,6 +9821,7 @@ impl<'a> Compiler<'a> {
             call_ic_next: 0,
             global_ics,
             global_ic_next: 0,
+            shapes: Vec::new(),
             stubs: Vec::new(),
             block_start: 0,
         }
@@ -11782,26 +11805,47 @@ impl<'a> Compiler<'a> {
         let mut op_pc = 0usize;
         let mut active_loop_end: Option<usize> = None;
         while op_pc < ops_len {
-            if active_loop_end.is_none()
-                && is_target[op_pc]
-                && let Some(plan) =
+            if active_loop_end.is_none() && is_target[op_pc] {
+                if let Some(plan) =
+                    super::jit_opt::match_prop_sum_loop(self.code, op_pc, &is_target)
+                {
+                    let baseline_head = self.asm.label();
+                    let entry_label = self.pc_labels[op_pc];
+                    let exit_label = self.pc_labels[plan.exit_pc];
+                    let epilogue = self.epilogue;
+                    super::jit_opt::emit_prop_sum_loop(
+                        &mut self.asm,
+                        &plan,
+                        entry_label,
+                        baseline_head,
+                        exit_label,
+                        epilogue,
+                    );
+                    self.asm.bind(baseline_head);
+                    self.block_start = op_pc;
+                    active_loop_end = Some(plan.backedge_pc);
+                } else if let Some(plan) =
                     super::jit_loop::match_numeric_for_loop(self.code, op_pc, &is_target)
-            {
-                let baseline_head = self.asm.label();
-                let entry_label = self.pc_labels[op_pc];
-                let exit_label = self.pc_labels[plan.exit_pc];
-                let epilogue = self.epilogue;
-                super::jit_loop::emit_numeric_for_loop(
-                    &mut self.asm,
-                    &plan,
-                    entry_label,
-                    baseline_head,
-                    exit_label,
-                    epilogue,
-                );
-                self.asm.bind(baseline_head);
-                self.block_start = op_pc;
-                active_loop_end = Some(plan.backedge_pc);
+                {
+                    let baseline_head = self.asm.label();
+                    let entry_label = self.pc_labels[op_pc];
+                    let exit_label = self.pc_labels[plan.exit_pc];
+                    let epilogue = self.epilogue;
+                    super::jit_loop::emit_numeric_for_loop(
+                        &mut self.asm,
+                        &plan,
+                        entry_label,
+                        baseline_head,
+                        exit_label,
+                        epilogue,
+                    );
+                    self.asm.bind(baseline_head);
+                    self.block_start = op_pc;
+                    active_loop_end = Some(plan.backedge_pc);
+                } else {
+                    self.asm.bind(self.pc_labels[op_pc]);
+                    self.block_start = op_pc;
+                }
             } else {
                 self.asm.bind(self.pc_labels[op_pc]);
                 if is_target[op_pc] {
@@ -11897,12 +11941,170 @@ impl<'a> Compiler<'a> {
                     _ => {}
                 }
             }
+            if let Op::GetRegProp { reg, name, ic } = op {
+                let mut end_pc = op_pc + 1;
+                let mut run = vec![(op_pc, name, ic)];
+                while end_pc < ops_len
+                    && !is_target[end_pc]
+                    && let Op::GetRegProp {
+                        reg: next_reg,
+                        name: next_name,
+                        ic: next_ic,
+                    } = self.code.ops[end_pc]
+                    && next_reg == reg
+                {
+                    run.push((end_pc, next_name, next_ic));
+                    end_pc += 1;
+                }
+                if run.len() >= 2 {
+                    self.emit_fused_reg_props(reg, &run, end_pc);
+                    op_pc = end_pc;
+                    continue;
+                }
+            }
             self.emit_op(op_pc, op);
             op_pc += 1;
         }
         self.asm.bind(self.pc_labels[ops_len]);
         self.emit_epilogue();
         self.emit_stubs();
+    }
+
+    fn emit_fused_reg_props(&mut self, reg: u16, ops: &[(usize, u32, u32)], end_pc: usize) {
+        let off = reg as i32 * VAL_SIZE;
+        let len = ops.len();
+        let misses: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
+        let getters: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
+        let full_slows: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
+        let reloads: Vec<Option<usize>> = (0..len)
+            .map(|i| (i > 0).then(|| self.asm.label()))
+            .collect();
+        let prop_bodies: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
+        let poly_probes: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
+        let matched: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
+        let not_data: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
+        let clone_slows: Vec<Option<usize>> = (0..len)
+            .map(|i| (i + 1 < len).then(|| self.asm.label()))
+            .collect();
+        let end_label = self.pc_labels[end_pc];
+
+        for (i, &(op_pc, name, ic)) in ops.iter().enumerate() {
+            let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
+            let cont = if i + 1 < len {
+                reloads[i + 1].expect("interior reload label")
+            } else {
+                end_label
+            };
+            self.stubs.push(Stub::GetPropSlow {
+                label: misses[i],
+                getter_slow: getters[i],
+                full_slow: full_slows[i],
+                op_pc,
+                name,
+                ic,
+                mode: 1,
+                ic_ptr,
+                recv_reg_or_local: Some((true, 0, reg)),
+                cont,
+            });
+        }
+
+        // validate receiver once: R8 = entry ptr, R10 = props_ptr, R11d = shape_id != 0
+        self.asm.cmp_m8_imm(R_REGS, off, VALUE_TAG_OBJECT);
+        self.asm.jcc(CC_NE, misses[0]);
+        self.asm.mov_r_mem(RCX, R_REGS, off + 8);
+        self.emit_object_entry_lookup(false, misses[0]);
+        self.asm.mov_r32_mem(R11, R8, OFF_OBJ_SHAPE_ID);
+        self.asm.test_r32(R11, R11);
+        self.asm.jcc(CC_E, misses[0]);
+        self.asm.test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_PROXY);
+        self.asm.jcc(CC_NE, misses[0]);
+        self.asm.mov_r_mem(R10, R8, OFF_OBJ_PROPS_PTR);
+
+        for (i, &(_, _, ic)) in ops.iter().enumerate() {
+            let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
+            self.asm.bind(prop_bodies[i]);
+            self.asm.mov_ri64(R9, ic_ptr as u64);
+            self.asm.cmp_r32_mem(R11, R9, OFF_MONO_SHAPE_ID);
+            self.asm.jcc(CC_NE, poly_probes[i]);
+
+            self.asm.bind(matched[i]);
+            self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_OWN_DATA);
+            self.asm.jcc(CC_NE, not_data[i]);
+            // add into RDX so R10 stays props_ptr for subsequent reads in the run
+            self.asm.movzx_r_m16(RDX, R9, OFF_MONO_INDEX);
+            self.asm.shl_ri(RDX, 4);
+            self.asm.add_rr(RDX, R10);
+            self.asm.movzx_r_m8(RAX, RDX, 0);
+            self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
+            self.asm.jcc(CC_AE, misses[i]);
+            self.asm.movdqu_load(XMM0, RDX, 0);
+            self.asm.movdqu_store(R_SP, 0, XMM0);
+            if let Some(clone_slow) = clone_slows[i] {
+                let jsstr = self.asm.label();
+                let clone_done = self.asm.label();
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY_ITER);
+                self.asm.jcc(CC_BE, clone_done);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
+                self.asm.jcc(CC_E, jsstr);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_SYMBOL);
+                self.asm.jcc(CC_NE, clone_slow);
+                self.asm.bind(jsstr);
+                self.asm.mov_r_mem(RCX, R_SP, 8);
+                self.asm.add_m32_imm(RCX, 0, 1);
+                self.asm.bind(clone_done);
+                self.asm.add_ri(R_SP, VAL_SIZE);
+            } else {
+                self.emit_clone_value(R_SP, 0);
+                self.asm.add_ri(R_SP, VAL_SIZE);
+            }
+        }
+        self.asm.jmp(end_label);
+
+        // out-of-line cold paths: poly IC probes, getters, non-jsstr clones, and reloads
+        for i in 0..len {
+            self.asm.bind(poly_probes[i]);
+            for k in 1..MONO_COUNT {
+                self.asm.add_ri(R9, MONO_ENTRY_SIZE);
+                self.asm.cmp_r32_mem(R11, R9, OFF_MONO_SHAPE_ID);
+                self.asm.jcc(CC_E, matched[i]);
+                if k + 1 == MONO_COUNT {
+                    self.asm.jmp(misses[i]);
+                }
+            }
+            self.asm.bind(not_data[i]);
+            self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_OWN_GETTER);
+            self.asm.jcc(CC_E, getters[i]);
+            self.asm.jmp(misses[i]);
+            if let Some(clone_slow) = clone_slows[i] {
+                self.asm.bind(clone_slow);
+                self.asm.mov_mem_r(RSP, SCRATCH_SAVE0, R8);
+                self.asm.mov_mem_r(RSP, SCRATCH_SAVE1, R10);
+                self.asm.mov_mem_r(RSP, SCRATCH_SAVE2, R11);
+                self.asm.lea_mem(RDI, R_SP, 0);
+                self.asm
+                    .call_abs(helper_clone_in_place as *const () as usize);
+                self.asm.mov_r_mem(R8, RSP, SCRATCH_SAVE0);
+                self.asm.mov_r_mem(R10, RSP, SCRATCH_SAVE1);
+                self.asm.mov_r_mem(R11, RSP, SCRATCH_SAVE2);
+                self.asm.add_ri(R_SP, VAL_SIZE);
+                self.asm.jmp(prop_bodies[i + 1]);
+            }
+            if let Some(reload) = reloads[i] {
+                self.asm.bind(reload);
+                self.asm.cmp_m8_imm(R_REGS, off, VALUE_TAG_OBJECT);
+                self.asm.jcc(CC_NE, misses[i]);
+                self.asm.mov_r_mem(RCX, R_REGS, off + 8);
+                self.emit_object_entry_lookup(false, misses[i]);
+                self.asm.mov_r32_mem(R11, R8, OFF_OBJ_SHAPE_ID);
+                self.asm.test_r32(R11, R11);
+                self.asm.jcc(CC_E, misses[i]);
+                self.asm.test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_PROXY);
+                self.asm.jcc(CC_NE, misses[i]);
+                self.asm.mov_r_mem(R10, R8, OFF_OBJ_PROPS_PTR);
+                self.asm.jmp(prop_bodies[i]);
+            }
+        }
     }
 
     fn emit_op(&mut self, op_pc: usize, op: Op) {
@@ -12302,15 +12504,27 @@ impl<'a> Compiler<'a> {
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::MakeObject(template) => {
-                let count = self.code.object_shapes[template as usize].0.len() as i32;
+                let (keys, cell) = &self.code.object_shapes[template as usize];
+                let shape = cell
+                    .get_or_init(|| {
+                        let names: Vec<&str> = keys.iter().map(|name| &**name).collect();
+                        super::object::Shape::from_keys(&names)
+                    })
+                    .clone();
+                let shape_ptr = Rc::as_ptr(&shape) as u64;
+                let count = shape.len() as i32;
+                self.shapes.push(shape);
                 let bytes = count * VAL_SIZE;
                 self.asm.mov_rr(RDI, R_RT);
                 self.asm.mov_rr(RSI, R_HEAP);
-                self.asm.mov_ri64(RDX, code_ptr);
-                self.asm.mov_ri32(RCX, template);
-                self.asm.lea_mem(R8, R_SP, -bytes);
-                self.asm.lea_mem(R9, R_SP, -bytes);
-                self.asm.call_abs(helper_make_object as *const () as usize);
+                self.asm.mov_ri64(RDX, shape_ptr);
+                self.asm.lea_mem(RCX, R_SP, -bytes);
+                let helper = if count <= 4 {
+                    helper_make_object4 as *const () as usize
+                } else {
+                    helper_make_object_pre as *const () as usize
+                };
+                self.asm.call_abs(helper);
                 if count != 1 {
                     self.asm.add_ri(R_SP, VAL_SIZE - bytes);
                 }
@@ -14308,6 +14522,7 @@ impl<'a> Compiler<'a> {
             _slab: slab,
             _call_ics: self.call_ics,
             _global_ics: self.global_ics,
+            _shapes: self.shapes.into_boxed_slice(),
             ptr,
             pc_offsets,
         })
@@ -17157,5 +17372,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "item_0|item_7|-5_|0z|0.5f");
+    }
+
+    #[test]
+    fn jit_fused_reg_props_handles_clones_misses_and_splits() {
+        let out = run_js(
+            r##"
+            function read4(o) {
+                const v = [o.a, o.b, o.c, o.d];
+                return v[0] + "|" + v[1].k + "|" + v[2] + "|" + v[3];
+            }
+            function readSplit(o, flag) {
+                let x = o.a;
+                if (flag) return o.b + o.c;
+                return x + o.b + o.c;
+            }
+            function readMutate(o) {
+                return [o.g, o.x, o.y].join(",");
+            }
+            const base = { a: 1, b: { k: 2 }, c: "hi", d: 4 };
+            const alt = { c: "yo", a: 5, d: 6, b: { k: 7 } };
+            const proxy = new Proxy(base, { get(t, p) { return p === "a" ? 99 : t[p]; } });
+            const mut = {
+                x: 10,
+                y: 20,
+                get g() { this.x = 30; this.z = 40; return 5; },
+            };
+
+            let r1, r2, r3, r4, rSplit, rMut;
+            for (let i = 0; i < 40; i++) {
+                r1 = read4(base);
+                r2 = read4(alt);
+                r3 = read4(proxy);
+                rSplit = readSplit({ a: 1, b: 2, c: 3 }, i & 1);
+                rMut = readMutate(mut);
+            }
+            r4 = (() => {
+                try { return read4(null); } catch (e) { return "null-err"; }
+            })();
+            const rNonObj = readSplit("abc", 0);
+            document.getElementById("out").textContent = [
+                r1, r2, r3, r4, rSplit, rMut, rNonObj,
+            ].join("#");
+            "##,
+        )
+        .unwrap();
+        assert_eq!(out, "1|2|hi|4#5|7|yo|6#99|2|hi|4#null-err#5#5,30,20#NaN");
+    }
+
+    #[test]
+    fn jit_make_object_pre_resolved_shapes_match_spec() {
+        let out = run_js(
+            r#"
+            function makeAll(i, obj) {
+                const o0 = {};
+                const o1 = { a: i };
+                const o2 = { a: i, b: obj };
+                const o3 = { a: i, b: "s" + i, c: obj };
+                const o4 = { a: i, b: i + 1, c: i + 2, d: obj };
+                const o5 = { a: i, b: i + 1, c: "x", d: obj, e: i + 4 };
+                return [
+                    Object.keys(o0).length,
+                    o1.a,
+                    o2.b.v,
+                    o3.b + ":" + o3.c.v,
+                    o4.c + ":" + o4.d.v,
+                    o5.c + ":" + o5.d.v + ":" + o5.e,
+                ].join(",");
+            }
+            const ref = { v: 7 };
+            let last = "";
+            for (let i = 0; i < 40; i++) last = makeAll(i, ref);
+            const first = (() => {
+                const fn = new Function("i", "return { a: i, b: i + 1, c: i + 2, d: i + 3, e: i + 4 };");
+                let s = 0;
+                for (let i = 0; i < 32; i++) s += fn(i).e;
+                return s;
+            })();
+            document.getElementById("out").textContent = last + "|" + first;
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "0,39,7,s39:7,41:7,x:7:43|624");
     }
 }

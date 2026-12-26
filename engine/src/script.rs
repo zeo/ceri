@@ -93,6 +93,11 @@ mod jit;
     any(target_os = "windows", target_os = "linux")
 ))]
 mod jit_loop;
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+mod jit_opt;
 mod jsstr;
 mod svg_dom;
 pub(crate) use jsstr::JsStr;

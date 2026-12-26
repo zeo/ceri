@@ -17306,8 +17306,12 @@ impl Stylesheet {
                 }
                 let mut saw_paint = false;
                 for sheet in [self, ua] {
+                    let class_keys = sheet.class_keys();
                     let uses = sheet.key_uses();
                     for key in changed {
+                        if !class_keys.reads(key.as_str()) {
+                            continue;
+                        }
                         let Some(used) = uses.get(key.as_str()) else {
                             continue;
                         };

@@ -6665,20 +6665,44 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[inline]
-    pub(super) unsafe fn jit_make_object(
+    pub(super) unsafe fn jit_make_object4(
         &self,
         heap: &super::heap::Heap,
-        code: &Code,
-        template: u32,
+        shape_ptr: *const super::object::Shape,
         src: *const Value,
     ) -> Value {
-        let (keys, cell) = unsafe { code.object_shapes.get_unchecked(template as usize) };
-        let shape = cell
-            .get_or_init(|| {
-                let names: Vec<&str> = keys.iter().map(|name| &**name).collect();
-                super::object::Shape::from_keys(&names)
-            })
-            .clone();
+        // safety: JitCode._shapes keeps shape_ptr alive for the compiled code's lifetime
+        let shape = unsafe {
+            Rc::increment_strong_count(shape_ptr);
+            Rc::from_raw(shape_ptr)
+        };
+        let object = heap.alloc_object_fast(unsafe {
+            JsObject::from_shape_raw_up_to4(
+                heap,
+                shape,
+                src,
+                Some(self.intrinsics.object_prototype.clone()),
+            )
+        });
+        Value::Object(object)
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[inline]
+    pub(super) unsafe fn jit_make_object_pre(
+        &self,
+        heap: &super::heap::Heap,
+        shape_ptr: *const super::object::Shape,
+        src: *const Value,
+    ) -> Value {
+        // safety: JitCode._shapes keeps shape_ptr alive for the compiled code's lifetime
+        let shape = unsafe {
+            Rc::increment_strong_count(shape_ptr);
+            Rc::from_raw(shape_ptr)
+        };
         let count = shape.len();
         let object = heap.alloc_object_fast(unsafe {
             JsObject::from_shape_raw_values(

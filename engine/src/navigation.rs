@@ -26173,6 +26173,56 @@ rustup</i></span></p>
         );
         let canvas = browser.paint(viewport).unwrap();
         assert_eq!(pixel_at(&canvas, 100, 10), [1, 2, 3, 255]);
+
+        // also verify the bench-compete html pattern hits plain_bg_class_changes_only
+        let mut bench = Browser::new(bundle(
+            r#"<style>
+              body { margin: 0; font: 14px/1.4 system-ui, sans-serif; color: #111; background: #fff; }
+              .row { display: flex; gap: 8px; padding: 2px 6px; border-bottom: 1px solid #eee; }
+              .row span { flex: 1; }
+              .row .badge { flex: 0 0 60px; color: #0645ad; }
+              .active .row { background: #f8fbff; }
+              .box { width: 48px; height: 48px; background: #00c853; will-change: transform; }
+            </style>
+            <div id="anim" class="box"></div><div id="grid"></div>"#,
+        ));
+        bench.set_user_stylesheet(Some(
+            "[class*=\"cookie-consent\"] { display: none !important; }".to_string(),
+        ));
+        bench.navigate("https://app.ceri.invalid/").unwrap();
+        bench.set_viewport(viewport, 1.0);
+        bench
+            .evaluate_script(
+                r#"const grid = document.getElementById("grid");
+                const html = [];
+                for (let i = 0; i < 3000; i++) html.push('<div class="row"><span>Row ' + i + '</span><span class="badge">#' + (i & 63) + '</span></div>');
+                grid.innerHTML = html.join("");
+                let h = grid.offsetHeight;
+                const root = document.documentElement;
+                for (let t = 0; t < 8; t++) { root.classList.toggle("noop-cls-" + (t & 1)); h += grid.offsetHeight; }"#,
+            )
+            .unwrap();
+        let before_active = bench
+            .page
+            .as_ref()
+            .unwrap()
+            .runtime
+            .measure_layout()
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        bench
+            .evaluate_script(r#"document.documentElement.classList.toggle("active"); document.getElementById("grid").offsetHeight;"#)
+            .unwrap();
+        let active_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let after_active = bench
+            .page
+            .as_ref()
+            .unwrap()
+            .runtime
+            .measure_layout()
+            .unwrap();
+        assert!(Rc::ptr_eq(&before_active, &after_active), "bench-compete active toggle must reuse measured layout (took {active_ms:.2}ms)");
+        assert!(active_ms < 50.0, "active toggle took {active_ms:.2}ms even in debug");
     }
 
     #[test]

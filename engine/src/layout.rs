@@ -14885,6 +14885,7 @@ struct FlexItem<'a> {
     // a column item whose basis comes from its content in a container of no definite height,
     // whose flexed height is no base for percentages inside it
     open_main: bool,
+    deferred_min: bool,
     layout: Option<Rc<LayoutBox>>,
 }
 
@@ -15898,6 +15899,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             target: 0.0,
             frozen: false,
             open_main: false,
+            deferred_min: false,
             layout: None,
         }
     };
@@ -16255,6 +16257,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             && (available_main.is_none() || open_height)
             && basis.is_none()
             && item.style.aspect_ratio.is_none();
+        let mut min_bounded_by_base = false;
         item.base = match basis {
             Some(size) => to_content(size),
             None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
@@ -16279,7 +16282,10 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         .max(0.0)
                 })
             }
-            None if row => intrinsic_width_of(item, false),
+            None if row => {
+                min_bounded_by_base = true;
+                intrinsic_width_of(item, false)
+            }
             None => content_height(item),
         };
         let min_property = if row {
@@ -16321,8 +16327,15 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 {
                     0.0
                 } else if row {
-                    let min_width = get_min(item);
-                    specified.map_or(min_width, |specified| specified.min(min_width))
+                    if (min_bounded_by_base || specified.is_some_and(|s| s <= item.base))
+                        && item.base <= item.max_main
+                    {
+                        item.deferred_min = true;
+                        specified.unwrap_or(f32::INFINITY)
+                    } else {
+                        let min_width = get_min(item);
+                        specified.map_or(min_width, |specified| specified.min(min_width))
+                    }
                 } else if item.base >= specified.unwrap_or(f32::INFINITY)
                     && (item.style.flex_shrink == 0.0
                         || available_main.is_none() && height_bounds.1.is_infinite())
@@ -16339,12 +16352,33 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         if item.style.height == Length::Auto {
             item.layout = measured.flatten();
         }
-        item.hypothetical = item.base.min(item.max_main).max(item.min_main);
+        item.hypothetical = item
+            .base
+            .min(item.max_main)
+            .max(if item.deferred_min {
+                0.0
+            } else {
+                item.min_main
+            });
         item.target = item.hypothetical;
     }
 
     // collect items into contiguous line ranges
-    let mut lines: Vec<std::ops::Range<usize>> = Vec::with_capacity(1);
+    let mut one_line = 0..0;
+    let mut extra_lines: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut line_count = 0_usize;
+    let mut push_line = |range: std::ops::Range<usize>| {
+        if line_count == 0 {
+            one_line = range;
+        } else if line_count == 1 {
+            extra_lines.reserve(2);
+            extra_lines.push(one_line.clone());
+            extra_lines.push(range);
+        } else {
+            extra_lines.push(range);
+        }
+        line_count += 1;
+    };
     let most_main = if row { width_bounds.1 } else { height_bounds.1 };
     let wraps_at = available_main.or(Some(most_main).filter(|most| most.is_finite()));
     match wraps_at.filter(|_| wrap) {
@@ -16357,7 +16391,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 let outer = item.outer_hypothetical(row);
                 let gap = if index == start { 0.0 } else { main_gap };
                 if index > start && used + gap + outer > limit + slack {
-                    lines.push(start..index);
+                    push_line(start..index);
                     start = index;
                     used = outer;
                 } else {
@@ -16365,11 +16399,18 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 }
             }
             if start < items.len() {
-                lines.push(start..items.len());
+                push_line(start..items.len());
             }
         }
-        None => lines.push(0..items.len()),
+        None => push_line(0..items.len()),
     }
+    let lines: &[std::ops::Range<usize>] = if line_count == 0 {
+        &[]
+    } else if line_count == 1 {
+        std::slice::from_ref(&one_line)
+    } else {
+        extra_lines.as_slice()
+    };
 
     // resolve flexible lengths line by line
     let line_main_size = |items: &[FlexItem<'_>], line: &std::ops::Range<usize>| {
@@ -16391,7 +16432,27 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     // a column whose min-height or max-height moved its height flexes its items into it
     let main_definite = available_main.is_some() || container_main != content_main;
     if main_definite {
-        for line in &lines {
+        for line in lines {
+            let used = line_main_size(&items, line);
+            if used >= container_main {
+                for item in &mut items[line.clone()] {
+                    if item.deferred_min {
+                        item.deferred_min = false;
+                        item.min_main = if item.style.flex_shrink > 0.0 {
+                            item.min_main.min(intrinsic_width_of(item, true))
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+            } else {
+                for item in &mut items[line.clone()] {
+                    if item.deferred_min {
+                        item.deferred_min = false;
+                        item.min_main = 0.0;
+                    }
+                }
+            }
             let gaps = main_gap * line.len().saturating_sub(1) as f32;
             resolve_flexible_lengths(&mut items[line.clone()], container_main, gaps, row);
         }
@@ -16454,39 +16515,46 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     }
 
     // line cross sizes (css flexbox 9.4 includes baseline shims for row lines)
-    let mut line_cross = lines
-        .iter()
-        .map(|line| {
-            let mut max_non_baseline = 0.0_f32;
-            let mut max_ascent = 0.0_f32;
-            let mut max_descent = 0.0_f32;
-            let mut has_baseline = false;
-            for item in &items[line.clone()] {
-                if row
-                    && !vertical
-                    && !item.auto_margins[2]
-                    && !item.auto_margins[3]
-                    && item.align(style.align_items) == AlignItems::Baseline
-                    && let Some(layout) = item.layout.as_ref()
-                {
-                    let ascent = item.margin.top + baseline_offset(layout);
-                    let descent =
-                        (layout.rect.height - baseline_offset(layout)) + item.margin.bottom;
-                    max_ascent = max_ascent.max(ascent);
-                    max_descent = max_descent.max(descent);
-                    has_baseline = true;
-                } else {
-                    max_non_baseline =
-                        max_non_baseline.max(item.laid_cross(row) + item.cross_margins(row));
-                }
-            }
-            if has_baseline {
-                max_non_baseline.max(max_ascent + max_descent)
+    let mut one_cross = [0.0_f32; 1];
+    let mut extra_cross = if lines.len() > 1 {
+        vec![0.0_f32; lines.len()]
+    } else {
+        Vec::new()
+    };
+    let line_cross: &mut [f32] = if lines.len() > 1 {
+        &mut extra_cross
+    } else {
+        &mut one_cross[..lines.len()]
+    };
+    for (slot, line) in line_cross.iter_mut().zip(lines) {
+        let mut max_non_baseline = 0.0_f32;
+        let mut max_ascent = 0.0_f32;
+        let mut max_descent = 0.0_f32;
+        let mut has_baseline = false;
+        for item in &items[line.clone()] {
+            if row
+                && !vertical
+                && !item.auto_margins[2]
+                && !item.auto_margins[3]
+                && item.align(style.align_items) == AlignItems::Baseline
+                && let Some(layout) = item.layout.as_ref()
+            {
+                let ascent = item.margin.top + baseline_offset(layout);
+                let descent = (layout.rect.height - baseline_offset(layout)) + item.margin.bottom;
+                max_ascent = max_ascent.max(ascent);
+                max_descent = max_descent.max(descent);
+                has_baseline = true;
             } else {
-                max_non_baseline
+                max_non_baseline =
+                    max_non_baseline.max(item.laid_cross(row) + item.cross_margins(row));
             }
-        })
-        .collect::<Vec<_>>();
+        }
+        *slot = if has_baseline {
+            max_non_baseline.max(max_ascent + max_descent)
+        } else {
+            max_non_baseline
+        };
+    }
     let bound_cross = |cross: f32| {
         if row {
             cross.min(height_bounds.1).max(height_bounds.0)
@@ -16508,7 +16576,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         match style.align_content {
             crate::css::AlignContent::Stretch if free_cross > 0.0 => {
                 let extra = free_cross / lines.len() as f32;
-                for size in &mut line_cross {
+                for size in line_cross.iter_mut() {
                     *size += extra;
                 }
                 (0.0, 0.0)
@@ -42567,6 +42635,56 @@ mod tests {
             )[1][1],
             0.0
         );
+    }
+
+    #[test]
+    fn flex_row_deferred_min_matches_flex_1_and_explicit_basis_with_long_word() {
+        let word = measured_in_squares(
+            "<i style='display: block; width: max-content'>AAAAAAAAAA</i>",
+        )[0][2];
+        let short = measured_in_squares("<i style='display: block; width: max-content'>B</i>")[0][2];
+        let flex_1 = measured_in_squares(
+            "<div style='display: flex; width: 20px'><i style='flex: 1'>AAAAAAAAAA</i><i style='flex: 1'>B</i></div>",
+        );
+        let explicit = measured_in_squares(
+            "<div style='display: flex; width: 20px'><i style='flex: 1 1 10px'>AAAAAAAAAA</i><i style='flex: 1 1 10px'>B</i></div>",
+        );
+        let deferred = measured_in_squares(
+            "<div style='display: flex; width: 20px'><i style='flex: 1 1 auto'>AAAAAAAAAA</i><i style='flex: 1 1 auto'>B</i></div>",
+        );
+        for row in [flex_1, explicit, deferred] {
+            assert_eq!(row[0][2], word);
+            assert_eq!(row[1][2], short);
+        }
+        let fits = measured_in_squares(
+            "<div style='display: flex; width: 300px'><i style='flex: 0 1 auto; width: 120px'>AAAAAAAAAA</i><i style='flex: 0 1 auto; width: 80px'>B</i></div>",
+        );
+        assert_eq!(fits[0][2], 120.0);
+        assert_eq!(fits[1][2], 80.0);
+    }
+
+    #[test]
+    fn flex_row_shrinking_and_wrapping_enforce_auto_min_width() {
+        let word = measured_in_squares(
+            "<i style='display: block; width: max-content'>AAAAAAAAAA</i>",
+        )[0][2];
+        let shrunk = measured_in_squares(
+            "<div style='display: flex; width: 20px'><i>AAAAAAAAAA</i><i style='width: 50px'></i></div>",
+        );
+        assert_eq!(shrunk[0][2], word);
+        let unshrunk = measured_in_squares(
+            "<div style='display: flex; width: 20px'><i style='flex-shrink: 0'>AAAAAAAAAA</i><i style='width: 50px'></i></div>",
+        );
+        assert_eq!(unshrunk[0][2], word);
+        let wrapped = measured_in_squares(
+            "<div style='display: flex; flex-wrap: wrap; width: 20px'><i>AAAAAAAAAA</i><i style='width: 30px; height: 10px'></i></div>",
+        );
+        assert_eq!(wrapped[0][2], word);
+        assert!(wrapped[1][1] > wrapped[0][1]);
+        let empty = measured_in_squares(
+            "<div style='display: flex; flex-wrap: wrap; width: 20px'></div><div style='display: flex; width: 20px'></div><i style='display: block; height: 10px'></i>",
+        );
+        assert_eq!(empty[0][1], 0.0);
     }
 
     #[test]
