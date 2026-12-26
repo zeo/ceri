@@ -128,7 +128,7 @@ impl MeasuredLayout {
         found
     }
 
-    // the boxes of everything inside a node, in the order of the document
+    // the outermost boxes inside a node, in the order of the document
     fn boxes_inside(&self, document: &Document, node: NodeId) -> Vec<BoxGeometry> {
         let mut cache = self.boxes.borrow_mut();
         let inside = document.descendants(node);
@@ -137,15 +137,44 @@ impl MeasuredLayout {
             cache.index(&self.layout);
         }
         if cache.whole {
-            let boxes = document
-                .descendants(node)
-                .filter_map(|inner| cache.found.get(&inner));
-            return boxes.flatten().copied().collect();
+            return outermost_boxes(document, document.descendants(node), &cache.found);
         }
         let wanted = inside.iter().copied().collect();
         let boxes = self.layout.boxes_of(document, node, &wanted);
-        let boxes = inside.iter().filter_map(|inner| boxes.get(inner));
-        boxes.flatten().copied().collect()
+        outermost_boxes(document, inside.into_iter(), &boxes)
+    }
+}
+
+// the boxes of these nodes, in the order of the document, that are in no other of them
+fn outermost_boxes(
+    document: &Document,
+    nodes: impl Iterator<Item = NodeId>,
+    boxes: &HashMap<NodeId, Vec<BoxGeometry>>,
+) -> Vec<BoxGeometry> {
+    let mut outer = None;
+    let mut found = Vec::new();
+    for node in nodes {
+        let Some(own) = boxes.get(&node).filter(|own| !own.is_empty()) else {
+            continue;
+        };
+        if outer.is_none_or(|outer| !document.is_inclusive_ancestor(outer, node)) {
+            outer = Some(node);
+            found.extend_from_slice(own);
+        }
+    }
+    found
+}
+
+// the least rectangle around two
+fn rect_around(a: Rect, b: Rect) -> Rect {
+    let (left, top) = (a.x.min(b.x), a.y.min(b.y));
+    let right = (a.x + a.width).max(b.x + b.width);
+    let bottom = (a.y + a.height).max(b.y + b.height);
+    Rect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
     }
 }
 
@@ -2780,25 +2809,16 @@ impl ScriptRuntime {
     }
 
     pub(super) fn bounding_box(&self, node: NodeId) -> Option<Rect> {
-        self.box_union(node, |geometry| geometry.client)
-    }
-
-    fn box_union(&self, node: NodeId, pick: fn(&BoxGeometry) -> Rect) -> Option<Rect> {
         let boxes = self.node_boxes(node);
-        let first = pick(boxes.first()?);
-        Some(boxes.iter().skip(1).fold(first, |union, geometry| {
-            let rect = pick(geometry);
-            let left = union.x.min(rect.x);
-            let top = union.y.min(rect.y);
-            let right = (union.x + union.width).max(rect.x + rect.width);
-            let bottom = (union.y + union.height).max(rect.y + rect.height);
-            Rect {
-                x: left,
-                y: top,
-                width: right - left,
-                height: bottom - top,
-            }
-        }))
+        let mut parts = boxes.iter().map(|geometry| geometry.client);
+        let first = parts.next()?;
+        // the parts that take no room count only when none does
+        let takes_room = |rect: &Rect| rect.width > 0.0 && rect.height > 0.0;
+        let around = std::iter::once(first)
+            .chain(parts)
+            .filter(takes_room)
+            .reduce(rect_around);
+        Some(around.unwrap_or(first))
     }
 
     // an element's border box, and its content box relative to the padding edge as
@@ -3139,7 +3159,10 @@ impl ScriptRuntime {
             }
             "offsetWidth" | "offsetHeight" => {
                 let rect = self
-                    .box_union(node, |geometry| geometry.unzoomed().rect)
+                    .node_boxes(node)
+                    .iter()
+                    .map(|geometry| geometry.unzoomed().rect)
+                    .reduce(rect_around)
                     .unwrap_or_default();
                 number(if name == "offsetWidth" {
                     rect.width

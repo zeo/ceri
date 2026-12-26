@@ -26252,6 +26252,30 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn an_inline_element_around_a_block_is_as_large_as_the_block() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } #block { height: 40px }
+            #tall { width: 10px; height: 300px } #empty { height: 0 }</style>
+            <span id="around"><div id="block"><div id="tall">text</div></div></span>
+            <span id="none"><div id="empty"></div></span>
+            <p id="out"></p><script>
+                const size = (id) => {
+                    const { width, height } = document.getElementById(id).getBoundingClientRect();
+                    return width + "x" + height;
+                };
+                out.textContent = size("around") + " " + size("none");
+            </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let document = browser.page.as_ref().unwrap().document.borrow();
+        let out = document.find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.element_text_content(out).as_deref(),
+            Some("800x40 800x0")
+        );
+    }
+
+    #[test]
     fn computed_styles_tell_how_a_box_is_really_displayed_and_aligned() {
         let mut browser = Browser::new(bundle(
             r#"<!doctype html><body>
