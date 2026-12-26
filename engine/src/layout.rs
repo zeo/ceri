@@ -6,8 +6,8 @@ use crate::border::{BorderSide, BorderStyle, CornerLengths};
 use crate::css::{
     AlignContent, AlignItems, AnimatableProperty, Color, Display, Edges, FontWeight, Hyphens,
     InheritedText, JustifyContent, Length, Overflow, Position, PseudoElement, Shared, SharedText,
-    Style, StyleContext, StyleState, Stylesheet, TextAlign, TextWrapStyle, TransitionState,
-    UnicodeBidi, inherited_text,
+    Style, StyleContext, StyleState, Stylesheet, TextAlign, TextEdge, TextWrapStyle,
+    TransitionState, UnicodeBidi, inherited_text,
 };
 use crate::css::{
     BreakEdge, BreakInside, BulletKind, Clear, ColumnFill, ContentPiece, ContentResult,
@@ -13633,10 +13633,23 @@ fn layout_element_with_clamp(
         release_float_area(float_area);
     }
     // the lines a clamp leaves out are still there to scroll to
-    let flow_height = line.y - content_y;
+    let mut flow_height = line.y - content_y;
     let clamp = clamp.filter(|clamp| clamp.bottom.get().is_some());
     if let Some(clamp) = clamp.as_ref().filter(|clamp| clamp.followed.get()) {
         line.y = clamp.bottom.get().unwrap_or(line.y);
+    }
+    // only a block's own lines are cut, and not those of blocks in it
+    if style.text_box_trim != [false, false]
+        && has_in_flow_content
+        && !has_in_flow_block
+        && control_value.is_none()
+    {
+        let [over, under] = text_box_cut(style, line_height, font_size);
+        if over != 0.0 {
+            shift_content(&mut text, &mut children, &positioned, -over);
+        }
+        line.y -= over + under;
+        flow_height -= over + under;
     }
     let content_height = explicit_height
         .unwrap_or_else(|| {
@@ -13666,15 +13679,7 @@ fn layout_element_with_clamp(
         let free = if safe { free.max(0.0) } else { free };
         let offset = (free * scale * 32.0).trunc() / 64.0 / scale;
         if offset != 0.0 {
-            for run in &mut text {
-                run.y += offset;
-            }
-            for child in &mut children {
-                translate_layout_box(Rc::make_mut(child), 0.0, offset);
-            }
-            for spot in positioned.iter().filter_map(|it| it.spot.as_ref()) {
-                spot.shift((0.0, offset));
-            }
+            shift_content(&mut text, &mut children, &positioned, offset);
         }
     }
     let border_box_height = content_height + vertical_inner;
@@ -13725,6 +13730,46 @@ fn layout_element_with_clamp(
         track_viewport,
     });
     finish_rendered(layout)
+}
+
+fn shift_content(
+    text: &mut [TextRun],
+    children: &mut [Rc<LayoutBox>],
+    positioned: &[OutOfFlow<'_>],
+    offset: f32,
+) {
+    for run in text {
+        run.y += offset;
+    }
+    for child in children {
+        translate_layout_box(Rc::make_mut(child), 0.0, offset);
+    }
+    for spot in positioned.iter().filter_map(|it| it.spot.as_ref()) {
+        spot.shift((0.0, offset));
+    }
+}
+
+// how much text-box-trim takes off the top of a block's first line and the bottom of its last
+fn text_box_cut(style: &Style, line_height: f32, font_size: f32) -> [f32; 2] {
+    let fonts = crate::font::active_fonts();
+    let family = style.font_family;
+    let (above, below) = line_extent(line_height, family, font_size);
+    let (over, under) = style.text_box_edge.unwrap_or_default();
+    let ascent = fonts.ascent(family, font_size);
+    let over = match over {
+        TextEdge::Cap => fonts.cap_height(family, font_size),
+        TextEdge::Ex => fonts.x_height(family, font_size),
+        TextEdge::Text | TextEdge::Alphabetic => ascent,
+    };
+    let under = match under {
+        TextEdge::Alphabetic => 0.0,
+        _ => fonts.content_height(family, font_size) - ascent,
+    };
+    let [start, end] = style.text_box_trim;
+    [
+        if start { above - over } else { 0.0 },
+        if end { below - under } else { 0.0 },
+    ]
 }
 
 // places the text of a field, each of its lines a paragraph with a run even where it is empty,
@@ -41340,6 +41385,22 @@ mod tests {
             ),
             [[0.0, 0.0, 15.0, 20.0]]
         );
+    }
+
+    #[test]
+    fn text_box_trim_takes_the_room_over_the_first_line_and_under_the_last() {
+        let height = |style: &str| {
+            measured_in_squares(&format!(
+                "<i style='display: block; width: 8px; line-height: 30px; {style}'>A A</i>"
+            ))[0][3]
+        };
+        assert_eq!(height(""), 60.0);
+        assert_eq!(height("text-box: trim-both text"), 40.0);
+        assert_eq!(height("text-box: text"), 40.0);
+        assert_eq!(height("text-box-trim: trim-start"), 50.0);
+        assert_eq!(height("text-box: trim-end text alphabetic"), 48.0);
+        assert_eq!(height("text-box-edge: cap alphabetic"), 60.0);
+        assert_eq!(height("text-box: cap trim-both"), 60.0);
     }
 
     #[test]

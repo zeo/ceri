@@ -865,6 +865,80 @@ impl TextWrapStyle {
     }
 }
 
+// what text-box-trim cuts a block's first or last line down to
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum TextEdge {
+    #[default]
+    Text = 0,
+    Cap = 1,
+    Ex = 2,
+    Alphabetic = 3,
+}
+
+// text-box-edge, over and under the text. none is auto, which cuts as text does
+pub(crate) type TextBoxEdge = Option<(TextEdge, TextEdge)>;
+
+pub(crate) fn parse_text_box_edge(value: &str) -> Option<TextBoxEdge> {
+    let lower = value.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_ascii_whitespace().collect();
+    let over = |word: &str| match word {
+        "text" => Some(TextEdge::Text),
+        "cap" => Some(TextEdge::Cap),
+        "ex" => Some(TextEdge::Ex),
+        _ => None,
+    };
+    let under = |word: &str| match word {
+        "text" => Some(TextEdge::Text),
+        "alphabetic" => Some(TextEdge::Alphabetic),
+        _ => None,
+    };
+    match words[..] {
+        ["auto"] => Some(None),
+        ["text"] => Some(Some((TextEdge::Text, TextEdge::Text))),
+        [first, second] => Some(Some((over(first)?, under(second)?))),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_text_box_trim(value: &str) -> Option<[bool; 2]> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" => Some([false, false]),
+        "trim-start" => Some([true, false]),
+        "trim-end" => Some([false, true]),
+        "trim-both" => Some([true, true]),
+        _ => None,
+    }
+}
+
+// a trim alone keeps the edge at auto, and an edge alone trims both ends
+fn parse_text_box(value: &str) -> Option<([bool; 2], TextBoxEdge)> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("normal") {
+        return Some(([false, false], None));
+    }
+    let (trims, edges): (Vec<&str>, Vec<&str>) = value
+        .split_ascii_whitespace()
+        .partition(|word| parse_text_box_trim(word).is_some());
+    let trim = match trims[..] {
+        [] => [true, true],
+        [trim] => parse_text_box_trim(trim)?,
+        _ => return None,
+    };
+    if edges.is_empty() {
+        return (!trims.is_empty()).then_some((trim, None));
+    }
+    // the edge stays together, before or after the trim
+    let apart = trims.len() == 1 && edges.len() == 2 && {
+        let words: Vec<&str> = value.split_ascii_whitespace().collect();
+        parse_text_box_trim(words[1]).is_some()
+    };
+    if apart {
+        return None;
+    }
+    Some((trim, parse_text_box_edge(&edges.join(" "))?))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Hyphens {
@@ -4083,6 +4157,7 @@ pub(crate) struct InheritedText {
     // whether lines wrap at all (text-wrap-mode)
     pub(crate) wrap: bool,
     pub(crate) text_wrap_style: TextWrapStyle,
+    pub(crate) text_box_edge: TextBoxEdge,
     pub(crate) hyphens: Hyphens,
     pub(crate) word_break: crate::linebreak::WordBreak,
     pub(crate) overflow_wrap: OverflowWrap,
@@ -4140,6 +4215,7 @@ impl Default for InheritedText {
             space_collapse: SpaceCollapse::Collapse,
             wrap: true,
             text_wrap_style: TextWrapStyle::Auto,
+            text_box_edge: None,
             hyphens: Hyphens::Manual,
             word_break: crate::linebreak::WordBreak::Normal,
             overflow_wrap: OverflowWrap::Normal,
@@ -4246,6 +4322,7 @@ impl InheritedText {
             space_collapse,
             wrap,
             text_wrap_style,
+            text_box_edge,
             hyphens,
             word_break,
             overflow_wrap,
@@ -4300,6 +4377,7 @@ impl InheritedText {
             && *space_collapse == style.space_collapse
             && *wrap == style.wrap
             && *text_wrap_style == style.text_wrap_style
+            && *text_box_edge == style.text_box_edge
             && *hyphens == style.hyphens
             && *word_break == style.word_break
             && *overflow_wrap == style.overflow_wrap
@@ -4416,6 +4494,9 @@ impl InheritedText {
         self.pointer_events.hash(&mut h);
         self.pixelated.hash(&mut h);
         self.empty_cells_hide.hash(&mut h);
+        self.text_box_edge
+            .map(|(over, under)| (over as u8, under as u8))
+            .hash(&mut h);
         if matches!(
             self.list_style_type,
             ListStyleType::Custom(_) | ListStyleType::Literal(_)
@@ -4601,6 +4682,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         space_collapse: style.space_collapse,
         wrap: style.wrap,
         text_wrap_style: style.text_wrap_style,
+        text_box_edge: style.text_box_edge,
         hyphens: style.hyphens,
         word_break: style.word_break,
         overflow_wrap: style.overflow_wrap,
@@ -8001,6 +8083,9 @@ pub(crate) struct Style {
     pub space_collapse: SpaceCollapse,
     pub wrap: bool,
     pub text_wrap_style: TextWrapStyle,
+    pub(crate) text_box_edge: TextBoxEdge,
+    // whether the first and the last line lose the room outside text_box_edge
+    pub(crate) text_box_trim: [bool; 2],
     pub hyphens: Hyphens,
     pub word_break: crate::linebreak::WordBreak,
     pub overflow_wrap: OverflowWrap,
@@ -8451,6 +8536,8 @@ impl Style {
             space_collapse: parent_text.space_collapse,
             wrap: parent_text.wrap,
             text_wrap_style: parent_text.text_wrap_style,
+            text_box_edge: parent_text.text_box_edge,
+            text_box_trim: [false, false],
             hyphens: parent_text.hyphens,
             word_break: parent_text.word_break,
             overflow_wrap: parent_text.overflow_wrap,
@@ -26681,6 +26768,11 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         }
         "text-wrap-mode" => style.wrap = from.wrap,
         "text-wrap-style" => style.text_wrap_style = from.text_wrap_style,
+        "text-box" => {
+            style.text_box_trim = from.text_box_trim;
+            style.text_box_edge = from.text_box_edge;
+        }
+        "text-box-edge" => style.text_box_edge = from.text_box_edge,
         "hyphens" => style.hyphens = from.hyphens,
         "word-break" => style.word_break = from.word_break,
         "overflow-wrap" => style.overflow_wrap = from.overflow_wrap,
@@ -26827,6 +26919,7 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "overflow-x" => style.overflow_x = from.overflow_x,
         "overflow-y" => style.overflow_y = from.overflow_y,
         "content-visibility" => style.content_visibility = from.content_visibility,
+        "text-box-trim" => style.text_box_trim = from.text_box_trim,
         "contain" => style.contain = from.contain,
         "will-change" => style.will_change = from.will_change,
         "contain-intrinsic-size" => style.contain_intrinsic = from.contain_intrinsic,
@@ -27425,6 +27518,9 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "text-wrap",
     "text-wrap-mode",
     "text-wrap-style",
+    "text-box",
+    "text-box-edge",
+    "text-box-trim",
     "hyphens",
     "white-space-collapse",
     "white-space",
@@ -28519,6 +28615,9 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
             matches!(lower.as_str(), "wrap" | "nowrap")
         }
         "text-wrap-style" => TextWrapStyle::parse(&lower).is_some(),
+        "text-box" => parse_text_box(&lower).is_some(),
+        "text-box-edge" => parse_text_box_edge(&lower).is_some(),
+        "text-box-trim" => parse_text_box_trim(&lower).is_some(),
         "hyphens" => Hyphens::parse(&lower).is_some(),
         "overflow-wrap" => {
             matches!(lower.as_str(), "normal" | "break-word" | "anywhere")
@@ -29806,6 +29905,22 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             if let Some((wrap, wrap_style)) = parse_text_wrap_shorthand(value) {
                 style.wrap = wrap;
                 style.text_wrap_style = wrap_style;
+            }
+        }
+        "text-box" => {
+            if let Some((trim, edge)) = parse_text_box(value) {
+                style.text_box_trim = trim;
+                style.text_box_edge = edge;
+            }
+        }
+        "text-box-edge" => {
+            if let Some(edge) = parse_text_box_edge(value) {
+                style.text_box_edge = edge;
+            }
+        }
+        "text-box-trim" => {
+            if let Some(trim) = parse_text_box_trim(value) {
+                style.text_box_trim = trim;
             }
         }
         "hyphens" => {
