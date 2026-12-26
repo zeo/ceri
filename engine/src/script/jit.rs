@@ -3869,7 +3869,11 @@ extern "sysv64-unwind" fn helper_add_str_or_num(
                 if s.len() + 24 > MAX_JOINED_STRING_BYTES {
                     return 0;
                 }
-                JsStr::concat_str_i64(s, i)
+                if (0..64).contains(&i) && s.len() <= 16 && s.is_ascii_fast() {
+                    cached_concat_str_small_int(s, i as u8)
+                } else {
+                    JsStr::concat_str_i64(s, i)
+                }
             }
             (Value::Number(n), Value::String(s)) => {
                 let Some(i) = exact_i64(*n) else {
@@ -3889,6 +3893,47 @@ extern "sysv64-unwind" fn helper_add_str_or_num(
         std::ptr::write(out, Value::String(res));
         1
     }
+}
+
+#[inline(always)]
+fn cached_concat_str_small_int(prefix: &JsStr, n: u8) -> JsStr {
+    struct Entry {
+        len: u8,
+        n: u8,
+        bytes: [u8; 16],
+        value: JsStr,
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<[Option<Entry>; 64]> =
+            const { std::cell::RefCell::new([const { None }; 64]) };
+    }
+    let bytes = prefix.as_str().as_bytes();
+    let len = bytes.len();
+    let mut hash = (n as usize).wrapping_mul(0x9e37_79b9);
+    for &b in bytes {
+        hash = hash.rotate_left(5) ^ usize::from(b);
+    }
+    let slot = hash & 63;
+    CACHE.with(|cache| {
+        let mut table = cache.borrow_mut();
+        if let Some(entry) = &table[slot]
+            && entry.n == n
+            && entry.len as usize == len
+            && &entry.bytes[..len] == bytes
+        {
+            return entry.value.clone();
+        }
+        let value = JsStr::concat_str_i64(prefix, i64::from(n));
+        let mut buf = [0u8; 16];
+        buf[..len].copy_from_slice(bytes);
+        table[slot] = Some(Entry {
+            len: len as u8,
+            n,
+            bytes: buf,
+            value: value.clone(),
+        });
+        value
+    })
 }
 
 #[inline(always)]
@@ -19042,5 +19087,34 @@ mod tests {
         let mod_out = document.borrow().element_text_content(out_id).unwrap();
         let expected_mod: i64 = (0..40).map(|i| i + 5 + 7).sum();
         assert_eq!(mod_out, expected_mod.to_string());
+    }
+
+    #[test]
+    fn cached_concat_str_small_int_hits_and_handles_bounds() {
+        let p = JsStr::new_ascii("item_");
+        let a = cached_concat_str_small_int(&p, 7);
+        let b = cached_concat_str_small_int(&p, 7);
+        assert!(JsStr::ptr_eq(&a, &b));
+        assert_eq!(&*a, "item_7");
+        let other = JsStr::new_ascii("part_");
+        let c = cached_concat_str_small_int(&other, 7);
+        assert_eq!(&*c, "part_7");
+        let edge = cached_concat_str_small_int(&JsStr::new_ascii("0123456789abcdef"), 63);
+        assert_eq!(&*edge, "0123456789abcdef63");
+        let out = run_js(
+            r#"
+            const arr = [];
+            for (let i = 0; i < 80; i++) {
+                arr.push("item_" + (i & 31));
+            }
+            arr.push("item_" + 64);
+            arr.push("item_" + -1);
+            arr.push("0123456789abcdefg" + 1);
+            arr.push("é_" + 3);
+            document.getElementById("out").textContent = [arr[7], arr[39], arr[80], arr[81], arr[82], arr[83]].join("|");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "item_7|item_7|item_64|item_-1|0123456789abcdefg1|é_3");
     }
 }

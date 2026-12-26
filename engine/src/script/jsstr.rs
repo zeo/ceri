@@ -126,6 +126,120 @@ impl Drop for StrPool {
     }
 }
 
+// swaps STR_POOL out once for a burst of string allocations to avoid per-string tls lookups
+pub(super) struct StrPoolBatch {
+    s32: Vec<*mut u8>,
+    s64: Vec<*mut u8>,
+}
+
+impl StrPoolBatch {
+    pub(super) fn take() -> Self {
+        STR_POOL
+            .try_with(|cell| {
+                let pool = unsafe { &mut *cell.get() };
+                Self {
+                    s32: std::mem::take(&mut pool.s32),
+                    s64: std::mem::take(&mut pool.s64),
+                }
+            })
+            .unwrap_or_else(|_| Self {
+                s32: Vec::new(),
+                s64: Vec::new(),
+            })
+    }
+
+    #[inline]
+    fn alloc_raw(&mut self, len: usize) -> *mut u8 {
+        let pooled = if len <= SMALL32_CAP {
+            self.s32.pop()
+        } else if len <= SMALL64_CAP {
+            self.s64.pop()
+        } else {
+            None
+        };
+        match pooled {
+            Some(ptr) => ptr,
+            None => unsafe {
+                let (layout, _) = layout_for(len);
+                let raw = alloc(layout);
+                if raw.is_null() {
+                    handle_alloc_error(layout);
+                }
+                raw
+            },
+        }
+    }
+
+    #[inline]
+    pub(super) fn new_ascii(&mut self, text: &str) -> JsStr {
+        debug_assert!(text.is_ascii());
+        let len = text.len();
+        if len == 0 {
+            return EMPTY.with(JsStr::clone);
+        }
+        if len == 1 {
+            let b = text.as_bytes()[0];
+            return ASCII_CHARS.with(|table| table[b as usize].clone());
+        }
+        self.alloc_bytes(text, ASCII_YES)
+    }
+
+    #[inline]
+    pub(super) fn new(&mut self, text: &str) -> JsStr {
+        let len = text.len();
+        if len == 0 {
+            return EMPTY.with(JsStr::clone);
+        }
+        if len == 1 {
+            let b = text.as_bytes()[0];
+            if b < 128 {
+                return ASCII_CHARS.with(|table| table[b as usize].clone());
+            }
+        }
+        self.alloc_bytes(text, ASCII_UNKNOWN)
+    }
+
+    #[inline]
+    fn alloc_bytes(&mut self, text: &str, flags: u32) -> JsStr {
+        let len = text.len();
+        unsafe {
+            let raw = self.alloc_raw(len);
+            let header = NonNull::new_unchecked(raw.cast::<Header>());
+            header.as_ptr().write(Header {
+                count: Cell::new(1),
+                flags: Cell::new(flags),
+                len,
+            });
+            std::ptr::copy_nonoverlapping(text.as_ptr(), raw.add(DATA_OFFSET), len);
+            JsStr(header)
+        }
+    }
+}
+
+impl Drop for StrPoolBatch {
+    fn drop(&mut self) {
+        let l32 = layout_for(SMALL32_CAP).0;
+        let l64 = layout_for(SMALL64_CAP).0;
+        let _ = STR_POOL.try_with(|cell| {
+            let pool = unsafe { &mut *cell.get() };
+            let room32 = POOL_LIMIT.saturating_sub(pool.s32.len());
+            let take32 = self.s32.len().min(room32);
+            pool.s32.extend(self.s32.drain(self.s32.len() - take32..));
+            let room64 = POOL_LIMIT.saturating_sub(pool.s64.len());
+            let take64 = self.s64.len().min(room64);
+            pool.s64.extend(self.s64.drain(self.s64.len() - take64..));
+        });
+        unsafe {
+            for ptr in self.s32.drain(..) {
+                dealloc(ptr, l32);
+            }
+            for ptr in self.s64.drain(..) {
+                dealloc(ptr, l64);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct CachedWideStr {
     ptr: usize,
@@ -901,5 +1015,24 @@ mod tests {
         assert_eq!(wide.with_utf16_units(<[u16]>::len), 41);
         let wider = JsStr::concat_owned(wide, &JsStr::from("y"));
         assert_eq!(wider.with_utf16_units(<[u16]>::len), 42);
+    }
+
+    #[test]
+    fn str_pool_batch_round_trips_and_nests() {
+        let mut outer = super::StrPoolBatch::take();
+        let a = outer.new_ascii("hello");
+        let b = outer.new("héllo");
+        let mut inner = super::StrPoolBatch::take();
+        let c = inner.new_ascii("world");
+        assert_eq!(&*a, "hello");
+        assert_eq!(&*b, "héllo");
+        assert_eq!(&*c, "world");
+        drop(c);
+        drop(inner);
+        drop(b);
+        drop(a);
+        drop(outer);
+        let d = JsStr::new_ascii("after");
+        assert_eq!(&*d, "after");
     }
 }

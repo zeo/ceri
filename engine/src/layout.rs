@@ -37961,8 +37961,9 @@ fn measure_text(
         return width;
     }
     // spaced letters draw without ligatures, one glyph each
-    let shaped = fonts.shape(text, stack, font_size, font, letter_spacing == 0.0);
-    let width = shaped.width + letter_spacing * shaped.glyphs.len() as f32;
+    let (shaped_width, glyph_count) =
+        fonts.measure_width(text, stack, font_size, font, letter_spacing == 0.0);
+    let width = shaped_width + letter_spacing * glyph_count as f32;
     TEXT_WIDTH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let slot = cache.room_for(hash);

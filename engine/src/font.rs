@@ -10,6 +10,13 @@ const MAX_COMPOSITE_DEPTH: u8 = 5;
 const MAX_CONTOUR_POINTS: usize = 20_000;
 const MAX_GLYPH_PIXELS: usize = 4_000_000;
 
+// cached ascii glyph ids, advance units, and whether default latin shaping is a no-op
+pub(crate) struct AsciiMetrics {
+    pub(crate) glyphs: [u16; 128],
+    pub(crate) advances: [f32; 128],
+    pub(crate) plain: bool,
+}
+
 // glyph outlines and metrics read straight from an sfnt file, no shaping engine
 pub struct FontFace {
     data: Arc<[u8]>,
@@ -55,6 +62,7 @@ pub struct FontFace {
     // an instance's outlines and advances, varied once per glyph
     outlines: RefCell<HashMap<u16, Option<Outline>>>,
     advances: RefCell<HashMap<u16, f32>>,
+    ascii_cache: std::cell::OnceCell<Box<AsciiMetrics>>,
     // the instances of a variable face, by their coordinates in F2DOT14 units
     instances: RefCell<HashMap<Vec<i16>, Rc<FontFace>>>,
 }
@@ -210,6 +218,7 @@ impl FontFace {
             autohint: Default::default(),
             outlines: RefCell::default(),
             advances: RefCell::default(),
+            ascii_cache: Default::default(),
             instances: RefCell::default(),
         })
     }
@@ -290,11 +299,33 @@ impl FontFace {
             autohint: Default::default(),
             outlines: RefCell::default(),
             advances: RefCell::default(),
+            ascii_cache: Default::default(),
             instances: RefCell::default(),
             ..*base
         });
         self.instances.borrow_mut().insert(key, instance.clone());
         instance
+    }
+
+    // cached glyph ids, raw advance units, and plain-shaping check for ascii bytes
+    pub(crate) fn ascii_metrics(&self) -> &AsciiMetrics {
+        self.ascii_cache.get_or_init(|| {
+            let mut glyphs = [0_u16; 128];
+            let mut advances = [0.0_f32; 128];
+            for b in 0_u8..128 {
+                let glyph = self.glyph_for(b as char);
+                glyphs[usize::from(b)] = glyph;
+                if glyph != 0 {
+                    advances[usize::from(b)] = self.advance_units(glyph);
+                }
+            }
+            let plain = crate::shaping::ascii_plain(self, &glyphs);
+            Box::new(AsciiMetrics {
+                glyphs,
+                advances,
+                plain,
+            })
+        })
     }
 
     // the weights a face can draw: its wght axis, or its one weight
@@ -1754,6 +1785,15 @@ impl FontFeatureSettings {
 }
 
 impl FontFeatures {
+    #[inline]
+    fn has_no_overrides(self, ligatures: bool) -> bool {
+        ligatures
+            && self.ligatures == 0
+            && self.numeric == 0
+            && !self.no_kerning
+            && self.settings == FontFeatureSettings::default()
+    }
+
     // the features to set over a font's defaults, zero for off, later ones winning: the variant
     // properties and font-kerning, then letter spacing's ban on ligatures, then
     // font-feature-settings, the order css fonts 4 gives them
@@ -2393,7 +2433,12 @@ impl FontSet {
             return cached.clone();
         }
         let characters = text.chars().collect::<Vec<_>>();
-        let features = style.features.overrides(ligatures);
+        let features = if style.features.has_no_overrides(ligatures) {
+            Vec::new()
+        } else {
+            style.features.overrides(ligatures)
+        };
+        let mut stack_faces: Option<FaceList> = None;
         let mut faces: Vec<Option<ChosenFace>> = Vec::with_capacity(characters.len());
         for (index, &character) in characters.iter().enumerate() {
             // a selector or joiner stays in its base character's run, so the face sees the sequence
@@ -2410,7 +2455,11 @@ impl FontSet {
                 emoji
                     .then(|| self.emoji_face(character, style))
                     .flatten()
-                    .or_else(|| self.face_for(character, stack, style))
+                    .or_else(|| {
+                        let list =
+                            stack_faces.get_or_insert_with(|| self.stack_faces(stack, style));
+                        self.face_for_in_stack(character, stack, style, list)
+                    })
             };
             faces.push(face);
         }
@@ -2441,15 +2490,36 @@ impl FontSet {
                 Some(chosen) => {
                     let scale = size / chosen.face.units_per_em();
                     // variation selectors only choose the face and take no room
-                    let visible = characters[start..end]
+                    let run_chars = &characters[start..end];
+                    let filtered;
+                    let visible = if run_chars
                         .iter()
-                        .copied()
-                        .filter(|&character| !crate::color_glyph::is_variation_selector(character))
-                        .collect::<Vec<_>>();
+                        .any(|&character| crate::color_glyph::is_variation_selector(character))
+                    {
+                        filtered = run_chars
+                            .iter()
+                            .copied()
+                            .filter(|&character| {
+                                !crate::color_glyph::is_variation_selector(character)
+                            })
+                            .collect::<Vec<_>>();
+                        filtered.as_slice()
+                    } else {
+                        run_chars
+                    };
                     // what an @font-face rule asks for gives way to all the text asks for
-                    let mut set = chosen.face.features.tags();
-                    set.extend_from_slice(&features);
-                    for shaped in crate::shaping::Shaper::new(&chosen.face).shape(&visible, &set) {
+                    let combined;
+                    let set = if chosen.face.features == FontFeatureSettings::default()
+                        && features.is_empty()
+                    {
+                        &[][..]
+                    } else {
+                        let mut tags = chosen.face.features.tags();
+                        tags.extend_from_slice(&features);
+                        combined = tags;
+                        combined.as_slice()
+                    };
+                    for shaped in crate::shaping::Shaper::new(&chosen.face).shape(visible, set) {
                         let advance = shaped.advance * scale;
                         glyphs.push(RunGlyph {
                             face: Some(chosen.clone()),
@@ -2485,6 +2555,43 @@ impl FontSet {
         }
         shaped.insert(key, run.clone());
         run
+    }
+
+    // width and glyph count matching shape() without allocating run buffers on plain ascii
+    pub(crate) fn measure_width(
+        &self,
+        text: &str,
+        stack: FontStack,
+        size: f32,
+        style: FontStyle,
+        ligatures: bool,
+    ) -> (f32, usize) {
+        if style.features.has_no_overrides(ligatures)
+            && text.bytes().all(|b| (0x20..=0x7E).contains(&b))
+        {
+            let faces = self.stack_faces(stack, style);
+            if let Some(entry) = faces.first()
+                && text
+                    .bytes()
+                    .all(|b| range_contains(&entry.ranges, b as char))
+                && let Some(base) = entry.source.resolve()
+            {
+                let face = base.instance(style, entry.used_for);
+                if face.features == FontFeatureSettings::default() {
+                    let metrics = face.ascii_metrics();
+                    if metrics.plain && text.bytes().all(|b| metrics.glyphs[usize::from(b)] != 0) {
+                        let scale = drawn_size(size) / face.units_per_em();
+                        let mut x = 0.0_f32;
+                        for &b in text.as_bytes() {
+                            x += metrics.advances[usize::from(b)] * scale;
+                        }
+                        return (x, text.len());
+                    }
+                }
+            }
+        }
+        let run = self.shape(text, stack, size, style, ligatures);
+        (run.width, run.glyphs.len())
     }
 
     pub fn advance(&self, character: char, stack: FontStack, size: f32, style: FontStyle) -> f32 {
@@ -2706,14 +2813,14 @@ impl FontSet {
 
     // the face that draws a character: the first family in the stack that has it, then an
     // installed face that does, then the first family anyway
-    pub(crate) fn face_for(
+    fn face_for_in_stack(
         &self,
         character: char,
         stack: FontStack,
         style: FontStyle,
+        faces: &[StackFace],
     ) -> Option<ChosenFace> {
-        let faces = self.stack_faces(stack, style);
-        for entry in faces.iter() {
+        for entry in faces {
             if let Some(face) = entry.covers(character) {
                 return Some(ChosenFace::new(&face, style, entry.used_for));
             }
@@ -2724,8 +2831,18 @@ impl FontSet {
         {
             return Some(ChosenFace::new(&face, style, FaceRange::default()));
         }
-        self.primary_entry(stack, style, &faces)
+        self.primary_entry(stack, style, faces)
             .map(|(face, used_for)| ChosenFace::new(&face, style, used_for))
+    }
+
+    pub(crate) fn face_for(
+        &self,
+        character: char,
+        stack: FontStack,
+        style: FontStyle,
+    ) -> Option<ChosenFace> {
+        let faces = self.stack_faces(stack, style);
+        self.face_for_in_stack(character, stack, style, &faces)
     }
 
     fn emoji_face(&self, character: char, style: FontStyle) -> Option<ChosenFace> {
@@ -4161,5 +4278,24 @@ pub(crate) mod tests {
         assert!(fonts.is_builtin());
         assert!(fonts.is_builtin());
         assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn measure_width_matches_shape_for_ascii_and_fallbacks() {
+        let fonts = FontSet::builtin();
+        let stack = intern_font_stack("sans-serif");
+        for text in ["", "Row 42", "#17", "AV To fi", "café", "a\tb"] {
+            for ligatures in [true, false] {
+                let shaped = fonts.shape(text, stack, 14.0, FontStyle::NORMAL, ligatures);
+                let (width, count) =
+                    fonts.measure_width(text, stack, 14.0, FontStyle::NORMAL, ligatures);
+                assert_eq!(
+                    width.to_bits(),
+                    shaped.width.to_bits(),
+                    "{text:?} {ligatures}"
+                );
+                assert_eq!(count, shaped.glyphs.len(), "{text:?} {ligatures}");
+            }
+        }
     }
 }

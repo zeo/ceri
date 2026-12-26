@@ -80,6 +80,7 @@ struct JsonParser<'a> {
     object_proto: Option<&'a ObjectHandle>,
     root_shape: Rc<Shape>,
     prev_shape: Option<Rc<Shape>>,
+    str_pool: super::jsstr::StrPoolBatch,
 }
 
 pub(super) fn parse(source: &str) -> Result<Value, String> {
@@ -99,6 +100,7 @@ fn parse_with(
         object_proto,
         root_shape: Shape::root(),
         prev_shape: None,
+        str_pool: super::jsstr::StrPoolBatch::take(),
     };
     parser.skip_whitespace();
     let value = parser.value(0)?;
@@ -239,8 +241,8 @@ impl<'a> JsonParser<'a> {
             Some(b'"') => {
                 let (text, ascii) = self.scan_str_ascii()?;
                 Ok(match text {
-                    Cow::Borrowed(slice) if ascii => Value::String(JsStr::new_ascii(slice)),
-                    Cow::Borrowed(slice) => Value::String(JsStr::new(slice)),
+                    Cow::Borrowed(slice) if ascii => Value::String(self.str_pool.new_ascii(slice)),
+                    Cow::Borrowed(slice) => Value::String(self.str_pool.new(slice)),
                     Cow::Owned(owned) => Value::String(JsStr::from(owned)),
                 })
             }
@@ -878,6 +880,7 @@ fn parse_with_records(
         object_proto,
         root_shape: Shape::root(),
         prev_shape: None,
+        str_pool: super::jsstr::StrPoolBatch::take(),
     };
     parser.skip_whitespace();
     let (value, record) = parser.value_with_record(0)?;

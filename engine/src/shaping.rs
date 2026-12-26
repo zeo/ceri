@@ -1393,6 +1393,53 @@ pub(crate) struct Shaper<'a> {
 
 const MAX_SHAPED_GLYPHS: usize = 4096;
 
+// true when latin shaping with default features makes no substitutions or positioning edits
+// on printable ascii glyphs, letting callers sum cached advance units directly
+pub(crate) fn ascii_plain(face: &FontFace, ascii_glyphs: &[u16; 128]) -> bool {
+    let plan = build_shaping_plan(face, ScriptHint::Latin, &[]);
+    if plan.indic.is_some() || plan.legacy_kern.is_some() {
+        return false;
+    }
+    if plan.gsub_lookups.is_empty() && plan.gpos_lookups.is_empty() {
+        return true;
+    }
+    let data = face.data();
+    let mut low_mask = 0_u128;
+    let mut high_min = u16::MAX;
+    let mut high_max = 0_u16;
+    let mut has_marks = false;
+    for &id in &ascii_glyphs[0x20..=0x7E] {
+        if id == 0 {
+            continue;
+        }
+        if id < 128 {
+            low_mask |= 1_u128 << id;
+            if plan.gdef.low_classes[usize::from(id)] == 3 {
+                has_marks = true;
+            }
+        } else {
+            high_min = high_min.min(id);
+            high_max = high_max.max(id);
+            if plan.gdef.glyph_class(data, id) == 3 {
+                has_marks = true;
+            }
+        }
+    }
+    let set = RunGlyphSet {
+        low_mask,
+        high_min,
+        high_max,
+        has_marks,
+    };
+    plan.gsub_lookups
+        .iter()
+        .all(|lookup| !lookup.filter.may_overlap(set))
+        && plan
+            .gpos_lookups
+            .iter()
+            .all(|lookup| !lookup.filter.may_overlap(set))
+}
+
 impl<'a> Shaper<'a> {
     pub(crate) fn new(face: &'a FontFace) -> Self {
         Self {
@@ -1405,11 +1452,18 @@ impl<'a> Shaper<'a> {
     // order, zero turning one off and higher values picking alternates; the glyphs come back in
     // logical order too
     pub(crate) fn shape(&self, characters: &[char], overrides: &[Feature]) -> Vec<ShapedGlyph> {
+        let ascii = characters
+            .iter()
+            .any(|c| c.is_ascii())
+            .then(|| self.face.ascii_metrics());
         let mut glyphs = characters
             .iter()
             .enumerate()
-            .map(|(cluster, character)| Glyph {
-                id: self.face.glyph_for(*character),
+            .map(|(cluster, &character)| Glyph {
+                id: match ascii {
+                    Some(metrics) if character.is_ascii() => metrics.glyphs[character as usize],
+                    _ => self.face.glyph_for(character),
+                },
                 cluster,
                 form: Form::None,
                 lig_id: 0,
@@ -1472,12 +1526,23 @@ impl<'a> Shaper<'a> {
         };
         let mut shaped = glyphs
             .iter()
-            .map(|glyph| ShapedGlyph {
-                glyph: glyph.id,
-                advance: self.face.advance_units(glyph.id),
-                offset: 0.0,
-                y_offset: 0.0,
-                cluster: glyph.cluster,
+            .map(|glyph| {
+                let advance = if let Some(metrics) = ascii
+                    && let Some(&ch) = characters.get(glyph.cluster)
+                    && ch.is_ascii()
+                    && glyph.id == metrics.glyphs[ch as usize]
+                {
+                    metrics.advances[ch as usize]
+                } else {
+                    self.face.advance_units(glyph.id)
+                };
+                ShapedGlyph {
+                    glyph: glyph.id,
+                    advance,
+                    offset: 0.0,
+                    y_offset: 0.0,
+                    cluster: glyph.cluster,
+                }
             })
             .collect::<Vec<_>>();
         let rtl_x = self.apply_gpos(&mut shaped, &glyphs, &plan, run_set);
