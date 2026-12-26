@@ -20,7 +20,7 @@ use std::cell::Cell;
 use std::mem::offset_of;
 
 pub(super) const JIT_THRESHOLD: u32 = 16;
-const MAX_JIT_OPS: usize = 4096;
+const MAX_JIT_OPS: usize = 32_768;
 const SCOPE_CACHE_DEPTH: usize = 6;
 
 // helper return status codes shared between generated machine code and Rust helpers
@@ -233,26 +233,26 @@ const CALL_IC_SIZE: i32 = std::mem::size_of::<CallIc>() as i32;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CallIcPair {
-    entries: [CallIc; 2],
+    entries: [CallIc; 4],
     next: u8,
 }
 
 impl CallIcPair {
     const EMPTY: Self = Self {
-        entries: [CallIc::EMPTY; 2],
+        entries: [CallIc::EMPTY; 4],
         next: 0,
     };
 
     #[inline(always)]
     fn select_slot(&mut self, handle: u64) -> &mut CallIc {
-        if self.entries[0].kind == CALL_IC_EMPTY || self.entries[0].callee_handle == handle {
-            return &mut self.entries[0];
+        for idx in 0..4 {
+            if self.entries[idx].kind == CALL_IC_EMPTY || self.entries[idx].callee_handle == handle
+            {
+                return &mut self.entries[idx];
+            }
         }
-        if self.entries[1].kind == CALL_IC_EMPTY || self.entries[1].callee_handle == handle {
-            return &mut self.entries[1];
-        }
-        let idx = (self.next & 1) as usize;
-        self.next ^= 1;
+        let idx = (self.next & 3) as usize;
+        self.next = self.next.wrapping_add(1);
         &mut self.entries[idx]
     }
 }
@@ -5277,6 +5277,10 @@ extern "sysv64-unwind" fn leaf_call_dom(
         };
         u32::from(try_fast_leaf_dom(ctx, *member, call))
     }
+}
+
+extern "C" fn helper_rem_f64(a: f64, b: f64) -> f64 {
+    a % b
 }
 
 #[inline]
@@ -10876,7 +10880,8 @@ impl<'a> Compiler<'a> {
             BinaryOperator::Add
             | BinaryOperator::Subtract
             | BinaryOperator::Multiply
-            | BinaryOperator::Divide => {
+            | BinaryOperator::Divide
+            | BinaryOperator::Remainder => {
                 self.asm.cmp_m8_imm(lbase, ldisp, VALUE_TAG_NUMBER);
                 self.asm.jcc(CC_NE, slow);
                 self.asm.cmp_m8_imm(rbase, rdisp, VALUE_TAG_NUMBER);
@@ -10888,6 +10893,9 @@ impl<'a> Compiler<'a> {
                     BinaryOperator::Subtract => self.asm.subsd(XMM0, XMM1),
                     BinaryOperator::Multiply => self.asm.mulsd(XMM0, XMM1),
                     BinaryOperator::Divide => self.asm.divsd(XMM0, XMM1),
+                    BinaryOperator::Remainder => {
+                        self.asm.call_abs(helper_rem_f64 as *const () as usize);
+                    }
                     _ => unreachable!(),
                 }
                 self.asm.mov_m8_imm(obase, odisp, VALUE_TAG_NUMBER);
@@ -12478,6 +12486,20 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_NE, slow);
                 self.asm.xor_m8_imm(R_SP, -VAL_SIZE + 15, 0x80);
             }
+            Op::BitNot => {
+                let slow = self.defer_step_op(op_pc, false, next_label);
+                self.asm.cmp_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_NUMBER);
+                self.asm.jcc(CC_NE, slow);
+                self.asm.mov_ri64(R11, 1 << 63);
+                self.asm.movsd_load(XMM0, R_SP, -VAL_SIZE + 8);
+                self.asm.cvttsd2si_r64(RAX, XMM0);
+                self.asm.cmp_r_r(RAX, R11);
+                self.asm.jcc(CC_E, slow);
+                self.asm.mov_ri32(RCX, u32::MAX);
+                self.asm.xor_r32_rr(RAX, RCX);
+                self.asm.cvtsi2sd_r32(XMM0, RAX);
+                self.asm.movsd_store(R_SP, -VAL_SIZE + 8, XMM0);
+            }
             Op::Plus => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 self.asm.cmp_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_NUMBER);
@@ -13120,6 +13142,12 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(CC_E, ic_hit);
         self.asm.add_ri(R9, CALL_IC_SIZE);
         self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
+        self.asm.jcc(CC_E, ic_hit);
+        self.asm.add_ri(R9, CALL_IC_SIZE);
+        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
+        self.asm.jcc(CC_E, ic_hit);
+        self.asm.add_ri(R9, CALL_IC_SIZE);
+        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
         self.asm.jcc(CC_NE, slow_call);
         self.asm.bind(ic_hit);
         self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_FAST_JS);
@@ -13247,6 +13275,12 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(CC_NE, slow_tail);
         self.asm.mov_ri64(R9, call_ic_ptr as u64);
         self.asm.mov_r_mem(RCX, R_SP, callee_off + 8);
+        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
+        self.asm.jcc(CC_E, ic_hit);
+        self.asm.add_ri(R9, CALL_IC_SIZE);
+        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
+        self.asm.jcc(CC_E, ic_hit);
+        self.asm.add_ri(R9, CALL_IC_SIZE);
         self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
         self.asm.jcc(CC_E, ic_hit);
         self.asm.add_ri(R9, CALL_IC_SIZE);
@@ -16423,5 +16457,33 @@ mod tests {
             let out = run_js("document.getElementById('out').textContent = String(6 * 7);");
             assert_eq!(out.as_deref(), Ok("42"), "{name}");
         }
+    }
+
+    #[test]
+    fn jit_compiles_remainder_and_bitnot_accurately() {
+        let out = run_js(
+            r#"
+            function rem(a, b) { return a % b; }
+            function bnot(a) { return ~a; }
+            let r = 0;
+            for (let i = 0; i < 64; i++) {
+                r += rem(i * 7 + 3, 5) + bnot(i);
+            }
+            const edges = [
+                rem(10, 3),
+                rem(-7, 3),
+                Number.isNaN(rem(5, 0)),
+                Object.is(rem(-0, 1), -0),
+                bnot(0),
+                bnot(-1),
+                bnot(42),
+                bnot(2147483648),
+                bnot(1e20),
+            ];
+            document.getElementById("out").textContent = r + "|" + edges.join(",");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "-1951|1,-1,true,true,-1,0,-43,2147483647,-1661992961");
     }
 }

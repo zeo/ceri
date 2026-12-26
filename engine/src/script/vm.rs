@@ -4802,6 +4802,7 @@ impl ScriptRuntime {
                 value.fast_drop();
                 if test == matches!(op, Op::JumpIfTrue(_)) {
                     let target = target as usize;
+                    let mut enter_jit = false;
                     if target <= op_pc {
                         self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                         if self.steps >= *safepoint_at {
@@ -4810,9 +4811,13 @@ impl ScriptRuntime {
                         reserve_headroom(&mut self.vm_stack, unsafe {
                             (&*code).max_pushes as usize
                         });
+                        enter_jit = true;
                     }
                     *pc = target;
                     *block_start = *pc;
+                    if enter_jit {
+                        return Ok(true);
+                    }
                 }
             }
             Op::JumpIfRegFalse { reg, target } | Op::JumpIfRegTrue { reg, target } => {
@@ -4827,6 +4832,7 @@ impl ScriptRuntime {
                 };
                 if test == matches!(op, Op::JumpIfRegTrue { .. }) {
                     let target = target as usize;
+                    let mut enter_jit = false;
                     if target <= op_pc {
                         self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                         if self.steps >= *safepoint_at {
@@ -4835,9 +4841,13 @@ impl ScriptRuntime {
                         reserve_headroom(&mut self.vm_stack, unsafe {
                             (&*code).max_pushes as usize
                         });
+                        enter_jit = true;
                     }
                     *pc = target;
                     *block_start = *pc;
+                    if enter_jit {
+                        return Ok(true);
+                    }
                 }
             }
             Op::JumpIfNotCompare {
@@ -4867,6 +4877,7 @@ impl ScriptRuntime {
                 };
                 if !passed {
                     let target = target as usize;
+                    let mut enter_jit = false;
                     if target <= op_pc {
                         self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                         if self.steps >= *safepoint_at {
@@ -4875,9 +4886,13 @@ impl ScriptRuntime {
                         reserve_headroom(&mut self.vm_stack, unsafe {
                             (&*code).max_pushes as usize
                         });
+                        enter_jit = true;
                     }
                     *pc = target;
                     *block_start = *pc;
+                    if enter_jit {
+                        return Ok(true);
+                    }
                 }
             }
             Op::JumpIfNotCompareRegs {
@@ -4911,6 +4926,7 @@ impl ScriptRuntime {
                 };
                 if !passed {
                     let target = target as usize;
+                    let mut enter_jit = false;
                     if target <= op_pc {
                         self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                         if self.steps >= *safepoint_at {
@@ -4919,9 +4935,13 @@ impl ScriptRuntime {
                         reserve_headroom(&mut self.vm_stack, unsafe {
                             (&*code).max_pushes as usize
                         });
+                        enter_jit = true;
                     }
                     *pc = target;
                     *block_start = *pc;
+                    if enter_jit {
+                        return Ok(true);
+                    }
                 }
             }
             Op::JumpIfFalseKeep(target) | Op::JumpIfTrueKeep(target) => {
@@ -4932,6 +4952,7 @@ impl ScriptRuntime {
                 };
                 if test == matches!(op, Op::JumpIfTrueKeep(_)) {
                     let target = target as usize;
+                    let mut enter_jit = false;
                     if target <= op_pc {
                         self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
                         if self.steps >= *safepoint_at {
@@ -4940,9 +4961,13 @@ impl ScriptRuntime {
                         reserve_headroom(&mut self.vm_stack, unsafe {
                             (&*code).max_pushes as usize
                         });
+                        enter_jit = true;
                     }
                     *pc = target;
                     *block_start = *pc;
+                    if enter_jit {
+                        return Ok(true);
+                    }
                 }
             }
             Op::JumpIfNotNullishKeep(target) => {

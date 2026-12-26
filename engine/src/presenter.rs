@@ -4526,6 +4526,37 @@ fn composite_bgra_onto_texture_cpu(
     Ok(())
 }
 
+// window-backed D3D11 DirectComposition presenter for hosts that manage their own HWND
+pub struct WindowD3d11Presenter(Presenter);
+
+impl WindowD3d11Presenter {
+    pub fn new(hwnd: isize, width: u32, height: u32) -> Result<Self, String> {
+        Presenter::new(hwnd, width, height).map(Self)
+    }
+
+    pub fn set_edge(&mut self, rgb: [u8; 3]) {
+        self.0.set_edge(rgb);
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.0.size
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_rgba(
+        &mut self,
+        rgba: &[u8],
+        canvas: (u32, u32),
+        surface: (u32, u32),
+        revision_id: Option<u64>,
+        base_revision: Option<u64>,
+        dirty: Option<&[[u32; 4]]>,
+    ) -> Result<(), String> {
+        self.0
+            .present_with_damage(rgba, canvas, surface, revision_id, base_revision, dirty, &[])
+    }
+}
+
 // detached D3D11 WARP presenter for presenting rgba damage rects without creating an HWND
 pub struct HeadlessD3d11Presenter(Presenter);
 

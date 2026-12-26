@@ -449,7 +449,7 @@ pub use paint::Canvas;
 pub use presenter::{
     GpuPresentPath, HeadlessD3d11Presenter, Nv12ColorSpace, Nv12ConvertBackend, Nv12Rect,
     VideoOverlayBlend, VideoOverlayFallback, VideoOverlayRect, VideoOverlayResult,
-    convert_nv12_to_bgra_cpu, convert_p010_to_bgra_cpu,
+    WindowD3d11Presenter, convert_nv12_to_bgra_cpu, convert_p010_to_bgra_cpu,
 };
 pub use script::{
     HostBridge, HostRuntimeInfo, LEAVE_QUESTION, ScriptError, ScriptRuntime, TimeZone,

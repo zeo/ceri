@@ -24,7 +24,7 @@ const META_ALIVE: u32 = 1 << 24;
 const META_MARKED: u32 = 1 << 25;
 const META_PINNED: u32 = 1 << 26;
 
-const MINIMUM_THRESHOLD: usize = 3_145_728;
+const MINIMUM_THRESHOLD: usize = 524_288;
 
 #[derive(Debug)]
 pub(super) struct BorrowError;
@@ -1195,6 +1195,20 @@ pub(super) fn trim_caches(id: u16) {
     for pool in unsafe { &mut *heap.slot_pool.get() } {
         pool.clear();
         pool.shrink_to_fit();
+    }
+    unsafe {
+        let pool = &mut *heap.prop_slot4_pool.get();
+        for ptr in pool.drain(..) {
+            // safety: every pooled pointer came from Vec::<Slot>::with_capacity(4)
+            drop(Vec::from_raw_parts(ptr, 0, 4));
+        }
+        pool.shrink_to_fit();
+        let apool = &mut *heap.array4_pool.get();
+        for ptr in apool.drain(..) {
+            // safety: every pooled pointer came from Vec::<Value>::with_capacity(4)
+            drop(Vec::from_raw_parts(ptr, 0, 4));
+        }
+        apool.shrink_to_fit();
     }
 
     fn reset_code_tree(code: &super::compiler::Code, seen: &mut crate::hashing::HashSet<usize>) {
@@ -2680,8 +2694,11 @@ impl ScriptRuntime {
         let survivors = heap.live_count();
         heap.allocs_since_gc.set(0);
         heap.swept.set(true);
-        heap.gc_threshold
-            .set(survivors.saturating_mul(3).max(MINIMUM_THRESHOLD));
+        // nested runs cannot collect pre-floor garbage, so do not ratchet the threshold on it
+        if young_from.is_none() {
+            heap.gc_threshold
+                .set(survivors.saturating_mul(2).max(MINIMUM_THRESHOLD));
+        }
         // a request nothing reaches gives up its response now, so it is not counted as held
         let targets = &self.event_targets;
         self.xhr.retain(|id, _| {

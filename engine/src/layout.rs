@@ -3034,6 +3034,7 @@ fn lay_out_document(
         root_line_height: crate::css::INITIAL_LINE_HEIGHT,
         zoom: None,
     });
+    let _styles = (!stylesheet.has_style_container_queries()).then(crate::css::memoize_styles);
     let mut computed_state = style_state.clone();
     // a caller may hand over a state whose custom properties it resolved already
     if computed_state.root.is_none() {
@@ -3041,7 +3042,9 @@ fn lay_out_document(
     }
     let style_state = &computed_state;
     let _color_scheme_pass = crate::css::enter_color_scheme_pass(style_state);
-    let _styles = crate::css::memoize_styles();
+    let _styles_after_custom = stylesheet
+        .has_style_container_queries()
+        .then(crate::css::memoize_styles);
     let (root_font, root_line_height) = root_metrics(document, stylesheet, viewport, style_state);
     let _root_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,

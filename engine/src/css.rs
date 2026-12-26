@@ -3282,14 +3282,7 @@ struct MatchedRuleKey {
     proximity: usize,
 }
 
-type RuleSetCache = HashMap<
-    u64,
-    Vec<(
-        Box<[MatchedRuleKey]>,
-        Option<Box<str>>,
-        std::rc::Weak<Cascade>,
-    )>,
->;
+type RuleSetCache = HashMap<u64, Vec<(Box<[MatchedRuleKey]>, std::rc::Weak<Cascade>)>>;
 
 // the cascades of one sheet over one document, kept from layout to layout while nothing a
 // selector reads has changed
@@ -3408,12 +3401,13 @@ fn share_borrowed_cascade(
     }
     let alike = shared.entry(hash).or_default();
     alike.retain(|kept| kept.strong_count() > 0);
-    let owned: Cascade = cascade
-        .into_iter()
-        .map(|(property, (rank, order, value))| {
-            (property.into_owned(), (rank, order, value.into_owned()))
-        })
-        .collect();
+    let mut owned: Cascade = HashMap::with_capacity_and_hasher(cascade.len(), Default::default());
+    for (property, (rank, order, value)) in cascade {
+        owned.insert(
+            property.into_owned(),
+            (rank, order, value.into_owned()),
+        );
+    }
     let cascade = Rc::new(owned);
     alike.push(Rc::downgrade(&cascade));
     cascade
@@ -17200,7 +17194,7 @@ impl Stylesheet {
         state: &StyleState,
     ) -> Rc<Cascade> {
         let _profile = crate::profile::scope("style: cascade");
-        // a generated box carries the id, classes and tag of the element that owns it
+        // svg/html elements with no presentation hints hit rule_sets above
         let Some(element) = document.element(node) else {
             let mut cascades = self.cascades.borrow_mut();
             return share_borrowed_cascade(&mut cascades.shared, HashMap::default());
@@ -17209,7 +17203,7 @@ impl Stylesheet {
             .then(|| element.attr("style"))
             .flatten();
         let has_hints = pseudo.is_none()
-            && (element.namespace == Namespace::Svg
+            && ((element.namespace == Namespace::Svg && presentation_hints(element).next().is_some())
                 || (element.namespace == Namespace::Html
                     && !html_hints(document, node, element).is_empty()));
         if !is_shadow_participant(document, node) && !has_hints {
@@ -17234,74 +17228,94 @@ impl Stylesheet {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = crate::hashing::Fast::default();
                 matched.as_slice().hash(&mut hasher);
-                inline.hash(&mut hasher);
                 let hash = hasher.finish();
                 let hit = {
                     let mut cascades = self.cascades.borrow_mut();
                     cascades.rule_sets.get_mut(&hash).and_then(|bucket| {
-                        bucket.retain(|(_, _, weak)| weak.strong_count() > 0);
+                        bucket.retain(|(_, weak)| weak.strong_count() > 0);
                         bucket
                             .iter()
-                            .find(|(keys, saved_inline, _)| {
-                                saved_inline.as_deref() == inline
-                                    && keys.as_ref() == matched.as_slice()
-                            })
-                            .and_then(|(_, _, weak)| weak.upgrade())
+                            .find(|(keys, _)| keys.as_ref() == matched.as_slice())
+                            .and_then(|(_, weak)| weak.upgrade())
                     })
                 };
-                if let Some(found) = hit {
-                    MATCHED_SCRATCH.with(|buf| *buf.borrow_mut() = matched);
-                    return found;
-                }
-                let mut values: BorrowedCascade<'_> = HashMap::default();
-                for key in &matched {
-                    let rule = if key.author {
-                        &self.rules[key.rule as usize]
-                    } else {
-                        &ua.rules[key.rule as usize]
-                    };
-                    push_rule_declarations(rule, key.specificity, key.proximity, &mut values);
-                }
-                if let Some(inline_text) = inline {
-                    let mut inline_dropped = Vec::new();
-                    if let Ok(declarations) = parse_declarations(
-                        &without_comments(inline_text),
-                        Some(&mut inline_dropped),
-                    ) {
-                        for (position, declaration) in declarations.into_iter().enumerate() {
-                            let specificity = if declaration.important {
-                                Specificity::INLINE_IMPORTANT
+                let base_cascade = match hit {
+                    Some(found) => {
+                        MATCHED_SCRATCH.with(|buf| *buf.borrow_mut() = matched);
+                        found
+                    }
+                    None => {
+                        let mut values: BorrowedCascade<'_> =
+                            HashMap::with_capacity_and_hasher(matched.len() * 4, Default::default());
+                        for key in &matched {
+                            let rule = if key.author {
+                                &self.rules[key.rule as usize]
                             } else {
-                                Specificity::INLINE
+                                &ua.rules[key.rule as usize]
                             };
-                            let replace = values
-                                .get(declaration.property.as_str())
-                                .is_none_or(|current| specificity >= current.0);
-                            if replace {
-                                values.insert(
-                                    Cow::Owned(declaration.property),
-                                    (
-                                        specificity,
-                                        INLINE_ORDER + position,
-                                        Cow::Owned(declaration.value),
-                                    ),
-                                );
+                            push_rule_declarations(rule, key.specificity, key.proximity, &mut values);
+                        }
+                        let mut cascades = self.cascades.borrow_mut();
+                        let cascade = share_borrowed_cascade(&mut cascades.shared, values);
+                        if cascades.rule_sets.len() >= 16_384 {
+                            // drop dead weak entries before clearing live shared cascades
+                            cascades.rule_sets.retain(|_, bucket| {
+                                bucket.retain(|(_, weak)| weak.strong_count() > 0);
+                                !bucket.is_empty()
+                            });
+                            if cascades.rule_sets.len() >= 16_384 {
+                                cascades.rule_sets.clear();
                             }
                         }
+                        cascades
+                            .rule_sets
+                            .entry(hash)
+                            .or_default()
+                            .push((matched.as_slice().into(), Rc::downgrade(&cascade)));
+                        MATCHED_SCRATCH.with(|buf| *buf.borrow_mut() = matched);
+                        cascade
+                    }
+                };
+                let Some(inline_text) = inline else {
+                    return base_cascade;
+                };
+                let mut inline_dropped = Vec::new();
+                let Ok(declarations) =
+                    parse_declarations(&without_comments(inline_text), Some(&mut inline_dropped))
+                else {
+                    return base_cascade;
+                };
+                let mut merged: Option<Cascade> = None;
+                for (position, declaration) in declarations.into_iter().enumerate() {
+                    let specificity = if declaration.important {
+                        Specificity::INLINE_IMPORTANT
+                    } else {
+                        Specificity::INLINE
+                    };
+                    let current = merged.as_ref().unwrap_or(&base_cascade);
+                    let replace = current
+                        .get(declaration.property.as_str())
+                        .is_none_or(|existing| specificity >= existing.0);
+                    if replace {
+                        merged
+                            .get_or_insert_with(|| (*base_cascade).clone())
+                            .insert(
+                                declaration.property,
+                                (specificity, INLINE_ORDER + position, declaration.value),
+                            );
                     }
                 }
-                let mut cascades = self.cascades.borrow_mut();
-                let cascade = share_borrowed_cascade(&mut cascades.shared, values);
-                if cascades.rule_sets.len() >= 4096 {
-                    cascades.rule_sets.clear();
+                match merged {
+                    Some(values) => {
+                        let borrowed: BorrowedCascade<'_> = values
+                            .into_iter()
+                            .map(|(k, (s, o, v))| (Cow::Owned(k), (s, o, Cow::Owned(v))))
+                            .collect();
+                        let mut cascades = self.cascades.borrow_mut();
+                        share_borrowed_cascade(&mut cascades.shared, borrowed)
+                    }
+                    None => base_cascade,
                 }
-                cascades.rule_sets.entry(hash).or_default().push((
-                    matched.as_slice().into(),
-                    inline.map(Box::from),
-                    Rc::downgrade(&cascade),
-                ));
-                MATCHED_SCRATCH.with(|buf| *buf.borrow_mut() = matched);
-                cascade
             });
         }
         with_user_agent_sheet(|ua| {
@@ -17320,7 +17334,7 @@ impl Stylesheet {
         state: &StyleState,
     ) -> Cascade {
         let _profile = crate::profile::scope("style: cascade");
-        // a generated box carries the id, classes and tag of the element that owns it
+        // svg/html elements with no presentation hints hit rule_sets above
         let Some(element) = document.element(node) else {
             return HashMap::default();
         };
@@ -34647,17 +34661,36 @@ fn registered_custom_map(
         }
     };
     // what a declaration leaves a property at before a registered one is checked
-    let declared_value = |prop: &str, raw: &str| -> Option<String> {
+    fn declared_value_ref<'a>(
+        inherited: &'a BTreeMap<String, String>,
+        regs: &'a BTreeMap<&str, &PropertyRegistration>,
+        prop: &str,
+        raw: &'a str,
+    ) -> Option<&'a str> {
         let keyword = raw.trim();
         if keyword.eq_ignore_ascii_case("initial") {
-            regs.get(prop).and_then(|reg| reg.initial_value.clone())
+            regs.get(prop).and_then(|reg| reg.initial_value.as_deref())
         } else if keyword.eq_ignore_ascii_case("inherit") {
-            inherited.get(prop).cloned()
+            inherited.get(prop).map(String::as_str)
         } else if keyword.eq_ignore_ascii_case("unset") {
-            fallback_for(prop)
+            if let Some(&reg) = regs.get(prop) {
+                if reg.inherits {
+                    inherited
+                        .get(prop)
+                        .map(String::as_str)
+                        .or(reg.initial_value.as_deref())
+                } else {
+                    reg.initial_value.as_deref()
+                }
+            } else {
+                inherited.get(prop).map(String::as_str)
+            }
         } else {
-            Some(raw.to_string())
+            Some(raw)
         }
+    }
+    let declared_value = |prop: &str, raw: &str| -> Option<String> {
+        declared_value_ref(inherited, regs, prop, raw).map(str::to_string)
     };
     // a font size that reads a registered property written in the font's own units reads
     // itself, so both fall back
@@ -34666,20 +34699,30 @@ fn registered_custom_map(
             && font_size_raw.is_some_and(|font| reads_var(font, prop))
             && font_relative(raw)
     };
-    // stage raw declarations so sibling var(--other) references resolve on the same
-    // element; only a registered property that reads another and a font size that reads
-    // the map need them
-    let staged = (font_size_raw.is_some_and(|raw| find_var_function(raw).is_some())
+    // stage raw declarations only when sibling var(--other) resolution needs a changed value
+    let needs_stage = font_size_raw.is_some_and(|raw| find_var_function(raw).is_some())
         || declared_custom
             .iter()
-            .any(|&(prop, raw)| regs.contains_key(prop) && find_var_function(raw).is_some()))
+            .any(|&(prop, raw)| regs.contains_key(prop) && find_var_function(raw).is_some());
+    let base_for_stage = own.as_ref().unwrap_or(inherited);
+    let staged = (needs_stage
+        && declared_custom.iter().any(|&(prop, raw)| {
+            base_for_stage.get(prop).map(String::as_str)
+                != declared_value_ref(inherited, regs, prop, raw)
+        }))
     .then(|| {
-        let mut staged = own.as_ref().unwrap_or(inherited).clone();
+        let mut staged = base_for_stage.clone();
         for &(prop, raw) in declared_custom {
-            match declared_value(prop, raw) {
-                Some(value) => staged.insert(prop.to_string(), value),
-                None => staged.remove(prop),
-            };
+            match declared_value_ref(inherited, regs, prop, raw) {
+                Some(value) => {
+                    if staged.get(prop).map(String::as_str) != Some(value) {
+                        staged.insert(prop.to_string(), value.to_string());
+                    }
+                }
+                None => {
+                    staged.remove(prop);
+                }
+            }
         }
         staged
     });
@@ -34701,7 +34744,10 @@ fn registered_custom_map(
         });
         let value = match checked {
             _ if cyclic(prop, raw) => fallback_for(prop),
-            Some(reg) => resolve_custom_value(raw, staged.as_ref().unwrap_or(inherited))
+            Some(reg) => resolve_custom_value(
+                raw,
+                staged.as_ref().or(own.as_ref()).unwrap_or(inherited),
+            )
                 .as_deref()
                 .and_then(|sub| validate_registered_value(&reg.syntax, sub, false, font_size))
                 .or_else(|| fallback_for(prop)),
@@ -34766,20 +34812,30 @@ fn custom_map(
     inherited: &BTreeMap<String, String>,
     declared_custom: &[(&str, &str)],
 ) -> Option<BTreeMap<String, String>> {
-    // most elements declare none and pass on the map they inherited as it is
+    // most elements declare none or repeat inherited values and pass on the inherited map
     if declared_custom.is_empty() {
+        return None;
+    }
+    let changes = declared_custom.iter().any(|&(property, value)| {
+        let kw = value.trim();
+        if kw.eq_ignore_ascii_case("inherit") || kw.eq_ignore_ascii_case("unset") {
+            false
+        } else if kw.eq_ignore_ascii_case("initial") {
+            inherited.contains_key(property)
+        } else {
+            inherited.get(property).map(String::as_str) != Some(value)
+        }
+    });
+    if !changes {
         return None;
     }
     let mut properties = inherited.clone();
     for &(property, value) in declared_custom {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "initial" => {
-                properties.remove(property);
-            }
-            "inherit" | "unset" => {}
-            _ => {
-                properties.insert(property.to_string(), value.to_string());
-            }
+        let kw = value.trim();
+        if kw.eq_ignore_ascii_case("initial") {
+            properties.remove(property);
+        } else if !kw.eq_ignore_ascii_case("inherit") && !kw.eq_ignore_ascii_case("unset") {
+            properties.insert(property.to_string(), value.to_string());
         }
     }
     Some(properties)
