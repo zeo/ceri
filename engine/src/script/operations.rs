@@ -3495,11 +3495,12 @@ impl ScriptRuntime {
 
     // for-in visits enumerable string keys along the prototype chain, each name once
     pub(super) fn for_in_prepare(&mut self, value: Value) -> Result<VmIterator, ScriptError> {
-        if !self.has_proxies
-            && let Value::Object(object) = &value
+        if let Value::Object(object) = &value
             && !matches!(
                 object.borrow().class,
-                ObjectClass::ModuleNamespace | ObjectClass::DeferredModuleNamespace(_)
+                ObjectClass::ModuleNamespace
+                    | ObjectClass::DeferredModuleNamespace(_)
+                    | ObjectClass::Proxy(_)
             )
         {
             let mut proto_has_enumerable = false;

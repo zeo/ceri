@@ -3707,9 +3707,6 @@ extern "sysv64-unwind" fn helper_for_in_prepare_leaf(
 ) -> u32 {
     unsafe {
         let rt = &*rt;
-        if rt.has_proxies {
-            return 0;
-        }
         let Value::Object(object) = &*slot else {
             return 0;
         };
@@ -3722,6 +3719,7 @@ extern "sysv64-unwind" fn helper_for_in_prepare_leaf(
             ObjectClass::ModuleNamespace
                 | ObjectClass::DeferredModuleNamespace(_)
                 | ObjectClass::String(_)
+                | ObjectClass::Proxy(_)
         ) {
             return 0;
         }
