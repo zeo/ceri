@@ -994,9 +994,9 @@ fn dirty_elements(
         return Some(Vec::new());
     }
     let subjects = stylesheet.unversioned_subjects(document, &written.nodes, since);
-    let mut roots = stylesheet.restyled_siblings(document, &subjects, &written.relisted, since)?;
-    let elements = written.nodes.iter().chain(&written.relisted).copied();
-    let elements: Vec<NodeId> = elements
+    let mut roots = stylesheet.restyled_by_selectors(document, &subjects, &written, since)?;
+    let elements: Vec<NodeId> = written
+        .all()
         .filter(|&node| document.is_element(node))
         .chain(subjects.iter().copied())
         .collect();

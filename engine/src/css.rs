@@ -8442,6 +8442,7 @@ impl ClassKeys {
 struct StylesheetIndexes {
     index: RuleIndex,
     class_keys: std::cell::OnceCell<ClassKeys>,
+    key_uses: std::cell::OnceCell<HashMap<String, KeyUse>>,
     // indexed rules that declare a transition or an animation, checked before a full cascade
     motion_index: RuleIndex,
     // indexed rules that declare a custom property, so unchanged elements skip full cascades
@@ -8922,20 +8923,27 @@ fn selector_reach(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Sel
         .unwrap_or_default()
 }
 
-// a compound whose match hangs on the siblings of the element: one after a + or ~, or one that
-// counts them
-#[derive(Clone, Debug, Default)]
-struct SiblingUse {
+// the plain parts of a compound, which an element it matches has
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Fit {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
-    // the change keys of what it asks of the siblings
-    keys: std::collections::BTreeSet<String>,
-    // whether it reads their text or style attribute, whose writes note no change
-    unversioned: bool,
 }
 
-impl SiblingUse {
+impl Fit {
+    fn of(compound: &CompoundSelector) -> Self {
+        // the host of a shadow tree and what a slot or part names are not told by these
+        if compound.names_host() || compound.shadow_pseudo.is_some() {
+            return Self::default();
+        }
+        Self {
+            tag: compound.tag.clone(),
+            id: compound.id.clone(),
+            classes: compound.classes.clone(),
+        }
+    }
+
     fn fits(&self, element: &Element) -> bool {
         self.tag.as_deref().is_none_or(|tag| tag == element.name)
             && self
@@ -8947,7 +8955,31 @@ impl SiblingUse {
                 .iter()
                 .all(|class| element.has_class_token_plain(class))
     }
+}
 
+// what a change of one key can restyle at or below the element it is on
+#[derive(Clone, Debug, Default)]
+struct KeyUse {
+    // the tags of the compounds that ask for the key and that rules style
+    own: crate::hashing::HashSet<Option<String>>,
+    // the compounds that ask for it of an element above
+    below: crate::hashing::HashSet<Fit>,
+    // whether it can reach anything below, as through a scope or a value that is inherited
+    whole: bool,
+}
+
+// a compound whose match hangs on the siblings of the element: one after a + or ~, or one that
+// counts them
+#[derive(Clone, Debug, Default)]
+struct SiblingUse {
+    fit: Fit,
+    // the change keys of what it asks of the siblings
+    keys: std::collections::BTreeSet<String>,
+    // whether it reads their text or style attribute, whose writes note no change
+    unversioned: bool,
+}
+
+impl SiblingUse {
     fn reads(&self, changed: &[String]) -> bool {
         self.keys.contains("*")
             || changed
@@ -10977,6 +11009,7 @@ impl Stylesheet {
     ) -> Rc<StylesheetIndexes> {
         Rc::new(StylesheetIndexes {
             index: RuleIndex::build(rules),
+            key_uses: std::cell::OnceCell::new(),
             class_keys: std::cell::OnceCell::new(),
             motion_index: RuleIndex::build_subset(rules, motion_rules),
             custom_prop_index: RuleIndex::build_subset(rules, custom_rules),
@@ -12160,16 +12193,12 @@ impl Stylesheet {
             roots.extend(self.unversioned_subjects(document, &written.nodes, since));
         }
         let subjects = roots.clone();
-        let mut elements = written
-            .nodes
-            .iter()
-            .filter(|&&node| document.is_element(node))
-            .chain(&written.relisted)
-            .copied()
-            .peekable();
-        if reach == SelectorReach::Anywhere && elements.peek().is_some() {
+        let elements = written
+            .all()
+            .filter(|&node| document.is_element(node))
+            .collect::<Vec<_>>();
+        if reach == SelectorReach::Anywhere && !elements.is_empty() {
             answers.forget_removed(document);
-            let elements = elements.collect::<Vec<_>>();
             let saved_root = state.root;
             state.root = cached_root;
             let has_roots = self.has_reach_internal(
@@ -12185,7 +12214,7 @@ impl Stylesheet {
             roots.extend(has_roots);
         }
         // after :has(), whose answers have to follow every write
-        let Some(siblings) = self.restyled_siblings(document, &subjects, &written.relisted, since)
+        let Some(siblings) = self.restyled_by_selectors(document, &subjects, &written, since)
         else {
             return ReachedCustomProperties::Everything;
         };
@@ -15760,7 +15789,7 @@ impl Stylesheet {
         // a written element for its siblings where a selector reads them sideways
         let mut subjects = self.unversioned_subjects(document, &written.nodes, since);
         extra_roots.extend(&subjects);
-        let Some(siblings) = self.restyled_siblings(document, &subjects, &written.relisted, since)
+        let Some(siblings) = self.restyled_by_selectors(document, &subjects, &written, since)
         else {
             entries.clear();
             answers.clear();
@@ -15768,7 +15797,7 @@ impl Stylesheet {
         };
         extra_roots.extend(siblings);
         if self.selector_reach() == SelectorReach::Anywhere {
-            subjects.extend(written.nodes.iter().chain(&written.relisted));
+            subjects.extend(written.all());
             let kept = Some((&mut *answers, state));
             let Some(roots) = self.has_reach_internal(document, &subjects, Some(since), kept)
             else {
@@ -16125,10 +16154,105 @@ impl Stylesheet {
         })
     }
 
-    // the siblings that writes since the stamp restyle: those of an element with a noted change,
-    // those of the subjects, whose text or style attribute was written, and the children of the
-    // relisted; none where the changes are no longer known
-    pub(crate) fn restyled_siblings(
+    // what writes since the stamp restyle through selectors besides :has() and beside the written
+    // nodes: the siblings of an element with a noted change, those of the subjects, whose text
+    // or style attribute was written, the children of the relisted, and what hangs on the
+    // changed keys of the attributed; none where the changes are no longer known
+    pub(crate) fn restyled_by_selectors(
+        &self,
+        document: &Document,
+        subjects: &[NodeId],
+        written: &crate::dom::Written,
+        since: u64,
+    ) -> Option<Vec<NodeId>> {
+        let mut roots = self.restyled_siblings(document, subjects, &written.relisted, since)?;
+        if written.attributed.is_empty() {
+            return Some(roots);
+        }
+        let attributed: crate::hashing::HashSet<NodeId> =
+            written.attributed.iter().copied().collect();
+        let mut changed: HashMap<NodeId, Vec<&String>> = HashMap::default();
+        for (node, keys) in document.selector_changes_since(since)? {
+            if attributed.contains(&node) {
+                changed.entry(node).or_default().extend(keys);
+            }
+        }
+        with_user_agent_sheet(|ua| {
+            for (node, keys) in changed {
+                let Some(element) = document.element(node) else {
+                    continue;
+                };
+                let uses: Vec<&KeyUse> = [self, ua]
+                    .iter()
+                    .flat_map(|sheet| keys.iter().filter_map(|key| sheet.key_uses().get(*key)))
+                    .collect();
+                let own = uses.iter().any(|used| {
+                    used.whole
+                        || used.own.contains(&None)
+                        || (used.own.iter().flatten()).any(|tag| *tag == element.name)
+                });
+                let inline = element.attr("style");
+                if own || inline.is_some_and(|value| contains_ascii_ci(value, b"attr(")) {
+                    roots.push(node);
+                    continue;
+                }
+                let below: crate::hashing::HashSet<&Fit> =
+                    uses.iter().flat_map(|used| &used.below).collect();
+                if below.is_empty() {
+                    continue;
+                }
+                document.walk_subtree(node, |inner| {
+                    let reached = inner != node
+                        && document
+                            .element(inner)
+                            .is_some_and(|element| below.iter().any(|fit| fit.fits(element)));
+                    if reached {
+                        roots.push(inner);
+                    }
+                    !reached
+                });
+            }
+        });
+        Some(roots)
+    }
+
+    // by the change keys selectors and attr() ask for
+    fn key_uses(&self) -> &HashMap<String, KeyUse> {
+        self.indexes.key_uses.get_or_init(|| {
+            let mut uses: HashMap<String, KeyUse> = HashMap::default();
+            for rule in &self.rules {
+                for selector in rule.selectors.iter() {
+                    selector.key_uses(&mut uses);
+                }
+            }
+            let scopes = self.scope_chains.iter().flatten();
+            for selector in scopes.flat_map(|scope| scope.start.iter().chain(&scope.end).flatten())
+            {
+                let mut keys = std::collections::BTreeSet::new();
+                for part in &selector.parts {
+                    compound_keys(&part.compound, &mut keys);
+                }
+                for key in keys {
+                    uses.entry(key).or_default().whole = true;
+                }
+            }
+            let rules = self.rules.iter().flat_map(|rule| rule.declarations.iter());
+            let frames = self.keyframes.iter().flat_map(|frames| &frames.stops);
+            let tries = self.position_tries.iter();
+            for declaration in rules
+                .chain(frames.flat_map(|stop| &stop.declarations))
+                .chain(tries.flat_map(|rule| rule.declarations.iter()))
+                .filter(|declaration| declaration.property != "content")
+            {
+                for name in attr_names(&declaration.value) {
+                    uses.entry(format!("[{name}]")).or_default().whole = true;
+                }
+            }
+            uses
+        })
+    }
+
+    fn restyled_siblings(
         &self,
         document: &Document,
         subjects: &[NodeId],
@@ -16141,24 +16265,29 @@ impl Stylesheet {
                 return Some(Vec::new());
             }
             // gathered per parent so bulk child writes stay linear
-            let mut parents: HashMap<NodeId, crate::hashing::HashSet<usize>> = HashMap::default();
-            let mut ask = |parent: NodeId, asks: &dyn Fn(&SiblingUse) -> bool| {
-                let found = uses.iter().enumerate().filter(|(_, used)| asks(used));
-                parents
-                    .entry(parent)
-                    .or_default()
-                    .extend(found.map(|(index, _)| index));
+            // with the one child asked for, which is no sibling of itself, or none for several
+            let mut parents: HashMap<NodeId, HashMap<usize, Option<NodeId>>> = HashMap::default();
+            let mut ask = |parent, child: Option<NodeId>, asks: &dyn Fn(&SiblingUse) -> bool| {
+                let asked = parents.entry(parent).or_default();
+                for (index, _) in uses.iter().enumerate().filter(|(_, used)| asks(used)) {
+                    let only = asked.entry(index).or_insert(child);
+                    if *only != child {
+                        *only = None;
+                    }
+                }
             };
             for (node, changed) in document.selector_changes_since(since)? {
                 if let Some(parent) = document.parent(node) {
-                    ask(parent, &|used| used.reads(changed));
+                    ask(parent, Some(node), &|used| used.reads(changed));
                 }
             }
-            for parent in subjects.iter().filter_map(|&node| document.parent(node)) {
-                ask(parent, &|used| used.unversioned);
+            for &node in subjects {
+                if let Some(parent) = document.parent(node) {
+                    ask(parent, Some(node), &|used| used.unversioned);
+                }
             }
             for &parent in relisted {
-                ask(parent, &|_| true);
+                ask(parent, None, &|_| true);
             }
             let mut found = Vec::new();
             for (parent, asked) in parents {
@@ -16166,9 +16295,11 @@ impl Stylesheet {
                     continue;
                 }
                 found.extend(document.element_children(parent).filter(|&child| {
-                    document
-                        .element(child)
-                        .is_some_and(|element| asked.iter().any(|&index| uses[index].fits(element)))
+                    document.element(child).is_some_and(|element| {
+                        asked.iter().any(|(&index, &only)| {
+                            only != Some(child) && uses[index].fit.fits(element)
+                        })
+                    })
                 }));
             }
             Some(found)
@@ -19111,6 +19242,19 @@ fn compute_ancestor_bloom(parts: &[SelectorPart]) -> u128 {
 
 // the keys a compound's matching reads from attributes; a pseudo-class that is not structural
 // may read any of them
+// the lowercased names of the attributes a value reads through attr()
+fn attr_names(value: &str) -> Vec<String> {
+    let value = value.to_ascii_lowercase();
+    let calls = value.split("attr(").skip(1);
+    calls
+        .map(|rest| {
+            let rest = rest.trim_start();
+            let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ',' | ')'));
+            rest[..end.unwrap_or(rest.len())].to_string()
+        })
+        .collect()
+}
+
 fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTreeSet<String>) {
     keys.extend(
         compound
@@ -19247,13 +19391,35 @@ impl Selector {
             if !sideways {
                 continue;
             }
-            // the host of a shadow tree and what a slot or part names are not told by these
-            if !compound.names_host() && compound.shadow_pseudo.is_none() {
-                found.tag = compound.tag.clone();
-                found.id = compound.id.clone();
-                found.classes = compound.classes.clone();
-            }
+            found.fit = Fit::of(compound);
             uses.push(found);
+        }
+    }
+
+    fn key_uses(&self, uses: &mut HashMap<String, KeyUse>) {
+        let mut above = std::collections::BTreeSet::new();
+        for (index, part) in self.parts.iter().enumerate() {
+            let compound = &part.compound;
+            let mut keys = std::collections::BTreeSet::new();
+            compound_keys(compound, &mut keys);
+            // an argument with a combinator asks for its keys of an element above too
+            if compound.has_complex_argument() {
+                above.extend(keys.iter().cloned());
+            }
+            if !above.is_empty() {
+                let fit = Fit::of(compound);
+                for key in &above {
+                    let used = uses.entry(key.clone()).or_default();
+                    used.below.insert(fit.clone());
+                }
+            }
+            if index + 1 == self.parts.len() {
+                for key in &keys {
+                    let used = uses.entry(key.clone()).or_default();
+                    used.own.insert(compound.tag.clone());
+                }
+            }
+            above.append(&mut keys);
         }
     }
 
@@ -19350,6 +19516,18 @@ impl Selector {
 }
 
 impl CompoundSelector {
+    fn has_complex_argument(&self) -> bool {
+        self.pseudo_classes.iter().any(|class| {
+            class.inner().into_iter().any(|selector| {
+                selector.parts.len() > 1
+                    || selector
+                        .parts
+                        .iter()
+                        .any(|part| part.compound.has_complex_argument())
+            })
+        })
+    }
+
     fn names_host(&self) -> bool {
         self.pseudo_classes
             .iter()

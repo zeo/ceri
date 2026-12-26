@@ -10971,12 +10971,13 @@ impl Writes {
             self.versions = versions;
             self.restyled = stamp;
         }
-        if self.nodes.len() + written.nodes.len() + written.relisted.len() > Self::MOST_NODES {
+        if self.nodes.len() + written.all().count() > Self::MOST_NODES {
             self.forget(document);
             return;
         }
         let own = written.nodes.iter().map(|&node| (node, true));
-        for (node, own) in own.chain(written.relisted.iter().map(|&node| (node, false))) {
+        let within = written.relisted.iter().chain(&written.attributed);
+        for (node, own) in own.chain(within.map(|&node| (node, false))) {
             let writes = self.nodes.entry(node).or_default();
             if own {
                 writes.before = writes.own;
@@ -11326,16 +11327,14 @@ fn drop_reached_answers(
     kept.forget_referring();
     // text and the style attribute are written with no change noted for a selector to ask after
     let subjects = stylesheet.unversioned_subjects(document, &written.nodes, kept.since);
-    let siblings = stylesheet.restyled_siblings(document, &subjects, &written.relisted, kept.since);
+    let siblings = stylesheet.restyled_by_selectors(document, &subjects, &written, kept.since);
     let Some(mut roots) = siblings else {
         kept.clear();
         return;
     };
-    let restyles = !subjects.is_empty()
-        || !written.relisted.is_empty()
-        || written.nodes.iter().any(|&node| document.is_element(node));
+    let restyles = !subjects.is_empty() || written.all().any(|node| document.is_element(node));
     if restyles && stylesheet.selector_reach() == SelectorReach::Anywhere {
-        let written = [&subjects[..], &written.nodes, &written.relisted].concat();
+        let written: Vec<NodeId> = subjects.iter().copied().chain(written.all()).collect();
         let since = kept.since;
         let answers = &mut kept.has_answers;
         let reached = stylesheet.has_reach_since(document, &written, since, answers, state);
@@ -11353,9 +11352,17 @@ fn drop_reached_answers(
         return;
     }
     let mut stale = crate::hashing::HashSet::default();
+    // one deep in the subtree of an element whose attribute changed has unwritten ones above it
+    let mut above = crate::hashing::HashSet::default();
     for root in roots {
         document.walk_subtree(root, |node| stale.insert(node));
+        for node in document.composed_ancestors(root) {
+            if !above.insert(node) {
+                break;
+            }
+        }
     }
+    stale.extend(above);
     kept.forget_nodes(&stale);
 }
 
@@ -37711,6 +37718,30 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_where_selectors_look_up_or_read_attributes()
+     {
+        const RULES: [&str; 5] = [
+            ".hot b { padding: 3px } .wide > .row p { width: 40px } [data-k] .tall { margin: 5px } .side [data-k='1'] div { font-size: 19px }",
+            "p:not(.hot .side p) { padding: 2px } :is(.wide .hot, .tall) > p { width: 60px } div:not([data-k] div) b { font-size: 18px } [class*='i'] span { padding: 1px }",
+            ".hot + .side b { padding: 4px } .tall ~ [data-k] p { width: 33px } .hot p::before { content: 'x' } [data-k]::before { content: attr(data-k) }",
+            "div { --edge: attr(data-k, 1px); font-size: attr(data-k type(<length>), 14px) } p { padding-left: var(--edge, 2px) } b { width: attr(aria-label type(<length>), 10px) }",
+            "@scope (.hot) to (.side) { p { padding: 6px } :scope > b { font-size: 17px } } .wide:has(.hot) p { width: 70px } [data-k]:has(> p) b { padding: 2px } .side.hot { --edge: 4px } p { margin-top: var(--edge, 0) }",
+        ];
+        for rules in RULES {
+            check_kept_layouts_after_writes(
+                &format!(
+                    r#"<style>
+                    #root {{ width: 300px; font-size: 14px }} .row {{ display: flex; gap: 4px }} .grid {{ display: grid }}
+                    .abs {{ position: absolute }} .clear {{ float: left }} {rules}
+                    </style>
+                    <div id="root"><div class="wide"><div class="row"><span>a</span><p>b <b>c</b></p></div><div class="side"><div data-k="1"><p>one</p><div>x</div></div><b>two</b></div></div><my-list data-k="2"><div class="grid tall"><p>four</p><p class="hot">five <b>six</b></p></div></my-list><p>tail</p></div>"#
+                ),
+                800,
+            );
+        }
+    }
+
+    #[test]
     fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_images_and_script_animations() {
         for rules in [
             "",
@@ -37872,6 +37903,10 @@ mod tests {
                 0 | 1 => {
                     let (property, values) = PROPERTIES[pick(PROPERTIES.len())];
                     document.set_style_property(element, property, values[pick(4)].to_string());
+                }
+                2 if pick(3) == 0 => {
+                    let name = ["data-k", "aria-label"][pick(2)];
+                    document.set_attribute(element, name, ["1", "2", "9px"][pick(3)].to_string());
                 }
                 2 => {
                     document.set_attribute(element, "class", CLASSES[pick(10)].to_string());

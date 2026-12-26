@@ -563,6 +563,8 @@ pub struct NodeData {
     written_within: u64,
     // when nothing but its list of children last was
     relisted: u64,
+    // when an attribute that matters to selectors alone last was
+    attributed: u64,
     // whether it hosts a shadow tree
     hosts: bool,
 }
@@ -574,12 +576,27 @@ pub(crate) struct Written {
     // the elements that only gained or lost children, and kept some: those are not reached but
     // by sibling selectors, and the new ones are among the nodes
     pub(crate) relisted: Vec<NodeId>,
+    // the elements with a changed attribute that nothing but a selector reads
+    pub(crate) attributed: Vec<NodeId>,
 }
 
 impl Written {
     pub(crate) fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.relisted.is_empty()
+        self.all().next().is_none()
     }
+
+    pub(crate) fn all(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let apart = self.relisted.iter().chain(&self.attributed);
+        self.nodes.iter().chain(apart).copied()
+    }
+}
+
+// what of a node was written
+#[derive(Clone, Copy)]
+enum Part {
+    Whole,
+    Children,
+    Attribute,
 }
 
 #[derive(Clone, Debug)]
@@ -1270,6 +1287,7 @@ impl Document {
             written: stamp,
             written_within: stamp,
             relisted: 0,
+            attributed: 0,
             hosts: false,
         };
         self.version += 1;
@@ -1312,8 +1330,11 @@ impl Document {
 
     // the same for a write to its list of children alone
     fn listing_mut(&mut self, id: NodeId) -> Option<&mut NodeData> {
-        let relisted = self.children_stand_apart(id);
-        self.mark(id, relisted)?;
+        let part = match self.children_stand_apart(id) {
+            true => Part::Children,
+            false => Part::Whole,
+        };
+        self.mark(id, part)?;
         self.slots[id.index()].node.as_mut()
     }
 
@@ -1346,10 +1367,48 @@ impl Document {
     }
 
     fn mark_written(&mut self, id: NodeId) -> Option<()> {
-        self.mark(id, false)
+        self.mark(id, Part::Whole)
     }
 
-    fn mark(&mut self, id: NodeId, relisted: bool) -> Option<()> {
+    fn mark_attribute(&mut self, id: NodeId, attribute: &str) {
+        let part = match self.matters_to_selectors_alone(id, attribute) {
+            true => Part::Attribute,
+            false => Part::Whole,
+        };
+        self.mark(id, part);
+    }
+
+    // whether the attribute styles by the selectors that name it and does nothing else. beside a
+    // shadow tree its sheets may read it too
+    fn matters_to_selectors_alone(&self, id: NodeId, attribute: &str) -> bool {
+        self.element(id).is_some_and(|element| {
+            element.namespace == Namespace::Html
+                && (matches!(attribute, "class" | "role")
+                    || attribute.starts_with("data-")
+                    || attribute.starts_with("aria-")
+                    || element.name.contains('-')
+                        && !matches!(
+                            attribute,
+                            "contenteditable"
+                                | "dir"
+                                | "disabled"
+                                | "exportparts"
+                                | "hidden"
+                                | "id"
+                                | "inert"
+                                | "is"
+                                | "lang"
+                                | "part"
+                                | "popover"
+                                | "readonly"
+                                | "slot"
+                                | "style"
+                                | "tabindex"
+                        ))
+        }) && self.outermost_host(id).is_none()
+    }
+
+    fn mark(&mut self, id: NodeId, part: Part) -> Option<()> {
         let stamp = self.writing_stamp();
         // a shadow tree is part of what its host lays out as
         let hosts = &self.shadow_hosts;
@@ -1358,9 +1417,10 @@ impl Document {
         };
         let mut above = over(self.data(id)?.parent, id);
         let data = self.slots[id.index()].node.as_mut()?;
-        match relisted {
-            true => data.relisted = stamp,
-            false => data.written = stamp,
+        match part {
+            Part::Whole => data.written = stamp,
+            Part::Children => data.relisted = stamp,
+            Part::Attribute => data.attributed = stamp,
         }
         // a chain already stamped at this stamp was stamped all the way up
         if std::mem::replace(&mut data.written_within, stamp) != stamp {
@@ -1958,10 +2018,15 @@ impl Document {
             };
             if data.written > stamp {
                 written.nodes.push(node);
-            } else if data.relisted > stamp {
-                match self.stays_filled_since(node, stamp) {
-                    true => written.relisted.push(node),
-                    false => written.nodes.push(node),
+            } else {
+                if data.relisted > stamp {
+                    match self.stays_filled_since(node, stamp) {
+                        true => written.relisted.push(node),
+                        false => written.nodes.push(node),
+                    }
+                }
+                if data.attributed > stamp {
+                    written.attributed.push(node);
                 }
             }
             pending.extend(data.children.iter().rev().copied());
@@ -2232,7 +2297,7 @@ impl Document {
             self.version += 1;
             let changed = (attribute != "style")
                 .then(|| attribute_change(attribute, old.as_deref(), new_value));
-            self.mark_written(id);
+            self.mark_attribute(id, attribute);
             if mentions_bidi {
                 self.has_bidi_content = true;
             }
@@ -3269,7 +3334,7 @@ impl Document {
             let changed =
                 (!is_style).then(|| attribute_change(attr_name, old.as_deref(), Some(new_str)));
             self.version += 1;
-            self.mark_written(id);
+            self.mark_attribute(id, attr_name);
             if mentions_bidi {
                 self.has_bidi_content = true;
             }
