@@ -2197,6 +2197,10 @@ impl ScriptRuntime {
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
         use ArrayMethod as M;
+        // an array in an array comes back here for each level
+        if crate::stack::below(8) == Some(true) {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
         match method {
             M::ToString => {
                 let object = self.coerce_object(this)?;

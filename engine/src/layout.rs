@@ -11888,6 +11888,9 @@ fn layout_element_fresh_with_style(
     input: ElementLayoutInput<'_, '_>,
     style: &Style,
 ) -> Option<LayoutBox> {
+    if crate::stack::is_low() {
+        return None;
+    }
     let edge_base = input.percent_width.unwrap_or(input.containing_width);
     let mut layout = lay_out_styled_element(input, style)?;
     if style.margin.has_percent() || style.padding.has_percent() {
@@ -36234,6 +36237,14 @@ fn scan_leading_children(
     containing_height: Option<f32>,
     styles: (&Stylesheet, &StyleState),
 ) -> LeadingScan {
+    if crate::stack::is_low() {
+        return LeadingScan {
+            margin: MarginCollapse::default(),
+            any: false,
+            all_self_collapsing: false,
+            had_in_flow_block: false,
+        };
+    }
     let (stylesheet, style_state) = styles;
     let raw = node.document.flat_children(node.node);
     let mut margin = MarginCollapse::default();

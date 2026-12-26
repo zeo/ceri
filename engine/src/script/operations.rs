@@ -2421,6 +2421,10 @@ impl ScriptRuntime {
         value: Value,
         receiver: &Value,
     ) -> Result<bool, ScriptError> {
+        // two typed arrays may stand on each other's prototype chain through a proxy
+        if crate::stack::below(8) == Some(true) {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
         if let Some(number) = super::typed::canonical_numeric_index(key) {
             let same = matches!(receiver, Value::TypedArray(other) if Rc::ptr_eq(array, other));
             if same {

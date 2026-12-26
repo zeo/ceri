@@ -941,6 +941,7 @@ impl<'a> Parser<'a> {
         allow_sloppy_function: bool,
         allow_labelled_function: bool,
     ) -> Result<Stmt, ScriptError> {
+        self.check_nesting()?;
         self.fill(0)?;
         enum StmtDispatch {
             Block,
@@ -1795,7 +1796,19 @@ impl<'a> Parser<'a> {
         Ok(Expr::Sequence(expressions))
     }
 
+    // the compiler walks what is nested here too, so half the stack stays for it
+    fn check_nesting(&mut self) -> Result<(), ScriptError> {
+        if crate::stack::below(2) == Some(true) {
+            return Err(ScriptError {
+                name: "RangeError".to_string(),
+                ..self.error_here("Maximum call stack size exceeded")
+            });
+        }
+        Ok(())
+    }
+
     fn parse_assignment(&mut self, allow_in: bool) -> Result<Expr, ScriptError> {
+        self.check_nesting()?;
         if let Some(arrow) = self.try_parse_arrow(allow_in)? {
             return Ok(arrow);
         }
@@ -2193,6 +2206,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, ScriptError> {
+        self.check_nesting()?;
         enum UnaryHead {
             Op(UnaryOperator),
             Await,
@@ -4718,12 +4732,30 @@ mod tests {
         for i in 0..40 {
             expr = format!("(v{i} = {expr})");
         }
-        let started = std::time::Instant::now();
-        assert!(parse_script(&format!("{expr};")).is_ok());
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "nested parenthesized assignments took too long: {:?}",
+        let parse = move || {
+            let started = std::time::Instant::now();
+            assert!(parse_script(&format!("{expr};")).is_ok());
             started.elapsed()
+        };
+        // a debug build takes tens of kilobytes of stack for each level
+        let took = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(parse)
+            .expect("a thread should start")
+            .join()
+            .expect("the source should parse");
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "nested parenthesized assignments took too long: {took:?}"
         );
+    }
+
+    #[test]
+    fn source_nested_without_end_is_a_range_error() {
+        for (open, close) in [("(", ")"), ("[", "]"), ("!", ""), ("{", "}"), ("x=>", "")] {
+            let source = format!("{}1{}", open.repeat(200_000), close.repeat(200_000));
+            let error = parse_script(&source).expect_err("the nesting is too deep");
+            assert_eq!(error.name, "RangeError", "{open}");
+        }
     }
 }

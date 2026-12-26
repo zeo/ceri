@@ -10228,4 +10228,37 @@ b
         );
         worker.shutdown();
     }
+
+    #[test]
+    fn pages_nested_without_end_still_render() {
+        let render = |source: String| {
+            let mut host = EngineHost::new(
+                Browser::new(bundle(&source)),
+                Size {
+                    width: 320.0,
+                    height: 180.0,
+                },
+            );
+            host.navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            host.render()
+                .expect("the page should render")
+                .expect("a frame should be present");
+        };
+        // the stack a page's own thread has
+        thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                render(
+                    r#"<main></main><script>
+                        let at = document.querySelector("main");
+                        for (let i = 0; i < 3000; i++) at = at.appendChild(document.createElement("div"));
+                    </script>"#
+                        .to_string(),
+                );
+            })
+            .expect("a thread should start")
+            .join()
+            .expect("the page should not end the thread");
+    }
 }

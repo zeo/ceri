@@ -299,6 +299,10 @@ impl ScriptRuntime {
         proxy: &ProxyData,
         name: &str,
     ) -> Result<(Value, Option<Value>), ScriptError> {
+        // a proxy may be on its own prototype chain, or its own handler
+        if crate::stack::below(8) == Some(true) {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
         let (Some(target), Some(handler)) = (
             proxy.target.borrow().clone(),
             proxy.handler.borrow().clone(),

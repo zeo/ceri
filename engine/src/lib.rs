@@ -367,6 +367,7 @@ mod selection;
 mod shaping;
 mod shared_bytes;
 mod sound;
+mod stack;
 mod svg;
 mod text;
 mod text_tables;

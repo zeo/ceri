@@ -4512,6 +4512,9 @@ fn is_heading(name: &str) -> bool {
     matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
+// an unclosed tag repeated through a page nests everything after it one deeper each time
+const MAX_PARSED_DEPTH: usize = 512;
+
 // the html tree construction rules a document and its fragments are built by: implied html,
 // head and body in a whole document, implied end tags, implied table sections, and end tags
 // with nothing open to close ignored
@@ -4649,6 +4652,12 @@ impl TreeBuilder {
             document.started_scripts.insert(id);
         }
         self.last_created = Some(id);
+        // elements past the depth other browsers stop at go beside each other, in the parent
+        // of the one that is open
+        let target = match document.parent(target) {
+            Some(parent) if self.stack.len() >= MAX_PARSED_DEPTH => parent,
+            _ => target,
+        };
         document.append_raw(target, id);
         if !(self_closing || void) {
             let content = if template {
@@ -5786,5 +5795,19 @@ mod tests {
             decode_entities("a & b &rsquo;c&unknown; &nbsp;d"),
             "a & b \u{2019}c&unknown; \u{00a0}d"
         );
+    }
+
+    #[test]
+    fn tags_opened_without_end_stop_nesting() {
+        let document = Document::parse_markup(&format!("{}end", "<div>".repeat(5_000)))
+            .expect("document should parse");
+        let mut deepest = document.root();
+        let mut depth = 0;
+        while let Some(&child) = document.children(deepest).last() {
+            deepest = child;
+            depth += 1;
+        }
+        assert!(depth <= MAX_PARSED_DEPTH + 2, "{depth} deep");
+        assert_eq!(document.text_content(document.root()), "end");
     }
 }

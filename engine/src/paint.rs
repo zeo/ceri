@@ -10982,7 +10982,7 @@ fn paint_context(
         }
     }
     let opacity = layout_box.opacity;
-    if opacity <= 0.0 || misses(layout_box, ancestor_offset, clip) {
+    if opacity <= 0.0 || misses(layout_box, ancestor_offset, clip) || crate::stack::is_low() {
         return;
     }
     if layout_box.preserve_3d {

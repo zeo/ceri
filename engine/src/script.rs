@@ -31254,6 +31254,22 @@ mod tests {
             .expect("eval wasm");
         assert_eq!(result, "true|141|77|131072|0|2|true");
     }
+
+    #[test]
+    fn an_array_inside_arrays_without_end_joins_to_a_range_error() {
+        let mut runtime = ScriptRuntime::new(document("<p></p>"));
+        runtime
+            .execute(
+                r#"
+                let nested = [];
+                for (let i = 0; i < 200000; i++) nested = [nested];
+                try { String(nested); console.log("joined"); }
+                catch (error) { console.log(error.name); }
+                "#,
+            )
+            .expect("the script should run");
+        assert_eq!(runtime.logs(), ["RangeError"]);
+    }
 }
 
 #[cfg(test)]
