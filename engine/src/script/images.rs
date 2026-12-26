@@ -256,11 +256,11 @@ impl ScriptRuntime {
             .is_some_and(|load| !load.pending && load.natural.is_none())
     }
 
-    pub(super) fn known_image_sizes(&self) -> std::collections::BTreeMap<NodeId, Natural> {
-        self.image_loads
+    pub(super) fn known_image_sizes(&self, images: &[NodeId]) -> BTreeMap<NodeId, Natural> {
+        images
             .iter()
-            .filter_map(|(&node, load)| {
-                let natural = match load.natural {
+            .filter_map(|&node| {
+                let natural = match self.image_loads.get(&node)?.natural {
                     Some(size) => Natural::of(size),
                     None if self.image_failed(node) => Natural::FAILED,
                     None => return None,
@@ -270,14 +270,17 @@ impl ScriptRuntime {
             .collect()
     }
 
-    pub(super) fn known_pictures(&self) -> std::collections::BTreeMap<NodeId, Picture> {
+    pub(super) fn known_pictures(&self, images: &[NodeId]) -> BTreeMap<NodeId, Picture> {
         let document = self.document.borrow();
-        let images = self.images.borrow();
-        self.image_loads
+        let decoded = self.images.borrow();
+        images
             .iter()
-            .filter(|&(&node, load)| load.natural.is_some() && is_drawn_image(&document, node))
-            .filter_map(|(&node, load)| {
-                let image = images.get(load.url.as_ref()?)?.clone()?;
+            .filter_map(|&node| {
+                let load = self.image_loads.get(&node)?;
+                if load.natural.is_none() || !is_drawn_image(&document, node) {
+                    return None;
+                }
+                let image = decoded.get(load.url.as_ref()?)?.clone()?;
                 Some((node, Picture(image)))
             })
             .collect()

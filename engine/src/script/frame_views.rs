@@ -240,9 +240,9 @@ impl ScriptRuntime {
                 effect.clock.start -= opened as f64;
             }
         }
-        let mut image_sizes = self.known_image_sizes();
-        let document = self.document.borrow();
         let lists = self.element_lists();
+        let mut image_sizes = self.known_image_sizes(&lists[4]);
+        let document = self.document.borrow();
         for &node in &lists[2] {
             let size = super::canvas_size(&document, node);
             image_sizes.insert(node, crate::image::Natural::of(size));
@@ -252,7 +252,7 @@ impl ScriptRuntime {
         }
         StyleState {
             image_sizes: Shared::from_value(image_sizes),
-            pictures: Shared::from_value(self.known_pictures()),
+            pictures: Shared::from_value(self.known_pictures(&lists[4])),
             clock: self.clock.saturating_sub(opened),
             ..state
         }
