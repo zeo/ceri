@@ -2510,6 +2510,21 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_frame_keeps_its_variables_through_a_minor_collection() {
+        let (mut runtime, _) = page(
+            r#"<iframe id="f" srcdoc="<script>let held; function set(v) { held = { v: [v] } } function get() { return held.v[0] }</script>"></iframe>"#,
+            "f.onload = () => { keep = { set: f.contentWindow.set, get: f.contentWindow.get }; f.remove() }",
+        );
+        runtime.collect_garbage();
+        runtime.execute("keep.set(5)").expect("set");
+        runtime.collect_auto();
+        runtime
+            .execute("fill = []; for (let i = 0; i < 4000; i++) fill.push({ no: [i] }); console.log(keep.get())")
+            .expect("get");
+        assert_eq!(runtime.logs().last().map(String::as_str), Some("5"));
+    }
+
+    #[test]
     fn a_removed_frame_is_freed_whatever_its_scripts_left() {
         for (left, script) in [
             (0, "const a = document.querySelector('p'); a.own = () => a"),

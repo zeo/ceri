@@ -258,19 +258,20 @@ impl ScriptRuntime {
             return;
         }
         let crowded = self.document.borrow().node_count() >= self.node_ceiling;
-        if !crowded && !heap::gc_due(self.heap_id) {
+        if !crowded {
+            if heap::gc_due(self.heap_id) {
+                self.collect_and_release();
+            }
             return;
         }
         let held = heap::held_bytes();
         let mut cleared = self.collect_garbage();
-        if crowded {
-            self.prune_event_targets();
-            self.orphan_recheck_at = 0;
-            self.collect_detached_nodes();
-            cleared += self.free_unreached_trees();
-            let nodes = self.document.borrow().node_count();
-            self.node_ceiling = nodes + (nodes / 2).max(NODE_HEADROOM);
-        }
+        self.prune_event_targets();
+        self.orphan_recheck_at = 0;
+        self.collect_detached_nodes();
+        cleared += self.free_unreached_trees();
+        let nodes = self.document.borrow().node_count();
+        self.node_ceiling = nodes + (nodes / 2).max(NODE_HEADROOM);
         if cleared >= 32_768 || held.saturating_sub(heap::held_bytes()) >= 32 << 20 {
             crate::release_memory();
         }

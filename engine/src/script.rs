@@ -3841,7 +3841,7 @@ impl ScriptRuntime {
                 && !gc_retried
                 && self.outermost()
                 && (has_detached_media
-                    || heap::gc_due(self.heap_id)
+                    || heap::full_due(self.heap_id)
                     || (heap::live_count(self.heap_id) < 16_384
                         && heap::allocs_since_gc(self.heap_id) > 0))
             {
@@ -14075,14 +14075,8 @@ impl ScriptRuntime {
         self.sync_selection_change()?;
         self.kept_objects.clear();
         self.indexed_db.settle();
-        if self.outermost()
-            && (heap::gc_due(self.heap_id) || heap::allocs_since_gc(self.heap_id) >= 3_145_728)
-        {
-            let held = heap::held_bytes();
-            let cleared = self.collect_garbage();
-            if cleared >= 32_768 || held.saturating_sub(heap::held_bytes()) >= 32 << 20 {
-                crate::release_memory();
-            }
+        if self.outermost() && heap::gc_due(self.heap_id) {
+            self.collect_and_release();
         }
         self.prune_event_targets();
         self.collect_detached_nodes();
@@ -19671,7 +19665,8 @@ impl ScriptRuntime {
                 tracer.trace_slot(&property.slot);
             }
         }
-        let releasing = self.may_release_realms();
+        // a minor collection releases no realm, so it follows them all
+        let releasing = self.may_release_realms() && !tracer.is_minor();
         for realm in 0..self.realm_slots.len() {
             let retired = realm > 0
                 && self.extra_realms[realm - 1]

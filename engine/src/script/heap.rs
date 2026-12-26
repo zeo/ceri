@@ -208,6 +208,15 @@ impl<T> Slab<T> {
         unsafe {
             (&mut *self.free_list.get()).push(index);
         }
+        // calls make and free their scopes in turn without bringing on a collection
+        let young = unsafe { &mut *self.young.get() };
+        while young.last().is_some_and(|&last| {
+            let base =
+                unsafe { *(&*self.chunks.get()).get_unchecked(last as usize >> CHUNK_SHIFT) };
+            (unsafe { (*base.add(last as usize & CHUNK_MASK)).meta.get() } & META_ALIVE) == 0
+        }) {
+            young.pop();
+        }
         taken
     }
 
@@ -418,19 +427,31 @@ impl<T> Slab<T> {
         pinned
     }
 
-    fn push_dirty_and_interior(&self, out: &mut Vec<*const Entry<T>>) {
+    fn push_dirty_and_interior(
+        &self,
+        needs_interior: impl Fn(&T) -> bool,
+        out: &mut Vec<*const Entry<T>>,
+    ) {
         let dirty = unsafe { &mut *self.dirty.get() };
+        let old_interior = unsafe { &mut *self.old_interior.get() };
         for entry in dirty.drain(..) {
             let meta = unsafe { (*entry).meta.get() };
             if (meta & (META_ALIVE | META_OLD)) == (META_ALIVE | META_OLD) {
                 unsafe { (*entry).meta.set(meta & !META_DIRTY) };
                 // skip entries already in old_interior so each old root is pushed once
-                if (meta & META_IN_INTERIOR) == 0 {
+                if (meta & META_IN_INTERIOR) != 0 {
+                    continue;
+                }
+                // what was written may itself change later without a word to the heap, as a
+                // promise does once it settles
+                if unsafe { (*(*entry).value.get()).as_ref() }.is_some_and(&needs_interior) {
+                    unsafe { (*entry).meta.set((*entry).meta.get() | META_IN_INTERIOR) };
+                    old_interior.push(entry);
+                } else {
                     out.push(entry);
                 }
             }
         }
-        let old_interior = unsafe { &mut *self.old_interior.get() };
         old_interior.retain(|&entry| {
             let meta = unsafe { (*entry).meta.get() };
             if (meta & (META_ALIVE | META_OLD)) == (META_ALIVE | META_OLD) {
@@ -956,6 +977,12 @@ impl Heap {
         }
     }
 
+    fn raise_held_ceiling(&self) {
+        let held = held_bytes();
+        self.held_ceiling
+            .set(held.saturating_add((held / 2).max(HELD_HEADROOM)));
+    }
+
     #[inline]
     fn live_count(&self) -> usize {
         self.objects.live.get() + self.arrays.live.get() + self.scopes.live.get()
@@ -1406,6 +1433,28 @@ pub(super) fn gc_due(id: u16) -> bool {
     heap.allocs_since_gc.get() >= heap.gc_threshold.get() || held_bytes() >= heap.held_ceiling.get()
 }
 
+// whether a collection has to look at everything, not only at what is new
+#[inline]
+pub(super) fn full_due(id: u16) -> bool {
+    heap_for(id).is_some_and(|ptr| {
+        let heap = unsafe { &*ptr };
+        heap.old_live.get() >= heap.old_threshold.get() || held_bytes() >= heap.held_ceiling.get()
+    })
+}
+
+// whether a run made enough since the floor to collect while it goes on. all from before stays
+// then, and turns old whether or not anything needs it, so less waits for a run that can free it
+fn worth_it_in_run(id: u16, floor: [u64; 3]) -> bool {
+    heap_for(id).is_some_and(|ptr| {
+        let heap = unsafe { &*ptr };
+        let made: u64 = (heap.birth_floor().iter().zip(floor))
+            .map(|(now, then)| now - then)
+            .sum();
+        held_bytes() >= heap.held_ceiling.get()
+            || (made as usize).min(heap.allocs_since_gc.get()) >= heap.gc_threshold.get()
+    })
+}
+
 // how many objects, arrays and scopes the heap has made so far: what a run makes is counted
 // from here
 #[inline]
@@ -1530,6 +1579,9 @@ pub(super) fn charge_allocations(count: usize) {
     let heap = unsafe { &*active_heap() };
     heap.allocs_since_gc
         .set(heap.allocs_since_gc.get().saturating_add(count));
+    // the births say what a run made, so it counts there as well
+    let births = &heap.objects.next_birth;
+    births.set(births.get().saturating_add(count as u64));
 }
 
 #[inline]
@@ -1976,6 +2028,11 @@ impl Tracer {
 
     pub(super) fn reached_realm(&self, realm: u16) -> bool {
         self.realms.get(usize::from(realm)) == Some(&true)
+    }
+
+    // whether this collection keeps all that outlived an earlier one
+    pub(super) fn is_minor(&self) -> bool {
+        self.minor
     }
 
     #[inline]
@@ -2860,7 +2917,15 @@ fn slot_has_interior(slot: &Slot) -> bool {
     }
 }
 
+// whether what the class holds can change, or lead to something new, without a write to the
+// object: only classes that hold nothing or name objects fixed as they are made do not
 fn class_has_interior(class: &ObjectClass) -> bool {
+    if let ObjectClass::Bound(bound) = class {
+        return [&bound.target, &bound.this]
+            .into_iter()
+            .chain(&bound.arguments)
+            .any(value_has_interior);
+    }
     !matches!(
         class,
         ObjectClass::Ordinary
@@ -2900,20 +2965,13 @@ fn class_has_interior(class: &ObjectClass) -> bool {
             | ObjectClass::Caches(_)
             | ObjectClass::Offscreen(_)
             | ObjectClass::Navigation(_)
-            | ObjectClass::Bound(_)
-            | ObjectClass::StaticRange(_)
             | ObjectClass::PerfEntries(_)
-            | ObjectClass::PerfEntry(_)
             | ObjectClass::RuleList(_)
             | ObjectClass::MediaList(_)
             | ObjectClass::NamedNodeMap(_)
             | ObjectClass::ArrayProto(_)
-            | ObjectClass::FontFace(_)
-            | ObjectClass::CryptoKey(_)
-            | ObjectClass::Gamepad(_)
             | ObjectClass::Internals(_)
             | ObjectClass::CustomStates(_)
-            | ObjectClass::WeakRef(_)
     )
 }
 
@@ -2953,6 +3011,19 @@ impl ScriptRuntime {
         self.collect_auto()
     }
 
+    // compiled code writes to the scopes of the frames that run through pointers it took
+    // before, so once old they are followed at each collection
+    fn keep_running_scopes(&self, heap: &Heap) {
+        for frame in &self.frames {
+            let mut next = frame.scope.clone();
+            while let Some(scope) = next {
+                // safety: a running frame holds its scopes, and nothing borrows any now
+                unsafe { heap.mark_scope_cached(&scope) };
+                next = unsafe { heap.scope_at_ref(&scope, 0) }.and_then(|it| it.parent.clone());
+            }
+        }
+    }
+
     // for the vm loop only, where no native frame sits above the innermost run
     pub(super) fn collect_at_safepoint(&mut self) -> usize {
         if self.gc_inhibit != 0 || !gc_due(self.heap_id) {
@@ -2966,22 +3037,28 @@ impl ScriptRuntime {
         // native code under this run may hold anything made before it began, out of sight of
         // the tracer, so only what the run made itself may go
         match self.young_floors.get(self.nested_runs - 1) {
-            Some(&floor) => self.collect_minor(Some(floor)),
-            None => 0,
+            Some(&floor) if worth_it_in_run(self.heap_id, floor) => self.collect_minor(Some(floor)),
+            _ => 0,
         }
     }
 
-    fn collect_auto(&mut self) -> usize {
-        let Some(heap_ptr) = heap_for(self.heap_id) else {
-            return 0;
-        };
-        let heap = unsafe { &*heap_ptr };
-        if heap.old_live.get() >= heap.old_threshold.get()
-            || held_bytes() >= heap.held_ceiling.get()
-        {
+    pub(super) fn collect_auto(&mut self) -> usize {
+        if full_due(self.heap_id) {
             self.collect_with(None, &mut None)
         } else {
             self.collect_minor(None)
+        }
+    }
+
+    // a collection between two pieces of script, which hands what a large one freed back to
+    // the system
+    pub(super) fn collect_and_release(&mut self) {
+        let held = held_bytes();
+        let full = full_due(self.heap_id);
+        let cleared = self.collect_auto();
+        // what a minor one frees is taken again soon
+        if (full && cleared >= 32_768) || held.saturating_sub(held_bytes()) >= 32 << 20 {
+            crate::release_memory();
         }
     }
 
@@ -3017,24 +3094,12 @@ impl ScriptRuntime {
             function_proto_raw,
         );
         tracer.host_objects = self.host_objects.take();
-        for id in self.signals.keys().chain(self.xhr.keys()) {
-            let target = events::ListenerTarget::Object(*id);
-            if let Some(listeners) = self.event_listeners.remove(&target) {
-                tracer.target_listeners.insert(*id, listeners);
-            }
-        }
-        if !self.xhr.is_empty() {
-            let own = |(target, _): &(events::ListenerTarget, String), _: &mut Value| matches!(target, events::ListenerTarget::Object(id) if self.xhr.contains_key(id));
-            for ((target, event), handler) in self.event_handlers.extract_if(own) {
-                if let events::ListenerTarget::Object(id) = target {
-                    let handlers = tracer.target_handlers.entry(id).or_default();
-                    handlers.push((event, handler));
-                }
-            }
-        }
-        heap.objects.push_dirty_and_interior(&mut tracer.objects);
-        heap.arrays.push_dirty_and_interior(&mut tracer.arrays);
-        heap.scopes.push_dirty_and_interior(&mut tracer.scopes);
+        heap.objects
+            .push_dirty_and_interior(object_needs_old_interior, &mut tracer.objects);
+        heap.arrays
+            .push_dirty_and_interior(array_needs_old_interior, &mut tracer.arrays);
+        heap.scopes
+            .push_dirty_and_interior(scope_needs_old_interior, &mut tracer.scopes);
         if let Some([objects, arrays, scopes]) = young_from {
             heap.objects
                 .push_young_born_before(objects, &mut tracer.objects);
@@ -3063,18 +3128,6 @@ impl ScriptRuntime {
         }
         tracer.mark_reachable();
         let weak_maps = std::mem::take(&mut tracer.weak_maps);
-        for (id, listeners) in std::mem::take(&mut tracer.target_listeners) {
-            self.event_listeners
-                .insert(events::ListenerTarget::Object(id), listeners);
-        }
-        for (id, handlers) in std::mem::take(&mut tracer.target_handlers) {
-            let target = events::ListenerTarget::Object(id);
-            self.event_handlers.extend(
-                handlers
-                    .into_iter()
-                    .map(|(event, handler)| ((target, event), handler)),
-            );
-        }
         let mut host_objects = std::mem::take(&mut tracer.host_objects);
         host_objects.retain(|_, (_, object)| tracer.is_object_marked(object.downgrade()));
         self.host_objects.replace(host_objects);
@@ -3103,9 +3156,13 @@ impl ScriptRuntime {
                 heap.objects.entry_if_alive(index, epoch).is_some()
             });
         }
+        self.keep_running_scopes(heap);
         heap.old_live
             .set(heap.old_live.get().saturating_add(promoted));
         heap.allocs_since_gc.set(0);
+        if young_from.is_some() {
+            heap.raise_held_ceiling();
+        }
         heap.swept.set(true);
         let targets = &self.event_targets;
         self.xhr.retain(|id, _| {
@@ -3239,6 +3296,7 @@ impl ScriptRuntime {
                 heap.objects.entry_if_alive(index, epoch).is_some()
             });
         }
+        self.keep_running_scopes(heap);
         let survivors = heap.live_count();
         heap.old_live.set(survivors);
         heap.allocs_since_gc.set(0);
@@ -3256,9 +3314,7 @@ impl ScriptRuntime {
                 .get(id)
                 .is_some_and(super::object::ObjectWeak::is_alive)
         });
-        let held = held_bytes();
-        heap.held_ceiling
-            .set(held.saturating_add((held / 2).max(HELD_HEADROOM)));
+        heap.raise_held_ceiling();
 
         for collection in weak_maps {
             if let Ok(mut collection) = collection.try_borrow_mut() {
@@ -3781,5 +3837,104 @@ mod tests {
             "unexpected survivors left after minor gc: {full_cleared}"
         );
         assert_eq!(page.collect_garbage(), 0);
+    }
+
+    // runs a script, makes all it left old, runs another, collects what is new, and checks
+    fn after_a_minor_collection(markup: &str, first: &str, second: &str, check: &str) {
+        let mut page = test_runtime(markup);
+        page.execute(first).expect("the first script should run");
+        page.collect_garbage();
+        page.execute(second).expect("the second script should run");
+        page.collect_minor(None);
+        // takes the slots of whatever was lost
+        page.execute(
+            "globalThis.fill = []; for (let i = 0; i < 4000; i++) fill.push({ no: [i] });",
+        )
+        .expect("the page should go on");
+        page.execute(check).expect("nothing in use should be lost");
+    }
+
+    #[test]
+    fn a_promise_an_old_object_came_to_hold_keeps_what_it_settles_with() {
+        let mut page = test_runtime("<p></p>");
+        let made = "globalThis.cache = { slot: null };
+            globalThis.list = [null];
+            globalThis.keep = (() => { let held; return { set(v) { held = v }, get() { return held } } })();
+            globalThis.open = null;
+            const gate = new Promise((done) => open = done);
+            globalThis.late = async (n) => { await gate; return { n: 'v' + n } };";
+        page.execute(made).expect("the first script should run");
+        page.collect_garbage();
+        page.execute("cache.slot = late(0); list[0] = late(1); keep.set(late(2));")
+            .expect("the promises should be made");
+        page.collect_minor(None);
+        page.execute("open()").expect("the promises should settle");
+        page.collect_minor(None);
+        // takes the slots of whatever was lost
+        page.execute(
+            "globalThis.fill = []; for (let i = 0; i < 4000; i++) fill.push({ no: [i] });",
+        )
+        .expect("the page should go on");
+        page.execute("globalThis.got = []; for (const p of [cache.slot, list[0], keep.get()]) p.then((v) => got.push(v.n));")
+            .expect("the promises should answer");
+        page.execute("if (got.join() !== 'v0,v1,v2') throw new Error('lost ' + got);")
+            .expect("what the promises settled with should last");
+    }
+
+    #[test]
+    fn a_listener_added_to_an_old_signal_outlives_a_minor_collection() {
+        after_a_minor_collection(
+            "<p></p>",
+            "globalThis.stop = new AbortController(); globalThis.signal = stop.signal; globalThis.req = new XMLHttpRequest(); globalThis.seen = [];",
+            "(() => { const a = { n: 1 }; signal.addEventListener('abort', () => seen.push(a.n)); req.addEventListener('load', () => seen.push(a.n + 1)); req.onerror = () => seen.push(a.n + 2) })();",
+            "stop.abort(); req.dispatchEvent(new Event('load')); req.dispatchEvent(new Event('error')); if (seen.join() !== '1,2,3') throw new Error('lost ' + seen);",
+        );
+    }
+
+    #[test]
+    fn what_an_old_bound_function_or_weak_ref_leads_to_outlives_a_minor_collection() {
+        after_a_minor_collection(
+            "<p></p>",
+            "globalThis.bound = (function () { return this }).bind(new Headers());",
+            "bound().extra = { n: 5 };",
+            "if (bound().extra.n !== 5) throw new Error('lost');",
+        );
+    }
+
+    #[test]
+    fn a_loop_keeps_what_it_writes_to_a_scope_that_turned_old_under_it() {
+        let mut page = test_runtime("<p></p>");
+        page.execute(
+            "globalThis.kept = [];
+            function run(rounds) {
+                let last = null;
+                const read = () => last;
+                kept.push(read);
+                for (let i = 0; i < rounds; i++) {
+                    last = { i, more: [i] };
+                    if (i === rounds - 1) continue;
+                    const waste = { a: i, b: { i } };
+                }
+                return read;
+            }
+            for (let i = 0; i < 40; i++) run(300);
+            const read = run(1000000);
+            for (let i = 0; i < 400000; i++) { const waste = { a: i, b: { i } }; }
+            for (const one of kept.slice(0, 40)) if (one().more[0] !== 299) throw new Error('lost');
+            if (read().i !== 999999 || read().more[0] !== 999999) throw new Error('lost');",
+        )
+        .expect("nothing in use should be lost");
+    }
+
+    #[test]
+    fn calls_that_free_their_scopes_leave_no_list_of_them() {
+        let mut page = test_runtime("<p></p>");
+        page.execute(
+            "function f(n) { let a = n; if (n < 0) globalThis.g = () => a; return a; } let s = 0; for (let i = 0; i < 90000; i++) s += f(i);",
+        )
+        .expect("the calls should run");
+        let heap = unsafe { &*heap_ptr(page.heap_id) };
+        let young = unsafe { &*heap.scopes.young.get() }.len();
+        assert!(young <= heap.allocs_since_gc.get() + 64, "{young}");
     }
 }
