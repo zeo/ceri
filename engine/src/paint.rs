@@ -14536,6 +14536,9 @@ fn paint_captions(
     canvas.opaque = opaque;
 }
 
+// past this whole numbers no longer all have an f32 of their own, and nothing is in view
+const FAR_OUT: f32 = 8_388_608.0;
+
 // a triangle from an apex to a base centered across the bar, built from one-pixel slabs whose
 // fractional ends antialias its slopes
 fn fill_arrow(
@@ -14551,6 +14554,10 @@ fn fill_arrow(
         return;
     }
     let (low, high) = (apex.min(base), apex.max(base));
+    // so far out one pixel is less than a coordinate can tell apart
+    if low.abs().max(high.abs()) >= FAR_OUT {
+        return;
+    }
     let mut along = low.floor();
     while along < high {
         let (from, to) = (along.max(low), (along + 1.0).min(high));
@@ -16174,6 +16181,26 @@ fn compute_skip_ink_segments(
     segments
 }
 
+// where a pattern that repeats along a line starts over, for the repeats the canvas shows:
+// a line may run on for millions of them, or lie where f32 cannot tell one from the next
+fn repeats_in_view(
+    canvas: &Canvas,
+    left: f32,
+    width: f32,
+    period: f32,
+) -> impl Iterator<Item = f32> + use<> {
+    let view = canvas.width as f32 / canvas.scale;
+    let from = canvas.shift.0 - period;
+    let to = (left + width).min(canvas.shift.0 + view + period);
+    let steps = if period * canvas.scale > 0.01 && left.abs() < FAR_OUT {
+        let first = ((from - left) / period).floor().max(0.0);
+        first as u32..((to - left) / period).ceil().max(first) as u32
+    } else {
+        0..0
+    };
+    steps.map(move |step| left + step as f32 * period)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_decoration_stroke(
     canvas: &mut Canvas,
@@ -16207,8 +16234,7 @@ fn draw_decoration_stroke(
             } else {
                 thickness * 3.0
             };
-            let mut x = left;
-            while x < left + width {
+            for x in repeats_in_view(canvas, left, width, dash * 2.0) {
                 fill_rect_optional(
                     canvas,
                     x,
@@ -16218,23 +16244,18 @@ fn draw_decoration_stroke(
                     color,
                     clip,
                 );
-                x += dash * 2.0;
             }
         }
         crate::css::DecorationStyle::Wavy => {
             let period = thickness * 4.0;
-            let mut x = left;
-            let mut up = true;
-            while x < left + width {
-                let next = (x + period / 2.0).min(left + width);
-                let (from, to) = if up {
-                    (top + thickness, top - thickness)
-                } else {
-                    (top - thickness, top + thickness)
-                };
-                canvas.fill_segment(((x, from), (next, to)), thickness, color, clip);
-                x = next;
-                up = !up;
+            let (trough, crest) = (top + thickness, top - thickness);
+            for x in repeats_in_view(canvas, left, width, period) {
+                let peak = (x + period / 2.0).min(left + width);
+                canvas.fill_segment(((x, trough), (peak, crest)), thickness, color, clip);
+                let end = (x + period).min(left + width);
+                if end > peak {
+                    canvas.fill_segment(((peak, crest), (end, trough)), thickness, color, clip);
+                }
             }
         }
     }
@@ -20133,5 +20154,40 @@ mod tests {
                 "scale={scale} rects={rects:?}"
             );
         }
+    }
+
+    #[test]
+    fn marks_drawn_far_out_or_without_end_stop() {
+        use crate::css::DecorationStyle;
+        let mut canvas = Canvas::new(20, 20, Color::WHITE);
+        let paint = Paint::Solid(Color::BLACK);
+        fill_arrow(
+            &mut canvas,
+            (3e9, 3e9 + 512.0),
+            (5.0, 3.0),
+            true,
+            &paint,
+            None,
+        );
+        assert!(canvas.rgba_pixels().iter().all(|&value| value == 255));
+        for style in [
+            DecorationStyle::Dotted,
+            DecorationStyle::Dashed,
+            DecorationStyle::Wavy,
+        ] {
+            for (left, width) in [(3e9, 1e12), (-1e12, 2e12), (0.0, f32::INFINITY)] {
+                draw_decoration_stroke(
+                    &mut canvas,
+                    style,
+                    left,
+                    5.0,
+                    width,
+                    1.0,
+                    Color::BLACK,
+                    None,
+                );
+            }
+        }
+        assert!(canvas.rgba_pixels().contains(&0));
     }
 }
