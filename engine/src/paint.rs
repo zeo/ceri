@@ -9275,17 +9275,20 @@ pub(crate) fn scroll_repaint(
         scroller.scroll_offset.1 - old.scroll_offset.1,
     );
     let scale = canvas.scale;
+    // far down a page an f32 offset at a fractional scale is a few thousandths off
     let whole = |value: f32| {
         let device = value * scale;
-        ((device - device.round()).abs() < 1.0e-3).then_some(device.round() as i32)
+        ((device - device.round()).abs() < 1.0e-2).then_some(device.round() as i32)
     };
     let shift = (whole(delta.0)?, whole(delta.1)?);
-    let mut clip = Rect {
+    let viewport = Rect {
         x: 0.0,
         y: 0.0,
         width: after.viewport.width,
         height: after.viewport.height,
     };
+    let mut clip = viewport;
+    let _extents = memoize_extents();
     for &(layout_box, ancestor_offset) in &chain {
         if layout_box.transform.is_some()
             || !layout_box.filters.own().is_empty()

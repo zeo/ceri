@@ -705,18 +705,24 @@ fn merge_scroll_axis(remaining: &mut f32, delta: f32) {
     }
 }
 
-fn take_scroll_step(remaining: &mut f32, alpha: f32) -> f32 {
+// steps are whole device pixels, at least one, so a frame can move the pixels of the last one;
+// what rounding leaves out stays for the next step
+fn take_scroll_step(remaining: &mut f32, alpha: f32, scale: f32) -> f32 {
     if remaining.abs() <= SMOOTH_SCROLL_SNAP_PX {
+        return std::mem::take(remaining);
+    }
+    let device = (*remaining * alpha * scale).round();
+    let step = if device == 0.0 {
+        remaining.signum() / scale
+    } else {
+        device / scale
+    };
+    if (*remaining - step).abs() <= SMOOTH_SCROLL_SNAP_PX || step.abs() >= remaining.abs() {
+        // fold a sub-threshold remainder into this step instead of waking one extra frame
         std::mem::take(remaining)
     } else {
-        let step = *remaining * alpha;
         *remaining -= step;
-        // fold a sub-threshold remainder into this step instead of waking one extra frame
-        if remaining.abs() <= SMOOTH_SCROLL_SNAP_PX {
-            step + std::mem::take(remaining)
-        } else {
-            step
-        }
+        step
     }
 }
 
@@ -3102,8 +3108,9 @@ impl EngineHost {
         };
         let dt = (milliseconds as f32).min(1000.0);
         let alpha = 1.0 - (-dt / SMOOTH_SCROLL_TAU_MS).exp();
-        let step_x = take_scroll_step(&mut state.remaining_x, alpha);
-        let step_y = take_scroll_step(&mut state.remaining_y, alpha);
+        let scale = self.browser.effective_dpr(self.scale);
+        let step_x = take_scroll_step(&mut state.remaining_x, alpha, scale);
+        let step_y = take_scroll_step(&mut state.remaining_y, alpha, scale);
         if step_x == 0.0 && step_y == 0.0 {
             self.smooth_scroll = None;
             return Ok(false);
@@ -8250,6 +8257,31 @@ b
         assert!(!idle.frame_requested);
         assert!(!host.is_dirty());
         assert_eq!(host.next_wake(), None);
+    }
+
+    #[test]
+    fn smooth_scroll_steps_land_on_device_pixels() {
+        for scale in [1.0, 1.25, 1.5] {
+            let mut host = scrollable_host(1000);
+            host.scale = scale;
+            host.input(InputEvent::SmoothScroll {
+                x: 20.0,
+                y: 20.0,
+                delta_x: 0.0,
+                delta_y: 100.0,
+            })
+            .expect("smooth scroll should succeed");
+            while host.next_wake().is_some() {
+                let device = scroll_offset_y(&host) * scale;
+                assert!(
+                    (device - device.round()).abs() < 1e-3,
+                    "{device} is between two pixels at {scale}x"
+                );
+                host.input(InputEvent::AdvanceTime(4))
+                    .expect("tick should succeed");
+            }
+            assert!((scroll_offset_y(&host) - 100.0).abs() < 1e-3);
+        }
     }
 
     #[test]

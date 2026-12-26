@@ -2758,7 +2758,7 @@ impl Browser {
         }
     }
 
-    fn effective_dpr(&self, device_pixel_ratio: f32) -> f32 {
+    pub(crate) fn effective_dpr(&self, device_pixel_ratio: f32) -> f32 {
         device_pixel_ratio * self.zoom
     }
 
