@@ -126,15 +126,16 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    // the button let go, over a text control with the offset its text would go to
+    // the button let go, over a text control with the offset its text would go to; answers
+    // whether the page took what was dropped
     pub(crate) fn drop_drag(
         &mut self,
         hit: Option<NodeId>,
         caret: Option<(NodeId, usize)>,
-    ) -> Result<(), ScriptError> {
+    ) -> Result<bool, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let Some(mut drag) = self.drag.take() else {
-            return Ok(());
+            return Ok(false);
         };
         if self.drag_target(hit) != drag.target {
             self.move_drag(&mut drag, hit)?;
@@ -143,7 +144,8 @@ impl ScriptRuntime {
             self.move_drag(&mut drag, hit)?;
         }
         let Some(target) = drag.target.filter(|_| drag.operation != "none") else {
-            return self.abandon_drag(drag);
+            self.abandon_drag(drag)?;
+            return Ok(false);
         };
         let (prevented, _) = self.fire_drag(
             &drag,
@@ -184,7 +186,14 @@ impl ScriptRuntime {
             drag.operation,
             None,
         )?;
-        Ok(())
+        Ok(true)
+    }
+
+    // the page was asked about the place the drag is over and has no use for it
+    pub(crate) fn drag_refused(&self) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|drag| drag.asked && drag.operation == "none")
     }
 
     pub(crate) fn cancel_drag(&mut self) -> Result<(), ScriptError> {
@@ -598,6 +607,13 @@ mod tests {
             "{}",
             logs(&mut host)
         );
+
+        let taken = |host: &mut EngineHost, x, y| {
+            host.input(over(x, y)).expect("over");
+            host.input(dropped(x, y)).expect("drop").handled
+        };
+        assert!(taken(&mut host, 10.0, 130.0));
+        assert!(!taken(&mut host, 10.0, 10.0));
 
         send(&mut host, over(10.0, 50.0));
         send(&mut host, InputEvent::FilesLeft);

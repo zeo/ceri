@@ -4468,7 +4468,7 @@ impl Browser {
         Ok(())
     }
 
-    pub fn drop_drag(&mut self, viewport: Size, x: f32, y: f32) -> Result<(), NavigationError> {
+    pub fn drop_drag(&mut self, viewport: Size, x: f32, y: f32) -> Result<bool, NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
         let hit = self.input_hit(viewport, x, y)?;
         let inner = self.frame_hit(viewport, hit, x, y)?;
@@ -4492,9 +4492,9 @@ impl Browser {
         };
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         place_pointer(page, inner.as_ref(), x, y);
-        page.runtime.drop_drag(hit, caret).map_err(script_error)?;
+        let taken = page.runtime.drop_drag(hit, caret).map_err(script_error)?;
         self.process_pending_navigation()?;
-        Ok(())
+        Ok(taken)
     }
 
     // files from outside the page, held over it at the point
@@ -4512,14 +4512,19 @@ impl Browser {
         self.drag_to(viewport, x, y)
     }
 
+    // whether the page took them; files it has no use for are not read
     pub fn drop_files(
         &mut self,
         viewport: Size,
         x: f32,
         y: f32,
         paths: &[PathBuf],
-    ) -> Result<(), NavigationError> {
+    ) -> Result<bool, NavigationError> {
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        if page.runtime.drag_refused() {
+            self.cancel_drag()?;
+            return Ok(false);
+        }
         page.runtime.release_files(paths);
         self.drop_drag(viewport, x, y)
     }

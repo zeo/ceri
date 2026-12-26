@@ -2705,8 +2705,11 @@ impl EngineHost {
                 self.drag_result()
             }
             InputEvent::FilesDropped { x, y, paths } => {
-                self.browser.drop_files(self.viewport, x, y, &paths)?;
-                self.drag_result()
+                let handled = self.browser.drop_files(self.viewport, x, y, &paths)?;
+                InputResult {
+                    handled,
+                    ..self.drag_result()
+                }
             }
             InputEvent::PointerMove { x, y } if self.browser.dragging() => {
                 self.browser.drag_to(self.viewport, x, y)?;
