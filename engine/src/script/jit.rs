@@ -1757,10 +1757,7 @@ unsafe fn try_leaf_dom_getter(
     if member.access != super::interfaces::Access::Get || !member.is_leaf_hot() {
         return None;
     }
-    match rt.call_dom_hot(*member, recv, &[]) {
-        Ok(Some(value)) => Some(value),
-        _ => unreachable!("is_leaf_hot DOM getters are infallible on Value::Element"),
-    }
+    rt.call_dom_hot(*member, recv, &[]).ok().flatten()
 }
 
 #[inline(always)]

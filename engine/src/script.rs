@@ -31349,6 +31349,30 @@ mod tests {
             "b|4|3,name|b|4|3,name|b|0|name|false|TypeError|RangeError|RangeError|RangeError"
         );
     }
+
+    #[test]
+    fn attribute_calls_from_compiled_code_run_the_page_code_their_arguments_hold() {
+        let mut runtime = ScriptRuntime::new(document("<p id=\"p\"></p>"));
+        let result = runtime
+            .evaluate_script(
+                r#"(() => {
+                    const p = document.getElementById("p");
+                    const set = value => p.setAttribute("a", value);
+                    const get = name => p.getAttribute(name);
+                    for (let i = 0; i < 5000; i++) { set("x"); get("a"); }
+                    set({ toString: () => "made" });
+                    const seen = [get({ toString: () => "a" })];
+                    for (const bad of [Symbol(), { toString() { throw new RangeError("no"); } }]) {
+                        for (const use of [set, get]) {
+                            try { use(bad); seen.push("done"); } catch (error) { seen.push(error.name); }
+                        }
+                    }
+                    return seen.join("|");
+                })()"#,
+            )
+            .expect("the script should run");
+        assert_eq!(result, "made|TypeError|TypeError|RangeError|RangeError");
+    }
 }
 
 #[cfg(test)]

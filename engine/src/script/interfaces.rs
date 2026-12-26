@@ -2777,10 +2777,13 @@ impl ScriptRuntime {
             if !matches!(this, Value::Element(_)) {
                 return None;
             }
-            return match self.call_dom_hot(member, this, arguments) {
-                Ok(Some(value)) => Some(value),
-                _ => unreachable!("is_leaf_hot DOM members are infallible on Value::Element"),
-            };
+            // an object runs the page's own code as it becomes a string, and a symbol throws
+            if arguments.iter().take(2).any(|value| {
+                matches!(value, Value::Symbol(_)) || !super::operations::is_primitive(value)
+            }) {
+                return None;
+            }
+            return self.call_dom_hot(member, this, arguments).ok().flatten();
         }
         let name = member.name();
         match (this, name, member.access) {
