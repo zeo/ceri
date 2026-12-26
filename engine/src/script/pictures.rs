@@ -1,0 +1,523 @@
+// the pictures of a page on the open web, fetched and decoded on threads of their own: elements
+// and layout ask for one by its address and go on without it until it has come
+
+use super::netfetch::{Answered, Asked, Exchanges, Sending};
+use super::realm::Native;
+use super::*;
+use crate::animated::Animation;
+use crate::csp::{Directive, Initiator};
+use crate::image::Image;
+use crate::navigation::Referral;
+
+enum Stage {
+    Fetching(ahead::Incoming<(Answered, Exchanges)>),
+    Decoding(ahead::Incoming<Option<Decoded>>),
+}
+
+enum Arrival {
+    Answer(Option<(Answered, Exchanges)>),
+    Picture(Option<Decoded>),
+}
+
+impl Stage {
+    // what has come of it, none while it is on its way
+    fn poll(&self) -> Option<Arrival> {
+        Some(match self {
+            Self::Fetching(incoming) => Arrival::Answer(incoming.poll()?.ok()),
+            Self::Decoding(incoming) => Arrival::Picture(incoming.poll()?.ok().flatten()),
+        })
+    }
+}
+
+pub(super) struct Decoded {
+    image: Arc<Image>,
+    animation: Option<Animation>,
+}
+
+impl Decoded {
+    pub(super) fn new(bytes: &[u8], mime_type: &str) -> Option<Self> {
+        let image = Arc::new(crate::image::decode_image(bytes, mime_type).ok()?);
+        Some(Self {
+            animation: Animation::new(bytes, image.clone(), 0),
+            image,
+        })
+    }
+}
+
+struct Coming {
+    // its place among all that were sent for
+    order: u64,
+    asked: Asked,
+    stage: Stage,
+    cors: bool,
+    // the elements it loads for, as they were then, and whether the page's load waits for them
+    elements: Vec<(NodeId, u64, bool)>,
+    // layout draws it as a background or a marker
+    drawn: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Pictures {
+    coming: RefCell<HashMap<String, Coming>>,
+    sent: Cell<u64>,
+    // moving ones that came since the page last drew
+    moving: RefCell<Vec<Animation>>,
+    // how many layout asked for have come
+    drawn: Cell<u64>,
+    // the frames whose load events wait for one
+    frames: Vec<(NodeId, u32)>,
+}
+
+impl Pictures {
+    pub(super) fn is_coming(&self, url: &str) -> bool {
+        self.coming.borrow().contains_key(url)
+    }
+
+    pub(super) fn hold_page(&self) -> bool {
+        (self.coming.borrow().values())
+            .any(|coming| coming.elements.iter().any(|&(.., holds)| holds))
+    }
+
+    pub(super) fn nodes(&self) -> Vec<NodeId> {
+        let coming = self.coming.borrow();
+        (coming.values())
+            .flat_map(|coming| coming.elements.iter().map(|&(node, ..)| node))
+            .collect()
+    }
+
+    // an element that loads something else now; what nobody waits for is not sent any more
+    pub(super) fn forget(&self, node: NodeId) {
+        self.coming.borrow_mut().retain(|_, coming| {
+            let before = coming.elements.len();
+            coming.elements.retain(|&(waiting, ..)| waiting != node);
+            coming.elements.len() == before || coming.drawn || !coming.elements.is_empty()
+        });
+    }
+}
+
+impl ScriptRuntime {
+    // sends for a picture unless it is on its way. false when it has to be loaded in place,
+    // which is also what tells the page of one its policy refuses
+    fn send_for_picture(&self, url: &str, cors: bool, referral: Referral) -> bool {
+        if (self.pictures.coming.borrow().get(url)).is_some_and(|coming| coming.cors || !cors) {
+            return true;
+        }
+        if !self.web_mode {
+            return false;
+        }
+        let Some(provider) = (self.resource_provider.as_ref()).and_then(|held| held.shared())
+        else {
+            return false;
+        };
+        let Some(address) = AppUrl::parse_web(url).ok().filter(AppUrl::is_web) else {
+            return false;
+        };
+        let policies = self.content_security_policy();
+        if (policies.url(Directive::Img, url, Initiator::default())).is_err() {
+            return false;
+        }
+        let mut headers = BTreeMap::new();
+        let origin = self.location.borrow().origin().to_string();
+        if cors && address.origin() != origin {
+            headers.insert("origin".to_string(), origin);
+        }
+        let Ok(request) =
+            ResourceRequest::new(address.clone(), "GET".to_string(), headers, Vec::new())
+        else {
+            return false;
+        };
+        let request = request.referred_by(referral);
+        let asked = Asked {
+            url: address,
+            request: request.clone(),
+            policy: cors::RequestPolicy::default(),
+            kind: "Image",
+        };
+        let sending = Sending {
+            resources: self.resources.clone().unwrap_or_default(),
+            request,
+            redirect: FetchRedirectMode::Follow,
+            web: None,
+            kind: "Image",
+        };
+        let Some(incoming) = self.send_apart(provider, sending, false) else {
+            return false;
+        };
+        let mut coming = self.pictures.coming.borrow_mut();
+        let replaced = coming.remove(url);
+        coming.insert(
+            url.to_string(),
+            Coming {
+                order: self.pictures.sent.replace(self.pictures.sent.get() + 1),
+                asked,
+                stage: Stage::Fetching(incoming),
+                cors,
+                drawn: replaced.as_ref().is_some_and(|coming| coming.drawn),
+                elements: replaced.map_or_else(Vec::new, |coming| coming.elements),
+            },
+        );
+        true
+    }
+
+    // whether an element's picture is on its way, sent for now if need be
+    pub(super) fn send_for_image(
+        &self,
+        node: NodeId,
+        generation: u64,
+        url: &str,
+        holds_page: bool,
+    ) -> bool {
+        let (cors, policy) = {
+            let document = self.document.borrow();
+            let cors = document.attribute(node, "crossorigin").is_some();
+            (cors, super::referrer::asked_policy(&document, node))
+        };
+        let (client, own) = self.client(self.frame_around(node));
+        let policy = if policy.is_empty() { own } else { policy };
+        if !self.send_for_picture(url, cors, (Some(Box::new(client)), policy)) {
+            return false;
+        }
+        let mut coming = self.pictures.coming.borrow_mut();
+        let elements = &mut coming.get_mut(url).expect("sent for above").elements;
+        elements.retain(|&(waiting, ..)| waiting != node);
+        elements.push((node, generation, holds_page));
+        true
+    }
+
+    // whether a picture layout draws is on its way, sent for now if need be
+    pub(crate) fn send_for_drawn(&self, url: &str, policy: &'static str) -> bool {
+        let sent = self.send_for_picture(url, false, (None, policy));
+        if sent && let Some(coming) = self.pictures.coming.borrow_mut().get_mut(url) {
+            coming.drawn = true;
+        }
+        sent
+    }
+
+    // whether an element's picture has yet to come, whoever asks for it
+    pub(crate) fn image_coming(&self, node: NodeId) -> bool {
+        (self.image_loads.get(&node)).is_some_and(|load| {
+            load.pending() && (load.url()).is_some_and(|url| self.pictures.is_coming(url))
+        })
+    }
+
+    pub(crate) fn drawn_pictures(&self) -> u64 {
+        self.pictures.drawn.get()
+    }
+
+    pub(crate) fn take_moving_pictures(&self) -> Vec<Animation> {
+        std::mem::take(&mut *self.pictures.moving.borrow_mut())
+    }
+
+    pub(super) fn keep_picture(&self, url: &str, decoded: Option<Decoded>) -> Option<Arc<Image>> {
+        let image = decoded.map(|decoded| {
+            if let Some(mut animation) = decoded.animation {
+                animation.start(self.now());
+                self.pictures.moving.borrow_mut().push(animation);
+            }
+            decoded.image
+        });
+        (self.images.borrow_mut()).insert(url.to_string(), image.clone());
+        image
+    }
+
+    // calls a frame's load again once another picture has come
+    pub(super) fn hold_frame(&mut self, owner: NodeId, id: u32) {
+        self.pictures.frames.push((owner, id));
+    }
+
+    // takes up what the threads did since the last turn; the count is of pictures that came
+    pub(super) fn pump_pictures(&mut self) -> usize {
+        let mut arrived: Vec<_> = (self.pictures.coming.borrow().iter())
+            .filter_map(|(url, coming)| Some((coming.order, url.clone(), coming.stage.poll()?)))
+            .collect();
+        arrived.sort_unstable_by_key(|&(order, ..)| order);
+        let mut came = 0;
+        let mut drawn = false;
+        for (_, url, arrival) in arrived {
+            let decoded = match arrival {
+                Arrival::Picture(decoded) => decoded,
+                Arrival::Answer(answer) => match self.decode_answer(&url, answer) {
+                    Ok(decoded) => decoded,
+                    Err(incoming) => {
+                        let mut coming = self.pictures.coming.borrow_mut();
+                        if let Some(coming) = coming.get_mut(&url) {
+                            coming.stage = Stage::Decoding(incoming);
+                        }
+                        continue;
+                    }
+                },
+            };
+            let Some(coming) = self.pictures.coming.borrow_mut().remove(&url) else {
+                continue;
+            };
+            came += 1;
+            drawn |= coming.drawn;
+            self.keep_picture(&url, decoded);
+            for (node, generation, _) in coming.elements {
+                self.image_answered(node, generation);
+            }
+        }
+        if came == 0 {
+            return 0;
+        }
+        if drawn {
+            self.pictures.drawn.set(self.pictures.drawn.get() + 1);
+            // a measure made without its size
+            self.clear_measured();
+        }
+        for (owner, id) in std::mem::take(&mut self.pictures.frames) {
+            self.schedule_native_task(Native::Frame(frames::FrameMethod::Loaded(owner, id)));
+        }
+        self.release_page_load();
+        came
+    }
+
+    // the picture an answer holds, or what will bring it from the thread that decodes it
+    fn decode_answer(
+        &mut self,
+        url: &str,
+        answer: Option<(Answered, Exchanges)>,
+    ) -> Result<Option<Decoded>, ahead::Incoming<Option<Decoded>>> {
+        let sent = (self.pictures.coming.borrow().get(url))
+            .map(|coming| (coming.asked.clone(), coming.cors));
+        let (Some((answered, exchanges)), Some((asked, cors))) = (answer, sent) else {
+            return Ok(None);
+        };
+        crate::netlog::adopt(exchanges);
+        let Ok(Value::Response(response)) = self.conclude_fetch(asked, answered) else {
+            return Ok(None);
+        };
+        if !(200..300).contains(&response.status) {
+            return Ok(None);
+        }
+        if cors {
+            let allowed = self.cors_allows(&response, false);
+            self.cors_images.insert(url.to_string(), allowed);
+        }
+        let bytes = std::mem::take(&mut response.body.borrow_mut().bytes);
+        let mime_type = response.mime_type.clone();
+        // a drawing measures its text with the fonts this thread has at hand
+        if !crate::image::is_photo(&bytes) {
+            return Ok(Decoded::new(&bytes, &mime_type));
+        }
+        let decode = move || Decoded::new(&bytes, &mime_type);
+        match self.ahead.run(ahead::OWN_WORK, false, decode) {
+            Some(incoming) => Err(incoming),
+            None => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::layout::Size;
+    use crate::navigation::{
+        AppUrl, Browser, NavigationError, Resource, ResourceBundle, ResourceProvider,
+        ResourceRequest, ResourceResponse,
+    };
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const VIEW: Size = Size {
+        width: 100.0,
+        height: 100.0,
+    };
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    // a site whose every picture takes as long as its address says
+    #[derive(Clone)]
+    struct Site {
+        page: String,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Site {
+        fn new(page: &str) -> Self {
+            Self {
+                page: format!(
+                    "<style>body {{ margin: 0 }}</style><script>let log = [];</script>{page}"
+                ),
+                asked: Arc::default(),
+            }
+        }
+
+        fn open(&self) -> Browser {
+            let resources = ResourceBundle::default();
+            let mut browser = Browser::with_resource_provider(resources, Rc::new(self.clone()))
+                .with_web_mode(true);
+            browser
+                .navigate("https://site.test/")
+                .expect("the page should load");
+            browser
+        }
+    }
+
+    impl ResourceProvider for Site {
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+            Some(Arc::new(self.clone()))
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            let url = request.url().to_string();
+            let path = request.url().path().to_string();
+            let wait = url.split("ms=").nth(1).and_then(|ms| ms.parse().ok());
+            self.asked.lock().unwrap().push(url);
+            std::thread::sleep(Duration::from_millis(wait.unwrap_or(0)));
+            let (status, body) = match path.as_str() {
+                "/" => (200, self.page.clone().into_bytes()),
+                "/red.png" => (200, png(RED)),
+                "/blue.png" => (200, png(BLUE)),
+                "/moving.gif" => (200, moving_gif()),
+                "/drawn.svg" => (
+                    200,
+                    b"<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'></svg>".to_vec(),
+                ),
+                _ => (404, Vec::new()),
+            };
+            let mime_type = if path == "/" {
+                "text/html"
+            } else {
+                "image/png"
+            };
+            ResourceResponse::new(status, mime_type, BTreeMap::new(), body).map(Some)
+        }
+    }
+
+    fn png(color: [u8; 4]) -> Vec<u8> {
+        crate::png::encode_png(30, 20, 4, &color.repeat(600))
+    }
+
+    // one pixel that is red and blue by turns
+    fn moving_gif() -> Vec<u8> {
+        let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\x00\x00\x00\x00\xff".to_vec();
+        for data in [0x44, 0x4c] {
+            gif.extend(b"\x21\xf9\x04\x04\x05\x00\x00\x00");
+            gif.extend(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02");
+            gif.extend([data, 0x01, 0x00]);
+        }
+        gif.push(0x3b);
+        gif
+    }
+
+    fn settle(browser: &mut Browser, done: &str) {
+        let started = Instant::now();
+        while browser.evaluate_script(done).expect("a condition") != "true" {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{done} never came true: {:?}",
+                browser.evaluate_script("log.join()")
+            );
+            turn(browser);
+        }
+    }
+
+    fn turn(browser: &mut Browser) {
+        browser.pump().expect("the pump should run");
+        browser.advance_time(1).expect("tasks should run");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    fn pixel(browser: &Browser, x: usize, y: usize) -> [u8; 4] {
+        let canvas = browser.paint(VIEW).expect("a frame");
+        let start = y * canvas.bytes_per_row() + x * 4;
+        canvas.rgba_pixels()[start..start + 4]
+            .try_into()
+            .expect("four channels")
+    }
+
+    #[test]
+    fn a_page_goes_on_and_draws_while_its_pictures_are_on_their_way() {
+        let site = Site::new(
+            "<img id=pic src='/red.png?ms=300' style='display: block'>\
+             <img src='/red.png?ms=300' style='display: block'>\
+             <div style='width: 30px; height: 20px; background: url(/blue.png?ms=300)'></div>\
+             <script>pic.onload = () => log.push('picture ' + pic.naturalWidth);
+             onload = () => log.push('page'); setTimeout(() => log.push('timer'), 1);</script>",
+        );
+        let started = Instant::now();
+        let mut browser = site.open();
+        browser.layout(VIEW).expect("a layout");
+        settle(&mut browser, "log.join() === 'timer' && !pic.complete");
+        browser.layout(VIEW).expect("a layout");
+        assert!(started.elapsed() < Duration::from_millis(280));
+        settle(&mut browser, "log.join() === 'timer,picture 30,page'");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while pixel(&browser, 5, 45) != BLUE {
+            assert!(Instant::now() < deadline, "the background never came");
+            turn(&mut browser);
+        }
+        assert_eq!(pixel(&browser, 5, 5), RED);
+        assert_eq!(pixel(&browser, 5, 25), RED);
+        // each is asked for once, whoever shows it
+        let asked = site.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+    }
+
+    #[test]
+    fn a_picture_that_never_comes_reports_an_error_once() {
+        let site = Site::new(
+            "<img id=pic src='/none.png?ms=30'><script>
+             pic.onerror = () => log.push('error');
+             pic.decode().catch(e => log.push(e.name));
+             onload = () => log.push('page');</script>",
+        );
+        let mut browser = site.open();
+        settle(&mut browser, "log.includes('page')");
+        let log = browser.evaluate_script("log.join()").unwrap();
+        assert_eq!(log, "error,EncodingError,page");
+        assert_eq!(browser.evaluate_script("pic.complete").unwrap(), "true");
+    }
+
+    #[test]
+    fn a_source_set_again_reports_only_the_last_picture() {
+        let site = Site::new(
+            "<script>const pic = new Image();
+             pic.onload = () => log.push(pic.currentSrc.split('/').pop());
+             pic.src = '/red.png?ms=60'; pic.src = '/drawn.svg?ms=20';</script>",
+        );
+        let mut browser = site.open();
+        settle(&mut browser, "log.length === 1");
+        std::thread::sleep(Duration::from_millis(100));
+        turn(&mut browser);
+        turn(&mut browser);
+        let log = browser.evaluate_script("log.join() + pic.width").unwrap();
+        assert_eq!(log, "drawn.svg?ms=207");
+    }
+
+    #[test]
+    fn a_marker_takes_the_size_of_its_picture_once_it_comes() {
+        let site = Site::new(
+            "<div id=box style='width: max-content'>\
+             <style>#box::before { content: url(/red.png?ms=50) }</style></div>",
+        );
+        let mut browser = site.open();
+        browser.layout(VIEW).expect("a layout");
+        assert_eq!(browser.evaluate_script("box.offsetWidth").unwrap(), "0");
+        settle(&mut browser, "box.offsetWidth === 30");
+        assert_eq!(pixel(&browser, 5, 5), RED);
+    }
+
+    #[test]
+    fn a_moving_picture_plays_once_it_comes() {
+        let site = Site::new(
+            "<img id=pic src='/moving.gif?ms=20' style='display: block; width: 10px; height: 10px'>",
+        );
+        let mut browser = site.open();
+        settle(&mut browser, "pic.complete && pic.naturalWidth === 1");
+        assert_eq!(pixel(&browser, 5, 5), RED);
+        assert!(browser.has_active_animations());
+        browser.advance_time(60).expect("time should pass");
+        assert_eq!(pixel(&browser, 5, 5), BLUE);
+    }
+}

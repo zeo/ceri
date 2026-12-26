@@ -379,7 +379,7 @@ impl ScriptRuntime {
     }
 
     // the address and policy the document of a frame, or the page, goes by
-    fn client(&self, frame: Option<NodeId>) -> (AppUrl, &'static str) {
+    pub(super) fn client(&self, frame: Option<NodeId>) -> (AppUrl, &'static str) {
         let shown = frame.and_then(|owner| self.frame_windows.get(&owner));
         // a srcdoc or blank document goes by the address and policy of the page
         let page = shown.and_then(|frame| frame.page_location());

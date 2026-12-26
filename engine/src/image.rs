@@ -301,6 +301,14 @@ fn decode_known_image(bytes: &[u8], mime_type: &str) -> Result<Image, ImageError
     Err(ImageError::new("unsupported image format"))
 }
 
+// whether it is made of pixels, unlike a drawing
+pub(crate) fn is_photo(bytes: &[u8]) -> bool {
+    crate::png::is_png(bytes)
+        || crate::jpeg::is_jpeg(bytes)
+        || crate::gif::is_gif(bytes)
+        || crate::webp::is_webp(bytes)
+}
+
 // the MIME type and bytes of a data: URL, with base64 or percent-encoded payloads
 pub(crate) fn decode_data_url(url: &str) -> Option<(String, Vec<u8>)> {
     let rest = url

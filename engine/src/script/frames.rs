@@ -578,9 +578,12 @@ impl ScriptRuntime {
             .any(|(owner, target)| self.foreign_target(owner) == Some(target))
     }
 
-    // whether the page's own load event has to wait for a frame, an element or a font
+    // whether the page's own load event has to wait for a frame, an element, a font or a picture
     pub(super) fn page_load_waits(&self) -> bool {
-        self.foreign_pending() || self.element_pending() || self.fonts_pending()
+        self.foreign_pending()
+            || self.element_pending()
+            || self.fonts_pending()
+            || self.pictures.hold_page()
     }
 
     pub(super) fn release_page_load(&mut self) {
@@ -1570,6 +1573,10 @@ impl ScriptRuntime {
         if let Some(root) = frame.document.as_ref().map(|handle| handle.id) {
             // a script that sent the frame elsewhere leaves this load without an end
             if !self.frame_is_loading(root, id) || self.frame_windows[&owner].next.is_some() {
+                return Ok(());
+            }
+            if self.frame_images_coming(owner) {
+                self.hold_frame(owner, id);
                 return Ok(());
             }
             if self.frame_images_pending(owner) {

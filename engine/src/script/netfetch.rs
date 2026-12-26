@@ -19,6 +19,7 @@ pub(super) enum Asker {
 }
 
 // a fetch as the page made it
+#[derive(Clone)]
 pub(super) struct Asked {
     pub(super) url: AppUrl,
     pub(super) request: ResourceRequest,
@@ -72,7 +73,7 @@ impl Sending {
     }
 }
 
-type Exchanges = Vec<crate::netlog::Exchange>;
+pub(super) type Exchanges = Vec<crate::netlog::Exchange>;
 
 // a fetch that a thread of the engine's own has out
 pub(super) struct ApartFetch {
@@ -128,6 +129,25 @@ impl PendingFetch {
 }
 
 impl ScriptRuntime {
+    // none when the system gives no thread
+    pub(super) fn send_apart(
+        &self,
+        provider: Arc<dyn ResourceProvider + Send + Sync>,
+        sending: Sending,
+        urgent: bool,
+    ) -> Option<ahead::Incoming<(Answered, Exchanges)>> {
+        let recording = crate::netlog::recording();
+        let origin = sending.request.url().origin().to_string();
+        self.ahead.run(&origin, urgent, move || {
+            // the thread may go on to another page's request, so it starts and ends with none
+            crate::netlog::set_recording(recording);
+            let answered = sending.send(Some(&*provider));
+            let exchanges = crate::netlog::take();
+            crate::netlog::set_recording(None);
+            (answered, exchanges)
+        })
+    }
+
     // sends a fetch on another thread; its answer settles the promise at a later pump
     pub(super) fn fetch_apart(
         &mut self,
@@ -137,17 +157,7 @@ impl ScriptRuntime {
         asker: Asker,
         signal: Option<AbortSignalHandle>,
     ) -> PromiseHandle {
-        let recording = crate::netlog::recording();
-        let origin = asked.request.url().origin().to_string();
-        let sent = self.ahead.run(&origin, true, move || {
-            // the thread may go on to another page's request, so it starts and ends with none
-            crate::netlog::set_recording(recording);
-            let answered = sending.send(Some(&*provider));
-            let exchanges = crate::netlog::take();
-            crate::netlog::set_recording(None);
-            (answered, exchanges)
-        });
-        let Some(mut incoming) = sent else {
+        let Some(mut incoming) = self.send_apart(provider, sending, true) else {
             return self.rejected_promise("Failed to fetch");
         };
         incoming.kept = asked.policy.keepalive;

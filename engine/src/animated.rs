@@ -135,6 +135,11 @@ impl Animation {
         Some(animation)
     }
 
+    // plays from its first frame, beginning now
+    pub(crate) fn start(&mut self, now: u64) {
+        self.started = now;
+    }
+
     fn frame_area(&self, index: usize) -> [u32; 4] {
         match &self.frames {
             Frames::Gif(frames) => {

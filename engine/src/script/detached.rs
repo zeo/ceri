@@ -260,6 +260,7 @@ impl ScriptRuntime {
             .collect::<HashSet<_>>();
         busy.extend(self.awaiting.iter().filter_map(ahead::Awaiting::node));
         busy.extend(self.apart.iter().filter_map(netfetch::ApartFetch::node));
+        busy.extend(self.pictures.nodes());
         let tasks = self.tasks.iter().map(|task| &task.callback);
         let microtasks = self.microtasks.iter().map(|task| &task.callback);
         for callback in tasks.chain(microtasks) {

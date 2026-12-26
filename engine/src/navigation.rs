@@ -1822,6 +1822,8 @@ struct Page {
     animation_wake: Cell<Option<u64>>,
     // the animated images of the document, each playing from when it was first decoded
     animated: RefCell<Vec<crate::animated::Animation>>,
+    // how many of the pictures layout sent for had come when the last one was made
+    drawn_pictures: Cell<u64>,
     // the whole url of each picture reference met, under the base they were resolved against,
     // as every layout asks for every picture
     picture_keys: RefCell<PictureKeys>,
@@ -3497,6 +3499,7 @@ impl Browser {
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
             picture_keys: RefCell::default(),
+            drawn_pictures: Cell::default(),
             menu: None,
             frame_wake: Cell::new(None),
             frame_pictures: RefCell::default(),
@@ -5853,23 +5856,14 @@ impl Browser {
                         (node, source, held)
                     })
                     .collect::<Vec<_>>();
-                let missing = |source: Option<(&str, f32)>, held: &Option<Option<_>>, node| {
-                    let policy = || crate::script::asked_policy(&document, node);
-                    let (source, _) = source.filter(|_| matches!(held, Some(None)))?;
-                    Some((source.to_string(), policy()))
-                };
-                self.read_pictures_ahead(
-                    page,
-                    base,
-                    (shown.iter()).filter_map(|(node, source, held)| missing(*source, held, *node)),
-                );
                 for (node, source, held) in shown {
                     let (source, density) = source.unzip();
                     let image = match held {
                         Some(Some(held)) => held,
+                        _ if page.runtime.image_coming(node) => None,
                         _ => source.and_then(|source| {
                             let policy = crate::script::asked_policy(&document, node);
-                            self.image_for(page, base, source, policy)
+                            self.image_for(page, base, source, policy)?
                         }),
                     };
                     if crate::script::is_drawn_image(&document, node) {
@@ -5912,6 +5906,7 @@ impl Browser {
             state: keyed_state,
             selections: page.runtime.prose_selections(),
         };
+        self.show_drawn_pictures(page, &document);
         if let Some(cached) = self.layout_cache.borrow().as_ref()
             && cached.key == key
         {
@@ -6035,10 +6030,10 @@ impl Browser {
                 }
                 // a marker's picture is known by the layout that draws it, and sizes the next
                 let load = |url: &str| {
-                    let image = self
-                        .current_url
-                        .as_ref()
-                        .and_then(|base| self.image_for(page, base, url, ""));
+                    let Some(base) = self.current_url.as_ref() else {
+                        return Some(None);
+                    };
+                    let image = self.image_for(page, base, url, "")?;
                     Some(image.map(|image| image.natural(1.0)))
                 };
                 if size_markers(&layout, &mut style_state, load) {
@@ -6466,6 +6461,26 @@ impl Browser {
         ))
     }
 
+    // puts what came since into the layout that was made without it
+    fn show_drawn_pictures(&self, page: &Page, document: &Document) {
+        let came = page.runtime.drawn_pictures();
+        if page.drawn_pictures.replace(came) == came {
+            return;
+        }
+        let Some(mut cached) = self.layout_cache.borrow_mut().take() else {
+            return;
+        };
+        let Some(base) = &self.current_url else {
+            return;
+        };
+        // a marker takes the size of its picture
+        if unsized_markers(&cached.layout.root, &cached.key.state).is_empty() {
+            self.attach_image_layers(page, base, document, &mut cached.layout);
+            cached.generation = next_generation();
+            *self.layout_cache.borrow_mut() = Some(cached);
+        }
+    }
+
     fn attach_image_layers(
         &self,
         page: &Page,
@@ -6481,17 +6496,14 @@ impl Browser {
             }
             return;
         }
-        let backgrounds = sources.iter().filter_map(|(_, background)| {
-            let url = crate::image::image_source_url((*background)?)?;
-            Some((url.to_string(), ""))
-        });
-        self.read_pictures_ahead(page, base, backgrounds);
         let mut images = Vec::with_capacity(sources.len());
         for (element, background) in sources {
             let node = element.node;
             let reference = match background {
                 Some(source) => crate::image::image_source_url(source).map(|url| url.to_string()),
-                None if page.runtime.image_deferred(node) => None,
+                None if page.runtime.image_deferred(node) || page.runtime.image_coming(node) => {
+                    None
+                }
                 None => page
                     .runtime
                     .chosen_image_source(node)
@@ -6504,7 +6516,7 @@ impl Browser {
                 None => crate::script::asked_policy(document, node),
             };
             let Some(image) =
-                reference.and_then(|reference| self.image_for(page, base, &reference, policy))
+                reference.and_then(|reference| self.image_for(page, base, &reference, policy)?)
             else {
                 continue;
             };
@@ -6520,46 +6532,15 @@ impl Browser {
         }
     }
 
-    // sends for the pictures image_for is about to load one after another, so that it waits for
-    // the slowest of them and not for each in turn
-    fn read_pictures_ahead(
-        &self,
-        page: &Page,
-        base: &AppUrl,
-        pictures: impl Iterator<Item = (String, &'static str)>,
-    ) {
-        let Some(provider) = page.runtime.resource_provider().filter(|_| self.web_mode) else {
-            return;
-        };
-        let base = page.runtime.document_base().unwrap_or_else(|| base.clone());
-        let policies = page.document.borrow().content_security_policy().clone();
-        for (reference, referrer_policy) in pictures {
-            let Some(key) = crate::script::image_key(&base, &reference) else {
-                continue;
-            };
-            if page.runtime.image_cache().borrow().contains_key(&key) {
-                continue;
-            }
-            if let Ok(url) = base.resolve(reference.trim())
-                && url.is_web()
-                && policies
-                    .url(Directive::Img, &key, Initiator::default())
-                    .is_ok()
-            {
-                let request = ResourceRequest::get(url).referred_by((None, referrer_policy));
-                provider.read_ahead(&request, false);
-            }
-        }
-    }
-
-    // decodes an image reference once per document, from data: URLs or app-origin resources
+    // decodes an image reference once per document, from data: URLs or app-origin resources. none
+    // while it is on its way
     fn image_for(
         &self,
         page: &Page,
         base: &AppUrl,
         reference: &str,
         referrer_policy: &'static str,
-    ) -> Option<Arc<Image>> {
+    ) -> Option<Option<Arc<Image>>> {
         let base = &page.runtime.document_base().unwrap_or_else(|| base.clone());
         let policies = page.document.borrow().content_security_policy().clone();
         self.image_under(page, base, &policies, reference, referrer_policy)
@@ -6572,11 +6553,16 @@ impl Browser {
         policies: &Policies,
         reference: &str,
         referrer_policy: &'static str,
-    ) -> Option<Arc<Image>> {
+    ) -> Option<Option<Arc<Image>>> {
         let reference = reference.trim();
-        let key = crate::script::image_key(base, reference)?;
+        let Some(key) = crate::script::image_key(base, reference) else {
+            return Some(None);
+        };
         if let Some(cached) = page.runtime.image_cache().borrow().get(&key) {
-            return cached.clone();
+            return Some(cached.clone());
+        }
+        if page.runtime.send_for_drawn(&key, referrer_policy) {
+            return None;
         }
         let _profile = crate::profile::scope("image: fetch and decode");
         let permitted =
@@ -6608,7 +6594,7 @@ impl Browser {
             .image_cache()
             .borrow_mut()
             .insert(key, decoded.clone());
-        decoded
+        Some(decoded)
     }
 
     fn activate_node(&mut self, node: NodeId) -> Result<bool, NavigationError> {
@@ -7281,6 +7267,7 @@ impl Browser {
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
             picture_keys: RefCell::default(),
+            drawn_pictures: Cell::default(),
             menu: None,
             frame_wake: Cell::new(None),
             frame_pictures: RefCell::default(),
@@ -8128,6 +8115,7 @@ fn animated_layers(page: &Page, layout: &LayoutDocument) -> Vec<ImageLayer> {
 
 fn animation_layers(page: &Page, layout: &LayoutDocument) -> Vec<ImageLayer> {
     let mut animated = page.animated.borrow_mut();
+    animated.extend(page.runtime.take_moving_pictures());
     if animated.is_empty() {
         return Vec::new();
     }

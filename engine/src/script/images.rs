@@ -1,6 +1,7 @@
 // img elements loading their source the way a browser does: a request starts when src is set
 // or an element with one arrives, and its outcome is reported from a task as load or error
 
+use super::pictures::Decoded;
 use super::realm::Native;
 use super::*;
 use crate::dom::Namespace;
@@ -22,6 +23,8 @@ pub(super) struct ImageLoad {
     deferred: bool,
     // a lazy image that came near once and loads whatever its position now
     released: bool,
+    // the picture sent for has come, or failed to
+    answered: bool,
     waiters: Vec<PromiseHandle>,
 }
 
@@ -30,6 +33,14 @@ pub(super) struct ImageLoad {
 const LAZY_MARGIN: f32 = 1250.0;
 
 impl ImageLoad {
+    pub(super) fn pending(&self) -> bool {
+        self.pending
+    }
+
+    pub(super) fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         for waiter in &self.waiters {
             tracer.trace_promise(waiter);
@@ -149,6 +160,7 @@ impl ScriptRuntime {
         load.pending = source.is_some() && load.natural.is_none();
         load.deferred = lazy && load.pending && url.is_some();
         load.released = false;
+        load.answered = false;
         load.url = url;
         load.chosen = chosen;
         if let Some(image) = &cached {
@@ -160,40 +172,31 @@ impl ScriptRuntime {
             self.settle_promise(&waiter, PromiseOutcome::Rejected(decode_failure()));
         }
         // a missing src reports nothing, an empty or unusable one reports an error
-        if source.is_some() {
-            self.read_image_ahead(node);
+        self.pictures.forget(node);
+        if source.is_some() && !self.image_sent(node) {
             self.schedule_native_task(Native::ImageDeliver(node, generation));
         }
     }
 
-    // sends for a picture that is wanted now, as the page's code and layout take it in place
-    fn read_image_ahead(&self, node: NodeId) {
-        let Some(load) = (self.image_loads.get(&node))
-            .filter(|load| self.web_mode && load.pending && !load.deferred)
+    // sends for the picture of an element that is wanted now, which is delivered once it has
+    // come. false when it is not on its way
+    fn image_sent(&mut self, node: NodeId) -> bool {
+        let Some(load) =
+            (self.image_loads.get(&node)).filter(|load| load.pending && !load.deferred)
         else {
-            return;
+            return false;
         };
-        let document = self.document.borrow();
-        if document.attribute(node, "crossorigin").is_some() {
-            return;
-        }
-        if let Some(url) = load
-            .url
-            .as_ref()
-            .and_then(|url| AppUrl::parse_web(url).ok())
-            && url.is_web()
-            && let Some(provider) = &self.resource_provider
-            && let policies = self.content_security_policy()
-            && let check = policies.url(
-                crate::csp::Directive::Img,
-                &url.to_string(),
-                crate::csp::Initiator::default(),
-            )
-            && check.is_ok()
+        let holds_page = !is_lazy(&self.document.borrow(), node);
+        (load.url.as_ref())
+            .is_some_and(|url| self.send_for_image(node, load.generation, url, holds_page))
+    }
+
+    pub(super) fn image_answered(&mut self, node: NodeId, generation: u64) {
+        if let Some(load) = (self.image_loads.get_mut(&node))
+            .filter(|load| load.generation == generation && load.pending)
         {
-            let policy = super::referrer::asked_policy(&document, node);
-            let request = ResourceRequest::get(url).referred_by((None, policy));
-            provider.read_ahead(&request, false);
+            load.answered = true;
+            self.schedule_native_task(Native::ImageDeliver(node, generation));
         }
     }
 
@@ -202,6 +205,11 @@ impl ScriptRuntime {
         (self.image_loads.iter())
             .filter(|(_, load)| load.pending && !load.deferred)
             .map(|(&node, _)| node)
+    }
+
+    pub(super) fn frame_images_coming(&self, owner: NodeId) -> bool {
+        (self.image_loads.keys())
+            .any(|&node| self.image_coming(node) && self.frame_of_node(node) == Some(owner))
     }
 
     pub(super) fn frame_images_pending(&self, owner: NodeId) -> bool {
@@ -365,11 +373,12 @@ impl ScriptRuntime {
         node: NodeId,
         generation: u64,
     ) -> Result<Value, ScriptError> {
-        let (url, density, released) = match self.image_loads.get(&node) {
+        let (url, density, released, answered) = match self.image_loads.get(&node) {
             Some(load) if load.generation == generation => (
                 load.url.clone(),
                 load.chosen.as_ref().map_or(1.0, |&(_, density)| density),
-                load.released || !load.pending,
+                load.released || load.answered || !load.pending,
+                load.answered,
             ),
             _ => return Ok(Value::Undefined),
         };
@@ -390,7 +399,17 @@ impl ScriptRuntime {
             .borrow()
             .attribute(node, "crossorigin")
             .is_some();
-        let image = url.and_then(|url| self.decoded_image(node, &url, cors));
+        let image = match url {
+            Some(url) if answered && (!cors || self.cors_images.contains_key(&url)) => {
+                self.images.borrow().get(&url).cloned().flatten()
+            }
+            Some(url) => match self.held_picture(&url, cors) {
+                None if self.image_sent(node) => return Ok(Value::Undefined),
+                Some(image) => Some(image),
+                None => self.decoded_image(node, &url, cors),
+            },
+            None => None,
+        };
         let load = self.image_loads.get_mut(&node).expect("checked above");
         load.natural = image.as_ref().map(|image| natural_size(image, density));
         load.pending = false;
@@ -413,6 +432,13 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
+    // one decoded already, and checked if the load asks for that
+    fn held_picture(&self, url: &str, cors: bool) -> Option<Arc<Image>> {
+        let checked = !cors || self.cors_images.contains_key(url);
+        let image = self.images.borrow().get(url)?.clone()?;
+        checked.then_some(image)
+    }
+
     // decodes once per document; a failure is tried again on the next request for it, and a
     // cors load fetches again when the picture was only fetched without one
     pub(super) fn decoded_image(
@@ -421,9 +447,8 @@ impl ScriptRuntime {
         url: &str,
         cors: bool,
     ) -> Option<Arc<Image>> {
-        let checked = !cors || self.cors_images.contains_key(url);
-        if let (true, Some(Some(image))) = (checked, self.images.borrow().get(url)) {
-            return Some(image.clone());
+        if let Some(image) = self.held_picture(url, cors) {
+            return Some(image);
         }
         let held = crate::image::decode_data_url(url).or_else(|| self.object_url(url));
         let decoded = match held {
@@ -434,7 +459,7 @@ impl ScriptRuntime {
                     crate::csp::Initiator::default(),
                 );
                 self.permits(check)
-                    .then(|| crate::image::decode_image(&bytes, &mime_type).ok())
+                    .then(|| Decoded::new(&bytes, &mime_type))
                     .flatten()
             }
             None if url.starts_with("blob:") => None,
@@ -459,16 +484,11 @@ impl ScriptRuntime {
                     self.cors_images.insert(url.to_string(), allowed);
                 }
                 response.and_then(|response| {
-                    crate::image::decode_image(&response.body.borrow().bytes, &response.mime_type)
-                        .ok()
+                    Decoded::new(&response.body.borrow().bytes, &response.mime_type)
                 })
             }
-        }
-        .map(Arc::new);
-        self.images
-            .borrow_mut()
-            .insert(url.to_string(), decoded.clone());
-        decoded
+        };
+        self.keep_picture(url, decoded)
     }
 
     // whether a cors response's headers let this origin read it; with credentials the server

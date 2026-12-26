@@ -10,6 +10,19 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 // what browsers keep open to one origin over http/1.1
 const PER_ORIGIN: usize = 6;
 
+// the line work that asks nobody waits its turn in, beside those of the origins
+pub(super) const OWN_WORK: &str = "";
+
+// what may run at one time; work of its own leaves the page's thread and the window room
+fn room(origin: &str) -> usize {
+    match origin {
+        OWN_WORK => std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get() / 2)
+            .clamp(1, PER_ORIGIN),
+        _ => PER_ORIGIN,
+    }
+}
+
 const QUEUED: u8 = 0;
 const SENT: u8 = 1;
 const CALLED_OFF: u8 = 2;
@@ -33,7 +46,7 @@ impl Lines {
         {
             let mut lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
             let line = lines.entry(origin.clone()).or_default();
-            if line.running >= PER_ORIGIN {
+            if line.running >= room(&origin) {
                 match urgent {
                     true => line.urgent.push_back(job),
                     false => line.rest.push_back(job),

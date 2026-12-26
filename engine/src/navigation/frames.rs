@@ -28,6 +28,8 @@ pub(super) struct FramePicture {
     layout: Rc<LayoutDocument>,
     layers: Vec<ImageLayer>,
     wake: Option<u64>,
+    // how many of the pictures layout sent for had come
+    drawn_pictures: u64,
     image: Arc<Image>,
 }
 
@@ -203,17 +205,19 @@ impl Browser {
         let policies = document.content_security_policy().clone();
         let picture = |reference: &str| {
             if sealed && !reference.trim_start().starts_with("data:") {
-                return None;
+                return Some(None);
             }
             self.image_under(page, &paint.base, &policies, reference, "")
         };
         let _fonts = crate::font::use_fonts(fonts, scale);
         let now = page.runtime.now();
+        let drawn_pictures = page.runtime.drawn_pictures();
         let kept = held.as_ref().filter(|held| {
             Rc::ptr_eq(&held.document, &paint.document)
                 && Rc::ptr_eq(&held.styled, &styled)
                 && held.viewport == viewport
                 && held.scale == scale
+                && held.drawn_pictures == drawn_pictures
                 && held.state.eq_ignoring_clock(&state)
                 && (held.state.clock == state.clock || held.wake.is_none_or(|wake| now < wake))
         });
@@ -231,7 +235,7 @@ impl Browser {
                         }
                     }
                 }
-                let load = |url: &str| Some(picture(url).map(|image| image.natural(1.0)));
+                let load = |url: &str| Some(picture(url)?.map(|image| image.natural(1.0)));
                 if size_markers(&layout, &mut state, load) {
                     layout = layout_with_state(&document, &styled, viewport, &state);
                     paint.inputs.borrow_mut().extras.marker_images = state.marker_images.clone();
@@ -253,7 +257,7 @@ impl Browser {
                         };
                         Some(ImageLayer {
                             node: element.node,
-                            image: image?,
+                            image: image??,
                             background,
                             captions: None,
                         })
@@ -291,6 +295,7 @@ impl Browser {
             layout,
             layers,
             wake,
+            drawn_pictures,
             image,
         })
     }

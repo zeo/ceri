@@ -127,6 +127,7 @@ mod pattern_binary;
 mod pattern_unicode;
 mod perf_entries;
 mod perf_observers;
+mod pictures;
 mod pointer_lock;
 mod promises;
 mod ranges;
@@ -1851,6 +1852,7 @@ pub struct ScriptRuntime {
     audio: audio::AudioState,
     // decoded images by URL, shared with layout so a picture is decoded once per document
     images: images::ImageCache,
+    pictures: pictures::Pictures,
     // what URL.createObjectURL has handed out and not taken back: the type and bytes by url
     object_urls: Arc<urls::ObjectUrls>,
     // the event each running listener was called with, and the realm whose window shows it
@@ -3348,6 +3350,7 @@ impl ScriptRuntime {
             images: RefCell::default(),
             object_urls: Arc::default(),
             current_events: Vec::new(),
+            pictures: pictures::Pictures::default(),
             image_loads: HashMap::default(),
             link_loads: HashMap::default(),
             next_link_generation: 0,
@@ -8162,6 +8165,7 @@ impl ScriptRuntime {
             + self.pump_fetches()?
             + self.pump_apart()
             + self.pump_awaiting()
+            + self.pump_pictures()
             + usize::from(self.settle_web_faces(false))
             + self.pump_event_sources()?
             + self.pump_notices()?
@@ -19340,6 +19344,7 @@ impl ScriptRuntime {
             animations: _,
             audio: _,
             images: _,
+            pictures: _,
             object_urls: _,
             // held by their dispatch in temp_roots
             current_events: _,
