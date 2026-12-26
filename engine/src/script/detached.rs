@@ -393,7 +393,7 @@ impl ScriptRuntime {
             }
         }
         // a few are not worth a collection of their own
-        if owner.len() < NODE_HEADROOM / 8 {
+        if owner.len() < 4_096 {
             return None;
         }
         let tree_at = |target: &ListenerTarget| match target {

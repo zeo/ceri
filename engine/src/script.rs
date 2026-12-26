@@ -1145,7 +1145,7 @@ enum Value {
 }
 
 // how many nodes the page may gain before removed ones are looked for, at the least
-const NODE_HEADROOM: usize = 32_768;
+const NODE_HEADROOM: usize = 131_072;
 
 const VALUE_TAG_UNDEFINED: u8 = 0;
 const VALUE_TAG_NULL: u8 = 1;
