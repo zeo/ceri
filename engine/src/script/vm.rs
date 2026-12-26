@@ -1043,6 +1043,9 @@ impl ScriptRuntime {
         this: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
+        if let Some(closure) = Self::simple_closure(&callee) {
+            return self.call_simple_closure(&closure, &callee, this, &arguments);
+        }
         let _heap = super::heap::enter(self.heap_id);
         let prepared = self.holding(|runtime| runtime.prepare_call(callee, this, arguments, None));
         match prepared? {
