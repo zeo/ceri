@@ -8932,6 +8932,8 @@ struct StylesheetIndexes {
     index: RuleIndex,
     class_keys: std::cell::OnceCell<ClassKeys>,
     key_uses: std::cell::OnceCell<HashMap<String, KeyUse>>,
+    // whether a rule takes on the background of the element around
+    inherits_background: std::cell::OnceCell<bool>,
     // indexed rules that declare a transition or an animation, checked before a full cascade
     motion_index: RuleIndex,
     // indexed rules that declare a custom property, so unchanged elements skip full cascades
@@ -11595,6 +11597,7 @@ impl Stylesheet {
         Rc::new(StylesheetIndexes {
             index: RuleIndex::build(rules),
             key_uses: std::cell::OnceCell::new(),
+            inherits_background: std::cell::OnceCell::new(),
             class_keys: std::cell::OnceCell::new(),
             motion_index: RuleIndex::build_subset(rules, motion_rules),
             custom_prop_index: RuleIndex::build_subset(rules, custom_rules),
@@ -17151,24 +17154,49 @@ impl Stylesheet {
                 if below.is_empty() {
                     continue;
                 }
-                let bg_only = !uses.is_empty() && uses.iter().all(|used| !used.not_bg_only);
+                let bg_only = uses.iter().all(|used| !used.not_bg_only)
+                    && ![self, ua].iter().any(|sheet| sheet.inherits_background());
                 document.walk_subtree(node, |inner| {
-                    let reached = inner != node
-                        && document.element(inner).is_some_and(|element| {
-                            let changed = changed.get(&inner);
-                            below.iter().any(|fit| fit.could_fit(element, changed))
-                        });
-                    if reached {
-                        if bg_only {
+                    let Some(element) = document.element(inner).filter(|_| inner != node) else {
+                        return true;
+                    };
+                    let changed = changed.get(&inner);
+                    let reached = below.iter().any(|fit| fit.could_fit(element, changed));
+                    // what is in an element painted anew keeps its look unless it inherits it
+                    let inherits = || {
+                        reached && document.hosts_shadow(inner)
+                            || element
+                                .attr("style")
+                                .is_some_and(|value| contains_ascii_ci(value, b"inherit"))
+                    };
+                    if bg_only && !inherits() {
+                        if reached {
                             paint_only.push(inner);
-                        } else {
-                            roots.push(inner);
                         }
+                        return true;
                     }
-                    !reached
+                    if reached || bg_only {
+                        roots.push(inner);
+                        return false;
+                    }
+                    true
                 });
             }
         });
+    }
+
+    fn inherits_background(&self) -> bool {
+        *self.indexes.inherits_background.get_or_init(|| {
+            let frames = self.keyframes.iter().flat_map(|frames| &frames.stops);
+            (self.rules.iter().flat_map(|rule| rule.declarations.iter()))
+                .chain(frames.flat_map(|stop| &stop.declarations))
+                .any(|declaration| {
+                    matches!(
+                        declaration.property.as_str(),
+                        "background" | "background-color" | "all"
+                    ) && contains_ascii_ci(&declaration.value, b"inherit")
+                })
+        })
     }
 
     // by the change keys selectors and attr() ask for
@@ -17178,6 +17206,7 @@ impl Stylesheet {
             for rule in &self.rules {
                 let bg_only = is_plain_bg_color_rule(rule);
                 for selector in rule.selectors.iter() {
+                    let bg_only = bg_only && !selector_contains_pseudo_element(selector);
                     selector.key_uses(&mut uses, bg_only);
                 }
             }
@@ -23160,7 +23189,6 @@ fn scope_proximity_bits(hops: usize) -> usize {
     rank << (usize::BITS - 16)
 }
 
-#[inline]
 fn is_plain_bg_color_rule(rule: &Rule) -> bool {
     !rule.declarations.is_empty()
         && rule.declarations.iter().all(|decl| {
@@ -23182,6 +23210,7 @@ fn is_plain_bg_color_rule(rule: &Rule) -> bool {
         })
 }
 
+#[inline]
 fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
     if haystack.len() < needle.len() {
         return false;

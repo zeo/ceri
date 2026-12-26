@@ -11214,8 +11214,6 @@ struct KeptAnswers {
     table_auto_rows: KeptMap<NodeId, TableAutoRowInputs, TableAutoRowMeta>,
     counters: KeptCounters,
     writes: Writes,
-    // nodes whose ancestor class change only touched plain background-color rules
-    paint_dirty: crate::hashing::HashSet<NodeId>,
     // what shared boxes looked like once moved, by the address of the box and whether a
     // scroller moved it
     moved: crate::hashing::HashMap<(*const LayoutBox, bool), MovedBox>,
@@ -11245,7 +11243,6 @@ impl KeptAnswers {
         self.counters = KeptCounters::default();
         self.moved.clear();
         self.has_answers.clear();
-        self.paint_dirty.clear();
     }
 
     // an element drawn by reference, as through svg's <use>, can change anywhere
@@ -11352,14 +11349,6 @@ impl Writes {
                     })
                 })
     }
-}
-
-fn same_but_for_background(style: &Style, other: &Style) -> bool {
-    let patched = Style {
-        background: other.background,
-        ..*style
-    };
-    patched == *other
 }
 
 // whether two styles are the same but for the box's own size, edges and offsets, which reach
@@ -11758,9 +11747,9 @@ fn drop_reached_answers(
         }
     }
     for node in paint_only {
-        kept.paint_dirty.insert(node);
-        for anc in document.composed_ancestors(node) {
-            if !above.insert(anc) {
+        stale.insert(node);
+        for node in document.composed_ancestors(node) {
+            if !above.insert(node) {
                 break;
             }
         }
@@ -11967,7 +11956,6 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     };
     if let Some((
         KeptBox {
-            style: kept_style,
             layout,
             floats: kept,
             ..
@@ -11975,51 +11963,6 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         earlier,
     )) = known
     {
-        let is_paint_dirty = input.node.generated.is_none()
-            && KEPT.with(|kept_all| kept_all.borrow().paint_dirty.contains(&node));
-        let mut layout = layout;
-        if is_paint_dirty {
-            let new_style = input
-                .pre_style
-                .as_ref()
-                .map(|(s, _)| s.clone())
-                .unwrap_or_else(|| {
-                    input.context.stylesheet.style_for_rc(
-                        input
-                            .node
-                            .style_context(&input.parent, input.context.style_state),
-                    )
-                });
-            let (new_style, _) = viewport_propagated_style(
-                input.node,
-                input.context.stylesheet,
-                input.context.style_state,
-                new_style,
-            );
-            if same_but_for_background(&kept_style, &new_style) {
-                if let Some(boxed) = layout.as_mut() {
-                    let inner = Rc::make_mut(boxed);
-                    inner.background = new_style.background;
-                }
-                KEPT.with(|kept_all| {
-                    let mut kept_all = kept_all.borrow_mut();
-                    kept_all.paint_dirty.remove(&node);
-                    if let Some(entries) = kept_all.boxes.get_mut(&key) {
-                        for entry in entries.iter_mut() {
-                            if entry.inputs.matches_query(&inputs) {
-                                entry.answer.style = new_style.clone();
-                                entry.answer.layout = layout.clone();
-                            }
-                        }
-                    }
-                });
-            } else {
-                KEPT.with(|kept_all| {
-                    kept_all.borrow_mut().paint_dirty.remove(&node);
-                });
-                return layout_element_fresh(input).map(Rc::new);
-            }
-        }
         if cfg!(feature = "recheck") {
             let reported = crate::css::moment_reports();
             let before = floats.as_ref().map_or(0, |area| area.placed.borrow().len());
@@ -38472,6 +38415,31 @@ mod tests {
             <div id="root"><div class="row"><span>one</span><div class="tall"><p>two words</p></div><div class="abs"></div></div><div class="grid"><p>three</p><div class="spin"></div><div><span>four five six</span></div></div><ol><li>a</li><li>b</li></ol><p>tail <b>bold</b> text</p></div>"#,
             600,
         );
+    }
+
+    // rules that only paint what is below a class
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_background_rules() {
+        for rules in [
+            "",
+            "b, i, td { background: inherit }",
+            "li::before { background: inherit }",
+        ] {
+            check_kept_layouts_after_writes(
+                &format!(
+                    r#"<style>
+                    #root {{ width: 300px; font-size: 14px }} li::before {{ content: "-" }}
+                    .row {{ display: flex }} .spin {{ animation: grow 1s infinite }}
+                    @keyframes grow {{ from {{ width: 10px }} to {{ width: 90px }} }}
+                    .hot p, .hot span {{ background: red }} .wide div {{ background-color: blue }}
+                    .tall b {{ background: currentcolor }} .tall li {{ background: green }}
+                    .side li::before {{ background: blue }} {rules}
+                    </style>
+                    <div id="root"><div class="row"><span>one <i>in</i></span><div><p>two <b>bold</b> words</p></div></div><div><p>three</p><div><span>four <b>five</b> six</span></div></div><ol><li>a</li><li>b</li></ol><table><tr><td>a</td><td><div>b</div></td></tr></table><p>tail <b>bold</b> text</p></div>"#
+                ),
+                600,
+            );
+        }
     }
 
     #[test]
