@@ -4607,184 +4607,32 @@ fn stroke_polyline_coverage(
     pen: Pen<'_>,
     size: (u32, u32),
 ) -> Option<Coverage> {
-    const TOLERANCE: f32 = 0.1;
     const BAND_WIDTH: usize = 32;
 
-    #[derive(Clone, Copy)]
-    struct SpanLine {
-        top: f32,
-        bottom: f32,
-        x: f32,
-        slope: f32,
-        winding: i32,
-    }
-
-    let mut subpaths: Vec<(Vec<(f32, f32)>, bool)> = Vec::new();
-    let mut points: Vec<(f32, f32)> = Vec::new();
-    for &segment in path {
-        match segment {
-            Segment::Move(point) => {
-                if points.len() > 1 {
-                    subpaths.push((std::mem::take(&mut points), false));
-                }
-                points.clear();
-                points.push(crate::svg::map(back, point));
-            }
-            Segment::Line(point) => points.push(crate::svg::map(back, point)),
-            Segment::Close => {
-                if !points.is_empty() {
-                    subpaths.push((std::mem::take(&mut points), true));
-                }
-            }
-            Segment::Cubic(..) => return None,
-        }
-    }
-    if points.len() > 1 {
-        subpaths.push((points, false));
-    }
-    if subpaths.is_empty() {
-        return None;
-    }
-
-    let unit = |from: (f32, f32), to: (f32, f32)| -> (f32, f32) {
-        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-        let length = dx.hypot(dy);
-        (dx / length, dy / length)
-    };
-    let disc = |center: (f32, f32), radius: f32, steps: usize| -> Vec<(f32, f32)> {
-        (0..steps)
-            .map(|step| {
-                let angle = step as f32 * std::f32::consts::TAU / steps as f32;
-                (
-                    center.0 + radius * angle.cos(),
-                    center.1 + radius * angle.sin(),
-                )
-            })
-            .collect()
-    };
-
-    let scale = matrix[0].hypot(matrix[1]).max(matrix[2].hypot(matrix[3]));
-    let device_radius = pen.width / 2.0 * scale;
-    let disc_steps = if device_radius > TOLERANCE {
-        (std::f32::consts::PI / (1.0 - TOLERANCE / device_radius).acos()).ceil()
-    } else {
-        8.0
-    }
-    .clamp(8.0, 128.0) as usize;
-    let half = pen.width / 2.0;
-    let mut polygons: Vec<Vec<(f32, f32)>> = Vec::with_capacity(path.len() * 2);
-
-    for (mut pts, closed) in subpaths {
-        pts.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 1e-6);
-        if closed && pts.len() > 1 && pts.first() == pts.last() {
-            pts.pop();
-        }
-        if let &[point] = pts.as_slice() {
-            match pen.cap {
-                LineCap::Butt => {}
-                LineCap::Round => polygons.push(disc(point, half, disc_steps)),
-                LineCap::Square => polygons.push(vec![
-                    (point.0 - half, point.1 - half),
-                    (point.0 + half, point.1 - half),
-                    (point.0 + half, point.1 + half),
-                    (point.0 - half, point.1 + half),
-                ]),
-            }
-            continue;
-        }
-        if pts.len() < 2 {
-            continue;
-        }
-        let count = pts.len();
-        let edge_count = if closed { count } else { count - 1 };
-        for index in 0..edge_count {
-            let (from, to) = (pts[index], pts[(index + 1) % count]);
-            let direction = unit(from, to);
-            let normal = (-direction.1 * half, direction.0 * half);
-            polygons.push(vec![
-                (from.0 + normal.0, from.1 + normal.1),
-                (to.0 + normal.0, to.1 + normal.1),
-                (to.0 - normal.0, to.1 - normal.1),
-                (from.0 - normal.0, from.1 - normal.1),
-            ]);
-        }
-        let joints = if closed { 0..count } else { 1..count - 1 };
-        for index in joints {
-            let vertex = pts[index];
-            let incoming = unit(pts[(index + count - 1) % count], vertex);
-            let outgoing = unit(vertex, pts[(index + 1) % count]);
-            let cross = incoming.0 * outgoing.1 - incoming.1 * outgoing.0;
-            let dot = incoming.0 * outgoing.0 + incoming.1 * outgoing.1;
-            if cross.abs() < 1e-6 && dot > 0.0 {
-                continue;
-            }
-            if pen.join == LineJoin::Round {
-                polygons.push(disc(vertex, half, disc_steps));
-                continue;
-            }
-            let side = if cross > 0.0 { -half } else { half };
-            let first = (vertex.0 - incoming.1 * side, vertex.1 + incoming.0 * side);
-            let second = (vertex.0 - outgoing.1 * side, vertex.1 + outgoing.0 * side);
-            let ratio = 1.0 / ((1.0 + dot) / 2.0).sqrt();
-            if pen.join == LineJoin::Miter && ratio <= pen.miter_limit {
-                let bisector = unit(
-                    vertex,
-                    ((first.0 + second.0) / 2.0, (first.1 + second.1) / 2.0),
-                );
-                let tip = (
-                    vertex.0 + bisector.0 * half * ratio,
-                    vertex.1 + bisector.1 * half * ratio,
-                );
-                polygons.push(vec![vertex, first, tip, second]);
-            } else {
-                polygons.push(vec![vertex, first, second]);
-            }
-        }
-        if !closed {
-            for (point, direction) in [
-                (pts[0], unit(pts[1], pts[0])),
-                (pts[count - 1], unit(pts[count - 2], pts[count - 1])),
-            ] {
-                match pen.cap {
-                    LineCap::Butt => {}
-                    LineCap::Round => polygons.push(disc(point, half, disc_steps)),
-                    LineCap::Square => {
-                        let normal = (-direction.1 * half, direction.0 * half);
-                        let reach = (direction.0 * half, direction.1 * half);
-                        polygons.push(vec![
-                            (point.0 + normal.0, point.1 + normal.1),
-                            (point.0 + normal.0 + reach.0, point.1 + normal.1 + reach.1),
-                            (point.0 - normal.0 + reach.0, point.1 - normal.1 + reach.1),
-                            (point.0 - normal.0, point.1 - normal.1),
-                        ]);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut device_polys: Vec<Vec<(f32, f32)>> = Vec::with_capacity(polygons.len());
+    let user = path
+        .iter()
+        .map(|&segment| map_segment(back, segment))
+        .collect::<Vec<_>>();
+    // the polygons' corners one after another, and where each polygon ends
+    let mut corners: Vec<(f32, f32)> = Vec::with_capacity(path.len() * 8);
+    let mut ends: Vec<usize> = Vec::with_capacity(path.len() * 2);
     let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    let mut has_edges = false;
-    for polygon in polygons {
-        if polygon.len() < 3 {
-            continue;
-        }
-        let device: Vec<(f32, f32)> = polygon
-            .into_iter()
-            .map(|point| {
-                let mapped = crate::svg::map(matrix, point);
-                left = left.min(mapped.0);
-                top = top.min(mapped.1);
-                right = right.max(mapped.0);
-                bottom = bottom.max(mapped.1);
-                mapped
-            })
-            .collect();
-        has_edges = true;
-        device_polys.push(device);
-    }
-    if !(has_edges
+    crate::svg::pen_outline(
+        &crate::svg::flatten(&user, matrix),
+        matrix,
+        pen,
+        |polygon| {
+            for corner in polygon {
+                left = left.min(corner.0);
+                top = top.min(corner.1);
+                right = right.max(corner.0);
+                bottom = bottom.max(corner.1);
+            }
+            corners.extend_from_slice(polygon);
+            ends.push(corners.len());
+        },
+    );
+    if !(!ends.is_empty()
         && left.is_finite()
         && top.is_finite()
         && right.is_finite()
@@ -4802,39 +4650,26 @@ fn stroke_polyline_coverage(
     let width = (right - left) as usize;
     let height = (bottom - top) as usize;
     let num_bands = width.div_ceil(BAND_WIDTH);
-    let mut band_lines: Vec<Vec<SpanLine>> = vec![Vec::new(); num_bands];
+    let mut band_lines: Vec<Vec<crate::svg::Line>> = vec![Vec::new(); num_bands];
     let rows = (top as f32, bottom as f32);
-    let snap = |y: f32| (y * 4.0 + 0.5).floor() / 4.0;
-
     let mut poly_edges: Vec<crate::font::Segment> = Vec::with_capacity(16);
-    let mut poly_lines: Vec<SpanLine> = Vec::with_capacity(16);
-    for device in &device_polys {
+    let mut poly_lines: Vec<crate::svg::Line> = Vec::with_capacity(16);
+    let mut start = 0;
+    for end in ends {
         poly_edges.clear();
-        crate::font::push_polygon(&mut poly_edges, device);
+        crate::font::push_polygon(&mut poly_edges, &corners[start..end]);
+        start = end;
         poly_lines.clear();
         let (mut p_min_x, mut p_max_x) = (f32::MAX, f32::MIN);
-        for &(from, to) in &poly_edges {
-            let (upper, lower, winding) = if from.1 <= to.1 {
-                (from, to, 1)
-            } else {
-                (to, from, -1)
-            };
-            let line_top = snap(upper.1).max(rows.0);
-            let line_bottom = snap(lower.1).min(rows.1);
-            let slope = (lower.0 - upper.0) / (lower.1 - upper.1);
-            if line_top < line_bottom && slope.is_finite() {
-                let x = upper.0 + slope * (line_top - upper.1);
-                let x_end = x + slope * (line_bottom - line_top);
-                p_min_x = p_min_x.min(x.min(x_end));
-                p_max_x = p_max_x.max(x.max(x_end));
-                poly_lines.push(SpanLine {
-                    top: line_top,
-                    bottom: line_bottom,
-                    x,
-                    slope,
-                    winding,
-                });
-            }
+        poly_lines.extend(
+            poly_edges
+                .iter()
+                .filter_map(|&edge| crate::svg::Line::new(edge, rows)),
+        );
+        for line in &poly_lines {
+            let (from, to) = line.columns();
+            p_min_x = p_min_x.min(from);
+            p_max_x = p_max_x.max(to);
         }
         if poly_lines.is_empty() || p_max_x < left as f32 || p_min_x >= right as f32 {
             continue;
@@ -4855,62 +4690,24 @@ fn stroke_polyline_coverage(
     }
 
     let mut all_spans: Vec<crate::font::Segment> = Vec::new();
-    let mut active: Vec<usize> = Vec::new();
-    let mut crossings: Vec<(f32, f32, i32)> = Vec::new();
-    for (band, lines) in band_lines.iter_mut().enumerate() {
+    for (band, lines) in band_lines.iter().enumerate() {
         if lines.is_empty() {
             continue;
         }
-        let bx0 = (left + (band * BAND_WIDTH) as i32) as f32;
-        let bx1 = ((left + (band * BAND_WIDTH) as i32) + BAND_WIDTH as i32).min(right) as f32;
-        let is_first = band == 0;
-        let is_last = band + 1 == num_bands;
-        lines.sort_by(|a, b| a.top.total_cmp(&b.top));
-        active.clear();
-        let mut cursor = 0;
-        let mut y = f32::MIN;
-        loop {
-            active.retain(|&idx| lines[idx].bottom > y);
-            if active.is_empty() {
-                if cursor < lines.len() {
-                    y = y.max(lines[cursor].top);
-                } else {
-                    break;
-                }
+        let start = left + (band * BAND_WIDTH) as i32;
+        // the first and last bands also take what lies past the edges of the surface
+        let from = if band == 0 { f32::MIN } else { start as f32 };
+        let to = if band + 1 == num_bands {
+            f32::INFINITY
+        } else {
+            (start + BAND_WIDTH as i32) as f32
+        };
+        crate::svg::sweep(lines, rows, false, |span| {
+            let middle = (span.0.0 + span.1.0) * 0.5;
+            if middle >= from && middle < to {
+                all_spans.push(span);
             }
-            while cursor < lines.len() && lines[cursor].top <= y {
-                active.push(cursor);
-                cursor += 1;
-            }
-            let below = y + 0.25;
-            crossings.clear();
-            for &idx in &active {
-                let line = lines[idx];
-                let u = line.x + line.slope * (y - line.top);
-                let l = line.x + line.slope * (below - line.top);
-                crossings.push((u, l, line.winding));
-            }
-            crossings.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
-            let mut winding = 0;
-            for &(upper, lower, turn) in &crossings {
-                let was = winding != 0;
-                winding += turn;
-                let now = winding != 0;
-                if was == now {
-                    continue;
-                }
-                let mid = (upper + lower) * 0.5;
-                let in_band = (is_first || mid >= bx0) && (is_last || mid < bx1);
-                if in_band {
-                    if !was {
-                        all_spans.push(((upper, y), (lower, below)));
-                    } else {
-                        all_spans.push(((lower, below), (upper, y)));
-                    }
-                }
-            }
-            y = below;
-        }
+        });
     }
 
     let values =

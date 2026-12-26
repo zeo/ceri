@@ -2109,20 +2109,19 @@ pub(crate) fn stroke_contains(
 const STROKE_DETAIL: Affine = [10.0, 0.0, 0.0, 10.0, 0.0, 0.0];
 
 fn stroke_covers(subpaths: Vec<(Vec<Point>, bool)>, stroke: &Stroke, point: Point) -> bool {
-    let steps = disc_steps(stroke.width * 5.0);
-    let mut polygons = Vec::new();
+    let disc = disc(stroke.width / 2.0, disc_steps(stroke.width * 5.0));
+    let mut covers = false;
+    let mut emit = |polygon: &[Point]| covers |= polygon_winding(polygon, point) != 0;
     for (points, closed) in subpaths {
         if stroke.dash.is_empty() {
-            stroke_polygons(&points, closed, stroke, steps, &mut polygons);
+            stroke_polygons(&points, closed, stroke, &disc, &mut emit);
             continue;
         }
         for piece in dashed(&points, closed, &stroke.dash, stroke.dash_offset) {
-            stroke_polygons(&piece, false, stroke, steps, &mut polygons);
+            stroke_polygons(&piece, false, stroke, &disc, &mut emit);
         }
     }
-    polygons
-        .iter()
-        .any(|polygon| polygon_winding(polygon, point) != 0)
+    covers
 }
 
 // the box a text run reports, its advance by its font's ascent and descent, as chromium measures
@@ -7401,7 +7400,6 @@ fn paint_shape(shape: &Shape, image: &mut Image, transform: Affine, fade: f32, l
         fill_edges_paint(image, &edges, *even_odd, paint, matrix, fade, layers);
     }
     if let Some(stroke) = &shape.stroke {
-        let scale_of = |matrix: Affine| matrix[0].hypot(matrix[1]).max(matrix[2].hypot(matrix[3]));
         // a non-scaling stroke is outlined around the path as it lands on the image
         let (stroke_local, subpaths, stroke_matrix) = if stroke.non_scaling {
             let landed = subpaths
@@ -7420,30 +7418,10 @@ fn paint_shape(shape: &Shape, image: &mut Image, transform: Affine, fade: f32, l
         } else {
             (stroke.clone(), subpaths, matrix)
         };
-        let disc_steps = disc_steps(stroke_local.width / 2.0 * scale_of(stroke_matrix));
-        let mut polygons = Vec::new();
-        for (points, closed) in &subpaths {
-            if stroke_local.dash.is_empty() || points.len() < 2 {
-                stroke_polygons(points, *closed, &stroke_local, disc_steps, &mut polygons);
-            } else {
-                for piece in dashed(
-                    points,
-                    *closed,
-                    &stroke_local.dash,
-                    stroke_local.dash_offset,
-                ) {
-                    stroke_polygons(&piece, false, &stroke_local, disc_steps, &mut polygons);
-                }
-            }
-        }
         let mut edges = Vec::new();
-        for polygon in polygons {
-            let device = polygon
-                .into_iter()
-                .map(|point| map(stroke_matrix, point))
-                .collect::<Vec<_>>();
-            crate::font::push_polygon(&mut edges, &device);
-        }
+        stroke_outline(&subpaths, &stroke_local, stroke_matrix, |polygon| {
+            crate::font::push_polygon(&mut edges, polygon);
+        });
         fill_edges_paint(image, &edges, false, &stroke.paint, matrix, fade, layers);
     }
 }
@@ -7575,38 +7553,67 @@ pub(crate) fn path_coverage(
             }
         }
         Some(pen) => {
-            let stroke = Stroke {
-                paint: FillPaint::Solid(Color::BLACK),
-                width: pen.width,
-                non_scaling: false,
-                cap: pen.cap,
-                join: pen.join,
-                miter_limit: pen.miter_limit,
-                dash: Vec::new(),
-                dash_offset: 0.0,
-            };
-            let scale = matrix[0].hypot(matrix[1]).max(matrix[2].hypot(matrix[3]));
-            let mut polygons = Vec::new();
-            let steps = disc_steps(pen.width / 2.0 * scale);
-            for (points, closed) in &subpaths {
-                if pen.dash.is_empty() || points.len() < 2 {
-                    stroke_polygons(points, *closed, &stroke, steps, &mut polygons);
-                    continue;
-                }
-                for piece in dashed(points, *closed, pen.dash, pen.dash_offset) {
-                    stroke_polygons(&piece, false, &stroke, steps, &mut polygons);
-                }
-            }
-            for polygon in polygons {
-                let device = polygon
-                    .into_iter()
-                    .map(|point| map(matrix, point))
-                    .collect::<Vec<_>>();
-                crate::font::push_polygon(&mut edges, &device);
-            }
+            pen_outline(&subpaths, matrix, pen, |polygon| {
+                crate::font::push_polygon(&mut edges, polygon);
+            });
         }
     }
     edge_coverage(&edges, even_odd && pen.is_none(), size)
+}
+
+// calls emit with each polygon of the outline a pen leaves along the lines, as `matrix`
+// places it
+pub(crate) fn pen_outline(
+    subpaths: &[(Vec<Point>, bool)],
+    matrix: Affine,
+    pen: Pen<'_>,
+    emit: impl FnMut(&[Point]),
+) {
+    let stroke = Stroke {
+        paint: FillPaint::Solid(Color::BLACK),
+        width: pen.width,
+        non_scaling: false,
+        cap: pen.cap,
+        join: pen.join,
+        miter_limit: pen.miter_limit,
+        dash: pen.dash.to_vec(),
+        dash_offset: pen.dash_offset,
+    };
+    stroke_outline(subpaths, &stroke, matrix, emit);
+}
+
+fn stroke_outline(
+    subpaths: &[(Vec<Point>, bool)],
+    stroke: &Stroke,
+    matrix: Affine,
+    mut emit: impl FnMut(&[Point]),
+) {
+    let half = stroke.width / 2.0;
+    let disc = if stroke.join == LineJoin::Round || stroke.cap == LineCap::Round {
+        disc(half, disc_steps(half * scale_of(matrix)))
+    } else {
+        Vec::new()
+    };
+    let mut device = Vec::new();
+    let mut emit = |polygon: &[Point]| {
+        device.clear();
+        device.extend(polygon.iter().map(|&point| map(matrix, point)));
+        emit(&device);
+    };
+    for (points, closed) in subpaths {
+        if stroke.dash.is_empty() || points.len() < 2 {
+            stroke_polygons(points, *closed, stroke, &disc, &mut emit);
+            continue;
+        }
+        for piece in dashed(points, *closed, &stroke.dash, stroke.dash_offset) {
+            stroke_polygons(&piece, false, stroke, &disc, &mut emit);
+        }
+    }
+}
+
+// the most a transform stretches either axis
+fn scale_of(matrix: Affine) -> f32 {
+    matrix[0].hypot(matrix[1]).max(matrix[2].hypot(matrix[3]))
 }
 
 // how many times a polygon runs around a point
@@ -7725,6 +7732,68 @@ fn fill_edges(image: &mut Image, edges: &[crate::font::Segment], even_odd: bool,
     }
 }
 
+// the order that puts lines from the first top to the last, with equal ones as they came
+fn by_quarter_row(lines: &[Line], rows: (f32, f32)) -> Vec<u32> {
+    let quarters = ((rows.1 - rows.0) * 4.0) as usize;
+    let mut order: Vec<u32> = (0..lines.len() as u32).collect();
+    // a few lines in a tall shape sort sooner by comparing
+    if lines.len() * 4 < quarters {
+        order.sort_by(|&a, &b| lines[a as usize].top.total_cmp(&lines[b as usize].top));
+        return order;
+    }
+    let quarter = |line: &Line| ((line.top - rows.0) * 4.0) as usize;
+    let mut places = vec![0_u32; quarters + 1];
+    for line in lines {
+        places[quarter(line) + 1] += 1;
+    }
+    for index in 0..quarters {
+        places[index + 1] += places[index];
+    }
+    for (index, line) in (0..).zip(lines) {
+        let place = &mut places[quarter(line)];
+        order[*place as usize] = index;
+        *place += 1;
+    }
+    order
+}
+
+// an edge between the quarter rows its ends snap to
+#[derive(Clone, Copy)]
+pub(crate) struct Line {
+    top: f32,
+    bottom: f32,
+    x: f32,
+    slope: f32,
+    winding: i32,
+}
+
+impl Line {
+    // None for an edge that crosses no quarter row between the first and last of `rows`
+    pub(crate) fn new((from, to): crate::font::Segment, rows: (f32, f32)) -> Option<Self> {
+        let snap = |y: f32| crate::font::floor(y * 4.0 + 0.5) / 4.0;
+        let (upper, lower, winding) = if from.1 <= to.1 {
+            (from, to, 1)
+        } else {
+            (to, from, -1)
+        };
+        let (top, bottom) = (snap(upper.1).max(rows.0), snap(lower.1).min(rows.1));
+        let slope = (lower.0 - upper.0) / (lower.1 - upper.1);
+        (top < bottom && slope.is_finite()).then_some(Self {
+            top,
+            bottom,
+            x: upper.0 + slope * (top - upper.1),
+            slope,
+            winding,
+        })
+    }
+
+    // the columns it reaches, from left to right
+    pub(crate) fn columns(&self) -> (f32, f32) {
+        let end = self.x + self.slope * (self.bottom - self.top);
+        (self.x.min(end), self.x.max(end))
+    }
+}
+
 // skia's analytic rasterizer snaps edge ends to quarter rows and, per quarter row, keeps only
 // the edges where the winding enters or leaves the fill, so overlapping pieces cover once;
 // the result is the boundary of disjoint trapezoids
@@ -7733,34 +7802,30 @@ fn span_edges(
     rows: (f32, f32),
     even_odd: bool,
 ) -> Vec<crate::font::Segment> {
-    struct Line {
-        top: f32,
-        bottom: f32,
-        x: f32,
-        slope: f32,
-        winding: i32,
+    let mut lines = Vec::with_capacity(edges.len());
+    lines.extend(edges.iter().filter_map(|&edge| Line::new(edge, rows)));
+    let mut spans = Vec::with_capacity(lines.len());
+    sweep(&lines, rows, even_odd, |span| spans.push(span));
+    spans
+}
+
+// calls emit with the lines' pieces, a quarter of a row each, where the winding enters or
+// leaves the fill, from the first quarter row to the last
+pub(crate) fn sweep(
+    lines: &[Line],
+    rows: (f32, f32),
+    even_odd: bool,
+    mut emit: impl FnMut(crate::font::Segment),
+) {
+    struct Crossing {
+        line: Line,
+        // where it came among the lines, which settles ties
+        order: u32,
+        upper: f32,
+        lower: f32,
     }
-    let snap = |y: f32| (y * 4.0 + 0.5).floor() / 4.0;
-    let mut lines: Vec<Line> = edges
-        .iter()
-        .filter_map(|&(from, to)| {
-            let (upper, lower, winding) = if from.1 <= to.1 {
-                (from, to, 1)
-            } else {
-                (to, from, -1)
-            };
-            let (top, bottom) = (snap(upper.1).max(rows.0), snap(lower.1).min(rows.1));
-            let slope = (lower.0 - upper.0) / (lower.1 - upper.1);
-            (top < bottom && slope.is_finite()).then_some(Line {
-                top,
-                bottom,
-                x: upper.0 + slope * (top - upper.1),
-                slope,
-                winding,
-            })
-        })
-        .collect();
-    lines.sort_by(|a, b| a.top.total_cmp(&b.top));
+    // past this many new lines at once, sorting anew beats moving each into place
+    const FEW: usize = 16;
     let inside = |winding: i32| {
         if even_odd {
             winding % 2 != 0
@@ -7768,36 +7833,66 @@ fn span_edges(
             winding != 0
         }
     };
-    let mut spans = Vec::new();
-    let mut active: Vec<&Line> = Vec::new();
-    let mut crossings: Vec<(f32, f32, i32)> = Vec::new();
-    let mut pending = lines.iter().peekable();
+    let sorted = by_quarter_row(lines, rows);
+    let mut pending = (0_u32..).zip(&sorted).peekable();
+    // the lines at this quarter row, left in the order the one before it had them
+    let mut active: Vec<Crossing> = Vec::new();
+    let mut soonest_end = f32::MAX;
     let mut y = f32::MIN;
     loop {
-        active.retain(|line| line.bottom > y);
+        if y >= soonest_end {
+            active.retain(|crossing| crossing.line.bottom > y);
+            let ends = active.iter().map(|crossing| crossing.line.bottom);
+            soonest_end = ends.fold(f32::MAX, f32::min);
+        }
         if active.is_empty() {
             match pending.peek() {
-                Some(line) => y = y.max(line.top),
-                None => return spans,
+                Some((_, index)) => y = y.max(lines[**index as usize].top),
+                None => return,
             }
         }
-        while let Some(line) = pending.next_if(|line| line.top <= y) {
-            active.push(line);
+        let before = active.len();
+        while let Some((order, &index)) =
+            pending.next_if(|(_, index)| lines[**index as usize].top <= y)
+        {
+            let line = lines[index as usize];
+            soonest_end = soonest_end.min(line.bottom);
+            active.push(Crossing {
+                line,
+                order,
+                upper: 0.0,
+                lower: 0.0,
+            });
         }
         let below = y + 0.25;
-        crossings.clear();
-        crossings.extend(active.iter().map(|line| {
-            let at = |row: f32| line.x + line.slope * (row - line.top);
-            (at(y), at(below), line.winding)
-        }));
-        crossings.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+        for crossing in &mut active {
+            let line = &crossing.line;
+            crossing.upper = line.x + line.slope * (y - line.top);
+            crossing.lower = line.x + line.slope * (below - line.top);
+        }
+        let compare = |a: &Crossing, b: &Crossing| {
+            (a.upper + a.lower)
+                .total_cmp(&(b.upper + b.lower))
+                .then(a.order.cmp(&b.order))
+        };
+        if active.len() - before > FEW {
+            active.sort_unstable_by(compare);
+        } else {
+            for index in 1..active.len() {
+                let mut at = index;
+                while at > 0 && compare(&active[at - 1], &active[at]).is_gt() {
+                    active.swap(at - 1, at);
+                    at -= 1;
+                }
+            }
+        }
         let mut winding = 0;
-        for &(upper, lower, turn) in &crossings {
+        for crossing in &active {
             let was = inside(winding);
-            winding += turn;
+            winding += crossing.line.winding;
             match (was, inside(winding)) {
-                (false, true) => spans.push(((upper, y), (lower, below))),
-                (true, false) => spans.push(((lower, below), (upper, y))),
+                (false, true) => emit(((crossing.upper, y), (crossing.lower, below))),
+                (true, false) => emit(((crossing.lower, below), (crossing.upper, y))),
                 _ => {}
             }
         }
@@ -7807,7 +7902,7 @@ fn span_edges(
 
 // subpaths in user space as point lists, each flagged when it closes; curves are cut into
 // steps fine enough for the device scale of `matrix`
-fn flatten(path: &[Segment], matrix: Affine) -> Vec<(Vec<Point>, bool)> {
+pub(crate) fn flatten(path: &[Segment], matrix: Affine) -> Vec<(Vec<Point>, bool)> {
     let mut subpaths = Vec::new();
     let mut points: Vec<Point> = Vec::new();
     for segment in path {
@@ -7862,16 +7957,21 @@ fn unit(from: Point, to: Point) -> Point {
     (dx / length, dy / length)
 }
 
-fn disc(center: Point, radius: f32, steps: usize) -> Vec<Point> {
+// the corners of a round join or cap around its centre
+fn disc(radius: f32, steps: usize) -> Vec<Point> {
     (0..steps)
         .map(|step| {
             let angle = step as f32 * std::f32::consts::TAU / steps as f32;
-            (
-                center.0 + radius * angle.cos(),
-                center.1 + radius * angle.sin(),
-            )
+            (radius * angle.cos(), radius * angle.sin())
         })
         .collect()
+}
+
+fn emit_disc(center: Point, disc: &[Point], emit: &mut impl FnMut(&[Point])) {
+    let corners = disc
+        .iter()
+        .map(|corner| (center.0 + corner.0, center.1 + corner.1));
+    emit(&corners.collect::<Vec<_>>());
 }
 
 // the stroke outline as polygons whose union is the stroked area: a quad per edge, plus
@@ -7880,8 +7980,8 @@ fn stroke_polygons(
     points: &[Point],
     closed: bool,
     stroke: &Stroke,
-    disc_steps: usize,
-    polygons: &mut Vec<Vec<Point>>,
+    disc: &[Point],
+    emit: &mut impl FnMut(&[Point]),
 ) {
     let half = stroke.width / 2.0;
     let mut points = points.to_vec();
@@ -7893,8 +7993,8 @@ fn stroke_polygons(
     if let &[point] = points.as_slice() {
         match stroke.cap {
             LineCap::Butt => {}
-            LineCap::Round => polygons.push(disc(point, half, disc_steps)),
-            LineCap::Square => polygons.push(vec![
+            LineCap::Round => emit_disc(point, disc, emit),
+            LineCap::Square => emit(&[
                 (point.0 - half, point.1 - half),
                 (point.0 + half, point.1 - half),
                 (point.0 + half, point.1 + half),
@@ -7912,7 +8012,7 @@ fn stroke_polygons(
         let (from, to) = (points[index], points[(index + 1) % count]);
         let direction = unit(from, to);
         let normal = (-direction.1 * half, direction.0 * half);
-        polygons.push(vec![
+        emit(&[
             (from.0 + normal.0, from.1 + normal.1),
             (to.0 + normal.0, to.1 + normal.1),
             (to.0 - normal.0, to.1 - normal.1),
@@ -7929,15 +8029,15 @@ fn stroke_polygons(
             unit(before, vertex),
             unit(vertex, after),
             stroke,
-            disc_steps,
-            polygons,
+            disc,
+            emit,
         );
     }
     if !closed {
         let start = unit(points[1], points[0]);
         let end = unit(points[count - 2], points[count - 1]);
-        cap(points[0], start, stroke, disc_steps, polygons);
-        cap(points[count - 1], end, stroke, disc_steps, polygons);
+        cap(points[0], start, stroke, disc, emit);
+        cap(points[count - 1], end, stroke, disc, emit);
     }
 }
 
@@ -7946,8 +8046,8 @@ fn join(
     incoming: Point,
     outgoing: Point,
     stroke: &Stroke,
-    disc_steps: usize,
-    polygons: &mut Vec<Vec<Point>>,
+    disc: &[Point],
+    emit: &mut impl FnMut(&[Point]),
 ) {
     let half = stroke.width / 2.0;
     let cross = incoming.0 * outgoing.1 - incoming.1 * outgoing.0;
@@ -7956,7 +8056,7 @@ fn join(
         return;
     }
     if stroke.join == LineJoin::Round {
-        polygons.push(disc(vertex, half, disc_steps));
+        emit_disc(vertex, disc, emit);
         return;
     }
     // the outer corner lies on the side the path turns away from
@@ -7973,9 +8073,9 @@ fn join(
             vertex.0 + bisector.0 * half * ratio,
             vertex.1 + bisector.1 * half * ratio,
         );
-        polygons.push(vec![vertex, first, tip, second]);
+        emit(&[vertex, first, tip, second]);
     } else {
-        polygons.push(vec![vertex, first, second]);
+        emit(&[vertex, first, second]);
     }
 }
 
@@ -7983,17 +8083,17 @@ fn cap(
     point: Point,
     direction: Point,
     stroke: &Stroke,
-    disc_steps: usize,
-    polygons: &mut Vec<Vec<Point>>,
+    disc: &[Point],
+    emit: &mut impl FnMut(&[Point]),
 ) {
     let half = stroke.width / 2.0;
     match stroke.cap {
         LineCap::Butt => {}
-        LineCap::Round => polygons.push(disc(point, half, disc_steps)),
+        LineCap::Round => emit_disc(point, disc, emit),
         LineCap::Square => {
             let normal = (-direction.1 * half, direction.0 * half);
             let reach = (direction.0 * half, direction.1 * half);
-            polygons.push(vec![
+            emit(&[
                 (point.0 + normal.0, point.1 + normal.1),
                 (point.0 + normal.0 + reach.0, point.1 + normal.1 + reach.1),
                 (point.0 - normal.0 + reach.0, point.1 - normal.1 + reach.1),

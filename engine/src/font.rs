@@ -913,11 +913,12 @@ fn rasterize_bold(
 // winds every polygon the same way, so where they overlap their coverage adds up instead of
 // cancelling
 pub(crate) fn push_polygon(segments: &mut Vec<Segment>, points: &[(f32, f32)]) {
+    if points.is_empty() {
+        return;
+    }
     let edges = || {
-        points
-            .iter()
-            .copied()
-            .zip(points.iter().copied().cycle().skip(1))
+        let next = points[1..].iter().chain(&points[..1]);
+        points.iter().copied().zip(next.copied())
     };
     let area: f32 = edges()
         .map(|(from, to)| from.0 * to.1 - to.0 * from.1)
@@ -965,9 +966,10 @@ pub(crate) fn coverage_grid(
     height: usize,
     even_odd: bool,
 ) -> Vec<u8> {
-    let mut area = vec![0.0_f32; width * height + 4];
+    let mut grid = GRID.take();
+    grid.fit(width, height);
     let mut accumulate = |from: (f32, f32), to: (f32, f32)| {
-        accumulate_segment(&mut area, width, height, from, to);
+        accumulate_segment(&mut grid, width, height, from, to);
     };
     for segment in segments {
         let from = (segment.0.0 - origin.0, segment.0.1 - origin.1);
@@ -981,21 +983,90 @@ pub(crate) fn coverage_grid(
             accumulate((from.0.max(0.0), from.1), (to.0.max(0.0), to.1));
         }
     }
+    // the winding only changes at a touched cell, so the cells up to the next one share a value
     let mut coverage = vec![0_u8; width * height];
-    for row in 0..height {
+    for (row, values) in coverage.chunks_exact_mut(width).enumerate() {
+        let area = &mut grid.area[row * width..][..width];
+        let touched = &mut grid.touched[row * grid.words..][..grid.words];
         let mut accumulator = 0.0_f32;
-        for column in 0..width {
-            accumulator += area[row * width + column];
-            let winding = if even_odd {
-                let folded = accumulator.abs() % 2.0;
-                if folded > 1.0 { 2.0 - folded } else { folded }
-            } else {
-                accumulator.abs().min(1.0)
-            };
-            coverage[row * width + column] = (winding * 255.0).round() as u8;
+        let (mut value, mut start) = (0_u8, 0);
+        for (word, bits) in touched.iter_mut().enumerate() {
+            let mut left = std::mem::take(bits);
+            while left != 0 {
+                let column = word * 64 + left.trailing_zeros() as usize;
+                left &= left - 1;
+                if value != 0 {
+                    values[start..column].fill(value);
+                }
+                accumulator += std::mem::take(&mut area[column]);
+                let winding = if even_odd {
+                    let folded = accumulator.abs() % 2.0;
+                    if folded > 1.0 { 2.0 - folded } else { folded }
+                } else {
+                    accumulator.abs().min(1.0)
+                };
+                value = nearest(winding * 255.0) as u8;
+                start = column;
+            }
+        }
+        if value != 0 {
+            values[start..].fill(value);
         }
     }
+    if grid.area.len() <= MAX_KEPT_CELLS {
+        GRID.set(grid);
+    }
     coverage
+}
+
+const MAX_KEPT_CELLS: usize = 1 << 20;
+
+// the signed area edges leave in each cell, and a bit for each cell they touch; all clear
+// between uses, so a shape costs what its edges touch rather than its whole box
+#[derive(Default)]
+struct Grid {
+    area: Vec<f32>,
+    touched: Vec<u64>,
+    words: usize,
+}
+
+thread_local! {
+    static GRID: std::cell::Cell<Grid> = std::cell::Cell::default();
+}
+
+impl Grid {
+    fn fit(&mut self, width: usize, height: usize) {
+        self.words = width.div_ceil(64);
+        if self.area.len() < width * height {
+            self.area = vec![0.0; width * height];
+        }
+        if self.touched.len() < self.words * height {
+            self.touched = vec![0; self.words * height];
+        }
+    }
+
+    fn add(&mut self, width: usize, row: usize, column: usize, amount: f32) {
+        self.area[row * width + column] += amount;
+        self.touched[row * self.words + column / 64] |= 1 << (column % 64);
+    }
+}
+
+// f32::floor and f32::round are library calls on the baseline processor; these give the same
+// values without one
+pub(crate) fn floor(value: f32) -> f32 {
+    const WHOLE_FROM: f32 = 8_388_608.0;
+    if value.abs() < WHOLE_FROM {
+        let whole = value as i32 as f32;
+        if whole > value { whole - 1.0 } else { whole }
+    } else {
+        value
+    }
+}
+
+// a value that is not negative rounded to the nearest whole number, halves up
+pub(crate) fn nearest(value: f32) -> u32 {
+    let whole = value as u32;
+    whole + u32::from(value - whole as f32 >= 0.5)
 }
 
 pub(crate) type Segment = ((f32, f32), (f32, f32));
@@ -1119,7 +1190,7 @@ fn flatten_quadratic(
 }
 
 fn accumulate_segment(
-    area: &mut [f32],
+    grid: &mut Grid,
     width: usize,
     height: usize,
     from: (f32, f32),
@@ -1133,9 +1204,29 @@ fn accumulate_segment(
     } else {
         (-1.0_f32, to, from)
     };
-    let slope = (bottom.0 - top.0) / (bottom.1 - top.1);
-    let first_row = top.1.floor().max(0.0) as usize;
-    let last_row = bottom.1.ceil().min(height as f32) as usize;
+    let (across, down) = (bottom.0 - top.0, bottom.1 - top.1);
+    // most lines come cut into quarters of a row, which need no slope
+    if down == 0.25 && top.1 >= 0.0 {
+        let row = top.1 as i32;
+        if bottom.1 <= (row + 1) as f32 {
+            if (row as usize) < height {
+                cross_row(
+                    grid,
+                    width,
+                    row as usize,
+                    down,
+                    (top.0, top.0 + across),
+                    direction,
+                );
+            }
+            return;
+        }
+    }
+    let slope = across / down;
+    // conversion to an integer drops the fraction and takes what is below zero to zero
+    let first_row = top.1 as usize;
+    let end = bottom.1.min(height as f32);
+    let last_row = end as usize + usize::from(end > end as usize as f32);
     for row in first_row..last_row {
         let row_top = (row as f32).max(top.1);
         let row_bottom = ((row + 1) as f32).min(bottom.1);
@@ -1145,36 +1236,64 @@ fn accumulate_segment(
         }
         let x_start = top.0 + (row_top - top.1) * slope;
         let x_end = top.0 + (row_bottom - top.1) * slope;
-        let (left_x, right_x) = if x_start <= x_end {
-            (x_start, x_end)
-        } else {
-            (x_end, x_start)
-        };
-        let first_column = left_x.floor().max(0.0) as usize;
-        let last_column = right_x.floor().min((width - 1) as f32).max(0.0) as usize;
-        if first_column >= width {
+        cross_row(grid, width, row, height_in_row, (x_start, x_end), direction);
+    }
+}
+
+// the part of a line within one row, `height` of it from top to bottom
+#[inline]
+fn cross_row(
+    grid: &mut Grid,
+    width: usize,
+    row: usize,
+    height: f32,
+    (x_start, x_end): (f32, f32),
+    direction: f32,
+) {
+    let (left_x, right_x) = if x_start <= x_end {
+        (x_start, x_end)
+    } else {
+        (x_end, x_start)
+    };
+    let column_of = |x: f32| (x as i32).max(0) as usize;
+    let first_column = column_of(left_x);
+    if first_column >= width {
+        return;
+    }
+    let last_column = column_of(right_x).min(width - 1);
+    if first_column == last_column {
+        let center = (left_x + right_x) / 2.0;
+        let coverage = (1.0 - (center - first_column as i32 as f32).clamp(0.0, 1.0)) * height;
+        grid.add(width, row, first_column, direction * coverage);
+        if first_column + 1 < width {
+            grid.add(
+                width,
+                row,
+                first_column + 1,
+                direction * (height - coverage),
+            );
+        }
+        return;
+    }
+    let span = right_x - left_x;
+    // what a line leaves in a cell it crosses from side to side
+    let whole = (1.0 / span).clamp(0.0, 1.0) * height;
+    for column in first_column..=last_column {
+        if column > first_column && column < last_column {
+            let inside = 0.5 * whole;
+            grid.add(width, row, column, direction * inside);
+            grid.add(width, row, column + 1, direction * (whole - inside));
             continue;
         }
-        if first_column == last_column {
-            let center = (left_x + right_x) / 2.0;
-            let coverage = (1.0 - (center - first_column as f32).clamp(0.0, 1.0)) * height_in_row;
-            area[row * width + first_column] += direction * coverage;
-            if first_column + 1 < width {
-                area[row * width + first_column + 1] += direction * (height_in_row - coverage);
-            }
-            continue;
-        }
-        let span = right_x - left_x;
-        for column in first_column..=last_column {
-            let cell_left = (column as f32).max(left_x);
-            let cell_right = ((column + 1) as f32).min(right_x);
-            let covered = ((cell_right - cell_left) / span).clamp(0.0, 1.0) * height_in_row;
-            let center = (cell_left + cell_right) / 2.0;
-            let inside = (1.0 - (center - column as f32).clamp(0.0, 1.0)) * covered;
-            area[row * width + column] += direction * inside;
-            if column + 1 < width {
-                area[row * width + column + 1] += direction * (covered - inside);
-            }
+        let start = column as i32 as f32;
+        let cell_left = start.max(left_x);
+        let cell_right = (start + 1.0).min(right_x);
+        let covered = ((cell_right - cell_left) / span).clamp(0.0, 1.0) * height;
+        let center = (cell_left + cell_right) / 2.0;
+        let inside = (1.0 - (center - start).clamp(0.0, 1.0)) * covered;
+        grid.add(width, row, column, direction * inside);
+        if column + 1 < width {
+            grid.add(width, row, column + 1, direction * (covered - inside));
         }
     }
 }
@@ -2998,6 +3117,42 @@ fn read_f2dot14(data: &[u8], offset: usize) -> Result<f32, String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_grids_fill_between_far_edges_and_leave_nothing_for_the_next() {
+        let square = |left: f32, right: f32| {
+            let corners = [(left, 0.0), (right, 0.0), (right, 2.0), (left, 2.0)];
+            let mut edges = Vec::new();
+            push_polygon(&mut edges, &corners);
+            edges
+        };
+        let wide = coverage_grid(&square(1.5, 200.25), (0.0, 0.0), 300, 3, false);
+        let mut row = vec![0; 300];
+        row[1] = 128;
+        row[2..200].fill(255);
+        row[200] = 64;
+        assert_eq!(wide[..300], row);
+        assert_eq!(wide[300..600], row);
+        assert_eq!(wide[600..], [0; 300]);
+        assert_eq!(
+            coverage_grid(&square(130.0, 131.0), (0.0, 0.0), 140, 1, false),
+            [vec![0; 130], vec![255], vec![0; 9]].concat()
+        );
+        assert_eq!(coverage_grid(&[], (0.0, 0.0), 300, 3, false), [0; 900]);
+    }
+
+    #[test]
+    fn whole_numbers_come_out_as_the_library_rounds_them() {
+        for step in -40_000..40_000 {
+            let value = step as f32 / 64.0;
+            assert_eq!(floor(value), value.floor());
+            assert_eq!(nearest(value.abs()), value.abs().round() as u32);
+        }
+        for value in [8_388_607.5, 8_388_609.0, -8_388_607.5, 1e20, -1e20] {
+            assert_eq!(floor(value), value.floor());
+        }
+        assert_eq!(nearest(0.49999997), 0);
+    }
 
     #[test]
     fn coverage_grids_keep_edges_left_of_the_grid_and_fold_even_odd() {
