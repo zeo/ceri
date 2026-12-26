@@ -913,6 +913,28 @@ impl ScriptRuntime {
         let Some(ongoing) = self.navigation.ongoing.take() else {
             return Ok(());
         };
+        // no longer held as the one under way, and the listeners called below may collect
+        let roots = self.temp_roots.len();
+        self.temp_roots.push(reason.clone());
+        self.temp_roots.push(Value::Event(ongoing.event.clone()));
+        self.temp_roots
+            .push(Value::AbortSignal(ongoing.signal.clone()));
+        if let Some(tracker) = &ongoing.tracker {
+            for promise in [&tracker.committed, &tracker.finished] {
+                self.temp_roots.push(Value::Promise(promise.clone()));
+            }
+        }
+        let outcome = self.report_failed_navigation(ongoing, reason, refused);
+        self.temp_roots.truncate(roots);
+        outcome
+    }
+
+    fn report_failed_navigation(
+        &mut self,
+        ongoing: Ongoing,
+        reason: Value,
+        refused: bool,
+    ) -> Result<(), ScriptError> {
         if !refused {
             self.abort_signal(ongoing.signal.clone(), reason.clone())?;
         }

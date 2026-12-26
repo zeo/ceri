@@ -336,6 +336,20 @@ pub(super) enum Native {
 }
 
 impl Native {
+    // the object a scheduled event is still to reach, which nothing else may hold by then
+    pub(super) fn awaited_target(&self) -> Option<u32> {
+        match self {
+            Native::AudioEvent(id, _) => Some(*id),
+            #[cfg(feature = "media")]
+            Native::MediaSource(member) => match **member {
+                super::media::mse::Member::Event(id, _)
+                | super::media::mse::Member::Process(id, _) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(super) fn is_constructor(&self) -> bool {
         #[cfg(feature = "media")]
         if let Native::MediaSource(member) = self {

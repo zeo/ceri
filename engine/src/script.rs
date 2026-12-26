@@ -19545,6 +19545,7 @@ impl ScriptRuntime {
         for (_, value) in self.attribute_handlers.values() {
             tracer.trace_value(value);
         }
+        self.trace_media_queries(tracer);
         tracer.mark_object(self.selection.object.clone());
         if let Some(range) = self.selection.range() {
             tracer.mark_object(range.object.clone());
@@ -19591,6 +19592,12 @@ impl ScriptRuntime {
             tracer.trace_value(&task.callback);
             for arg in &task.arguments {
                 tracer.trace_value(arg);
+            }
+            if let Value::Builtin(callback) = &task.callback
+                && let Builtin::Native(native) = &**callback
+                && let Some(target) = native.awaited_target().and_then(|id| self.live_target(id))
+            {
+                tracer.mark_object(target);
             }
         }
         for task in &self.microtasks {

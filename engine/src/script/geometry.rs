@@ -4411,6 +4411,20 @@ impl ScriptRuntime {
 
     // re-evaluates live media query lists after the viewport or preferences change, firing
     // change at each whose answer flipped
+    // a query something listens to answers even when script holds nothing else of it
+    pub(super) fn trace_media_queries(&self, tracer: &mut super::heap::Tracer) {
+        for object in (self.media_queries.iter()).filter_map(|record| record.object.upgrade()) {
+            let heard = super::events::object_target(&object).is_some_and(|id| {
+                let target = ListenerTarget::Object(id);
+                self.event_listeners.contains_key(&target)
+                    || (self.event_handlers).contains_key(&(target, "change".to_string()))
+            });
+            if heard {
+                tracer.mark_object(object);
+            }
+        }
+    }
+
     pub(crate) fn evaluate_media_queries(&mut self) -> Result<(), ScriptError> {
         let frames = &self.frame_windows;
         self.media_queries.retain(|record| {
