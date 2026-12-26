@@ -4552,8 +4552,15 @@ impl WindowD3d11Presenter {
         base_revision: Option<u64>,
         dirty: Option<&[[u32; 4]]>,
     ) -> Result<(), String> {
-        self.0
-            .present_with_damage(rgba, canvas, surface, revision_id, base_revision, dirty, &[])
+        self.0.present_with_damage(
+            rgba,
+            canvas,
+            surface,
+            revision_id,
+            base_revision,
+            dirty,
+            &[],
+        )
     }
 }
 

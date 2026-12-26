@@ -3403,10 +3403,7 @@ fn share_borrowed_cascade(
     alike.retain(|kept| kept.strong_count() > 0);
     let mut owned: Cascade = HashMap::with_capacity_and_hasher(cascade.len(), Default::default());
     for (property, (rank, order, value)) in cascade {
-        owned.insert(
-            property.into_owned(),
-            (rank, order, value.into_owned()),
-        );
+        owned.insert(property.into_owned(), (rank, order, value.into_owned()));
     }
     let cascade = Rc::new(owned);
     alike.push(Rc::downgrade(&cascade));
@@ -17203,7 +17200,8 @@ impl Stylesheet {
             .then(|| element.attr("style"))
             .flatten();
         let has_hints = pseudo.is_none()
-            && ((element.namespace == Namespace::Svg && presentation_hints(element).next().is_some())
+            && ((element.namespace == Namespace::Svg
+                && presentation_hints(element).next().is_some())
                 || (element.namespace == Namespace::Html
                     && !html_hints(document, node, element).is_empty()));
         if !is_shadow_participant(document, node) && !has_hints {
@@ -17245,15 +17243,22 @@ impl Stylesheet {
                         found
                     }
                     None => {
-                        let mut values: BorrowedCascade<'_> =
-                            HashMap::with_capacity_and_hasher(matched.len() * 4, Default::default());
+                        let mut values: BorrowedCascade<'_> = HashMap::with_capacity_and_hasher(
+                            matched.len() * 4,
+                            Default::default(),
+                        );
                         for key in &matched {
                             let rule = if key.author {
                                 &self.rules[key.rule as usize]
                             } else {
                                 &ua.rules[key.rule as usize]
                             };
-                            push_rule_declarations(rule, key.specificity, key.proximity, &mut values);
+                            push_rule_declarations(
+                                rule,
+                                key.specificity,
+                                key.proximity,
+                                &mut values,
+                            );
                         }
                         let mut cascades = self.cascades.borrow_mut();
                         let cascade = share_borrowed_cascade(&mut cascades.shared, values);
@@ -34744,13 +34749,12 @@ fn registered_custom_map(
         });
         let value = match checked {
             _ if cyclic(prop, raw) => fallback_for(prop),
-            Some(reg) => resolve_custom_value(
-                raw,
-                staged.as_ref().or(own.as_ref()).unwrap_or(inherited),
-            )
-                .as_deref()
-                .and_then(|sub| validate_registered_value(&reg.syntax, sub, false, font_size))
-                .or_else(|| fallback_for(prop)),
+            Some(reg) => {
+                resolve_custom_value(raw, staged.as_ref().or(own.as_ref()).unwrap_or(inherited))
+                    .as_deref()
+                    .and_then(|sub| validate_registered_value(&reg.syntax, sub, false, font_size))
+                    .or_else(|| fallback_for(prop))
+            }
             None => declared_value(prop, raw),
         };
         // most elements declare what they already inherit, and a map with thousands of
