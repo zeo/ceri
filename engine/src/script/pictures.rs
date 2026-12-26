@@ -218,7 +218,7 @@ impl ScriptRuntime {
             }
             decoded.image
         });
-        super::images::cache_image(&self.images, url.to_string(), image.clone());
+        self.cache_image(url.to_string(), image.clone());
         image
     }
 

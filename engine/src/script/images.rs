@@ -20,53 +20,6 @@ fn cached_image_bytes(entry: &Option<Arc<Image>>) -> usize {
     })
 }
 
-pub(crate) fn cache_image(cache: &ImageCache, key: String, image: Option<Arc<Image>>) {
-    let has_image = image.is_some();
-    let mut map = cache.borrow_mut();
-    let keep = key.clone();
-    map.insert(key, image);
-    if !has_image {
-        return;
-    }
-    let mut total: usize = map.values().map(cached_image_bytes).sum();
-    if total <= MAX_IMAGE_CACHE_BYTES {
-        return;
-    }
-    let unused: Vec<String> = map
-        .iter()
-        .filter(|(k, v)| {
-            k.as_str() != keep.as_str() && v.as_ref().is_some_and(|img| Arc::strong_count(img) == 1)
-        })
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in unused {
-        if total <= MAX_IMAGE_CACHE_BYTES {
-            break;
-        }
-        if let Some(removed) = map.remove(&k) {
-            total = total.saturating_sub(cached_image_bytes(&removed));
-        }
-    }
-    if total > MAX_IMAGE_CACHE_BYTES {
-        let rest: Vec<String> = map
-            .iter()
-            .filter(|(k, v)| k.as_str() != keep.as_str() && v.is_some())
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in rest {
-            if total <= MAX_IMAGE_CACHE_BYTES {
-                break;
-            }
-            if let Some(removed) = map.remove(&k) {
-                total = total.saturating_sub(cached_image_bytes(&removed));
-            }
-        }
-    }
-    if map.capacity() > map.len().saturating_mul(4).max(64) {
-        map.shrink_to_fit();
-    }
-}
-
 #[derive(Default)]
 pub(super) struct ImageLoad {
     generation: u64,
@@ -126,19 +79,44 @@ impl ScriptRuntime {
         &self.images
     }
 
+    // keeps a decoded picture, dropping others nothing uses once they take too much memory
+    pub(crate) fn cache_image(&self, key: String, image: Option<Arc<Image>>) {
+        let mut cache = self.images.borrow_mut();
+        cache.insert(key, image);
+        let total = cache.values().map(cached_image_bytes).sum::<usize>();
+        let over = total.saturating_sub(MAX_IMAGE_CACHE_BYTES);
+        if over > 0 {
+            self.drop_unused_images(&mut cache, over);
+        }
+    }
+
     pub(super) fn trim_images(&mut self) {
+        self.drop_unused_images(&mut self.images.borrow_mut(), usize::MAX);
+    }
+
+    // frees at least this many bytes if there are as many that no element or layout holds; one in
+    // use would only be decoded again for the next frame
+    fn drop_unused_images(
+        &self,
+        cache: &mut HashMap<String, Option<Arc<Image>>>,
+        mut wanted: usize,
+    ) {
         let live: crate::hashing::HashSet<&str> = self
             .image_loads
             .values()
             .filter_map(|load| load.url.as_deref())
             .collect();
-        let mut cache = self.images.borrow_mut();
         let before = cache.len();
         cache.retain(|url, entry| {
-            live.contains(url.as_str())
+            let used = live.contains(url.as_str())
                 || entry
                     .as_ref()
-                    .is_some_and(|image| Arc::strong_count(image) > 1)
+                    .is_none_or(|image| Arc::strong_count(image) > 1);
+            if used || wanted == 0 {
+                return true;
+            }
+            wanted = wanted.saturating_sub(cached_image_bytes(entry));
+            false
         });
         if cache.len() < before {
             cache.shrink_to_fit();
@@ -974,4 +952,38 @@ fn is_html(document: &Document, node: NodeId, name: &str) -> bool {
 
 fn is_image(document: &Document, node: NodeId) -> bool {
     is_html(document, node, "img") || is_drawn_image(document, node)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_picture_cache_drops_only_what_nothing_uses() {
+        let document = Document::parse_markup("<p>x</p>").expect("document should parse");
+        let runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        let side = 4096;
+        let picture = || {
+            Arc::new(Image {
+                width: side,
+                height: side,
+                pixels: vec![crate::css::Color::BLACK; (side * side) as usize],
+                levels: Default::default(),
+                vector: None,
+            })
+        };
+        let shown = [picture(), picture(), picture()];
+        runtime.cache_image("broken".to_string(), None);
+        runtime.cache_image("unused".to_string(), Some(picture()));
+        for (at, image) in shown.iter().enumerate() {
+            runtime.cache_image(at.to_string(), Some(image.clone()));
+        }
+        let cache = runtime.image_cache().borrow();
+        assert!(!cache.contains_key("unused"));
+        assert!(
+            ["0", "1", "2", "broken"]
+                .iter()
+                .all(|key| cache.contains_key(*key))
+        );
+    }
 }
