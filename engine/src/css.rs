@@ -16821,7 +16821,7 @@ impl Stylesheet {
         .copied()
         .collect();
         // for localized writes walk only the dirty subtrees instead of scanning every kept entry
-        if (written.nodes.len() + extra_roots.len() + paint_only_set.len()).saturating_mul(16)
+        if (written.nodes.len() + extra_roots.len() + paint_only_set.len()).saturating_mul(2)
             < entries.len()
         {
             let mut visited = crate::hashing::HashSet::default();
@@ -17589,9 +17589,12 @@ impl Stylesheet {
             // gathered per parent so bulk child writes stay linear
             // with the one child asked for, which is no sibling of itself, or none for several
             let mut parents: HashMap<NodeId, HashMap<usize, Option<NodeId>>> = HashMap::default();
-            let mut ask = |parent, child: Option<NodeId>, asks: &dyn Fn(usize) -> bool| {
+            let mut ask = |parent, child: Option<NodeId>, asking: &[usize]| {
+                if asking.is_empty() {
+                    return;
+                }
                 let asked = parents.entry(parent).or_default();
-                for index in (0..uses.len()).filter(|&index| asks(index)) {
+                for &index in asking {
                     let only = asked.entry(index).or_insert(child);
                     if *only != child {
                         *only = None;
@@ -17599,29 +17602,36 @@ impl Stylesheet {
                 }
             };
             let asked_all: crate::hashing::HashSet<NodeId> = relisted.iter().copied().collect();
+            let every: Vec<usize> = (0..uses.len()).collect();
             for &parent in &asked_all {
-                ask(parent, None, &|_| true);
+                ask(parent, None, &every);
             }
             let parent_to_ask = |node| {
                 (document.parent(node))
                     .filter(|&parent| document.children(parent).len() > 1)
                     .filter(|parent| !asked_all.contains(parent))
             };
-            // elements made alike change alike, so what the last one asked answers most
-            let mut last: Option<(&[String], Vec<bool>)> = None;
+            let asking = |asks: &dyn Fn(&SiblingUse) -> bool| -> Vec<usize> {
+                (every.iter().copied())
+                    .filter(|&index| asks(uses[index]))
+                    .collect()
+            };
+            // elements made alike change alike
+            let mut reading: HashMap<&[String], Vec<usize>> = HashMap::default();
             for (node, changed) in changes {
                 if let Some(parent) = parent_to_ask(node) {
-                    if last.as_ref().is_none_or(|(names, _)| *names != changed) {
-                        let reads = uses.iter().map(|used| used.reads(changed)).collect();
-                        last = Some((changed, reads));
-                    }
-                    let (_, reads) = last.as_ref().expect("set above");
-                    ask(parent, Some(node), &|index| reads[index]);
+                    let reading = reading
+                        .entry(changed)
+                        .or_insert_with(|| asking(&|used| used.reads(changed)));
+                    ask(parent, Some(node), reading);
                 }
             }
-            for &node in subjects {
-                if let Some(parent) = parent_to_ask(node) {
-                    ask(parent, Some(node), &|index| uses[index].unversioned);
+            if !subjects.is_empty() {
+                let unversioned = asking(&|used| used.unversioned);
+                for &node in subjects {
+                    if let Some(parent) = parent_to_ask(node) {
+                        ask(parent, Some(node), &unversioned);
+                    }
                 }
             }
             let mut found = Vec::new();
