@@ -575,6 +575,9 @@ pub struct NodeData {
     hosts: bool,
     // for a host, when a child outside its shadow tree or anything beneath one last was
     slotted: u64,
+    // one past the change stamp at which nothing in the subtree was found to order text
+    // from right to left
+    plain: std::cell::Cell<u64>,
 }
 
 #[derive(Default)]
@@ -1293,6 +1296,7 @@ impl Document {
             attributed: 0,
             hosts: false,
             slotted: 0,
+            plain: std::cell::Cell::default(),
         };
         self.version += 1;
         let id = if let Some(index) = self.free.pop() {
@@ -1486,6 +1490,19 @@ impl Document {
     pub(crate) fn change_stamp(&self) -> u64 {
         self.stamp_read.set(true);
         self.stamp
+    }
+
+    // whether nothing in the subtree was written since it was found to be plain
+    pub(crate) fn is_plain(&self, id: NodeId) -> bool {
+        self.data(id)
+            .is_some_and(|data| data.plain.get() > data.written_within)
+    }
+
+    pub(crate) fn note_plain(&self, id: NodeId) {
+        let stamp = self.change_stamp();
+        if let Some(data) = self.data(id) {
+            data.plain.set(stamp + 1);
+        }
     }
 
     // Reading the current write epoch must close it, so a later write to this same

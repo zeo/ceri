@@ -8958,6 +8958,17 @@ fn hold_pinned(layout: &mut LayoutBox, dx: f32, dy: f32) {
     }
 }
 
+// whether a box inside may keep its place, so that no other is copied to look for one
+fn holds_pinned(layout: &LayoutBox, absolute: bool) -> bool {
+    layout.has_stacking_descendant
+        && layout.children.iter().any(|child| {
+            let held = child.position == Position::Fixed
+                || (absolute && child.position == Position::Absolute);
+            held && child.anchoring.pinned_axes() != [false; 2]
+                || holds_pinned(child, absolute && !child.anchoring.contains_absolute())
+        })
+}
+
 fn hold_pinned_children(layout: &mut LayoutBox, (dx, dy): (f32, f32), absolute: bool) {
     for child in &mut layout.children {
         let held = match child.position {
@@ -8972,11 +8983,11 @@ fn hold_pinned_children(layout: &mut LayoutBox, (dx, dy): (f32, f32), absolute: 
         };
         let undo = (if x { -dx } else { 0.0 }, if y { -dy } else { 0.0 });
         let carried = (dx + undo.0, dy + undo.1);
-        let descend = child.has_stacking_descendant && carried != (0.0, 0.0);
+        let deeper = absolute && !child.anchoring.contains_absolute();
+        let descend = carried != (0.0, 0.0) && holds_pinned(child, deeper);
         if undo == (0.0, 0.0) && !descend {
             continue;
         }
-        let deeper = absolute && !child.anchoring.contains_absolute();
         let child = Rc::make_mut(child);
         translate_layout_box(child, undo.0, undo.1);
         if descend {
@@ -10865,7 +10876,7 @@ impl BoxInputs {
             && (self.numbers[2] == ANY_DIM
                 || self.numbers[2] == query.numbers[2] && self.percent_width == query.percent_width)
             && self.numbers[3..7] == query.numbers[3..7]
-            && self.numbers[9..] == query.numbers[9..]
+            && (self.numbers[9] == ANY_DIM || self.numbers[9..] == query.numbers[9..])
             && self.list_ordinal == query.list_ordinal
             && self.color == query.color
             && self.weight == query.weight
@@ -12126,6 +12137,12 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             .is_some_and(|layout| layout.has_auto_visibility)
     {
         return layout;
+    }
+    // the size of the block around matters only to a box that is placed in it
+    if inputs.mode == LayoutMode::Flow
+        && (layout.as_ref()).is_some_and(|layout| !holds_escaping_box(layout, true))
+    {
+        inputs.numbers[9..].fill(ANY_DIM);
     }
     let origin = layout.clone().map(|layout| Origin {
         layout,
@@ -32546,6 +32563,9 @@ fn dom_subtree_may_need_bidi(subject: Subject<'_>, depth: usize) -> bool {
                 | PseudoElement::AnonymousCell(_)
         ) || text_may_need_bidi(content);
     }
+    if subject.document.is_plain(subject.node) {
+        return false;
+    }
     if let Some(element) = subject.element() {
         if matches!(element.name.as_str(), "bdo" | "bdi") || element.attr("dir").is_some() {
             return true;
@@ -32568,6 +32588,7 @@ fn dom_subtree_may_need_bidi(subject: Subject<'_>, depth: usize) -> bool {
             _ => {}
         }
     }
+    subject.document.note_plain(subject.node);
     false
 }
 
@@ -39879,6 +39900,32 @@ mod tests {
             let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
             assert!(kept.root == fresh.root, "{markup}");
         }
+    }
+
+    #[test]
+    fn text_written_from_right_to_left_is_ordered_in_a_block_that_had_none() {
+        let page = |words: &str| {
+            Document::parse_markup(&format!(
+                "<p>one <b><i id=\"words\">{words}</i></b> two</p>"
+            ))
+            .expect("document should parse")
+        };
+        let stylesheet = Stylesheet::parse("").expect("css should parse");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let lay_out = |document: &Document| {
+            layout_with_state(document, &stylesheet, viewport, &StyleState::default())
+        };
+        let mut document = page("a b");
+        lay_out(&document);
+        let words = document.find_element_by_id("words").expect("words");
+        let hebrew = "\u{5d0}\u{5d1} \u{5d2}\u{5d3}";
+        document.set_character_data(document.children(words)[0], hebrew.to_string());
+        let written = lay_out(&document);
+        let fresh = page(hebrew);
+        assert!(written.root == lay_out(&fresh).root);
     }
 
     // a page makes several layouts between two changes, as a script measures and a frame
