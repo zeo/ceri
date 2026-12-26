@@ -13568,6 +13568,50 @@ r.join('|')"#
     }
 
     #[test]
+    fn an_intersection_is_what_the_boxes_around_an_element_leave_of_it() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } p { margin: 0; height: 20px; width: 20px } .shut { height: 0; overflow: hidden } .half { height: 10px; overflow: hidden }</style>
+            <div style="display: none"><p id="unshown"></p></div><p id="contents" style="display: contents"></p><span id="empty"></span>
+            <div class="shut"><p id="shut" style="margin-top: 5px"></p><p id="fixed" style="position: fixed; top: 0"></p><p id="absolute" style="position: absolute; top: 0"></p></div>
+            <div class="half"><p id="half"></p></div><div class="half" id="scroller"><p></p><p id="below"></p></div><p id="plain"></p>
+            <p id="status">idle</p><script>
+                globalThis.log = [];
+                const note = (entries) => entries.forEach((entry) => log.push(entry.target.id + ":" + entry.isIntersecting + ":" + entry.intersectionRatio));
+                const seen = new IntersectionObserver(note);
+                for (const id of ["unshown", "contents", "empty", "shut", "fixed", "absolute", "half", "below", "plain"]) seen.observe(document.getElementById(id));
+                const inside = new IntersectionObserver(note, { root: document.getElementById("scroller"), rootMargin: "15px" });
+                inside.observe(document.getElementById("below"));
+                inside.observe(document.getElementById("plain"));
+                globalThis.report = () => document.getElementById("status").textContent = log.join(",");
+            </script>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("observer page should load");
+        browser.advance_time(16).expect("rendering step");
+        let page = browser.page.as_mut().expect("page should be loaded");
+        page.runtime
+            .execute("report();")
+            .expect("report should run");
+        let document = browser.document().expect("document should exist");
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").expect("status");
+        assert_eq!(
+            document.element_text_content(status).as_deref(),
+            Some(
+                "unshown:false:0,contents:false:0,empty:true:1,shut:false:0,fixed:true:1,absolute:true:1,half:true:0.5,below:false:0,plain:true:1,below:true:0.25,plain:false:0"
+            )
+        );
+    }
+
+    #[test]
     fn intersection_observers_all_read_one_layout_before_their_callbacks() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } div { height: 10px }</style><div id="one"></div><div id="two"></div><div id="three"></div><p id="status">idle</p><script>

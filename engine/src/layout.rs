@@ -7269,11 +7269,19 @@ pub(crate) struct BoxGeometry {
     pub(crate) moved: (f32, f32),
     // whether absolute boxes inside are placed against it
     pub(crate) contains_absolute: bool,
+    // whether what overflows it sideways, and up or down, is cut off
+    pub(crate) clips: [bool; 2],
     // the width its percentage margins and paddings were taken of, when it has any
     pub(crate) edge_base: Option<f32>,
     // part of a line, which has no client or scroll size
     pub(crate) inline: bool,
     pub(crate) zoom: f32,
+}
+
+fn cut_axes(layout: &LayoutBox) -> [bool; 2] {
+    layout
+        .overflow_axes
+        .map(|axis| layout.overflow.clips() || axis.clips())
 }
 
 impl BoxGeometry {
@@ -7295,6 +7303,7 @@ impl BoxGeometry {
             inset: ResolvedEdges::default(),
             moved: place.moved,
             contains_absolute: false,
+            clips: [false; 2],
             edge_base: None,
             inline: true,
             zoom,
@@ -9143,6 +9152,7 @@ fn walk_boxes(
                 inset: used_inset(layout, place.blocks),
                 moved: place.moved,
                 contains_absolute,
+                clips: cut_axes(layout),
                 edge_base: layout.edge_base(),
                 inline: layout.inline,
                 zoom: layout.zoom,
@@ -9252,6 +9262,7 @@ fn find_pseudo_box(
             inset: ResolvedEdges::default(),
             moved: (0.0, 0.0),
             contains_absolute: layout.position != Position::Static,
+            clips: cut_axes(layout),
             edge_base: layout.edge_base(),
             inline: layout.inline,
             zoom: layout.zoom,

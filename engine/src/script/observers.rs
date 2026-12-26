@@ -871,14 +871,15 @@ impl ScriptRuntime {
             .collect::<Vec<_>>();
         let mut entries = Vec::new();
         for (index, node) in nodes.into_iter().enumerate() {
-            let connected = self.document.borrow().is_connected(node);
-            let target = self
+            // one that is not shown has no box, and is seen nowhere
+            let shown = self
                 .bounding_box(node)
-                .filter(|_| connected)
-                .unwrap_or_default();
+                .or_else(|| self.empty_inline_place(node));
+            let target = shown.unwrap_or_default();
             let overlap = root
-                .filter(|_| connected)
-                .and_then(|root| intersect(target, root));
+                .zip(shown)
+                .and_then(|(root, target)| intersect(target, root))
+                .and_then(|part| self.left_by_clips(node, config.root, part));
             let intersecting = overlap.is_some();
             let area = target.width * target.height;
             let ratio = match overlap {

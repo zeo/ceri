@@ -2307,6 +2307,7 @@ impl ScriptRuntime {
                         inset: Default::default(),
                         moved: part.moved,
                         contains_absolute: false,
+                        clips: [false; 2],
                         edge_base: None,
                         inline: true,
                         zoom: part.zoom,
@@ -2741,6 +2742,97 @@ impl ScriptRuntime {
         rects.into_iter().map(|(_, rect)| rect).collect()
     }
 
+    // where an inline element with nothing in it stands, which has no box here: after what comes
+    // before it, or else at the start of what it is in
+    pub(super) fn empty_inline_place(&mut self, node: NodeId) -> Option<Rect> {
+        let (before, parent) = {
+            let document = self.document.borrow();
+            let parent = document.event_parent(node)?;
+            let siblings = document.children(parent);
+            let own = siblings.iter().position(|&child| child == node);
+            let before: Vec<NodeId> = siblings[..own.unwrap_or(0)].to_vec();
+            (before, parent)
+        };
+        let around = self.node_boxes(parent).first()?.client;
+        if self.computed_single_property(node, "display").as_deref() != Some("inline") {
+            return None;
+        }
+        let place = |x, y| Rect {
+            x,
+            y,
+            width: 0.0,
+            height: 0.0,
+        };
+        let last = before
+            .iter()
+            .rev()
+            .find_map(|&sibling| self.node_boxes(sibling).last().copied());
+        Some(match last {
+            Some(BoxGeometry { client, inline, .. }) if inline => {
+                place(client.x + client.width, client.y)
+            }
+            Some(BoxGeometry { client, .. }) => place(around.x, client.y + client.height),
+            None => place(around.x, around.y),
+        })
+    }
+
+    // the part of an area that the boxes around a node leave to be seen of what it holds, up to
+    // the element the area is seen in or else the viewport
+    pub(super) fn left_by_clips(
+        &self,
+        node: NodeId,
+        within: Option<NodeId>,
+        area: Rect,
+    ) -> Option<Rect> {
+        let mut position = self
+            .first_box(node)
+            .map_or(Position::Static, |own| own.position);
+        let around: Vec<NodeId> = {
+            let document = self.document.borrow();
+            let mut around: Vec<NodeId> = document.event_ancestors(node).collect();
+            if let Some(within) = within {
+                let end = around.iter().position(|&above| above == within)?;
+                around.truncate(end);
+            }
+            // what overflows the page's own two is cut off by the viewport
+            around.retain(|&above| {
+                document
+                    .element(above)
+                    .is_some_and(|element| !matches!(element.name.as_str(), "html" | "body"))
+            });
+            around
+        };
+        let mut left = area;
+        for node in around {
+            // a fixed box is held by no other here, and an absolute one by those it is placed in
+            if position == Position::Fixed {
+                break;
+            }
+            let Some(holder) = self.node_boxes(node).first().copied() else {
+                continue;
+            };
+            if position == Position::Absolute && !holder.contains_absolute {
+                continue;
+            }
+            position = holder.position;
+            let BoxGeometry { client, border, .. } = holder;
+            if holder.clips[0] {
+                let edge = (left.x + left.width).min(client.x + client.width - border.right);
+                left.x = left.x.max(client.x + border.left);
+                left.width = edge - left.x;
+            }
+            if holder.clips[1] {
+                let edge = (left.y + left.height).min(client.y + client.height - border.bottom);
+                left.y = left.y.max(client.y + border.top);
+                left.height = edge - left.y;
+            }
+            if left.width < 0.0 || left.height < 0.0 {
+                return None;
+            }
+        }
+        Some(left)
+    }
+
     pub(super) fn bounding_box(&self, node: NodeId) -> Option<Rect> {
         self.box_union(node, |geometry| geometry.client)
     }
@@ -2818,6 +2910,7 @@ impl ScriptRuntime {
             let part = document.descendants(node).find_map(first)?;
             Some(BoxGeometry {
                 contains_absolute: false,
+                clips: [false; 2],
                 ..part
             })
         })
