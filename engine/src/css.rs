@@ -8493,7 +8493,9 @@ pub struct Stylesheet {
     // document's selector version moving
     reads_unversioned: bool,
     // whether one reads them of an element beside or above the one it styles
-    unversioned_reach: UnversionedReach,
+    // whether what a selector reads of text nodes or the style attribute reaches below the
+    // element written, or the parent of the text
+    unversioned_descendants: bool,
     // whether a selector reads :defined, which a custom element's upgrade changes
     reads_defined: bool,
     // whether any rule declaring a custom property reads text nodes or the style attribute
@@ -8503,7 +8505,7 @@ pub struct Stylesheet {
     reach: SelectorReach,
     // what an attribute change must touch for a sibling selector to see it, as the document
     // names its changes
-    sibling_keys: std::collections::BTreeSet<String>,
+    sibling_uses: Vec<SiblingUse>,
     cascades: RefCell<Cascades>,
     // the pseudo-elements some rule styles, so the rest are not cascaded for nothing
     styled_pseudo_elements: Vec<PseudoElement>,
@@ -8871,28 +8873,12 @@ fn next_identity() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-// how what a selector reads of text nodes or the style attribute reaches past the element
-// written, or the parent of the text
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct UnversionedReach {
-    siblings: bool,
-    descendants: bool,
-}
-
-fn unversioned_reach(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> UnversionedReach {
+fn unversioned_descendants(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> bool {
     let scoped = scope_chains.iter().any(|chain| !chain.is_empty());
-    let mut reach = UnversionedReach::default();
-    for selector in all_rule_selectors(rules, scope_chains) {
-        // a scope's own selectors decide for everything inside it
-        if scoped && selector.reads_unversioned() {
-            return UnversionedReach {
-                siblings: true,
-                descendants: true,
-            };
-        }
-        selector.add_unversioned_reach(&mut reach);
-    }
-    reach
+    // a scope's own selectors decide for everything inside it
+    all_rule_selectors(rules, scope_chains).any(|selector| {
+        scoped && selector.reads_unversioned() || selector.reads_unversioned_above()
+    })
 }
 
 fn reads_unversioned(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> bool {
@@ -8923,15 +8909,46 @@ fn selector_reach(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Sel
         .unwrap_or_default()
 }
 
-fn sibling_keys(
-    rules: &[Rule],
-    scope_chains: &[Box<[Rc<ScopeBlock>]>],
-) -> std::collections::BTreeSet<String> {
-    let mut keys = std::collections::BTreeSet::new();
-    for selector in all_rule_selectors(rules, scope_chains) {
-        selector.sibling_keys(&mut keys);
+// a compound whose match hangs on the siblings of the element: one after a + or ~, or one that
+// counts them
+#[derive(Clone, Debug, Default)]
+struct SiblingUse {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+    // the change keys of what it asks of the siblings
+    keys: std::collections::BTreeSet<String>,
+    // whether it reads their text or style attribute, whose writes note no change
+    unversioned: bool,
+}
+
+impl SiblingUse {
+    fn fits(&self, element: &Element) -> bool {
+        self.tag.as_deref().is_none_or(|tag| tag == element.name)
+            && self
+                .id
+                .as_deref()
+                .is_none_or(|id| element.id_attr() == Some(id))
+            && self
+                .classes
+                .iter()
+                .all(|class| element.has_class_token_plain(class))
     }
-    keys
+
+    fn reads(&self, changed: &[String]) -> bool {
+        self.keys.contains("*")
+            || changed
+                .iter()
+                .any(|change| change == "*" && !self.keys.is_empty() || self.keys.contains(change))
+    }
+}
+
+fn sibling_uses(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Vec<SiblingUse> {
+    let mut uses = Vec::new();
+    for selector in all_rule_selectors(rules, scope_chains) {
+        selector.sibling_uses(&mut uses);
+    }
+    uses
 }
 
 fn styled_pseudo_elements(rules: &[Rule]) -> Vec<PseudoElement> {
@@ -11123,12 +11140,12 @@ impl Stylesheet {
             has_anchors: has_anchors(&rules, &scope_chains),
             media: media_lists(&rules),
             reads_unversioned: reads_unversioned(&rules, &scope_chains),
-            unversioned_reach: unversioned_reach(&rules, &scope_chains),
+            unversioned_descendants: unversioned_descendants(&rules, &scope_chains),
             reads_defined: reads_defined(&rules, &scope_chains),
             custom_props_read_unversioned,
             custom_props_reach,
             reach: selector_reach(&rules, &scope_chains),
-            sibling_keys: sibling_keys(&rules, &scope_chains),
+            sibling_uses: sibling_uses(&rules, &scope_chains),
             cascades: RefCell::default(),
             rules,
             keyframes,
@@ -12117,39 +12134,31 @@ impl Stylesheet {
                 false => ReachedCustomProperties::Everything,
             };
         }
-        let mut roots = Vec::with_capacity(written.len());
+        let mut roots = Vec::with_capacity(written.nodes.len());
         // only the rules that declare a custom property decide where one is declared
-        let mut reach = self
+        let reach = self
             .custom_props_reach
             .max(with_user_agent_sheet(|ua| ua.custom_props_reach));
         // text and the style attribute are written with no selector version moving, so where
-        // such a rule reads them a written text node stands for its parent, and a written
-        // element for its siblings wherever a rule looks sideways
+        // such a rule reads them a written text node stands for its parent
         if !self.custom_props_follow_versions() {
-            for &node in &written {
-                let subject = match document.element(node) {
-                    Some(_) => node,
-                    None => match document.parent(node) {
-                        Some(parent) => parent,
-                        None => continue,
-                    },
-                };
-                roots.push(subject);
-                if reach != SelectorReach::Subtree
-                    && let Some(parent) = document.parent(subject)
-                {
-                    roots.extend(document.children(parent).iter().copied());
-                }
-            }
+            roots.extend(self.unversioned_subjects(document, &written.nodes, since));
         }
-        let has_written_element = written.iter().any(|&node| document.element(node).is_some());
-        if reach == SelectorReach::Anywhere && has_written_element {
+        let Some(siblings) = self.restyled_siblings(document, &roots, &written.relisted, since)
+        else {
+            return ReachedCustomProperties::Everything;
+        };
+        roots.extend(siblings);
+        let mut elements = written
+            .nodes
+            .iter()
+            .filter(|&&node| document.is_element(node))
+            .chain(&written.relisted)
+            .copied()
+            .peekable();
+        if reach == SelectorReach::Anywhere && elements.peek().is_some() {
             answers.retain(|(node, _), _| document.contains(*node));
-            let elements = written
-                .iter()
-                .copied()
-                .filter(|&node| document.element(node).is_some())
-                .collect::<Vec<_>>();
+            let elements = elements.collect::<Vec<_>>();
             let saved_root = state.root;
             state.root = cached_root;
             let has_roots = self.has_reach_internal(
@@ -12163,27 +12172,8 @@ impl Stylesheet {
                 return ReachedCustomProperties::Everything;
             };
             roots.extend(has_roots);
-            reach = SelectorReach::Siblings;
         }
-        if reach == SelectorReach::Siblings {
-            let Some(changes) = document.selector_changes_since(since) else {
-                return ReachedCustomProperties::Everything;
-            };
-            for (node, _) in changes.filter(|(_, changed)| self.reaches_siblings(changed)) {
-                let Some(parent) = document.parent(node) else {
-                    continue;
-                };
-                if !document.is_connected(parent) {
-                    continue;
-                }
-                for &sibling in document.children(parent) {
-                    if sibling != node {
-                        roots.push(sibling);
-                    }
-                }
-            }
-        }
-        roots.extend(written);
+        roots.extend(written.nodes);
         let shadows = document.has_shadow_roots();
         if shadows {
             // a shadow tree's sheets and slots are not in the document's index, and what they
@@ -15733,15 +15723,20 @@ impl Stylesheet {
         }
         answers.retain(|(node, _), _| document.contains(*node));
         let mut extra_roots = crate::hashing::HashSet::default();
-        let mut reach = self.selector_reach();
         // text and the style attribute are written with no selector version moving and no change
         // noted, so where a selector reads them a written text node stands for its parent, and
         // a written element for its siblings where a selector reads them sideways
-        let mut subjects = self.unversioned_subjects(document, &written);
+        let mut subjects = self.unversioned_subjects(document, &written.nodes, since);
         extra_roots.extend(&subjects);
-        extra_roots.extend(self.unversioned_roots(document, &subjects));
-        if reach == SelectorReach::Anywhere {
-            subjects.extend(&written);
+        let Some(siblings) = self.restyled_siblings(document, &subjects, &written.relisted, since)
+        else {
+            entries.clear();
+            answers.clear();
+            return;
+        };
+        extra_roots.extend(siblings);
+        if self.selector_reach() == SelectorReach::Anywhere {
+            subjects.extend(written.nodes.iter().chain(&written.relisted));
             let kept = Some((&mut *answers, state));
             let Some(roots) = self.has_reach_internal(document, &subjects, Some(since), kept)
             else {
@@ -15750,32 +15745,11 @@ impl Stylesheet {
                 return;
             };
             extra_roots.extend(roots);
-            reach = self.reach_besides_has();
-        }
-        match reach {
-            SelectorReach::Subtree => {}
-            SelectorReach::Anywhere => {
-                entries.clear();
-                answers.clear();
-                return;
-            }
-            SelectorReach::Siblings => {
-                let Some(changes) = document.selector_changes_since(since) else {
-                    entries.clear();
-                    answers.clear();
-                    return;
-                };
-                for (node, _) in changes.filter(|(_, changed)| self.reaches_siblings(changed)) {
-                    if let Some(parent) = document.parent(node) {
-                        extra_roots.extend(document.children(parent).iter().copied());
-                    }
-                }
-            }
         }
         // for localized writes walk only the dirty subtrees instead of scanning every kept entry
-        if (written.len() + extra_roots.len()).saturating_mul(16) < entries.len() {
+        if (written.nodes.len() + extra_roots.len()).saturating_mul(16) < entries.len() {
             let mut visited = crate::hashing::HashSet::default();
-            for root in written.into_iter().chain(extra_roots) {
+            for root in written.nodes.into_iter().chain(extra_roots) {
                 document.walk_subtree(root, |node| {
                     if !visited.insert(node) {
                         return false;
@@ -16022,14 +15996,6 @@ impl Stylesheet {
         })
     }
 
-    // what a write reaches besides through :has(), once has_reach has accounted for that
-    fn reach_besides_has(&self) -> SelectorReach {
-        match self.selector_reach() {
-            SelectorReach::Anywhere => SelectorReach::Siblings,
-            reach => reach,
-        }
-    }
-
     fn class_keys(&self) -> &ClassKeys {
         self.indexes.class_keys.get_or_init(|| {
             let mut keys = ClassKeys::default();
@@ -16095,16 +16061,53 @@ impl Stylesheet {
         })
     }
 
-    // whether an attribute change the document names so can restyle the element's siblings
-    pub(crate) fn reaches_siblings(&self, changed: &[String]) -> bool {
+    // the siblings that writes since the stamp restyle: those of an element with a noted change,
+    // those of the subjects, whose text or style attribute was written, and the children of the
+    // relisted; none where the changes are no longer known
+    pub(crate) fn restyled_siblings(
+        &self,
+        document: &Document,
+        subjects: &[NodeId],
+        relisted: &[NodeId],
+        since: u64,
+    ) -> Option<Vec<NodeId>> {
         with_user_agent_sheet(|ua| {
-            [self, ua].iter().any(|sheet| {
-                let keys = &sheet.sibling_keys;
-                keys.contains("*")
-                    || changed
-                        .iter()
-                        .any(|change| change == "*" && !keys.is_empty() || keys.contains(change))
-            })
+            let uses: Vec<&SiblingUse> = self.sibling_uses.iter().chain(&ua.sibling_uses).collect();
+            if uses.is_empty() {
+                return Some(Vec::new());
+            }
+            // gathered per parent so bulk child writes stay linear
+            let mut parents: HashMap<NodeId, crate::hashing::HashSet<usize>> = HashMap::default();
+            let mut ask = |parent: NodeId, asks: &dyn Fn(&SiblingUse) -> bool| {
+                let found = uses.iter().enumerate().filter(|(_, used)| asks(used));
+                parents
+                    .entry(parent)
+                    .or_default()
+                    .extend(found.map(|(index, _)| index));
+            };
+            for (node, changed) in document.selector_changes_since(since)? {
+                if let Some(parent) = document.parent(node) {
+                    ask(parent, &|used| used.reads(changed));
+                }
+            }
+            for parent in subjects.iter().filter_map(|&node| document.parent(node)) {
+                ask(parent, &|used| used.unversioned);
+            }
+            for &parent in relisted {
+                ask(parent, &|_| true);
+            }
+            let mut found = Vec::new();
+            for (parent, asked) in parents {
+                if asked.is_empty() || !document.is_connected(parent) {
+                    continue;
+                }
+                found.extend(document.element_children(parent).filter(|&child| {
+                    document
+                        .element(child)
+                        .is_some_and(|element| asked.iter().any(|&index| uses[index].fits(element)))
+                }));
+            }
+            Some(found)
         })
     }
 
@@ -16120,37 +16123,20 @@ impl Stylesheet {
         &self,
         document: &Document,
         written: &[NodeId],
+        since: u64,
     ) -> Vec<NodeId> {
         if self.follows_versions() {
             return Vec::new();
         }
         written
             .iter()
-            .filter_map(|&node| match document.element(node) {
-                Some(_) => Some(node),
-                None => document.parent(node),
-            })
+            .filter_map(|&node| document.unversioned_subject(node, since))
             .collect()
     }
 
-    // where a write to one of those restyles more than the element, the roots of what it does
-    pub(crate) fn unversioned_roots(
-        &self,
-        document: &Document,
-        subjects: &[NodeId],
-    ) -> Vec<NodeId> {
-        let ua = with_user_agent_sheet(|ua| ua.unversioned_reach);
-        let own = self.unversioned_reach;
-        let mut roots = Vec::new();
-        if own.descendants || ua.descendants {
-            roots.extend(subjects);
-        }
-        if own.siblings || ua.siblings {
-            let parents = subjects.iter().filter_map(|&node| document.parent(node));
-            let parents: crate::hashing::HashSet<NodeId> = parents.collect();
-            roots.extend(parents.iter().flat_map(|&parent| document.children(parent)));
-        }
-        roots
+    // whether a write to one of those restyles what lies below it
+    pub(crate) fn unversioned_descendants(&self) -> bool {
+        self.unversioned_descendants || with_user_agent_sheet(|ua| ua.unversioned_descendants)
     }
 
     fn custom_props_follow_versions(&self) -> bool {
@@ -19154,28 +19140,55 @@ impl Selector {
         }
     }
 
-    // the keys of the compounds a sibling's match hangs on: each one before a + or ~, and
-    // each one an :nth-child() of S counts
-    fn sibling_keys(&self, keys: &mut std::collections::BTreeSet<String>) {
+    fn sibling_uses(&self, uses: &mut Vec<SiblingUse>) {
         for (index, part) in self.parts.iter().enumerate() {
-            if index > 0
-                && matches!(
-                    part.combinator,
+            let compound = &part.compound;
+            let mut found = SiblingUse::default();
+            let mut sideways = false;
+            for at in (1..=index).rev().take_while(|&at| {
+                matches!(
+                    self.parts[at].combinator,
                     Some(Combinator::NextSibling | Combinator::SubsequentSibling)
                 )
-            {
-                compound_keys(&self.parts[index - 1].compound, keys);
+            }) {
+                let before = &self.parts[at - 1].compound;
+                compound_keys(before, &mut found.keys);
+                found.unversioned |= before.reads_unversioned();
+                sideways = true;
             }
-            for class in &part.compound.pseudo_classes {
-                if let PseudoClass::NthChild(_, of) | PseudoClass::NthLastChild(_, of) = class {
-                    for part in of.iter().flat_map(|selector| &selector.parts) {
-                        compound_keys(&part.compound, keys);
+            for class in &compound.pseudo_classes {
+                match class {
+                    PseudoClass::NthChild(_, of) | PseudoClass::NthLastChild(_, of) => {
+                        for part in of.iter().flat_map(|selector| &selector.parts) {
+                            compound_keys(&part.compound, &mut found.keys);
+                        }
+                        found.unversioned |= of.iter().any(Selector::reads_unversioned);
+                        sideways = true;
                     }
+                    PseudoClass::FirstChild
+                    | PseudoClass::LastChild
+                    | PseudoClass::OnlyChild
+                    | PseudoClass::FirstOfType
+                    | PseudoClass::LastOfType
+                    | PseudoClass::OnlyOfType
+                    | PseudoClass::NthOfType(_)
+                    | PseudoClass::NthLastOfType(_) => sideways = true,
+                    _ => {}
                 }
                 for inner in class.inner() {
-                    inner.sibling_keys(keys);
+                    inner.sibling_uses(uses);
                 }
             }
+            if !sideways {
+                continue;
+            }
+            // the host of a shadow tree and what a slot or part names are not told by these
+            if !compound.names_host() && compound.shadow_pseudo.is_none() {
+                found.tag = compound.tag.clone();
+                found.id = compound.id.clone();
+                found.classes = compound.classes.clone();
+            }
+            uses.push(found);
         }
     }
 
@@ -19223,28 +19236,24 @@ impl Selector {
             .any(|part| part.compound.reads_unversioned())
     }
 
-    fn add_unversioned_reach(&self, reach: &mut UnversionedReach) {
-        for (index, part) in self.parts.iter().enumerate() {
-            if index > 0 && self.parts[index - 1].compound.reads_unversioned() {
-                match part.combinator {
-                    Some(Combinator::NextSibling | Combinator::SubsequentSibling) => {
-                        reach.siblings = true;
-                    }
-                    _ => reach.descendants = true,
-                }
-            }
-            for class in &part.compound.pseudo_classes {
-                if let PseudoClass::NthChild(_, of) | PseudoClass::NthLastChild(_, of) = class {
-                    reach.siblings |= of.iter().any(Selector::reads_unversioned);
-                }
+    // whether it does so of an element above the one it matches
+    fn reads_unversioned_above(&self) -> bool {
+        self.parts.iter().enumerate().any(|(index, part)| {
+            index > 0
+                && self.parts[index - 1].compound.reads_unversioned()
+                && !matches!(
+                    part.combinator,
+                    Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+                )
                 // what :has() reads is followed through its anchors
-                if !matches!(class, PseudoClass::Has(_)) {
-                    for inner in class.inner() {
-                        inner.add_unversioned_reach(reach);
-                    }
-                }
-            }
-        }
+                || part.compound.pseudo_classes.iter().any(|class| {
+                    !matches!(class, PseudoClass::Has(_))
+                        && class
+                            .inner()
+                            .into_iter()
+                            .any(Selector::reads_unversioned_above)
+                })
+        })
     }
 
     fn mentions_has(&self) -> bool {

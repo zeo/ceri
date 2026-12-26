@@ -978,40 +978,18 @@ fn dirty_elements(document: &Document, stylesheet: &Stylesheet, since: u64) -> O
     if written.is_empty() {
         return Some(Vec::new());
     }
-    let subjects = stylesheet.unversioned_subjects(document, &written);
-    let mut roots = stylesheet.unversioned_roots(document, &subjects);
-    let mut reach = stylesheet.selector_reach();
-    let has_written_element = written.iter().any(|&node| document.element(node).is_some());
-    if reach == SelectorReach::Anywhere && (has_written_element || !subjects.is_empty()) {
-        let has_roots = stylesheet.has_reach(
-            document,
-            written
-                .iter()
-                .copied()
-                .filter(|&node| document.element(node).is_some())
-                .chain(subjects.iter().copied()),
-        )?;
-        roots.extend(has_roots);
-        reach = SelectorReach::Siblings;
-    }
-    if reach == SelectorReach::Siblings {
-        let changes = document.selector_changes_since(since)?;
-        for (node, _) in changes.filter(|(_, changed)| stylesheet.reaches_siblings(changed)) {
-            let Some(parent) = document.parent(node) else {
-                continue;
-            };
-            if !document.is_connected(parent) {
-                continue;
-            }
-            for &sibling in document.children(parent) {
-                if sibling != node {
-                    roots.push(sibling);
-                }
-            }
-        }
+    let subjects = stylesheet.unversioned_subjects(document, &written.nodes, since);
+    let mut roots = stylesheet.restyled_siblings(document, &subjects, &written.relisted, since)?;
+    let elements = written.nodes.iter().chain(&written.relisted).copied();
+    let mut elements = elements
+        .filter(|&node| document.is_element(node))
+        .chain(subjects.iter().copied())
+        .peekable();
+    if stylesheet.selector_reach() == SelectorReach::Anywhere && elements.peek().is_some() {
+        roots.extend(stylesheet.has_reach(document, elements)?);
     }
     roots.extend(subjects);
-    roots.extend(written);
+    roots.extend(written.nodes);
     let mut dirty = HashSet::default();
     let mut elements = Vec::new();
     let mut stack = Vec::new();

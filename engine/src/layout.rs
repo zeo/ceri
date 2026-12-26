@@ -10943,21 +10943,24 @@ struct NodeWrites {
 impl Writes {
     const MOST_NODES: usize = 16_384;
 
-    fn note(&mut self, document: &Document, written: &[NodeId]) {
+    fn note(&mut self, document: &Document, written: &crate::dom::Written) {
         let stamp = document.change_stamp();
         let versions = (document.selector_version(), document.custom_style_version());
         if self.versions != versions {
             self.versions = versions;
             self.restyled = stamp;
         }
-        if self.nodes.len() + written.len() > Self::MOST_NODES {
+        if self.nodes.len() + written.nodes.len() + written.relisted.len() > Self::MOST_NODES {
             self.forget(document);
             return;
         }
-        for &node in written {
+        let own = written.nodes.iter().map(|&node| (node, true));
+        for (node, own) in own.chain(written.relisted.iter().map(|&node| (node, false))) {
             let writes = self.nodes.entry(node).or_default();
-            writes.before = writes.own;
-            writes.own = stamp;
+            if own {
+                writes.before = writes.own;
+                writes.own = stamp;
+            }
             writes.within = stamp;
             for above in document.composed_ancestors(node) {
                 let writes = self.nodes.entry(above).or_default();
@@ -11254,7 +11257,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
 
 // a kept answer stands while its node's subtree and its ancestors are unwritten, which covers
 // what a written element restyles through descendant and child selectors. sibling selectors
-// reach the written element's siblings too, :has() can reach anything, and an element drawn
+// reach some of the written element's siblings too, :has() can reach anything, and an element drawn
 // by reference, as through svg's <use>, can be written anywhere
 fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet: &Stylesheet) {
     use crate::css::SelectorReach;
@@ -11286,68 +11289,35 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
     forget(&mut kept.table_rows, |_, kept| kept.refers);
     forget(&mut kept.table_auto_rows, |_, kept| kept.refers);
     // text and the style attribute are written with no change noted for a selector to ask after
-    let subjects = stylesheet.unversioned_subjects(document, &written);
-    let roots = stylesheet.unversioned_roots(document, &subjects);
-    if !roots.is_empty() {
-        let mut stale = crate::hashing::HashSet::default();
-        for root in roots {
-            document.walk_subtree(root, |node| stale.insert(node));
-        }
-        kept.forget_nodes(&stale);
-    }
-    let mut reach = stylesheet.selector_reach();
-    let restyles = !subjects.is_empty() || written.iter().any(|&node| document.is_element(node));
-    if reach == SelectorReach::Anywhere && restyles {
-        let written = [&subjects[..], &written].concat();
-        let Some(roots) = stylesheet.has_reach_since(document, &written, kept.since) else {
+    let subjects = stylesheet.unversioned_subjects(document, &written.nodes, kept.since);
+    let siblings = stylesheet.restyled_siblings(document, &subjects, &written.relisted, kept.since);
+    let Some(mut roots) = siblings else {
+        kept.clear();
+        return;
+    };
+    let restyles = !subjects.is_empty()
+        || !written.relisted.is_empty()
+        || written.nodes.iter().any(|&node| document.is_element(node));
+    if restyles && stylesheet.selector_reach() == SelectorReach::Anywhere {
+        let written = [&subjects[..], &written.nodes, &written.relisted].concat();
+        let Some(reached) = stylesheet.has_reach_since(document, &written, kept.since) else {
             crate::profile::count("kept: all answers reached");
             kept.clear();
             return;
         };
-        let mut stale = crate::hashing::HashSet::default();
-        for &root in &roots {
-            document.walk_subtree(root, |node| stale.insert(node));
-        }
-        kept.forget_nodes(&stale);
-        reach = SelectorReach::Siblings;
+        roots.extend(reached);
     }
-    match reach {
-        SelectorReach::Subtree => {}
-        SelectorReach::Anywhere => {}
-        SelectorReach::Siblings => {
-            let Some(changes) = document.selector_changes_since(kept.since) else {
-                kept.clear();
-                return;
-            };
-            // deduplicate sibling walks per parent so bulk child writes stay linear
-            let mut parents: HashMap<NodeId, Option<NodeId>> = HashMap::default();
-            for (node, _) in changes.filter(|(_, changed)| stylesheet.reaches_siblings(changed)) {
-                let Some(parent) = document.parent(node) else {
-                    continue;
-                };
-                parents
-                    .entry(parent)
-                    .and_modify(|only| {
-                        if *only != Some(node) {
-                            *only = None;
-                        }
-                    })
-                    .or_insert(Some(node));
-            }
-            if parents.is_empty() {
-                return;
-            }
-            let mut stale = crate::hashing::HashSet::default();
-            for (parent, only) in parents {
-                for &sibling in document.children(parent) {
-                    if Some(sibling) != only {
-                        document.walk_subtree(sibling, |node| stale.insert(node));
-                    }
-                }
-            }
-            kept.forget_nodes(&stale);
-        }
+    if stylesheet.unversioned_descendants() {
+        roots.extend(subjects);
     }
+    if roots.is_empty() {
+        return;
+    }
+    let mut stale = crate::hashing::HashSet::default();
+    for root in roots {
+        document.walk_subtree(root, |node| stale.insert(node));
+    }
+    kept.forget_nodes(&stale);
 }
 
 // adds the boxes an element's new style shows in: those of its subtree and of what holds it.
@@ -37675,6 +37645,29 @@ mod tests {
             (script, host),
         ] {
             check_kept_layouts_after_writes(&markup(property, host), 400);
+        }
+    }
+
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_sibling_selectors() {
+        const RULES: [&str; 5] = [
+            "p:first-child { margin-top: 5px } div:last-child { padding: 3px } span:only-child { font-size: 20px } .hot + div { width: 60% }",
+            "div:nth-child(odd) { padding: 1px 4px } p:nth-last-of-type(2) { width: 50px } :nth-child(2 of .hot) { font-size: 22px } .row > :not(:first-child) { margin-left: 6px }",
+            ".hot ~ p { font-size: 9px } .tall + .row ~ div b { padding: 4px } :not(.hot ~ div) > span { font-size: 17px } :is(.side + div) p { width: 40% }",
+            "p:empty + div { width: 70px } [style] ~ span { font-size: 11px } p:not(:empty) ~ p { padding: 2px } div:empty { height: 9px } :not(:empty) > b { padding: 1px }",
+            "div:has(> p:first-child) { padding-left: 8px } .hot:has(+ div) ~ p { font-size: 8px } div:has(p:empty) + div { width: 90px } li:first-of-type { counter-reset: list-item 4 } p:nth-child(even) { --edge: 3px } p { padding-top: var(--edge, 0) }",
+        ];
+        for rules in RULES {
+            check_kept_layouts_after_writes(
+                &format!(
+                    r#"<style>
+                    #root {{ width: 300px; font-size: 14px }} .row {{ display: flex; gap: 4px }} .grid {{ display: grid }}
+                    .abs {{ position: absolute }} .wide {{ width: 80% }} .clear {{ float: left }} {rules}
+                    </style>
+                    <div id="root"><div class="row"><span>a</span><p>b</p><div>c</div></div><div class="side"><div><p>one</p><p>two</p></div><b>two</b><p></p><div>x</div></div><my-list><ol><li>1</li><li>2</li></ol><div class="grid"><p>four</p><p class="hot">five</p></div></my-list><p>tail</p><div><b>end</b></div></div>"#
+                ),
+                800,
+            );
         }
     }
 

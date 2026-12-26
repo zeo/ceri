@@ -561,8 +561,25 @@ pub struct NodeData {
     // anything beneath it was
     written: u64,
     written_within: u64,
+    // when nothing but its list of children last was
+    relisted: u64,
     // whether it hosts a shadow tree
     hosts: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Written {
+    // reaches everything below each
+    pub(crate) nodes: Vec<NodeId>,
+    // the elements that only gained or lost children, and kept some: those are not reached but
+    // by sibling selectors, and the new ones are among the nodes
+    pub(crate) relisted: Vec<NodeId>,
+}
+
+impl Written {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.relisted.is_empty()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1252,6 +1269,7 @@ impl Document {
             children: Vec::new(),
             written: stamp,
             written_within: stamp,
+            relisted: 0,
             hosts: false,
         };
         self.version += 1;
@@ -1292,7 +1310,46 @@ impl Document {
         self.slots[id.index()].node.as_mut()
     }
 
+    // the same for a write to its list of children alone
+    fn listing_mut(&mut self, id: NodeId) -> Option<&mut NodeData> {
+        let relisted = self.children_stand_apart(id);
+        self.mark(id, relisted)?;
+        self.slots[id.index()].node.as_mut()
+    }
+
+    // whether a child that comes or goes changes no other child but through sibling selectors.
+    // beside a shadow tree the slots may be dealt out anew, and a table, a list of options or
+    // a <details> makes something of which children it has
+    fn children_stand_apart(&self, id: NodeId) -> bool {
+        self.element(id).is_some_and(|element| {
+            element.namespace == Namespace::Html
+                && (element.name.contains('-')
+                    || matches!(
+                        element.name.as_str(),
+                        "article"
+                            | "aside"
+                            | "body"
+                            | "div"
+                            | "footer"
+                            | "header"
+                            | "li"
+                            | "main"
+                            | "nav"
+                            | "ol"
+                            | "p"
+                            | "section"
+                            | "span"
+                            | "ul"
+                    ))
+                && element.attr("dir").is_none()
+        }) && self.outermost_host(id).is_none()
+    }
+
     fn mark_written(&mut self, id: NodeId) -> Option<()> {
+        self.mark(id, false)
+    }
+
+    fn mark(&mut self, id: NodeId, relisted: bool) -> Option<()> {
         let stamp = self.writing_stamp();
         // a shadow tree is part of what its host lays out as
         let hosts = &self.shadow_hosts;
@@ -1301,7 +1358,10 @@ impl Document {
         };
         let mut above = over(self.data(id)?.parent, id);
         let data = self.slots[id.index()].node.as_mut()?;
-        data.written = stamp;
+        match relisted {
+            true => data.relisted = stamp,
+            false => data.written = stamp,
+        }
         // a chain already stamped at this stamp was stamped all the way up
         if std::mem::replace(&mut data.written_within, stamp) != stamp {
             while let Some(node) = above
@@ -1336,9 +1396,12 @@ impl Document {
     }
 
     // Reading the current write epoch must close it, so a later write to this same
-    // node is distinguishable. Writes below it only affect written_within.
+    // node or to its list of children is distinguishable. Writes below it only affect
+    // written_within.
     pub(crate) fn direct_write_stamp(&self, id: NodeId) -> u64 {
-        let written = self.data(id).map_or(0, |data| data.written);
+        let written = self
+            .data(id)
+            .map_or(0, |data| data.written.max(data.relisted));
         if written == self.stamp {
             self.stamp_read.set(true);
         }
@@ -1409,7 +1472,7 @@ impl Document {
         if let Some(data) = self.data_mut(child) {
             data.parent = Some(parent);
         }
-        if let Some(data) = self.data_mut(parent) {
+        if let Some(data) = self.listing_mut(parent) {
             data.children.push(child);
         }
     }
@@ -1451,7 +1514,7 @@ impl Document {
                 boundary.offset -= 1;
             }
         });
-        let siblings = &mut self.data_mut(parent)?.children;
+        let siblings = &mut self.listing_mut(parent)?.children;
         siblings.remove(index);
         self.data_mut(id)?.parent = None;
         // removing an ancestor also destroys the browsing contexts in its shadow trees
@@ -1859,17 +1922,47 @@ impl Document {
         })
     }
 
+    // whether the element had a child before the stamp that no write has touched since and that
+    // :empty minds, so that it was not empty then and is not now
+    fn stays_filled_since(&self, id: NodeId, stamp: u64) -> bool {
+        self.children(id).iter().any(|&child| {
+            self.data(child).is_some_and(|data| {
+                data.written <= stamp
+                    && match &data.kind {
+                        NodeKind::Element(_) => true,
+                        NodeKind::Text(text) => !text.is_empty(),
+                        _ => false,
+                    }
+            })
+        })
+    }
+
+    // the element a written node may have made empty or filled, where a selector asks: itself,
+    // or the parent of a text node
+    pub(crate) fn unversioned_subject(&self, id: NodeId, stamp: u64) -> Option<NodeId> {
+        if self.is_element(id) {
+            return Some(id);
+        }
+        self.parent(id)
+            .filter(|&parent| !self.stays_filled_since(parent, stamp))
+    }
+
     // the nodes in the tree and the shadow trees in it written after the stamp, in tree order,
     // found by following only the chains stamped as holding a write
-    pub(crate) fn written_since(&self, stamp: u64) -> Vec<NodeId> {
-        let mut written = Vec::new();
+    pub(crate) fn written_since(&self, stamp: u64) -> Written {
+        let mut written = Written::default();
         let mut pending = vec![self.root];
         while let Some(node) = pending.pop() {
             let Some(data) = self.data(node).filter(|data| data.written_within > stamp) else {
                 continue;
             };
             if data.written > stamp {
-                written.push(node);
+                written.nodes.push(node);
+            } else if data.relisted > stamp {
+                match self.stays_filled_since(node, stamp) {
+                    true => written.relisted.push(node),
+                    false => written.nodes.push(node),
+                }
             }
             pending.extend(data.children.iter().rev().copied());
             if data.hosts {
@@ -2946,7 +3039,7 @@ impl Document {
                 data.parent = Some(parent);
             }
         }
-        if let Some(data) = self.data_mut(parent) {
+        if let Some(data) = self.listing_mut(parent) {
             data.children.splice(index..index, inserted.iter().copied());
         }
         let count = inserted.len();
