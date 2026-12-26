@@ -10034,11 +10034,20 @@ b
             } => Some(frame.canvas.rgba_pixels().to_vec()),
             _ => None,
         };
-        let before = wait_for(&mut worker, picture);
-        assert!(started.elapsed() < Duration::from_millis(600));
-        wait_for(&mut worker, |event| {
-            matches!(event, EngineWorkerEvent::Invalidated).then_some(())
-        });
+        // the news that the page changed can come together with its first picture
+        let (mut before, mut changed) = (None, false);
+        while !changed {
+            assert!(started.elapsed() < Duration::from_secs(20), "no answer");
+            for event in worker.poll() {
+                if before.is_none() {
+                    before = picture(event);
+                    assert!(before.is_none() || started.elapsed() < Duration::from_millis(600));
+                } else {
+                    changed |= matches!(event, EngineWorkerEvent::Invalidated);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
         let log = loop {
             worker.evaluate("log.join()").expect("evaluate");
             let log = wait_for(&mut worker, |event| match event {
@@ -10053,7 +10062,7 @@ b
         };
         assert_eq!(log, "36,loading,ready,30,load,30");
         worker.render().expect("render");
-        assert!(wait_for(&mut worker, picture) != before);
+        assert!(Some(wait_for(&mut worker, picture)) != before);
         worker.shutdown();
     }
 
