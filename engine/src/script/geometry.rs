@@ -2119,6 +2119,7 @@ impl ScriptRuntime {
 
     // a fresh layout when the document or its state changed since the last measurement
     pub(super) fn measure(&self) -> Option<std::cell::Ref<'_, MeasuredLayout>> {
+        let _profile = crate::profile::scope("script: measure");
         if self.frame_unrendered {
             return None;
         }
@@ -3249,6 +3250,7 @@ impl ScriptRuntime {
                 )
             }
             "offsetWidth" | "offsetHeight" => {
+                let _profile = crate::profile::scope("dom: offsetHeight");
                 let rect = self
                     .node_boxes(node)
                     .iter()

@@ -937,7 +937,7 @@ impl Asm {
         self.emit_i32(imm);
     }
 
-    fn movzx_r_m8(&mut self, dst: u8, base: u8, disp: i32) {
+    pub(super) fn movzx_r_m8(&mut self, dst: u8, base: u8, disp: i32) {
         self.rex_if(0, dst, 0, base);
         self.emit(0x0F);
         self.emit(0xB6);
@@ -1231,7 +1231,7 @@ impl Asm {
         self.alu_ri(7, r, imm);
     }
 
-    fn cmp_r8_imm(&mut self, r: u8, imm: u8) {
+    pub(super) fn cmp_r8_imm(&mut self, r: u8, imm: u8) {
         if r >= 4 {
             self.rex(0, 0, 0, r);
         }
@@ -1375,12 +1375,16 @@ impl Asm {
         self.sse_sd(0x5C, dst, src);
     }
 
-    fn mulsd(&mut self, dst: u8, src: u8) {
+    pub(super) fn mulsd(&mut self, dst: u8, src: u8) {
         self.sse_sd(0x59, dst, src);
     }
 
-    fn divsd(&mut self, dst: u8, src: u8) {
+    pub(super) fn divsd(&mut self, dst: u8, src: u8) {
         self.sse_sd(0x5E, dst, src);
+    }
+
+    pub(super) fn sqrtsd(&mut self, dst: u8, src: u8) {
+        self.sse_sd(0x51, dst, src);
     }
 
     pub(super) fn ucomisd(&mut self, a: u8, b: u8) {
@@ -1431,7 +1435,7 @@ impl Asm {
         self.modrm(3, xmm, src);
     }
 
-    fn movq_xmm_r(&mut self, xmm: u8, r: u8) {
+    pub(super) fn movq_xmm_r(&mut self, xmm: u8, r: u8) {
         self.emit(0x66);
         self.rex(1, xmm, 0, r);
         self.emit(0x0F);
@@ -4214,7 +4218,8 @@ extern "sysv64-unwind" fn helper_safepoint_osr(run: *mut JitRun, target_pc: u32)
             let code = Rc::clone(&frame.code);
             let is_target = compute_is_target(&code);
             if (super::jit_opt::match_prop_sum_loop(&code, target, &is_target).is_some()
-                || super::jit_opt::match_array_sum_loop(&code, target, &is_target).is_some())
+                || super::jit_opt::match_array_sum_loop(&code, target, &is_target).is_some()
+                || super::jit_opt::match_array_fill_loop(&code, target, &is_target).is_some())
                 && let Some(tier2) = compile(&*super::heap::heap_ptr(rt.heap_id), &code)
             {
                 code.jit_code.upgrade(tier2);
@@ -4224,6 +4229,39 @@ extern "sysv64-unwind" fn helper_safepoint_osr(run: *mut JitRun, target_pc: u32)
         }
         sync_to_jit(run, rt, false);
         STATUS_OK
+    }
+}
+
+pub(super) extern "sysv64-unwind" fn helper_is_native_math_sqrt(rt: *const ScriptRuntime) -> u32 {
+    unsafe {
+        let rt = &*rt;
+        let Some((Value::Object(math_handle), _)) = rt.jit_get_global_fast("Math") else {
+            return 0;
+        };
+        let heap = &*super::heap::heap_ptr(rt.heap_id);
+        let Some(math_obj) = heap.object_ref(&math_handle) else {
+            return 0;
+        };
+        if (math_obj.jit_flags & JIT_FLAG_PROXY) != 0 {
+            return 0;
+        }
+        let Some(prop) = math_obj.property("sqrt") else {
+            return 0;
+        };
+        let Some(Value::Object(sqrt_handle)) = prop.slot.value() else {
+            return 0;
+        };
+        let Some(sqrt_obj) = heap.object_ref(sqrt_handle) else {
+            return 0;
+        };
+        if (sqrt_obj.jit_flags & JIT_FLAG_PROXY) != 0 {
+            return 0;
+        }
+        u32::from(matches!(
+            &sqrt_obj.class,
+            ObjectClass::Native(native)
+                if matches!(**native, Native::Math(super::numbers::MathFunction::Sqrt))
+        ))
     }
 }
 
@@ -12503,6 +12541,24 @@ impl<'a> Compiler<'a> {
                     let exit_label = self.pc_labels[plan.exit_pc];
                     let epilogue = self.epilogue;
                     super::jit_opt::emit_array_sum_loop(
+                        &mut self.asm,
+                        &plan,
+                        entry_label,
+                        baseline_head,
+                        exit_label,
+                        epilogue,
+                    );
+                    self.asm.bind(baseline_head);
+                    self.block_start = op_pc;
+                    active_loop_end = Some(plan.backedge_pc);
+                } else if let Some(plan) =
+                    super::jit_opt::match_array_fill_loop(self.code, op_pc, &is_target)
+                {
+                    let baseline_head = self.asm.label();
+                    let entry_label = self.pc_labels[op_pc];
+                    let exit_label = self.pc_labels[plan.exit_pc];
+                    let epilogue = self.epilogue;
+                    super::jit_opt::emit_array_fill_loop(
                         &mut self.asm,
                         &plan,
                         entry_label,

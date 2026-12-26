@@ -5,15 +5,18 @@
 use super::ast::BinaryOperator;
 use super::compiler::{Code, Op};
 use super::jit::{
-    Asm, CC_A, CC_AE, CC_E, CC_GE, CC_L, CC_NE, CC_P, CC_S, ENTRY_ARR_SIZE, ENTRY_OBJ_SIZE,
+    Asm, CC_A, CC_AE, CC_B, CC_E, CC_GE, CC_L, CC_NE, CC_P, CC_S, ENTRY_ARR_SIZE, ENTRY_OBJ_SIZE,
     OFF_ARR_ENTRY_BORROW, OFF_ARR_EXTRA, OFF_ARR_LEN, OFF_ARR_PTR, OFF_CTX_REGS, OFF_CTX_SAFEPOINT,
     OFF_CTX_SP, OFF_CTX_STEPS, OFF_ENTRY_BORROW, OFF_HEAP_ARR_CHUNKS, OFF_HEAP_ID,
     OFF_HEAP_OBJ_CHUNKS, OFF_OBJ_JIT_FLAGS, OFF_OBJ_PROPS_PTR, OFF_OBJ_SHAPE_ID, R_CTX, R_HEAP,
-    R_REGS, R_SP, R8, R9, R10, R11, RAX, RCX, RDI, RDX, RSI, VAL_SIZE, XMM0, XMM1, XMM2, XMM3,
-    helper_copy_slot, helper_safepoint,
+    R_REGS, R_RT, R_SP, R8, R9, R10, R11, RAX, RCX, RDI, RDX, RSI, VAL_SIZE, XMM0, XMM1, XMM2,
+    XMM3, helper_copy_slot, helper_is_native_math_sqrt, helper_safepoint,
 };
 use super::object::JIT_FLAG_PROXY;
-use super::{VALUE_TAG_ARRAY, VALUE_TAG_NUMBER, VALUE_TAG_OBJECT};
+use super::{
+    VALUE_TAG_ARRAY, VALUE_TAG_ARRAY_ITER, VALUE_TAG_NUMBER, VALUE_TAG_OBJECT,
+    VALUE_TAG_UNINITIALIZED,
+};
 
 const MAX_PROPS: usize = 6;
 const MAX_SLOT_IDX: usize = 256;
@@ -157,14 +160,15 @@ fn match_inc_backedge(
     (target as usize == head_pc).then_some(backedge_pc)
 }
 
-fn emit_array_loop_entry_guards(
+fn emit_dense_array_guard(
     asm: &mut Asm,
     arr_off: i32,
-    idx_off: i32,
-    acc_off: i32,
+    out_ptr: u8,
+    out_len: u8,
+    require_mut: bool,
     baseline_head: usize,
 ) {
-    // entry guard: dense array with extra == null and len <= i32::MAX
+    debug_assert_ne!(out_ptr, out_len);
     asm.cmp_m8_imm(R_REGS, arr_off, VALUE_TAG_ARRAY);
     asm.jcc(CC_NE, baseline_head);
     asm.mov_r_mem(RCX, R_REGS, arr_off + 8);
@@ -184,14 +188,16 @@ fn emit_array_loop_entry_guards(
     asm.shl_ri(RAX, 3);
     asm.add_rr(RDX, RAX);
     asm.cmp_m32_imm(RDX, OFF_ARR_ENTRY_BORROW, 0);
-    asm.jcc(CC_L, baseline_head);
+    asm.jcc(if require_mut { CC_NE } else { CC_L }, baseline_head);
     asm.cmp_m64_imm(RDX, OFF_ARR_EXTRA, 0);
     asm.jcc(CC_NE, baseline_head);
-    asm.mov_r_mem(RSI, RDX, OFF_ARR_PTR);
-    asm.mov_r32_mem(RDI, RDX, OFF_ARR_LEN);
-    asm.cmp_r32_imm(RDI, i32::MAX);
+    asm.mov_r_mem(out_ptr, RDX, OFF_ARR_PTR);
+    asm.mov_r32_mem(out_len, RDX, OFF_ARR_LEN);
+    asm.cmp_r32_imm(out_len, i32::MAX);
     asm.jcc(CC_A, baseline_head);
+}
 
+fn emit_idx_guard(asm: &mut Asm, idx_off: i32, baseline_head: usize) {
     // entry guard: j is an exact non-negative, non-negative-zero i32
     asm.cmp_m8_imm(R_REGS, idx_off, VALUE_TAG_NUMBER);
     asm.jcc(CC_NE, baseline_head);
@@ -207,6 +213,17 @@ fn emit_array_loop_entry_guards(
     asm.ucomisd(XMM0, XMM1);
     asm.jcc(CC_P, baseline_head);
     asm.jcc(CC_NE, baseline_head);
+}
+
+fn emit_array_loop_entry_guards(
+    asm: &mut Asm,
+    arr_off: i32,
+    idx_off: i32,
+    acc_off: i32,
+    baseline_head: usize,
+) {
+    emit_dense_array_guard(asm, arr_off, RSI, RDI, false, baseline_head);
+    emit_idx_guard(asm, idx_off, baseline_head);
 
     // entry guard: acc is a number (negative, float, -0.0, NaN, and Inf all stay in f64)
     asm.cmp_m8_imm(R_REGS, acc_off, VALUE_TAG_NUMBER);
@@ -598,6 +615,408 @@ pub(super) fn emit_array_sum_loop(
     asm.jmp(entry_label);
 }
 
+const MAX_FILL_RPN: usize = 8;
+const MAX_FILL_DEPTH: usize = 4;
+const FILL_XMMS: [u8; MAX_FILL_DEPTH] = [XMM0, XMM1, XMM2, XMM3];
+
+#[derive(Clone, Copy)]
+enum FillOp {
+    Const(f64),
+    Idx,
+    Elem(u8),
+    Bin(BinaryOperator),
+    Sqrt,
+}
+
+#[derive(Clone, Copy)]
+enum PendingCall {
+    Method(usize),
+    Plain(usize),
+}
+
+impl PendingCall {
+    fn arg_base(self) -> usize {
+        match self {
+            Self::Method(base) | Self::Plain(base) => base,
+        }
+    }
+}
+
+pub(super) struct ArrayFillLoopPlan {
+    pub(super) backedge_pc: usize,
+    pub(super) exit_pc: usize,
+    bound_arr: u16,
+    dst_arr: u16,
+    src_a: Option<u16>,
+    src_b: Option<u16>,
+    idx_reg: u16,
+    uses_sqrt: bool,
+    rpn: Vec<FillOp>,
+    body_ops: i32,
+}
+
+pub(super) fn match_array_fill_loop(
+    code: &Code,
+    head_pc: usize,
+    is_target: &[bool],
+) -> Option<ArrayFillLoopPlan> {
+    let (idx_reg, bound_arr, exit_pc) = match_array_for_head(code, head_pc, is_target)?;
+    let ops = &code.ops;
+
+    let pc = skip_nops(ops, is_target, head_pc + 3, exit_pc)?;
+    if is_target[pc] {
+        return None;
+    }
+    let Op::GetReg { reg: dst_arr, .. } = ops[pc] else {
+        return None;
+    };
+    if dst_arr == idx_reg {
+        return None;
+    }
+
+    let pc = skip_nops(ops, is_target, pc + 1, exit_pc)?;
+    if is_target[pc] {
+        return None;
+    }
+    let Op::GetReg { reg: r, .. } = ops[pc] else {
+        return None;
+    };
+    if r != idx_reg {
+        return None;
+    }
+
+    let mut rpn = Vec::with_capacity(MAX_FILL_RPN);
+    let mut call_stack: Vec<PendingCall> = Vec::new();
+    let mut src_a: Option<u16> = None;
+    let mut src_b: Option<u16> = None;
+    let mut uses_sqrt = false;
+    let mut depth = 0usize;
+    let mut pc = pc + 1;
+    let after_set = loop {
+        pc = skip_nops(ops, is_target, pc, exit_pc)?;
+        if is_target[pc] {
+            return None;
+        }
+        match ops[pc] {
+            Op::SetIndexPop if depth == 1 && call_stack.is_empty() && !rpn.is_empty() => {
+                break pc + 1;
+            }
+            Op::SetIndex
+                if depth == 1
+                    && call_stack.is_empty()
+                    && !rpn.is_empty()
+                    && pc + 1 < exit_pc
+                    && !is_target[pc + 1]
+                    && matches!(ops[pc + 1], Op::Pop) =>
+            {
+                break pc + 2;
+            }
+            Op::Number(c) => {
+                if rpn.len() >= MAX_FILL_RPN || depth >= MAX_FILL_DEPTH {
+                    return None;
+                }
+                rpn.push(FillOp::Const(c));
+                depth += 1;
+                pc += 1;
+            }
+            Op::GetReg { reg, .. } if reg == idx_reg => {
+                if rpn.len() >= MAX_FILL_RPN || depth >= MAX_FILL_DEPTH {
+                    return None;
+                }
+                rpn.push(FillOp::Idx);
+                depth += 1;
+                pc += 1;
+            }
+            Op::GetRegIndex { array, index } if index == idx_reg && array != idx_reg => {
+                if rpn.len() >= MAX_FILL_RPN || depth >= MAX_FILL_DEPTH {
+                    return None;
+                }
+                let slot = if src_a == Some(array) {
+                    0
+                } else if src_b == Some(array) {
+                    1
+                } else if src_a.is_none() {
+                    src_a = Some(array);
+                    0
+                } else if src_b.is_none() {
+                    src_b = Some(array);
+                    1
+                } else {
+                    return None;
+                };
+                rpn.push(FillOp::Elem(slot));
+                depth += 1;
+                pc += 1;
+            }
+            Op::Binary(
+                op @ (BinaryOperator::Add
+                | BinaryOperator::Subtract
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide),
+            ) => {
+                let min_depth = call_stack.last().map(|c| c.arg_base() + 2).unwrap_or(2);
+                if depth < min_depth || rpn.len() >= MAX_FILL_RPN {
+                    return None;
+                }
+                rpn.push(FillOp::Bin(op));
+                depth -= 1;
+                pc += 1;
+            }
+            Op::GetGlobal(math_idx) if matches!(code.names.get(math_idx as usize), Some(n) if &**n == "Math") =>
+            {
+                let p1 = skip_nops(ops, is_target, pc + 1, exit_pc)?;
+                if is_target[p1] {
+                    return None;
+                }
+                let (kind, p_prop) = if matches!(ops[p1], Op::Dup) {
+                    let p2 = skip_nops(ops, is_target, p1 + 1, exit_pc)?;
+                    if is_target[p2] {
+                        return None;
+                    }
+                    (PendingCall::Method(depth), p2)
+                } else {
+                    (PendingCall::Plain(depth), p1)
+                };
+                let Op::GetProp { name: sqrt_idx, .. } = ops[p_prop] else {
+                    return None;
+                };
+                if !matches!(code.names.get(sqrt_idx as usize), Some(n) if &**n == "sqrt") {
+                    return None;
+                }
+                if call_stack.len() >= 2 {
+                    return None;
+                }
+                uses_sqrt = true;
+                call_stack.push(kind);
+                pc = p_prop + 1;
+            }
+            Op::CallMethod(1) => {
+                let Some(PendingCall::Method(base)) = call_stack.pop() else {
+                    return None;
+                };
+                if depth != base + 1 || rpn.len() >= MAX_FILL_RPN {
+                    return None;
+                }
+                rpn.push(FillOp::Sqrt);
+                pc += 1;
+            }
+            Op::Call(1) => {
+                let Some(PendingCall::Plain(base)) = call_stack.pop() else {
+                    return None;
+                };
+                if depth != base + 1 || rpn.len() >= MAX_FILL_RPN {
+                    return None;
+                }
+                rpn.push(FillOp::Sqrt);
+                pc += 1;
+            }
+            _ => return None,
+        }
+    };
+
+    let backedge_pc = match_inc_backedge(ops, is_target, after_set, head_pc, exit_pc, idx_reg)?;
+    let body_ops = i32::try_from((backedge_pc + 1).saturating_sub(head_pc).max(1)).ok()?;
+    Some(ArrayFillLoopPlan {
+        backedge_pc,
+        exit_pc,
+        bound_arr,
+        dst_arr,
+        src_a,
+        src_b,
+        idx_reg,
+        uses_sqrt,
+        rpn,
+        body_ops,
+    })
+}
+
+pub(super) fn emit_array_fill_loop(
+    asm: &mut Asm,
+    plan: &ArrayFillLoopPlan,
+    entry_label: usize,
+    baseline_head: usize,
+    exit_label: usize,
+    epilogue: usize,
+) {
+    let bound_off = plan.bound_arr as i32 * VAL_SIZE;
+    let dst_off = plan.dst_arr as i32 * VAL_SIZE;
+    let idx_off = plan.idx_reg as i32 * VAL_SIZE;
+
+    let need_a_ptr = plan.src_a.filter(|&r| r != plan.dst_arr);
+    let need_b_ptr = plan
+        .src_b
+        .filter(|&r| r != plan.dst_arr && Some(r) != need_a_ptr);
+    let src_a_base = plan
+        .src_a
+        .map(|r| if r == plan.dst_arr { RSI } else { R11 });
+    let src_b_base = plan.src_b.map(|r| {
+        if r == plan.dst_arr {
+            RSI
+        } else if Some(r) == need_a_ptr {
+            R11
+        } else {
+            RCX
+        }
+    });
+    // if dst is also a source array, the element read already proves dst[i] is a number
+    let dst_checked = plan.src_a == Some(plan.dst_arr) || plan.src_b == Some(plan.dst_arr);
+
+    let loop_head = asm.label();
+    let exit_box = asm.label();
+    let deopt_box = asm.label();
+    let safepoint_stub = asm.label();
+
+    let emit_box = |asm: &mut Asm| {
+        asm.cvtsi2sd_r32(XMM1, R8);
+        asm.mov_m8_imm(R_REGS, idx_off, VALUE_TAG_NUMBER);
+        asm.movsd_store(R_REGS, idx_off + 8, XMM1);
+        asm.mov_mem_r(R_CTX, OFF_CTX_STEPS, R9);
+    };
+
+    asm.bind(entry_label);
+    if plan.uses_sqrt {
+        asm.mov_rr(RDI, R_RT);
+        asm.call_abs(helper_is_native_math_sqrt as *const () as usize);
+        asm.test_r32(RAX, RAX);
+        asm.jcc(CC_E, baseline_head);
+    }
+
+    // guard bound_arr first so RDI holds loop_len for subsequent length checks
+    emit_dense_array_guard(
+        asm,
+        bound_off,
+        R9,
+        RDI,
+        plan.bound_arr == plan.dst_arr,
+        baseline_head,
+    );
+    if plan.dst_arr == plan.bound_arr {
+        asm.mov_rr(RSI, R9);
+    } else {
+        emit_dense_array_guard(asm, dst_off, RSI, RAX, true, baseline_head);
+        asm.cmp_r32_r32(RAX, RDI);
+        asm.jcc(CC_B, baseline_head);
+    }
+    if let Some(a_reg) = need_a_ptr {
+        if a_reg == plan.bound_arr {
+            asm.mov_rr(R10, R9);
+        } else {
+            emit_dense_array_guard(asm, a_reg as i32 * VAL_SIZE, R10, RAX, false, baseline_head);
+            asm.cmp_r32_r32(RAX, RDI);
+            asm.jcc(CC_B, baseline_head);
+        }
+    }
+    if let Some(b_reg) = need_b_ptr {
+        if b_reg == plan.bound_arr {
+            asm.mov_rr(R8, R9);
+        } else {
+            emit_dense_array_guard(asm, b_reg as i32 * VAL_SIZE, R8, RAX, false, baseline_head);
+            asm.cmp_r32_r32(RAX, RDI);
+            asm.jcc(CC_B, baseline_head);
+        }
+    }
+    if need_a_ptr.is_some() {
+        asm.mov_rr(R11, R10);
+    }
+    if need_b_ptr.is_some() {
+        asm.mov_rr(RCX, R8);
+    }
+
+    emit_idx_guard(asm, idx_off, baseline_head);
+    asm.mov_r_mem(R9, R_CTX, OFF_CTX_STEPS);
+    asm.mov_r_mem(R10, R_CTX, OFF_CTX_SAFEPOINT);
+
+    asm.align16();
+    asm.bind(loop_head);
+    asm.cmp_r32_r32(R8, RDI);
+    asm.jcc(CC_GE, exit_box);
+
+    let mut sp = 0usize;
+    for &op in &plan.rpn {
+        match op {
+            FillOp::Const(c) => {
+                asm.mov_ri64(RAX, c.to_bits());
+                asm.movq_xmm_r(FILL_XMMS[sp], RAX);
+                sp += 1;
+            }
+            FillOp::Idx => {
+                asm.cvtsi2sd_r32(FILL_XMMS[sp], R8);
+                sp += 1;
+            }
+            FillOp::Elem(slot) => {
+                let base = if slot == 0 {
+                    src_a_base.expect("src_a base")
+                } else {
+                    src_b_base.expect("src_b base")
+                };
+                asm.mov_rr(RAX, R8);
+                asm.shl_ri(RAX, 4);
+                asm.add_rr(RAX, base);
+                asm.cmp_m8_imm(RAX, 0, VALUE_TAG_NUMBER);
+                asm.jcc(CC_NE, deopt_box);
+                asm.movsd_load(FILL_XMMS[sp], RAX, 8);
+                sp += 1;
+            }
+            FillOp::Bin(bin_op) => {
+                sp -= 1;
+                let dst = FILL_XMMS[sp - 1];
+                let src = FILL_XMMS[sp];
+                match bin_op {
+                    BinaryOperator::Add => asm.addsd(dst, src),
+                    BinaryOperator::Subtract => asm.subsd(dst, src),
+                    BinaryOperator::Multiply => asm.mulsd(dst, src),
+                    BinaryOperator::Divide => asm.divsd(dst, src),
+                    _ => unreachable!(),
+                }
+            }
+            FillOp::Sqrt => {
+                let top = FILL_XMMS[sp - 1];
+                asm.sqrtsd(top, top);
+            }
+        }
+    }
+    debug_assert_eq!(sp, 1);
+
+    asm.mov_rr(RDX, R8);
+    asm.shl_ri(RDX, 4);
+    asm.add_rr(RDX, RSI);
+    if !dst_checked {
+        // only overwrite existing non-hole non-heap slots so no drop or write barrier is needed
+        asm.movzx_r_m8(RAX, RDX, 0);
+        asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
+        asm.jcc(CC_E, deopt_box);
+        asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY_ITER);
+        asm.jcc(CC_A, deopt_box);
+    }
+    asm.mov_m8_imm(RDX, 0, VALUE_TAG_NUMBER);
+    asm.movsd_store(RDX, 8, XMM0);
+
+    asm.add_r32_imm(R8, 1);
+    asm.add_ri(R9, plan.body_ops);
+    asm.cmp_r_r(R9, R10);
+    asm.jcc(CC_AE, safepoint_stub);
+    asm.jmp(loop_head);
+
+    asm.bind(exit_box);
+    emit_box(asm);
+    asm.jmp(exit_label);
+
+    asm.bind(deopt_box);
+    emit_box(asm);
+    asm.jmp(baseline_head);
+
+    asm.bind(safepoint_stub);
+    emit_box(asm);
+    asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+    asm.mov_rr(RDI, R_CTX);
+    asm.call_abs(helper_safepoint as *const () as usize);
+    asm.test_r32(RAX, RAX);
+    asm.jcc(CC_NE, epilogue);
+    asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
+    asm.mov_r_mem(R_REGS, R_CTX, OFF_CTX_REGS);
+    asm.jmp(entry_label);
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -933,5 +1352,187 @@ mod tests {
         .unwrap();
         let expected = (10.0 * (0..2000).map(|i| i as f64 * 1.5).sum::<f64>()).round() as i64;
         assert_eq!(out, expected.to_string());
+    }
+
+    #[test]
+    fn array_fill_loop_happy_path_and_aliasing() {
+        let out = run_js(
+            r#"
+            function fillConst(a) {
+                for (var i = 0; i < a.length; i++) a[i] = 7;
+            }
+            function fillIdx(a) {
+                for (var i = 0; i < a.length; i++) a[i] = i;
+            }
+            function fillLinear(a) {
+                for (var i = 0; i < a.length; i++) a[i] = i * 2.5 + 1;
+            }
+            function incInPlace(a) {
+                for (var i = 0; i < a.length; i++) a[i] = a[i] + 1;
+            }
+            function addArrays(out, a, b) {
+                for (var i = 0; i < out.length; i++) out[i] = a[i] + b[i];
+            }
+            const a = new Array(32).fill(0);
+            const b = new Array(32).fill(0);
+            const c = new Array(32).fill(0);
+            const out = new Array(32).fill(0);
+            const edge = [-0, NaN, Infinity, -Infinity];
+            for (let k = 0; k < 40; k++) {
+                fillConst(a);
+                fillIdx(b);
+                fillLinear(c);
+                incInPlace(c);
+                addArrays(out, a, c);
+            }
+            const edgeOut = [0, 0, 0, 0];
+            for (let k = 0; k < 40; k++) {
+                addArrays(edgeOut, edge, [-0, 1, 2, Infinity]);
+            }
+            document.getElementById("out").textContent = [
+                a[0], a[31],
+                b[0], b[31],
+                c[0], c[4],
+                out[0], out[4],
+                1 / edgeOut[0],
+                Number.isNaN(edgeOut[1]),
+                edgeOut[2],
+                Number.isNaN(edgeOut[3]),
+            ].join("|");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "7|7|0|31|2|12|9|19|-Infinity|true|Infinity|true");
+    }
+
+    #[test]
+    fn array_fill_loop_deopts_on_holes_heap_elems_extra_and_bounds() {
+        let out = run_js(
+            r#"
+            function fillConst(a) {
+                for (var i = 0; i < a.length; i++) a[i] = 5;
+                return a;
+            }
+            function addArrays(out, a, b) {
+                for (var i = 0; i < out.length; i++) out[i] = a[i] + b[i];
+                return out;
+            }
+            const warm = new Array(40).fill(0);
+            const warmA = new Array(40).fill(1);
+            const warmB = new Array(40).fill(2);
+            for (let k = 0; k < 40; k++) {
+                fillConst(warm);
+                addArrays(warm, warmA, warmB);
+            }
+
+            const hole = new Array(20);
+            fillConst(hole);
+
+            const dstHeap = [0, 1, "x", 3];
+            fillConst(dstHeap);
+
+            const srcHeapOut = [0, 0, 0, 0];
+            addArrays(srcHeapOut, [1, "s", 3, 4], [10, 20, 30, 40]);
+
+            const withExtra = [0, 1, 2, 3];
+            withExtra.extra = 9;
+            fillConst(withExtra);
+
+            const shortOut = [0, 0, 0, 0];
+            addArrays(shortOut, [10, 20], [1, 2, 3, 4]);
+
+            document.getElementById("out").textContent = [
+                hole[0], hole[19],
+                dstHeap[0], dstHeap[2], dstHeap[3],
+                srcHeapOut[0], srcHeapOut[1], srcHeapOut[3],
+                withExtra[0], withExtra.extra,
+                shortOut[0], shortOut[1], Number.isNaN(shortOut[2]), Number.isNaN(shortOut[3]),
+            ].join("|");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "5|5|5|5|5|11|s20|44|5|9|11|22|true|true");
+    }
+
+    #[test]
+    fn array_fill_loop_math_sqrt_and_patched_guard() {
+        let out = run_js(
+            r#"
+            function fillSqrt(out, src) {
+                for (var i = 0; i < out.length; i++) {
+                    out[i] = Math.sqrt(src[i]);
+                }
+            }
+            const src = [0, -0, 4, 9, -1, NaN, Infinity, -Infinity];
+            const out = new Array(src.length).fill(0);
+            for (let k = 0; k < 40; k++) {
+                fillSqrt(out, src);
+            }
+            const baseline = [
+                out[0],
+                1 / out[1],
+                out[2],
+                out[3],
+                Number.isNaN(out[4]),
+                Number.isNaN(out[5]),
+                out[6],
+                Number.isNaN(out[7]),
+            ].join(",");
+
+            const origSqrt = Math.sqrt;
+            Math.sqrt = function (x) { return x + 100; };
+            fillSqrt(out, [1, 2, 3, 4, 5, 6, 7, 8]);
+            const patched = out[0] + "," + out[3];
+            Math.sqrt = origSqrt;
+
+            const origMath = Math;
+            Math = { sqrt: function (x) { return x * 10; } };
+            fillSqrt(out, [1, 2, 3, 4, 5, 6, 7, 8]);
+            const shadowed = out[0] + "," + out[3];
+            Math = origMath;
+
+            fillSqrt(out, [16, 25, 36, 49, 64, 81, 100, 121]);
+            const restored = out[0] + "," + out[7];
+
+            document.getElementById("out").textContent = [
+                baseline, patched, shadowed, restored
+            ].join("|");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "0,-Infinity,2,3,true,true,Infinity,true|101,104|10,40|4,11"
+        );
+    }
+
+    #[test]
+    fn array_fill_loop_safepoint_and_tier2_osr() {
+        let out = run_js(
+            r#"
+            function fillLong(a) {
+                for (var i = 0; i < a.length; i++) a[i] = i + 1;
+                return a[0] + ":" + a[a.length - 1];
+            }
+            const big = new Array(40000).fill(0);
+            let rLong;
+            for (let k = 0; k < 20; k++) rLong = fillLong(big);
+
+            function osrFill() {
+                var a = new Array(2000).fill(0);
+                var b = new Array(2000).fill(0);
+                for (var i = 0; i < a.length; i++) a[i] = i * 2;
+                for (var pass = 0; pass < 10; pass++) {
+                    for (var j = 0; j < b.length; j++) {
+                        b[j] = a[j] + 1;
+                    }
+                }
+                return b[0] + ":" + b[1999];
+            }
+            document.getElementById("out").textContent = rLong + "|" + osrFill();
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "1:40000|1:3999");
     }
 }

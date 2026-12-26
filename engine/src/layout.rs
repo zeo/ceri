@@ -15310,8 +15310,21 @@ fn text_intrinsic_width(
     pieces
         .split(|piece| *piece == LINE_BREAK)
         .map(|line| {
-            let joined = line.iter().map(|(_, value)| *value).collect::<String>();
-            let joined = context.text.transform.apply(&joined);
+            let joined: std::borrow::Cow<'_, str> = match line {
+                [] => std::borrow::Cow::Borrowed(""),
+                [(_, single)] if context.text.transform == crate::css::TextTransform::None => {
+                    std::borrow::Cow::Borrowed(*single)
+                }
+                [(_, single)] => std::borrow::Cow::Owned(context.text.transform.apply(single)),
+                _ => {
+                    let combined = line.iter().map(|(_, value)| *value).collect::<String>();
+                    if context.text.transform == crate::css::TextTransform::None {
+                        std::borrow::Cow::Owned(combined)
+                    } else {
+                        std::borrow::Cow::Owned(context.text.transform.apply(&combined))
+                    }
+                }
+            };
             let width = text_extent(
                 &joined,
                 0.0,
@@ -15528,11 +15541,13 @@ fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     if let BoxFlowMeta::LineBaseline(only) = layout.flow_meta {
         return Some(layout.rect.y + shift_y + only);
     }
-    let fonts = crate::font::active_fonts();
     let mut best: Option<f32> = None;
-    for run in &layout.text {
-        let y = run.line_y() + shift_y + fonts.ascent(run.font_stack, run.font_size);
-        best = Some(best.map_or(y, |current| current.min(y)));
+    if !layout.text.is_empty() {
+        let fonts = crate::font::active_fonts();
+        for run in &layout.text {
+            let y = run.line_y() + shift_y + fonts.ascent(run.font_stack, run.font_size);
+            best = Some(best.map_or(y, |current| current.min(y)));
+        }
     }
     let child_shift = shift_y + layout.child_shift.1;
     for child in &layout.children {
@@ -15559,11 +15574,13 @@ fn last_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     {
         return Some(layout.rect.y + shift_y + last);
     }
-    let fonts = crate::font::active_fonts();
     let mut best: Option<f32> = None;
-    for run in &layout.text {
-        let y = run.line_y() + shift_y + fonts.ascent(run.font_stack, run.font_size);
-        best = Some(best.map_or(y, |current| current.max(y)));
+    if !layout.text.is_empty() {
+        let fonts = crate::font::active_fonts();
+        for run in &layout.text {
+            let y = run.line_y() + shift_y + fonts.ascent(run.font_stack, run.font_size);
+            best = Some(best.map_or(y, |current| current.max(y)));
+        }
     }
     let child_shift = shift_y + layout.child_shift.1;
     for child in &layout.children {
@@ -16328,10 +16345,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 }
             }
             None if matches!(item.style.overflow, Overflow::Visible | Overflow::Clip) => {
-                // a non-flexing item with a definite main size inside max stays frozen at base
-                if resolve_main(item.style.flex_basis).is_none()
-                    && specified.is_some()
-                    && item.base <= item.max_main
+                // a non-flexing item whose specified main size cannot raise base stays frozen
+                if specified.is_some_and(|s| s <= item.base.min(item.max_main))
                     && item.style.flex_shrink == 0.0
                     && item.style.flex_grow == 0.0
                 {
@@ -31047,17 +31062,19 @@ fn grow_tracks(sizes: &mut [f32], targets: &[usize], extra: f32) {
 fn grow_tracks_to_limits(
     sizes: &mut [f32],
     targets: &[usize],
+    growable: &mut Vec<usize>,
     mut extra: f32,
     limit: impl Fn(usize) -> f32,
 ) {
-    let mut growable = targets.to_vec();
+    growable.clear();
+    growable.extend_from_slice(targets);
     while extra > 0.01 {
         growable.retain(|&track| sizes[track] + 0.01 < limit(track));
         if growable.is_empty() {
             break;
         }
         let share = extra / growable.len() as f32;
-        for &track in &growable {
+        for &track in growable.iter() {
             let added = share.min(limit(track) - sizes[track]);
             sizes[track] += added;
             extra -= added;
@@ -31160,6 +31177,8 @@ fn size_grid_tracks(
         false
     };
     let mut flex_items = Vec::new();
+    let mut targets = Vec::new();
+    let mut growable = Vec::new();
     let mut order = (0..items.len()).collect::<Vec<_>>();
     order.sort_by_key(|index| items[*index].1);
     for index in order {
@@ -31225,15 +31244,14 @@ fn size_grid_tracks(
         let gaps = gap * (span - 1) as f32;
         let spanned_base = range.clone().map(|track| base[track]).sum::<f32>();
         if crosses_flex {
-            let targets = range
-                .clone()
-                .filter(|track| flexible(*track) && intrinsic_min(*track))
-                .collect::<Vec<_>>();
+            targets.clear();
+            targets.extend(
+                range
+                    .clone()
+                    .filter(|track| flexible(*track) && intrinsic_min(*track)),
+            );
             grow_tracks(&mut base, &targets, floor(&targets) - gaps - spanned_base);
-            let targets = targets
-                .into_iter()
-                .filter(|track| mins[*track] == Sizing::MaxContent)
-                .collect::<Vec<_>>();
+            targets.retain(|track| mins[*track] == Sizing::MaxContent);
             let spanned_base = range.clone().map(|track| base[track]).sum::<f32>();
             grow_tracks(&mut base, &targets, max_content - gaps - spanned_base);
             if available.is_none() {
@@ -31241,10 +31259,8 @@ fn size_grid_tracks(
             }
             continue;
         }
-        let targets = range
-            .clone()
-            .filter(|track| intrinsic_min(*track))
-            .collect::<Vec<_>>();
+        targets.clear();
+        targets.extend(range.clone().filter(|track| intrinsic_min(*track)));
         let needed = if targets
             .iter()
             .any(|track| mins[*track] == Sizing::MaxContent)
@@ -31256,6 +31272,7 @@ fn size_grid_tracks(
         grow_tracks_to_limits(
             &mut base,
             &targets,
+            &mut growable,
             needed - gaps - spanned_base,
             |track| match maxs[track] {
                 Sizing::Fixed(size) => size,
@@ -31263,10 +31280,8 @@ fn size_grid_tracks(
                 _ => grown[track],
             },
         );
-        let targets = range
-            .clone()
-            .filter(|track| intrinsic_max(*track))
-            .collect::<Vec<_>>();
+        targets.clear();
+        targets.extend(range.clone().filter(|track| intrinsic_max(*track)));
         let needed = if targets
             .iter()
             .all(|track| maxs[*track] == Sizing::MinContent)
@@ -37808,7 +37823,7 @@ struct TextWidthCache {
     evicted: usize,
 }
 
-const TEXT_WIDTH_SLOTS: usize = 4096;
+const TEXT_WIDTH_SLOTS: usize = 8192;
 const MAX_TEXT_WIDTH_SLOTS: usize = 65_536;
 
 impl TextWidthCache {
@@ -46351,5 +46366,43 @@ mod tests {
                 expected(row, &est_row_h)
             );
         }
+    }
+
+    #[test]
+    fn text_intrinsic_width_single_run_respects_transform() {
+        let context = |transform| InlineContext {
+            font_size: 16.0,
+            line_height: 20.0,
+            opacity: 1.0,
+            color: Color::BLACK,
+            weight: FontWeight::NORMAL,
+            text: InheritedText {
+                transform,
+                ..InheritedText::default()
+            },
+            content_width: 0.0,
+            content_height: None,
+            content_x: 0.0,
+            align: TextAlign::Start,
+            align_last: None,
+            raise: 0.0,
+        };
+        let single = [(None, "hello")];
+        let split = [(None, "hel"), (None, "lo")];
+        let none_ctx = context(crate::css::TextTransform::None);
+        let upper_ctx = context(crate::css::TextTransform::Uppercase);
+        assert_eq!(text_intrinsic_width(&[], none_ctx, false), 0.0);
+        assert_eq!(
+            text_intrinsic_width(&single, none_ctx, false),
+            text_intrinsic_width(&split, none_ctx, false)
+        );
+        assert_eq!(
+            text_intrinsic_width(&single, upper_ctx, false),
+            text_intrinsic_width(&split, upper_ctx, false)
+        );
+        assert_eq!(
+            text_intrinsic_width(&single, upper_ctx, false),
+            text_intrinsic_width(&[(None, "HELLO")], none_ctx, false)
+        );
     }
 }

@@ -10345,6 +10345,7 @@ impl ScriptRuntime {
         handle: &ElementHandle,
         source: String,
     ) -> Result<bool, ScriptError> {
+        let _profile = crate::profile::scope("dom: innerHTML");
         let node = handle.id;
         let Some(name) = self
             .document
@@ -10356,21 +10357,31 @@ impl ScriptRuntime {
         };
         // nothing in the string is a tag
         let fragment = match &*name {
-            _ if self.is_xml(node) => self.parse_xml_fragment(node, &source)?,
+            _ if self.is_xml(node) => {
+                let _parse = crate::profile::scope("dom: innerHTML parse");
+                self.parse_xml_fragment(node, &source)?
+            }
             "script" | "style" => {
                 let text =
                     (!source.is_empty()).then(|| self.document.borrow_mut().create_text(source));
+                let _replace = crate::profile::scope("dom: innerHTML replace");
                 self.replace_children_quietly(node, text)?;
                 return Ok(true);
             }
-            _ => self.parse_fragment_in(node, &source)?,
+            _ => {
+                let _parse = crate::profile::scope("dom: innerHTML parse");
+                self.parse_fragment_in(node, &source)?
+            }
         };
         let target = self
             .document
             .borrow_mut()
             .ensure_template_content(node)
             .unwrap_or(node);
-        self.replace_children_quietly(target, Some(fragment))?;
+        {
+            let _replace = crate::profile::scope("dom: innerHTML replace");
+            self.replace_children_quietly(target, Some(fragment))?;
+        }
         self.refresh_select_state_after_inner_html(node);
         Ok(true)
     }
@@ -10487,9 +10498,19 @@ impl ScriptRuntime {
             }
             self.gc_inhibit -= 1;
         }
+        let keep_order = self.observing_mutations || self.custom_registered > 0;
         let mut document = self.document.borrow_mut();
-        for child in document.children(parent).to_vec() {
-            document.remove(child);
+        let keep_order = keep_order || document.has_shadow_roots();
+        let children = document.children(parent).to_vec();
+        if keep_order {
+            for child in children {
+                document.remove(child);
+            }
+        } else {
+            // detach from the tail so siblings.remove stays O(1) when removal order is unobserved
+            for child in children.into_iter().rev() {
+                document.remove(child);
+            }
         }
         if let Some(replacement) = replacement {
             let inserted = document
@@ -31656,6 +31677,33 @@ mod tests {
             }
         }
         assert_eq!(runtime.logs(), ["one"]);
+    }
+
+    #[test]
+    fn inner_html_replaces_children_and_preserves_observed_removal_order() {
+        let mut runtime = ScriptRuntime::new(document(
+            r#"<div id="a"><span>1</span><span>2</span><span>3</span></div><div id="b"><span>x</span><span>y</span><span>z</span></div>"#,
+        ));
+        runtime
+            .execute(
+                r#"
+                const a = document.getElementById("a");
+                a.innerHTML = "<p>ok</p>";
+                console.log(a.children.length + ":" + a.firstChild.tagName);
+
+                const b = document.getElementById("b");
+                const observer = new MutationObserver(() => {});
+                observer.observe(b, { childList: true });
+                b.innerHTML = "";
+                const removed = [];
+                for (const r of observer.takeRecords()) {
+                    for (const n of r.removedNodes) removed.push(n.textContent);
+                }
+                console.log(b.children.length + ":" + removed.join(","));
+                "#,
+            )
+            .expect("the script should run");
+        assert_eq!(runtime.logs(), ["1:P", "0:x,y,z"]);
     }
 }
 

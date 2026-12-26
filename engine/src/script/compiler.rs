@@ -7108,7 +7108,11 @@ pub(super) fn clear_code_cache() {
 
 pub(super) fn compile_script_cached(source: &str) -> Result<Rc<Code>, ScriptError> {
     if source.len() < CODE_CACHE_MIN_BYTES || source.len() > CODE_CACHE_MAX_BYTES {
-        let script = super::parser::parse_script(source)?;
+        let script = {
+            let _profile = crate::profile::scope("script: parse");
+            super::parser::parse_script(source)?
+        };
+        let _profile = crate::profile::scope("script: compile");
         return Compiler::new(source).compile_script(&script);
     }
     let key = cache_key(source, false);
@@ -7120,10 +7124,17 @@ pub(super) fn compile_script_cached(source: &str) -> Result<Rc<Code>, ScriptErro
         let text: Rc<str> = Rc::from(source);
         Some(template.fresh_copy(&text))
     }) {
+        crate::profile::count("script: compile cache hit");
         return Ok(copy);
     }
-    let script = super::parser::parse_script(source)?;
-    let template = Compiler::new(source).compile_script(&script)?;
+    let script = {
+        let _profile = crate::profile::scope("script: parse");
+        super::parser::parse_script(source)?
+    };
+    let template = {
+        let _profile = crate::profile::scope("script: compile");
+        Compiler::new(source).compile_script(&script)?
+    };
     // reuse template.text on first compile; cache hits allocate fresh text for debugger isolation
     let copy = template.fresh_copy(&template.text);
     CODE_CACHE.with(|cache| {
@@ -7136,7 +7147,11 @@ pub(super) fn compile_script_cached(source: &str) -> Result<Rc<Code>, ScriptErro
 
 pub(super) fn compile_module_cached(source: &str) -> Result<ModuleCode, ScriptError> {
     if source.len() < CODE_CACHE_MIN_BYTES || source.len() > CODE_CACHE_MAX_BYTES {
-        let module = super::parser::parse_module(source)?;
+        let module = {
+            let _profile = crate::profile::scope("script: parse");
+            super::parser::parse_module(source)?
+        };
+        let _profile = crate::profile::scope("script: compile");
         return Compiler::new(source).compile_module(&module);
     }
     let key = cache_key(source, true);
@@ -7148,10 +7163,17 @@ pub(super) fn compile_module_cached(source: &str) -> Result<ModuleCode, ScriptEr
         let text: Rc<str> = Rc::from(source);
         Some(template.fresh_copy(&text))
     }) {
+        crate::profile::count("script: module cache hit");
         return Ok(copy);
     }
-    let module = super::parser::parse_module(source)?;
-    let template = Compiler::new(source).compile_module(&module)?;
+    let module = {
+        let _profile = crate::profile::scope("script: parse");
+        super::parser::parse_module(source)?
+    };
+    let template = {
+        let _profile = crate::profile::scope("script: compile");
+        Compiler::new(source).compile_module(&module)?
+    };
     let copy = template.fresh_copy(&template.code.text);
     CODE_CACHE.with(|cache| {
         cache
