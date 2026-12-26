@@ -4,8 +4,9 @@ use super::{
 };
 use crate::css::{Shared, Stylesheet};
 use crate::dom::{Document, NodeId};
-use crate::image::Image;
+use crate::font::FontSet;
 use crate::layout::{ImageLayer, LayoutBox, LayoutDocument, Size, layout_with_state};
+use crate::paint::FramedPicture;
 use crate::script::{FramePaint, LayoutInputs};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,7 +34,9 @@ pub(super) struct FramePicture {
     wake: Option<u64>,
     // how many of the pictures layout sent for had come
     drawn_pictures: u64,
-    image: Arc<Image>,
+    fonts: Rc<FontSet>,
+    font_changes: u64,
+    shown: FramedPicture,
 }
 
 fn collect_frames<'a>(layout: &'a LayoutBox, frames: &mut Vec<&'a LayoutBox>) {
@@ -144,7 +147,7 @@ impl Browser {
             {
                 layers.push(ImageLayer {
                     node,
-                    image: picture.image.clone(),
+                    image: picture.shown.image.clone(),
                     background: None,
                     captions: None,
                 });
@@ -234,7 +237,7 @@ impl Browser {
             }
             self.image_under(page, &paint.base, &policies, reference, "")
         };
-        let _fonts = crate::font::use_fonts(fonts, scale);
+        let _fonts = crate::font::use_fonts(fonts.clone(), scale);
         let now = page.runtime.now();
         let drawn_pictures = page.runtime.drawn_pictures();
         let kept = held.as_ref().filter(|held| {
@@ -302,13 +305,24 @@ impl Browser {
         }
         let mut layers = paint.layers;
         layers.extend(animation_layers(page, &layout));
-        let image = held
-            .as_ref()
-            .filter(|held| {
-                Rc::ptr_eq(&held.layout, &layout) && same_pictures(&held.layers, &layers)
-            })
-            .map(|held| held.image.clone())
-            .unwrap_or_else(|| Arc::new(crate::paint::paint_frame_image(&layout, &layers, scale)));
+        let font_changes = fonts.web_face_changes();
+        let shown = match held {
+            Some(held)
+                if Rc::ptr_eq(&held.layout, &layout) && same_pictures(&held.layers, &layers) =>
+            {
+                held.shown
+            }
+            Some(held)
+                if held.viewport == viewport
+                    && held.scale == scale
+                    && Rc::ptr_eq(&held.fonts, &fonts)
+                    && held.font_changes == font_changes =>
+            {
+                held.shown
+                    .repaint((&held.layout, &held.layers), (&layout, &layers))
+            }
+            _ => FramedPicture::paint(&layout, &layers, scale),
+        };
         let (change_stamp, rules_version) = (document.change_stamp(), document.rules_version());
         drop(document);
         Some(FramePicture {
@@ -328,7 +342,9 @@ impl Browser {
             layers,
             wake,
             drawn_pictures,
-            image,
+            fonts,
+            font_changes,
+            shown,
         })
     }
 

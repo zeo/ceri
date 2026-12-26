@@ -8188,41 +8188,92 @@ pub(crate) fn paint_subtree_image(
     canvas_image(&canvas)
 }
 
-pub(crate) fn paint_frame_image(
-    layout: &LayoutDocument,
-    layers: &[ImageLayer],
-    scale: f32,
-) -> Image {
-    let canvas = paint_frame(layout, layers, scale, false, Color::transparent());
-    canvas_image(&canvas)
+// a frame inside a page, with the picture of it that page shows
+pub(crate) struct FramedPicture {
+    canvas: Canvas,
+    pub(crate) image: std::sync::Arc<Image>,
+}
+
+impl FramedPicture {
+    pub(crate) fn paint(layout: &LayoutDocument, layers: &[ImageLayer], scale: f32) -> Self {
+        let canvas = paint_frame(layout, layers, scale, false, Color::transparent());
+        let image = std::sync::Arc::new(canvas_image(&canvas));
+        Self { canvas, image }
+    }
+
+    // the same frame laid out anew at the same size, painted again only where it changed
+    pub(crate) fn repaint(
+        mut self,
+        before: (&LayoutDocument, &[ImageLayer]),
+        after: (&LayoutDocument, &[ImageLayer]),
+    ) -> Self {
+        let areas = match damage(before, after, &[]) {
+            Damage::Nothing => return self,
+            Damage::Areas(areas) => areas,
+            Damage::Everything => return Self::paint(after.0, after.1, self.canvas.scale),
+        };
+        let last = self.canvas.revision.id;
+        repaint_areas(&mut self.canvas, after.0, after.1, &areas);
+        if self.canvas.revision.id == last {
+            return self;
+        }
+        let Some((_, boxes)) = self.canvas.revision.changed else {
+            self.image = std::sync::Arc::new(canvas_image(&self.canvas));
+            return self;
+        };
+        let mut pixels = self.image.pixels.clone();
+        let width = self.canvas.width() as usize;
+        let shown = self.canvas.rgba_pixels().as_chunks::<4>().0;
+        for [left, top, right, bottom] in boxes.iter() {
+            for row in top as usize..bottom as usize {
+                let row = row * width + left as usize..row * width + right as usize;
+                for (pixel, &shown) in pixels[row.clone()].iter_mut().zip(&shown[row]) {
+                    *pixel = straight_color(shown);
+                }
+            }
+        }
+        self.image = std::sync::Arc::new(Image {
+            pixels,
+            ..blank_image(&self.canvas)
+        });
+        if cfg!(feature = "recheck") {
+            let whole = Self::paint(after.0, after.1, self.canvas.scale);
+            assert!(
+                self.image.pixels == whole.image.pixels,
+                "a frame painted over its last picture differs from a whole paint"
+            );
+        }
+        self
+    }
+}
+
+fn blank_image(canvas: &Canvas) -> Image {
+    Image {
+        width: canvas.width(),
+        height: canvas.height(),
+        pixels: Vec::new(),
+        levels: Default::default(),
+        vector: None,
+    }
 }
 
 pub(crate) fn canvas_image(canvas: &Canvas) -> Image {
-    let w = canvas.width();
-    let h = canvas.height();
-    let pixels = canvas
-        .rgba_pixels()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&[r, g, b, a]| {
-            if a == 0 {
-                Color::transparent()
-            } else if a == 255 {
-                Color::opaque(r, g, b)
-            } else {
-                let alpha = u32::from(a);
-                let straight = |c: u8| ((u32::from(c) * 255 + alpha / 2) / alpha).min(255) as u8;
-                Color::rgba(straight(r), straight(g), straight(b), a)
-            }
-        })
-        .collect();
+    let shown = canvas.rgba_pixels().as_chunks::<4>().0;
     Image {
-        width: w,
-        height: h,
-        pixels,
-        levels: Default::default(),
-        vector: None,
+        pixels: shown.iter().copied().map(straight_color).collect(),
+        ..blank_image(canvas)
+    }
+}
+
+fn straight_color([r, g, b, a]: [u8; 4]) -> Color {
+    if a == 0 {
+        Color::transparent()
+    } else if a == 255 {
+        Color::opaque(r, g, b)
+    } else {
+        let alpha = u32::from(a);
+        let straight = |c: u8| ((u32::from(c) * 255 + alpha / 2) / alpha).min(255) as u8;
+        Color::rgba(straight(r), straight(g), straight(b), a)
     }
 }
 

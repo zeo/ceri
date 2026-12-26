@@ -17399,6 +17399,55 @@ bb</pre>
     }
 
     #[test]
+    fn a_page_in_a_frame_painted_over_its_last_picture_matches_a_whole_paint() {
+        let mut browser = Browser::new(bundle(
+            r##"<body style="margin: 0; background: linear-gradient(#fed, #def)">
+            <iframe id="frame" width="300" height="200" srcdoc='<style>
+            body { margin: 0 } .glow { box-shadow: 0 0 9px 3px #39f8; border-radius: 9px }
+            div { margin: 6px } .fade { opacity: 0.4; background: #c33 }
+            </style><div id="a">first</div><div id="b" class="glow">second</div>
+            <div id="c" style="height: 40px; overflow: auto"><p>1</p><p>2</p><p>3</p></div>'></iframe>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 400.0,
+            height: 320.0,
+        };
+        let mut held = browser.paint(viewport).unwrap();
+        for change in [
+            "a.className = 'fade'",
+            "b.textContent = 'words long enough to wrap in the frame they are shown in, twice'",
+            "a.className = ''",
+            "c.scrollTop = 25",
+            "a.append(document.createElement('hr')), c.className = 'glow'",
+            "b.remove()",
+            "body.style.background = '#1238'",
+            "a.style.transform = 'rotate(4deg)'",
+            "a.firstChild.data = 'last'",
+        ] {
+            browser
+                .evaluate_script(&format!(
+                    "with (document.getElementById('frame').contentWindow) with (document) {{
+                        const [a, b, c] = ['a', 'b', 'c'].map(id => getElementById(id)); {change} }}"
+                ))
+                .expect("script should run");
+            let frame = browser.paint(viewport).unwrap();
+            let page = browser.page.as_ref().unwrap();
+            page.frame_pictures.borrow_mut().clear();
+            *browser.painted.borrow_mut() = None;
+            let whole = browser.paint(viewport).unwrap();
+            assert!(frame.rgba_pixels() == whole.rgba_pixels(), "after {change}");
+            assert!(
+                held.rgba_pixels() != frame.rgba_pixels(),
+                "{change} should show"
+            );
+            held = whole;
+        }
+    }
+
+    #[test]
     fn a_frame_still_held_is_left_alone_and_the_one_before_it_is_painted_over() {
         let viewport = Size {
             width: 320.0,
