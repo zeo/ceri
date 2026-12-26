@@ -15092,6 +15092,66 @@ mod tests {
     }
 
     #[test]
+    fn methods_of_strings_and_arrays_stay_quick_and_true_once_a_page_adds_many() {
+        let document = crate::dom::Document::parse("<p id='out'></p>").expect("doc");
+        let document = Rc::new(RefCell::new(document));
+        let mut rt = ScriptRuntime::new(document.clone());
+        rt.execute(
+            r#"
+            for (let i = 0; i < 90; i++) {
+                const added = { value: () => i, configurable: true, writable: true };
+                Object.defineProperty(String.prototype, "added" + i, added);
+                Object.defineProperty(Array.prototype, "added" + i, added);
+            }
+            const seen = [];
+            function read(text, list) { return text.charAt(1) + text.length + list.at(0) + list.length + text.added70(); }
+            function hot() {
+                let last = "";
+                for (let i = 0; i < 300; i++) last = read("abc", [7, 8]);
+                seen.push(last);
+            }
+            hot();
+            const { charAt } = String.prototype;
+            const { at } = Array.prototype;
+            String.prototype.charAt = () => "x";
+            hot();
+            Array.prototype.at = () => "y";
+            hot();
+            String.prototype.later = 1;
+            delete String.prototype.added3;
+            Array.prototype.later = 1;
+            delete Array.prototype.added3;
+            hot();
+            Object.defineProperty(String.prototype, "charAt", { get() { return () => "g" + this.length; }, configurable: true });
+            hot();
+            delete Array.prototype.at;
+            try { hot(); } catch (error) { seen.push(error.name); }
+            Array.prototype.at = at;
+            Object.defineProperty(String.prototype, "charAt", { value: charAt, configurable: true, writable: true });
+            hot();
+            seen.push(typeof "abc".nothing, "abc"[1], typeof "abc"[5], "".length);
+            document.getElementById("out").textContent = seen.join("|");
+            "#,
+        )
+        .expect("script");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).unwrap(),
+            "b37270|x37270|x3y270|x3y270|g33y270|TypeError|b37270|undefined|b|undefined|0"
+        );
+        for prototype in [
+            &rt.intrinsics.string_prototype,
+            &rt.intrinsics.array_prototype,
+        ] {
+            assert_ne!(
+                prototype.borrow().shape_id(),
+                0,
+                "compiled code can go by it"
+            );
+        }
+    }
+
+    #[test]
     fn jit_direct_getters_length_ics_and_array_callbacks() {
         let out = run_js(
             r#"

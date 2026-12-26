@@ -3124,10 +3124,11 @@ impl JsObject {
     }
 
     pub(super) fn record_array_method_ic(prototype: &ObjectHandle, key: &str, ic: &PropIc) {
+        Self::name_own_shape(prototype);
         let Ok(object) = prototype.try_borrow() else {
             return;
         };
-        if object.shape.own || matches!(object.class, ObjectClass::Proxy(_)) {
+        if matches!(object.class, ObjectClass::Proxy(_)) {
             return;
         }
         if let Some(index) = object.shape.position(key)
@@ -3147,10 +3148,11 @@ impl JsObject {
     }
 
     pub(super) fn record_string_method_ic(prototype: &ObjectHandle, key: &str, ic: &PropIc) {
+        Self::name_own_shape(prototype);
         let Ok(object) = prototype.try_borrow() else {
             return;
         };
-        if object.shape.own || matches!(object.class, ObjectClass::Proxy(_)) {
+        if matches!(object.class, ObjectClass::Proxy(_)) {
             return;
         }
         if let Some(index) = object.shape.position(key)
@@ -3353,9 +3355,24 @@ impl JsObject {
         // the shape it noted
         if !self.shape.own || Rc::strong_count(&self.shape) > 1 || Rc::weak_count(&self.shape) > 0 {
             self.shape = Rc::new(self.shape.own_copy());
-            self.shape_id = 0;
         }
-        Rc::get_mut(&mut self.shape).expect("an own shape has no other holder")
+        // compiled code goes by the id alone, so a changed shape gives up the one it had
+        self.shape_id = 0;
+        let shape = Rc::get_mut(&mut self.shape).expect("an own shape has no other holder");
+        shape.id = 0;
+        shape
+    }
+
+    // gives a prototype's own shape an id, by which compiled code knows it until it changes
+    fn name_own_shape(holder: &ObjectHandle) {
+        let unnamed = |object: &JsObject| object.shape.own && object.shape_id == 0;
+        if !holder.try_borrow().is_ok_and(|object| unnamed(&object)) {
+            return;
+        }
+        let mut object = holder.borrow_mut();
+        let mut shape = object.shape.own_copy();
+        shape.id = next_shape_id();
+        object.set_shape(Rc::new(shape));
     }
 
     #[inline]

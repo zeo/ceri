@@ -1597,6 +1597,15 @@ impl ScriptRuntime {
                     .expect("primitives have prototypes");
                 self.ordinary_get_tail(prototype, key, value)
             }
+            // a method of all strings, unlike a character or the length of this one
+            Value::String(_)
+                if key != "length"
+                    && array_index(key).is_none()
+                    && self.intrinsics.string_prototype.borrow().contains_key(key) =>
+            {
+                let prototype = self.intrinsics.string_prototype.clone();
+                self.ordinary_get_tail(prototype, key, value)
+            }
             _ => self.get_property(value, key).map(GetOutcome::Value),
         }
     }

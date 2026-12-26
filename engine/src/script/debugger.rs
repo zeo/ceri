@@ -1330,9 +1330,11 @@ fn line_starts(text: &str) -> Vec<usize> {
     starts
 }
 
+// a minified script is one line of a million letters, so this goes by bytes: a character has
+// one that is no continuation, and one of two units starts at 0xf0 or above
 fn utf16_length(text: &str) -> u32 {
-    text.chars()
-        .map(|character| character.len_utf16() as u32)
+    text.bytes()
+        .map(|byte| u32::from(byte as i8 >= -0x40) + u32::from(byte >= 0xf0))
         .sum()
 }
 
@@ -1362,6 +1364,17 @@ mod tests {
 
     #[test]
     fn places_count_lines_as_the_protocol_does_and_columns_in_utf16() {
+        for text in [
+            "",
+            "abc",
+            "\u{7f}\u{80}\u{7ff}\u{800}\u{ffff}",
+            "a\u{10000}\u{10ffff}é",
+        ] {
+            assert_eq!(
+                super::utf16_length(text) as usize,
+                text.encode_utf16().count()
+            );
+        }
         let inline = script("a\r\nb\rc\n\u{1f600}d", 4, 8);
         assert_eq!(inline.location(0), (4, 8));
         assert_eq!(inline.location(3), (5, 0));
