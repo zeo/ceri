@@ -3229,8 +3229,9 @@ struct Cascades {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HasAnswers {
-    // by element and the :has() argument's place among the sheets' anchors
-    known: HashMap<(NodeId, usize), bool>,
+    // an element that answers yes, by the one asked and the :has() argument's place among the
+    // sheets' anchors
+    known: HashMap<(NodeId, usize), Option<NodeId>>,
     // whether the elements that hold much of the page were asked since the last clearing
     seeded: bool,
 }
@@ -3241,8 +3242,10 @@ impl HasAnswers {
         self.seeded = false;
     }
 
+    // writes to an element out of the tree are not heard of
     fn forget_removed(&mut self, document: &Document) {
-        self.known.retain(|(node, _), _| document.contains(*node));
+        self.known
+            .retain(|(node, _), _| document.is_connected(*node));
     }
 }
 
@@ -8762,6 +8765,8 @@ struct HasAnchor {
     keys: std::collections::BTreeSet<String>,
     // its argument reads text or the style attribute, whose writes note no changed key
     unnoted: bool,
+    // whether only a write to an element that answers, or above it, can turn a no into a yes
+    from_above: bool,
     relative: RelativeSelector,
 }
 
@@ -8868,6 +8873,7 @@ fn collect_compound_has_anchors(
                         effect,
                         keys,
                         unnoted: relative.selector.reads_unversioned(),
+                        from_above: relative.answers_from_above(),
                         relative: relative.clone(),
                     });
                 }
@@ -15965,7 +15971,7 @@ impl Stylesheet {
                 };
                 for (index, anchor) in anchors.iter().enumerate() {
                     if anchor.matches_element(element) {
-                        let answer = anchor.relative.matches_from_anchor(document, node, state);
+                        let answer = anchor.relative.found_from_anchor(document, node, state);
                         answers.known.insert((node, index), answer);
                     }
                 }
@@ -16052,19 +16058,56 @@ impl Stylesheet {
                     }
                 }
             };
-            // where the last answers are kept, an element is reached only if its answer moved
-            let mut asked = HashMap::default();
-            let mut reach = |candidate: NodeId, index: usize, anchor: &HasAnchor| {
-                let moved = match &mut answers {
-                    None => true,
-                    Some((kept, state)) => *asked.entry((candidate, index)).or_insert_with(|| {
-                        let now = anchor
-                            .relative
-                            .matches_from_anchor(document, candidate, state);
-                        kept.known.insert((candidate, index), now) != Some(now)
-                    }),
+            if let Some((kept, _)) = &mut answers {
+                // one that a write kept from matching is not asked about the writes below it
+                let own: crate::hashing::HashSet<NodeId> = written.iter().copied().collect();
+                kept.known.retain(|&(node, index), _| {
+                    !own.contains(&node)
+                        || document
+                            .element(node)
+                            .is_some_and(|element| anchors[index].matches_element(element))
+                });
+            }
+            // where the last answers are kept, an element is reached only if its answer moved.
+            // the value tells an answer that stands from a no that the next write can turn
+            let mut asked: HashMap<(NodeId, usize), bool> = HashMap::default();
+            let mut reach = |candidate: NodeId, index: usize, anchor: &HasAnchor, node: NodeId| {
+                let Some((kept, state)) = &mut answers else {
+                    push_effect(candidate, anchor.effect);
+                    return;
                 };
-                if moved {
+                let key = (candidate, index);
+                let relative = &anchor.relative;
+                let stands = asked.get(&key).copied();
+                if stands == Some(true) {
+                    return;
+                }
+                let before = kept.known.get(&key).copied();
+                let turnable = before == Some(None) && anchor.from_above;
+                let found = match (before, since) {
+                    (Some(Some(found)), _)
+                        if relative.holds_for(found, document, candidate, state) =>
+                    {
+                        Some(found)
+                    }
+                    (_, Some(since)) if turnable => {
+                        if !document.reaches_below_since(node, since) {
+                            None
+                        } else if anchor.relation == HasRelation::Child && node != candidate {
+                            Some(node).filter(|&node| {
+                                relative.holds_for(node, document, candidate, state)
+                            })
+                        } else {
+                            std::iter::once(node)
+                                .chain(document.descendants(node))
+                                .find(|&node| relative.holds_for(node, document, candidate, state))
+                        }
+                    }
+                    _ => relative.found_from_anchor(document, candidate, state),
+                };
+                asked.insert(key, found.is_some() || !turnable);
+                kept.known.insert(key, found);
+                if before.is_none_or(|before| before.is_some() != found.is_some()) {
                     push_effect(candidate, anchor.effect);
                 }
             };
@@ -16093,13 +16136,13 @@ impl Stylesheet {
                                 && let Some(el) = document.element(node)
                                 && anchor.matches_element(el)
                             {
-                                reach(node, index, anchor);
+                                reach(node, index, anchor, node);
                             }
                             if let Some(parent) = document.parent_element(node)
                                 && let Some(el) = document.element(parent)
                                 && anchor.matches_element(el)
                             {
-                                reach(parent, index, anchor);
+                                reach(parent, index, anchor, node);
                             }
                         }
                         HasRelation::Descendant => {
@@ -16113,7 +16156,7 @@ impl Stylesheet {
                                 if let Some(el) = document.element(above)
                                     && anchor.matches_element(el)
                                 {
-                                    reach(above, index, anchor);
+                                    reach(above, index, anchor, node);
                                 }
                                 cur = document.parent(above);
                             }
@@ -16123,14 +16166,14 @@ impl Stylesheet {
                                 && let Some(el) = document.element(prev)
                                 && anchor.matches_element(el)
                             {
-                                reach(prev, index, anchor);
+                                reach(prev, index, anchor, node);
                             }
                             if !attr_only {
                                 for child in document.element_children(node) {
                                     if let Some(el) = document.element(child)
                                         && anchor.matches_element(el)
                                     {
-                                        reach(child, index, anchor);
+                                        reach(child, index, anchor, node);
                                     }
                                 }
                             }
@@ -16141,7 +16184,7 @@ impl Stylesheet {
                                 if let Some(el) = document.element(sib)
                                     && anchor.matches_element(el)
                                 {
-                                    reach(sib, index, anchor);
+                                    reach(sib, index, anchor, node);
                                 }
                                 prev = document.element_sibling(sib, false);
                             }
@@ -16150,7 +16193,7 @@ impl Stylesheet {
                                     if let Some(el) = document.element(child)
                                         && anchor.matches_element(el)
                                     {
-                                        reach(child, index, anchor);
+                                        reach(child, index, anchor, node);
                                     }
                                 }
                             }
@@ -16162,7 +16205,7 @@ impl Stylesheet {
                                     && let Some(el) = document.element(prev)
                                     && anchor.matches_element(el)
                                 {
-                                    reach(prev, index, anchor);
+                                    reach(prev, index, anchor, node);
                                 }
                                 cur = document.parent(above);
                             }
@@ -16175,7 +16218,7 @@ impl Stylesheet {
                                     if let Some(el) = document.element(sib)
                                         && anchor.matches_element(el)
                                     {
-                                        reach(sib, index, anchor);
+                                        reach(sib, index, anchor, node);
                                     }
                                     prev = document.element_sibling(sib, false);
                                 }
@@ -16183,6 +16226,20 @@ impl Stylesheet {
                             }
                         }
                     }
+                }
+            }
+            if cfg!(feature = "recheck")
+                && let Some((kept, state)) = &answers
+            {
+                for (candidate, index) in asked.into_keys() {
+                    let relative = &anchors[index].relative;
+                    assert_eq!(
+                        kept.known[&(candidate, index)].is_some(),
+                        relative
+                            .found_from_anchor(document, candidate, state)
+                            .is_some(),
+                        "a kept :has() answer went stale"
+                    );
                 }
             }
             Some(roots)
@@ -19394,6 +19451,18 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
 }
 
 impl CompoundSelector {
+    // whether matching reads nothing but the element's own name and attributes
+    fn reads_only_itself(&self) -> bool {
+        self.shadow_pseudo.is_none()
+            && self.pseudo_element.is_none()
+            && self.pseudo_classes.iter().all(|class| match class {
+                PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => list
+                    .iter()
+                    .all(|inner| matches!(&inner.parts[..], [one] if one.compound.reads_only_itself())),
+                _ => false,
+            })
+    }
+
     fn reads_unversioned(&self) -> bool {
         self.attributes.iter().any(|attribute| {
             let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) =
@@ -20099,11 +20168,52 @@ fn sibling_position(
 }
 
 impl RelativeSelector {
-    #[cfg_attr(debug_assertions, inline(never))]
     fn matches_from_anchor(&self, document: &Document, anchor: NodeId, state: &StyleState) -> bool {
+        self.found_from_anchor(document, anchor, state).is_some()
+    }
+
+    // whether every part looks only at an element itself and at those above it, reading nothing
+    // that changes without a write to one of them
+    fn answers_from_above(&self) -> bool {
+        matches!(self.combinator, Combinator::Child | Combinator::Descendant)
+            && self.selector.parts.iter().all(|part| {
+                !matches!(
+                    part.combinator,
+                    Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+                ) && part.compound.reads_only_itself()
+            })
+    }
+
+    // whether an element answers the :has() of the one asked
+    fn holds_for(
+        &self,
+        node: NodeId,
+        document: &Document,
+        anchor: NodeId,
+        state: &StyleState,
+    ) -> bool {
+        let Some(last) = self.selector.parts.len().checked_sub(1) else {
+            return false;
+        };
+        let stop_ancestor = match self.combinator {
+            Combinator::Child | Combinator::Descendant => Some(anchor),
+            Combinator::NextSibling | Combinator::SubsequentSibling => document.parent(anchor),
+        };
+        node != anchor
+            && self.matches_relative_part(last, node, anchor, stop_ancestor, document, state)
+    }
+
+    // the first element found that answers the :has() of the one asked
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn found_from_anchor(
+        &self,
+        document: &Document,
+        anchor: NodeId,
+        state: &StyleState,
+    ) -> Option<NodeId> {
         let parts = &self.selector.parts;
         if parts.is_empty() {
-            return false;
+            return None;
         }
         // single-compound fast path avoids extra backtracking state
         if parts.len() == 1 {
@@ -20114,20 +20224,24 @@ impl RelativeSelector {
                     .is_some_and(|el| compound.matches(el, document, candidate, state))
             };
             return match self.combinator {
-                Combinator::Descendant => document.descendants(anchor).any(matches_one),
-                Combinator::Child => document.element_children(anchor).any(matches_one),
+                Combinator::Descendant => {
+                    document.descendants(anchor).find(|&one| matches_one(one))
+                }
+                Combinator::Child => document
+                    .element_children(anchor)
+                    .find(|&one| matches_one(one)),
                 Combinator::NextSibling => document
                     .element_sibling(anchor, true)
-                    .is_some_and(matches_one),
+                    .filter(|&one| matches_one(one)),
                 Combinator::SubsequentSibling => {
                     let mut sibling = document.element_sibling(anchor, true);
                     while let Some(candidate) = sibling {
                         if matches_one(candidate) {
-                            return true;
+                            return Some(candidate);
                         }
                         sibling = document.element_sibling(candidate, true);
                     }
-                    false
+                    None
                 }
             };
         }
@@ -20146,53 +20260,53 @@ impl RelativeSelector {
             self.matches_relative_part(last, candidate, anchor, stop_ancestor, document, state)
         };
         match self.combinator {
-            Combinator::Child if !descends_after => {
-                document.element_children(anchor).any(check_candidate)
-            }
+            Combinator::Child if !descends_after => document
+                .element_children(anchor)
+                .find(|&one| check_candidate(one)),
             Combinator::Child | Combinator::Descendant => document
                 .descendants(anchor)
                 .filter(|&candidate| document.is_element(candidate))
-                .any(check_candidate),
+                .find(|&one| check_candidate(one)),
             Combinator::NextSibling if !descends_after => {
                 // sibling-only chain starting from + only visits following siblings of anchor
                 let mut sibling = document.element_sibling(anchor, true);
                 while let Some(candidate) = sibling {
                     if check_candidate(candidate) {
-                        return true;
+                        return Some(candidate);
                     }
                     sibling = document.element_sibling(candidate, true);
                 }
-                false
+                None
             }
-            Combinator::NextSibling => document.element_sibling(anchor, true).is_some_and(|next| {
+            Combinator::NextSibling => document.element_sibling(anchor, true).and_then(|next| {
                 document
                     .descendants(next)
                     .filter(|&candidate| document.is_element(candidate))
-                    .any(check_candidate)
+                    .find(|&one| check_candidate(one))
             }),
             Combinator::SubsequentSibling if !descends_after => {
                 let mut sibling = document.element_sibling(anchor, true);
                 while let Some(candidate) = sibling {
                     if check_candidate(candidate) {
-                        return true;
+                        return Some(candidate);
                     }
                     sibling = document.element_sibling(candidate, true);
                 }
-                false
+                None
             }
             Combinator::SubsequentSibling => {
                 let mut sibling = document.element_sibling(anchor, true);
                 while let Some(sib) = sibling {
-                    if document
+                    let found = document
                         .descendants(sib)
                         .filter(|&candidate| document.is_element(candidate))
-                        .any(check_candidate)
-                    {
-                        return true;
+                        .find(|&one| check_candidate(one));
+                    if found.is_some() {
+                        return found;
                     }
                     sibling = document.element_sibling(sib, true);
                 }
-                false
+                None
             }
         }
     }

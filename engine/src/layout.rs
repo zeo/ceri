@@ -11376,6 +11376,7 @@ fn drop_reached_answers(
         && kept.table_auto_rows.is_empty()
         && kept.counters.walked.is_empty()
     {
+        kept.has_answers.clear();
         kept.writes.forget(document);
         return;
     }
@@ -37790,12 +37791,13 @@ mod tests {
     #[test]
     fn a_layout_that_keeps_answers_matches_one_from_nothing_where_selectors_look_up_or_read_attributes()
      {
-        const RULES: [&str; 5] = [
+        const RULES: [&str; 6] = [
             ".hot b { padding: 3px } .wide > .row p { width: 40px } [data-k] .tall { margin: 5px } .side [data-k='1'] div { font-size: 19px }",
             "p:not(.hot .side p) { padding: 2px } :is(.wide .hot, .tall) > p { width: 60px } div:not([data-k] div) b { font-size: 18px } [class*='i'] span { padding: 1px }",
             ".hot + .side b { padding: 4px } .tall ~ [data-k] p { width: 33px } .hot p::before { content: 'x' } [data-k]::before { content: attr(data-k) }",
             "div { --edge: attr(data-k, 1px); font-size: attr(data-k type(<length>), 14px) } p { padding-left: var(--edge, 2px) } b { width: attr(aria-label type(<length>), 10px) }",
             "@scope (.hot) to (.side) { p { padding: 6px } :scope > b { font-size: 17px } } .wide:has(.hot) p { width: 70px } [data-k]:has(> p) b { padding: 2px } .side.hot { --edge: 4px } p { margin-top: var(--edge, 0) }",
+            "#root:has(.hot .tall) p { width: 44px } .wide:has(> .side > p) { padding: 2px } div:has([data-k='1'] b:not(.hot)) { --edge: 3px } .side:has(.hot + p) b { padding: 1px } .hot:has(> b, .row span) { font-size: 17px } p { padding-left: var(--edge, 0) }",
         ];
         for rules in RULES {
             check_kept_layouts_after_writes(

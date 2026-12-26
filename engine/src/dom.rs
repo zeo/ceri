@@ -2037,6 +2037,16 @@ impl Document {
         written
     }
 
+    // whether a write after the stamp reaches what lies below the node, new children being
+    // written themselves
+    pub(crate) fn reaches_below_since(&self, node: NodeId, stamp: u64) -> bool {
+        self.data(node).is_some_and(|data| {
+            data.written > stamp
+                || data.attributed > stamp
+                || data.relisted > stamp && !self.stays_filled_since(node, stamp)
+        })
+    }
+
     pub(crate) fn identity(&self) -> u64 {
         self.identity.0
     }
