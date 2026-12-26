@@ -11340,6 +11340,8 @@ fn settle_write(node: NodeId, style: &Style) {
 
 thread_local! {
     static KEPT: std::cell::RefCell<KeptAnswers> = std::cell::RefCell::default();
+    static KEPT_ASIDE: std::cell::RefCell<crate::css::Aside<KeptAnswers>> =
+        const { std::cell::RefCell::new(crate::css::Aside::new()) };
 }
 
 // the answer kept for the inputs when it is from this pass or still stands, and whether it
@@ -11470,6 +11472,15 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         // a layout inside another has its own document, so the outer answers step aside
         let outer = kept.pass.is_some().then(|| std::mem::take(&mut *kept));
         let lasting = outer.is_none() && !crate::css::is_print_media();
+        if lasting {
+            let identity = document.identity();
+            let about = |kept: &KeptAnswers| {
+                (kept.under.as_ref()).is_some_and(|(under, _)| under.document == identity)
+            };
+            KEPT_ASIDE.with(|aside| {
+                (aside.borrow_mut()).bring(&mut kept, about, KeptAnswers::default);
+            });
+        }
         let hovered_chain = state.hovered_chain(document);
         let fonts = crate::font::active_fonts();
         let under = lasting.then(|| KeptUnder {
@@ -37490,6 +37501,16 @@ const TEXT_WIDTH_SLOTS: usize = 4096;
 const MAX_TEXT_WIDTH_SLOTS: usize = 65_536;
 
 impl TextWidthCache {
+    fn new() -> Self {
+        Self {
+            font: std::rc::Weak::new(),
+            changes: 0,
+            scale_bits: 0,
+            slots: text_width_slots(TEXT_WIDTH_SLOTS),
+            evicted: 0,
+        }
+    }
+
     fn slot(&mut self, hash: u64) -> &mut TextWidthSlot {
         let index = hash as usize & (self.slots.len() - 1);
         &mut self.slots[index]
@@ -37521,13 +37542,9 @@ fn text_width_slots(count: usize) -> Box<[TextWidthSlot]> {
 
 thread_local! {
     static TEXT_WIDTH_CACHE: std::cell::RefCell<TextWidthCache> =
-        std::cell::RefCell::new(TextWidthCache {
-            font: std::rc::Weak::new(),
-            changes: 0,
-            scale_bits: 0,
-            slots: text_width_slots(TEXT_WIDTH_SLOTS),
-            evicted: 0,
-        });
+        std::cell::RefCell::new(TextWidthCache::new());
+    static TEXT_WIDTHS_ASIDE: std::cell::RefCell<crate::css::Aside<TextWidthCache>> =
+        const { std::cell::RefCell::new(crate::css::Aside::new()) };
 }
 
 // the room word-spacing adds to the spaces of some text
@@ -37574,6 +37591,17 @@ fn measure_text(
             || cache.changes != changes
             || cache.scale_bits != scale_bits
         {
+            let kept = |cache: &TextWidthCache| {
+                std::ptr::eq(cache.font.as_ptr(), fonts_ptr)
+                    && cache.changes == changes
+                    && cache.scale_bits == scale_bits
+            };
+            TEXT_WIDTHS_ASIDE.with(|aside| {
+                (aside.borrow_mut()).bring(&mut cache, kept, TextWidthCache::new);
+            });
+            if kept(&cache) {
+                return None;
+            }
             cache.font = Rc::downgrade(&fonts);
             cache.changes = changes;
             cache.scale_bits = scale_bits;

@@ -2791,6 +2791,42 @@ fn default_tag_kind(name: &str) -> u8 {
     }
 }
 
+// what is kept of the last few documents read besides the one read now: a page and the frames
+// in it are styled and laid out by turns
+pub(crate) struct Aside<T>(Vec<T>);
+
+impl<T> Aside<T> {
+    const MOST: usize = 4;
+
+    pub(crate) const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    // puts the one asked for in place of the one there, or a new one when none is kept
+    pub(crate) fn bring(
+        &mut self,
+        current: &mut T,
+        wanted: impl Fn(&T) -> bool,
+        new: impl FnOnce() -> T,
+    ) {
+        if wanted(current) {
+            return;
+        }
+        let next = match self.0.iter().position(wanted) {
+            Some(index) => self.0.remove(index),
+            None => new(),
+        };
+        if self.0.len() == Self::MOST {
+            self.0.remove(0);
+        }
+        self.0.push(std::mem::replace(current, next));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 #[derive(Default)]
 struct TransitionNodesCache {
     shared_id: u64,
@@ -2877,10 +2913,20 @@ impl KeptCascadeStyles {
             Rc::ptr_eq(&under.0, &fonts) && (under.1, under.2, under.3) == (changes, scale, evicted)
         });
         if !stands {
-            *self = Self {
-                under: Some((fonts, changes, scale, evicted)),
-                ..Self::default()
-            };
+            let under = (fonts, changes, scale, evicted);
+            CASCADE_STYLES_ASIDE.with(|aside| {
+                aside.borrow_mut().bring(
+                    self,
+                    |kept| {
+                        kept.under.as_ref().is_some_and(|kept| {
+                            Rc::ptr_eq(&kept.0, &under.0)
+                                && (kept.1, kept.2, kept.3) == (under.1, under.2, under.3)
+                        })
+                    },
+                    Self::default,
+                );
+            });
+            self.under = Some(under);
         }
         self.pass = pass;
     }
@@ -2914,6 +2960,7 @@ impl KeptCascadeStyles {
 
 thread_local! {
     static KEPT_CASCADE_STYLES: RefCell<KeptCascadeStyles> = RefCell::default();
+    static CASCADE_STYLES_ASIDE: RefCell<Aside<KeptCascadeStyles>> = const { RefCell::new(Aside::new()) };
 }
 
 enum MemoSlot {
@@ -3600,6 +3647,8 @@ pub(crate) fn forget_custom_property_passes() {
     });
     KEPT_PARTS.with(|kept| *kept.borrow_mut() = KeptParts::default());
     KEPT_CASCADE_STYLES.with(|kept| *kept.borrow_mut() = KeptCascadeStyles::default());
+    CASCADE_STYLES_ASIDE.with(|aside| aside.borrow_mut().clear());
+    CUSTOM_MAPS_ASIDE.with(|aside| aside.borrow_mut().clear());
     INHERITED_MOTION.with(|kept| *kept.borrow_mut() = InheritedMotion::default());
     TRANSITION_NODES_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -12471,7 +12520,13 @@ impl Stylesheet {
                     has_answers,
                 },
             );
-            passes.truncate(2);
+            // two for each document, as motion and layout read different states of one
+            let mut of_this = 0;
+            passes.retain(|pass| {
+                of_this += usize::from(pass.document == doc_id);
+                pass.document != doc_id || of_this <= 2
+            });
+            passes.truncate(8);
         });
     }
 
@@ -34917,18 +34972,23 @@ struct KeptCustomMaps {
 
 thread_local! {
     static KEPT_CUSTOM_MAPS: RefCell<KeptCustomMaps> = RefCell::default();
+    static CUSTOM_MAPS_ASIDE: RefCell<Aside<KeptCustomMaps>> = const { RefCell::new(Aside::new()) };
 }
 
 // starts a pass and gives the map its top elements inherit, the last pass's if it is equal
 fn begin_custom_maps(under: (u64, u64, usize), initial: BTreeMap<String, String>) -> CustomMap {
     KEPT_CUSTOM_MAPS.with(|kept| {
         let mut kept = kept.borrow_mut();
-        if kept.under != under {
-            *kept = KeptCustomMaps {
-                under,
-                ..KeptCustomMaps::default()
-            };
-        }
+        CUSTOM_MAPS_ASIDE.with(|aside| {
+            aside.borrow_mut().bring(
+                &mut kept,
+                |kept| kept.under == under,
+                || KeptCustomMaps {
+                    under,
+                    ..KeptCustomMaps::default()
+                },
+            );
+        });
         kept.pass += 1;
         match &kept.initial {
             Some(last) if **last == initial => last.clone(),
