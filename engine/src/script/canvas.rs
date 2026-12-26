@@ -1264,75 +1264,94 @@ impl CanvasContextData {
             return;
         }
         let state = &self.state;
-        let (color, sigma) = (state.shadow_color, state.shadow_blur / 2.0);
-        let reach = (sigma * 3.0).ceil() as i32;
-        let (shift_x, shift_y) = (
-            state.shadow_offset.0.round() as i32,
-            state.shadow_offset.1.round() as i32,
-        );
+        let sigma = (state.shadow_blur / 2.0).min(crate::filter::MAX_SHADOW_SIGMA);
+        let color = state.shadow_color;
         // a paint that is itself see-through casts a fainter shadow
         let strength = match paint {
             Paint::Color(color) => f32::from(color.alpha) / 255.0,
             Paint::Gradient(..) | Paint::Pattern(..) => 1.0,
         };
+        let reach = (sigma * 3.0).ceil() as i64;
         let (wide, tall) = (
-            coverage.width as i32,
-            (coverage.values.len() / coverage.width) as i32,
+            coverage.width as i64,
+            (coverage.values.len() / coverage.width) as i64,
         );
-        let (width, height) = ((wide + 2 * reach) as usize, (tall + 2 * reach) as usize);
-        let mut alpha = vec![0.0_f32; width * height];
-        for (index, &value) in coverage.values.iter().enumerate() {
-            let (x, y) = (index % coverage.width, index / coverage.width);
-            alpha[(y + reach as usize) * width + x + reach as usize] = f32::from(value) * strength;
-        }
-        if sigma > 0.0 {
-            let kernel: Vec<f32> = (-reach..=reach)
-                .map(|step| (-(step * step) as f32 / (2.0 * sigma * sigma)).exp())
-                .collect();
-            let total: f32 = kernel.iter().sum();
-            let pass = |from: &[f32], along_x: bool| {
-                let mut to = vec![0.0_f32; from.len()];
-                for y in 0..height as i32 {
-                    for x in 0..width as i32 {
-                        let mut sum = 0.0;
-                        for (weight, step) in kernel.iter().zip(-reach..=reach) {
-                            let (sx, sy) = if along_x {
-                                (x + step, y)
-                            } else {
-                                (x, y + step)
-                            };
-                            if sx >= 0 && sy >= 0 && sx < width as i32 && sy < height as i32 {
-                                sum += weight * from[sy as usize * width + sx as usize];
-                            }
-                        }
-                        to[y as usize * width + x as usize] = sum / total;
-                    }
-                }
-                to
-            };
-            alpha = pass(&pass(&alpha, true), false);
-        }
-        // the part of the shadow's box that lands on the bitmap
-        let (left, top) = (
-            coverage.left - reach + shift_x,
-            coverage.top - reach + shift_y,
-        );
-        let columns = left.max(0)..(left + width as i32).min(self.bitmap.width as i32);
-        let rows = top.max(0)..(top + height as i32).min(self.bitmap.height as i32);
+        let left = i64::from(coverage.left) + state.shadow_offset.0.round() as i64;
+        let top = i64::from(coverage.top) + state.shadow_offset.1.round() as i64;
+        // the part of the shadow's box that lands on the bitmap, the only part worked out
+        let columns = left.saturating_sub(reach).max(0)
+            ..left
+                .saturating_add(wide + reach)
+                .min(i64::from(self.bitmap.width));
+        let rows = top.saturating_sub(reach).max(0)
+            ..top
+                .saturating_add(tall + reach)
+                .min(i64::from(self.bitmap.height));
         if columns.is_empty() || rows.is_empty() {
             return;
         }
-        let mut values = Vec::with_capacity(columns.len() * rows.len());
-        for row in rows.clone() {
-            for column in columns.clone() {
-                let at = (row - top) as usize * width + (column - left) as usize;
-                values.push(alpha[at].round().clamp(0.0, 255.0) as u8);
+        let (across, down) = (
+            (columns.end - columns.start) as usize,
+            (rows.end - rows.start) as usize,
+        );
+        let mut kernel: Vec<f32> = match reach {
+            0 => vec![1.0],
+            _ => (-reach..=reach)
+                .map(|step| (-(step * step) as f32 / (2.0 * sigma * sigma)).exp())
+                .collect(),
+        };
+        let total: f32 = kernel.iter().sum();
+        for weight in &mut kernel {
+            *weight /= total;
+        }
+        let add = |to: &mut [f32], from: &[f32], weight: f32| {
+            for (to, from) in to.iter_mut().zip(from) {
+                *to += weight * from;
+            }
+        };
+        let source: Vec<f32> = coverage
+            .values
+            .iter()
+            .map(|&value| f32::from(value) * strength)
+            .collect();
+        let mut spread = vec![0.0_f32; across * tall as usize];
+        for (to, from) in spread
+            .chunks_exact_mut(across)
+            .zip(source.chunks_exact(coverage.width))
+        {
+            for (&weight, step) in kernel.iter().zip(-reach..) {
+                let shift = columns.start + step - left;
+                let first = (-shift).clamp(0, across as i64) as usize;
+                let last = (wide - shift).clamp(first as i64, across as i64) as usize;
+                if first < last {
+                    let start = (first as i64 + shift) as usize;
+                    add(&mut to[first..last], &from[start..], weight);
+                }
             }
         }
+        let mut values = Vec::with_capacity(across * down);
+        let mut line = vec![0.0_f32; across];
+        for row in rows.clone() {
+            line.fill(0.0);
+            for (&weight, step) in kernel.iter().zip(-reach..) {
+                let from = row + step - top;
+                if (0..tall).contains(&from) {
+                    add(
+                        &mut line,
+                        &spread[from as usize * across..][..across],
+                        weight,
+                    );
+                }
+            }
+            values.extend(
+                line.iter()
+                    .map(|value| value.round().clamp(0.0, 255.0) as u8),
+            );
+        }
         let shadow = Coverage {
-            left: columns.start,
-            top: rows.start,
-            width: columns.len(),
+            left: columns.start as i32,
+            top: rows.start as i32,
+            width: across,
             values,
         };
         self.lay(Some(shadow), &Paint::Color(color));
@@ -5749,5 +5768,40 @@ mod tests {
                 .collect();
             assert!(diffs.is_empty(), "dpr={dpr} diffs={diffs:?}");
         }
+    }
+
+    #[test]
+    fn shadows_of_any_size_cost_only_what_the_bitmap_shows() {
+        let document = crate::dom::Document::parse(
+            r#"<html><body><canvas id="c" width="40" height="40"></canvas><p id="status"></p></body></html>"#,
+        )
+        .expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r##"
+                const c = document.getElementById("c").getContext("2d");
+                const at = (x, y) => c.getImageData(x, y, 1, 1).data[3];
+                const seen = [];
+                c.shadowColor = "#000";
+                c.shadowOffsetX = 20;
+                c.fillRect(0, 0, 10, 10);
+                seen.push(at(25, 5), at(35, 5));
+                c.clearRect(0, 0, 40, 40);
+                c.shadowBlur = 4;
+                c.fillRect(0, 10, 10, 10);
+                seen.push(at(25, 15), at(30, 15) > 80 && at(30, 15) < 140, at(38, 15));
+                c.shadowBlur = 1e30;
+                c.fillRect(0, 0, 40, 40);
+                c.shadowOffsetX = c.shadowOffsetY = -1e30;
+                c.fillRect(0, 0, 40, 40);
+                document.getElementById("status").textContent = seen.join(" ");
+                "##,
+            )
+            .expect("canvas drawing should run");
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").expect("status");
+        assert_eq!(document.text_content(status), "255 0 248 true 0");
     }
 }

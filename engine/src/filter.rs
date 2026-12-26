@@ -641,6 +641,8 @@ fn apply_matrices(pixels: &mut [u8], matrices: &[&[f32; 20]]) {
 
 // skia's raster blur clamps here and rescales the image for anything larger
 const MAX_SIGMA: f32 = 135.0;
+// a shadow is blurred in one go up to here, past which it is too faint to tell apart
+pub(crate) const MAX_SHADOW_SIGMA: f32 = 532.0;
 
 fn blur(pixels: &mut [u8], (width, height): (usize, usize), sigma: f32, mirrored: bool) {
     let Some(mut pass) = ThreeBox::new(sigma.min(MAX_SIGMA)) else {

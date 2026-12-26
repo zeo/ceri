@@ -15587,7 +15587,8 @@ fn paint_text_shadow(
         }
         return;
     }
-    let reach = shadow.blur * 2.0;
+    let blur = shadow.blur.min(2.0 * crate::filter::MAX_SHADOW_SIGMA);
+    let reach = blur * 2.0;
     let area = Rect {
         x: run.x + at.0 - reach,
         y: run.y + at.1 - reach,
@@ -15599,7 +15600,7 @@ fn paint_text_shadow(
     let Some(bounds) = DeviceBounds::of(canvas, area, clip) else {
         return;
     };
-    let radius = ((shadow.blur / 2.0) * canvas.scale).round().max(1.0) as usize;
+    let radius = ((blur / 2.0) * canvas.scale).round().max(1.0) as usize;
     let margin = reach + 2.0;
     let bounds_area = Rect {
         x: canvas.shift.0 + bounds.left as f32 / canvas.scale - margin,
