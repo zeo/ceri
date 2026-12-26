@@ -1162,7 +1162,6 @@ const VALUE_TAG_ARRAY: u8 = 6;
 const VALUE_TAG_ARRAY_ITER: u8 = 7;
 const VALUE_TAG_STRING: u8 = 8;
 const VALUE_TAG_SYMBOL: u8 = 9;
-const VALUE_TAG_ELEMENT: u8 = 10;
 const VALUE_TAG_BINDING: u8 = 67;
 #[cfg(test)]
 const VALUE_TAG_CONST_BINDING: u8 = 68;

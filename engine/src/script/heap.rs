@@ -23,8 +23,8 @@ const META_GEN_MASK: u32 = 0x00FF_FFFF;
 const META_ALIVE: u32 = 1 << 24;
 const META_MARKED: u32 = 1 << 25;
 const META_PINNED: u32 = 1 << 26;
-const META_OLD: u32 = 1 << 27;
-const META_DIRTY: u32 = 1 << 28;
+pub(super) const META_OLD: u32 = 1 << 27;
+pub(super) const META_DIRTY: u32 = 1 << 28;
 const META_CACHED_SCOPE: u32 = 1 << 29;
 const META_IN_INTERIOR: u32 = 1 << 30;
 
@@ -1121,16 +1121,6 @@ impl Heap {
         if (meta & META_OLD) != 0 {
             self.scopes.mark_in_interior(entry);
         }
-    }
-
-    #[inline(always)]
-    pub(super) unsafe fn mark_object_dirty(&self, entry: *const ()) {
-        self.objects.mark_dirty(entry.cast::<Entry<JsObject>>());
-    }
-
-    #[inline(always)]
-    pub(super) unsafe fn mark_array_dirty(&self, entry: *const ()) {
-        self.arrays.mark_dirty(entry.cast::<Entry<ArrayData>>());
     }
 
     #[inline(always)]

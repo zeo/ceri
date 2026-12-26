@@ -4,7 +4,7 @@
 
 use super::ast::BinaryOperator;
 use super::compiler::{Code, Op};
-use super::heap::{Entry, Heap};
+use super::heap::{Entry, Heap, META_DIRTY, META_OLD};
 use super::object::{
     IcGetHit, JIT_FLAG_NO_PROTO_IC, JIT_FLAG_ORDINARY, JIT_FLAG_PROXY, JsObject, MONO_ARRAY_LENGTH,
     MONO_ARRAY_METHOD, MONO_COUNT, MONO_MISSING, MONO_OWN_DATA, MONO_OWN_GETTER, MONO_PROTO_DATA,
@@ -62,7 +62,6 @@ pub(super) const XMM0: u8 = 0;
 pub(super) const XMM1: u8 = 1;
 pub(super) const XMM2: u8 = 2;
 pub(super) const XMM3: u8 = 3;
-pub(super) const XMM4: u8 = 4;
 
 // condition codes for 0F 8x rel32
 pub(super) const CC_O: u8 = 0x0;
@@ -241,18 +240,19 @@ impl CallIc {
 }
 
 const _: () = assert!(std::mem::size_of::<CallIc>() == 80);
+const CALL_IC_ENTRIES: usize = 4;
 const CALL_IC_SIZE: i32 = std::mem::size_of::<CallIc>() as i32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CallIcPair {
-    entries: [CallIc; 4],
+    entries: [CallIc; CALL_IC_ENTRIES],
     next: u8,
 }
 
 impl CallIcPair {
     const EMPTY: Self = Self {
-        entries: [CallIc::EMPTY; 4],
+        entries: [CallIc::EMPTY; CALL_IC_ENTRIES],
         next: 0,
     };
 
@@ -325,7 +325,9 @@ const SCRATCH_SAVE2: i32 = 48;
 // what a slab holds before its first code
 pub(super) const SLAB_HEADER: usize = os_mem::UNWIND_HEADER;
 
-const SLAB_SIZE: usize = 65_536;
+const SLAB_SIZE: usize = 262_144;
+// where a slab of compiled functions holds its copy of the routines they share
+const SHARED_AT: usize = SLAB_HEADER.next_multiple_of(16);
 const PAGE_SIZE: usize = 4_096;
 
 #[cfg(target_os = "windows")]
@@ -487,6 +489,9 @@ mod os_mem {
     }
 }
 
+mod shared;
+use shared::{PropSite, SHARED_CODE, SHARED_COUNT, Shared, SharedCode};
+
 pub(super) struct ExecSlab {
     base: *mut u8,
     cap: usize,
@@ -505,6 +510,16 @@ impl ExecSlab {
             used: Cell::new(os_mem::UNWIND_HEADER),
             rx_end: Cell::new(0),
         })
+    }
+
+    fn alloc_linked(&self, asm: &mut Asm, shared: &SharedCode) -> Option<*const u8> {
+        let start = self.used.get().next_multiple_of(16);
+        for &(end, routine) in &asm.outer {
+            let target = SHARED_AT + shared.offsets[routine] as usize;
+            let rel = target as isize - (start + end) as isize;
+            asm.code[end - 4..end].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
+        self.alloc_slice(&asm.code)
     }
 
     // carves a 16-byte-aligned code slice with strict W^X transitions on touched pages only
@@ -552,15 +567,19 @@ pub(super) struct JitPool {
 }
 
 impl JitPool {
-    fn alloc(&mut self, code: &[u8]) -> Option<(Rc<ExecSlab>, *const u8)> {
+    // places code in a slab and links its jumps to the slab's own copy of the shared routines
+    fn alloc(&mut self, asm: &mut Asm) -> Option<(Rc<ExecSlab>, *const u8)> {
+        let shared = SHARED_CODE.with(Rc::clone);
         if let Some(slab) = self.active.as_ref()
-            && let Some(ptr) = slab.alloc_slice(code)
+            && let Some(ptr) = slab.alloc_linked(asm, &shared)
         {
             return Some((slab.clone(), ptr));
         }
-        let need = (os_mem::UNWIND_HEADER + code.len().max(1) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let need =
+            (SHARED_AT + shared.code.len() + 16 + asm.code.len()).next_multiple_of(PAGE_SIZE);
         let slab = Rc::new(ExecSlab::new(SLAB_SIZE.max(need))?);
-        let ptr = slab.alloc_slice(code)?;
+        slab.alloc_slice(&shared.code)?;
+        let ptr = slab.alloc_linked(asm, &shared)?;
         self.active = Some(slab.clone());
         self.slab_count += 1;
         Some((slab, ptr))
@@ -582,6 +601,8 @@ pub(super) struct JitCode {
     _call_ics: Box<[std::cell::UnsafeCell<CallIcPair>]>,
     _global_ics: Box<[std::cell::UnsafeCell<GlobalIc>]>,
     _shapes: Box<[Rc<super::object::Shape>]>,
+    _prop_sites: Vec<PropSite>,
+    enter: *const u8,
     ptr: *const u8,
     pc_offsets: Box<[u32]>,
 }
@@ -595,8 +616,8 @@ impl std::fmt::Debug for JitCode {
 impl JitCode {
     #[inline(always)]
     pub(super) fn entry(&self) -> extern "sysv64-unwind" fn(*mut JitRun, *const u8) -> u32 {
-        // safety: ptr starts with our sysv64 prologue inside an RX ExecSlab
-        unsafe { std::mem::transmute(self.ptr) }
+        // safety: every slab starts with our sysv64 prologue
+        unsafe { std::mem::transmute(self.enter) }
     }
 
     #[inline(always)]
@@ -652,6 +673,8 @@ pub(super) struct JitCtx {
     pub(super) cached_scope_depth: u8,
     pub(super) sampling: u8,
     pub(super) callback_reuse: u8,
+    // registers a shared routine keeps while it calls into rust
+    saves: [u64; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -730,6 +753,7 @@ const OFF_CTX_HANDLER_LEN: i32 = offset_of!(JitCtx, handler_len) as i32;
 const OFF_CTX_ITER_LEN: i32 = offset_of!(JitCtx, iter_len) as i32;
 const OFF_CTX_CACHED_SCOPE_DEPTH: i32 = offset_of!(JitCtx, cached_scope_depth) as i32;
 const OFF_CTX_CALLBACK_REUSE: i32 = offset_of!(JitCtx, callback_reuse) as i32;
+const OFF_CTX_SAVES: i32 = offset_of!(JitCtx, saves) as i32;
 const OFF_RUN_CALLBACK_RET: i32 = offset_of!(JitRun, callback_ret) as i32;
 
 pub(super) enum JitOutcome {
@@ -742,6 +766,10 @@ pub(super) struct Asm {
     pub(super) code: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, usize)>,
+    // calls through the pool of helper addresses that follows a function's code
+    pooled: Vec<(usize, u64)>,
+    // jumps to shared routines, whose distance is known once the code has its place
+    outer: Vec<(usize, usize)>,
 }
 
 impl Asm {
@@ -750,6 +778,8 @@ impl Asm {
             code: Vec::with_capacity(capacity),
             labels: Vec::new(),
             fixups: Vec::new(),
+            pooled: Vec::new(),
+            outer: Vec::new(),
         }
     }
 
@@ -769,6 +799,105 @@ impl Asm {
             let rel = (target - (patch_at as isize + 4)) as i32;
             self.code[patch_at..patch_at + 4].copy_from_slice(&rel.to_le_bytes());
         }
+    }
+
+    // gives each jump that reaches its label in a signed byte its short form, then links the
+    // code and lays the helper addresses it calls through after it
+    fn finish(&mut self) {
+        let jump = |code: &[u8], at: usize| match (code[at - 2], code[at - 1]) {
+            (0x0F, cc) if cc & 0xF0 == 0x80 => Some((at - 2, 0x70 | (cc & 0xF))),
+            (_, 0xE9) => Some((at - 1, 0xEB)),
+            _ => None,
+        };
+        let fixups = std::mem::take(&mut self.fixups);
+        let jumps: Vec<_> = fixups.iter().map(|&(at, _)| jump(&self.code, at)).collect();
+        // a label left unbound is a shared routine, too far away for a short jump
+        let bound = |label: usize| self.labels[label].unwrap_or(usize::MAX / 4);
+        // how many fixups end at or before each label, which is what moves it
+        let before: Vec<usize> = fixups
+            .iter()
+            .map(|&(_, label)| fixups.partition_point(|&(at, _)| at + 4 <= bound(label)))
+            .collect();
+        let mut short = vec![false; fixups.len()];
+        let mut shrunk = vec![0usize; fixups.len() + 1];
+        // shrinking only brings jumps closer to their labels, so each round stays right
+        for _ in 0..3 {
+            let mut changed = false;
+            for (index, &(at, label)) in fixups.iter().enumerate() {
+                if short[index] || jumps[index].is_none() {
+                    continue;
+                }
+                let target = bound(label) as isize - shrunk[before[index]] as isize;
+                let end = (at + 4 - shrunk[index + 1]) as isize;
+                if (-124..=127).contains(&(target - end)) {
+                    short[index] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            for (index, &(at, _)) in fixups.iter().enumerate() {
+                let saved = match jumps[index] {
+                    Some((start, _)) if short[index] => at + 4 - start - 2,
+                    _ => 0,
+                };
+                shrunk[index + 1] = shrunk[index] + saved;
+            }
+        }
+        let mut code = Vec::with_capacity(self.code.len() + self.pooled.len() * 8);
+        let mut copied = 0;
+        let mut patches = Vec::with_capacity(fixups.len());
+        for (index, &(at, label)) in fixups.iter().enumerate() {
+            match jumps[index] {
+                Some((start, opcode)) if short[index] => {
+                    code.extend_from_slice(&self.code[copied..start]);
+                    code.extend_from_slice(&[opcode, 0]);
+                }
+                _ => code.extend_from_slice(&self.code[copied..at + 4]),
+            }
+            copied = at + 4;
+            patches.push((code.len(), label, short[index]));
+        }
+        code.extend_from_slice(&self.code[copied..]);
+        let moved = |position: usize| {
+            position - shrunk[fixups.partition_point(|&(at, _)| at + 4 <= position)]
+        };
+        for position in self.labels.iter_mut().flatten() {
+            *position = moved(*position);
+        }
+        for (end, label, short) in patches {
+            let Some(position) = self.labels[label] else {
+                assert!(label < SHARED_COUNT, "all labels bound");
+                self.outer.push((end, label));
+                continue;
+            };
+            let rel = position as isize - end as isize;
+            if short {
+                code[end - 1] = i8::try_from(rel).expect("a short jump reaches its label") as u8;
+            } else {
+                code[end - 4..end].copy_from_slice(&(rel as i32).to_le_bytes());
+            }
+        }
+        while !code.len().is_multiple_of(8) {
+            code.push(0xCC);
+        }
+        let mut pool: Vec<u64> = Vec::new();
+        let base = code.len();
+        for &(at, address) in &self.pooled {
+            let slot = pool
+                .iter()
+                .position(|&held| held == address)
+                .unwrap_or_else(|| {
+                    pool.push(address);
+                    pool.len() - 1
+                });
+            let at = moved(at);
+            let rel = (base + slot * 8) as i32 - (at as i32 + 4);
+            code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        code.extend(pool.iter().flat_map(|address| address.to_le_bytes()));
+        self.code = code;
     }
 
     #[inline(always)]
@@ -1327,22 +1456,6 @@ impl Asm {
         self.emit(imm);
     }
 
-    fn movdqu_load(&mut self, xmm: u8, base: u8, disp: i32) {
-        self.emit(0xF3);
-        self.rex_if(0, xmm, 0, base);
-        self.emit(0x0F);
-        self.emit(0x6F);
-        self.emit_mem(xmm, base, disp);
-    }
-
-    fn movdqu_store(&mut self, base: u8, disp: i32, xmm: u8) {
-        self.emit(0xF3);
-        self.rex_if(0, xmm, 0, base);
-        self.emit(0x0F);
-        self.emit(0x7F);
-        self.emit_mem(xmm, base, disp);
-    }
-
     pub(super) fn movsd_load(&mut self, xmm: u8, base: u8, disp: i32) {
         self.emit(0xF2);
         self.rex_if(0, xmm, 0, base);
@@ -1473,6 +1586,34 @@ impl Asm {
     pub(super) fn call_abs(&mut self, addr: usize) {
         self.mov_ri64(RAX, addr as u64);
         self.call_r(RAX);
+    }
+
+    // calls a helper through the address pool, which costs six bytes a call
+    fn call_helper(&mut self, addr: usize) {
+        self.emit(0xFF);
+        self.modrm(0, 2, 5);
+        self.pooled.push((self.code.len(), addr as u64));
+        self.emit_i32(0);
+    }
+
+    fn jmp_mem(&mut self, base: u8, disp: i32) {
+        self.rex_if(0, 0, 0, base);
+        self.emit(0xFF);
+        self.emit_mem(4, base, disp);
+    }
+
+    // copies a value in the two halves values are written in, as a load spanning both would
+    // wait for the writes to reach the cache; leaves the tag in RAX
+    fn copy_value(&mut self, dst: u8, dst_disp: i32, src: u8, src_disp: i32) {
+        self.movzx_r_m8(RAX, src, src_disp);
+        self.copy_tagged(dst, dst_disp, src, src_disp);
+    }
+
+    // copies a value whose tag RAX already holds
+    fn copy_tagged(&mut self, dst: u8, dst_disp: i32, src: u8, src_disp: i32) {
+        self.movsd_load(XMM0, src, src_disp + 8);
+        self.mov_m8_r(dst, dst_disp, RAX);
+        self.movsd_store(dst, dst_disp + 8, XMM0);
     }
 }
 
@@ -2505,14 +2646,6 @@ extern "sysv64-unwind" fn helper_get_index_replace(
             IndexLeafOutcome::Miss => 0,
         }
     }
-}
-
-extern "sysv64-unwind" fn helper_dirty_object(heap: *const Heap, entry: *const ()) {
-    unsafe { (*heap).mark_object_dirty(entry) };
-}
-
-extern "sysv64-unwind" fn helper_dirty_array(heap: *const Heap, entry: *const ()) {
-    unsafe { (*heap).mark_array_dirty(entry) };
 }
 
 extern "sysv64-unwind" fn helper_set_index_leaf(
@@ -10387,20 +10520,10 @@ struct Compiler<'a> {
     realm: u16,
     asm: Asm,
     pc_labels: Vec<usize>,
-    epilogue: usize,
-    dispatch_next: usize,
-    return_entry: usize,
-    call_commit_tail: usize,
-    call_native_tail: usize,
-    call_slow_tail: usize,
-    tail_call_commit_tail: usize,
-    tail_call_leaf_tail: usize,
-    tail_call_slow_tail: usize,
-    has_tail_calls: bool,
     has_handlers: bool,
     has_iters: bool,
     has_push_scope: bool,
-    code_has_cleanup: bool,
+    prop_sites: Vec<PropSite>,
     call_ics: Box<[std::cell::UnsafeCell<CallIcPair>]>,
     call_ic_next: usize,
     global_ics: Box<[std::cell::UnsafeCell<GlobalIc>]>,
@@ -10464,32 +10587,6 @@ enum Stub {
         count: u16,
         cont: usize,
     },
-    CallSlow {
-        check_native: usize,
-        slow_call: usize,
-        count: u32,
-        method: u32,
-        next_pc: usize,
-        call_ic_ptr: *mut CallIcPair,
-        cont: usize,
-    },
-    NewSlow {
-        slow_new: usize,
-        full_slow: usize,
-        op_pc: usize,
-        count: u32,
-        next_pc: usize,
-        call_ic_ptr: *mut CallIcPair,
-        cont: usize,
-    },
-    TailCallSlow {
-        check_leaf: usize,
-        slow_tail: usize,
-        count: u32,
-        op_pc: usize,
-        call_ic_ptr: *mut CallIcPair,
-        cont: usize,
-    },
     GetGlobalSlow {
         label: usize,
         op_pc: usize,
@@ -10504,87 +10601,62 @@ enum Stub {
         global_ic_ptr: *mut GlobalIc,
         cont: usize,
     },
-    ThisGetPropSlow {
-        label: usize,
-        getter_slow: usize,
-        op_pc: usize,
-        name: u32,
-        ic: u32,
-        ic_ptr: *const PropIc,
-        cont: usize,
-    },
     NumConstBinSlow {
         label: usize,
         op_pc: usize,
         value_bits: u64,
         cont: usize,
     },
-    GetPropSlow {
+    ReadBinding {
         label: usize,
-        getter_slow: usize,
-        full_slow: usize,
         op_pc: usize,
-        name: u32,
-        ic: u32,
-        mode: u32,
-        ic_ptr: *const PropIc,
-        recv_reg_or_local: Option<(bool, u16, u16)>, // (is_reg, depth_or_0, slot)
+        disp: i32,
         cont: usize,
     },
-    SetPropSlow {
+    PropMiss {
         label: usize,
-        next_pc: usize,
-        name: u32,
-        ic: u32,
-        pop: u32,
-        ic_ptr: *const PropIc,
+        routine: Shared,
+        site: *const PropSite,
         cont: usize,
     },
 }
 
+fn is_negated(op: BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::StrictNotEqual | BinaryOperator::NotEqual
+    )
+}
+
 impl<'a> Compiler<'a> {
     fn new(realm: u16, code: &'a Code) -> Self {
-        let mut asm = Asm::new(code.ops.len() * 32 + 192);
+        let mut asm = Asm::with_shared(code.ops.len() * 24 + 64);
         let mut pc_labels = Vec::with_capacity(code.ops.len() + 1);
         for _ in 0..=code.ops.len() {
             pc_labels.push(asm.label());
         }
-        let epilogue = asm.label();
-        let dispatch_next = asm.label();
-        let return_entry = asm.label();
-        let call_commit_tail = asm.label();
-        let call_native_tail = asm.label();
-        let call_slow_tail = asm.label();
-        let tail_call_commit_tail = asm.label();
-        let tail_call_leaf_tail = asm.label();
-        let tail_call_slow_tail = asm.label();
+        let mut prop_site_count = 0;
         let mut call_ic_count = 0usize;
         let mut global_ic_count = 0usize;
-        let mut has_tail_calls = false;
         let mut has_handlers = false;
         let mut has_iters = false;
         let mut has_push_scope = false;
-        let mut code_has_cleanup = false;
         for op in code.ops.iter() {
             match op {
-                Op::Call(_) | Op::CallMethod(_) | Op::New(_) => call_ic_count += 1,
-                Op::TailCallMethod(_) => {
-                    call_ic_count += 1;
-                    has_tail_calls = true;
+                Op::Call(_) | Op::CallMethod(_) | Op::TailCallMethod(_) | Op::New(_) => {
+                    call_ic_count += 1
                 }
+                Op::GetProp { .. }
+                | Op::GetRegProp { .. }
+                | Op::GetRegMethod { .. }
+                | Op::GetLocalProp { .. }
+                | Op::GetLocalMethod { .. }
+                | Op::SetProp { .. }
+                | Op::SetPropPop { .. } => prop_site_count += 1,
                 Op::GetGlobal(_) | Op::TypeofGlobal(_) => global_ic_count += 1,
-                Op::PushHandler { .. } => {
-                    has_handlers = true;
-                    code_has_cleanup = true;
-                }
-                Op::PushScope(_) | Op::PushVarScope(_) => {
-                    has_push_scope = true;
-                    code_has_cleanup = true;
-                }
-                Op::GetIterator(_) | Op::ForInPrepare => {
-                    has_iters = true;
-                    code_has_cleanup = true;
-                }
+                Op::PushHandler { .. } => has_handlers = true,
+                Op::PushScope(_) | Op::PushVarScope(_) => has_push_scope = true,
+                Op::GetIterator(_) | Op::ForInPrepare => has_iters = true,
                 _ => {}
             }
         }
@@ -10599,20 +10671,10 @@ impl<'a> Compiler<'a> {
             realm,
             asm,
             pc_labels,
-            epilogue,
-            dispatch_next,
-            return_entry,
-            call_commit_tail,
-            call_native_tail,
-            call_slow_tail,
-            tail_call_commit_tail,
-            tail_call_leaf_tail,
-            tail_call_slow_tail,
-            has_tail_calls,
             has_handlers,
             has_iters,
             has_push_scope,
-            code_has_cleanup,
+            prop_sites: Vec::with_capacity(prop_site_count),
             call_ics,
             call_ic_next: 0,
             global_ics,
@@ -10621,1453 +10683,6 @@ impl<'a> Compiler<'a> {
             stubs: Vec::new(),
             block_start: 0,
         }
-    }
-
-    fn emit_prologue(&mut self) {
-        self.asm.push(RBP);
-        self.asm.mov_rr(RBP, RSP);
-        self.asm.push(RBX);
-        self.asm.push(R12);
-        self.asm.push(R13);
-        self.asm.push(R14);
-        self.asm.push(R15);
-        self.asm.sub_ri(RSP, 56);
-        self.asm.mov_rr(R_CTX, RDI);
-        self.asm.mov_r_mem(R_RT, R_CTX, OFF_CTX_RT);
-        self.asm.mov_r_mem(R_HEAP, R_CTX, OFF_CTX_HEAP);
-        self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
-        self.asm.mov_r_mem(R_REGS, R_CTX, OFF_CTX_REGS);
-        self.asm.jmp_r(RSI);
-    }
-
-    fn emit_epilogue(&mut self) {
-        // shared return path: inline fast-frame return, inline callback-reuse return, else helper_return
-        let fast_ret = self.asm.label();
-        let slow_ret = self.asm.label();
-        let fast_drop_loop = self.asm.label();
-        let fast_drop_noncopy = self.asm.label();
-        let fast_drop_done = self.asm.label();
-        let fast_drop_this = self.asm.label();
-        let fast_construct = self.asm.label();
-        let fast_this_done = self.asm.label();
-        let fast_free_scope = self.asm.label();
-        let fast_free_scope_clear = self.asm.label();
-        let fast_free_scope_done = self.asm.label();
-        let fast_restore_scope = self.asm.label();
-        let fast_restore_deep = self.asm.label();
-        let fast_restore_meta = self.asm.label();
-        let fast_scope_done = self.asm.label();
-
-        self.asm.bind(self.return_entry);
-        self.asm.cmp_m32_imm(R_CTX, OFF_CTX_FAST_DEPTH, 0);
-        self.asm.jcc(CC_NE, fast_ret);
-        if self.code.fast_call == 1 && !self.code_has_cleanup {
-            let cb_drop_loop = self.asm.label();
-            let cb_drop_noncopy = self.asm.label();
-            let cb_drop_done = self.asm.label();
-            self.asm.cmp_m8_imm(R_CTX, OFF_CTX_CALLBACK_REUSE, 0);
-            self.asm.jcc(CC_E, slow_ret);
-            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_TOP);
-            self.asm.cmp_r_mem(RAX, R_CTX, OFF_CTX_FRAME_FLOOR);
-            self.asm.jcc(CC_NE, slow_ret);
-            self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
-            self.asm.mov_rr(R10, R_REGS);
-            self.asm.bind(cb_drop_loop);
-            self.asm.cmp_r_r(R10, RCX);
-            self.asm.jcc(CC_AE, cb_drop_done);
-            self.asm.cmp_m8_imm(R10, 0, VALUE_TAG_ARRAY_ITER);
-            self.asm.jcc(CC_A, cb_drop_noncopy);
-            self.asm.add_ri(R10, VAL_SIZE);
-            self.asm.jmp(cb_drop_loop);
-            self.asm.bind(cb_drop_noncopy);
-            self.asm.mov_rr(RDI, R10);
-            self.asm.mov_rr(RSI, RCX);
-            self.asm.call_abs(helper_drop_range as *const () as usize);
-            self.asm.bind(cb_drop_done);
-            self.asm.movdqu_load(XMM0, R_SP, -VAL_SIZE);
-            self.asm.movdqu_store(R_CTX, OFF_RUN_CALLBACK_RET, XMM0);
-            self.asm.mov_rr(R_SP, R_REGS);
-            self.asm.mov_ri32(RAX, STATUS_CALLBACK_DONE);
-            self.asm.jmp(self.epilogue);
-        }
-
-        self.asm.bind(slow_ret);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-        self.asm.mov_rr(RDI, R_CTX);
-        // esi already holds next_pc from the return site
-        self.asm.call_abs(helper_return as *const () as usize);
-        self.asm.cmp_r32_imm(RAX, STATUS_DISPATCH_NEXT as i32);
-        self.asm.jcc(CC_E, self.dispatch_next);
-        self.asm.jmp(self.epilogue);
-
-        self.asm.bind(fast_ret);
-        if self.has_handlers || self.has_iters {
-            self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-            self.asm.sub_ri(RAX, 1);
-            self.asm.mov_r_mem(R11, R_CTX, OFF_CTX_FAST_FRAMES);
-            self.asm.shl_ri(RAX, 7);
-            self.asm.add_rr(R11, RAX);
-            if self.has_handlers {
-                self.asm.mov_r32_mem(RCX, R_CTX, OFF_CTX_HANDLER_LEN);
-                self.asm.cmp_r32_mem(RCX, R11, OFF_FF_HANDLER_BASE);
-                self.asm.jcc(CC_NE, slow_ret);
-                self.asm.cmp_m8_imm(R11, OFF_FF_PENDING_COUNT, 0);
-                self.asm.jcc(CC_NE, slow_ret);
-            }
-            if self.has_iters {
-                self.asm.mov_r32_mem(RCX, R_CTX, OFF_CTX_ITER_LEN);
-                self.asm.cmp_r32_mem(RCX, R11, OFF_FF_ITER_BASE);
-                self.asm.jcc(CC_NE, slow_ret);
-            }
-        }
-        self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
-        self.asm.mov_rr(R10, R_REGS);
-        self.asm.bind(fast_drop_loop);
-        self.asm.cmp_r_r(R10, RCX);
-        self.asm.jcc(CC_AE, fast_drop_done);
-        self.asm.cmp_m8_imm(R10, 0, VALUE_TAG_ARRAY_ITER);
-        self.asm.jcc(CC_A, fast_drop_noncopy);
-        self.asm.add_ri(R10, VAL_SIZE);
-        self.asm.jmp(fast_drop_loop);
-        self.asm.bind(fast_drop_noncopy);
-        self.asm.mov_rr(RDI, R10);
-        self.asm.mov_rr(RSI, RCX);
-        self.asm.call_abs(helper_drop_range as *const () as usize);
-        self.asm.bind(fast_drop_done);
-        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-        self.asm.sub_ri(RAX, 1);
-        self.asm.mov_mem32_r(R_CTX, OFF_CTX_FAST_DEPTH, RAX);
-        self.asm.mov_r_mem(R11, R_CTX, OFF_CTX_FAST_FRAMES);
-        self.asm.shl_ri(RAX, 7);
-        self.asm.add_rr(R11, RAX);
-        self.asm.test_m8_imm(R11, OFF_FF_FLAGS, FF_FLAG_CONSTRUCT);
-        self.asm.jcc(CC_NE, fast_construct);
-        self.asm
-            .cmp_m8_imm(R11, OFF_FF_CALLEE_THIS, VALUE_TAG_ARRAY_ITER);
-        self.asm.jcc(CC_A, fast_drop_this);
-        self.asm.bind(fast_this_done);
-        if self.code.fast_call == 2 {
-            self.asm.cmp_m64_imm(R11, OFF_FF_OWNED_SCOPE_RAW, 0);
-            self.asm.jcc(CC_NE, fast_free_scope);
-            self.asm.bind(fast_free_scope_done);
-        }
-        self.asm.movzx_r_m8(RCX, R11, OFF_FF_SCOPE_RESTORE);
-        self.asm.test_r32(RCX, RCX);
-        self.asm.jcc(CC_NE, fast_restore_scope);
-        self.asm.bind(fast_scope_done);
-        self.asm.mov_r_mem(RDX, R11, OFF_FF_CALLER_RET_BASE);
-        self.asm.movdqu_load(XMM0, R_SP, -VAL_SIZE);
-        self.asm.movdqu_store(RDX, 0, XMM0);
-        self.asm.lea_mem(R_SP, RDX, VAL_SIZE);
-        self.asm.mov_r_mem(R_REGS, R11, OFF_FF_CALLER_REGS);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_REGS, R_REGS);
-        self.asm.mov_r_mem(RAX, R11, OFF_FF_CALLER_THIS_PTR);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_THIS_PTR, RAX);
-        self.asm.movzx_r_m16(RCX, R11, OFF_FF_CALLER_MAX_PUSHES);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_MAX_PUSHES, RCX);
-        self.asm.shl_ri(RCX, 4);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_STACK_END);
-        self.asm.sub_rr(RAX, RCX);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_STACK_SAFE_LIMIT, RAX);
-        self.asm.mov_r_mem(RAX, R11, OFF_FF_CALLER_RET_TARGET);
-        self.asm.jmp_r(RAX);
-
-        self.asm.bind(fast_drop_this);
-        self.asm.mov_rr(RDI, R11);
-        self.asm.call_abs(helper_drop_this as *const () as usize);
-        let reload_ff = self.asm.label();
-        self.asm.bind(reload_ff);
-        self.asm.mov_rr(R11, RAX);
-        self.asm.jmp(fast_this_done);
-
-        self.asm.bind(fast_construct);
-        self.asm.lea_mem(RDI, R_SP, -VAL_SIZE);
-        self.asm.mov_rr(RSI, R11);
-        self.asm
-            .call_abs(helper_construct_return as *const () as usize);
-        self.asm.jmp(reload_ff);
-
-        if self.code.fast_call == 2 {
-            self.asm.bind(fast_free_scope);
-            self.asm
-                .test_m8_imm(R11, OFF_FF_FLAGS, FF_FLAG_SCOPE_ESCAPED);
-            self.asm.jcc(CC_NE, fast_free_scope_clear);
-            self.asm.mov_rr(RDI, R_HEAP);
-            self.asm.mov_r_mem(RSI, R11, OFF_FF_OWNED_SCOPE_RAW);
-            self.asm
-                .call_abs(helper_free_fast_scope as *const () as usize);
-            self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-            self.asm.mov_r_mem(R11, R_CTX, OFF_CTX_FAST_FRAMES);
-            self.asm.shl_ri(RAX, 7);
-            self.asm.add_rr(R11, RAX);
-            self.asm.bind(fast_free_scope_clear);
-            self.asm.mov_m32_imm(R11, OFF_FF_OWNED_SCOPE_RAW, 0);
-            self.asm.mov_m32_imm(R11, OFF_FF_OWNED_SCOPE_RAW + 4, 0);
-            self.asm.mov_m8_imm(R11, OFF_FF_FLAGS, 0);
-            self.asm.jmp(fast_free_scope_done);
-        }
-
-        self.asm.bind(fast_restore_scope);
-        self.asm.cmp_r8_imm(RCX, 2);
-        self.asm.jcc(CC_A, fast_restore_deep);
-        self.asm.mov_r_mem(RAX, R11, OFF_FF_SAVED_SCOPE_PTR0);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS, RAX);
-        self.asm.mov_r_mem(RAX, R11, OFF_FF_SAVED_SCOPE_LEN0);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS, RAX);
-        self.asm.cmp_r8_imm(RCX, 1);
-        self.asm.jcc(CC_E, fast_restore_meta);
-        self.asm.mov_r_mem(RAX, R11, OFF_FF_SAVED_SCOPE_PTR1);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS + 8, RAX);
-        self.asm.mov_r_mem(RAX, R11, OFF_FF_SAVED_SCOPE_LEN1);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS + 8, RAX);
-        self.asm.bind(fast_restore_meta);
-        self.asm.mov_r_mem(RAX, R11, OFF_FF_SAVED_CACHED_SCOPE_RAW);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_CACHED_SCOPE_RAW, RAX);
-        self.asm
-            .movzx_r_m8(RAX, R11, OFF_FF_SAVED_CACHED_SCOPE_DEPTH);
-        self.asm.mov_m8_r(R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH, RAX);
-        self.asm.jmp(fast_scope_done);
-
-        self.asm.bind(fast_restore_deep);
-        self.asm.mov_rr(RDI, R_CTX);
-        self.asm
-            .call_abs(helper_pop_deep_scope as *const () as usize);
-        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-        self.asm.mov_r_mem(R11, R_CTX, OFF_CTX_FAST_FRAMES);
-        self.asm.shl_ri(RAX, 7);
-        self.asm.add_rr(R11, RAX);
-        self.asm.jmp(fast_scope_done);
-
-        if !self.call_ics.is_empty() {
-            // shared fast-frame commit tail across all call sites in this function
-            self.asm.bind(self.call_commit_tail);
-            self.asm.mov_mem_r(RDI, OFF_FF_CALLER_REGS, R_REGS);
-            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_THIS_PTR);
-            self.asm.mov_mem_r(RDI, OFF_FF_CALLER_THIS_PTR, RAX);
-            self.asm.mov_mem_r(RDI, OFF_FF_CALLEE_REGS, R10);
-            self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_MAX_PUSHES);
-            self.asm.mov_mem16_r(RDI, OFF_FF_CALLER_MAX_PUSHES, RAX);
-            self.asm.mov_m8_r(RDI, OFF_FF_SCOPE_RESTORE, RSI);
-            self.asm.mov_m32_imm(RDI, OFF_FF_OWNED_SCOPE_RAW, 0);
-            self.asm.mov_m32_imm(RDI, OFF_FF_OWNED_SCOPE_RAW + 4, 0);
-            self.asm.mov_m8_imm(RDI, OFF_FF_PENDING_COUNT, 0);
-            self.asm.movzx_r_m16(RAX, R9, OFF_CALL_IC_REG_COUNT);
-            self.asm.mov_mem16_r(RDI, OFF_FF_CALLEE_REG_COUNT, RAX);
-            self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_CHAIN_LEN);
-            self.asm.mov_mem32_r(RDI, OFF_FF_CHAIN_BASE, RAX);
-            self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_ITER_LEN);
-            self.asm.mov_mem32_r(RDI, OFF_FF_ITER_BASE, RAX);
-            self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_HANDLER_LEN);
-            self.asm.mov_mem32_r(RDI, OFF_FF_HANDLER_BASE, RAX);
-
-            let scope_commit_done = self.asm.label();
-            self.asm.test_r32(RSI, RSI);
-            self.asm.jcc(CC_E, scope_commit_done);
-            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_PTRS);
-            self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_PTR0, RAX);
-            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS);
-            self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_LEN0, RAX);
-            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
-            self.asm.mov_mem_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_RAW, RAX);
-            self.asm.movzx_r_m8(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
-            self.asm.mov_m8_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_DEPTH, RAX);
-            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_PTR0);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS, RAX);
-            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_LEN0);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS, RAX);
-            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_RAW);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_CACHED_SCOPE_RAW, RAX);
-            self.asm.mov_m8_r(R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH, RSI);
-            self.asm.cmp_r8_imm(RSI, 1);
-            self.asm.jcc(CC_E, scope_commit_done);
-            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_PTRS + 8);
-            self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_PTR1, RAX);
-            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS + 8);
-            self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_LEN1, RAX);
-            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_PTR1);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS + 8, RAX);
-            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_LEN1);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS + 8, RAX);
-            self.asm.bind(scope_commit_done);
-
-            // off_ff_callee_this == 0 so rdi points directly to callee_this
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_THIS_PTR, RDI);
-            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_STACK_END);
-            self.asm.sub_rr(RAX, RDX);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_STACK_SAFE_LIMIT, RAX);
-            self.asm.shr_ri(RDX, 4);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_MAX_PUSHES, RDX);
-
-            let fill_loop = self.asm.label();
-            let fill_done = self.asm.label();
-            self.asm.cmp_r_r(R_SP, R11);
-            self.asm.jcc(CC_AE, fill_done);
-            self.asm.bind(fill_loop);
-            self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_UNDEFINED);
-            self.asm.add_ri(R_SP, VAL_SIZE);
-            self.asm.cmp_r_r(R_SP, R11);
-            self.asm.jcc(CC_B, fill_loop);
-            self.asm.bind(fill_done);
-
-            self.asm.mov_rr(R_REGS, R10);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_REGS, R_REGS);
-            self.asm.mov_rr(R_SP, R11);
-            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
-            self.asm.jmp_r(RAX);
-
-            // shared leaf/native, scoped-js, and slow call tails across all call sites in this function
-            self.asm.bind(self.call_native_tail);
-            let check_generic_native = self.asm.label();
-            let do_scoped_ic = self.asm.label();
-            let leaf_miss = self.asm.label();
-            let do_helper_native = self.asm.label();
-            self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_LEAF_FN);
-            self.asm.jcc(CC_A, do_scoped_ic);
-            self.asm.jcc(CC_NE, check_generic_native);
-            self.asm.mov_mem_r(RSP, 0, R8);
-            self.asm.mov_mem_r(RSP, 8, R9);
-            self.asm.mov_mem_r(RSP, 16, RSI);
-            self.asm.mov_mem_r(RSP, 24, RDX);
-            self.asm.mov_mem_r(RSP, 32, RCX);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-            self.asm.mov_rr(RDI, R_CTX);
-            self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
-            self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
-            self.asm.call_r(RAX);
-            self.asm.test_r32(RAX, RAX);
-            self.asm.jcc(CC_E, leaf_miss);
-            self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
-            self.asm.mov_r_mem(RAX, RSP, 0);
-            self.asm.jmp_r(RAX);
-
-            self.asm.bind(leaf_miss);
-            self.asm.mov_r_mem(R8, RSP, 0);
-            self.asm.mov_r_mem(R9, RSP, 8);
-            self.asm.mov_r_mem(RSI, RSP, 16);
-            self.asm.mov_r_mem(RDX, RSP, 24);
-            self.asm.mov_r_mem(RCX, RSP, 32);
-            self.asm.jmp(do_helper_native);
-
-            self.asm.bind(do_scoped_ic);
-            self.asm.mov_mem_r(RSP, 0, R8);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-            self.asm.mov_rr(RDI, R_CTX);
-            self.asm
-                .call_abs(helper_call_scoped_ic as *const () as usize);
-            self.emit_check_helper_status();
-            self.asm.mov_r_mem(RAX, RSP, 0);
-            self.asm.jmp_r(RAX);
-
-            self.asm.bind(check_generic_native);
-            self.asm.mov_mem_r(RSP, 0, R8);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-            self.asm.bind(do_helper_native);
-            self.asm.mov_rr(RDI, R_CTX);
-            self.asm.mov_r_mem(R9, R9, OFF_CALL_IC_SCOPE_RAW);
-            self.asm.call_abs(helper_call_native as *const () as usize);
-            self.emit_check_helper_status();
-            self.asm.mov_r_mem(RAX, RSP, 0);
-            self.asm.jmp_r(RAX);
-
-            self.asm.bind(self.call_slow_tail);
-            self.asm.mov_mem_r(RSP, 0, R8);
-            self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-            self.asm.mov_rr(RDI, R_CTX);
-            self.asm.call_abs(helper_call as *const () as usize);
-            self.emit_check_helper_status();
-            self.asm.mov_r_mem(RAX, RSP, 0);
-            self.asm.jmp_r(RAX);
-        }
-
-        if self.has_tail_calls {
-            self.emit_tail_call_tails();
-        }
-
-        // direct JIT-to-JIT tail jump: reloads sp/regs and jumps to next_target
-        self.asm.bind(self.dispatch_next);
-        self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
-        self.asm.mov_r_mem(R_REGS, R_CTX, OFF_CTX_REGS);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_NEXT_TARGET);
-        self.asm.jmp_r(RAX);
-
-        self.asm.bind(self.epilogue);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-        self.asm.add_ri(RSP, 56);
-        self.asm.pop(R15);
-        self.asm.pop(R14);
-        self.asm.pop(R13);
-        self.asm.pop(R12);
-        self.asm.pop(RBX);
-        self.asm.pop(RBP);
-        self.asm.ret();
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn emit_tail_call_tails(&mut self) {
-        // shared inline fast-frame reuse tail for Op::TailCallMethod
-        // inputs: RDI=ff, R9=ic, RSI=scope_switch(0..=2), R10=new_regs, R11=new_sp, RDX=max_pushes*16, RCX=count
-        let drop_loop = self.asm.label();
-        let drop_noncopy = self.asm.label();
-        let drop_done = self.asm.label();
-        let drop_old_this = self.asm.label();
-        let old_this_done = self.asm.label();
-        let load_stack_this = self.asm.label();
-        let this_stored = self.asm.label();
-        let copy_loop = self.asm.label();
-        let copy_done = self.asm.label();
-        let fill_loop = self.asm.label();
-        let fill_done = self.asm.label();
-        let scope_done = self.asm.label();
-        let switch2 = self.asm.label();
-        let install1 = self.asm.label();
-        let save_only1 = self.asm.label();
-        let install2 = self.asm.label();
-
-        self.asm.bind(self.tail_call_commit_tail);
-        self.asm.mov_rr(R8, RCX);
-        self.asm.shl_ri(R8, 4);
-        self.asm.mov_rr(RAX, R_SP);
-        self.asm.sub_rr(RAX, R8);
-        self.asm.lea_mem(R8, RAX, -2 * VAL_SIZE);
-        self.asm.mov_rr(RAX, R_REGS);
-        self.asm.bind(drop_loop);
-        self.asm.cmp_r_r(RAX, R8);
-        self.asm.jcc(CC_AE, drop_done);
-        self.asm.cmp_m8_imm(RAX, 0, VALUE_TAG_ARRAY_ITER);
-        self.asm.jcc(CC_A, drop_noncopy);
-        self.asm.add_ri(RAX, VAL_SIZE);
-        self.asm.jmp(drop_loop);
-
-        self.asm.bind(drop_done);
-        self.asm
-            .cmp_m8_imm(RDI, OFF_FF_CALLEE_THIS, VALUE_TAG_ARRAY_ITER);
-        self.asm.jcc(CC_A, drop_old_this);
-        self.asm.bind(old_this_done);
-
-        self.asm
-            .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
-        self.asm.jcc(CC_E, load_stack_this);
-        self.asm.movdqu_load(XMM0, R9, OFF_CALL_IC_BOUND_THIS);
-        self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
-        self.asm.jmp(this_stored);
-        self.asm.bind(load_stack_this);
-        self.asm.movdqu_load(XMM0, R8, 0);
-        self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
-        self.asm.bind(this_stored);
-
-        // store callee handle at caller_return_base (new_regs - VAL_SIZE) for materialization
-        self.asm.movdqu_load(XMM0, R8, VAL_SIZE);
-        self.asm.movdqu_store(R10, -VAL_SIZE, XMM0);
-
-        self.asm.add_ri(R8, 2 * VAL_SIZE);
-        self.asm.mov_rr(RAX, R10);
-        self.asm.test_r32(RCX, RCX);
-        self.asm.jcc(CC_E, copy_done);
-        self.asm.bind(copy_loop);
-        self.asm.movdqu_load(XMM0, R8, 0);
-        self.asm.movdqu_store(RAX, 0, XMM0);
-        self.asm.add_ri(R8, VAL_SIZE);
-        self.asm.add_ri(RAX, VAL_SIZE);
-        self.asm.sub_ri(RCX, 1);
-        self.asm.jcc(CC_NE, copy_loop);
-        self.asm.bind(copy_done);
-
-        self.asm.cmp_r_r(RAX, R11);
-        self.asm.jcc(CC_AE, fill_done);
-        self.asm.bind(fill_loop);
-        self.asm.mov_m8_imm(RAX, 0, VALUE_TAG_UNDEFINED);
-        self.asm.add_ri(RAX, VAL_SIZE);
-        self.asm.cmp_r_r(RAX, R11);
-        self.asm.jcc(CC_B, fill_loop);
-        self.asm.bind(fill_done);
-
-        if self.code.fast_call == 2 {
-            let scope_clear_only = self.asm.label();
-            let owned_freed = self.asm.label();
-            self.asm.cmp_m64_imm(RDI, OFF_FF_OWNED_SCOPE_RAW, 0);
-            self.asm.jcc(CC_E, owned_freed);
-            self.asm
-                .test_m8_imm(RDI, OFF_FF_FLAGS, FF_FLAG_SCOPE_ESCAPED);
-            self.asm.jcc(CC_NE, scope_clear_only);
-            self.asm.mov_mem_r(RSP, SCRATCH_VAL, RDI);
-            self.asm.mov_mem_r(RSP, SCRATCH_VAL + 8, R9);
-            self.asm.mov_mem_r(RSP, SCRATCH_TMP, RSI);
-            self.asm.mov_mem_r(RSP, SCRATCH_TMP + 8, R11);
-            self.asm.mov_mem_r(RSP, SCRATCH_SAVE0, RDX);
-            self.asm.mov_mem_r(RSP, SCRATCH_SAVE1, R10);
-            self.asm.mov_r_mem(RSI, RDI, OFF_FF_OWNED_SCOPE_RAW);
-            self.asm.mov_rr(RDI, R_HEAP);
-            self.asm
-                .call_abs(helper_free_fast_scope as *const () as usize);
-            self.asm.mov_r_mem(RDI, RSP, SCRATCH_VAL);
-            self.asm.mov_r_mem(R9, RSP, SCRATCH_VAL + 8);
-            self.asm.mov_r_mem(RSI, RSP, SCRATCH_TMP);
-            self.asm.mov_r_mem(R11, RSP, SCRATCH_TMP + 8);
-            self.asm.mov_r_mem(RDX, RSP, SCRATCH_SAVE0);
-            self.asm.mov_r_mem(R10, RSP, SCRATCH_SAVE1);
-            self.asm.bind(scope_clear_only);
-            self.asm.mov_m32_imm(RDI, OFF_FF_OWNED_SCOPE_RAW, 0);
-            self.asm.mov_m32_imm(RDI, OFF_FF_OWNED_SCOPE_RAW + 4, 0);
-            self.asm.mov_m8_imm(RDI, OFF_FF_FLAGS, 0);
-            self.asm.bind(owned_freed);
-        }
-
-        self.asm.test_r32(RSI, RSI);
-        self.asm.jcc(CC_E, scope_done);
-        self.asm.movzx_r_m8(RCX, RDI, OFF_FF_SCOPE_RESTORE);
-        self.asm.cmp_r8_imm(RSI, 1);
-        self.asm.jcc(CC_NE, switch2);
-        self.asm.test_r32(RCX, RCX);
-        self.asm.jcc(CC_NE, install1);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_PTRS);
-        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_PTR0, RAX);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS);
-        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_LEN0, RAX);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
-        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_RAW, RAX);
-        self.asm.movzx_r_m8(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
-        self.asm.mov_m8_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_DEPTH, RAX);
-        self.asm.mov_m8_imm(RDI, OFF_FF_SCOPE_RESTORE, 1);
-        self.asm.bind(install1);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_PTR0);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS, RAX);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_LEN0);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS, RAX);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_RAW);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_CACHED_SCOPE_RAW, RAX);
-        self.asm.mov_m8_imm(R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH, 1);
-        self.asm.jmp(scope_done);
-
-        self.asm.bind(switch2);
-        self.asm.cmp_r8_imm(RCX, 2);
-        self.asm.jcc(CC_AE, install2);
-        self.asm.test_r32(RCX, RCX);
-        self.asm.jcc(CC_NE, save_only1);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_PTRS);
-        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_PTR0, RAX);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS);
-        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_LEN0, RAX);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
-        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_RAW, RAX);
-        self.asm.movzx_r_m8(RAX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
-        self.asm.mov_m8_r(RDI, OFF_FF_SAVED_CACHED_SCOPE_DEPTH, RAX);
-        self.asm.bind(save_only1);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_PTRS + 8);
-        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_PTR1, RAX);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS + 8);
-        self.asm.mov_mem_r(RDI, OFF_FF_SAVED_SCOPE_LEN1, RAX);
-        self.asm.mov_m8_imm(RDI, OFF_FF_SCOPE_RESTORE, 2);
-        self.asm.bind(install2);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_PTR0);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS, RAX);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_LEN0);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS, RAX);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_PTR1);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_PTRS + 8, RAX);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_LEN1);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SCOPE_LENS + 8, RAX);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_SCOPE_RAW);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_CACHED_SCOPE_RAW, RAX);
-        self.asm.mov_m8_imm(R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH, 2);
-        self.asm.bind(scope_done);
-
-        self.asm.mov_mem_r(RDI, OFF_FF_CALLEE_REGS, R10);
-        self.asm.movzx_r_m16(RAX, R9, OFF_CALL_IC_REG_COUNT);
-        self.asm.mov_mem16_r(RDI, OFF_FF_CALLEE_REG_COUNT, RAX);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_THIS_PTR, RDI);
-        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_STACK_END);
-        self.asm.sub_rr(RAX, RDX);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_STACK_SAFE_LIMIT, RAX);
-        self.asm.shr_ri(RDX, 4);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_MAX_PUSHES, RDX);
-        self.asm.mov_rr(R_REGS, R10);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_REGS, R_REGS);
-        self.asm.mov_rr(R_SP, R11);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
-        self.asm.jmp_r(RAX);
-
-        self.asm.bind(drop_noncopy);
-        self.asm.mov_mem_r(RSP, SCRATCH_VAL, RDI);
-        self.asm.mov_mem_r(RSP, SCRATCH_VAL + 8, R9);
-        self.asm.mov_mem_r(RSP, SCRATCH_TMP, RSI);
-        self.asm.mov_mem_r(RSP, SCRATCH_TMP + 8, R11);
-        self.asm.mov_mem_r(RSP, SCRATCH_SAVE0, RDX);
-        self.asm.mov_mem_r(RSP, SCRATCH_SAVE1, RCX);
-        self.asm.mov_mem_r(RSP, SCRATCH_SAVE2, R8);
-        self.asm.mov_rr(RDI, RAX);
-        self.asm.mov_rr(RSI, R8);
-        self.asm.call_abs(helper_drop_range as *const () as usize);
-        self.asm.mov_r_mem(RDI, RSP, SCRATCH_VAL);
-        self.asm.mov_r_mem(R9, RSP, SCRATCH_VAL + 8);
-        self.asm.mov_r_mem(RSI, RSP, SCRATCH_TMP);
-        self.asm.mov_r_mem(R11, RSP, SCRATCH_TMP + 8);
-        self.asm.mov_r_mem(RDX, RSP, SCRATCH_SAVE0);
-        self.asm.mov_r_mem(RCX, RSP, SCRATCH_SAVE1);
-        self.asm.mov_r_mem(R8, RSP, SCRATCH_SAVE2);
-        self.asm.mov_r_mem(R10, RDI, OFF_FF_CALLER_RET_BASE);
-        self.asm.add_ri(R10, VAL_SIZE);
-        self.asm.jmp(drop_done);
-
-        self.asm.bind(drop_old_this);
-        self.asm.mov_mem_r(RSP, SCRATCH_VAL, RDI);
-        self.asm.mov_mem_r(RSP, SCRATCH_VAL + 8, R9);
-        self.asm.mov_mem_r(RSP, SCRATCH_TMP, RSI);
-        self.asm.mov_mem_r(RSP, SCRATCH_TMP + 8, R11);
-        self.asm.mov_mem_r(RSP, SCRATCH_SAVE0, RDX);
-        self.asm.mov_mem_r(RSP, SCRATCH_SAVE1, RCX);
-        self.asm.mov_mem_r(RSP, SCRATCH_SAVE2, R8);
-        self.asm
-            .call_abs(helper_drop_in_place as *const () as usize);
-        self.asm.mov_r_mem(RDI, RSP, SCRATCH_VAL);
-        self.asm.mov_r_mem(R9, RSP, SCRATCH_VAL + 8);
-        self.asm.mov_r_mem(RSI, RSP, SCRATCH_TMP);
-        self.asm.mov_r_mem(R11, RSP, SCRATCH_TMP + 8);
-        self.asm.mov_r_mem(RDX, RSP, SCRATCH_SAVE0);
-        self.asm.mov_r_mem(RCX, RSP, SCRATCH_SAVE1);
-        self.asm.mov_r_mem(R8, RSP, SCRATCH_SAVE2);
-        self.asm.mov_r_mem(R10, RDI, OFF_FF_CALLER_RET_BASE);
-        self.asm.add_ri(R10, VAL_SIZE);
-        self.asm.jmp(old_this_done);
-
-        // shared leaf-native and scoped-ic tail call path (only reached when fast_depth > 0)
-        // inputs: R9=matched CallIc, RSI=count, RDX=op_pc, RCX=next_label, R8=call_ic_pair_ptr
-        let do_scoped_ic = self.asm.label();
-        let leaf_miss = self.asm.label();
-        self.asm.bind(self.tail_call_leaf_tail);
-        self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_LEAF_FN);
-        self.asm.jcc(CC_A, do_scoped_ic);
-        self.asm.jcc(CC_NE, self.tail_call_slow_tail);
-        self.asm.mov_mem_r(RSP, 0, RSI);
-        self.asm.mov_mem_r(RSP, 8, RDX);
-        self.asm.mov_mem_r(RSP, 16, RCX);
-        self.asm.mov_mem_r(RSP, 24, R8);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-        self.asm.mov_rr(RDI, R_CTX);
-        self.asm.mov_ri32(RDX, 1);
-        self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
-        self.asm.call_r(RAX);
-        self.asm.test_r32(RAX, RAX);
-        self.asm.jcc(CC_E, leaf_miss);
-        self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
-        self.asm.jmp(self.return_entry);
-
-        self.asm.bind(do_scoped_ic);
-        self.asm.mov_mem_r(RSP, 0, RCX);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-        self.asm.mov_rr(RDI, R_CTX);
-        self.asm
-            .call_abs(helper_tail_call_scoped_ic as *const () as usize);
-        self.emit_check_helper_status();
-        self.asm.mov_r_mem(RAX, RSP, 0);
-        self.asm.jmp_r(RAX);
-
-        self.asm.bind(leaf_miss);
-        self.asm.mov_r_mem(RSI, RSP, 0);
-        self.asm.mov_r_mem(RDX, RSP, 8);
-        self.asm.mov_r_mem(RCX, RSP, 16);
-        self.asm.mov_r_mem(R8, RSP, 24);
-
-        self.asm.bind(self.tail_call_slow_tail);
-        self.asm.mov_mem_r(RSP, 0, RCX);
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-        self.asm.mov_rr(RDI, R_CTX);
-        self.asm.call_abs(helper_tail_call as *const () as usize);
-        self.emit_check_helper_status();
-        self.asm.mov_r_mem(RAX, RSP, 0);
-        self.asm.jmp_r(RAX);
-    }
-
-    // checks status in EAX after a full-sync helper: 0 -> reload & continue, 4 -> tail-jump, else -> epilogue
-    fn emit_check_helper_status(&mut self) {
-        let cont = self.asm.label();
-        self.asm.test_r32(RAX, RAX);
-        self.asm.jcc(CC_E, cont);
-        self.asm.cmp_r32_imm(RAX, STATUS_DISPATCH_NEXT as i32);
-        self.asm.jcc(CC_E, self.dispatch_next);
-        self.asm.jmp(self.epilogue);
-        self.asm.bind(cont);
-        self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
-        self.asm.mov_r_mem(R_REGS, R_CTX, OFF_CTX_REGS);
-    }
-
-    // loads cached scope slots pointer for depth < SCOPE_CACHE_DEPTH into dst_reg, or jumps to miss
-    fn emit_load_scope_ptr(&mut self, depth: u16, index: u16, dst: u8, miss: usize) {
-        let ptr_off = OFF_CTX_SCOPE_PTRS + (depth as i32) * 8;
-        let len_off = OFF_CTX_SCOPE_LENS + (depth as i32) * 8;
-        self.asm.mov_r_mem(dst, R_CTX, ptr_off);
-        self.asm.test_rr(dst, dst);
-        self.asm.jcc(CC_E, miss);
-        self.asm.mov_ri32(RDX, index as u32);
-        self.asm.cmp_r_mem(RDX, R_CTX, len_off);
-        self.asm.jcc(CC_AE, miss);
-    }
-
-    // clones a Value already copied into [base + disp]; tag must already be in AL
-    fn emit_clone_value(&mut self, base: u8, disp: i32) {
-        let done = self.asm.label();
-        let jsstr = self.asm.label();
-        let slow = self.asm.label();
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY_ITER);
-        self.asm.jcc(CC_BE, done);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
-        self.asm.jcc(CC_E, jsstr);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_SYMBOL);
-        self.asm.jcc(CC_NE, slow);
-        self.asm.bind(jsstr);
-        self.asm.mov_r_mem(RCX, base, disp + 8);
-        self.asm.add_m32_imm(RCX, 0, 1);
-        self.asm.jmp(done);
-        self.asm.bind(slow);
-        self.asm.lea_mem(RDI, base, disp);
-        self.asm
-            .call_abs(helper_clone_in_place as *const () as usize);
-        self.asm.bind(done);
-    }
-
-    // drops a Value located at [base + disp]; tag must already be in AL
-    fn emit_drop_value(&mut self, base: u8, disp: i32) {
-        let done = self.asm.label();
-        let jsstr = self.asm.label();
-        let slow = self.asm.label();
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY_ITER);
-        self.asm.jcc(CC_BE, done);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
-        self.asm.jcc(CC_E, jsstr);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_SYMBOL);
-        self.asm.jcc(CC_NE, slow);
-        self.asm.bind(jsstr);
-        self.asm.mov_r_mem(RCX, base, disp + 8);
-        self.asm.sub_m32_imm(RCX, 0, 1);
-        self.asm.jcc(CC_NE, done);
-        self.asm.add_m32_imm(RCX, 0, 1);
-        self.asm.bind(slow);
-        self.asm.lea_mem(RDI, base, disp);
-        self.asm
-            .call_abs(helper_drop_in_place as *const () as usize);
-        self.asm.bind(done);
-    }
-
-    fn emit_truthy_branch(&mut self, base: u8, disp: i32, if_true: usize, if_false: usize) {
-        let check_num = self.asm.label();
-        let check_obj_arr = self.asm.label();
-        let check_other = self.asm.label();
-        self.asm.movzx_r_m8(RAX, base, disp);
-        // undefined(0), null(1), uninitialized(2) are all falsy
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
-        self.asm.jcc(CC_BE, if_false);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_BOOL);
-        self.asm.jcc(CC_NE, check_num);
-        self.asm.cmp_m8_imm(base, disp + 8, 0);
-        self.asm.jcc(CC_NE, if_true);
-        self.asm.jmp(if_false);
-
-        self.asm.bind(check_num);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_NUMBER);
-        self.asm.jcc(CC_NE, check_obj_arr);
-        self.asm.movsd_load(XMM0, base, disp + 8);
-        self.asm.xorpd(XMM1, XMM1);
-        self.asm.ucomisd(XMM0, XMM1);
-        self.asm.jcc(CC_P, if_false);
-        self.asm.jcc(CC_E, if_false);
-        self.asm.jmp(if_true);
-
-        self.asm.bind(check_obj_arr);
-        // object(5) and array(6) are always truthy (al > 4 already)
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
-        self.asm.jcc(CC_BE, if_true);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
-        self.asm.jcc(CC_NE, check_other);
-        self.asm.mov_r_mem(RCX, base, disp + 8);
-        self.asm.cmp_m64_imm(RCX, 8, 0);
-        self.asm.jcc(CC_NE, if_true);
-        self.asm.jmp(if_false);
-
-        self.asm.bind(check_other);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ELEMENT);
-        self.asm.jcc(CC_E, if_true);
-        self.asm.lea_mem(RDI, base, disp);
-        self.asm.call_abs(helper_truthy_slow as *const () as usize);
-        self.asm.test_r32(RAX, RAX);
-        self.asm.jcc(CC_NE, if_true);
-        self.asm.jmp(if_false);
-    }
-
-    // pops top of vm_stack, dropping only non-Copy variants, and branches on JS truthiness
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn emit_truthy_branch_pop(&mut self, if_true: usize, if_false: usize) {
-        let check_num = self.asm.label();
-        let check_obj_arr = self.asm.label();
-        let check_other = self.asm.label();
-        let str_false = self.asm.label();
-        let slow_truthy = self.asm.label();
-        self.asm.sub_ri(R_SP, VAL_SIZE);
-        self.asm.movzx_r_m8(RAX, R_SP, 0);
-        // undefined(0), null(1), uninitialized(2) are falsy and copy
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
-        self.asm.jcc(CC_BE, if_false);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_BOOL);
-        self.asm.jcc(CC_NE, check_num);
-        self.asm.cmp_m8_imm(R_SP, 8, 0);
-        self.asm.jcc(CC_NE, if_true);
-        self.asm.jmp(if_false);
-
-        self.asm.bind(check_num);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_NUMBER);
-        self.asm.jcc(CC_NE, check_obj_arr);
-        self.asm.movsd_load(XMM0, R_SP, 8);
-        self.asm.xorpd(XMM1, XMM1);
-        self.asm.ucomisd(XMM0, XMM1);
-        self.asm.jcc(CC_P, if_false);
-        self.asm.jcc(CC_E, if_false);
-        self.asm.jmp(if_true);
-
-        self.asm.bind(check_obj_arr);
-        // object(5) and array(6) are truthy and copy
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
-        self.asm.jcc(CC_BE, if_true);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
-        self.asm.jcc(CC_NE, check_other);
-        self.asm.mov_r_mem(RCX, R_SP, 8);
-        self.asm.cmp_m64_imm(RCX, 8, 0);
-        self.asm.jcc(CC_E, str_false);
-        self.emit_drop_string(R_SP, 0);
-        self.asm.jmp(if_true);
-        self.asm.bind(str_false);
-        self.emit_drop_string(R_SP, 0);
-        self.asm.jmp(if_false);
-
-        self.asm.bind(check_other);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ELEMENT);
-        self.asm.jcc(CC_NE, slow_truthy);
-        self.emit_drop_value(R_SP, 0);
-        self.asm.jmp(if_true);
-
-        self.asm.bind(slow_truthy);
-        self.asm.mov_rr(RDI, R_SP);
-        self.asm.call_abs(helper_truthy_slow as *const () as usize);
-        self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
-        self.asm.movzx_r_m8(RAX, R_SP, 0);
-        self.emit_drop_value(R_SP, 0);
-        self.asm.cmp_m8_imm(RSP, SCRATCH_TMP, 0);
-        self.asm.jcc(CC_NE, if_true);
-        self.asm.jmp(if_false);
-    }
-
-    fn emit_object_entry_lookup(&mut self, require_mut: bool, miss: usize) {
-        self.asm.mov_rr(RAX, RCX);
-        self.asm.shr_ri(RAX, 48);
-        self.asm.cmp_r16_mem(RAX, R_HEAP, OFF_HEAP_ID);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.mov_rr(RAX, RCX);
-        self.asm.and_r32_imm(RAX, 0x00FF_FFFF);
-        self.asm.mov_rr(RDX, RAX);
-        self.asm.shr_r32_ri(RDX, 10);
-        self.asm.and_r32_imm(RAX, 0x3FF);
-        self.asm.mov_r_mem(R8, R_HEAP, OFF_HEAP_OBJ_CHUNKS);
-        self.asm.mov_r_sib(R8, R8, RDX, 3, 0);
-        const { assert!(ENTRY_OBJ_SIZE == 64) };
-        self.asm.shl_ri(RAX, 6);
-        self.asm.add_rr(R8, RAX);
-        self.asm.cmp_m32_imm(R8, OFF_ENTRY_BORROW, 0);
-        if require_mut {
-            self.asm.jcc(CC_NE, miss);
-        } else {
-            self.asm.jcc(CC_L, miss);
-        }
-    }
-
-    // overwrites [dst_base + dst_disp] with [src_base + src_disp], skipping scratch spill and
-    // drop when the overwritten value is Copy; old tag must already be in AL
-    fn emit_overwrite_slot(
-        &mut self,
-        dst_base: u8,
-        dst_disp: i32,
-        src_base: u8,
-        src_disp: i32,
-        clone_src: bool,
-    ) {
-        let non_copy = self.asm.label();
-        let done = self.asm.label();
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY_ITER);
-        self.asm.jcc(CC_A, non_copy);
-        self.asm.movdqu_load(XMM1, src_base, src_disp);
-        self.asm.movdqu_store(dst_base, dst_disp, XMM1);
-        if clone_src {
-            self.asm.movzx_r_m8(RAX, dst_base, dst_disp);
-            self.emit_clone_value(dst_base, dst_disp);
-        }
-        self.asm.jmp(done);
-
-        self.asm.bind(non_copy);
-        self.asm.movdqu_load(XMM0, dst_base, dst_disp);
-        self.asm.movdqu_store(RSP, SCRATCH_VAL, XMM0);
-        self.asm.movdqu_load(XMM1, src_base, src_disp);
-        self.asm.movdqu_store(dst_base, dst_disp, XMM1);
-        if clone_src {
-            self.asm.movzx_r_m8(RAX, dst_base, dst_disp);
-            self.emit_clone_value(dst_base, dst_disp);
-        }
-        self.asm.movzx_r_m8(RAX, RSP, SCRATCH_VAL);
-        self.emit_drop_value(RSP, SCRATCH_VAL);
-        self.asm.bind(done);
-    }
-
-    fn emit_array_entry_lookup(&mut self, require_mut: bool, miss: usize) {
-        self.asm.mov_rr(RAX, RCX);
-        self.asm.shr_ri(RAX, 48);
-        self.asm.cmp_r16_mem(RAX, R_HEAP, OFF_HEAP_ID);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.mov_rr(RAX, RCX);
-        self.asm.and_r32_imm(RAX, 0x00FF_FFFF);
-        self.asm.mov_rr(RDX, RAX);
-        self.asm.shr_r32_ri(RDX, 10);
-        self.asm.and_r32_imm(RAX, 0x3FF);
-        self.asm.mov_r_mem(R8, R_HEAP, OFF_HEAP_ARR_CHUNKS);
-        self.asm.mov_r_sib(R8, R8, RDX, 3, 0);
-        const { assert!(ENTRY_ARR_SIZE == 40) };
-        const { assert!(std::mem::size_of::<Option<Box<ArrayExtra>>>() == 8) };
-        self.asm.lea_sib(RAX, RAX, RAX, 2, 0);
-        self.asm.shl_ri(RAX, 3);
-        self.asm.add_rr(R8, RAX);
-        self.asm.cmp_m32_imm(R8, OFF_ARR_ENTRY_BORROW, 0);
-        if require_mut {
-            self.asm.jcc(CC_NE, miss);
-        } else {
-            self.asm.jcc(CC_L, miss);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_mono_ic_get(
-        &mut self,
-        ic_ptr: *const PropIc,
-        recv_base: u8,
-        recv_disp: i32,
-        out_base: u8,
-        out_disp: i32,
-        miss: usize,
-        getter_slow: usize,
-    ) {
-        let replace_in_place = recv_base == out_base && recv_disp == out_disp;
-        let matched = self.asm.label();
-        let poly_probe = self.asm.label();
-        let check_proto = self.asm.label();
-        let check_missing = self.asm.label();
-        let check_getter = self.asm.label();
-        let missing_proto = self.asm.label();
-        let emit_undef = self.asm.label();
-        let check_array = self.asm.label();
-        let check_string = self.asm.label();
-        let array_matched = self.asm.label();
-        let array_len = self.asm.label();
-        let string_matched = self.asm.label();
-        let string_len = self.asm.label();
-        let load_proto_method = self.asm.label();
-        let done = self.asm.label();
-
-        self.asm.movzx_r_m8(RAX, recv_base, recv_disp);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_OBJECT);
-        self.asm.jcc(CC_NE, check_array);
-        self.asm.mov_r_mem(RCX, recv_base, recv_disp + 8);
-        self.emit_object_entry_lookup(false, miss);
-        self.asm.mov_r32_mem(RAX, R8, OFF_OBJ_SHAPE_ID);
-        self.asm.test_r32(RAX, RAX);
-        self.asm.jcc(CC_E, miss);
-        self.asm.mov_ri64(R9, ic_ptr as u64);
-        // fall through on monomorphic entry[0] hit; probe entries[1..MONO_COUNT] out of line
-        self.asm.cmp_r32_mem(RAX, R9, OFF_MONO_SHAPE_ID);
-        self.asm.jcc(CC_NE, poly_probe);
-
-        self.asm.bind(matched);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_OWN_DATA);
-        self.asm.jcc(CC_NE, check_proto);
-        self.asm.test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_PROXY);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.movzx_r_m16(RDX, R9, OFF_MONO_INDEX);
-        self.asm.shl_ri(RDX, 4);
-        self.asm.mov_r_mem(R10, R8, OFF_OBJ_PROPS_PTR);
-        self.asm.add_rr(R10, RDX);
-        self.asm.movzx_r_m8(RAX, R10, 0);
-        // binding(67), constbinding(68), and accessor(>=69) all sit at >= value_tag_binding
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-        self.asm.jcc(CC_AE, miss);
-        self.asm.movdqu_load(XMM0, R10, 0);
-        self.asm.movdqu_store(out_base, out_disp, XMM0);
-        self.emit_clone_value(out_base, out_disp);
-        self.asm.jmp(done);
-
-        self.asm.bind(poly_probe);
-        for i in 1..MONO_COUNT {
-            self.asm.add_ri(R9, MONO_ENTRY_SIZE);
-            self.asm.cmp_r32_mem(RAX, R9, OFF_MONO_SHAPE_ID);
-            if i + 1 < MONO_COUNT {
-                self.asm.jcc(CC_E, matched);
-            } else {
-                self.asm.jcc(CC_E, matched);
-                self.asm.jmp(miss);
-            }
-        }
-
-        // 1-level prototype data property hit
-        self.asm.bind(check_proto);
-        self.asm
-            .test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_PROXY | JIT_FLAG_NO_PROTO_IC);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_PROTO_DATA);
-        self.asm.jcc(CC_NE, check_missing);
-        self.asm.mov_r_mem(RCX, R8, OFF_OBJ_PROTOTYPE);
-        self.asm.test_rr(RCX, RCX);
-        self.asm.jcc(CC_E, miss);
-        self.emit_object_entry_lookup(false, miss);
-        self.asm.mov_r32_mem(RAX, R9, OFF_MONO_PROTO_SHAPE_ID);
-        self.asm.cmp_r32_mem(RAX, R8, OFF_OBJ_SHAPE_ID);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_PROXY);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.movzx_r_m16(RDX, R9, OFF_MONO_INDEX);
-        self.asm.shl_ri(RDX, 4);
-        self.asm.mov_r_mem(R10, R8, OFF_OBJ_PROPS_PTR);
-        self.asm.add_rr(R10, RDX);
-        self.asm.movzx_r_m8(RAX, R10, 0);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-        self.asm.jcc(CC_AE, miss);
-        self.asm.movdqu_load(XMM0, R10, 0);
-        self.asm.movdqu_store(out_base, out_disp, XMM0);
-        self.emit_clone_value(out_base, out_disp);
-        self.asm.jmp(done);
-
-        // 0-level or 1-level missing property hit -> Value::Undefined
-        self.asm.bind(check_missing);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_MISSING);
-        self.asm.jcc(CC_NE, check_getter);
-        self.asm.mov_r32_mem(RAX, R9, OFF_MONO_PROTO_SHAPE_ID);
-        self.asm.mov_r_mem(RCX, R8, OFF_OBJ_PROTOTYPE);
-        self.asm.test_r32(RAX, RAX);
-        self.asm.jcc(CC_NE, missing_proto);
-        self.asm.test_rr(RCX, RCX);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.jmp(emit_undef);
-
-        self.asm.bind(missing_proto);
-        self.asm.test_rr(RCX, RCX);
-        self.asm.jcc(CC_E, miss);
-        self.emit_object_entry_lookup(false, miss);
-        self.asm.mov_r32_mem(RAX, R9, OFF_MONO_PROTO_SHAPE_ID);
-        self.asm.cmp_r32_mem(RAX, R8, OFF_OBJ_SHAPE_ID);
-        self.asm.jcc(CC_NE, miss);
-        self.asm
-            .test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_PROXY | JIT_FLAG_NO_PROTO_IC);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.cmp_m64_imm(R8, OFF_OBJ_PROTOTYPE, 0);
-        self.asm.jcc(CC_NE, miss);
-
-        self.asm.bind(emit_undef);
-        self.asm.mov_m8_imm(out_base, out_disp, VALUE_TAG_UNDEFINED);
-        self.asm.jmp(done);
-
-        // dispatch matched getter directly via zero-sync helper_ic_getter (R9 = MonoEntry)
-        self.asm.bind(check_getter);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_OWN_GETTER);
-        self.asm.jcc(CC_E, getter_slow);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_PROTO_GETTER);
-        self.asm.jcc(CC_E, getter_slow);
-        self.asm.jmp(miss);
-
-        // inline Array.prototype method and .length IC for arrays
-        self.asm.bind(check_array);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
-        self.asm.jcc(CC_NE, check_string);
-        self.asm.mov_ri64(R9, ic_ptr as u64);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_ARRAY_LENGTH);
-        self.asm.jcc(CC_E, array_len);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_ARRAY_METHOD);
-        self.asm.jcc(CC_E, array_matched);
-        self.asm.add_ri(R9, MONO_ENTRY_SIZE);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_ARRAY_LENGTH);
-        self.asm.jcc(CC_E, array_len);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_ARRAY_METHOD);
-        self.asm.jcc(CC_NE, miss);
-
-        self.asm.bind(array_len);
-        let array_len_slow = self.asm.label();
-        self.asm.mov_r_mem(RCX, recv_base, recv_disp + 8);
-        self.emit_array_entry_lookup(false, array_len_slow);
-        self.asm.cmp_m64_imm(R8, OFF_ARR_EXTRA, 0);
-        self.asm.jcc(CC_NE, array_len_slow);
-        self.asm.mov_r32_mem(RAX, R8, OFF_ARR_LEN);
-        self.asm.cvtsi2sd_r64(XMM0, RAX);
-        self.asm.mov_m8_imm(out_base, out_disp, VALUE_TAG_NUMBER);
-        self.asm.movsd_store(out_base, out_disp + 8, XMM0);
-        self.asm.jmp(done);
-
-        self.asm.bind(array_len_slow);
-        self.asm.mov_rr(RDI, R_HEAP);
-        self.asm.lea_mem(RSI, recv_base, recv_disp);
-        self.asm.lea_mem(RDX, out_base, out_disp);
-        self.asm
-            .call_abs(helper_array_len_leaf as *const () as usize);
-        self.asm.test_r32(RAX, RAX);
-        self.asm.jcc(CC_E, miss);
-        self.asm.jmp(done);
-
-        self.asm.bind(array_matched);
-        self.asm.mov_r_mem(RCX, recv_base, recv_disp + 8);
-        self.emit_array_entry_lookup(false, miss);
-        self.asm.cmp_m64_imm(R8, OFF_ARR_EXTRA, 0);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.movzx_r_m16(RAX, R8, OFF_ARR_REALM);
-        self.asm.cmp_r32_mem(RAX, R_CTX, OFF_CTX_REALM);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.mov_r_mem(RCX, R_CTX, OFF_CTX_ARRAY_PROTO);
-        self.asm.jmp(load_proto_method);
-
-        // inline String.prototype method and .length IC
-        self.asm.bind(check_string);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.mov_ri64(R9, ic_ptr as u64);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_STRING_METHOD);
-        self.asm.jcc(CC_E, string_matched);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_STRING_LENGTH);
-        self.asm.jcc(CC_E, string_len);
-        self.asm.add_ri(R9, MONO_ENTRY_SIZE);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_STRING_METHOD);
-        self.asm.jcc(CC_E, string_matched);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_STRING_LENGTH);
-        self.asm.jcc(CC_NE, miss);
-
-        self.asm.bind(string_len);
-        let string_len_slow = self.asm.label();
-        self.asm.mov_r_mem(RDX, recv_base, recv_disp + 8);
-        // ascii_yes (1) at header offset +4 means byte len == utf-16 len
-        self.asm.cmp_m32_imm(RDX, 4, 1);
-        self.asm.jcc(CC_NE, string_len_slow);
-        self.asm.mov_r_mem(RAX, RDX, 8);
-        if replace_in_place {
-            let str_len_drop_slow = self.asm.label();
-            self.asm.sub_m32_imm(RDX, 0, 1);
-            self.asm.jcc(CC_E, str_len_drop_slow);
-            self.asm.cvtsi2sd_r64(XMM0, RAX);
-            self.asm.mov_m8_imm(out_base, out_disp, VALUE_TAG_NUMBER);
-            self.asm.movsd_store(out_base, out_disp + 8, XMM0);
-            self.asm.jmp(done);
-            self.asm.bind(str_len_drop_slow);
-            self.asm.add_m32_imm(RDX, 0, 1);
-        } else {
-            self.asm.cvtsi2sd_r64(XMM0, RAX);
-            self.asm.mov_m8_imm(out_base, out_disp, VALUE_TAG_NUMBER);
-            self.asm.movsd_store(out_base, out_disp + 8, XMM0);
-            self.asm.jmp(done);
-        }
-        self.asm.bind(string_len_slow);
-        self.asm.lea_mem(RDI, recv_base, recv_disp);
-        self.asm.lea_mem(RSI, out_base, out_disp);
-        self.asm.mov_ri32(RDX, u32::from(replace_in_place));
-        self.asm.call_abs(helper_str_len_leaf as *const () as usize);
-        self.asm.test_r32(RAX, RAX);
-        self.asm.jcc(CC_E, miss);
-        self.asm.jmp(done);
-
-        self.asm.bind(string_matched);
-        self.asm.mov_r_mem(RCX, R_CTX, OFF_CTX_STRING_PROTO);
-
-        self.asm.bind(load_proto_method);
-        self.emit_object_entry_lookup(false, miss);
-        self.asm.mov_r32_mem(RAX, R9, OFF_MONO_PROTO_SHAPE_ID);
-        self.asm.cmp_r32_mem(RAX, R8, OFF_OBJ_SHAPE_ID);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_PROXY);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.movzx_r_m16(RDX, R9, OFF_MONO_INDEX);
-        self.asm.shl_ri(RDX, 4);
-        self.asm.mov_r_mem(R10, R8, OFF_OBJ_PROPS_PTR);
-        self.asm.add_rr(R10, RDX);
-        self.asm.movzx_r_m8(RAX, R10, 0);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-        self.asm.jcc(CC_AE, miss);
-        if replace_in_place {
-            // drop non-Copy String receiver when replacing in place on vm_stack
-            self.asm.movzx_r_m8(RAX, recv_base, recv_disp);
-            self.emit_overwrite_slot(out_base, out_disp, R10, 0, true);
-        } else {
-            self.asm.movdqu_load(XMM0, R10, 0);
-            self.asm.movdqu_store(out_base, out_disp, XMM0);
-            self.emit_clone_value(out_base, out_disp);
-        }
-        self.asm.bind(done);
-    }
-
-    fn emit_write_barrier(&mut self, helper: usize) {
-        let barrier_done = self.asm.label();
-        self.asm.movzx_r_m8(RAX, R8, 3);
-        self.asm.and_r32_imm(RAX, 0x18);
-        self.asm.cmp_r8_imm(RAX, 0x08);
-        self.asm.jcc(CC_NE, barrier_done);
-        self.asm.mov_rr(RDI, R_HEAP);
-        self.asm.mov_rr(RSI, R8);
-        self.asm.call_abs(helper);
-        self.asm.bind(barrier_done);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_mono_ic_set(
-        &mut self,
-        ic_ptr: *const PropIc,
-        obj_base: u8,
-        obj_disp: i32,
-        val_base: u8,
-        val_disp: i32,
-        pop_both: bool,
-        miss: usize,
-    ) {
-        let matched = self.asm.label();
-        let poly_probe = self.asm.label();
-        self.asm.cmp_m8_imm(obj_base, obj_disp, VALUE_TAG_OBJECT);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.mov_r_mem(RCX, obj_base, obj_disp + 8);
-        self.emit_object_entry_lookup(true, miss);
-        self.asm
-            .test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_ORDINARY);
-        self.asm.jcc(CC_E, miss);
-        // reject both SHARED_PRIMITIVE_CAP (u32::MAX - 1) and SHARED_CAP (u32::MAX)
-        self.asm
-            .cmp_m32_imm(R8, OFF_OBJ_PROPS_CAP, SHARED_PRIMITIVE_CAP as i32);
-        self.asm.jcc(CC_AE, miss);
-        self.asm.mov_r32_mem(RAX, R8, OFF_OBJ_SHAPE_ID);
-        self.asm.test_r32(RAX, RAX);
-        self.asm.jcc(CC_E, miss);
-        self.asm.mov_ri64(R9, ic_ptr as u64);
-        self.asm.cmp_r32_mem(RAX, R9, OFF_MONO_SHAPE_ID);
-        self.asm.jcc(CC_NE, poly_probe);
-
-        self.asm.bind(matched);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_OWN_DATA);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_WRITABLE, 1);
-        self.asm.jcc(CC_NE, miss);
-        self.asm.movzx_r_m16(RDX, R9, OFF_MONO_INDEX);
-        self.asm.shl_ri(RDX, 4);
-        self.asm.mov_r_mem(R10, R8, OFF_OBJ_PROPS_PTR);
-        self.asm.add_rr(R10, RDX);
-        self.asm.movzx_r_m8(RAX, R10, 0);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-        self.asm.jcc(CC_AE, miss);
-        let non_copy = self.asm.label();
-        let done = self.asm.label();
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY_ITER);
-        self.asm.jcc(CC_A, non_copy);
-        self.asm.movdqu_load(XMM1, val_base, val_disp);
-        self.asm.movdqu_store(R10, 0, XMM1);
-        if !pop_both {
-            self.asm.movdqu_store(obj_base, obj_disp, XMM1);
-        }
-        self.emit_write_barrier(helper_dirty_object as *const () as usize);
-        if pop_both {
-            self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
-        } else {
-            self.asm.movzx_r_m8(RAX, obj_base, obj_disp);
-            self.emit_clone_value(obj_base, obj_disp);
-            self.asm.sub_ri(R_SP, VAL_SIZE);
-        }
-        self.asm.jmp(done);
-
-        self.asm.bind(poly_probe);
-        for i in 1..MONO_COUNT {
-            self.asm.add_ri(R9, MONO_ENTRY_SIZE);
-            self.asm.cmp_r32_mem(RAX, R9, OFF_MONO_SHAPE_ID);
-            if i + 1 < MONO_COUNT {
-                self.asm.jcc(CC_E, matched);
-            } else {
-                self.asm.jcc(CC_E, matched);
-                self.asm.jmp(miss);
-            }
-        }
-
-        self.asm.bind(non_copy);
-        self.asm.movdqu_load(XMM0, R10, 0);
-        self.asm.movdqu_store(RSP, SCRATCH_VAL, XMM0);
-        self.asm.movdqu_load(XMM1, val_base, val_disp);
-        self.asm.movdqu_store(R10, 0, XMM1);
-        if !pop_both {
-            self.asm.movdqu_store(obj_base, obj_disp, XMM1);
-        }
-        self.emit_write_barrier(helper_dirty_object as *const () as usize);
-        if pop_both {
-            self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
-        } else {
-            self.asm.movzx_r_m8(RAX, obj_base, obj_disp);
-            self.emit_clone_value(obj_base, obj_disp);
-            self.asm.sub_ri(R_SP, VAL_SIZE);
-        }
-        self.asm.movzx_r_m8(RAX, RSP, SCRATCH_VAL);
-        self.emit_drop_value(RSP, SCRATCH_VAL);
-        self.asm.bind(done);
-    }
-
-    fn emit_equality_check(
-        &mut self,
-        op: BinaryOperator,
-        lbase: u8,
-        ldisp: i32,
-        rbase: u8,
-        rdisp: i32,
-        slow: usize,
-    ) {
-        let strict = matches!(
-            op,
-            BinaryOperator::StrictEqual | BinaryOperator::StrictNotEqual
-        );
-        let invert = matches!(
-            op,
-            BinaryOperator::StrictNotEqual | BinaryOperator::NotEqual
-        );
-        let ret_true = self.asm.label();
-        let ret_false = self.asm.label();
-        let done = self.asm.label();
-
-        self.asm.movzx_r_m8(RAX, lbase, ldisp);
-        self.asm.movzx_r_m8(RCX, rbase, rdisp);
-        let same_tag = self.asm.label();
-        self.asm.cmp_r32_r32(RAX, RCX);
-        self.asm.jcc(CC_E, same_tag);
-
-        if strict {
-            self.asm.jmp(ret_false);
-        } else {
-            let check_r_nullish = self.asm.label();
-            // undefined(0) and null(1) are contiguous
-            self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
-            self.asm.jcc(CC_A, check_r_nullish);
-            self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
-            self.asm.jcc(CC_BE, ret_true);
-            self.asm.jmp(ret_false);
-
-            self.asm.bind(check_r_nullish);
-            self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
-            self.asm.jcc(CC_BE, ret_false);
-            self.asm.jmp(slow);
-        }
-
-        self.asm.bind(same_tag);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
-        self.asm.jcc(CC_BE, ret_true);
-
-        let not_bool = self.asm.label();
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_BOOL);
-        self.asm.jcc(CC_NE, not_bool);
-        self.asm.movzx_r_m8(RDX, lbase, ldisp + 8);
-        self.asm.movzx_r_m8(R8, rbase, rdisp + 8);
-        self.asm.cmp_r32_r32(RDX, R8);
-        self.asm.jcc(CC_E, ret_true);
-        self.asm.jmp(ret_false);
-
-        self.asm.bind(not_bool);
-        let not_num = self.asm.label();
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_NUMBER);
-        self.asm.jcc(CC_NE, not_num);
-        self.asm.movsd_load(XMM0, lbase, ldisp + 8);
-        self.asm.movsd_load(XMM1, rbase, rdisp + 8);
-        self.asm.ucomisd(XMM0, XMM1);
-        self.asm.jcc(CC_P, ret_false);
-        self.asm.jcc(CC_E, ret_true);
-        self.asm.jmp(ret_false);
-
-        self.asm.bind(not_num);
-        let check_str = self.asm.label();
-        // object(5) and array(6) are contiguous right above number(4)
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
-        self.asm.jcc(CC_A, check_str);
-        self.asm.mov_r_mem(RDX, lbase, ldisp + 8);
-        self.asm.cmp_r_mem(RDX, rbase, rdisp + 8);
-        self.asm.jcc(CC_E, ret_true);
-        self.asm.jmp(ret_false);
-
-        self.asm.bind(check_str);
-        self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
-        self.asm.jcc(CC_NE, slow);
-        self.asm.mov_r_mem(RDX, lbase, ldisp + 8);
-        self.asm.cmp_r_mem(RDX, rbase, rdisp + 8);
-        self.asm.jcc(CC_E, ret_true);
-        self.asm.mov_r_mem(R8, RDX, 8);
-        self.asm.mov_r_mem(R9, rbase, rdisp + 8);
-        self.asm.cmp_r_mem(R8, R9, 8);
-        self.asm.jcc(CC_NE, ret_false);
-        self.asm.test_rr(R8, R8);
-        self.asm.jcc(CC_E, ret_true);
-        let call_str_eq = self.asm.label();
-        self.asm
-            .cmp_m32_imm(RDX, 4, super::jsstr::HAS_SURROGATE as i32);
-        self.asm.jcc(CC_E, call_str_eq);
-        self.asm
-            .cmp_m32_imm(R9, 4, super::jsstr::HAS_SURROGATE as i32);
-        self.asm.jcc(CC_E, call_str_eq);
-        let len_lt_8 = self.asm.label();
-        let len_lt_4 = self.asm.label();
-        self.asm.cmp_r_imm(R8, 16);
-        self.asm.jcc(CC_A, call_str_eq);
-        self.asm.cmp_r_imm(R8, 8);
-        self.asm.jcc(CC_B, len_lt_8);
-        // 8..=16 bytes: compare two overlapping 8-byte spans with no uninitialized reads
-        self.asm.mov_r_mem(RAX, RDX, 16);
-        self.asm.cmp_r_mem(RAX, R9, 16);
-        self.asm.jcc(CC_NE, ret_false);
-        self.asm.add_rr(RDX, R8);
-        self.asm.add_rr(R9, R8);
-        self.asm.mov_r_mem(RAX, RDX, 8);
-        self.asm.cmp_r_mem(RAX, R9, 8);
-        self.asm.jcc(CC_E, ret_true);
-        self.asm.jmp(ret_false);
-
-        self.asm.bind(len_lt_8);
-        self.asm.cmp_r_imm(R8, 4);
-        self.asm.jcc(CC_B, len_lt_4);
-        // 4..=7 bytes: compare two overlapping 4-byte spans with no uninitialized reads
-        self.asm.mov_r32_mem(RAX, RDX, 16);
-        self.asm.cmp_r32_mem(RAX, R9, 16);
-        self.asm.jcc(CC_NE, ret_false);
-        self.asm.add_rr(RDX, R8);
-        self.asm.add_rr(R9, R8);
-        self.asm.mov_r32_mem(RAX, RDX, 12);
-        self.asm.cmp_r32_mem(RAX, R9, 12);
-        self.asm.jcc(CC_E, ret_true);
-        self.asm.jmp(ret_false);
-
-        self.asm.bind(len_lt_4);
-        self.asm.movzx_r_m8(RAX, RDX, 16);
-        self.asm.movzx_r_m8(RCX, R9, 16);
-        self.asm.cmp_r32_r32(RAX, RCX);
-        self.asm.jcc(CC_NE, ret_false);
-        self.asm.cmp_r_imm(R8, 1);
-        self.asm.jcc(CC_E, ret_true);
-        self.asm.add_rr(RDX, R8);
-        self.asm.add_rr(R9, R8);
-        self.asm.movzx_r_m8(RAX, RDX, 15);
-        self.asm.movzx_r_m8(RCX, R9, 15);
-        self.asm.cmp_r32_r32(RAX, RCX);
-        self.asm.jcc(CC_NE, ret_false);
-        self.asm.cmp_r_imm(R8, 2);
-        self.asm.jcc(CC_E, ret_true);
-        self.asm.movzx_r_m8(RAX, RDX, 14);
-        self.asm.movzx_r_m8(RCX, R9, 14);
-        self.asm.cmp_r32_r32(RAX, RCX);
-        self.asm.jcc(CC_E, ret_true);
-        self.asm.jmp(ret_false);
-
-        self.asm.bind(call_str_eq);
-        self.asm.lea_mem(RDI, lbase, ldisp);
-        self.asm.lea_mem(RSI, rbase, rdisp);
-        self.asm.call_abs(helper_str_eq as *const () as usize);
-        self.asm.test_r32(RAX, RAX);
-        self.asm.jcc(CC_NE, ret_true);
-        self.asm.jmp(ret_false);
-
-        self.asm.bind(ret_true);
-        self.asm.mov_ri32(RAX, u32::from(!invert));
-        self.asm.jmp(done);
-        self.asm.bind(ret_false);
-        self.asm.mov_ri32(RAX, u32::from(invert));
-        self.asm.bind(done);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12100,7 +10715,7 @@ impl<'a> Compiler<'a> {
                     BinaryOperator::Multiply => self.asm.mulsd(XMM0, XMM1),
                     BinaryOperator::Divide => self.asm.divsd(XMM0, XMM1),
                     BinaryOperator::Remainder => {
-                        self.asm.call_abs(helper_rem_f64 as *const () as usize);
+                        self.asm.call_helper(helper_rem_f64 as *const () as usize);
                     }
                     _ => unreachable!(),
                 }
@@ -12205,6 +10820,95 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    // the interpreter counts its ops, and the code of each block adds what it stands for
+    fn emit_count_steps(&mut self, op_pc: usize) {
+        let block_ops = (op_pc + 1).saturating_sub(self.block_start).max(1) as i32;
+        self.asm.add_m64_imm(R_CTX, OFF_CTX_STEPS, block_ops);
+    }
+
+    // reads or writes a property through its inline cache with a shared routine
+    fn emit_prop(
+        &mut self,
+        op_pc: usize,
+        name: u32,
+        ic: u32,
+        routine: Shared,
+        miss: Shared,
+        cont: usize,
+    ) -> *const PropSite {
+        let cache = &self.code.ics[ic as usize] as *const PropIc;
+        assert!(self.prop_sites.len() < self.prop_sites.capacity());
+        self.prop_sites.push(PropSite {
+            cache,
+            key: &self.code.names[name as usize],
+            op_pc: op_pc as u32,
+            name,
+            ic,
+        });
+        let site = &self.prop_sites[self.prop_sites.len() - 1] as *const PropSite;
+        let label = self.asm.label();
+        self.stubs.push(Stub::PropMiss {
+            label,
+            routine: miss,
+            site,
+            cont,
+        });
+        self.asm.mov_ri64(R9, cache as u64);
+        self.asm.call_shared(routine);
+        self.asm.jcc(CC_B, label);
+        site
+    }
+
+    // leaves 1 or 0 in EAX, for two registers or the two values on top of the stack
+    fn emit_equality(&mut self, op: BinaryOperator, regs: Option<(i32, i32)>, slow: usize) {
+        let strict = matches!(
+            op,
+            BinaryOperator::StrictEqual | BinaryOperator::StrictNotEqual
+        );
+        if let Some((left, right)) = regs {
+            self.asm.lea_mem(RDI, R_REGS, left);
+            self.asm.lea_mem(RSI, R_REGS, right);
+        }
+        self.asm.call_shared(match (strict, regs.is_some()) {
+            (true, true) => Shared::StrictEqual,
+            (true, false) => Shared::StrictEqualPop,
+            (false, true) => Shared::LooseEqual,
+            (false, false) => Shared::LooseEqualPop,
+        });
+        self.asm.jcc(CC_B, slow);
+    }
+
+    // moves the top value below the count - 1 values under it
+    fn emit_rotate_down(&mut self, count: i32) {
+        self.asm.movzx_r_m8(RCX, R_SP, -VAL_SIZE);
+        self.asm.movsd_load(XMM1, R_SP, -VAL_SIZE + 8);
+        for slot in 1..count {
+            self.asm
+                .copy_value(R_SP, -slot * VAL_SIZE, R_SP, -(slot + 1) * VAL_SIZE);
+        }
+        self.asm.mov_m8_r(R_SP, -count * VAL_SIZE, RCX);
+        self.asm.movsd_store(R_SP, -count * VAL_SIZE + 8, XMM1);
+    }
+
+    // moves the lowest of the top count values above the others
+    fn emit_rotate_up(&mut self, count: i32) {
+        self.asm.movzx_r_m8(RCX, R_SP, -count * VAL_SIZE);
+        self.asm.movsd_load(XMM1, R_SP, -count * VAL_SIZE + 8);
+        for slot in (1..count).rev() {
+            self.asm
+                .copy_value(R_SP, -(slot + 1) * VAL_SIZE, R_SP, -slot * VAL_SIZE);
+        }
+        self.asm.mov_m8_r(R_SP, -VAL_SIZE, RCX);
+        self.asm.movsd_store(R_SP, -VAL_SIZE + 8, XMM1);
+    }
+
+    // pushes the boolean in EAX
+    fn emit_push_bool(&mut self) {
+        self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_BOOL);
+        self.asm.mov_m8_r(R_SP, 8, RAX);
+        self.asm.add_ri(R_SP, VAL_SIZE);
+    }
+
     fn emit_safepoint_inline(&mut self, op_pc: usize, check_headroom: bool) {
         self.emit_safepoint_inner(op_pc, check_headroom, None);
     }
@@ -12215,8 +10919,7 @@ impl<'a> Compiler<'a> {
         check_headroom: bool,
         osr_target: Option<u32>,
     ) {
-        let block_ops = (op_pc + 1).saturating_sub(self.block_start).max(1) as i32;
-        self.asm.add_m64_imm(R_CTX, OFF_CTX_STEPS, block_ops);
+        self.emit_count_steps(op_pc);
         self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_STEPS);
         self.asm.cmp_r_mem(RAX, R_CTX, OFF_CTX_SAFEPOINT);
         let sp_stub = self.asm.label();
@@ -12241,13 +10944,14 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn emit_step_op_call(&mut self, op_pc: usize, refresh_scopes: bool) {
-        self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-        self.asm.mov_rr(RDI, R_CTX);
+    fn emit_step_op(&mut self, op_pc: usize, refresh_scopes: bool, cont: usize) {
         self.asm.mov_ri32(RSI, op_pc as u32);
-        self.asm.mov_ri32(RDX, u32::from(refresh_scopes));
-        self.asm.call_abs(helper_step_op as *const () as usize);
-        self.emit_check_helper_status();
+        self.asm.lea_rip_label(R11, cont);
+        self.asm.jmp_shared(if refresh_scopes {
+            Shared::StepOpScopes
+        } else {
+            Shared::StepOp
+        });
     }
 
     fn defer_step_op(&mut self, op_pc: usize, refresh_scopes: bool, cont: usize) -> usize {
@@ -12259,19 +10963,6 @@ impl<'a> Compiler<'a> {
             cont,
         });
         lbl
-    }
-
-    // drops a Value::String located at [base + disp] without rechecking its tag
-    fn emit_drop_string(&mut self, base: u8, disp: i32) {
-        let done = self.asm.label();
-        self.asm.mov_r_mem(RCX, base, disp + 8);
-        self.asm.sub_m32_imm(RCX, 0, 1);
-        self.asm.jcc(CC_NE, done);
-        self.asm.add_m32_imm(RCX, 0, 1);
-        self.asm.lea_mem(RDI, base, disp);
-        self.asm
-            .call_abs(helper_drop_in_place as *const () as usize);
-        self.asm.bind(done);
     }
 
     // compares [R_SP - VAL_SIZE] strictly against a constant string without pushing it
@@ -12386,7 +11077,8 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_NE, not_matched);
                 self.asm.mov_rr(RDI, RDX);
                 self.asm.mov_rr(RSI, RAX);
-                self.asm.call_abs(helper_str_eq_raw as *const () as usize);
+                self.asm
+                    .call_helper(helper_str_eq_raw as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_NE, matched);
                 self.asm.jmp(not_matched);
@@ -12395,11 +11087,11 @@ impl<'a> Compiler<'a> {
 
         self.asm.bind(not_str);
         // AL still holds the non-string lhs tag
-        self.emit_drop_value(R_SP, -VAL_SIZE);
+        self.asm.drop_value(R_SP, -VAL_SIZE);
         self.asm.jmp(not_matched_dropped);
 
         self.asm.bind(matched);
-        self.emit_drop_string(R_SP, -VAL_SIZE);
+        self.asm.drop_string(R_SP, -VAL_SIZE);
         if let Some((jump_on_true, target)) = branch {
             self.asm.sub_ri(R_SP, VAL_SIZE);
             let res_true = !invert;
@@ -12415,7 +11107,7 @@ impl<'a> Compiler<'a> {
         }
 
         self.asm.bind(not_matched);
-        self.emit_drop_string(R_SP, -VAL_SIZE);
+        self.asm.drop_string(R_SP, -VAL_SIZE);
         self.asm.bind(not_matched_dropped);
         if let Some((jump_on_true, target)) = branch {
             self.asm.sub_ri(R_SP, VAL_SIZE);
@@ -12427,25 +11119,6 @@ impl<'a> Compiler<'a> {
             self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
             self.asm.mov_m8_imm(R_SP, -VAL_SIZE + 8, u8::from(invert));
         }
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn emit_this_get_prop(&mut self, op_pc: usize, name: u32, ic: u32, end_pc: usize) {
-        let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
-        let miss = self.asm.label();
-        let getter_slow = self.asm.label();
-        self.stubs.push(Stub::ThisGetPropSlow {
-            label: miss,
-            getter_slow,
-            op_pc,
-            name,
-            ic,
-            ic_ptr,
-            cont: self.pc_labels[end_pc],
-        });
-        self.asm.mov_r_mem(R11, R_CTX, OFF_CTX_THIS_PTR);
-        self.emit_mono_ic_get(ic_ptr, R11, 0, R_SP, 0, miss, getter_slow);
-        self.asm.add_ri(R_SP, VAL_SIZE);
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -12557,7 +11230,7 @@ impl<'a> Compiler<'a> {
                 self.asm.bind(not_num);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
                 // al still holds the non-number lhs tag
-                self.emit_drop_value(R_SP, 0);
+                self.asm.drop_value(R_SP, 0);
                 if matches!(cmp_op, BinaryOperator::StrictNotEqual) {
                     self.asm.jmp(end_label);
                 }
@@ -12572,7 +11245,6 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_all(&mut self) {
-        self.emit_prologue();
         let ops_len = self.code.ops.len();
         let is_target = compute_is_target(self.code);
         let mut op_pc = 0usize;
@@ -12585,7 +11257,7 @@ impl<'a> Compiler<'a> {
                     let baseline_head = self.asm.label();
                     let entry_label = self.pc_labels[op_pc];
                     let exit_label = self.pc_labels[plan.exit_pc];
-                    let epilogue = self.epilogue;
+                    let epilogue = Shared::Epilogue as usize;
                     super::jit_opt::emit_prop_sum_loop(
                         &mut self.asm,
                         &plan,
@@ -12603,7 +11275,7 @@ impl<'a> Compiler<'a> {
                     let baseline_head = self.asm.label();
                     let entry_label = self.pc_labels[op_pc];
                     let exit_label = self.pc_labels[plan.exit_pc];
-                    let epilogue = self.epilogue;
+                    let epilogue = Shared::Epilogue as usize;
                     super::jit_opt::emit_array_sum_loop(
                         &mut self.asm,
                         &plan,
@@ -12621,7 +11293,7 @@ impl<'a> Compiler<'a> {
                     let baseline_head = self.asm.label();
                     let entry_label = self.pc_labels[op_pc];
                     let exit_label = self.pc_labels[plan.exit_pc];
-                    let epilogue = self.epilogue;
+                    let epilogue = Shared::Epilogue as usize;
                     super::jit_opt::emit_array_fill_loop(
                         &mut self.asm,
                         &plan,
@@ -12639,7 +11311,7 @@ impl<'a> Compiler<'a> {
                     let baseline_head = self.asm.label();
                     let entry_label = self.pc_labels[op_pc];
                     let exit_label = self.pc_labels[plan.exit_pc];
-                    let epilogue = self.epilogue;
+                    let epilogue = Shared::Epilogue as usize;
                     super::jit_loop::emit_numeric_for_loop(
                         &mut self.asm,
                         &plan,
@@ -12709,7 +11381,16 @@ impl<'a> Compiler<'a> {
                 && !is_target[op_pc + 1]
                 && let Op::GetProp { name, ic } = self.code.ops[op_pc + 1]
             {
-                self.emit_this_get_prop(op_pc, name, ic, op_pc + 2);
+                let cont = self.pc_labels[op_pc + 2];
+                self.asm.mov_r_mem(RSI, R_CTX, OFF_CTX_THIS_PTR);
+                self.emit_prop(
+                    op_pc + 1,
+                    name,
+                    ic,
+                    Shared::GetPush,
+                    Shared::GetThisMiss,
+                    cont,
+                );
                 op_pc += 2;
                 continue;
             } else if let Op::Number(value) = op
@@ -12775,145 +11456,72 @@ impl<'a> Compiler<'a> {
             op_pc += 1;
         }
         self.asm.bind(self.pc_labels[ops_len]);
-        self.emit_epilogue();
         self.emit_stubs();
     }
 
+    // reads several properties of the object in one register, checking the object once. a read the
+    // inline cache can't answer from the object itself goes through the shared routine, and what
+    // follows it checks the object again, as a getter may have changed it
     fn emit_fused_reg_props(&mut self, reg: u16, ops: &[(usize, u32, u32)], end_pc: usize) {
         let off = reg as i32 * VAL_SIZE;
-        let len = ops.len();
-        let misses: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
-        let getters: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
-        let full_slows: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
-        let reloads: Vec<Option<usize>> = (0..len)
-            .map(|i| (i > 0).then(|| self.asm.label()))
-            .collect();
-        let prop_bodies: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
-        let poly_probes: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
-        let matched: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
-        let not_data: Vec<usize> = (0..len).map(|_| self.asm.label()).collect();
-        let clone_slows: Vec<Option<usize>> = (0..len)
-            .map(|i| (i + 1 < len).then(|| self.asm.label()))
-            .collect();
         let end_label = self.pc_labels[end_pc];
+        let singles: Vec<usize> = ops.iter().map(|_| self.asm.label()).collect();
+        let bodies: Vec<usize> = ops.iter().map(|_| self.asm.label()).collect();
 
-        for (i, &(op_pc, name, ic)) in ops.iter().enumerate() {
-            let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
-            let cont = if i + 1 < len {
-                reloads[i + 1].expect("interior reload label")
-            } else {
-                end_label
-            };
-            self.stubs.push(Stub::GetPropSlow {
-                label: misses[i],
-                getter_slow: getters[i],
-                full_slow: full_slows[i],
-                op_pc,
-                name,
-                ic,
-                mode: 1,
-                ic_ptr,
-                recv_reg_or_local: Some((true, 0, reg)),
-                cont,
-            });
-        }
-
-        // validate receiver once: R8 = entry ptr, R10 = props_ptr, R11d = shape_id != 0
-        self.asm.cmp_m8_imm(R_REGS, off, VALUE_TAG_OBJECT);
-        self.asm.jcc(CC_NE, misses[0]);
-        self.asm.mov_r_mem(RCX, R_REGS, off + 8);
-        self.emit_object_entry_lookup(false, misses[0]);
-        self.asm.mov_r32_mem(R11, R8, OFF_OBJ_SHAPE_ID);
-        self.asm.test_r32(R11, R11);
-        self.asm.jcc(CC_E, misses[0]);
-        self.asm.test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_PROXY);
-        self.asm.jcc(CC_NE, misses[0]);
-        self.asm.mov_r_mem(R10, R8, OFF_OBJ_PROPS_PTR);
-
+        self.emit_fused_receiver(off, singles[0]);
         for (i, &(_, _, ic)) in ops.iter().enumerate() {
-            let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
-            self.asm.bind(prop_bodies[i]);
-            self.asm.mov_ri64(R9, ic_ptr as u64);
+            let cache = &self.code.ics[ic as usize] as *const PropIc;
+            self.asm.bind(bodies[i]);
+            self.asm.mov_ri64(R9, cache as u64);
             self.asm.cmp_r32_mem(R11, R9, OFF_MONO_SHAPE_ID);
-            self.asm.jcc(CC_NE, poly_probes[i]);
-
-            self.asm.bind(matched[i]);
+            self.asm.jcc(CC_NE, singles[i]);
             self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_OWN_DATA);
-            self.asm.jcc(CC_NE, not_data[i]);
-            // add into RDX so R10 stays props_ptr for subsequent reads in the run
+            self.asm.jcc(CC_NE, singles[i]);
             self.asm.movzx_r_m16(RDX, R9, OFF_MONO_INDEX);
             self.asm.shl_ri(RDX, 4);
             self.asm.add_rr(RDX, R10);
             self.asm.movzx_r_m8(RAX, RDX, 0);
             self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-            self.asm.jcc(CC_AE, misses[i]);
-            self.asm.movdqu_load(XMM0, RDX, 0);
-            self.asm.movdqu_store(R_SP, 0, XMM0);
-            if let Some(clone_slow) = clone_slows[i] {
-                let jsstr = self.asm.label();
-                let clone_done = self.asm.label();
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY_ITER);
-                self.asm.jcc(CC_BE, clone_done);
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_STRING);
-                self.asm.jcc(CC_E, jsstr);
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_SYMBOL);
-                self.asm.jcc(CC_NE, clone_slow);
-                self.asm.bind(jsstr);
-                self.asm.mov_r_mem(RCX, R_SP, 8);
-                self.asm.add_m32_imm(RCX, 0, 1);
-                self.asm.bind(clone_done);
-                self.asm.add_ri(R_SP, VAL_SIZE);
-            } else {
-                self.emit_clone_value(R_SP, 0);
-                self.asm.add_ri(R_SP, VAL_SIZE);
-            }
+            self.asm.jcc(CC_AE, singles[i]);
+            self.asm.copy_tagged(R_SP, 0, RDX, 0);
+            let cloned = self.asm.label();
+            self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY_ITER);
+            self.asm.jcc(CC_BE, cloned);
+            self.asm.mov_mem_r(RSP, SCRATCH_SAVE0, R11);
+            self.asm.clone_value(R_SP, 0);
+            self.asm.mov_r_mem(R11, RSP, SCRATCH_SAVE0);
+            self.asm.bind(cloned);
+            self.asm.add_ri(R_SP, VAL_SIZE);
         }
         self.asm.jmp(end_label);
 
-        // out-of-line cold paths: poly IC probes, getters, non-jsstr clones, and reloads
-        for i in 0..len {
-            self.asm.bind(poly_probes[i]);
-            for k in 1..MONO_COUNT {
-                self.asm.add_ri(R9, MONO_ENTRY_SIZE);
-                self.asm.cmp_r32_mem(R11, R9, OFF_MONO_SHAPE_ID);
-                self.asm.jcc(CC_E, matched[i]);
-                if k + 1 == MONO_COUNT {
-                    self.asm.jmp(misses[i]);
-                }
-            }
-            self.asm.bind(not_data[i]);
-            self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_OWN_GETTER);
-            self.asm.jcc(CC_E, getters[i]);
-            self.asm.jmp(misses[i]);
-            if let Some(clone_slow) = clone_slows[i] {
-                self.asm.bind(clone_slow);
-                self.asm.mov_mem_r(RSP, SCRATCH_SAVE0, R8);
-                self.asm.mov_mem_r(RSP, SCRATCH_SAVE1, R10);
-                self.asm.mov_mem_r(RSP, SCRATCH_SAVE2, R11);
-                self.asm.lea_mem(RDI, R_SP, 0);
-                self.asm
-                    .call_abs(helper_clone_in_place as *const () as usize);
-                self.asm.mov_r_mem(R8, RSP, SCRATCH_SAVE0);
-                self.asm.mov_r_mem(R10, RSP, SCRATCH_SAVE1);
-                self.asm.mov_r_mem(R11, RSP, SCRATCH_SAVE2);
-                self.asm.add_ri(R_SP, VAL_SIZE);
-                self.asm.jmp(prop_bodies[i + 1]);
-            }
-            if let Some(reload) = reloads[i] {
-                self.asm.bind(reload);
-                self.asm.cmp_m8_imm(R_REGS, off, VALUE_TAG_OBJECT);
-                self.asm.jcc(CC_NE, misses[i]);
-                self.asm.mov_r_mem(RCX, R_REGS, off + 8);
-                self.emit_object_entry_lookup(false, misses[i]);
-                self.asm.mov_r32_mem(R11, R8, OFF_OBJ_SHAPE_ID);
-                self.asm.test_r32(R11, R11);
-                self.asm.jcc(CC_E, misses[i]);
-                self.asm.test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_PROXY);
-                self.asm.jcc(CC_NE, misses[i]);
-                self.asm.mov_r_mem(R10, R8, OFF_OBJ_PROPS_PTR);
-                self.asm.jmp(prop_bodies[i]);
+        for (i, &(op_pc, name, ic)) in ops.iter().enumerate() {
+            let after = self.pc_labels[op_pc + 1];
+            self.asm.bind(singles[i]);
+            self.asm.lea_mem(RSI, R_REGS, off);
+            let (get, miss) = (Shared::GetPush, Shared::GetPushMiss);
+            self.emit_prop(op_pc, name, ic, get, miss, after);
+            self.asm.jmp(after);
+            if i + 1 < ops.len() {
+                self.asm.bind(after);
+                self.emit_fused_receiver(off, singles[i + 1]);
+                self.asm.jmp(bodies[i + 1]);
             }
         }
+    }
+
+    // leaves the shape of the object in a register in R11 and its values in R10
+    fn emit_fused_receiver(&mut self, off: i32, miss: usize) {
+        self.asm.cmp_m8_imm(R_REGS, off, VALUE_TAG_OBJECT);
+        self.asm.jcc(CC_NE, miss);
+        self.asm.mov_r_mem(RCX, R_REGS, off + 8);
+        self.asm.object_entry_lookup(false, miss);
+        self.asm.mov_r32_mem(R11, R8, OFF_OBJ_SHAPE_ID);
+        self.asm.test_r32(R11, R11);
+        self.asm.jcc(CC_E, miss);
+        self.asm.test_m8_imm(R8, OFF_OBJ_JIT_FLAGS, JIT_FLAG_PROXY);
+        self.asm.jcc(CC_NE, miss);
+        self.asm.mov_r_mem(R10, R8, OFF_OBJ_PROPS_PTR);
     }
 
     fn emit_op(&mut self, op_pc: usize, op: Op) {
@@ -12965,102 +11573,46 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_rr(RDI, R_RT);
                     self.asm.mov_rr(RSI, R_SP);
                     self.asm
-                        .call_abs(helper_global_this_leaf as *const () as usize);
+                        .call_helper(helper_global_this_leaf as *const () as usize);
                 }
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::Pop => {
                 self.asm.sub_ri(R_SP, VAL_SIZE);
                 self.asm.movzx_r_m8(RAX, R_SP, 0);
-                self.emit_drop_value(R_SP, 0);
+                self.asm.drop_value(R_SP, 0);
             }
             Op::Dup => {
-                self.asm.movdqu_load(XMM0, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
-                self.asm.movzx_r_m8(RAX, R_SP, 0);
+                self.asm.copy_value(R_SP, 0, R_SP, -VAL_SIZE);
                 self.asm.add_ri(R_SP, VAL_SIZE);
-                self.emit_clone_value(R_SP, -VAL_SIZE);
+                self.asm.clone_value(R_SP, -VAL_SIZE);
             }
             Op::Dup2 => {
-                self.asm.movdqu_load(XMM0, R_SP, -2 * VAL_SIZE);
-                self.asm.movdqu_load(XMM1, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
-                self.asm.movdqu_store(R_SP, VAL_SIZE, XMM1);
+                for disp in [-2 * VAL_SIZE, -VAL_SIZE] {
+                    self.asm.copy_value(R_SP, disp + 2 * VAL_SIZE, R_SP, disp);
+                    self.asm.clone_value(R_SP, disp + 2 * VAL_SIZE);
+                }
                 self.asm.add_ri(R_SP, 2 * VAL_SIZE);
-                self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
-                self.emit_clone_value(R_SP, -2 * VAL_SIZE);
-                self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                self.emit_clone_value(R_SP, -VAL_SIZE);
             }
             Op::Swap => {
-                self.asm.movdqu_load(XMM0, R_SP, -2 * VAL_SIZE);
-                self.asm.movdqu_load(XMM1, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM1);
-                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM0);
+                self.asm.movzx_r_m8(RCX, R_SP, -2 * VAL_SIZE);
+                self.asm.movsd_load(XMM1, R_SP, -2 * VAL_SIZE + 8);
+                self.asm.copy_value(R_SP, -2 * VAL_SIZE, R_SP, -VAL_SIZE);
+                self.asm.mov_m8_r(R_SP, -VAL_SIZE, RCX);
+                self.asm.movsd_store(R_SP, -VAL_SIZE + 8, XMM1);
             }
             Op::Dup3 => {
-                self.asm.movdqu_load(XMM0, R_SP, -3 * VAL_SIZE);
-                self.asm.movdqu_load(XMM1, R_SP, -2 * VAL_SIZE);
-                self.asm.movdqu_load(XMM2, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
-                self.asm.movdqu_store(R_SP, VAL_SIZE, XMM1);
-                self.asm.movdqu_store(R_SP, 2 * VAL_SIZE, XMM2);
+                for disp in [-3 * VAL_SIZE, -2 * VAL_SIZE, -VAL_SIZE] {
+                    self.asm.copy_value(R_SP, disp + 3 * VAL_SIZE, R_SP, disp);
+                    self.asm.clone_value(R_SP, disp + 3 * VAL_SIZE);
+                }
                 self.asm.add_ri(R_SP, 3 * VAL_SIZE);
-                self.asm.movzx_r_m8(RAX, R_SP, -3 * VAL_SIZE);
-                self.emit_clone_value(R_SP, -3 * VAL_SIZE);
-                self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
-                self.emit_clone_value(R_SP, -2 * VAL_SIZE);
-                self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                self.emit_clone_value(R_SP, -VAL_SIZE);
             }
-            Op::RotateDown3 => {
-                self.asm.movdqu_load(XMM0, R_SP, -3 * VAL_SIZE);
-                self.asm.movdqu_load(XMM1, R_SP, -2 * VAL_SIZE);
-                self.asm.movdqu_load(XMM2, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM2);
-                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM0);
-                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM1);
-            }
-            Op::RotateDown4 => {
-                self.asm.movdqu_load(XMM0, R_SP, -4 * VAL_SIZE);
-                self.asm.movdqu_load(XMM1, R_SP, -3 * VAL_SIZE);
-                self.asm.movdqu_load(XMM2, R_SP, -2 * VAL_SIZE);
-                self.asm.movdqu_load(XMM3, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R_SP, -4 * VAL_SIZE, XMM3);
-                self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM0);
-                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM1);
-                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM2);
-            }
-            Op::RotateDown5 => {
-                self.asm.movdqu_load(XMM0, R_SP, -5 * VAL_SIZE);
-                self.asm.movdqu_load(XMM1, R_SP, -4 * VAL_SIZE);
-                self.asm.movdqu_load(XMM2, R_SP, -3 * VAL_SIZE);
-                self.asm.movdqu_load(XMM3, R_SP, -2 * VAL_SIZE);
-                self.asm.movdqu_load(XMM4, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R_SP, -5 * VAL_SIZE, XMM4);
-                self.asm.movdqu_store(R_SP, -4 * VAL_SIZE, XMM0);
-                self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM1);
-                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM2);
-                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM3);
-            }
-            Op::RotateUp3 => {
-                self.asm.movdqu_load(XMM0, R_SP, -3 * VAL_SIZE);
-                self.asm.movdqu_load(XMM1, R_SP, -2 * VAL_SIZE);
-                self.asm.movdqu_load(XMM2, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM1);
-                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM2);
-                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM0);
-            }
-            Op::RotateUp4 => {
-                self.asm.movdqu_load(XMM0, R_SP, -4 * VAL_SIZE);
-                self.asm.movdqu_load(XMM1, R_SP, -3 * VAL_SIZE);
-                self.asm.movdqu_load(XMM2, R_SP, -2 * VAL_SIZE);
-                self.asm.movdqu_load(XMM3, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R_SP, -4 * VAL_SIZE, XMM1);
-                self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM2);
-                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM3);
-                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM0);
-            }
+            Op::RotateDown3 => self.emit_rotate_down(3),
+            Op::RotateDown4 => self.emit_rotate_down(4),
+            Op::RotateDown5 => self.emit_rotate_down(5),
+            Op::RotateUp3 => self.emit_rotate_up(3),
+            Op::RotateUp4 => self.emit_rotate_up(4),
             Op::GetReg { reg, name } => {
                 let off = reg as i32 * VAL_SIZE;
                 let tdz = self.asm.label();
@@ -13073,10 +11625,9 @@ impl<'a> Compiler<'a> {
                 self.asm.movzx_r_m8(RAX, R_REGS, off);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, tdz);
-                self.asm.movdqu_load(XMM0, R_REGS, off);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
+                self.asm.copy_tagged(R_SP, 0, R_REGS, off);
                 self.asm.add_ri(R_SP, VAL_SIZE);
-                self.emit_clone_value(R_SP, -VAL_SIZE);
+                self.asm.clone_value(R_SP, -VAL_SIZE);
             }
             Op::SetReg { reg, name } => {
                 let off = reg as i32 * VAL_SIZE;
@@ -13090,7 +11641,7 @@ impl<'a> Compiler<'a> {
                 self.asm.movzx_r_m8(RAX, R_REGS, off);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, tdz);
-                self.emit_overwrite_slot(R_REGS, off, R_SP, -VAL_SIZE, true);
+                self.asm.overwrite_slot(R_REGS, off, R_SP, -VAL_SIZE, true);
             }
             Op::SetRegPop { reg } => {
                 let off = reg as i32 * VAL_SIZE;
@@ -13105,13 +11656,13 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, tdz);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
-                self.emit_overwrite_slot(R_REGS, off, R_SP, 0, false);
+                self.asm.overwrite_slot(R_REGS, off, R_SP, 0, false);
             }
             Op::InitReg(reg) => {
                 let off = reg as i32 * VAL_SIZE;
                 self.asm.movzx_r_m8(RAX, R_REGS, off);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
-                self.emit_overwrite_slot(R_REGS, off, R_SP, 0, false);
+                self.asm.overwrite_slot(R_REGS, off, R_SP, 0, false);
             }
             Op::UpdateReg {
                 reg,
@@ -13156,37 +11707,30 @@ impl<'a> Compiler<'a> {
                 for i in 0..count {
                     let off = (index as i32 + i as i32) * VAL_SIZE;
                     self.asm.movzx_r_m8(RAX, R_REGS, off);
-                    self.asm.movdqu_load(XMM0, R_REGS, off);
-                    self.asm.movdqu_store(RSP, SCRATCH_VAL, XMM0);
+                    self.asm.copy_tagged(RSP, SCRATCH_VAL, R_REGS, off);
                     self.asm.mov_m8_imm(R_REGS, off, VALUE_TAG_UNINITIALIZED);
-                    self.emit_drop_value(RSP, SCRATCH_VAL);
+                    self.asm.drop_value(RSP, SCRATCH_VAL);
                 }
             }
             Op::GetLocal { depth, index, .. } if (depth as usize) < SCOPE_CACHE_DEPTH => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 let binding = self.asm.label();
-                let done = self.asm.label();
                 let off = index as i32 * VAL_SIZE;
-                self.emit_load_scope_ptr(depth, index, R10, slow);
+                self.stubs.push(Stub::ReadBinding {
+                    label: binding,
+                    op_pc,
+                    disp: off,
+                    cont: next_label,
+                });
+                self.asm.load_scope_ptr(depth, index, R10, slow);
                 self.asm.movzx_r_m8(RAX, R10, off);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, slow);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
                 self.asm.jcc(CC_AE, binding);
-                self.asm.movdqu_load(XMM0, R10, off);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
+                self.asm.copy_tagged(R_SP, 0, R10, off);
                 self.asm.add_ri(R_SP, VAL_SIZE);
-                self.emit_clone_value(R_SP, -VAL_SIZE);
-                self.asm.jmp(done);
-                // zero-sync leaf read for ES module Binding/ConstBinding
-                self.asm.bind(binding);
-                self.asm.lea_mem(RDI, R10, off);
-                self.asm.mov_rr(RSI, R_SP);
-                self.asm.call_abs(helper_read_binding as *const () as usize);
-                self.asm.test_r32(RAX, RAX);
-                self.asm.jcc(CC_E, slow);
-                self.asm.add_ri(R_SP, VAL_SIZE);
-                self.asm.bind(done);
+                self.asm.clone_value(R_SP, -VAL_SIZE);
             }
             Op::GetLocal { depth, index, .. } => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -13195,7 +11739,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_ri32(RDX, index as u32);
                 self.asm.mov_rr(RCX, R_SP);
                 self.asm
-                    .call_abs(helper_get_local_deep as *const () as usize);
+                    .call_helper(helper_get_local_deep as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
                 self.asm.add_ri(R_SP, VAL_SIZE);
@@ -13203,13 +11747,13 @@ impl<'a> Compiler<'a> {
             Op::SetLocal { depth, index, .. } if (depth as usize) < SCOPE_CACHE_DEPTH => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 let off = index as i32 * VAL_SIZE;
-                self.emit_load_scope_ptr(depth, index, R10, slow);
+                self.asm.load_scope_ptr(depth, index, R10, slow);
                 self.asm.movzx_r_m8(RAX, R10, off);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, slow);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
                 self.asm.jcc(CC_AE, slow);
-                self.emit_overwrite_slot(R10, off, R_SP, -VAL_SIZE, true);
+                self.asm.overwrite_slot(R10, off, R_SP, -VAL_SIZE, true);
             }
             Op::SetLocal { depth, index, .. } => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -13219,21 +11763,21 @@ impl<'a> Compiler<'a> {
                 self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
                 self.asm.mov_ri32(R8, 0);
                 self.asm
-                    .call_abs(helper_set_local_deep as *const () as usize);
+                    .call_helper(helper_set_local_deep as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
             }
             Op::SetLocalPop { depth, index } if (depth as usize) < SCOPE_CACHE_DEPTH => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 let off = index as i32 * VAL_SIZE;
-                self.emit_load_scope_ptr(depth, index, R10, slow);
+                self.asm.load_scope_ptr(depth, index, R10, slow);
                 self.asm.movzx_r_m8(RAX, R10, off);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, slow);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
                 self.asm.jcc(CC_AE, slow);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
-                self.emit_overwrite_slot(R10, off, R_SP, 0, false);
+                self.asm.overwrite_slot(R10, off, R_SP, 0, false);
             }
             Op::SetLocalPop { depth, index } => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -13243,7 +11787,7 @@ impl<'a> Compiler<'a> {
                 self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
                 self.asm.mov_ri32(R8, 1);
                 self.asm
-                    .call_abs(helper_set_local_deep as *const () as usize);
+                    .call_helper(helper_set_local_deep as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
                 // helper already moved the top stack value into the scope slot
@@ -13252,12 +11796,12 @@ impl<'a> Compiler<'a> {
             Op::InitLocal { depth, index } if (depth as usize) < SCOPE_CACHE_DEPTH => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 let off = index as i32 * VAL_SIZE;
-                self.emit_load_scope_ptr(depth, index, R10, slow);
+                self.asm.load_scope_ptr(depth, index, R10, slow);
                 self.asm.movzx_r_m8(RAX, R10, off);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
                 self.asm.jcc(CC_AE, slow);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
-                self.emit_overwrite_slot(R10, off, R_SP, 0, false);
+                self.asm.overwrite_slot(R10, off, R_SP, 0, false);
             }
             Op::InitThisSlot(slot) => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -13265,25 +11809,25 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RSI, R_CTX);
                 self.asm.mov_ri32(RDX, slot as u32);
                 self.asm
-                    .call_abs(helper_init_this_slot as *const () as usize);
+                    .call_helper(helper_init_this_slot as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
             }
             Op::InitSelfSlot(slot) => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
-                self.emit_load_scope_ptr(0, slot, R10, slow);
+                self.asm.load_scope_ptr(0, slot, R10, slow);
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm.lea_mem(RSI, R10, slot as i32 * VAL_SIZE);
                 self.asm.mov_rr(RDX, R_REGS);
                 self.asm
-                    .call_abs(helper_running_function as *const () as usize);
+                    .call_helper(helper_running_function as *const () as usize);
             }
             Op::InitSelfReg(reg) => {
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm.lea_mem(RSI, R_REGS, reg as i32 * VAL_SIZE);
                 self.asm.mov_rr(RDX, R_REGS);
                 self.asm
-                    .call_abs(helper_running_function as *const () as usize);
+                    .call_helper(helper_running_function as *const () as usize);
             }
             Op::UpdateLocal {
                 depth,
@@ -13294,7 +11838,7 @@ impl<'a> Compiler<'a> {
             } if (depth as usize) < SCOPE_CACHE_DEPTH => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 let off = index as i32 * VAL_SIZE;
-                self.emit_load_scope_ptr(depth, index, R10, slow);
+                self.asm.load_scope_ptr(depth, index, R10, slow);
                 self.asm.cmp_m8_imm(R10, off, VALUE_TAG_NUMBER);
                 self.asm.jcc(CC_NE, slow);
                 self.asm.movsd_load(XMM0, R10, off + 8);
@@ -13321,7 +11865,7 @@ impl<'a> Compiler<'a> {
             } if (depth as usize) < SCOPE_CACHE_DEPTH => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 let off = index as i32 * VAL_SIZE;
-                self.emit_load_scope_ptr(depth, index, R10, slow);
+                self.asm.load_scope_ptr(depth, index, R10, slow);
                 self.asm.cmp_m8_imm(R10, off, VALUE_TAG_NUMBER);
                 self.asm.jcc(CC_NE, slow);
                 self.asm.movsd_load(XMM0, R10, off + 8);
@@ -13347,8 +11891,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_r_mem(RAX, RAX, 0);
                 self.asm.cmp_r_mem(RAX, R9, OFF_GLOBAL_IC_VER);
                 self.asm.jcc(CC_NE, miss);
-                self.asm.movdqu_load(XMM0, R9, OFF_GLOBAL_IC_VAL);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
+                self.asm.copy_value(R_SP, 0, R9, OFF_GLOBAL_IC_VAL);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::SetGlobal(name) => {
@@ -13359,8 +11902,8 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_ri32(RDX, name);
                 self.asm.mov_ri32(RCX, op_pc as u32);
                 self.asm
-                    .call_abs(helper_set_global_or_step as *const () as usize);
-                self.emit_check_helper_status();
+                    .call_helper(helper_set_global_or_step as *const () as usize);
+                self.asm.check_helper_status();
             }
             Op::InitGlobal(name) => {
                 self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
@@ -13369,8 +11912,8 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_ri32(RDX, name);
                 self.asm.mov_ri32(RCX, op_pc as u32);
                 self.asm
-                    .call_abs(helper_init_global_or_step as *const () as usize);
-                self.emit_check_helper_status();
+                    .call_helper(helper_init_global_or_step as *const () as usize);
+                self.asm.check_helper_status();
             }
             Op::This => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -13378,10 +11921,9 @@ impl<'a> Compiler<'a> {
                 self.asm.movzx_r_m8(RAX, R10, 0);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, slow);
-                self.asm.movdqu_load(XMM0, R10, 0);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
+                self.asm.copy_tagged(R_SP, 0, R10, 0);
                 self.asm.add_ri(R_SP, VAL_SIZE);
-                self.emit_clone_value(R_SP, -VAL_SIZE);
+                self.asm.clone_value(R_SP, -VAL_SIZE);
             }
             Op::TypeOf => {
                 let slow = self.asm.label();
@@ -13430,12 +11972,12 @@ impl<'a> Compiler<'a> {
                 self.asm.jmp(write_hdr);
 
                 self.asm.bind(is_str);
-                self.emit_drop_string(R_SP, -VAL_SIZE);
+                self.asm.drop_string(R_SP, -VAL_SIZE);
                 self.asm.mov_r_mem(RCX, R_CTX, OFF_CTX_TYPEOF_HEADERS + 32);
                 self.asm.jmp(write_hdr);
 
                 self.asm.bind(is_sym);
-                self.emit_drop_string(R_SP, -VAL_SIZE);
+                self.asm.drop_string(R_SP, -VAL_SIZE);
                 self.asm.mov_r_mem(RCX, R_CTX, OFF_CTX_TYPEOF_HEADERS + 40);
 
                 self.asm.bind(write_hdr);
@@ -13501,7 +12043,8 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RDI, R_RT);
                 self.asm.mov_rr(RSI, R_HEAP);
                 self.asm.mov_rr(RDX, R_SP);
-                self.asm.call_abs(helper_new_object as *const () as usize);
+                self.asm
+                    .call_helper(helper_new_object as *const () as usize);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::MakeObject(template) => {
@@ -13525,7 +12068,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     helper_make_object_pre as *const () as usize
                 };
-                self.asm.call_abs(helper);
+                self.asm.call_helper(helper);
                 if count != 1 {
                     self.asm.add_ri(R_SP, VAL_SIZE - bytes);
                 }
@@ -13533,7 +12076,7 @@ impl<'a> Compiler<'a> {
             Op::NewArray => {
                 self.asm.mov_rr(RDI, R_HEAP);
                 self.asm.mov_rr(RSI, R_SP);
-                self.asm.call_abs(helper_new_array as *const () as usize);
+                self.asm.call_helper(helper_new_array as *const () as usize);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::MakeArray(count) => {
@@ -13542,7 +12085,8 @@ impl<'a> Compiler<'a> {
                 self.asm.lea_mem(RSI, R_SP, -bytes);
                 self.asm.mov_ri32(RDX, count as u32);
                 self.asm.lea_mem(RCX, R_SP, -bytes);
-                self.asm.call_abs(helper_make_array as *const () as usize);
+                self.asm
+                    .call_helper(helper_make_array as *const () as usize);
                 if count != 1 {
                     self.asm.add_ri(R_SP, VAL_SIZE - bytes);
                 }
@@ -13552,7 +12096,8 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RDI, R_HEAP);
                 self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
                 self.asm.mov_rr(RDX, R_SP);
-                self.asm.call_abs(helper_array_push as *const () as usize);
+                self.asm
+                    .call_helper(helper_array_push as *const () as usize);
             }
             Op::ArraySpread(_) | Op::ArgumentSpread(_) => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -13563,7 +12108,7 @@ impl<'a> Compiler<'a> {
                 self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);
                 self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
                 self.asm
-                    .call_abs(helper_array_spread_leaf as *const () as usize);
+                    .call_helper(helper_array_spread_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
                 // src is Copy Value::Array on fast path
@@ -13576,7 +12121,8 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_ri32(RDX, name);
                 self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
                 self.asm.mov_rr(R8, R_SP);
-                self.asm.call_abs(helper_define_field as *const () as usize);
+                self.asm
+                    .call_helper(helper_define_field as *const () as usize);
             }
             Op::DefineAccessor {
                 getter,
@@ -13591,7 +12137,7 @@ impl<'a> Compiler<'a> {
                 self.asm.lea_mem(R8, R_SP, -2 * VAL_SIZE);
                 self.asm.lea_mem(R9, R_SP, -VAL_SIZE);
                 self.asm
-                    .call_abs(helper_define_accessor_leaf as *const () as usize);
+                    .call_helper(helper_define_accessor_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
                 // function is Copy Value::Object on fast path
@@ -13608,7 +12154,7 @@ impl<'a> Compiler<'a> {
                 self.asm.lea_mem(RCX, R_SP, -2 * VAL_SIZE);
                 self.asm.lea_mem(R8, R_SP, -VAL_SIZE);
                 self.asm
-                    .call_abs(helper_define_literal_method_leaf as *const () as usize);
+                    .call_helper(helper_define_literal_method_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
                 // function is Copy Value::Object on fast path
@@ -13618,7 +12164,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm.mov_ri32(RSI, index);
                 self.asm.mov_rr(RDX, R_SP);
-                self.asm.call_abs(helper_closure as *const () as usize);
+                self.asm.call_helper(helper_closure as *const () as usize);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::SplitRegexPop {
@@ -13637,7 +12183,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_ri64(R8, pat_flags);
                 self.asm.mov_ri32(R9, cache as u32);
                 self.asm
-                    .call_abs(helper_split_regex_pop_leaf as *const () as usize);
+                    .call_helper(helper_split_regex_pop_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
             }
@@ -13663,7 +12209,7 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_NE, slow_leaf);
                 self.asm.mov_rr(R9, RAX);
                 self.asm.mov_r_mem(RCX, R_SP, -2 * VAL_SIZE + 8);
-                self.emit_array_entry_lookup(false, slow_leaf);
+                self.asm.array_entry_lookup(false, slow_leaf);
                 self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, slow_leaf);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
@@ -13672,9 +12218,8 @@ impl<'a> Compiler<'a> {
                 self.asm.movzx_r_m8(RAX, R10, 0);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, slow_leaf);
-                self.asm.movdqu_load(XMM0, R10, 0);
-                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM0);
-                self.emit_clone_value(R_SP, -2 * VAL_SIZE);
+                self.asm.copy_tagged(R_SP, -2 * VAL_SIZE, R10, 0);
+                self.asm.clone_value(R_SP, -2 * VAL_SIZE);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
             }
             Op::GetRegIndex { array, index } => {
@@ -13701,7 +12246,7 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_NE, slow_leaf);
                 self.asm.mov_rr(R9, RAX);
                 self.asm.mov_r_mem(RCX, R_REGS, aoff + 8);
-                self.emit_array_entry_lookup(false, slow_leaf);
+                self.asm.array_entry_lookup(false, slow_leaf);
                 self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, slow_leaf);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
@@ -13710,9 +12255,8 @@ impl<'a> Compiler<'a> {
                 self.asm.movzx_r_m8(RAX, R10, 0);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, slow_leaf);
-                self.asm.movdqu_load(XMM0, R10, 0);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
-                self.emit_clone_value(R_SP, 0);
+                self.asm.copy_tagged(R_SP, 0, R10, 0);
+                self.asm.clone_value(R_SP, 0);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::SetIndex | Op::SetIndexPop => {
@@ -13738,7 +12282,8 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_NE, slow_leaf);
                 self.asm.mov_rr(R9, RAX);
                 self.asm.mov_r_mem(RCX, R_SP, -3 * VAL_SIZE + 8);
-                self.emit_array_entry_lookup(true, slow_leaf);
+                self.asm.array_entry_lookup(true, slow_leaf);
+                self.asm.needs_marking(slow_leaf);
                 self.asm.cmp_m64_imm(R8, OFF_ARR_EXTRA, 0);
                 self.asm.jcc(CC_NE, slow_leaf);
                 self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
@@ -13749,43 +12294,13 @@ impl<'a> Compiler<'a> {
                 self.asm.movzx_r_m8(RAX, R10, 0);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, slow_leaf);
-                let non_copy = self.asm.label();
-                let done = self.asm.label();
-                self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY_ITER);
-                self.asm.jcc(CC_A, non_copy);
-                self.asm.movdqu_load(XMM1, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R10, 0, XMM1);
-                if !pop_all {
-                    self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM1);
-                }
-                self.emit_write_barrier(helper_dirty_array as *const () as usize);
+                self.asm.overwrite_slot(R10, 0, R_SP, -VAL_SIZE, !pop_all);
                 if pop_all {
                     self.asm.sub_ri(R_SP, 3 * VAL_SIZE);
                 } else {
-                    self.asm.movzx_r_m8(RAX, R_SP, -3 * VAL_SIZE);
-                    self.emit_clone_value(R_SP, -3 * VAL_SIZE);
+                    self.asm.copy_value(R_SP, -3 * VAL_SIZE, R_SP, -VAL_SIZE);
                     self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
                 }
-                self.asm.jmp(done);
-                self.asm.bind(non_copy);
-                self.asm.movdqu_load(XMM0, R10, 0);
-                self.asm.movdqu_store(RSP, SCRATCH_VAL, XMM0);
-                self.asm.movdqu_load(XMM1, R_SP, -VAL_SIZE);
-                self.asm.movdqu_store(R10, 0, XMM1);
-                if !pop_all {
-                    self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM1);
-                }
-                self.emit_write_barrier(helper_dirty_array as *const () as usize);
-                if pop_all {
-                    self.asm.sub_ri(R_SP, 3 * VAL_SIZE);
-                } else {
-                    self.asm.movzx_r_m8(RAX, R_SP, -3 * VAL_SIZE);
-                    self.emit_clone_value(R_SP, -3 * VAL_SIZE);
-                    self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
-                }
-                self.asm.movzx_r_m8(RAX, RSP, SCRATCH_VAL);
-                self.emit_drop_value(RSP, SCRATCH_VAL);
-                self.asm.bind(done);
             }
             Op::PushHandler { catch, finally } => {
                 // compute current stack_len = (R_SP - stack_ptr) / 16
@@ -13797,16 +12312,18 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm.mov_ri32(RDX, catch);
                 self.asm.mov_ri32(RCX, finally);
-                self.asm.call_abs(helper_push_handler as *const () as usize);
+                self.asm
+                    .call_helper(helper_push_handler as *const () as usize);
             }
             Op::PopHandler => {
                 self.asm.mov_rr(RDI, R_CTX);
-                self.asm.call_abs(helper_pop_handler as *const () as usize);
+                self.asm
+                    .call_helper(helper_pop_handler as *const () as usize);
             }
             Op::CompletionNormal => {
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm
-                    .call_abs(helper_completion_normal as *const () as usize);
+                    .call_helper(helper_completion_normal as *const () as usize);
             }
             Op::ChainStart => {
                 self.asm
@@ -13815,11 +12332,12 @@ impl<'a> Compiler<'a> {
                 self.asm.sub_rr(RSI, RAX);
                 self.asm.shr_ri(RSI, 4);
                 self.asm.mov_rr(RDI, R_CTX);
-                self.asm.call_abs(helper_chain_start as *const () as usize);
+                self.asm
+                    .call_helper(helper_chain_start as *const () as usize);
             }
             Op::ChainEnd => {
                 self.asm.mov_rr(RDI, R_CTX);
-                self.asm.call_abs(helper_chain_end as *const () as usize);
+                self.asm.call_helper(helper_chain_end as *const () as usize);
             }
             Op::JumpIfNullishChain(target) => {
                 let slow = self.asm.label();
@@ -13835,7 +12353,7 @@ impl<'a> Compiler<'a> {
             Op::ArgumentsIterator => {
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
-                self.asm.call_abs(helper_args_iter as *const () as usize);
+                self.asm.call_helper(helper_args_iter as *const () as usize);
             }
             Op::GetIterator(_) => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -13844,7 +12362,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
                 self.asm
-                    .call_abs(helper_get_iter_leaf as *const () as usize);
+                    .call_helper(helper_get_iter_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
             }
@@ -13863,7 +12381,7 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_r32_imm(R9, -1);
                 self.asm.jcc(CC_E, push_undef);
                 self.asm.mov_r_mem(RCX, R11, 0);
-                self.emit_array_entry_lookup(false, slow);
+                self.asm.array_entry_lookup(false, slow);
                 self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, mark_exhausted);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
@@ -13875,9 +12393,8 @@ impl<'a> Compiler<'a> {
                 self.asm.movzx_r_m8(RAX, R10, 0);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, push_undef);
-                self.asm.movdqu_load(XMM0, R10, 0);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
-                self.emit_clone_value(R_SP, 0);
+                self.asm.copy_tagged(R_SP, 0, R10, 0);
+                self.asm.clone_value(R_SP, 0);
                 self.asm.add_ri(R_SP, VAL_SIZE);
                 self.asm.jmp(done);
                 self.asm.bind(mark_exhausted);
@@ -13903,7 +12420,7 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_r32_imm(R9, -1);
                 self.asm.jcc(CC_E, done_iter);
                 self.asm.mov_r_mem(RCX, R11, 0);
-                self.emit_array_entry_lookup(false, slow);
+                self.asm.array_entry_lookup(false, slow);
                 self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, mark_done);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
@@ -13915,9 +12432,8 @@ impl<'a> Compiler<'a> {
                 self.asm.movzx_r_m8(RAX, R10, 0);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, push_undef);
-                self.asm.movdqu_load(XMM0, R10, 0);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
-                self.emit_clone_value(R_SP, 0);
+                self.asm.copy_tagged(R_SP, 0, R10, 0);
+                self.asm.clone_value(R_SP, 0);
                 self.asm.add_ri(R_SP, VAL_SIZE);
                 self.asm.jmp(next_label);
                 self.asm.bind(push_undef);
@@ -13941,7 +12457,7 @@ impl<'a> Compiler<'a> {
                 self.asm.lea_mem(RDX, R_SP, -VAL_SIZE);
                 self.asm.mov_rr(RCX, R_SP);
                 self.asm
-                    .call_abs(helper_iter_rest_leaf as *const () as usize);
+                    .call_helper(helper_iter_rest_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
                 self.asm.add_ri(R_SP, VAL_SIZE);
@@ -13953,7 +12469,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
                 self.asm
-                    .call_abs(helper_iter_close_leaf as *const () as usize);
+                    .call_helper(helper_iter_close_leaf as *const () as usize);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
             }
             Op::ForInPrepare => {
@@ -13964,7 +12480,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RSI, R_HEAP);
                 self.asm.lea_mem(RDX, R_SP, -VAL_SIZE);
                 self.asm
-                    .call_abs(helper_for_in_prepare_leaf as *const () as usize);
+                    .call_helper(helper_for_in_prepare_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
             }
@@ -13976,7 +12492,7 @@ impl<'a> Compiler<'a> {
                 self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
                 self.asm.mov_rr(RDX, R_SP);
                 self.asm
-                    .call_abs(helper_for_in_next_leaf as *const () as usize);
+                    .call_helper(helper_for_in_next_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
                 self.asm.cmp_r32_imm(RAX, 2);
@@ -13993,21 +12509,24 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm.mov_ri32(RSI, block as u32);
                 self.asm.mov_ri32(RDX, 0);
-                self.asm.call_abs(helper_push_scope as *const () as usize);
+                self.asm
+                    .call_helper(helper_push_scope as *const () as usize);
             }
             Op::PushVarScope(block) => {
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm.mov_ri32(RSI, block as u32);
                 self.asm.mov_ri32(RDX, 1);
-                self.asm.call_abs(helper_push_scope as *const () as usize);
+                self.asm
+                    .call_helper(helper_push_scope as *const () as usize);
             }
             Op::PopScope => {
                 self.asm.mov_rr(RDI, R_CTX);
-                self.asm.call_abs(helper_pop_scope as *const () as usize);
+                self.asm.call_helper(helper_pop_scope as *const () as usize);
             }
             Op::CloneScope => {
                 self.asm.mov_rr(RDI, R_CTX);
-                self.asm.call_abs(helper_clone_scope as *const () as usize);
+                self.asm
+                    .call_helper(helper_clone_scope as *const () as usize);
             }
             Op::Uninitialize { index, count } => {
                 if count > 0 {
@@ -14051,7 +12570,7 @@ impl<'a> Compiler<'a> {
                 let slow = self.defer_step_op(op_pc, true, next_label);
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm
-                    .call_abs(helper_end_finally_normal as *const () as usize);
+                    .call_helper(helper_end_finally_normal as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
             }
@@ -14072,7 +12591,7 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_ri32(RSI, handlers as u32);
                     self.asm.mov_ri32(RDX, scopes as u32);
                     self.asm
-                        .call_abs(helper_exit_no_finally as *const () as usize);
+                        .call_helper(helper_exit_no_finally as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     if target <= op_pc {
@@ -14092,7 +12611,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_ri32(RSI, count as u32);
                 self.asm.lea_mem(RDX, R_SP, -bytes);
                 self.asm
-                    .call_abs(helper_template_concat as *const () as usize);
+                    .call_helper(helper_template_concat as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
                 if count != 1 {
@@ -14136,22 +12655,13 @@ impl<'a> Compiler<'a> {
                 self.asm.bind(done);
             }
             Op::Not => {
-                let is_true = self.asm.label();
-                let is_false = self.asm.label();
-                let done = self.asm.label();
-                self.emit_truthy_branch(R_SP, -VAL_SIZE, is_true, is_false);
-                self.asm.bind(is_true);
-                self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                self.emit_drop_value(R_SP, -VAL_SIZE);
-                self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
-                self.asm.mov_m8_imm(R_SP, -VAL_SIZE + 8, 0);
-                self.asm.jmp(done);
-                self.asm.bind(is_false);
-                self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                self.emit_drop_value(R_SP, -VAL_SIZE);
-                self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
-                self.asm.mov_m8_imm(R_SP, -VAL_SIZE + 8, 1);
-                self.asm.bind(done);
+                let falsy = self.asm.label();
+                self.asm.call_shared(Shared::TruthyPop);
+                self.asm.mov_ri32(RAX, 1);
+                self.asm.jcc(CC_E, falsy);
+                self.asm.mov_ri32(RAX, 0);
+                self.asm.bind(falsy);
+                self.emit_push_bool();
             }
             Op::Negate => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -14202,30 +12712,11 @@ impl<'a> Compiler<'a> {
                         | BinaryOperator::Equal
                         | BinaryOperator::NotEqual
                 ) {
-                    self.emit_equality_check(operator, R_SP, -2 * VAL_SIZE, R_SP, -VAL_SIZE, slow);
-                    let drop_slow = self.asm.label();
-                    let drop_done = self.asm.label();
-                    // (tag_l | tag_r) <= 7 iff both operands are Copy (VALUE_TAG_ARRAY_ITER == 7)
-                    self.asm.movzx_r_m8(RCX, R_SP, -VAL_SIZE);
-                    self.asm.movzx_r_m8(RDX, R_SP, -2 * VAL_SIZE);
-                    self.asm.or_r32_rr(RCX, RDX);
-                    self.asm.cmp_r8_imm(RCX, VALUE_TAG_ARRAY_ITER);
-                    self.asm.jcc(CC_A, drop_slow);
-                    self.asm.sub_ri(R_SP, VAL_SIZE);
-                    self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
-                    self.asm.mov_m8_r(R_SP, -VAL_SIZE + 8, RAX);
-                    self.asm.jmp(drop_done);
-                    self.asm.bind(drop_slow);
-                    self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
-                    self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                    self.emit_drop_value(R_SP, -VAL_SIZE);
-                    self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
-                    self.emit_drop_value(R_SP, -2 * VAL_SIZE);
-                    self.asm.sub_ri(R_SP, VAL_SIZE);
-                    self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
-                    self.asm.movzx_r_m8(RAX, RSP, SCRATCH_TMP);
-                    self.asm.mov_m8_r(R_SP, -VAL_SIZE + 8, RAX);
-                    self.asm.bind(drop_done);
+                    self.emit_equality(operator, None, slow);
+                    if is_negated(operator) {
+                        self.asm.xor_r32_imm(RAX, 1);
+                    }
+                    self.emit_push_bool();
                 } else if matches!(operator, BinaryOperator::Add) {
                     let check_str = self.asm.label();
                     self.emit_numeric_binary(
@@ -14253,7 +12744,7 @@ impl<'a> Compiler<'a> {
                         self.asm.xor_r32_rr(R8, R8);
                     }
                     self.asm
-                        .call_abs(helper_add_str_or_num as *const () as usize);
+                        .call_helper(helper_add_str_or_num as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     self.asm.sub_ri(R_SP, VAL_SIZE);
@@ -14262,15 +12753,15 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_rr(RSI, R_HEAP);
                     self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);
                     self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
-                    self.asm.call_abs(helper_in_leaf as *const () as usize);
+                    self.asm.call_helper(helper_in_leaf as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     self.asm.sub_ri(RAX, 1);
                     self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
                     self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                    self.emit_drop_value(R_SP, -VAL_SIZE);
+                    self.asm.drop_value(R_SP, -VAL_SIZE);
                     self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
-                    self.emit_drop_value(R_SP, -2 * VAL_SIZE);
+                    self.asm.drop_value(R_SP, -2 * VAL_SIZE);
                     self.asm.sub_ri(R_SP, VAL_SIZE);
                     self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
                     self.asm.movzx_r_m8(RAX, RSP, SCRATCH_TMP);
@@ -14280,15 +12771,15 @@ impl<'a> Compiler<'a> {
                     self.asm.lea_mem(RSI, R_SP, -2 * VAL_SIZE);
                     self.asm.lea_mem(RDX, R_SP, -VAL_SIZE);
                     self.asm
-                        .call_abs(helper_instanceof_leaf as *const () as usize);
+                        .call_helper(helper_instanceof_leaf as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     self.asm.sub_ri(RAX, 1);
                     self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
                     self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                    self.emit_drop_value(R_SP, -VAL_SIZE);
+                    self.asm.drop_value(R_SP, -VAL_SIZE);
                     self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
-                    self.emit_drop_value(R_SP, -2 * VAL_SIZE);
+                    self.asm.drop_value(R_SP, -2 * VAL_SIZE);
                     self.asm.sub_ri(R_SP, VAL_SIZE);
                     self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
                     self.asm.movzx_r_m8(RAX, RSP, SCRATCH_TMP);
@@ -14305,7 +12796,7 @@ impl<'a> Compiler<'a> {
                 ) {
                     self.asm.sub_ri(R_SP, VAL_SIZE);
                 } else {
-                    self.emit_step_op_call(op_pc, false);
+                    self.emit_step_op(op_pc, false, next_label);
                 }
             }
             Op::BinaryRegs {
@@ -14327,10 +12818,11 @@ impl<'a> Compiler<'a> {
                         | BinaryOperator::Equal
                         | BinaryOperator::NotEqual
                 ) {
-                    self.emit_equality_check(operator, R_REGS, loff, R_REGS, roff, slow);
-                    self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_BOOL);
-                    self.asm.mov_m8_r(R_SP, 8, RAX);
-                    self.asm.add_ri(R_SP, VAL_SIZE);
+                    self.emit_equality(operator, Some((loff, roff)), slow);
+                    if is_negated(operator) {
+                        self.asm.xor_r32_imm(RAX, 1);
+                    }
+                    self.emit_push_bool();
                 } else if matches!(operator, BinaryOperator::Add) {
                     let check_str = self.asm.label();
                     self.emit_numeric_binary(
@@ -14345,7 +12837,7 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_ri32(RCX, 0);
                     self.asm.xor_r32_rr(R8, R8);
                     self.asm
-                        .call_abs(helper_add_str_or_num as *const () as usize);
+                        .call_helper(helper_add_str_or_num as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     self.asm.add_ri(R_SP, VAL_SIZE);
@@ -14354,7 +12846,7 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_rr(RSI, R_HEAP);
                     self.asm.lea_mem(RDX, R_REGS, loff);
                     self.asm.lea_mem(RCX, R_REGS, roff);
-                    self.asm.call_abs(helper_in_leaf as *const () as usize);
+                    self.asm.call_helper(helper_in_leaf as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     self.asm.sub_ri(RAX, 1);
@@ -14366,7 +12858,7 @@ impl<'a> Compiler<'a> {
                     self.asm.lea_mem(RSI, R_REGS, loff);
                     self.asm.lea_mem(RDX, R_REGS, roff);
                     self.asm
-                        .call_abs(helper_instanceof_leaf as *const () as usize);
+                        .call_helper(helper_instanceof_leaf as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     self.asm.sub_ri(RAX, 1);
@@ -14378,7 +12870,7 @@ impl<'a> Compiler<'a> {
                 {
                     self.asm.add_ri(R_SP, VAL_SIZE);
                 } else {
-                    self.emit_step_op_call(op_pc, false);
+                    self.emit_step_op(op_pc, false, next_label);
                 }
             }
             Op::Jump(target) => {
@@ -14397,12 +12889,10 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.pc_labels[target]
                 };
-                if jump_on_true {
-                    self.emit_truthy_branch_pop(take, next_label);
-                } else {
-                    self.emit_truthy_branch_pop(next_label, take);
-                }
+                self.asm.call_shared(Shared::TruthyPop);
+                self.asm.jcc(if jump_on_true { CC_NE } else { CC_E }, take);
                 if target <= op_pc {
+                    self.asm.jmp(next_label);
                     self.asm.bind(take);
                     self.emit_safepoint_inline(op_pc, true);
                     self.asm.jmp(self.pc_labels[target]);
@@ -14411,13 +12901,10 @@ impl<'a> Compiler<'a> {
             Op::JumpIfFalseKeep(target) | Op::JumpIfTrueKeep(target) => {
                 let jump_on_true = matches!(op, Op::JumpIfTrueKeep(_));
                 let target = target as usize;
-                let take = self.asm.label();
-                if jump_on_true {
-                    self.emit_truthy_branch(R_SP, -VAL_SIZE, take, next_label);
-                } else {
-                    self.emit_truthy_branch(R_SP, -VAL_SIZE, next_label, take);
-                }
-                self.asm.bind(take);
+                self.asm.lea_mem(RDI, R_SP, -VAL_SIZE);
+                self.asm.call_shared(Shared::Truthy);
+                self.asm
+                    .jcc(if jump_on_true { CC_E } else { CC_NE }, next_label);
                 if target <= op_pc {
                     self.emit_safepoint_inline(op_pc, true);
                 }
@@ -14455,13 +12942,10 @@ impl<'a> Compiler<'a> {
                 });
                 self.asm.cmp_m8_imm(R_REGS, off, VALUE_TAG_UNINITIALIZED);
                 self.asm.jcc(CC_E, tdz);
-                let take = self.asm.label();
-                if jump_on_true {
-                    self.emit_truthy_branch(R_REGS, off, take, next_label);
-                } else {
-                    self.emit_truthy_branch(R_REGS, off, next_label, take);
-                }
-                self.asm.bind(take);
+                self.asm.lea_mem(RDI, R_REGS, off);
+                self.asm.call_shared(Shared::Truthy);
+                self.asm
+                    .jcc(if jump_on_true { CC_E } else { CC_NE }, next_label);
                 if target <= op_pc {
                     self.emit_safepoint_inline(op_pc, true);
                 }
@@ -14514,41 +12998,17 @@ impl<'a> Compiler<'a> {
                     | BinaryOperator::StrictNotEqual
                     | BinaryOperator::Equal
                     | BinaryOperator::NotEqual => {
-                        self.emit_equality_check(
-                            operator,
-                            R_SP,
-                            -2 * VAL_SIZE,
-                            R_SP,
-                            -VAL_SIZE,
-                            slow,
-                        );
-                        let drop_slow = self.asm.label();
-                        let check_res = self.asm.label();
-                        self.asm.movzx_r_m8(RCX, R_SP, -VAL_SIZE);
-                        self.asm.movzx_r_m8(RDX, R_SP, -2 * VAL_SIZE);
-                        self.asm.or_r32_rr(RCX, RDX);
-                        self.asm.cmp_r8_imm(RCX, VALUE_TAG_ARRAY_ITER);
-                        self.asm.jcc(CC_A, drop_slow);
-                        self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
-                        self.asm.jmp(check_res);
-                        self.asm.bind(drop_slow);
-                        self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
-                        self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
-                        self.emit_drop_value(R_SP, -VAL_SIZE);
-                        self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
-                        self.emit_drop_value(R_SP, -2 * VAL_SIZE);
-                        self.asm.sub_ri(R_SP, 2 * VAL_SIZE);
-                        self.asm.movzx_r_m8(RAX, RSP, SCRATCH_TMP);
-                        self.asm.bind(check_res);
+                        self.emit_equality(operator, None, slow);
                         self.asm.test_r32(RAX, RAX);
-                        self.asm.jcc(CC_NE, next_label);
+                        let holds = if is_negated(operator) { CC_E } else { CC_NE };
+                        self.asm.jcc(holds, next_label);
                         if target <= op_pc {
                             self.emit_safepoint_inline(op_pc, true);
                         }
                         self.asm.jmp(self.pc_labels[target]);
                     }
                     _ => {
-                        self.emit_step_op_call(op_pc, false);
+                        self.emit_step_op(op_pc, false, next_label);
                     }
                 }
             }
@@ -14606,83 +13066,33 @@ impl<'a> Compiler<'a> {
                     | BinaryOperator::StrictNotEqual
                     | BinaryOperator::Equal
                     | BinaryOperator::NotEqual => {
-                        self.emit_equality_check(operator, R_REGS, loff, R_REGS, roff, slow);
+                        self.emit_equality(operator, Some((loff, roff)), slow);
                         self.asm.test_r32(RAX, RAX);
-                        self.asm.jcc(CC_NE, next_label);
+                        let holds = if is_negated(operator) { CC_E } else { CC_NE };
+                        self.asm.jcc(holds, next_label);
                         if target <= op_pc {
                             self.emit_safepoint_inline(op_pc, true);
                         }
                         self.asm.jmp(self.pc_labels[target]);
                     }
                     _ => {
-                        self.emit_step_op_call(op_pc, false);
+                        self.emit_step_op(op_pc, false, next_label);
                     }
                 }
             }
             Op::GetProp { name, ic } => {
-                let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
-                let miss = self.asm.label();
-                let getter_slow = self.asm.label();
-                let full_slow = self.asm.label();
-                self.stubs.push(Stub::GetPropSlow {
-                    label: miss,
-                    getter_slow,
-                    full_slow,
-                    op_pc,
-                    name,
-                    ic,
-                    mode: 0,
-                    ic_ptr,
-                    recv_reg_or_local: None,
-                    cont: next_label,
-                });
-                self.emit_mono_ic_get(ic_ptr, R_SP, -VAL_SIZE, R_SP, -VAL_SIZE, miss, getter_slow);
+                let (get, miss) = (Shared::GetReplace, Shared::GetReplaceMiss);
+                self.emit_prop(op_pc, name, ic, get, miss, next_label);
             }
             Op::GetRegProp { reg, name, ic } => {
-                let off = reg as i32 * VAL_SIZE;
-                let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
-                let miss = self.asm.label();
-                let getter_slow = self.asm.label();
-                let full_slow = self.asm.label();
-                self.stubs.push(Stub::GetPropSlow {
-                    label: miss,
-                    getter_slow,
-                    full_slow,
-                    op_pc,
-                    name,
-                    ic,
-                    mode: 1,
-                    ic_ptr,
-                    recv_reg_or_local: Some((true, 0, reg)),
-                    cont: next_label,
-                });
-                self.emit_mono_ic_get(ic_ptr, R_REGS, off, R_SP, 0, miss, getter_slow);
-                self.asm.add_ri(R_SP, VAL_SIZE);
+                self.asm.lea_mem(RSI, R_REGS, reg as i32 * VAL_SIZE);
+                let (get, miss) = (Shared::GetPush, Shared::GetPushMiss);
+                self.emit_prop(op_pc, name, ic, get, miss, next_label);
             }
             Op::GetRegMethod { reg, name, ic } => {
-                let off = reg as i32 * VAL_SIZE;
-                let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
-                let miss = self.asm.label();
-                let getter_slow = self.asm.label();
-                let full_slow = self.asm.label();
-                self.stubs.push(Stub::GetPropSlow {
-                    label: miss,
-                    getter_slow,
-                    full_slow,
-                    op_pc,
-                    name,
-                    ic,
-                    mode: 2,
-                    ic_ptr,
-                    recv_reg_or_local: Some((true, 0, reg)),
-                    cont: next_label,
-                });
-                self.emit_mono_ic_get(ic_ptr, R_REGS, off, R_SP, VAL_SIZE, miss, getter_slow);
-                self.asm.movdqu_load(XMM0, R_REGS, off);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
-                self.asm.movzx_r_m8(RAX, R_SP, 0);
-                self.emit_clone_value(R_SP, 0);
-                self.asm.add_ri(R_SP, 2 * VAL_SIZE);
+                self.asm.lea_mem(RSI, R_REGS, reg as i32 * VAL_SIZE);
+                let (get, miss) = (Shared::GetMethod, Shared::GetMethodMiss);
+                self.emit_prop(op_pc, name, ic, get, miss, next_label);
             }
             Op::GetLocalProp {
                 depth,
@@ -14690,26 +13100,17 @@ impl<'a> Compiler<'a> {
                 name,
                 ic,
             } if (depth as usize) < SCOPE_CACHE_DEPTH => {
-                let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
-                let miss = self.asm.label();
-                let getter_slow = self.asm.label();
-                let full_slow = self.asm.label();
-                self.stubs.push(Stub::GetPropSlow {
-                    label: miss,
-                    getter_slow,
-                    full_slow,
-                    op_pc,
-                    name,
-                    ic,
-                    mode: 3,
-                    ic_ptr,
-                    recv_reg_or_local: Some((false, depth, index)),
+                let uncached = self.asm.label();
+                self.asm.load_scope_ptr(depth, index, RSI, uncached);
+                self.asm.add_ri(RSI, index as i32 * VAL_SIZE);
+                let (get, miss) = (Shared::GetPush, Shared::GetPushMiss);
+                let site = self.emit_prop(op_pc, name, ic, get, miss, next_label);
+                self.stubs.push(Stub::PropMiss {
+                    label: uncached,
+                    routine: Shared::GetPushSlow,
+                    site,
                     cont: next_label,
                 });
-                let off = index as i32 * VAL_SIZE;
-                self.emit_load_scope_ptr(depth, index, R11, miss);
-                self.emit_mono_ic_get(ic_ptr, R11, off, R_SP, 0, miss, getter_slow);
-                self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::GetLocalProp {
                 depth,
@@ -14727,7 +13128,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RCX, R_SP);
                 self.asm.mov_ri64(R8, key_ptr);
                 self.asm
-                    .call_abs(helper_get_local_prop_deep as *const () as usize);
+                    .call_helper(helper_get_local_prop_deep as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
                 self.asm.add_ri(R_SP, VAL_SIZE);
@@ -14738,60 +13139,25 @@ impl<'a> Compiler<'a> {
                 name,
                 ic,
             } if (depth as usize) < SCOPE_CACHE_DEPTH => {
-                let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
-                let miss = self.asm.label();
-                let getter_slow = self.asm.label();
-                let full_slow = self.asm.label();
-                self.stubs.push(Stub::GetPropSlow {
-                    label: miss,
-                    getter_slow,
-                    full_slow,
-                    op_pc,
-                    name,
-                    ic,
-                    mode: 4,
-                    ic_ptr,
-                    recv_reg_or_local: Some((false, depth, index)),
+                let uncached = self.asm.label();
+                self.asm.load_scope_ptr(depth, index, RSI, uncached);
+                self.asm.add_ri(RSI, index as i32 * VAL_SIZE);
+                let (get, miss) = (Shared::GetMethod, Shared::GetMethodMiss);
+                let site = self.emit_prop(op_pc, name, ic, get, miss, next_label);
+                self.stubs.push(Stub::PropMiss {
+                    label: uncached,
+                    routine: Shared::GetMethodSlow,
+                    site,
                     cont: next_label,
                 });
-                let off = index as i32 * VAL_SIZE;
-                self.emit_load_scope_ptr(depth, index, R11, miss);
-                self.emit_mono_ic_get(ic_ptr, R11, off, R_SP, VAL_SIZE, miss, getter_slow);
-                let ptr_off = OFF_CTX_SCOPE_PTRS + (depth as i32) * 8;
-                self.asm.mov_r_mem(R11, R_CTX, ptr_off);
-                self.asm.movdqu_load(XMM0, R11, off);
-                self.asm.movdqu_store(R_SP, 0, XMM0);
-                self.asm.movzx_r_m8(RAX, R_SP, 0);
-                self.emit_clone_value(R_SP, 0);
-                self.asm.add_ri(R_SP, 2 * VAL_SIZE);
             }
             Op::SetProp { name, ic } => {
-                let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
-                let miss = self.asm.label();
-                self.stubs.push(Stub::SetPropSlow {
-                    label: miss,
-                    next_pc,
-                    name,
-                    ic,
-                    pop: 0,
-                    ic_ptr,
-                    cont: next_label,
-                });
-                self.emit_mono_ic_set(ic_ptr, R_SP, -2 * VAL_SIZE, R_SP, -VAL_SIZE, false, miss);
+                let (set, miss) = (Shared::SetKeep, Shared::SetKeepMiss);
+                self.emit_prop(op_pc, name, ic, set, miss, next_label);
             }
             Op::SetPropPop { name, ic } => {
-                let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
-                let miss = self.asm.label();
-                self.stubs.push(Stub::SetPropSlow {
-                    label: miss,
-                    next_pc,
-                    name,
-                    ic,
-                    pop: 1,
-                    ic_ptr,
-                    cont: next_label,
-                });
-                self.emit_mono_ic_set(ic_ptr, R_SP, -2 * VAL_SIZE, R_SP, -VAL_SIZE, true, miss);
+                let (set, miss) = (Shared::SetPop, Shared::SetPopMiss);
+                self.emit_prop(op_pc, name, ic, set, miss, next_label);
             }
             Op::Regex { pattern, flags } => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -14801,419 +13167,54 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_ri32(RCX, flags);
                 self.asm.mov_rr(R8, R_SP);
                 self.asm
-                    .call_abs(helper_new_regexp_leaf as *const () as usize);
+                    .call_helper(helper_new_regexp_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
-            Op::Call(count) | Op::CallMethod(count) => {
-                self.emit_call_op(
-                    op_pc,
-                    next_pc,
-                    next_label,
-                    count as u32,
-                    matches!(op, Op::CallMethod(_)),
-                );
+            Op::Call(count) | Op::CallMethod(count) | Op::New(count) => {
+                let call_ic_ptr = self.call_ics[self.call_ic_next].get();
+                self.call_ic_next += 1;
+                self.emit_count_steps(op_pc);
+                self.asm.mov_ri32(RSI, count as u32);
+                self.asm.mov_ri32(RCX, next_pc as u32);
+                self.asm.lea_rip_label(R8, next_label);
+                self.asm.mov_ri64(R9, call_ic_ptr as u64);
+                self.asm.jmp_shared(match op {
+                    Op::New(_) => Shared::New,
+                    Op::CallMethod(_) => Shared::CallMethod,
+                    _ => Shared::Call,
+                });
+                self.block_start = next_pc;
             }
             Op::TailCallMethod(count) => {
-                self.emit_tail_call_op(op_pc, next_pc, next_label, count as u32);
-            }
-            Op::New(count) => {
-                self.emit_new_op(op_pc, next_pc, next_label, count as u32);
+                let call_ic_ptr = self.call_ics[self.call_ic_next].get();
+                self.call_ic_next += 1;
+                self.emit_safepoint_inline(op_pc, false);
+                self.asm.mov_ri32(RSI, count as u32);
+                self.asm.mov_ri32(RDX, op_pc as u32);
+                self.asm.lea_rip_label(RCX, next_label);
+                self.asm.mov_ri64(R8, call_ic_ptr as u64);
+                self.asm.jmp_shared(if self.code.fast_call == 2 {
+                    Shared::TailCallScoped
+                } else {
+                    Shared::TailCall
+                });
+                self.block_start = next_pc;
             }
             Op::Return => {
                 self.asm.mov_ri32(RSI, next_pc as u32);
-                self.asm.jmp(self.return_entry);
+                let undoes = self.has_handlers || self.has_iters || self.has_push_scope;
+                self.asm.jmp_shared(match self.code.fast_call {
+                    2 => Shared::ReturnScoped,
+                    1 if !undoes => Shared::Return,
+                    _ => Shared::ReturnChecked,
+                });
             }
             _ => {
-                self.emit_step_op_call(op_pc, false);
+                self.emit_step_op(op_pc, false, next_label);
             }
         }
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn emit_call_op(
-        &mut self,
-        op_pc: usize,
-        next_pc: usize,
-        next_label: usize,
-        count: u32,
-        is_method: bool,
-    ) {
-        let call_ic_ptr = self.call_ics[self.call_ic_next].get();
-        self.call_ic_next += 1;
-        let check_native = self.asm.label();
-        let slow_call = self.asm.label();
-        let ic_hit = self.asm.label();
-        self.stubs.push(Stub::CallSlow {
-            check_native,
-            slow_call,
-            count,
-            method: u32::from(is_method),
-            next_pc,
-            call_ic_ptr,
-            cont: next_label,
-        });
-        self.emit_safepoint_inline(op_pc, false);
-        let callee_off = -((count as i32 + 1) * VAL_SIZE);
-        self.asm.cmp_m8_imm(R_SP, callee_off, VALUE_TAG_OBJECT);
-        self.asm.jcc(CC_NE, slow_call);
-        self.asm.mov_ri64(R9, call_ic_ptr as u64);
-        self.asm.mov_r_mem(RCX, R_SP, callee_off + 8);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_E, ic_hit);
-        self.asm.add_ri(R9, CALL_IC_SIZE);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_E, ic_hit);
-        self.asm.add_ri(R9, CALL_IC_SIZE);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_E, ic_hit);
-        self.asm.add_ri(R9, CALL_IC_SIZE);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_NE, slow_call);
-        self.asm.bind(ic_hit);
-        self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_FAST_JS);
-        self.asm.jcc(CC_NE, check_native);
-
-        // pure x86-64 inline fast-frame call (zero rust call, zero rc clone)
-        let scope_ok = self.asm.label();
-        let check_scope_switch = self.asm.label();
-        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-        self.asm.cmp_r32_mem(RAX, R_CTX, OFF_CTX_FAST_LIMIT);
-        self.asm.jcc(CC_AE, slow_call);
-        self.asm.mov_ri32(RSI, 0);
-        self.asm.movzx_r_m8(RDX, R9, OFF_CALL_IC_MAX_SCOPE_DEPTH);
-        self.asm.test_r32(RDX, RDX);
-        self.asm.jcc(CC_E, scope_ok);
-        self.asm.cmp_r8_mem(RDX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
-        self.asm.jcc(CC_A, check_scope_switch);
-        self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
-        self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
-        self.asm.jcc(CC_E, scope_ok);
-        self.asm.bind(check_scope_switch);
-        self.asm.cmp_r8_imm(RDX, 2);
-        self.asm.jcc(CC_A, slow_call);
-        self.asm.cmp_m64_imm(R9, OFF_CALL_IC_SCOPE_PTR0, 0);
-        self.asm.jcc(CC_E, slow_call);
-        self.asm.mov_rr(RSI, RDX);
-        self.asm.bind(scope_ok);
-
-        self.asm.movzx_r_m16(R8, R9, OFF_CALL_IC_REG_COUNT);
-        self.asm.shl_ri(R8, 4);
-        self.asm.lea_mem(R10, R_SP, -(count as i32 * VAL_SIZE));
-        self.asm.lea_sib(R11, R10, R8, 0, 0);
-        self.asm.movzx_r_m16(RDX, R9, OFF_CALL_IC_MAX_PUSHES);
-        self.asm.shl_ri(RDX, 4);
-        self.asm.lea_sib(RCX, R11, RDX, 0, 0);
-        self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_STACK_END);
-        self.asm.jcc(CC_A, slow_call);
-
-        let this_off = -((count as i32 + 2) * VAL_SIZE);
-        if is_method {
-            let check_bound_recv = self.asm.label();
-            let this_ready = self.asm.label();
-            self.asm
-                .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
-            self.asm.jcc(CC_NE, check_bound_recv);
-            self.asm
-                .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_STRICT);
-            self.asm.jcc(CC_NE, this_ready);
-            self.asm.movzx_r_m8(RCX, R_SP, this_off);
-            self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
-            self.asm.jcc(CC_BE, slow_call);
-            self.asm.jmp(this_ready);
-            self.asm.bind(check_bound_recv);
-            self.asm.cmp_m8_imm(R_SP, this_off, VALUE_TAG_ARRAY_ITER);
-            self.asm.jcc(CC_A, slow_call);
-            self.asm.bind(this_ready);
-        }
-
-        // commit point: push 128-byte fast frame onto ctx.fast_frames
-        self.asm.mov_r_mem(RDI, R_CTX, OFF_CTX_FAST_FRAMES);
-        self.asm.mov_rr(RCX, RAX);
-        self.asm.shl_ri(RCX, 7);
-        self.asm.add_rr(RDI, RCX);
-        self.asm.add_ri(RAX, 1);
-        self.asm.mov_mem32_r(R_CTX, OFF_CTX_FAST_DEPTH, RAX);
-        if is_method {
-            let load_stack_this = self.asm.label();
-            let this_stored = self.asm.label();
-            self.asm
-                .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
-            self.asm.jcc(CC_E, load_stack_this);
-            self.asm.movdqu_load(XMM0, R9, OFF_CALL_IC_BOUND_THIS);
-            self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
-            self.asm.jmp(this_stored);
-            self.asm.bind(load_stack_this);
-            self.asm.movdqu_load(XMM0, R_SP, this_off);
-            self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
-            self.asm.bind(this_stored);
-            self.asm.mov_m8_imm(R_SP, this_off, VALUE_TAG_UNDEFINED);
-            self.asm.lea_mem(RCX, R_SP, this_off);
-        } else {
-            let load_undef_this = self.asm.label();
-            let this_stored = self.asm.label();
-            self.asm
-                .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
-            self.asm.jcc(CC_E, load_undef_this);
-            self.asm.movdqu_load(XMM0, R9, OFF_CALL_IC_BOUND_THIS);
-            self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
-            self.asm.jmp(this_stored);
-            self.asm.bind(load_undef_this);
-            self.asm
-                .mov_m8_imm(RDI, OFF_FF_CALLEE_THIS, VALUE_TAG_UNDEFINED);
-            self.asm.bind(this_stored);
-            self.asm.lea_mem(RCX, R_SP, callee_off);
-        }
-        self.asm.mov_mem_r(RDI, OFF_FF_CALLER_RET_BASE, RCX);
-        self.asm.lea_rip_label(RAX, next_label);
-        self.asm.mov_mem_r(RDI, OFF_FF_CALLER_RET_TARGET, RAX);
-        self.asm
-            .mov_m32_imm(RDI, OFF_FF_CALLER_NEXT_PC, next_pc as i32);
-        self.asm.mov_m8_imm(RDI, OFF_FF_FLAGS, 0);
-        self.asm.jmp(self.call_commit_tail);
-        self.block_start = next_pc;
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn emit_new_op(&mut self, op_pc: usize, next_pc: usize, next_label: usize, count: u32) {
-        let call_ic_ptr = self.call_ics[self.call_ic_next].get();
-        self.call_ic_next += 1;
-        let slow_new = self.asm.label();
-        let full_slow = self.asm.label();
-        let ic_hit = self.asm.label();
-        self.stubs.push(Stub::NewSlow {
-            slow_new,
-            full_slow,
-            op_pc,
-            count,
-            next_pc,
-            call_ic_ptr,
-            cont: next_label,
-        });
-        self.emit_safepoint_inline(op_pc, false);
-        let callee_off = -((count as i32 + 1) * VAL_SIZE);
-        self.asm.cmp_m8_imm(R_SP, callee_off, VALUE_TAG_OBJECT);
-        self.asm.jcc(CC_NE, full_slow);
-        self.asm.mov_ri64(R9, call_ic_ptr as u64);
-        self.asm.mov_r_mem(RCX, R_SP, callee_off + 8);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_E, ic_hit);
-        self.asm.add_ri(R9, CALL_IC_SIZE);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_E, ic_hit);
-        self.asm.add_ri(R9, CALL_IC_SIZE);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_E, ic_hit);
-        self.asm.add_ri(R9, CALL_IC_SIZE);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_NE, slow_new);
-        self.asm.bind(ic_hit);
-        self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_NEW_JS);
-        self.asm.jcc(CC_NE, slow_new);
-
-        let scope_ok = self.asm.label();
-        let check_scope_switch = self.asm.label();
-        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-        self.asm.cmp_r32_mem(RAX, R_CTX, OFF_CTX_FAST_LIMIT);
-        self.asm.jcc(CC_AE, full_slow);
-        self.asm.mov_ri32(RSI, 0);
-        self.asm.movzx_r_m8(RDX, R9, OFF_CALL_IC_MAX_SCOPE_DEPTH);
-        self.asm.test_r32(RDX, RDX);
-        self.asm.jcc(CC_E, scope_ok);
-        self.asm.cmp_r8_mem(RDX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
-        self.asm.jcc(CC_A, check_scope_switch);
-        self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
-        self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
-        self.asm.jcc(CC_E, scope_ok);
-        self.asm.bind(check_scope_switch);
-        self.asm.cmp_r8_imm(RDX, 2);
-        self.asm.jcc(CC_A, slow_new);
-        self.asm.cmp_m64_imm(R9, OFF_CALL_IC_SCOPE_PTR0, 0);
-        self.asm.jcc(CC_E, slow_new);
-        self.asm.mov_rr(RSI, RDX);
-        self.asm.bind(scope_ok);
-
-        self.asm.movzx_r_m16(R8, R9, OFF_CALL_IC_REG_COUNT);
-        self.asm.shl_ri(R8, 4);
-        self.asm.lea_mem(R10, R_SP, -(count as i32 * VAL_SIZE));
-        self.asm.lea_sib(R11, R10, R8, 0, 0);
-        self.asm.movzx_r_m16(RDX, R9, OFF_CALL_IC_MAX_PUSHES);
-        self.asm.shl_ri(RDX, 4);
-        self.asm.lea_sib(RCX, R11, RDX, 0, 0);
-        self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_STACK_END);
-        self.asm.jcc(CC_A, full_slow);
-
-        // validate constructor shape and read its "prototype" data slot before allocating
-        self.asm.mov_r_mem(RCX, R_SP, callee_off + 8);
-        self.emit_object_entry_lookup(false, slow_new);
-        self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_BOUND_THIS);
-        self.asm.cmp_r32_mem(RAX, R8, OFF_OBJ_SHAPE_ID);
-        self.asm.jcc(CC_NE, slow_new);
-        self.asm.shr_ri(RAX, 32);
-        self.asm.shl_ri(RAX, 4);
-        self.asm.mov_r_mem(RDX, R8, OFF_OBJ_PROPS_PTR);
-        self.asm.add_rr(RDX, RAX);
-        self.asm.cmp_m8_imm(RDX, 0, VALUE_TAG_OBJECT);
-        self.asm.jcc(CC_NE, slow_new);
-
-        // allocate instance straight into the next fast frame's callee_this slot
-        self.asm.mov_mem_r(RSP, SCRATCH_VAL, R9);
-        self.asm.mov_mem_r(RSP, SCRATCH_VAL + 8, RSI);
-        self.asm.mov_mem_r(RSP, SCRATCH_TMP, R10);
-        self.asm.mov_mem_r(RSP, SCRATCH_TMP + 8, R11);
-        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-        self.asm.mov_r_mem(R8, R_CTX, OFF_CTX_FAST_FRAMES);
-        self.asm.shl_ri(RAX, 7);
-        self.asm.add_rr(R8, RAX);
-        self.asm.mov_rr(RDI, R_HEAP);
-        self.asm.mov_rr(RSI, RDX);
-        self.asm.mov_rr(RDX, R8);
-        self.asm
-            .call_abs(helper_new_object_with_proto as *const () as usize);
-        self.asm.mov_r_mem(R9, RSP, SCRATCH_VAL);
-        self.asm.mov_r_mem(RSI, RSP, SCRATCH_VAL + 8);
-        self.asm.mov_r_mem(R10, RSP, SCRATCH_TMP);
-        self.asm.mov_r_mem(R11, RSP, SCRATCH_TMP + 8);
-
-        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-        self.asm.mov_r_mem(RDI, R_CTX, OFF_CTX_FAST_FRAMES);
-        self.asm.mov_rr(RCX, RAX);
-        self.asm.shl_ri(RCX, 7);
-        self.asm.add_rr(RDI, RCX);
-        self.asm.add_ri(RAX, 1);
-        self.asm.mov_mem32_r(R_CTX, OFF_CTX_FAST_DEPTH, RAX);
-        self.asm.mov_m8_imm(RDI, OFF_FF_FLAGS, FF_FLAG_CONSTRUCT);
-        self.asm.movzx_r_m16(RDX, R9, OFF_CALL_IC_MAX_PUSHES);
-        self.asm.shl_ri(RDX, 4);
-        self.asm.lea_mem(RCX, R_SP, callee_off);
-        self.asm.mov_mem_r(RDI, OFF_FF_CALLER_RET_BASE, RCX);
-        self.asm.lea_rip_label(RAX, next_label);
-        self.asm.mov_mem_r(RDI, OFF_FF_CALLER_RET_TARGET, RAX);
-        self.asm
-            .mov_m32_imm(RDI, OFF_FF_CALLER_NEXT_PC, next_pc as i32);
-        self.asm.jmp(self.call_commit_tail);
-        self.block_start = next_pc;
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn emit_tail_call_op(&mut self, op_pc: usize, next_pc: usize, next_label: usize, count: u32) {
-        let call_ic_ptr = self.call_ics[self.call_ic_next].get();
-        self.call_ic_next += 1;
-        let check_leaf = self.asm.label();
-        let slow_tail = self.asm.label();
-        let ic_hit = self.asm.label();
-        self.stubs.push(Stub::TailCallSlow {
-            check_leaf,
-            slow_tail,
-            count,
-            op_pc,
-            call_ic_ptr,
-            cont: next_label,
-        });
-        self.emit_safepoint_inline(op_pc, false);
-        self.asm.cmp_m32_imm(R_CTX, OFF_CTX_FAST_DEPTH, 0);
-        self.asm.jcc(CC_E, slow_tail);
-        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-        self.asm.sub_ri(RAX, 1);
-        self.asm.mov_r_mem(RDI, R_CTX, OFF_CTX_FAST_FRAMES);
-        self.asm.shl_ri(RAX, 7);
-        self.asm.add_rr(RDI, RAX);
-        self.asm.test_m8_imm(RDI, OFF_FF_FLAGS, FF_FLAG_CONSTRUCT);
-        self.asm.jcc(CC_NE, slow_tail);
-        let callee_off = -((count as i32 + 1) * VAL_SIZE);
-        self.asm.cmp_m8_imm(R_SP, callee_off, VALUE_TAG_OBJECT);
-        self.asm.jcc(CC_NE, slow_tail);
-        self.asm.mov_ri64(R9, call_ic_ptr as u64);
-        self.asm.mov_r_mem(RCX, R_SP, callee_off + 8);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_E, ic_hit);
-        self.asm.add_ri(R9, CALL_IC_SIZE);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_E, ic_hit);
-        self.asm.add_ri(R9, CALL_IC_SIZE);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_E, ic_hit);
-        self.asm.add_ri(R9, CALL_IC_SIZE);
-        self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
-        self.asm.jcc(CC_NE, slow_tail);
-        self.asm.bind(ic_hit);
-        self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_FAST_JS);
-        self.asm.jcc(CC_NE, check_leaf);
-
-        let scope_ok = self.asm.label();
-        let check_scope_switch = self.asm.label();
-        self.asm.mov_ri32(RSI, 0);
-        self.asm.movzx_r_m8(RDX, R9, OFF_CALL_IC_MAX_SCOPE_DEPTH);
-        self.asm.test_r32(RDX, RDX);
-        self.asm.jcc(CC_E, scope_ok);
-        self.asm.cmp_r8_mem(RDX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
-        self.asm.jcc(CC_A, check_scope_switch);
-        self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
-        self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
-        self.asm.jcc(CC_E, scope_ok);
-        self.asm.bind(check_scope_switch);
-        self.asm.cmp_r8_imm(RDX, 2);
-        self.asm.jcc(CC_A, slow_tail);
-        self.asm.cmp_m64_imm(R9, OFF_CALL_IC_SCOPE_PTR0, 0);
-        self.asm.jcc(CC_E, slow_tail);
-        self.asm.mov_rr(RSI, RDX);
-        self.asm.bind(scope_ok);
-
-        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
-        self.asm.sub_ri(RAX, 1);
-        self.asm.mov_r_mem(RDI, R_CTX, OFF_CTX_FAST_FRAMES);
-        self.asm.shl_ri(RAX, 7);
-        self.asm.add_rr(RDI, RAX);
-        if self.code.fast_call != 2 {
-            self.asm.cmp_m64_imm(RDI, OFF_FF_OWNED_SCOPE_RAW, 0);
-            self.asm.jcc(CC_NE, slow_tail);
-        }
-        if self.has_handlers {
-            self.asm.mov_r32_mem(RCX, R_CTX, OFF_CTX_HANDLER_LEN);
-            self.asm.cmp_r32_mem(RCX, RDI, OFF_FF_HANDLER_BASE);
-            self.asm.jcc(CC_NE, slow_tail);
-            self.asm.cmp_m8_imm(RDI, OFF_FF_PENDING_COUNT, 0);
-            self.asm.jcc(CC_NE, slow_tail);
-        }
-        if self.has_iters {
-            self.asm.mov_r32_mem(RCX, R_CTX, OFF_CTX_ITER_LEN);
-            self.asm.cmp_r32_mem(RCX, RDI, OFF_FF_ITER_BASE);
-            self.asm.jcc(CC_NE, slow_tail);
-        }
-
-        self.asm.mov_r_mem(R10, RDI, OFF_FF_CALLER_RET_BASE);
-        self.asm.add_ri(R10, VAL_SIZE);
-        self.asm.movzx_r_m16(R8, R9, OFF_CALL_IC_REG_COUNT);
-        self.asm.shl_ri(R8, 4);
-        self.asm.lea_sib(R11, R10, R8, 0, 0);
-        self.asm.movzx_r_m16(RDX, R9, OFF_CALL_IC_MAX_PUSHES);
-        self.asm.shl_ri(RDX, 4);
-        self.asm.lea_sib(RCX, R11, RDX, 0, 0);
-        self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_STACK_END);
-        self.asm.jcc(CC_A, slow_tail);
-
-        let this_off = -((count as i32 + 2) * VAL_SIZE);
-        let check_bound_recv = self.asm.label();
-        let this_ready = self.asm.label();
-        self.asm
-            .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
-        self.asm.jcc(CC_NE, check_bound_recv);
-        self.asm
-            .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_STRICT);
-        self.asm.jcc(CC_NE, this_ready);
-        self.asm.movzx_r_m8(RCX, R_SP, this_off);
-        self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
-        self.asm.jcc(CC_BE, slow_tail);
-        self.asm.jmp(this_ready);
-        self.asm.bind(check_bound_recv);
-        self.asm.cmp_m8_imm(R_SP, this_off, VALUE_TAG_ARRAY_ITER);
-        self.asm.jcc(CC_A, slow_tail);
-        self.asm.bind(this_ready);
-
-        self.asm.mov_ri32(RCX, count);
-        self.asm.jmp(self.tail_call_commit_tail);
-        self.block_start = next_pc;
     }
 
     fn emit_stubs(&mut self) {
@@ -15227,8 +13228,7 @@ impl<'a> Compiler<'a> {
                     cont,
                 } => {
                     self.asm.bind(label);
-                    self.emit_step_op_call(op_pc, refresh_scopes);
-                    self.asm.jmp(cont);
+                    self.emit_step_op(op_pc, refresh_scopes, cont);
                 }
                 Stub::TdzReg {
                     label,
@@ -15237,13 +13237,13 @@ impl<'a> Compiler<'a> {
                     next_pc,
                 } => {
                     self.asm.bind(label);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RDI, R_CTX);
                     self.asm.mov_ri32(RSI, name_or_reg);
-                    self.asm.mov_ri32(RDX, from_layout);
                     self.asm.mov_ri32(RCX, next_pc as u32);
-                    self.asm.call_abs(helper_tdz_reg as *const () as usize);
-                    self.asm.jmp(self.epilogue);
+                    self.asm.jmp_shared(if from_layout == 0 {
+                        Shared::UninitializedName
+                    } else {
+                        Shared::UninitializedReg
+                    });
                 }
                 Stub::RequireCoercibleErr { label, next_pc } => {
                     self.asm.bind(label);
@@ -15251,8 +13251,8 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_rr(RDI, R_CTX);
                     self.asm.mov_ri32(RSI, next_pc as u32);
                     self.asm
-                        .call_abs(helper_require_coercible_err as *const () as usize);
-                    self.asm.jmp(self.epilogue);
+                        .call_helper(helper_require_coercible_err as *const () as usize);
+                    self.asm.jmp_shared(Shared::Epilogue);
                 }
                 Stub::Safepoint {
                     label,
@@ -15260,30 +13260,26 @@ impl<'a> Compiler<'a> {
                     osr_target,
                 } => {
                     self.asm.bind(label);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RDI, R_CTX);
                     if let Some(target_pc) = osr_target {
+                        self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+                        self.asm.mov_rr(RDI, R_CTX);
                         self.asm.mov_ri32(RSI, target_pc);
                         self.asm
-                            .call_abs(helper_safepoint_osr as *const () as usize);
+                            .call_helper(helper_safepoint_osr as *const () as usize);
+                        self.asm.test_r32(RAX, RAX);
+                        self.asm.jcc_shared(CC_NE, Shared::Epilogue);
+                        self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
+                        self.asm.mov_r_mem(R_REGS, R_CTX, OFF_CTX_REGS);
+                        self.asm.jmp(cont);
                     } else {
-                        self.asm.call_abs(helper_safepoint as *const () as usize);
+                        self.asm.lea_rip_label(R11, cont);
+                        self.asm.jmp_shared(Shared::Safepoint);
                     }
-                    self.asm.test_r32(RAX, RAX);
-                    self.asm.jcc(CC_NE, self.epilogue);
-                    self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
-                    self.asm.mov_r_mem(R_REGS, R_CTX, OFF_CTX_REGS);
-                    self.asm.jmp(cont);
                 }
                 Stub::ReserveHeadroom { label, cont } => {
                     self.asm.bind(label);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RDI, R_CTX);
-                    self.asm
-                        .call_abs(helper_reserve_headroom as *const () as usize);
-                    self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
-                    self.asm.mov_r_mem(R_REGS, R_CTX, OFF_CTX_REGS);
-                    self.asm.jmp(cont);
+                    self.asm.lea_rip_label(R11, cont);
+                    self.asm.jmp_shared(Shared::Headroom);
                 }
                 Stub::NullishChain {
                     label,
@@ -15294,7 +13290,7 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
                     self.asm.mov_rr(RDI, R_CTX);
                     self.asm
-                        .call_abs(helper_nullish_chain as *const () as usize);
+                        .call_helper(helper_nullish_chain as *const () as usize);
                     self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
                     if target <= op_pc {
                         self.emit_safepoint_inline(op_pc, true);
@@ -15324,9 +13320,9 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_ri32(R8, (op_pc + 1) as u32);
                         self.asm.lea_rip_label(R9, cont);
                         self.asm
-                            .call_abs(helper_get_index_push as *const () as usize);
+                            .call_helper(helper_get_index_push as *const () as usize);
                         self.asm.cmp_r32_imm(RAX, STATUS_DISPATCH_NEXT as i32);
-                        self.asm.jcc(CC_E, self.dispatch_next);
+                        self.asm.jcc_shared(CC_E, Shared::DispatchNext);
                         self.asm.test_r32(RAX, RAX);
                         self.asm.jcc(CC_E, full_slow);
                         self.asm.add_ri(R_SP, VAL_SIZE);
@@ -15339,17 +13335,16 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_ri32(RCX, (op_pc + 1) as u32);
                         self.asm.lea_rip_label(R8, cont);
                         self.asm
-                            .call_abs(helper_get_index_replace as *const () as usize);
+                            .call_helper(helper_get_index_replace as *const () as usize);
                         self.asm.cmp_r32_imm(RAX, STATUS_DISPATCH_NEXT as i32);
-                        self.asm.jcc(CC_E, self.dispatch_next);
+                        self.asm.jcc_shared(CC_E, Shared::DispatchNext);
                         self.asm.test_r32(RAX, RAX);
                         self.asm.jcc(CC_E, full_slow);
                         self.asm.sub_ri(R_SP, VAL_SIZE);
                         self.asm.jmp(cont);
                     }
                     self.asm.bind(full_slow);
-                    self.emit_step_op_call(op_pc, false);
-                    self.asm.jmp(cont);
+                    self.emit_step_op(op_pc, false, cont);
                 }
                 Stub::SetIndexLeaf {
                     label,
@@ -15366,21 +13361,21 @@ impl<'a> Compiler<'a> {
                     self.asm.lea_mem(R8, R_SP, -VAL_SIZE);
                     self.asm.mov_ri32(R9, u32::from(pop_all));
                     self.asm
-                        .call_abs(helper_set_index_leaf as *const () as usize);
+                        .call_helper(helper_set_index_leaf as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, full_slow);
                     self.asm
                         .sub_ri(R_SP, if pop_all { 3 * VAL_SIZE } else { 2 * VAL_SIZE });
                     self.asm.jmp(cont);
                     self.asm.bind(full_slow);
-                    self.emit_step_op_call(op_pc, false);
-                    self.asm.jmp(cont);
+                    self.emit_step_op(op_pc, false, cont);
                 }
                 Stub::TypeofSlow { label, cont } => {
                     self.asm.bind(label);
                     self.asm.mov_rr(RDI, R_RT);
                     self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
-                    self.asm.call_abs(helper_typeof_leaf as *const () as usize);
+                    self.asm
+                        .call_helper(helper_typeof_leaf as *const () as usize);
                     self.asm.jmp(cont);
                 }
                 Stub::UninitSlow {
@@ -15395,84 +13390,13 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_rr(RDI, R_CTX);
                     self.asm.mov_ri32(RSI, index as u32);
                     self.asm.mov_ri32(RDX, count as u32);
-                    self.asm.call_abs(helper_uninitialize as *const () as usize);
+                    self.asm
+                        .call_helper(helper_uninitialize as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, full_slow);
                     self.asm.jmp(cont);
                     self.asm.bind(full_slow);
-                    self.emit_step_op_call(op_pc, false);
-                    self.asm.jmp(cont);
-                }
-                Stub::CallSlow {
-                    check_native,
-                    slow_call,
-                    count,
-                    method,
-                    next_pc,
-                    call_ic_ptr,
-                    cont,
-                } => {
-                    self.asm.bind(check_native);
-                    self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_NATIVE);
-                    self.asm.jcc(CC_B, slow_call);
-                    self.asm.mov_ri32(RSI, count);
-                    self.asm.mov_ri32(RDX, method);
-                    self.asm.mov_ri32(RCX, next_pc as u32);
-                    self.asm.lea_rip_label(R8, cont);
-                    self.asm.jmp(self.call_native_tail);
-
-                    self.asm.bind(slow_call);
-                    self.asm.mov_ri32(RSI, count);
-                    self.asm.mov_ri32(RDX, method);
-                    self.asm.mov_ri32(RCX, next_pc as u32);
-                    self.asm.lea_rip_label(R8, cont);
-                    self.asm.mov_ri64(R9, call_ic_ptr as u64);
-                    self.asm.jmp(self.call_slow_tail);
-                }
-                Stub::NewSlow {
-                    slow_new,
-                    full_slow,
-                    op_pc,
-                    count,
-                    next_pc,
-                    call_ic_ptr,
-                    cont,
-                } => {
-                    self.asm.bind(slow_new);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RDI, R_CTX);
-                    self.asm.mov_ri32(RSI, count);
-                    self.asm.mov_ri32(RDX, next_pc as u32);
-                    self.asm.lea_rip_label(RCX, cont);
-                    self.asm.mov_ri64(R8, call_ic_ptr as u64);
-                    self.asm.call_abs(helper_new as *const () as usize);
-                    self.asm.cmp_r32_imm(RAX, STATUS_DISPATCH_NEXT as i32);
-                    self.asm.jcc(CC_E, self.dispatch_next);
-                    self.asm.bind(full_slow);
-                    self.emit_step_op_call(op_pc, false);
-                    self.asm.jmp(cont);
-                }
-                Stub::TailCallSlow {
-                    check_leaf,
-                    slow_tail,
-                    count,
-                    op_pc,
-                    call_ic_ptr,
-                    cont,
-                } => {
-                    self.asm.bind(check_leaf);
-                    self.asm.mov_ri32(RSI, count);
-                    self.asm.mov_ri32(RDX, op_pc as u32);
-                    self.asm.lea_rip_label(RCX, cont);
-                    self.asm.mov_ri64(R8, call_ic_ptr as u64);
-                    self.asm.jmp(self.tail_call_leaf_tail);
-
-                    self.asm.bind(slow_tail);
-                    self.asm.mov_ri32(RSI, count);
-                    self.asm.mov_ri32(RDX, op_pc as u32);
-                    self.asm.lea_rip_label(RCX, cont);
-                    self.asm.mov_ri64(R8, call_ic_ptr as u64);
-                    self.asm.jmp(self.tail_call_slow_tail);
+                    self.emit_step_op(op_pc, false, cont);
                 }
                 Stub::GetGlobalSlow {
                     label,
@@ -15489,14 +13413,13 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_rr(RCX, R_SP);
                     self.asm.mov_ri64(R8, global_ic_ptr as u64);
                     self.asm
-                        .call_abs(helper_get_global_leaf as *const () as usize);
+                        .call_helper(helper_get_global_leaf as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, full_slow);
                     self.asm.add_ri(R_SP, VAL_SIZE);
                     self.asm.jmp(cont);
                     self.asm.bind(full_slow);
-                    self.emit_step_op_call(op_pc, false);
-                    self.asm.jmp(cont);
+                    self.emit_step_op(op_pc, false, cont);
                 }
                 Stub::TypeofGlobalSlow {
                     label,
@@ -15513,77 +13436,17 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_rr(RCX, R_SP);
                     self.asm.mov_ri64(R8, global_ic_ptr as u64);
                     self.asm
-                        .call_abs(helper_get_global_leaf as *const () as usize);
+                        .call_helper(helper_get_global_leaf as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, full_slow);
                     self.asm.mov_rr(RDI, R_RT);
                     self.asm.mov_rr(RSI, R_SP);
-                    self.asm.call_abs(helper_typeof_leaf as *const () as usize);
+                    self.asm
+                        .call_helper(helper_typeof_leaf as *const () as usize);
                     self.asm.add_ri(R_SP, VAL_SIZE);
                     self.asm.jmp(cont);
                     self.asm.bind(full_slow);
-                    self.emit_step_op_call(op_pc, false);
-                    self.asm.jmp(cont);
-                }
-                Stub::ThisGetPropSlow {
-                    label,
-                    getter_slow,
-                    op_pc,
-                    name,
-                    ic,
-                    ic_ptr,
-                    cont,
-                } => {
-                    let uninit_this = self.asm.label();
-                    let full_slow = self.asm.label();
-                    let key_ptr = &self.code.names[name as usize] as *const JsStr as u64;
-                    self.asm.bind(getter_slow);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RSI, R9);
-                    self.asm.mov_r_mem(RDX, R_CTX, OFF_CTX_THIS_PTR);
-                    self.asm.mov_rr(RDI, R_CTX);
-                    self.asm.mov_ri32(RCX, 1);
-                    self.asm.mov_ri32(R8, (op_pc + 2) as u32);
-                    self.asm.lea_rip_label(R9, cont);
-                    self.asm.call_abs(helper_ic_getter as *const () as usize);
-                    self.asm.cmp_r32_imm(RAX, STATUS_DISPATCH_NEXT as i32);
-                    self.asm.jcc(CC_E, self.dispatch_next);
-
-                    self.asm.bind(label);
-                    self.asm.mov_r_mem(R10, R_CTX, OFF_CTX_THIS_PTR);
-                    self.asm.movzx_r_m8(RAX, R10, 0);
-                    self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
-                    self.asm.jcc(CC_E, uninit_this);
-                    self.asm.movdqu_load(XMM0, R10, 0);
-                    self.asm.movdqu_store(R_SP, 0, XMM0);
-                    self.asm.add_ri(R_SP, VAL_SIZE);
-                    self.emit_clone_value(R_SP, -VAL_SIZE);
-                    self.asm.mov_rr(RDI, R_RT);
-                    self.asm.mov_rr(RSI, R_HEAP);
-                    self.asm.mov_ri64(RDX, ic_ptr as u64);
-                    self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
-                    self.asm.mov_ri64(R8, key_ptr);
-                    self.asm
-                        .call_abs(helper_ic_get_leaf_replace as *const () as usize);
-                    self.asm.test_r32(RAX, RAX);
-                    self.asm.jcc(CC_NE, cont);
-
-                    self.asm.bind(full_slow);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RDI, R_CTX);
-                    self.asm.mov_ri32(RSI, (op_pc + 1) as u32);
-                    self.asm.mov_ri32(RDX, name);
-                    self.asm.mov_ri32(RCX, ic);
-                    self.asm.mov_ri32(R8, 0);
-                    self.asm.lea_rip_label(R9, cont);
-                    self.asm
-                        .call_abs(helper_get_prop_slow as *const () as usize);
-                    self.emit_check_helper_status();
-                    self.asm.jmp(cont);
-
-                    self.asm.bind(uninit_this);
-                    self.emit_step_op_call(op_pc, false);
-                    self.asm.jmp(cont);
+                    self.emit_step_op(op_pc, false, cont);
                 }
                 Stub::NumConstBinSlow {
                     label,
@@ -15596,178 +13459,51 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_ri64(RAX, value_bits);
                     self.asm.mov_mem_r(R_SP, 8, RAX);
                     self.asm.add_ri(R_SP, VAL_SIZE);
-                    self.emit_step_op_call(op_pc, false);
-                    self.asm.jmp(cont);
+                    self.emit_step_op(op_pc, false, cont);
                 }
-                Stub::GetPropSlow {
+                Stub::ReadBinding {
                     label,
-                    getter_slow,
-                    full_slow,
                     op_pc,
-                    name,
-                    ic,
-                    mode,
-                    ic_ptr,
-                    recv_reg_or_local,
+                    disp,
                     cont,
                 } => {
                     self.asm.bind(label);
-                    let key_ptr = &self.code.names[name as usize] as *const JsStr as u64;
-                    // try zero-sync pic + megamorphic/proto leaf first
-                    match (mode, recv_reg_or_local) {
-                        (0, None) => {
-                            self.asm.mov_rr(RDI, R_RT);
-                            self.asm.mov_rr(RSI, R_HEAP);
-                            self.asm.mov_ri64(RDX, ic_ptr as u64);
-                            self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
-                            self.asm.mov_ri64(R8, key_ptr);
-                            self.asm
-                                .call_abs(helper_ic_get_leaf_replace as *const () as usize);
-                            self.asm.test_r32(RAX, RAX);
-                            self.asm.jcc(CC_NE, cont);
-                            self.asm.jmp(full_slow);
-                        }
-                        (1 | 2, Some((true, _, reg))) => {
-                            let off = reg as i32 * VAL_SIZE;
-                            self.asm.cmp_m8_imm(R_REGS, off, VALUE_TAG_UNINITIALIZED);
-                            self.asm.jcc(CC_E, full_slow);
-                            self.asm.mov_rr(RDI, R_RT);
-                            self.asm.mov_rr(RSI, R_HEAP);
-                            self.asm.mov_ri64(RDX, ic_ptr as u64);
-                            self.asm.lea_mem(RCX, R_REGS, off);
-                            self.asm.mov_rr(R8, R_SP);
-                            self.asm.mov_ri64(R9, key_ptr);
-                            let helper = if mode == 1 {
-                                helper_ic_get_leaf_push as *const () as usize
-                            } else {
-                                helper_ic_get_leaf_method as *const () as usize
-                            };
-                            self.asm.call_abs(helper);
-                            self.asm.test_r32(RAX, RAX);
-                            self.asm.jcc(CC_E, full_slow);
-                            self.asm
-                                .add_ri(R_SP, if mode == 1 { VAL_SIZE } else { 2 * VAL_SIZE });
-                            self.asm.jmp(cont);
-                        }
-                        (3 | 4, Some((false, depth, index))) => {
-                            let off = index as i32 * VAL_SIZE;
-                            self.emit_load_scope_ptr(depth, index, R10, full_slow);
-                            self.asm.movzx_r_m8(RAX, R10, off);
-                            self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
-                            self.asm.jcc(CC_E, full_slow);
-                            self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
-                            self.asm.jcc(CC_AE, full_slow);
-                            self.asm.mov_rr(RDI, R_RT);
-                            self.asm.mov_rr(RSI, R_HEAP);
-                            self.asm.mov_ri64(RDX, ic_ptr as u64);
-                            self.asm.lea_mem(RCX, R10, off);
-                            self.asm.mov_rr(R8, R_SP);
-                            self.asm.mov_ri64(R9, key_ptr);
-                            let helper = if mode == 3 {
-                                helper_ic_get_leaf_push as *const () as usize
-                            } else {
-                                helper_ic_get_leaf_method as *const () as usize
-                            };
-                            self.asm.call_abs(helper);
-                            self.asm.test_r32(RAX, RAX);
-                            self.asm.jcc(CC_E, full_slow);
-                            self.asm
-                                .add_ri(R_SP, if mode == 3 { VAL_SIZE } else { 2 * VAL_SIZE });
-                            self.asm.jmp(cont);
-                        }
-                        _ => {}
-                    }
-                    // direct zero-sync getter dispatch when MonoIc matched an own or proto getter
-                    self.asm.bind(getter_slow);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RSI, R9);
-                    match (mode, recv_reg_or_local) {
-                        (0, None) => {
-                            self.asm.lea_mem(RDX, R_SP, -VAL_SIZE);
-                        }
-                        (1 | 2, Some((true, _, reg))) => {
-                            self.asm.lea_mem(RDX, R_REGS, reg as i32 * VAL_SIZE);
-                        }
-                        (3 | 4, Some((false, depth, index))) => {
-                            self.emit_load_scope_ptr(depth, index, R10, full_slow);
-                            self.asm.lea_mem(RDX, R10, index as i32 * VAL_SIZE);
-                        }
-                        _ => unreachable!(),
-                    }
-                    self.asm.mov_rr(RDI, R_CTX);
-                    self.asm.mov_ri32(RCX, mode);
-                    self.asm.mov_ri32(R8, (op_pc + 1) as u32);
-                    self.asm.lea_rip_label(R9, cont);
-                    self.asm.call_abs(helper_ic_getter as *const () as usize);
-                    self.asm.cmp_r32_imm(RAX, STATUS_DISPATCH_NEXT as i32);
-                    self.asm.jcc(CC_E, self.dispatch_next);
-
-                    self.asm.bind(full_slow);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RDI, R_CTX);
+                    self.asm.lea_mem(RDI, R10, disp);
                     self.asm.mov_ri32(RSI, op_pc as u32);
-                    self.asm.mov_ri32(RDX, name);
-                    self.asm.mov_ri32(RCX, ic);
-                    self.asm.mov_ri32(R8, mode);
-                    self.asm.lea_rip_label(R9, cont);
-                    self.asm
-                        .call_abs(helper_get_prop_slow as *const () as usize);
-                    self.emit_check_helper_status();
-                    self.asm.jmp(cont);
+                    self.asm.lea_rip_label(R11, cont);
+                    self.asm.jmp_shared(Shared::ReadBinding);
                 }
-                Stub::SetPropSlow {
+                Stub::PropMiss {
                     label,
-                    next_pc,
-                    name,
-                    ic,
-                    pop,
-                    ic_ptr,
+                    routine,
+                    site,
                     cont,
                 } => {
                     self.asm.bind(label);
-                    let full_slow = self.asm.label();
-                    // try zero-sync PIC set leaf first (polymorphic OwnData + OwnAdd)
-                    self.asm.mov_rr(RDI, R_HEAP);
-                    self.asm.mov_ri64(RSI, ic_ptr as u64);
-                    self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);
-                    self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
-                    self.asm.mov_ri32(R8, pop);
-                    self.asm.call_abs(helper_ic_set_leaf as *const () as usize);
-                    self.asm.test_r32(RAX, RAX);
-                    self.asm.jcc(CC_E, full_slow);
-                    self.asm
-                        .sub_ri(R_SP, if pop != 0 { 2 * VAL_SIZE } else { VAL_SIZE });
-                    self.asm.jmp(cont);
-
-                    self.asm.bind(full_slow);
-                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                    self.asm.mov_rr(RDI, R_CTX);
-                    self.asm.mov_ri32(RSI, next_pc as u32);
-                    self.asm.mov_ri32(RDX, name);
-                    self.asm.mov_ri32(RCX, ic);
-                    self.asm.mov_ri32(R8, pop);
-                    self.asm
-                        .call_abs(helper_set_prop_slow as *const () as usize);
-                    self.emit_check_helper_status();
-                    self.asm.jmp(cont);
+                    self.asm.mov_ri64(R8, site as u64);
+                    self.asm.lea_rip_label(R11, cont);
+                    self.asm.jmp_shared(routine);
                 }
             }
         }
     }
 
     fn finish(mut self, heap: &Heap) -> Option<JitCode> {
-        self.asm.patch_labels();
+        self.asm.finish();
         let pc_offsets: Box<[u32]> = self
             .pc_labels
             .iter()
             .map(|&lbl| self.asm.labels[lbl].map_or(u32::MAX, |off| off as u32))
             .collect();
-        let (slab, ptr) = unsafe { (&mut *heap.jit_pool_ptr()).alloc(&self.asm.code)? };
+        let (slab, ptr) = unsafe { (&mut *heap.jit_pool_ptr()).alloc(&mut self.asm)? };
+        let enter = SHARED_CODE.with(|shared| shared.offsets[Shared::Enter as usize]) as usize;
         Some(JitCode {
+            enter: unsafe { slab.base.add(SHARED_AT + enter) },
             _slab: slab,
             _call_ics: self.call_ics,
             _global_ics: self.global_ics,
             _shapes: self.shapes.into_boxed_slice(),
+            _prop_sites: self.prop_sites,
             ptr,
             pc_offsets,
         })
@@ -15839,6 +13575,7 @@ pub(super) fn run_jit_frame(
             cached_scope_depth: 0,
             sampling: u8::from(sampling),
             callback_reuse: 0,
+            saves: [0; 4],
         },
         error: None,
         result: None,
@@ -15996,6 +13733,7 @@ impl<'a> JitCallbackSession<'a> {
                 cached_scope_depth: 0,
                 sampling: u8::from(sampling),
                 callback_reuse: 1,
+                saves: [0; 4],
             },
             error: None,
             result: None,
@@ -16674,10 +14412,7 @@ mod tests {
         rt.execute(&src).expect("pool script");
         let slabs =
             unsafe { (*(*super::super::heap::heap_ptr(rt.heap_id)).jit_pool_ptr()).slab_count() };
-        assert_eq!(
-            slabs, 1,
-            "24 small functions should share one 64 KiB W^X slab"
-        );
+        assert_eq!(slabs, 1, "24 small functions should share one W^X slab");
         let out = document.borrow().find_element_by_id("out").unwrap();
         let text = document.borrow().element_text_content(out).unwrap();
         let expected: i64 = (0..24).flat_map(|r| (0..24).map(move |i| r + i)).sum();
