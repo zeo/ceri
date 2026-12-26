@@ -13888,10 +13888,10 @@ fn layout_element_with_clamp(
         }
     }
     let line_baselines = line.baselines.filter(|_| {
-        !has_in_flow_block
-            && children
-                .iter()
-                .any(|child| !child.inline && !child.floated && !child.position.is_out_of_flow())
+        let mut boxes = children
+            .iter()
+            .filter(|child| !child.floated && !child.position.is_out_of_flow());
+        !has_in_flow_block && (text.is_empty() || boxes.any(|child| !child.inline))
     });
     let line_baselines = line_baselines.map(|(first, last)| {
         let offset = line_shift - rect.y;
@@ -33238,7 +33238,9 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
             }
         };
         let own = line_extent(context.line_height, context.text.family, context.font_size);
-        line.y += strut.0.max(own.0) + strut.1.max(own.1);
+        let above = strut.0.max(own.0);
+        line.note_baseline(line.y + above);
+        line.y += above + strut.1.max(own.1);
         if let Some(clamp) = line.clamp() {
             clamp.line_ended(line.y);
         }
@@ -43842,6 +43844,7 @@ mod tests {
             height
         };
         assert_eq!(height("<span><i></i></span>"), 40.0);
+        assert_eq!(height("<span><br></span>x"), 40.0);
         assert_eq!(
             height("x<span style='line-height: 0'><i>y</i></span>"),
             40.0
