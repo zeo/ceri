@@ -893,6 +893,14 @@ pub trait MediaDecoder: Send + Sync {
         Err("packet video decoding is not supported by this decoder".to_string())
     }
 
+    // opens one for frames that are only shown, which may stay on the gpu as surfaces
+    fn open_playback_decoder(
+        &self,
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+        self.open_video_decoder(config)
+    }
+
     // evaluates a webcodecs audio decoder config without mutating any active decoder
     fn is_audio_config_supported(&self, config: &AudioDecoderConfig) -> AudioDecoderSupport {
         check_audio_decoder_support(config, self.codec_capability_matrix())

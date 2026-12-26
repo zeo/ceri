@@ -799,7 +799,7 @@ impl Segments {
                         duration: f64::INFINITY,
                     };
                     let mut packets =
-                        Packets::new(media, info, decoder.open_video_decoder(&config)?);
+                        Packets::new(media, info, decoder.open_playback_decoder(&config)?);
                     packets.opener = Some(decoder);
                     packets.config = index;
                     Ok(Box::new(packets))
@@ -834,6 +834,14 @@ struct Packets<I, D: ?Sized, F> {
     // reopens the decoder where a keyframe or an audio chunk has another configuration
     opener: Option<Arc<dyn MediaDecoder>>,
     config: usize,
+    // a flushed decoder starts at a keyframe again
+    flushed: bool,
+    // a decoder that failed was replaced with a plain one, which is not replaced again
+    replaced: bool,
+    // presentation time in microseconds of the last frame given out, and of the last one to
+    // leave out where decoding starts over at an earlier keyframe
+    given: Option<i64>,
+    skip: Option<i64>,
 }
 
 impl SampleBuffer {
@@ -859,11 +867,56 @@ impl<I, D: ?Sized, F> Packets<I, D, F> {
             output: VecDeque::new(),
             opener: None,
             config: 0,
+            flushed: false,
+            replaced: false,
+            given: None,
+            skip: None,
         }
     }
 
     fn media(&self) -> MutexGuard<'_, SampleBuffer> {
         self.media.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Packets<MediaInfo, dyn VideoPacketDecoder, DecodedVideoFrame> {
+    // goes back to the keyframe that chunk needs, if there is one before it
+    fn rewind(&mut self, timestamp_us: i64) -> bool {
+        let key = {
+            let media = self.media();
+            video_keyframe_index(&media.video_chunks, timestamp_us)
+                .filter(|&key| media.video_chunks[key].timestamp_us <= timestamp_us)
+        };
+        let Some(key) = key.filter(|&key| key < self.next) else {
+            return false;
+        };
+        self.next = key;
+        self.skip = self.given;
+        true
+    }
+
+    fn take(&mut self, frames: Vec<DecodedVideoFrame>) {
+        let skip = self.skip;
+        self.output.extend(
+            frames
+                .into_iter()
+                .filter(|frame| skip.is_none_or(|skip| frame.timestamp_us > skip)),
+        );
+    }
+
+    // a decoder may fail in the middle of a stream, as one on a gpu that went away does
+    fn replace_decoder(&mut self, timestamp_us: i64) -> Result<bool, String> {
+        let Some(opener) = self.opener.clone().filter(|_| !self.replaced) else {
+            return Ok(false);
+        };
+        let config = self.media().video_configs.get(self.config).cloned();
+        let Some(config) = config else {
+            return Ok(false);
+        };
+        self.replaced = true;
+        self.decoder = opener.open_video_decoder(&config)?;
+        self.output.clear();
+        Ok(self.rewind(timestamp_us))
     }
 }
 
@@ -876,15 +929,26 @@ impl VideoReader for Packets<MediaInfo, dyn VideoPacketDecoder, DecodedVideoFram
         let index = video_keyframe_index(&self.media().video_chunks, (seconds * 1e6) as i64);
         self.next = index.unwrap_or(0);
         self.output.clear();
+        self.flushed = false;
+        self.given = None;
+        self.skip = None;
         self.decoder.reset()
     }
 
     fn read(&mut self) -> Result<Option<VideoFrame>, String> {
         while self.output.is_empty() {
             let Some(chunk) = self.media().video_chunks.get(self.next).cloned() else {
-                self.output.extend(self.decoder.flush()?);
+                let frames = self.decoder.flush()?;
+                self.flushed = true;
+                self.take(frames);
                 break;
             };
+            if std::mem::take(&mut self.flushed)
+                && chunk.kind != EncodedChunkKind::Key
+                && self.rewind(chunk.timestamp_us)
+            {
+                continue;
+            }
             if chunk.kind == EncodedChunkKind::Key
                 && let Some(opener) = &self.opener
             {
@@ -898,17 +962,30 @@ impl VideoReader for Packets<MediaInfo, dyn VideoPacketDecoder, DecodedVideoFram
                 };
                 if let Some((index, config)) = switch {
                     let opener = opener.clone();
-                    self.output.extend(self.decoder.flush()?);
-                    self.decoder = opener.open_video_decoder(&config)?;
+                    let frames = self.decoder.flush()?;
+                    self.take(frames);
+                    self.decoder = if self.replaced {
+                        opener.open_video_decoder(&config)?
+                    } else {
+                        opener.open_playback_decoder(&config)?
+                    };
                     self.info.width = config.coded_width.unwrap_or(self.info.width);
                     self.info.height = config.coded_height.unwrap_or(self.info.height);
                     self.config = index;
                 }
             }
             self.next += 1;
-            self.output.extend(self.decoder.decode(&chunk)?);
+            match self.decoder.decode(&chunk) {
+                Ok(frames) => self.take(frames),
+                Err(error) => {
+                    if !self.replace_decoder(chunk.timestamp_us)? {
+                        return Err(error);
+                    }
+                }
+            }
         }
         Ok(self.output.pop_front().map(|decoded| {
+            self.given = Some(decoded.timestamp_us);
             let mut frame = decoded.frame;
             frame.time = decoded.timestamp_us as f64 / 1e6;
             frame
@@ -1017,6 +1094,113 @@ mod tests {
             segments.media.unwrap().lock().unwrap().video_chunks.len(),
             10
         );
+    }
+
+    // gives one frame per chunk, and like a real decoder needs a keyframe first
+    struct Strict {
+        ready: bool,
+        fails_at: Option<i64>,
+    }
+
+    impl VideoPacketDecoder for Strict {
+        fn decode(&mut self, chunk: &EncodedVideoChunk) -> Result<Vec<DecodedVideoFrame>, String> {
+            self.ready |= chunk.kind == EncodedChunkKind::Key;
+            if !self.ready || self.fails_at == Some(chunk.timestamp_us) {
+                return Err("no picture to build on".into());
+            }
+            Ok(vec![DecodedVideoFrame {
+                timestamp_us: chunk.timestamp_us,
+                duration_us: None,
+                frame: VideoFrame {
+                    time: 0.0,
+                    width: 1,
+                    height: 1,
+                    bgra: vec![255; 4],
+                    surface: None,
+                },
+            }])
+        }
+
+        fn flush(&mut self) -> Result<Vec<DecodedVideoFrame>, String> {
+            self.reset().map(|()| Vec::new())
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            self.ready = false;
+            Ok(())
+        }
+    }
+
+    struct StrictHost;
+
+    impl MediaDecoder for StrictHost {
+        fn open(&self, _: &MediaSource) -> Result<Box<dyn VideoReader>, String> {
+            Err("only packets".into())
+        }
+
+        fn open_video_decoder(
+            &self,
+            _: &VideoDecoderConfig,
+        ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+            Ok(Box::new(Strict {
+                ready: false,
+                fails_at: None,
+            }))
+        }
+    }
+
+    fn strict_packets(
+        chunks: usize,
+        fails_at: Option<i64>,
+    ) -> Packets<MediaInfo, dyn VideoPacketDecoder, DecodedVideoFrame> {
+        let mut segments = Segments::default();
+        segments.append(CLIP).unwrap();
+        let media = segments.media.unwrap();
+        media.lock().unwrap().video_chunks.truncate(chunks);
+        let info = MediaInfo {
+            duration: f64::INFINITY,
+            width: 1,
+            height: 1,
+        };
+        let decoder: Box<dyn VideoPacketDecoder> = Box::new(Strict {
+            ready: false,
+            fails_at,
+        });
+        let mut packets = Packets::new(media, info, decoder);
+        packets.opener = Some(Arc::new(StrictHost));
+        packets
+    }
+
+    fn times(
+        packets: &mut Packets<MediaInfo, dyn VideoPacketDecoder, DecodedVideoFrame>,
+    ) -> Vec<f64> {
+        std::iter::from_fn(|| packets.read().unwrap())
+            .map(|frame| frame.time)
+            .collect()
+    }
+
+    #[test]
+    fn video_that_ran_out_between_keyframes_goes_on_with_what_is_appended() {
+        let expected = times(&mut strict_packets(10, None));
+        assert_eq!(expected.len(), 10);
+        let mut packets = strict_packets(2, None);
+        assert_ne!(
+            strict_packets(10, None).media().video_chunks[2].kind,
+            EncodedChunkKind::Key
+        );
+        let mut read = times(&mut packets);
+        assert_eq!(read, expected[..2]);
+        let rest = strict_packets(10, None).media().video_chunks[2..].to_vec();
+        packets.media().video_chunks.extend(rest);
+        read.extend(times(&mut packets));
+        assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn a_decoder_that_fails_mid_stream_is_replaced_without_losing_or_repeating_frames() {
+        let expected = times(&mut strict_packets(10, None));
+        let at = strict_packets(10, None).media().video_chunks[2].timestamp_us;
+        assert_eq!(times(&mut strict_packets(10, Some(at))), expected);
     }
 
     #[test]
