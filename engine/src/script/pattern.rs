@@ -3058,6 +3058,15 @@ fn return_scratch_state(mut state: State) {
 // Canonicalize: simple uppercase outside unicode mode (never mapping non-ASCII to ASCII),
 // simple case folding in unicode mode
 fn canonicalize(value: u32, unicode: bool) -> u32 {
+    if let Ok(byte) = u8::try_from(value)
+        && byte.is_ascii()
+    {
+        return u32::from(if unicode {
+            byte.to_ascii_lowercase()
+        } else {
+            byte.to_ascii_uppercase()
+        });
+    }
     if unicode {
         match value {
             0x017f => return b's' as u32,
