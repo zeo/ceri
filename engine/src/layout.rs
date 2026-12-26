@@ -15266,8 +15266,12 @@ fn layout_text_item(
     }
 }
 
-// the widest and narrowest a run of text can be laid out
-fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineContext) -> (f32, f32) {
+// the narrowest or the widest a run of text can be laid out
+fn text_intrinsic_width(
+    pieces: &[(Option<NodeId>, &str)],
+    context: InlineContext,
+    minimum: bool,
+) -> f32 {
     let letter_spacing = context
         .text
         .letter_spacing
@@ -15294,46 +15298,55 @@ fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineConte
         .map(|line| {
             let joined = line.iter().map(|(_, value)| *value).collect::<String>();
             let joined = context.text.transform.apply(&joined);
-            let (narrowest, widest) =
-                text_extents(&joined, 0.0, &context.text, context.font_size, &measure);
+            let width = text_extent(
+                &joined,
+                0.0,
+                &context.text,
+                context.font_size,
+                minimum,
+                &measure,
+            );
             match std::mem::take(&mut indent) {
-                0.0 => (narrowest, widest),
-                indent => {
+                0.0 => width,
+                indent if minimum => {
                     let first = joined.split_whitespace().next().unwrap_or_default();
-                    (narrowest.max(measure(first) + indent), widest + indent)
+                    width.max(measure(first) + indent)
                 }
+                indent => width + indent,
             }
         })
-        .fold((0.0, 0.0), |widest: (f32, f32), line| {
-            (widest.0.max(line.0), widest.1.max(line.1))
-        })
+        .fold(0.0, f32::max)
 }
 
-// a text's min-content width, its widest unbreakable piece, and its max-content width, its
+// a text's min-content width, its widest unbreakable piece, or its max-content width, its
 // widest line, as its white-space and word breaking settings shape them. before is what
 // stands ahead of it on its first line, which its tabs are counted from
-fn text_extents(
+fn text_extent(
     value: &str,
     before: f32,
     text: &InheritedText,
     font_size: f32,
+    minimum: bool,
     measure: &dyn Fn(&str) -> f32,
-) -> (f32, f32) {
+) -> f32 {
     // blink takes a shaped run's width up to the next 1/64 of a device pixel, so a box sized
     // to its text never comes out narrower than the text it then lays out
     let scale = crate::font::device_scale();
     let snapped = |width: f32| ((width * scale * 64.0 - 1e-3).ceil() / 64.0 / scale).max(0.0);
-    let (narrowest, widest) = shaped_extents(value, before, text, font_size, measure);
-    (snapped(narrowest), snapped(widest))
+    snapped(if minimum {
+        widest_piece(value, before, text, font_size, measure)
+    } else {
+        widest_line(value, before, text, font_size, measure)
+    })
 }
 
-fn shaped_extents(
+fn widest_line(
     value: &str,
     before: f32,
     text: &InheritedText,
     font_size: f32,
     measure: &dyn Fn(&str) -> f32,
-) -> (f32, f32) {
+) -> f32 {
     let preserve = matches!(
         text.space_collapse,
         SpaceCollapse::Preserve | SpaceCollapse::BreakSpaces
@@ -15368,13 +15381,22 @@ fn shaped_extents(
             measure(line)
         }
     };
-    let widest = lines
+    lines
         .iter()
         .enumerate()
         .map(|(index, line)| shown(line, if index == 0 { before } else { 0.0 }))
-        .fold(0.0, f32::max);
+        .fold(0.0, f32::max)
+}
+
+fn widest_piece(
+    value: &str,
+    before: f32,
+    text: &InheritedText,
+    font_size: f32,
+    measure: &dyn Fn(&str) -> f32,
+) -> f32 {
     if !text.wrap {
-        return (widest, widest);
+        return widest_line(value, before, text, font_size, measure);
     }
     if text.overflow_wrap == OverflowWrap::Anywhere {
         let stripped = strip_soft_hyphens(value);
@@ -15388,7 +15410,7 @@ fn shaped_extents(
             }
             start = end;
         }
-        return (widest_cluster, widest);
+        return widest_cluster;
     }
     let measure_segment = |segment: &str| -> f32 {
         if text.hyphens != Hyphens::None {
@@ -15428,7 +15450,7 @@ fn shaped_extents(
         }
         narrowest = narrowest.max(measure_segment(&word[start..]));
     }
-    (narrowest, widest)
+    narrowest
 }
 
 // the free space a line leaves, shared out as justify-content asks: an offset before the
@@ -16034,7 +16056,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             match &item.source {
                 FlexSource::Text(pieces) => {
                     let width =
-                        width.unwrap_or_else(|| text_intrinsic_widths(pieces, text_context).1);
+                        width.unwrap_or_else(|| text_intrinsic_width(pieces, text_context, false));
                     let mut layout =
                         layout_text_item(pieces, node.node, width, text_context, box_opacity);
                     if let Some(height) = height {
@@ -16058,10 +16080,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     // the content width an item takes at its narrowest or widest, measured only when asked
     let intrinsic_width_of = |item: &FlexItem<'_>, minimum: bool| -> f32 {
         match &item.source {
-            FlexSource::Text(pieces) => {
-                let (min, max) = text_intrinsic_widths(pieces, text_context);
-                if minimum { min } else { max }
-            }
+            FlexSource::Text(pieces) => text_intrinsic_width(pieces, text_context, minimum),
             _ => {
                 let child = item.source.subject().expect("element source");
                 let extras = item.padding.left
@@ -17260,10 +17279,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let mut cached_intrinsic: Vec<(Option<f32>, Option<f32>)> = vec![(None, None); items.len()];
     let measure_grid_intrinsic = |item: &GridItem<'_>, minimum: bool| -> f32 {
         match &item.source {
-            FlexSource::Text(pieces) => {
-                let (min, max) = text_intrinsic_widths(pieces, text_context);
-                if minimum { min } else { max }
-            }
+            FlexSource::Text(pieces) => text_intrinsic_width(pieces, text_context, minimum),
             _ => intrinsic_width(
                 MaxContentInput {
                     node: item.source.subject().expect("element source"),
@@ -23678,10 +23694,7 @@ fn grid_item_width_contribution(
 ) -> [f32; 3] {
     let (stylesheet, style_state) = style_ctx;
     let measure = |minimum: bool| match &item.source {
-        FlexSource::Text(pieces) => {
-            let (min, max) = text_intrinsic_widths(pieces, text_context);
-            if minimum { min } else { max }
-        }
+        FlexSource::Text(pieces) => text_intrinsic_width(pieces, text_context, minimum),
         _ => intrinsic_width(
             MaxContentInput {
                 node: item.source.subject().expect("element source"),
@@ -23701,37 +23714,17 @@ fn grid_item_width_contribution(
         if let Some(value) = cache.0 {
             return value;
         }
-        match &item.source {
-            FlexSource::Text(pieces) => {
-                let (min, max) = text_intrinsic_widths(pieces, text_context);
-                cache.0 = Some(min);
-                cache.1 = Some(max);
-                min
-            }
-            _ => {
-                let value = measure(true);
-                cache.0 = Some(value);
-                value
-            }
-        }
+        let value = measure(true);
+        cache.0 = Some(value);
+        value
     };
     let get_max = |cache: &mut (Option<f32>, Option<f32>)| -> f32 {
         if let Some(value) = cache.1 {
             return value;
         }
-        match &item.source {
-            FlexSource::Text(pieces) => {
-                let (min, max) = text_intrinsic_widths(pieces, text_context);
-                cache.0 = Some(min);
-                cache.1 = Some(max);
-                max
-            }
-            _ => {
-                let value = measure(false);
-                cache.1 = Some(value);
-                value
-            }
-        }
+        let value = measure(false);
+        cache.1 = Some(value);
+        value
     };
     // a preferred width of its own that the grid area does not settle makes the item's
     // floor its min-content contribution, whatever its min-width
@@ -29938,12 +29931,15 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         + word_spacing_in(value, word_spacing)
                 };
                 let already = if row_flex { 0.0 } else { inline };
-                let (narrowest, widest) = text_extents(&value, already, &text, font_size, &measure);
-                let (mut narrowest, mut widest) = (narrowest, widest);
+                let mut width =
+                    text_extent(&value, already, &text, font_size, wraps_to_min, &measure);
                 if indent != 0.0 && !value.trim().is_empty() {
-                    let first = value.split_whitespace().next().unwrap_or_default();
-                    narrowest = narrowest.max(measure(first) + indent);
-                    widest += indent;
+                    if wraps_to_min {
+                        let first = value.split_whitespace().next().unwrap_or_default();
+                        width = width.max(measure(first) + indent);
+                    } else {
+                        width += indent;
+                    }
                     indent = 0.0;
                 }
                 // a run of text in a flex row is an item of its own, with gaps beside it
@@ -29954,9 +29950,9 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 }
                 let before = inline;
                 if minimum && item && nowrap_row {
-                    inline += narrowest;
+                    inline += width;
                 } else if wraps_to_min {
-                    widest_block = widest_block.max(narrowest);
+                    widest_block = widest_block.max(width);
                 } else {
                     // a collapsed space beside an element still takes its width on the line
                     let edges = [
@@ -29983,14 +29979,14 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     if breaks {
                         // a kept line break ends the line the text began on and starts another
                         let line =
-                            |line: &str| text_extents(line, 0.0, &text, font_size, &measure).1;
+                            |line: &str| text_extent(line, 0.0, &text, font_size, false, &measure);
                         let first = value.split('\n').next().unwrap_or_default();
                         let last = value.rsplit('\n').next().unwrap_or_default();
-                        widest_block = widest_block.max(widest).max(inline + line(first));
+                        widest_block = widest_block.max(width).max(inline + line(first));
                         inline = line(last);
                         line_has_content = !last.trim_ascii().is_empty();
                     } else {
-                        inline += widest;
+                        inline += width;
                     }
                     if keeps_spaces && edges[1] {
                         pending_space = true;
