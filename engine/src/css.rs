@@ -3215,6 +3215,8 @@ struct Cascades {
     // the cascades of elements in and around shadow trees, whose sheets and slots no selector
     // version follows, so they stand while the document stays at this version
     shadows: (u64, HashMap<(NodeId, u32), Rc<Cascade>>),
+    // what asked a container query, among those kept and maybe others
+    sized_by_containers: crate::hashing::HashSet<(NodeId, u32)>,
     // pseudo-elements present in entries, so localized invalidation removes them without scanning
     seen_pseudos: Vec<u32>,
     // the distinct cascades kept, by a hash of their declarations, so the many elements a
@@ -3312,6 +3314,8 @@ thread_local! {
     // renewed whenever a style memo begins or ends, as the document and state may differ after
     static STYLE_PASS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static STYLE_MEMO: RefCell<Option<StyleMemo>> = const { RefCell::new(None) };
+    // counts container queries evaluated, so what asked none stands when a container resizes
+    static CONTAINER_QUERIES_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CONTENT_MEMO: RefCell<Option<ContentMemo>> = const { RefCell::new(None) };
     static CUSTOM_PROPERTY_PASSES: RefCell<Vec<CustomPropertyPass>> = const { RefCell::new(Vec::new()) };
     static MATCHED_SCRATCH: RefCell<Vec<MatchedRuleKey>> = const { RefCell::new(Vec::new()) };
@@ -3498,6 +3502,13 @@ enum ReachedCustomProperties {
     Everything,
 }
 
+// the elements a resized container may restyle, where one resized, and which custom elements
+// were set up then and are now
+type MovedState<'a> = (
+    Option<&'a crate::hashing::HashSet<NodeId>>,
+    (&'a BTreeSet<NodeId>, &'a BTreeSet<NodeId>),
+);
+
 struct ReachedNodes {
     // with everything below each of them, shadow trees too
     dirty: crate::hashing::HashSet<NodeId>,
@@ -3522,6 +3533,8 @@ struct CustomPropertyPass {
     state: StyleState,
     properties: Shared<HashMap<NodeId, CustomMap>>,
     root: Option<NodeId>,
+    // the elements that asked a container query on the way to their own properties
+    sized_by_containers: Rc<crate::hashing::HashSet<NodeId>>,
     // what each :has() answered when a write last reached it, so a write that leaves the
     // answer alone does not send the pass back to the root
     has_answers: HasAnswers,
@@ -3543,6 +3556,24 @@ impl CustomPropertyPass {
             ..state.clone()
         }
     }
+
+    // whether nothing differs but the sizes of containers and which custom elements are set
+    // up, whose reach is worked out
+    fn is_near(&self, key: &StyleState) -> bool {
+        self.state
+            == StyleState {
+                container_sizes: self.state.container_sizes.clone(),
+                custom_elements: self.state.custom_elements.clone(),
+                ..key.clone()
+            }
+    }
+}
+
+// what a pass gave each element that declares custom properties
+#[derive(Default)]
+struct PopulatedCustom {
+    maps: HashMap<NodeId, CustomMap>,
+    sized_by_containers: crate::hashing::HashSet<NodeId>,
 }
 
 pub(crate) struct MemoizedStyles {
@@ -3598,6 +3629,10 @@ thread_local! {
     // the part of those that read the clock, which a later moment with the same state but
     // another time cannot reuse
     static CLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn container_queries_asked() -> u64 {
+    CONTAINER_QUERIES_ASKED.with(std::cell::Cell::get)
 }
 
 pub(crate) fn report_moment() {
@@ -12153,31 +12188,43 @@ impl Stylesheet {
         // could add, remove, or change any element's custom properties
         if versioned {
             let candidate = CUSTOM_PROPERTY_PASSES.with(|passes| {
-                passes
-                    .borrow()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, pass)| {
+                let passes = passes.borrow();
+                let find = |fits: &dyn Fn(&CustomPropertyPass) -> bool| {
+                    passes.iter().position(|pass| {
                         pass.sheet == self.identity
                             && pass.document == doc_id
                             && pass.rules_version == rules_version
                             && pass.since != 0
-                            && pass.state == state_key
+                            && fits(pass)
                     })
-                    .map(|(index, pass)| (index, pass.since, pass.properties.clone(), pass.root))
+                };
+                let index = find(&|pass| pass.state == state_key)
+                    .or_else(|| find(&|pass| pass.is_near(&state_key)))?;
+                let pass = &passes[index];
+                Some((index, pass.since, pass.properties.clone(), pass.root))
             });
             if let Some((index, since, properties, root)) = candidate {
-                let mut answers = CUSTOM_PROPERTY_PASSES.with(|passes| {
-                    passes
-                        .borrow_mut()
-                        .get_mut(index)
-                        .map(|pass| std::mem::take(&mut pass.has_answers))
-                        .unwrap_or_default()
+                let (mut answers, last, mut sized) = CUSTOM_PROPERTY_PASSES.with(|passes| {
+                    let pass = &mut passes.borrow_mut()[index];
+                    (
+                        std::mem::take(&mut pass.has_answers),
+                        (
+                            pass.state.container_sizes.clone(),
+                            pass.state.custom_elements.clone(),
+                        ),
+                        pass.sized_by_containers.clone(),
+                    )
                 });
+                let resized = last.0 != state_key.container_sizes;
+                let moved = (
+                    if resized { Some(&*sized) } else { None },
+                    (&*last.1, &*state_key.custom_elements),
+                );
                 let reached = self.custom_properties_reached_since(
                     document,
                     state,
                     since,
+                    moved,
                     root,
                     &properties,
                     &mut answers,
@@ -12190,12 +12237,13 @@ impl Stylesheet {
                     ReachedCustomProperties::Within(reached) => {
                         crate::profile::count("style: custom properties worked out where written");
                         state.root = root;
-                        self.populate_custom_properties_within(
+                        sized = Rc::new(self.populate_custom_properties_within(
                             document,
                             state,
                             &properties,
+                            &sized,
                             &reached,
-                        );
+                        ));
                         // the same maps keep what is known by them
                         Some(match state.custom_properties == properties {
                             true => properties,
@@ -12210,7 +12258,9 @@ impl Stylesheet {
                         if let Some(pass) = passes.borrow_mut().get_mut(index) {
                             pass.version = document_key;
                             pass.since = stamp;
+                            pass.state = state_key.clone();
                             pass.properties = properties.clone();
+                            pass.sized_by_containers = sized.clone();
                             pass.has_answers = has_answers.take().unwrap_or_default();
                         }
                     });
@@ -12234,7 +12284,7 @@ impl Stylesheet {
         }
         crate::profile::count("style: custom properties worked out again");
         let stamp = document.change_stamp();
-        self.populate_custom_properties_afresh(document, state);
+        let sized = self.populate_custom_properties_afresh(document, state);
         let mut has_answers = has_answers.unwrap_or_default();
         self.seed_has_answers(&mut has_answers, document, state);
         CUSTOM_PROPERTY_PASSES.with(|passes| {
@@ -12250,6 +12300,7 @@ impl Stylesheet {
                     state: state_key,
                     properties: state.custom_properties.clone(),
                     root: state.root,
+                    sized_by_containers: Rc::new(sized),
                     has_answers,
                 },
             );
@@ -12272,17 +12323,38 @@ impl Stylesheet {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn custom_properties_reached_since(
         &self,
         document: &Document,
         state: &mut StyleState,
         since: u64,
+        (resized, (defined, now_defined)): MovedState<'_>,
         cached_root: Option<NodeId>,
         cached: &HashMap<NodeId, CustomMap>,
         answers: &mut HasAnswers,
     ) -> ReachedCustomProperties {
         let written = document.written_since(since);
-        if written.is_empty() {
+        let mut roots = resized
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&node| document.is_connected(node))
+            .collect::<Vec<_>>();
+        if defined != now_defined {
+            let saved_root = std::mem::replace(&mut state.root, cached_root);
+            let set_up = self.restyled_by_defining(document, defined, now_defined, answers, state);
+            state.root = saved_root;
+            let Some(set_up) = set_up else {
+                return ReachedCustomProperties::Everything;
+            };
+            roots.extend(
+                set_up
+                    .into_iter()
+                    .filter(|&node| document.is_connected(node)),
+            );
+        }
+        if written.is_empty() && roots.is_empty() {
             let connected = cached.keys().all(|&node| document.is_connected(node))
                 && cached_root.is_none_or(|root| document.is_connected(root));
             return match connected {
@@ -12290,17 +12362,17 @@ impl Stylesheet {
                 false => ReachedCustomProperties::Everything,
             };
         }
-        let mut roots = Vec::with_capacity(written.nodes.len());
         // only the rules that declare a custom property decide where one is declared
         let reach = self
             .custom_props_reach
             .max(with_user_agent_sheet(|ua| ua.custom_props_reach));
         // text and the style attribute are written with no selector version moving, so where
         // such a rule reads them a written text node stands for its parent
+        let mut subjects = Vec::new();
         if !self.custom_props_follow_versions() {
-            roots.extend(self.unversioned_subjects(document, &written.nodes, since));
+            subjects = self.unversioned_subjects(document, &written.nodes, since);
+            roots.extend(&subjects);
         }
-        let subjects = roots.clone();
         let elements = written
             .all()
             .filter(|&node| document.is_element(node))
@@ -12372,8 +12444,10 @@ impl Stylesheet {
             .any(|&node| !document.is_connected(node) || dirty.contains(&node))
             || dirty.iter().any(|&node| {
                 document.element(node).is_some_and(|element| {
+                    let asked = container_queries_asked();
                     is_shadow_participant(document, node)
                         || self.may_declare_custom_property(document, node, element, state)
+                        || container_queries_asked() != asked
                 })
             });
         state.root = saved_root;
@@ -12870,8 +12944,12 @@ impl Stylesheet {
         regs
     }
 
-    fn populate_custom_properties_afresh(&self, document: &Document, state: &mut StyleState) {
-        self.populate_custom_properties_from(document, state, HashMap::default(), None);
+    fn populate_custom_properties_afresh(
+        &self,
+        document: &Document,
+        state: &mut StyleState,
+    ) -> crate::hashing::HashSet<NodeId> {
+        self.populate_custom_properties_from(document, state, PopulatedCustom::default(), None)
     }
 
     // works out again only what a write reached, and takes the rest from the last pass
@@ -12880,23 +12958,28 @@ impl Stylesheet {
         document: &Document,
         state: &mut StyleState,
         last: &HashMap<NodeId, CustomMap>,
+        sized: &crate::hashing::HashSet<NodeId>,
         reached: &ReachedNodes,
-    ) {
-        let kept = last
-            .iter()
-            .filter(|&(node, _)| !reached.dirty.contains(node) && document.is_connected(*node))
-            .map(|(&node, map)| (node, map.clone()))
-            .collect();
-        self.populate_custom_properties_from(document, state, kept, Some(reached));
+    ) -> crate::hashing::HashSet<NodeId> {
+        let stands = |node: NodeId| !reached.dirty.contains(&node) && document.is_connected(node);
+        let kept = PopulatedCustom {
+            maps: last
+                .iter()
+                .filter(|&(&node, _)| stands(node))
+                .map(|(&node, map)| (node, map.clone()))
+                .collect(),
+            sized_by_containers: sized.iter().copied().filter(|&node| stands(node)).collect(),
+        };
+        self.populate_custom_properties_from(document, state, kept, Some(reached))
     }
 
     fn populate_custom_properties_from(
         &self,
         document: &Document,
         state: &mut StyleState,
-        mut custom: HashMap<NodeId, CustomMap>,
+        mut custom: PopulatedCustom,
         within: Option<&ReachedNodes>,
-    ) {
+    ) -> crate::hashing::HashSet<NodeId> {
         let _profile = crate::profile::scope("style: custom properties");
         state.custom_properties = Shared::default();
         let top = document
@@ -12949,7 +13032,8 @@ impl Stylesheet {
             }
         }
         end_custom_maps(within.is_none());
-        state.custom_properties = Shared::from_value(custom);
+        state.custom_properties = Shared::from_value(custom.maps);
+        custom.sized_by_containers
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -12965,17 +13049,21 @@ impl Stylesheet {
         state: &StyleState,
         shadows: bool,
         within: Option<&ReachedNodes>,
-        custom: &mut HashMap<NodeId, CustomMap>,
+        custom: &mut PopulatedCustom,
     ) {
         if within.is_some_and(|reached| !reached.contains(node)) {
             return;
         }
         // only a shadow tree's own sheets style what the document's index cannot answer for
+        let asked = container_queries_asked();
         let check = is_shadow_participant(document, node)
             || document.element(node).is_some_and(|element| {
                 self.may_declare_custom_property(document, node, element, state)
             });
         let cascaded = check.then(|| self.cascaded_values(document, node, None, state));
+        if container_queries_asked() != asked || check && self.kept_cascade_asked_container(node) {
+            custom.sized_by_containers.insert(node);
+        }
         let font_size_raw = cascaded
             .as_deref()
             .and_then(|cascaded| cascaded.get("font-size"))
@@ -13027,7 +13115,7 @@ impl Stylesheet {
         }
         drop(_populating);
         if let Some(own) = own {
-            custom.insert(node, own);
+            custom.maps.insert(node, own);
         }
     }
 
@@ -13040,17 +13128,21 @@ impl Stylesheet {
         state: &StyleState,
         shadows: bool,
         within: Option<&ReachedNodes>,
-        custom: &mut HashMap<NodeId, CustomMap>,
+        custom: &mut PopulatedCustom,
     ) {
         if within.is_some_and(|reached| !reached.contains(node)) {
             return;
         }
         // only a shadow tree's own sheets style what the document's index cannot answer for
+        let asked = container_queries_asked();
         let check = is_shadow_participant(document, node)
             || document.element(node).is_some_and(|element| {
                 self.may_declare_custom_property(document, node, element, state)
             });
         let cascaded = check.then(|| self.cascaded_values(document, node, None, state));
+        if container_queries_asked() != asked || check && self.kept_cascade_asked_container(node) {
+            custom.sized_by_containers.insert(node);
+        }
         let declared_custom = declared_custom_properties(cascaded.as_deref());
         let own = if declared_custom.is_empty() {
             None
@@ -13078,7 +13170,7 @@ impl Stylesheet {
         }
         drop(_populating);
         if let Some(own) = own {
-            custom.insert(node, own);
+            custom.maps.insert(node, own);
         }
     }
 
@@ -16334,6 +16426,63 @@ impl Stylesheet {
                 changed.entry(node).or_default().extend(keys);
             }
         }
+        self.restyled_by_keys(document, changed, &mut roots);
+        Some(roots)
+    }
+
+    // what custom elements being set up restyles, or none where that is not worked out
+    pub(crate) fn restyled_by_defining(
+        &self,
+        document: &Document,
+        last: &BTreeSet<NodeId>,
+        next: &BTreeSet<NodeId>,
+        answers: &mut HasAnswers,
+        state: &StyleState,
+    ) -> Option<Vec<NodeId>> {
+        let nodes = last
+            .symmetric_difference(next)
+            .copied()
+            .filter(|&node| document.is_element(node))
+            .collect::<Vec<_>>();
+        if nodes.is_empty() || !self.reads_defined() {
+            return Some(Vec::new());
+        }
+        // a shadow tree's sheets are not among those the uses are read from
+        if (self.shadow_sheets.borrow().values()).any(|sheet| sheet.reads_defined) {
+            return None;
+        }
+        let key = [DEFINED_KEY.to_string()];
+        let changes = nodes.iter().map(|&node| (node, &key[..]));
+        let mut roots = self.restyled_siblings_of(document, changes, &[], &[]);
+        let changed = nodes.iter().map(|&node| (node, vec![&key[0]])).collect();
+        self.restyled_by_keys(document, changed, &mut roots);
+        let asked_by_has = with_user_agent_sheet(|ua| {
+            [self, ua].iter().any(|sheet| {
+                sheet.has_anchors.as_ref().is_none_or(|anchors| {
+                    anchors
+                        .iter()
+                        .any(|anchor| anchor.keys_overlap(std::slice::from_ref(&key[0])))
+                })
+            })
+        });
+        if asked_by_has {
+            answers.forget_removed(document);
+            roots.extend(self.has_reach_internal(
+                document,
+                &nodes,
+                None,
+                Some((answers, state)),
+            )?);
+        }
+        Some(roots)
+    }
+
+    fn restyled_by_keys(
+        &self,
+        document: &Document,
+        changed: HashMap<NodeId, Vec<&String>>,
+        roots: &mut Vec<NodeId>,
+    ) {
         with_user_agent_sheet(|ua| {
             for (node, keys) in changed {
                 let Some(element) = document.element(node) else {
@@ -16370,7 +16519,6 @@ impl Stylesheet {
                 });
             }
         });
-        Some(roots)
     }
 
     // by the change keys selectors and attr() ask for
@@ -16416,11 +16564,22 @@ impl Stylesheet {
         relisted: &[NodeId],
         since: u64,
     ) -> Option<Vec<NodeId>> {
+        if self.sibling_uses.is_empty() && with_user_agent_sheet(|ua| ua.sibling_uses.is_empty()) {
+            return Some(Vec::new());
+        }
+        let changes = document.selector_changes_since(since)?;
+        Some(self.restyled_siblings_of(document, changes, subjects, relisted))
+    }
+
+    fn restyled_siblings_of<'a>(
+        &self,
+        document: &Document,
+        changes: impl Iterator<Item = (NodeId, &'a [String])>,
+        subjects: &[NodeId],
+        relisted: &[NodeId],
+    ) -> Vec<NodeId> {
         with_user_agent_sheet(|ua| {
             let uses: Vec<&SiblingUse> = self.sibling_uses.iter().chain(&ua.sibling_uses).collect();
-            if uses.is_empty() {
-                return Some(Vec::new());
-            }
             // gathered per parent so bulk child writes stay linear
             // with the one child asked for, which is no sibling of itself, or none for several
             let mut parents: HashMap<NodeId, HashMap<usize, Option<NodeId>>> = HashMap::default();
@@ -16433,7 +16592,7 @@ impl Stylesheet {
                     }
                 }
             };
-            for (node, changed) in document.selector_changes_since(since)? {
+            for (node, changed) in changes {
                 if let Some(parent) = document.parent(node) {
                     ask(parent, Some(node), &|used| used.reads(changed));
                 }
@@ -16459,7 +16618,7 @@ impl Stylesheet {
                     })
                 }));
             }
-            Some(found)
+            found
         })
     }
 
@@ -16609,6 +16768,50 @@ impl Stylesheet {
         self.cascaded_values_with_memo(document, node, pseudo, state, memo_live)
     }
 
+    fn kept_cascade_asked_container(&self, node: NodeId) -> bool {
+        let key = (node, pseudo_cache_key(None));
+        self.cascades.borrow().sized_by_containers.contains(&key)
+    }
+
+    // drops the kept cascades that hang on the containers that changed size and the custom
+    // elements that were set up, and leaves the rest standing under the new ones
+    fn drop_cascades_of_moved_state(
+        &self,
+        cascades: &mut Cascades,
+        next: &Matching,
+        document: &Document,
+        state: &StyleState,
+    ) {
+        let Some(mut kept) = cascades.matching.take() else {
+            return;
+        };
+        if kept.document == next.document && kept.custom_elements != next.custom_elements {
+            let answers = &mut cascades.has_answers;
+            let (last, now) = (&kept.custom_elements, &next.custom_elements);
+            if let Some(roots) = self.restyled_by_defining(document, last, now, answers, state) {
+                let mut dropped = crate::hashing::HashSet::default();
+                for root in roots {
+                    document.walk_subtree(root, |node| dropped.insert(node));
+                }
+                if !dropped.is_empty() {
+                    cascades
+                        .entries
+                        .retain(|(node, _), _| !dropped.contains(node));
+                }
+                cascades.shadows.1.clear();
+                kept.custom_elements = next.custom_elements.clone();
+            }
+        }
+        if kept.container_sizes != next.container_sizes {
+            for key in std::mem::take(&mut cascades.sized_by_containers) {
+                cascades.entries.remove(&key);
+                cascades.shadows.1.remove(&key);
+            }
+            kept.container_sizes = next.container_sizes.clone();
+        }
+        cascades.matching = Some(kept);
+    }
+
     fn cascaded_values_with_memo(
         &self,
         document: &Document,
@@ -16638,6 +16841,7 @@ impl Stylesheet {
             let pass = STYLE_PASS.with(std::cell::Cell::get);
             if cascades.pass != pass {
                 let matching = Matching::of(document, state, self);
+                self.drop_cascades_of_moved_state(&mut cascades, &matching, document, state);
                 let written_only = cascades.matching.as_ref().is_some_and(|kept| {
                     *kept
                         == Matching {
@@ -16670,6 +16874,7 @@ impl Stylesheet {
                     }
                     cascades.entries.clear();
                     cascades.shadows.1.clear();
+                    cascades.sized_by_containers.clear();
                     cascades.seen_pseudos.clear();
                     cascades.has_answers.clear();
                     cascades.matching = Some(matching);
@@ -16719,8 +16924,12 @@ impl Stylesheet {
             }
             return values;
         }
+        let asked = container_queries_asked();
         let values = self.cascade_shared(document, node, pseudo, state);
         let mut cascades = self.cascades.borrow_mut();
+        if container_queries_asked() != asked {
+            cascades.sized_by_containers.insert(key);
+        }
         if in_shadows {
             cascades.shadows.1.insert(key, values.clone());
             return values;
@@ -19412,6 +19621,9 @@ fn attr_names(value: &str) -> Vec<String> {
         .collect()
 }
 
+// stands for a custom element being set up among the change keys of attributes
+const DEFINED_KEY: &str = ":defined";
+
 fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTreeSet<String>) {
     keys.extend(
         compound
@@ -19442,6 +19654,9 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
                 for part in of.iter().flat_map(|selector| &selector.parts) {
                     compound_keys(&part.compound, keys);
                 }
+            }
+            PseudoClass::Defined => {
+                keys.insert(DEFINED_KEY.to_string());
             }
             _ => {
                 keys.insert("*".to_string());
@@ -23130,7 +23345,10 @@ impl Rule {
                     screen.matches(state)
                 }
             }
-            RuleCondition::Container(query) => query.matches(sheet, document, node, state),
+            RuleCondition::Container(query) => {
+                CONTAINER_QUERIES_ASKED.with(|asked| asked.set(asked.get() + 1));
+                query.matches(sheet, document, node, state)
+            }
         })
     }
 }

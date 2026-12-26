@@ -11305,10 +11305,16 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                     .hover_reach(document, &kept.hovered, &hovered_chain)
                     .map(|roots| roots.into_iter().chain(hosts).collect())
             };
-            // a custom element that was set up matters to :defined alone
-            let defined = kept.custom_elements == state.custom_elements;
-            match hovered.filter(|_| defined || !stylesheet.reads_defined()) {
-                Some(mut roots) => {
+            let (defined, now) = (kept.custom_elements.clone(), &state.custom_elements);
+            let answers = &mut kept.has_answers;
+            let set_up = if defined == *now {
+                Some(Vec::new())
+            } else {
+                stylesheet.restyled_by_defining(document, &defined, now, answers, state)
+            };
+            match hovered.zip(set_up) {
+                Some((mut roots, set_up)) => {
+                    roots.extend(set_up);
                     let moved = changed_keys(&kept.transitions, &state.transitions)
                         .map(|(node, _)| node)
                         .chain(changed_keys(
@@ -37766,6 +37772,51 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_as_custom_elements_are_set_up() {
+        let property =
+            r#"@property --gap { syntax: "<length>"; inherits: true; initial-value: 3px }"#;
+        let host = r#"<div id="host"><template shadowrootmode="open"><style>:host { --edge: 3px } @container (min-width: 60px) { i { --gap: 8px; padding: var(--gap) } } ::slotted(my-box) { --edge: 1px }</style><i>x</i><slot></slot></template><my-box>five</my-box></div>"#;
+        let sized = format!("{property} my-box, .hot {{ --gap: 5cqw }}");
+        let asking = host.replace("::slotted(my-box)", "::slotted(my-box:defined)");
+        for (rules, host) in [
+            (
+                "my-box:defined { --gap: 9px; padding: 2px } my-box:not(:defined) .tall { --edge: 5px }",
+                "",
+            ),
+            (
+                "my-box:not(:defined) + p { --gap: 1px } p:nth-child(even of my-box:defined) { height: 9px } :is(my-box:defined ~ div) p { width: 50px }",
+                host,
+            ),
+            (
+                "div:has(> my-box:defined) { --edge: 6px } .row:not(:has(:defined)) > p { padding: 3px } my-box:defined::before { content: \"d\" }",
+                host,
+            ),
+            (
+                "@scope (my-box:defined) { p { --gap: 7px; margin-top: 2px } } my-box { --edge: 2px }",
+                "",
+            ),
+            (property, asking.as_str()),
+            (sized.as_str(), ""),
+            ("", ""),
+        ] {
+            check_kept_layouts_after_writes(
+                &format!(
+                    r#"<style>{rules}
+                    #root {{ width: 300px; font-size: 14px; --gap: 4px }} my-box {{ display: block }}
+                    .row {{ display: flex; gap: var(--gap) }} .wide {{ width: 80%; container-type: inline-size }}
+                    .tall {{ height: 40px; padding: var(--edge, 4px); container: box / size }}
+                    p {{ margin-left: var(--gap) }} .hot {{ font-size: 18px }} my-box:not(:defined) {{ width: 70% }}
+                    @container (min-width: 100px) {{ p {{ --edge: 9px }} my-box {{ --gap: 11px }} .hot {{ font-size: 1.5em }} }}
+                    @container box (min-height: 35px) {{ b {{ --gap: 2em; padding: var(--gap) }} }}
+                    </style>
+                    <div id="root"><div class="row"><my-box>a</my-box><p>b</p></div><div class="wide"><my-box><p class="tall">one <b>two</b></p><div class="wide"><p>three</p></div></my-box><p>four</p></div>{host}<div class="tall"><b>five</b><my-box><my-box>six</my-box></my-box></div><p>tail</p></div>"#
+                ),
+                400,
+            );
+        }
+    }
+
+    #[test]
     fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_sibling_selectors() {
         const RULES: [&str; 5] = [
             "p:first-child { margin-top: 5px } div:last-child { padding: 3px } span:only-child { font-size: 20px } .hot + div { width: 60% }",
@@ -38056,6 +38107,19 @@ mod tests {
                         state.custom_elements.make_mut().insert(element);
                     }
                 }
+            } else if markup.contains(":defined") && pick(4) == 0 {
+                let custom = elements.iter().copied().filter(|&node| {
+                    document
+                        .element(node)
+                        .is_some_and(|element| element.name == "my-box")
+                });
+                let custom = custom.collect::<Vec<_>>();
+                if !custom.is_empty() {
+                    let node = custom[pick(custom.len())];
+                    if !state.custom_elements.make_mut().remove(&node) {
+                        state.custom_elements.make_mut().insert(node);
+                    }
+                }
             }
             state.clock += 130;
             if let Some((_, frames)) = markup.split_once("@keyframes ") {
@@ -38071,7 +38135,20 @@ mod tests {
                     same_after_move(&fresh.root, &kept.root),
                     "after write {write} of step {step}"
                 );
-                assert_eq!(sized, take_layout_containers(), "containers of step {step}");
+                let fresh_sizes = take_layout_containers();
+                // a box that only moved can come out a rounding step off, as in the trees above
+                let near = |a: f32, b: f32| (a - b).abs() <= 0.01;
+                assert!(
+                    sized.len() == fresh_sizes.len()
+                        && sized.iter().all(|(node, a)| {
+                            fresh_sizes.get(node).is_some_and(|b| {
+                                near(a.width, b.width)
+                                    && near(a.height, b.height)
+                                    && (a.both_axes, a.name) == (b.both_axes, b.name)
+                            })
+                        }),
+                    "containers of step {step}: {sized:?} against {fresh_sizes:?}"
+                );
                 if state.container_sizes == sized {
                     break;
                 }
