@@ -1234,6 +1234,14 @@ impl InlineLine {
         self.fragments.push(frag);
     }
 
+    // where the line ends without the elements that only opened on it so far
+    fn content_end(&self) -> usize {
+        self.fragments
+            .iter()
+            .rposition(|fragment| !matches!(fragment.edge, Some((_, true))))
+            .map_or(0, |last| last + 1)
+    }
+
     fn available(&self, content_width: f32) -> f32 {
         (content_width - self.left - self.right).max(0.0)
     }
@@ -29762,7 +29770,9 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     pending_space = true;
                 }
                 if side_by_side {
-                    if width > 0.0 {
+                    let atomic =
+                        child_display.is_inline_level() && child_display != Display::Inline;
+                    if width > 0.0 || atomic {
                         if std::mem::take(&mut pending_space) && line_has_content {
                             inline += measure_text(
                                 " ",
@@ -33321,6 +33331,20 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     );
     line.nesting.pop();
     line.push_edge(decoration, false, side_widths.1);
+    // the padding and border after an element's last word go with that word
+    if side_widths.1 > 0.0
+        && context.text.wrap
+        && line.balance.is_none()
+        && line.overflows(line.used, context.content_width)
+    {
+        flush_at_last_break(
+            line,
+            text,
+            context.content_x,
+            context.content_width,
+            context.align,
+        );
+    }
 }
 
 // where text taken from a text node sits in it, in UTF-16 units: a first letter and the rest
@@ -33615,7 +33639,10 @@ impl TextPlacer {
             pending_space = false;
             rest = &rest[word_end..];
         }
-        if !value.is_empty() {
+        if self.space_left_before && pending_space && line.trailing_space_fragment.is_some() {
+            // spaces after one already pending collapse into it, and it stays in its own element
+            line.trailing_space_wraps |= self.context.text.wrap;
+        } else if !value.is_empty() {
             line.trailing_space = pending_space;
             line.trailing_space_wraps = self.context.text.wrap;
             line.trailing_word_spacing = self.word_spacing;
@@ -33636,16 +33663,18 @@ impl TextPlacer {
         let mut pending_space = line.trailing_space && line.has_content();
         self.space_left_before = pending_space;
         let wraps = line.trailing_space_wraps;
+        let last = line.fragments.iter().rfind(|part| part.edge.is_none());
+        let mut after_space = last.is_some_and(|last| last.text.ends_with(' '));
         for (index, raw_segment) in value.split('\n').enumerate() {
             if index > 0 {
                 self.forced_break(text, line);
                 units += 1;
                 pending_space = false;
+                after_space = false;
             }
             let had_cr = raw_segment.ends_with('\r');
             let segment = raw_segment.strip_suffix('\r').unwrap_or(raw_segment);
             let mut rest = segment;
-            let mut after_space = false;
             while !rest.is_empty() {
                 let space_end = rest
                     .find(|character: char| character != ' ' && character != '\t')
@@ -33721,13 +33750,12 @@ impl TextPlacer {
             && line.has_content()
             && line.overflows(line.used + width, self.context.content_width)
         {
-            flush_line(
-                line,
-                text,
-                self.context.content_x,
-                self.context.content_width,
-                self.context.align,
-            );
+            let (content_x, content_width) = (self.context.content_x, self.context.content_width);
+            let align = self.context.align;
+            // a line ends after such a space and not before it, so the word it follows goes along
+            if !flush_at_last_break(line, text, content_x, content_width, align) {
+                flush_line(line, text, content_x, content_width, align);
+            }
         }
         self.push(
             spaces.to_string(),
@@ -34158,18 +34186,18 @@ impl TextPlacer {
             line.fit_to_floats(content_x, content_width);
             line.make_room(word_width, content_x, content_width);
         }
-        // a space left before an element belongs to the text before it, in that text's font; one
-        // the element's own text starts with stays inside the element
-        let mut after_opening = self.space_left_before
+        // a space left before an edge of an element belongs to the text before it, in that text's
+        // font; one the text after the edge starts with stays with that text
+        let mut after_edge = self.space_left_before
             && line
                 .fragments
                 .last()
-                .is_some_and(|fragment| matches!(fragment.edge, Some((_, true))));
+                .is_some_and(|fragment| fragment.edge.is_some());
         let spaced = space_before && line.has_content();
         let (mut kern_before, mut kern) = (0.0, 0.0);
         let mut space_width = match line.text_before_edges() {
             _ if !spaced => 0.0,
-            Some(previous) if after_opening => {
+            Some(previous) if after_edge => {
                 measure_text(
                     " ",
                     previous.font_stack,
@@ -34254,7 +34282,7 @@ impl TextPlacer {
                             line,
                         );
                         space_width = 0.0;
-                        after_opening = false;
+                        after_edge = false;
                     }
                     self.push_segmented(&cand, cand_w, active_offset, prefix_u16, line);
                     flush_line(line, text, content_x, content_width, self.context.align);
@@ -34267,7 +34295,7 @@ impl TextPlacer {
                 if line.has_content() && active_breakable {
                     wrap_line(line, text, content_x, content_width, self.context.align);
                     space_width = 0.0;
-                    after_opening = false;
+                    after_edge = false;
                     active_breakable = false;
                     continue;
                 }
@@ -34295,7 +34323,7 @@ impl TextPlacer {
             }
         }
         let mut recorded_break: Option<InlineBreak> = None;
-        if space_width > 0.0 && after_opening {
+        if space_width > 0.0 && after_edge {
             let space_level = self.space_level_at(active_offset, line);
             let last_content = line.fragments.iter().rposition(|f| f.edge.is_none());
             // a space left by text after a closed element or a picture stays where that text was,
@@ -34488,7 +34516,7 @@ impl TextPlacer {
                 );
             } else if self.context.text.wrap && active_breakable && line.has_content() {
                 recorded_break.get_or_insert(InlineBreak {
-                    frag_idx: line.fragments.len(),
+                    frag_idx: line.content_end(),
                     kind: InlineBreakKind::BetweenFragments,
                 });
             }
@@ -34513,7 +34541,7 @@ impl TextPlacer {
             }
         } else if self.context.text.wrap && active_breakable && line.has_content() {
             recorded_break.get_or_insert(InlineBreak {
-                frag_idx: line.fragments.len(),
+                frag_idx: line.content_end(),
                 kind: InlineBreakKind::BetweenFragments,
             });
         }
@@ -34918,81 +34946,66 @@ fn append_atomic(
         line.make_room(outer_width, context.content_x, context.content_width);
     }
     // a collapsed space before the box is drawn unless the line breaks there
+    let mut space_wrapped = 0.0;
     if line.trailing_space && line.has_content() {
-        let font = context.font();
-        let space = match line.text_before_edges() {
-            Some(previous) => measure_text(
-                " ",
-                previous.font_stack,
-                previous.font_size,
-                previous.font,
-                previous.letter_spacing,
-            ),
-            None => measure_text(" ", context.text.family, context.font_size, font, 0.0),
-        } + line.trailing_word_spacing;
+        // a space left by text after a closed element stays outside that element
+        let at = line.trailing_space_at.min(line.fragments.len());
+        let own_text = line
+            .fragments
+            .iter()
+            .rposition(|fragment| fragment.edge.is_none())
+            .is_none_or(|last| at <= last + 1);
+        let pending = line.trailing_space_fragment.take();
+        let space = match (line.text_before_edges(), &pending) {
+            (_, Some(pending)) if !own_text => pending.width,
+            (Some(previous), _) => {
+                measure_text(
+                    " ",
+                    previous.font_stack,
+                    previous.font_size,
+                    previous.font,
+                    previous.letter_spacing,
+                ) + line.trailing_word_spacing
+            }
+            (None, _) => {
+                measure_text(
+                    " ",
+                    context.text.family,
+                    context.font_size,
+                    context.font(),
+                    0.0,
+                ) + line.trailing_word_spacing
+            }
+        };
         if !context.text.wrap
             || !line.overflows(line.used + space + outer_width, context.content_width)
         {
-            // a space left by text after a closed element stays outside that element
-            let at = line.trailing_space_at.min(line.fragments.len());
-            let own_text = line
-                .fragments
-                .iter()
-                .rposition(|fragment| fragment.edge.is_none())
-                .is_none_or(|last| at <= last + 1);
             if line.bidi.is_none()
                 && own_text
                 && let Some(previous) = line.text_before_edges()
             {
                 previous.text.push(' ');
                 previous.width += space;
-            } else {
-                let space_level = if line.bidi.is_some() {
+            } else if let Some(mut pending) = pending {
+                pending.width = space;
+                pending.level = if line.bidi.is_some() {
                     line.trailing_space_level
                 } else {
                     line.base_level()
                 };
-                line.fragments.insert(
-                    at,
-                    InlineFragment {
-                        text: " ".to_string(),
-                        width: space,
-                        font_size: context.font_size,
-                        letter_spacing: 0.0,
-                        font_stack: context.text.family,
-                        color: Color::transparent(),
-                        font,
-                        node: None,
-                        node_offset: 0,
-                        source_len: 0,
-                        rtl: false,
-                        decoration: Default::default(),
-                        line_height: context.line_height,
-                        atomic: None,
-                        edge: None,
-                        level: space_level,
-                        leading: half_leading(
-                            context.line_height,
-                            context.text.family,
-                            context.font_size,
-                        ),
-                        baseline: line_extent(
-                            context.line_height,
-                            context.text.family,
-                            context.font_size,
-                        )
-                        .0,
-                        shift: LineShift::Raise(context.raise),
-                        carried: (0.0, 0.0),
-                    },
-                );
+                line.fragments.insert(at, pending);
             }
             line.used += space;
+        } else {
+            space_wrapped = space;
         }
     }
     if context.text.wrap
         && line.has_content()
-        && line.overflows(line.used + outer_width, context.content_width)
+        && line.overflows(
+            line.used + space_wrapped + outer_width,
+            context.content_width,
+        )
     {
         wrap_line(
             line,
@@ -35385,11 +35398,7 @@ fn wrap_line(
     content_width: f32,
     align: TextAlign,
 ) {
-    let opened = line
-        .fragments
-        .iter()
-        .rposition(|fragment| !matches!(fragment.edge, Some((_, true))))
-        .map_or(0, |last| last + 1);
+    let opened = line.content_end();
     let carried = line.fragments.split_off(opened);
     let width: f32 = carried.iter().map(|fragment| fragment.width).sum();
     line.used -= width;
@@ -43561,6 +43570,64 @@ mod tests {
             ["a"],
         );
         assert_eq!(x, 400.0);
+    }
+
+    #[test]
+    fn a_space_at_the_end_of_an_element_stays_in_it() {
+        let widths = |markup: &str| boxes_of(markup, ["a", "b"]).map(|(_, _, width, _)| width);
+        for markup in [
+            "<p><b id=a>x </b>y</p><p><b id=b>x&nbsp;</b>y</p>",
+            "<p><span><b id=a>x </b>y</span></p><p><b id=b>x&nbsp;</b>y</p>",
+            "<p><b id=a>x </b> <i>y</i></p><p><b id=b>x&nbsp;</b><i>y</i></p>",
+            "<p><b id=a>x </b><img></p><p><b id=b>x&nbsp;</b><img></p>",
+        ] {
+            let [kept, wanted] = widths(markup);
+            assert!((kept - wanted).abs() < 0.01, "{markup}: {kept} {wanted}");
+        }
+    }
+
+    #[test]
+    fn a_space_after_an_empty_inline_block_counts_toward_its_line() {
+        let [wide, apart, joined] = boxes_of(
+            "<style>span, i { display: inline-block } i { width: 16px }</style>\
+             <div><span id=a><b style='display: inline-block'></b> <i></i></span></div>\
+             <p><b id=b>x x</b><b id=c>xx</b></p>",
+            ["a", "b", "c"],
+        )
+        .map(|(_, _, width, _)| width);
+        let space = apart - joined;
+        assert!(space > 0.0);
+        assert!((wide - 16.0 - space).abs() < 0.01, "{wide} {space}");
+    }
+
+    #[test]
+    fn lines_break_where_what_follows_a_word_has_no_room() {
+        let [apart, joined, word] = boxes_of(
+            "<p><b id=a>two two</b></p><p><b id=b>twotwo</b></p><p><b id=c>two</b></p>",
+            ["a", "b", "c"],
+        )
+        .map(|(_, _, width, _)| width);
+        let space = apart - joined;
+        // how far down the second word is with this much room after it
+        let top = |style: &str, content: &str, room: f32| {
+            let [(_, start, ..), (_, top, ..)] = boxes_of(
+                &format!(
+                    "<style>p {{ width: {}px; {style} }} u {{ padding-right: 10px }} \
+                     i {{ display: inline-block; width: 5px; height: 5px; vertical-align: top }}</style>\
+                     <p><b id=start>two</b> {content}</p>",
+                    word * 2.0 + space + room
+                ),
+                ["start", "word"],
+            );
+            top - start
+        };
+        let kept = "white-space: break-spaces";
+        assert_eq!(top(kept, "<b id=word>two</b> two", space + 1.0), 0.0);
+        assert!(top(kept, "<b id=word>two</b> two", space / 2.0) > 0.0);
+        assert_eq!(top("", "<u><b id=word>two</b></u> two", 11.0), 0.0);
+        assert!(top("", "<u><b id=word>two</b></u> two", 9.0) > 0.0);
+        assert!(top("", "<b>two</b> <i id=word></i>", space + 6.0) <= 0.0);
+        assert!(top("", "<b>two</b> <i id=word></i>", 6.0) > 0.0);
     }
 
     #[test]
