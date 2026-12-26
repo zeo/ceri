@@ -3239,16 +3239,20 @@ extern "sysv64-unwind" fn helper_str_eq_raw(a: *const u8, b: *const u8) -> u32 {
     unsafe { u32::from(JsStr::eq_raw_headers(a, b)) }
 }
 
+// 0 with both operands left alone when the sum is too long
 extern "sysv64-unwind" fn helper_str_concat(
     l: *const Value,
     r: *const Value,
     out: *mut Value,
     drop_inputs: u32,
-) {
+) -> u32 {
     unsafe {
         let (Value::String(sl), Value::String(sr)) = (&*l, &*r) else {
             unreachable!();
         };
+        if sl.len() + sr.len() > MAX_JOINED_STRING_BYTES {
+            return 0;
+        }
         if drop_inputs != 0 && !sl.is_empty() {
             let Value::String(owned) = std::ptr::read(l) else {
                 unreachable!();
@@ -3256,7 +3260,7 @@ extern "sysv64-unwind" fn helper_str_concat(
             let res = JsStr::concat_owned(owned, sr);
             std::ptr::read(r).fast_drop();
             std::ptr::write(out, Value::String(res));
-            return;
+            return 1;
         }
         let res = if sl.is_empty() {
             sr.clone()
@@ -3270,6 +3274,7 @@ extern "sysv64-unwind" fn helper_str_concat(
             std::ptr::read(l).fast_drop();
         }
         std::ptr::write(out, Value::String(res));
+        1
     }
 }
 
@@ -12561,6 +12566,8 @@ impl<'a> Compiler<'a> {
                     self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);
                     self.asm.mov_ri32(RCX, 1);
                     self.asm.call_abs(helper_str_concat as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_E, slow);
                     self.asm.sub_ri(R_SP, VAL_SIZE);
                 } else if matches!(operator, BinaryOperator::In) {
                     self.asm.mov_rr(RDI, R_RT);
@@ -12635,6 +12642,8 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_rr(RDX, R_SP);
                     self.asm.mov_ri32(RCX, 0);
                     self.asm.call_abs(helper_str_concat as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_E, slow);
                     self.asm.add_ri(R_SP, VAL_SIZE);
                 } else if matches!(operator, BinaryOperator::In) {
                     self.asm.mov_rr(RDI, R_RT);

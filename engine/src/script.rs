@@ -2696,6 +2696,8 @@ const MAX_CLONE_STRING_BYTES: usize = 1024 * 1024;
 const MAX_RUNTIME_ARRAY_LENGTH: usize = 1 << 22;
 const SPARSE_ARRAY_GAP: usize = 65_536;
 const MAX_RUNTIME_STRING_UNITS: usize = 1 << 28;
+// what joining two strings may come to, in bytes, about where other engines stop as well
+const MAX_JOINED_STRING_BYTES: usize = 1 << 29;
 const MAX_RUNTIME_OBJECT_PROPERTIES: usize = 1 << 20;
 
 struct WasmFunctionData {
@@ -31253,6 +31255,37 @@ mod tests {
             )
             .expect("eval wasm");
         assert_eq!(result, "true|141|77|131072|0|2|true");
+    }
+
+    #[test]
+    fn strings_that_double_without_end_are_range_errors() {
+        let mut runtime = ScriptRuntime::new(document("<p></p>"));
+        let result = runtime
+            .evaluate_script(
+                r#"(() => {
+                    const names = [];
+                    const double = (text, times) => {
+                        for (let i = 0; i < times; i++) text = text + text;
+                        return text.length;
+                    };
+                    const grow = (text, times) => {
+                        for (let i = 0; i < times; i++) text += text;
+                        return text.length;
+                    };
+                    for (const make of [double, grow]) {
+                        for (let i = 0; i < 2000; i++) make("ab", 3);
+                        try { names.push(make("ab", 60)); } catch (error) {
+                            names.push(error.name + " " + error.message);
+                        }
+                    }
+                    return names.join("|");
+                })()"#,
+            )
+            .expect("the script should run");
+        assert_eq!(
+            result,
+            "RangeError Invalid string length|RangeError Invalid string length"
+        );
     }
 
     #[test]

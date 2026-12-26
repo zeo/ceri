@@ -815,6 +815,9 @@ impl ScriptRuntime {
                         Value::String(s) => s,
                         other => JsStr::from(self.coerce_string(other)?),
                     };
+                    if left_s.len() + right_s.len() > MAX_JOINED_STRING_BYTES {
+                        return Err(self.range_error("Invalid string length"));
+                    }
                     Value::String(JsStr::concat_owned(left_s, &right_s))
                 } else {
                     self.numeric_binary(operator, left, right)?

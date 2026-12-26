@@ -11964,6 +11964,8 @@ pub(super) fn release_append_target(left: &Value, slot: &mut Value) {
     if let (Value::String(operand), Value::String(held)) = (left, &*slot)
         && JsStr::ptr_eq(operand, held)
         && operand.handles() == 2
+        // a sum that may prove too long leaves the register as it was
+        && operand.len() <= MAX_JOINED_STRING_BYTES / 2
     {
         *slot = Value::Undefined;
     }
