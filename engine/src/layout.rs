@@ -4295,7 +4295,6 @@ fn layout_anchor_candidate(
         pre_style: Some((Rc::clone(&pre_style_rc), true)),
     })?);
     laid_out.position = saved_position;
-    flush_child_shifts(&mut laid_out, (0.0, 0.0));
 
     if let Some((default_x, default_y)) = area_align {
         let eff_x = align_from_self(
@@ -4330,7 +4329,21 @@ fn layout_anchor_candidate(
             laid_out.margin.bottom,
             default_anchor.map(|r| (r.y, r.height)),
         );
-        let (dx, dy) = (target_x - laid_out.rect.x, target_y - laid_out.rect.y);
+        // a box too large for its area stays within the block around it as long as it can
+        let keep_in =
+            |at: f32, (size, before, after): (f32, f32, f32), room: f32, cb: (f32, f32)| {
+                let total = size + before + after;
+                if total <= room {
+                    return at;
+                }
+                (at - before).min(cb.0 + cb.1 - total).max(cb.0) + before
+            };
+        let (rect, margin, cb) = (laid_out.rect, laid_out.margin, target.cb_rect);
+        let across = (rect.width, margin.left, margin.right);
+        let down = (rect.height, margin.top, margin.bottom);
+        let target_x = keep_in(target_x, across, imcb.width, (cb.x, cb.width));
+        let target_y = keep_in(target_y, down, imcb.height, (cb.y, cb.height));
+        let (dx, dy) = (target_x - rect.x, target_y - rect.y);
         translate_layout_box(&mut laid_out, dx, dy);
     } else if let Some(anchor_rect) = default_anchor {
         let mut dx = 0.0;
@@ -4370,15 +4383,17 @@ fn layout_anchor_candidate(
         }
     }
 
-    let cb = target.cb_rect;
+    flush_child_shifts(&mut laid_out, (0.0, 0.0));
+
     let m_left = laid_out.rect.x - laid_out.margin.left;
     let m_top = laid_out.rect.y - laid_out.margin.top;
     let m_right = laid_out.rect.x + laid_out.rect.width + laid_out.margin.right;
     let m_bottom = laid_out.rect.y + laid_out.rect.height + laid_out.margin.bottom;
-    let fits = m_left >= cb.x - 0.5
-        && m_top >= cb.y - 0.5
-        && m_right <= cb.x + cb.width + 0.5
-        && m_bottom <= cb.y + cb.height + 0.5;
+    // the insets of a position can leave less room than the block around it has
+    let fits = m_left >= imcb.x - 0.5
+        && m_top >= imcb.y - 0.5
+        && m_right <= imcb.x + imcb.width + 0.5
+        && m_bottom <= imcb.y + imcb.height + 0.5;
     Some((laid_out, fits, default_anchor_idx))
 }
 
@@ -43867,6 +43882,45 @@ mod tests {
             height("<span><i style='vertical-align: top; height: 30px'></i></span>"),
             40.0
         );
+    }
+
+    #[test]
+    fn an_anchored_box_takes_the_first_position_with_room_and_its_contents_with_it() {
+        let places = |style: &str| {
+            let [(left, top, ..), (inner_left, inner_top, ..)] = boxes_of(
+                &format!(
+                    "<style>body {{ margin: 0 }} p {{ position: absolute; anchor-name: --at; \
+                     left: 300px; top: 200px; width: 80px; height: 40px; margin: 0 }} \
+                     section {{ position: relative; height: 400px }} \
+                     div {{ position: absolute; position-anchor: --at; width: 100px; height: 80px }} \
+                     i {{ display: block; height: 10px }} \
+                     @position-try --after {{ align-self: anchor-center; top: auto; left: anchor(right) }} \
+                     @position-try --before {{ align-self: anchor-center; top: auto; \
+                     left: auto; right: anchor(left) }} div {{ {style} }}</style>\
+                     <section><p></p><div id=box><i id=inner></i></div></section>"
+                ),
+                ["box", "inner"],
+            );
+            assert_eq!((left, top), (inner_left, inner_top), "{style}");
+            (left, top)
+        };
+        let below = "height: 300px; top: anchor(bottom)";
+        // an inset the fallback keeps leaves it no room after the anchor
+        assert_eq!(
+            places(&format!(
+                "{below}; right: anchor(right); position-try-fallbacks: --after, --before"
+            )),
+            (200.0, 70.0)
+        );
+        assert_eq!(
+            places(&format!(
+                "{below}; position-try-fallbacks: --after, --before"
+            )),
+            (380.0, 70.0)
+        );
+        assert_eq!(places("position-area: bottom"), (290.0, 240.0));
+        // too tall for the room below, but not for the block around it
+        assert_eq!(places("position-area: bottom; height: 250px").1, 150.0);
     }
 
     #[test]
