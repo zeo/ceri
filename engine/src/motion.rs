@@ -33,6 +33,8 @@ pub(crate) struct Motion {
     read: Option<(u64, u64, u64, SheetIdentity, StyleState)>,
     // the document's change and structure stamps at the last look
     since: u64,
+    // what each :has() answered for an element when a write last reached it
+    has_answers: crate::css::HasAnswers,
     structure: u64,
     // each element that can move as the last look read it, with the custom properties it read,
     // so one that neither changed is not read again
@@ -411,7 +413,10 @@ impl Motion {
             // both only grow, so their sum moves when either does
             document.selector_version() + document.inline_style_version(),
             SheetIdentity::of(stylesheet),
-            state.clone(),
+            StyleState {
+                custom_elements: stylesheet.known_custom_elements(&state),
+                ..state.clone()
+            },
         );
         state.clock = clock;
         // the declared values can only differ when something they read did
@@ -427,8 +432,12 @@ impl Motion {
                 },
             );
         let dirty = incremental
-            .then(|| dirty_elements(document, stylesheet, since))
+            .then(|| dirty_elements(document, stylesheet, &state, since, &mut self.has_answers))
             .flatten();
+        if dirty.is_none() {
+            self.has_answers.clear();
+        }
+        stylesheet.seed_has_answers(&mut self.has_answers, document, &state);
 
         // the cascades are read through the ones kept from layout to layout
         let _styles = crate::css::memoize_styles();
@@ -973,7 +982,13 @@ fn collect_candidates(
 
 // connected elements whose motion rules or cascade could have changed since `since`, or none
 // when selector reach requires a full document walk
-fn dirty_elements(document: &Document, stylesheet: &Stylesheet, since: u64) -> Option<Vec<NodeId>> {
+fn dirty_elements(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    state: &StyleState,
+    since: u64,
+    has_answers: &mut crate::css::HasAnswers,
+) -> Option<Vec<NodeId>> {
     let written = document.written_since(since);
     if written.is_empty() {
         return Some(Vec::new());
@@ -981,12 +996,12 @@ fn dirty_elements(document: &Document, stylesheet: &Stylesheet, since: u64) -> O
     let subjects = stylesheet.unversioned_subjects(document, &written.nodes, since);
     let mut roots = stylesheet.restyled_siblings(document, &subjects, &written.relisted, since)?;
     let elements = written.nodes.iter().chain(&written.relisted).copied();
-    let mut elements = elements
+    let elements: Vec<NodeId> = elements
         .filter(|&node| document.is_element(node))
         .chain(subjects.iter().copied())
-        .peekable();
-    if stylesheet.selector_reach() == SelectorReach::Anywhere && elements.peek().is_some() {
-        roots.extend(stylesheet.has_reach(document, elements)?);
+        .collect();
+    if stylesheet.selector_reach() == SelectorReach::Anywhere {
+        roots.extend(stylesheet.has_reach_since(document, &elements, since, has_answers, state)?);
     }
     roots.extend(subjects);
     roots.extend(written.nodes);

@@ -10860,6 +10860,12 @@ struct KeptAnswers {
     transitions: Shared<BTreeMap<(NodeId, AnimatableProperty), TransitionState>>,
     animation_clocks: Shared<BTreeMap<NodeId, crate::css::RunClocks>>,
     container_sizes: Shared<BTreeMap<NodeId, ContainerSize>>,
+    image_sizes: Shared<BTreeMap<NodeId, crate::image::Natural>>,
+    pictures: Shared<BTreeMap<NodeId, crate::image::Picture>>,
+    script_animations: Shared<BTreeMap<NodeId, Vec<crate::keyframes::Effect>>>,
+    custom_elements: Shared<std::collections::BTreeSet<NodeId>>,
+    // what each :has() answered for an element when a write last reached it
+    has_answers: crate::css::HasAnswers,
     passes: u64,
     // the number of the pass in progress and the document's change stamp at its start
     pass: Option<(u64, u64)>,
@@ -10903,6 +10909,21 @@ impl KeptAnswers {
         self.table_auto_rows.clear();
         self.counters = KeptCounters::default();
         self.moved.clear();
+        self.has_answers.clear();
+    }
+
+    // an element drawn by reference, as through svg's <use>, can change anywhere
+    fn forget_referring(&mut self) {
+        fn forget<Key, Inputs, Answer>(map: &mut KeptMap<Key, Inputs, Answer>) {
+            map.retain(|_, answers| {
+                answers.retain(|kept| !kept.refers);
+                !answers.is_empty()
+            });
+        }
+        forget(&mut self.boxes);
+        forget(&mut self.widths);
+        forget(&mut self.table_rows);
+        forget(&mut self.table_auto_rows);
     }
 
     fn forget_nodes(&mut self, stale: &crate::hashing::HashSet<NodeId>) {
@@ -11194,6 +11215,10 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 transitions: Shared::default(),
                 animation_clocks: Shared::default(),
                 container_sizes: Shared::default(),
+                image_sizes: Shared::default(),
+                pictures: Shared::default(),
+                script_animations: Shared::default(),
+                custom_elements: Shared::default(),
                 ..state.clone()
             },
         });
@@ -11203,10 +11228,12 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             kept.under = under.map(|under| (under, fonts));
         } else {
             // a pointer move restyles a few subtrees, and with them the chain above each, as
-            // does an element that starts or stops moving and a query container that resized
+            // does an element that starts or stops moving, a query container that resized and an
+            // image that loaded
             let hovered = if kept.hovered == hovered_chain {
                 Some(Vec::new())
             } else {
+                kept.has_answers.clear();
                 // a shadow tree's own sheets are not among those the reach is read from
                 let hosts = [&kept.hovered, &hovered_chain]
                     .into_iter()
@@ -11217,7 +11244,9 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                     .hover_reach(document, &kept.hovered, &hovered_chain)
                     .map(|roots| roots.into_iter().chain(hosts).collect())
             };
-            match hovered {
+            // a custom element that was set up matters to :defined alone
+            let defined = kept.custom_elements == state.custom_elements;
+            match hovered.filter(|_| defined || !stylesheet.reads_defined()) {
                 Some(mut roots) => {
                     let moved = changed_keys(&kept.transitions, &state.transitions)
                         .map(|(node, _)| node)
@@ -11225,7 +11254,13 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                             &kept.animation_clocks,
                             &state.animation_clocks,
                         ))
-                        .chain(changed_keys(&kept.container_sizes, &state.container_sizes));
+                        .chain(changed_keys(&kept.container_sizes, &state.container_sizes))
+                        .chain(changed_keys(&kept.image_sizes, &state.image_sizes))
+                        .chain(changed_keys(&kept.pictures, &state.pictures))
+                        .chain(changed_keys(
+                            &kept.script_animations,
+                            &state.script_animations,
+                        ));
                     roots.extend(moved.filter(|&node| document.contains(node)));
                     if !roots.is_empty() {
                         let mut stale = crate::hashing::HashSet::default();
@@ -11233,6 +11268,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                             add_restyled(document, root, &mut stale);
                         }
                         kept.forget_nodes(&stale);
+                        kept.forget_referring();
                     }
                 }
                 None => {
@@ -11241,12 +11277,19 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             }
         }
         if kept.under.is_some() {
-            drop_reached_answers(&mut kept, document, stylesheet);
+            drop_reached_answers(&mut kept, document, stylesheet, state);
+        }
+        if kept.under.is_some() {
+            stylesheet.seed_has_answers(&mut kept.has_answers, document, state);
         }
         kept.hovered = hovered_chain;
         kept.transitions = state.transitions.clone();
         kept.animation_clocks = state.animation_clocks.clone();
         kept.container_sizes = state.container_sizes.clone();
+        kept.image_sizes = state.image_sizes.clone();
+        kept.pictures = state.pictures.clone();
+        kept.script_animations = state.script_animations.clone();
+        kept.custom_elements = state.custom_elements.clone();
         kept.passes += 1;
         let stamp = document.change_stamp();
         kept.since = stamp;
@@ -11259,7 +11302,12 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
 // what a written element restyles through descendant and child selectors. sibling selectors
 // reach some of the written element's siblings too, :has() can reach anything, and an element drawn
 // by reference, as through svg's <use>, can be written anywhere
-fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet: &Stylesheet) {
+fn drop_reached_answers(
+    kept: &mut KeptAnswers,
+    document: &Document,
+    stylesheet: &Stylesheet,
+    state: &StyleState,
+) {
     use crate::css::SelectorReach;
     if kept.boxes.is_empty()
         && kept.widths.is_empty()
@@ -11275,19 +11323,7 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
     if written.is_empty() {
         return;
     }
-    fn forget<Key, Inputs, Answer>(
-        map: &mut KeptMap<Key, Inputs, Answer>,
-        stale: impl Fn(&Key, &Kept<Inputs, Answer>) -> bool,
-    ) {
-        map.retain(|key, answers| {
-            answers.retain(|kept| !stale(key, kept));
-            !answers.is_empty()
-        });
-    }
-    forget(&mut kept.boxes, |_, kept| kept.refers);
-    forget(&mut kept.widths, |_, kept| kept.refers);
-    forget(&mut kept.table_rows, |_, kept| kept.refers);
-    forget(&mut kept.table_auto_rows, |_, kept| kept.refers);
+    kept.forget_referring();
     // text and the style attribute are written with no change noted for a selector to ask after
     let subjects = stylesheet.unversioned_subjects(document, &written.nodes, kept.since);
     let siblings = stylesheet.restyled_siblings(document, &subjects, &written.relisted, kept.since);
@@ -11300,7 +11336,10 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
         || written.nodes.iter().any(|&node| document.is_element(node));
     if restyles && stylesheet.selector_reach() == SelectorReach::Anywhere {
         let written = [&subjects[..], &written.nodes, &written.relisted].concat();
-        let Some(reached) = stylesheet.has_reach_since(document, &written, kept.since) else {
+        let since = kept.since;
+        let answers = &mut kept.has_answers;
+        let reached = stylesheet.has_reach_since(document, &written, since, answers, state);
+        let Some(reached) = reached else {
             crate::profile::count("kept: all answers reached");
             kept.clear();
             return;
@@ -37671,6 +37710,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_images_and_script_animations() {
+        for rules in [
+            "",
+            "my-box:not(:defined) { height: 8px } my-box:not(:defined) + p { width: 30px }",
+            "div:has(> my-box > .hot) { padding: 3px } p:has(img) ~ p { width: 50px }",
+        ] {
+            check_kept_layouts_after_writes(
+                &format!(
+                    r#"<style>
+                    #root {{ width: 300px; font-size: 14px }} .row {{ display: flex; gap: 4px }} .grid {{ display: grid }}
+                    my-box {{ display: block }} .wide {{ width: 80% }} p {{ margin-left: var(--gap, 2px) }} {rules}
+                    </style>
+                    <div id="root"><div class="row"><img src="a"><p>b</p><img src="b" width="20"></div><my-box><p class="hot">one</p></my-box><p>two <img src="c"> three</p><div class="grid"><my-box>x</my-box><p>four</p><img src="d"></div><svg width="30" height="20"><image href="e" width="9" height="9"></image></svg><p>tail</p></div>"#
+                ),
+                800,
+            );
+        }
+    }
+
+    fn script_animation(property: &str, (from, to): (&str, &str)) -> crate::keyframes::Effect {
+        use crate::keyframes::{Composite, Effect, EffectClock, EffectTiming, Stop, Track};
+        let stop = |offset, value: &str| Stop {
+            offset,
+            easing: None,
+            composite: None,
+            value: value.to_string(),
+        };
+        Effect {
+            tracks: Rc::new(vec![Track {
+                property: property.to_string(),
+                stops: vec![stop(0.0, from), stop(1.0, to)],
+            }]),
+            timing: EffectTiming {
+                duration: 20_000.0,
+                iterations: f64::INFINITY,
+                ..EffectTiming::default()
+            },
+            easing: crate::css::Timing::Linear,
+            keyframe_easing: crate::css::Timing::Linear,
+            composite: Composite::Replace,
+            clock: EffectClock::from(0.0),
+        }
+    }
+
     // has whatever takes on the animation run it since the page began
     fn start_animations(document: &Document, name: &str, state: &mut StyleState) {
         let runs = vec![(
@@ -37831,6 +37915,40 @@ mod tests {
                     .scroll_offsets
                     .make_mut()
                     .insert(element, (0.0, offset));
+            }
+            // images load, scripts start and end animations, and custom elements are set up
+            if markup.contains("<img") {
+                match pick(6) {
+                    0 | 1 => {
+                        let size = [(10, 10), (40, 20), (90, 30)][pick(3)];
+                        let loaded = crate::image::Natural::of(size);
+                        let images = elements.iter().copied().filter(|&node| {
+                            document
+                                .element(node)
+                                .is_some_and(|image| image.name == "img")
+                        });
+                        let images = images.collect::<Vec<_>>();
+                        if !images.is_empty() {
+                            let image = images[pick(images.len())];
+                            state.image_sizes.make_mut().insert(image, loaded);
+                        }
+                    }
+                    2 => {
+                        let property = ["width", "opacity", "--gap", "padding-left"][pick(4)];
+                        let run =
+                            script_animation(property, [("0px", "60px"), ("1", "0")][pick(2)]);
+                        state
+                            .script_animations
+                            .make_mut()
+                            .insert(element, vec![run]);
+                    }
+                    3 => {
+                        state.script_animations.make_mut().pop_first();
+                    }
+                    _ => {
+                        state.custom_elements.make_mut().insert(element);
+                    }
+                }
             }
             state.clock += 130;
             if let Some((_, frames)) = markup.split_once("@keyframes ") {
