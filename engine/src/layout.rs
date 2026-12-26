@@ -621,8 +621,8 @@ pub struct LayoutDocument {
     pub(crate) prose_selections: Vec<ProseSpan>,
     // fonts active when this layout was built, so hit-testing sees loaded @font-face faces
     pub(crate) fonts: Option<LayoutFonts>,
-    // true when scroll-driven animations depend on scroll container offsets
-    pub(crate) has_scroll_timeline: bool,
+    // the scrollers whose offsets drive animations
+    pub(crate) followed_scrollers: Vec<NodeId>,
     // topmost open modal dialog in the top layer so content outside it is inert to hit-testing
     pub(crate) topmost_modal: Option<NodeId>,
     // the root font and viewport the layout resolved rem and viewport units against, which
@@ -3198,6 +3198,7 @@ fn lay_out_document(
     let has_scroll_timeline =
         stylesheet.has_scroll_timelines() || document.has_inline_scroll_timeline();
     let mut motion_resolved = false;
+    let mut followed_scrollers = Vec::new();
     if has_scroll_timeline && !style_state.reduced_motion {
         motion_resolved = resolve_scroll_driven_animations(
             &mut root,
@@ -3206,6 +3207,7 @@ fn lay_out_document(
             effective_viewport,
             style_state,
             root_font,
+            &mut followed_scrollers,
         );
     }
     if root.has_motion_path && !motion_resolved {
@@ -3229,7 +3231,7 @@ fn lay_out_document(
         images: Vec::new(),
         prose_selections: Vec::new(),
         fonts: Some(LayoutFonts(crate::font::active_fonts())),
-        has_scroll_timeline,
+        followed_scrollers,
         topmost_modal,
         environment: crate::css::layout_environment(),
     }
@@ -5174,6 +5176,7 @@ fn resolve_scroll_driven_animations(
     effective_viewport: Size,
     style_state: &StyleState,
     root_font: f32,
+    followed: &mut Vec<NodeId>,
 ) -> bool {
     // borrow reusable thread-local scratch so repeated scroll frames allocate no heap garbage
     let mut needs_full_relayout = false;
@@ -5196,7 +5199,9 @@ fn resolve_scroll_driven_animations(
         if scratch.targets.is_empty() || scratch.scrollers.is_empty() {
             return;
         }
+        let read = std::cell::Cell::new(None);
         let in_its_mode = |mut scroller: ScrollerRecord| {
+            read.set(Some(scroller.node));
             if document.is_element(scroller.node)
                 && let Some((style, _)) = style_of_box(
                     document,
@@ -5283,6 +5288,7 @@ fn resolve_scroll_driven_animations(
             if progress.is_nan() {
                 continue;
             }
+            followed.extend(read.take().filter(|node| !followed.contains(node)));
             let (node, generated) = (target.node, target.generated);
             scratch.progress.push(crate::css::ScrollDriven {
                 node,
@@ -22281,7 +22287,7 @@ fn paginate_document(
             images: full.images.clone(),
             prose_selections: Vec::new(),
             fonts: full.fonts.clone(),
-            has_scroll_timeline: false,
+            followed_scrollers: Vec::new(),
             topmost_modal: None,
             environment: full.environment,
         }
@@ -31572,9 +31578,17 @@ pub(crate) fn rescroll(
     document: &LayoutDocument,
     offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
 ) -> Option<LayoutDocument> {
-    if document.root.has_anchor_data || document.has_scroll_timeline {
+    if document.root.has_anchor_data {
         return None;
     }
+    scroll_boxes(document, offsets, true)
+}
+
+fn scroll_boxes(
+    document: &LayoutDocument,
+    offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
+    exact: bool,
+) -> Option<LayoutDocument> {
     fn scroll_offset_changes(
         layout: &LayoutBox,
         offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
@@ -31599,6 +31613,7 @@ pub(crate) fn rescroll(
     fn scroll(
         layout: &mut LayoutBox,
         offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
+        exact: Option<&[NodeId]>,
     ) -> bool {
         if matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document() {
             let requested = offsets.get(&layout.node).copied().unwrap_or_default();
@@ -31609,7 +31624,11 @@ pub(crate) fn rescroll(
                 Some(layout.scroll_offset),
             );
             if offset != layout.scroll_offset {
-                if (layout.children.iter()).any(|child| child.has_auto_visibility) {
+                let follows = |followed: &[NodeId]| {
+                    followed.contains(&layout.node)
+                        || (layout.children.iter()).any(|child| child.has_auto_visibility)
+                };
+                if exact.is_some_and(follows) {
                     return false;
                 }
                 let port = unstick_contents(&mut layout.children);
@@ -31630,15 +31649,16 @@ pub(crate) fn rescroll(
             if !scroll_offset_changes(child, offsets) {
                 continue;
             }
-            if !scroll(Rc::make_mut(child), offsets) {
+            if !scroll(Rc::make_mut(child), offsets, exact) {
                 return false;
             }
             layout.cached_extent.clear();
         }
         true
     }
+    let exact = exact.then_some(document.followed_scrollers.as_slice());
     let mut moved = document.clone();
-    scroll(&mut moved.root, offsets).then_some(moved)
+    scroll(&mut moved.root, offsets, exact).then_some(moved)
 }
 
 fn apply_sticky_descendants(
@@ -38032,6 +38052,43 @@ mod tests {
                 width,
                 "{height}"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_scroller_an_animation_follows_is_laid_out_again_when_it_moves() {
+        let document = Document::parse_markup(
+            r#"<style>
+            .box { overflow: auto; height: 30px } .box div { height: 90px }
+            #led { animation: grow linear both; animation-timeline: scroll(self) }
+            @keyframes grow { from { width: 10px } to { width: 90px } }
+            </style><div id="led" class="box"><div></div></div>
+            <div id="free" class="box"><div></div></div><p style="height: 900px"></p>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let layout = layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
+        let node = |id| document.find_element_by_id(id).expect(id);
+        for (scroller, moves) in [
+            (node("led"), false),
+            (node("free"), true),
+            (document.root(), true),
+        ] {
+            let mut state = StyleState::default();
+            state
+                .scroll_offsets
+                .make_mut()
+                .insert(scroller, (0.0, 20.0));
+            let moved = rescroll(&layout, &state.scroll_offsets);
+            assert_eq!(moved.is_some(), moves);
+            if let Some(moved) = moved {
+                let fresh = layout_with_state(&document, &stylesheet, viewport, &state);
+                assert_eq!(moved.root, fresh.root);
+            }
         }
     }
 

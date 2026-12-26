@@ -18744,7 +18744,7 @@ mod tests {
                 caret: None,
             }],
             fonts: None,
-            has_scroll_timeline: false,
+            followed_scrollers: Vec::new(),
             topmost_modal: None,
         };
 
@@ -19706,7 +19706,7 @@ mod tests {
             images: Vec::new(),
             prose_selections: Vec::new(),
             fonts: None,
-            has_scroll_timeline: false,
+            followed_scrollers: Vec::new(),
             topmost_modal: None,
         };
         let canvas = paint(&document);
@@ -19914,7 +19914,7 @@ mod tests {
             images: Vec::new(),
             prose_selections: Vec::new(),
             fonts: None,
-            has_scroll_timeline: false,
+            followed_scrollers: Vec::new(),
             topmost_modal: None,
         };
         let canvas = paint(&document);
