@@ -1039,8 +1039,10 @@ struct InlineDecoration {
     tag: String,
     style: Rc<Style>,
     font_size: f32,
-    // how far its baseline sits above the line's
+    // how far its baseline sits above the line's, or above that of the element it is held by
     raise: f32,
+    // the element aligned to the top or bottom of the line that holds it, itself included
+    held_by: Option<usize>,
     padding: ResolvedEdges,
     border: ResolvedEdges,
     margin: ResolvedEdges,
@@ -1238,6 +1240,19 @@ impl InlineLine {
         }
         self.used += width;
         self.fragments.push(frag);
+    }
+
+    // which element aligned to the top or bottom of the line holds what these open ones do; the
+    // innermost of them is the latest one made
+    fn holder(&self, open: &[usize]) -> Option<usize> {
+        open.iter()
+            .max()
+            .and_then(|&inner| self.decorations[inner].held_by)
+    }
+
+    fn note_baseline(&mut self, baseline: f32) {
+        let first = self.baselines.map_or(baseline, |(first, _)| first);
+        self.baselines = Some((first, baseline));
     }
 
     // where the line ends without the elements that only opened on it so far
@@ -1907,6 +1922,17 @@ struct InlineFragment {
     shift: LineShift,
     // how far relatively positioned inline elements around it move it from that place
     carried: (f32, f32),
+}
+
+impl InlineFragment {
+    // opens or closes the inline element whose edge this is
+    fn toggle(&self, open: &mut Vec<usize>) {
+        match self.edge {
+            Some((decoration, true)) => open.push(decoration),
+            Some((decoration, false)) => open.retain(|&it| it != decoration),
+            None => {}
+        }
+    }
 }
 
 // raised above the line's baseline, or pinned to the line's top or bottom
@@ -33234,6 +33260,7 @@ fn place_break(node: NodeId, style: Rc<Style>, context: &InlineContext, line: &m
         style,
         font_size: context.font_size,
         raise: context.raise,
+        held_by: line.holder(&line.nesting),
         padding: ResolvedEdges::default(),
         border: ResolvedEdges::default(),
         margin: ResolvedEdges::default(),
@@ -33343,7 +33370,8 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         (font_size, line_height),
     ) {
         LineShift::Raise(raise) => raise,
-        LineShift::Top | LineShift::Bottom => context.raise,
+        LineShift::Top | LineShift::Bottom if style.display == Display::Contents => context.raise,
+        LineShift::Top | LineShift::Bottom => 0.0,
     };
     let child_parent = parent.child(&style, font_size, style.opacity * parent.opacity);
     let child_context = InlineContext {
@@ -33398,6 +33426,10 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     let padding = resolve_edges(style.used_padding(), context.content_width, font_size);
     let border = used_border(&style);
     let decoration = line.decorations.len();
+    let held_by = match style.vertical_align {
+        VerticalAlign::Top | VerticalAlign::Bottom => Some(decoration),
+        _ => line.holder(&line.nesting),
+    };
     let inline_opacity = style.opacity * parent.opacity;
     let carried = line.carried();
     let mut side_widths = (
@@ -33422,6 +33454,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         style,
         font_size,
         raise,
+        held_by,
         padding,
         border,
         margin,
@@ -35602,8 +35635,20 @@ fn flush_line_inner(
             (a, b)
         }
     };
-    let mut pinned = 0.0_f32;
+    let (mut from_top, mut from_bottom) = (0.0_f32, 0.0_f32);
+    // what an element aligned to the top or bottom of the line holds is lined up by itself
+    let mut held: Vec<(usize, f32, f32)> = Vec::new();
+    let holds = line.decorations.iter().any(|it| it.held_by.is_some());
+    let mut open = if holds {
+        line.open_inlines.clone()
+    } else {
+        Vec::new()
+    };
     for fragment in &line.fragments {
+        if holds {
+            fragment.toggle(&mut open);
+        }
+        let holder = line.holder(&open);
         if let Some((decoration, opening)) = fragment.edge {
             // an inline box opened on the line holds it open by its own line height, content
             // or none, while one that only closes after a break does not
@@ -35612,35 +35657,71 @@ fn flush_line_inner(
             };
             let style = &decoration.style;
             let height = used_line_height(style, decoration.font_size);
-            if matches!(
-                style.vertical_align,
-                VerticalAlign::Top | VerticalAlign::Bottom
-            ) {
-                pinned = pinned.max(height);
-            } else {
-                let (own_above, own_below) =
-                    line_extent(height, style.font_family, decoration.font_size);
-                above = above.max(own_above + decoration.raise);
-                below = below.max(own_below - decoration.raise);
-            }
+            let (own_above, own_below) =
+                line_extent(height, style.font_family, decoration.font_size);
+            let (above, below) = extents_of(&mut held, holder, (&mut above, &mut below));
+            *above = above.max(own_above + decoration.raise);
+            *below = below.max(own_below - decoration.raise);
             continue;
         }
         match fragment.shift {
             LineShift::Raise(raise) => {
-                above = above.max(fragment.baseline + raise);
-                below = below.max(fragment.line_height - fragment.baseline - raise);
+                let (above, below) = extents_of(&mut held, holder, (&mut above, &mut below));
+                *above = above.max(fragment.baseline + raise);
+                *below = below.max(fragment.line_height - fragment.baseline - raise);
             }
-            LineShift::Top | LineShift::Bottom => pinned = pinned.max(fragment.line_height),
+            LineShift::Top => from_top = from_top.max(fragment.line_height),
+            LineShift::Bottom => from_bottom = from_bottom.max(fragment.line_height),
         }
     }
-    let height = (above + below).max(pinned);
+    let at_bottom =
+        |holder: usize| line.decorations[holder].style.vertical_align == VerticalAlign::Bottom;
+    for &(holder, above, below) in &held {
+        let side = if at_bottom(holder) {
+            &mut from_bottom
+        } else {
+            &mut from_top
+        };
+        *side = side.max(above + below);
+    }
+    // what hangs from the top makes room below the baseline, and what stands at the bottom above
+    below = below.max(from_top - above);
+    above = above.max(from_bottom - below);
+    let height = above + below;
     let baseline_y = line.y + above;
-    let opening_baseline = line.baselines.map_or(baseline_y, |(first, _)| first);
-    line.baselines = Some((opening_baseline, baseline_y));
+    let baselines = held
+        .into_iter()
+        .map(|(holder, above, below)| {
+            let baseline = if at_bottom(holder) {
+                height - below
+            } else {
+                above
+            };
+            (holder, line.y + baseline)
+        })
+        .collect::<Vec<_>>();
+    let baseline_in = |holder: Option<usize>| {
+        baselines
+            .iter()
+            .find(|(held, _)| Some(*held) == holder)
+            .map_or(baseline_y, |&(_, baseline)| baseline)
+    };
+    line.note_baseline(baseline_y);
     let mut active = line.open_inlines.clone();
     let mut sides: [HashMap<usize, (f32, f32)>; 2] = Default::default();
     let mut closed = Vec::new();
     let mut fragments = std::mem::take(&mut line.fragments);
+    if !baselines.is_empty() {
+        let mut open = line.open_inlines.clone();
+        for fragment in &mut fragments {
+            if let LineShift::Raise(raise) = &mut fragment.shift
+                && fragment.edge.is_none()
+            {
+                *raise += baseline_y - baseline_in(line.holder(&open));
+            }
+            fragment.toggle(&mut open);
+        }
+    }
     // what a relatively positioned inline element holds moves with it: in the order of the
     // text the innermost element open is the latest one made
     if line
@@ -35650,15 +35731,12 @@ fn flush_line_inner(
     {
         let mut open = line.open_inlines.clone();
         for fragment in &mut fragments {
-            match fragment.edge {
-                Some((decoration, true)) => open.push(decoration),
-                Some((decoration, false)) => open.retain(|&it| it != decoration),
-                None => {
-                    fragment.carried = open
-                        .iter()
-                        .max()
-                        .map_or((0.0, 0.0), |&inner| line.decorations[inner].carried);
-                }
+            fragment.toggle(&mut open);
+            if fragment.edge.is_none() {
+                fragment.carried = open
+                    .iter()
+                    .max()
+                    .map_or((0.0, 0.0), |&inner| line.decorations[inner].carried);
             }
         }
     }
@@ -35745,7 +35823,7 @@ fn flush_line_inner(
             (first, last),
             {
                 let decoration = &line.decorations[decoration];
-                baseline_y
+                baseline_in(decoration.held_by)
                     - decoration.raise
                     - crate::font::active_fonts()
                         .ascent(decoration.style.font_family, decoration.font_size)
@@ -35768,6 +35846,27 @@ fn flush_line_inner(
     line.first_indent = 0.0;
     line.fit_to_floats(content_x, content_width);
     start
+}
+
+// how far what an element holds, or what else is on the line, reaches above and below its
+// baseline so far
+fn extents_of<'a>(
+    held: &'a mut Vec<(usize, f32, f32)>,
+    holder: Option<usize>,
+    line: (&'a mut f32, &'a mut f32),
+) -> (&'a mut f32, &'a mut f32) {
+    let Some(holder) = holder else {
+        return line;
+    };
+    let at = held
+        .iter()
+        .position(|it| it.0 == holder)
+        .unwrap_or_else(|| {
+            held.push((holder, f32::MIN, f32::MIN));
+            held.len() - 1
+        });
+    let (_, above, below) = &mut held[at];
+    (above, below)
 }
 
 // one line's part of an inline element: its content area with padding and border around it,
@@ -43751,6 +43850,28 @@ mod tests {
             height("<span><i style='vertical-align: top; height: 30px'></i></span>"),
             40.0
         );
+    }
+
+    #[test]
+    fn an_element_aligned_to_an_edge_of_the_line_keeps_what_it_holds_lined_up() {
+        let tops = |align: &str| {
+            boxes_of(
+                &format!(
+                    "<style>body {{ margin: 0 }} p {{ margin: 0; line-height: 20px }} \
+                     u, i {{ display: inline-block; width: 5px }} u {{ height: 20px }} \
+                     span {{ vertical-align: {align}; line-height: 0 }}</style>\
+                     <p id=line><u id=mark></u><span><i id=tall style='height: 50px'></i>\
+                     <i id=low style='height: 10px'></i></span></p>"
+                ),
+                ["line", "mark", "tall", "low"],
+            )
+        };
+        let [(.., line), (_, mark, ..), (_, tall, ..), (_, low, ..)] = tops("top");
+        assert_eq!((mark, tall, low), (0.0, 0.0, 40.0));
+        assert!((50.0..60.0).contains(&line), "{line}");
+        let [(.., height), (_, mark, ..), (_, tall, ..), (_, low, ..)] = tops("bottom");
+        assert_eq!((height, low - tall), (line, 40.0));
+        assert!(mark > 25.0, "{mark}");
     }
 
     #[test]
