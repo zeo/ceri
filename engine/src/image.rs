@@ -270,6 +270,12 @@ impl std::error::Error for ImageError {}
 
 // decodes any supported image by its leading bytes, falling back to the declared type for SVG
 pub(crate) fn decode_image(bytes: &[u8], mime_type: &str) -> Result<Image, ImageError> {
+    // a file broken in a way no decoder foresaw costs its picture, not the page
+    std::panic::catch_unwind(|| decode_known_image(bytes, mime_type))
+        .unwrap_or_else(|_| Err(ImageError::new("the decoder stopped at a broken file")))
+}
+
+fn decode_known_image(bytes: &[u8], mime_type: &str) -> Result<Image, ImageError> {
     if crate::png::is_png(bytes) {
         return crate::png::decode_png(bytes);
     }

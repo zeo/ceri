@@ -37,6 +37,9 @@ impl Huffman {
         let mut index = 0_i32;
         for length in 1..=16 {
             let count = i32::from(counts[length - 1]);
+            if code + count > 1 << length {
+                return Err(error("over-subscribed Huffman table"));
+            }
             value_offset[length] = index - code;
             for _ in 0..count {
                 if length as u32 <= FAST_BITS {
@@ -52,9 +55,6 @@ impl Huffman {
                 }
                 code += 1;
                 index += 1;
-            }
-            if code > 1 << length {
-                return Err(error("over-subscribed Huffman table"));
             }
             max_code[length] = if count > 0 { code - 1 } else { -1 };
             code <<= 1;
@@ -145,11 +145,23 @@ impl<'a> Bits<'a> {
         }
     }
 
+    // how far a block's average lies from that of the block before it
+    fn difference(&mut self, table: &Huffman) -> Result<i32, ImageError> {
+        let size = u32::from(self.decode(table)?);
+        if size > 16 {
+            return Err(error("coefficient size out of range"));
+        }
+        Ok(self.extend(size))
+    }
+
     fn decode(&mut self, table: &Huffman) -> Result<u8, ImageError> {
         if self.count < 16 {
             self.fill();
         }
-        let entry = table.fast[(self.buffer >> (64 - FAST_BITS)) as usize];
+        let entry = *table
+            .fast
+            .get((self.buffer >> (64 - FAST_BITS)) as usize)
+            .ok_or_else(|| error("a scan names a Huffman table the file lacks"))?;
         if entry != 0 {
             let length = u32::from(entry & 0xff);
             self.buffer <<= length;
@@ -561,8 +573,7 @@ impl Decoder {
         let mut prediction = component.prediction;
         let block = component.block(row, column);
         if !progressive {
-            let size = bits.decode(dc_table)?;
-            prediction += bits.extend(u32::from(size));
+            prediction = prediction.wrapping_add(bits.difference(dc_table)?);
             block[0] = prediction as i16;
             let mut index = 1;
             while index < 64 {
@@ -587,8 +598,7 @@ impl Decoder {
         }
         if scan.spectral_start == 0 {
             if scan.high == 0 {
-                let size = bits.decode(dc_table)?;
-                prediction += bits.extend(u32::from(size));
+                prediction = prediction.wrapping_add(bits.difference(dc_table)?);
                 block[0] = (prediction << scan.low) as i16;
                 component.prediction = prediction;
             } else if bits.bit() {
@@ -1364,5 +1374,21 @@ mod tests {
         }
         assert!(encode_jpeg(0, 4, &[], 92).is_none());
         assert!(encode_jpeg(70_000, 1, &[0; 210_000], 92).is_none());
+    }
+
+    #[test]
+    fn damaged_huffman_tables_are_errors() {
+        let whole = fixture("baseline-444.jpg");
+        let table = whole
+            .windows(2)
+            .position(|pair| pair == [0xff, 0xc4])
+            .expect("huffman table marker");
+        // an unused marker in its place leaves the scan naming a table that never came
+        let mut missing = whole.clone();
+        missing[table + 1] = 0xef;
+        assert!(decode_jpeg(&missing).is_err());
+        let mut oversubscribed = whole;
+        oversubscribed[table + 5] = 0xff;
+        assert!(decode_jpeg(&oversubscribed).is_err());
     }
 }
