@@ -1802,6 +1802,11 @@ struct PageScripts {
 
 type PageScript = (NodeId, Option<String>, ScriptSource);
 
+type PictureKeys = (
+    Option<AppUrl>,
+    crate::hashing::HashMap<String, Option<String>>,
+);
+
 struct Page {
     // its server lets it be kept
     storable: bool,
@@ -1817,6 +1822,9 @@ struct Page {
     animation_wake: Cell<Option<u64>>,
     // the animated images of the document, each playing from when it was first decoded
     animated: RefCell<Vec<crate::animated::Animation>>,
+    // the whole url of each picture reference met, under the base they were resolved against,
+    // as every layout asks for every picture
+    picture_keys: RefCell<PictureKeys>,
     // the open menu of a closed select
     menu: Option<menu::Menu>,
     // when the animations inside iframes next change what they show, on the page clock
@@ -1827,6 +1835,27 @@ struct Page {
 }
 
 impl Page {
+    // the picture decoded for a reference, or that it could not be; none until either is known
+    fn held_picture(&self, base: &AppUrl, reference: &str) -> Option<Option<Arc<Image>>> {
+        const LIMIT: usize = 4096;
+        let cache = self.runtime.image_cache().borrow();
+        if (reference.get(..5)).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")) {
+            return cache.get(reference.trim_end()).cloned();
+        }
+        let (found_for, keys) = &mut *self.picture_keys.borrow_mut();
+        if found_for.as_ref() != Some(base) || keys.len() >= LIMIT {
+            *found_for = Some(base.clone());
+            keys.clear();
+        }
+        if !keys.contains_key(reference) {
+            keys.insert(
+                reference.to_string(),
+                crate::script::image_key(base, reference),
+            );
+        }
+        cache.get(keys.get(reference)?.as_ref()?).cloned()
+    }
+
     fn wake(&self) -> Option<u64> {
         [self.animation_wake.get(), self.frame_wake.get()]
             .into_iter()
@@ -3467,6 +3496,7 @@ impl Browser {
             applied_user_stylesheet,
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
+            picture_keys: RefCell::default(),
             menu: None,
             frame_wake: Cell::new(None),
             frame_pictures: RefCell::default(),
@@ -5813,32 +5843,35 @@ impl Browser {
             let mut pictures = BTreeMap::new();
             if let Some(base) = self.current_url.as_ref() {
                 let _profile = crate::profile::scope("frame: images");
+                let keys_base = page.runtime.document_base().unwrap_or_else(|| base.clone());
+                let shown = (lists[4].iter())
+                    .filter(|&&node| !page.runtime.image_deferred(node))
+                    .map(|&node| {
+                        let source = (page.runtime.chosen_image_source(node))
+                            .or_else(|| crate::script::image_reference(&document, node));
+                        let held = source.map(|(source, _)| page.held_picture(&keys_base, source));
+                        (node, source, held)
+                    })
+                    .collect::<Vec<_>>();
+                let missing = |source: Option<(&str, f32)>, held: &Option<Option<_>>, node| {
+                    let policy = || crate::script::asked_policy(&document, node);
+                    let (source, _) = source.filter(|_| matches!(held, Some(None)))?;
+                    Some((source.to_string(), policy()))
+                };
                 self.read_pictures_ahead(
                     page,
                     base,
-                    lists[4].iter().filter_map(|&node| {
-                        if page.runtime.image_deferred(node) {
-                            return None;
-                        }
-                        let source = (page.runtime.chosen_image_source(node))
-                            .or_else(|| crate::script::image_reference(&document, node));
-                        let policy = crate::script::asked_policy(&document, node);
-                        Some((source?.0.to_string(), policy))
-                    }),
+                    (shown.iter()).filter_map(|(node, source, held)| missing(*source, held, *node)),
                 );
-                for &node in &lists[4] {
-                    if page.runtime.image_deferred(node) {
-                        continue;
-                    }
-                    let (source, density) = page
-                        .runtime
-                        .chosen_image_source(node)
-                        .or_else(|| crate::script::image_reference(&document, node))
-                        .unzip();
-                    let image = source.and_then(|source| {
-                        let policy = crate::script::asked_policy(&document, node);
-                        self.image_for(page, base, source, policy)
-                    });
+                for (node, source, held) in shown {
+                    let (source, density) = source.unzip();
+                    let image = match held {
+                        Some(Some(held)) => held,
+                        _ => source.and_then(|source| {
+                            let policy = crate::script::asked_policy(&document, node);
+                            self.image_for(page, base, source, policy)
+                        }),
+                    };
                     if crate::script::is_drawn_image(&document, node) {
                         if let Some(image) = image {
                             pictures.insert(node, crate::image::Picture(image));
@@ -7227,6 +7260,7 @@ impl Browser {
             applied_user_stylesheet: RefCell::new(None),
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
+            picture_keys: RefCell::default(),
             menu: None,
             frame_wake: Cell::new(None),
             frame_pictures: RefCell::default(),
