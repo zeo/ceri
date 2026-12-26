@@ -16366,6 +16366,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     // hypothetical cross sizes: lay out at the resolved main size
     let single_line = lines.len() == 1 && !wrap;
     for item in &mut items {
+        // an item as tall as its line, which is as tall as its container, is laid out below at
+        // the height it ends with
+        if row && !vertical && available_cross.is_some() && fills_container(item) {
+            continue;
+        }
         let explicit_cross = if row {
             resolve_height(item.style.height, available_cross, item.font_size)
         } else {
