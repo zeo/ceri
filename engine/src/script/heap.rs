@@ -1537,6 +1537,7 @@ pub(super) fn trim_caches(id: u16) {
         apool.shrink_to_fit();
     }
     super::compiler::clear_code_cache();
+    super::pattern::clear_pattern_cache();
 
     fn reset_code_tree(code: &super::compiler::Code, seen: &mut crate::hashing::HashSet<usize>) {
         let code_ptr = code as *const super::compiler::Code as usize;

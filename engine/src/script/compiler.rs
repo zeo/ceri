@@ -417,7 +417,7 @@ pub(super) const PRIVATE_METHOD: u8 = 3;
 pub(super) const PRIVATE_GETTER: u8 = 4;
 pub(super) const PRIVATE_SETTER: u8 = 5;
 
-pub(super) type ObjectShapeEntry = (Box<[Name]>, std::cell::OnceCell<Rc<super::object::Shape>>);
+pub(super) type ObjectShapeEntry = (Rc<[Name]>, std::cell::OnceCell<Rc<super::object::Shape>>);
 
 #[cfg(all(
     target_arch = "x86_64",
@@ -426,6 +426,8 @@ pub(super) type ObjectShapeEntry = (Box<[Name]>, std::cell::OnceCell<Rc<super::o
 pub(super) struct JitSlot {
     state: Cell<u8>,
     code: std::cell::UnsafeCell<Option<Box<super::jit::JitCode>>>,
+    // keeps the tier-1 slab alive until turn reset so active callers cannot unwind into freed code
+    prev: std::cell::UnsafeCell<Option<Box<super::jit::JitCode>>>,
 }
 
 #[cfg(all(
@@ -447,15 +449,30 @@ impl JitSlot {
         Self {
             state: Cell::new(0),
             code: std::cell::UnsafeCell::new(None),
+            prev: std::cell::UnsafeCell::new(None),
         }
     }
 
     pub(super) fn get(&self) -> Option<&super::jit::JitCode> {
-        if self.state.get() != 2 {
+        if self.state.get() < 2 {
             return None;
         }
-        // safety: written once when state transitions to 2 and cleared only between turns
+        // safety: written when state transitions to 2/3 and cleared only between turns
         unsafe { (*self.code.get()).as_deref() }
+    }
+
+    pub(super) fn is_tier1(&self) -> bool {
+        self.state.get() == 2
+    }
+
+    pub(super) fn upgrade(&self, compiled: super::jit::JitCode) {
+        debug_assert_eq!(self.state.get(), 2);
+        // safety: single-threaded vm moves the old slab into prev so executing callers stay valid
+        unsafe {
+            let old = (*self.code.get()).replace(Box::new(compiled));
+            *self.prev.get() = old;
+        }
+        self.state.set(3);
     }
 
     pub(super) fn get_cached(&self) -> Option<Option<&super::jit::JitCode>> {
@@ -483,21 +500,22 @@ impl JitSlot {
         // safety: only invoked between turns when no active VM/JIT frame borrows this code
         unsafe {
             *self.code.get() = None;
+            *self.prev.get() = None;
         }
     }
 }
 
 #[derive(Debug)]
 pub(super) struct Code {
-    pub(super) ops: Vec<Op>,
-    pub(super) names: Vec<Name>,
+    pub(super) ops: Rc<[Op]>,
+    pub(super) names: Rc<[Name]>,
     pub(super) children: Vec<Rc<Code>>,
     pub(super) classes: Vec<Rc<ClassTemplate>>,
-    pub(super) templates: Vec<TemplateSite>,
+    pub(super) templates: Rc<[TemplateSite]>,
     // the function scope's slots, and each block scope's
     pub(super) layout: Rc<Layout>,
-    pub(super) blocks: Vec<Rc<Layout>>,
-    pub(super) param_slots: Vec<Option<u16>>,
+    pub(super) blocks: Rc<[Rc<Layout>]>,
+    pub(super) param_slots: Rc<[Option<u16>]>,
     // simple identifier rest parameter slot, populated directly when simple_params is true
     pub(super) rest_slot: Option<u16>,
     pub(super) kind: FunctionKind,
@@ -510,7 +528,7 @@ pub(super) struct Code {
     // the whole source this was compiled from, and where in it each statement's ops start, as
     // (op index, byte offset) pairs in op order
     pub(super) text: Rc<str>,
-    pub(super) positions: Box<[(u32, u32)]>,
+    pub(super) positions: Rc<[(u32, u32)]>,
     // how many debugger breakpoints sit in these ops
     pub(super) breakpoints: Cell<u32>,
     // a named function expression sees its own name in an enclosing one-slot scope
@@ -821,7 +839,7 @@ struct FunctionState {
     children: Vec<Rc<Code>>,
     classes: Vec<Rc<ClassTemplate>>,
     templates: Vec<TemplateSite>,
-    object_shapes: Vec<Box<[Name]>>,
+    object_shapes: Vec<Rc<[Name]>>,
     scopes: Vec<ScopeInfo>,
     blocks: Vec<Rc<Layout>>,
     positions: Vec<(u32, u32)>,
@@ -2277,7 +2295,7 @@ impl Compiler {
         let strict_or_arrow = state.strict || kind == FunctionKind::Arrow;
         let uses_lexical_this = state.uses_lexical_this;
         Code {
-            ops,
+            ops: ops.into(),
             entry,
             max_pushes,
             uses_regs,
@@ -2301,13 +2319,13 @@ impl Compiler {
                 any(target_os = "windows", target_os = "linux")
             ))]
             jit_code: JitSlot::new(),
-            names: state.names,
+            names: state.names.into(),
             children,
             classes: state.classes,
-            templates: state.templates,
+            templates: state.templates.into(),
             layout,
-            blocks: state.blocks,
-            param_slots,
+            blocks: state.blocks.into(),
+            param_slots: param_slots.into(),
             rest_slot,
             kind,
             is_async,
@@ -5268,7 +5286,7 @@ impl Compiler {
                     }
                 }
                 let index = self.state().object_shapes.len() as u32;
-                self.state().object_shapes.push(keys.into_boxed_slice());
+                self.state().object_shapes.push(keys.into());
                 self.emit(Op::MakeObject(index));
                 return Ok(());
             }
@@ -6539,7 +6557,7 @@ fn captures_scope_at(code: &Code, target_depth: u16) -> bool {
         target_depth.saturating_add(1)
     };
     let mut nested = 0u16;
-    for &op in &code.ops {
+    for &op in code.ops.iter() {
         match op {
             Op::PushScope(_) | Op::PushVarScope(_) => {
                 nested = nested.saturating_add(1);
@@ -6629,7 +6647,7 @@ fn shift_captured_depths(code: &mut Code, above_depth: u16) {
         above_depth.saturating_add(1)
     };
     let mut nested = 0u16;
-    for op in &mut code.ops {
+    for op in Rc::get_mut(&mut code.ops).expect("compiled ops are unique") {
         match op {
             Op::PushScope(_) | Op::PushVarScope(_) => {
                 nested = nested.saturating_add(1);
@@ -7106,9 +7124,8 @@ pub(super) fn compile_script_cached(source: &str) -> Result<Rc<Code>, ScriptErro
     }
     let script = super::parser::parse_script(source)?;
     let template = Compiler::new(source).compile_script(&script)?;
-    // never hand the cached template itself to callers so mutations stay isolated
-    let text: Rc<str> = Rc::from(source);
-    let copy = template.fresh_copy(&text);
+    // reuse template.text on first compile; cache hits allocate fresh text for debugger isolation
+    let copy = template.fresh_copy(&template.text);
     CODE_CACHE.with(|cache| {
         cache
             .borrow_mut()
@@ -7135,8 +7152,7 @@ pub(super) fn compile_module_cached(source: &str) -> Result<ModuleCode, ScriptEr
     }
     let module = super::parser::parse_module(source)?;
     let template = Compiler::new(source).compile_module(&module)?;
-    let text: Rc<str> = Rc::from(source);
-    let copy = template.fresh_copy(&text);
+    let copy = template.fresh_copy(&template.code.text);
     CODE_CACHE.with(|cache| {
         cache
             .borrow_mut()
@@ -7283,5 +7299,42 @@ mod tests {
         assert!(compile_script_cached(broken).is_err());
         let broken_key = cache_key(broken, false);
         assert!(CODE_CACHE.with(|cache| cache.borrow().get(broken_key, broken).is_none()));
+    }
+
+    #[test]
+    fn cached_script_shares_immutable_slices_and_reuses_first_text() {
+        let source = "function share_slices(a, b) { const o = { a, b }; { let x = a; const f = () => x; f(); } const tag = (s) => s; return tag`v:${o.a}`; } share_slices(1, 2);";
+        let key = cache_key(source, false);
+        let first = compile_script_cached(source).unwrap();
+        let second = compile_script_cached(source).unwrap();
+
+        CODE_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            let Some(CachedTemplate::Script(template)) = cache.get(key, source) else {
+                panic!("script template missing from cache");
+            };
+            assert!(Rc::ptr_eq(&first.text, &template.text));
+            assert!(!Rc::ptr_eq(&first.text, &second.text));
+            assert!(Rc::ptr_eq(&first.ops, &second.ops));
+            assert!(Rc::ptr_eq(&first.names, &second.names));
+            assert!(Rc::ptr_eq(&first.templates, &second.templates));
+            assert!(Rc::ptr_eq(&first.blocks, &second.blocks));
+            assert!(Rc::ptr_eq(&first.param_slots, &second.param_slots));
+            assert!(Rc::ptr_eq(&first.positions, &second.positions));
+        });
+
+        let c1 = &first.children[0];
+        let c2 = &second.children[0];
+        assert!(Rc::ptr_eq(&c1.ops, &c2.ops));
+        assert!(Rc::ptr_eq(&c1.names, &c2.names));
+        assert!(Rc::ptr_eq(&c1.templates, &c2.templates));
+        assert!(Rc::ptr_eq(&c1.blocks, &c2.blocks));
+        assert!(Rc::ptr_eq(&c1.param_slots, &c2.param_slots));
+        assert!(Rc::ptr_eq(&c1.positions, &c2.positions));
+        assert!(Rc::ptr_eq(&c1.object_shapes[0].0, &c2.object_shapes[0].0));
+
+        let shape = super::super::object::Shape::from_keys(&["a", "b"]);
+        assert!(c1.object_shapes[0].1.set(shape).is_ok());
+        assert!(c2.object_shapes[0].1.get().is_none());
     }
 }

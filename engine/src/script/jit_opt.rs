@@ -610,4 +610,31 @@ mod tests {
         .unwrap();
         assert_eq!(out, "120000:true");
     }
+
+    #[test]
+    fn prop_sum_loop_upgrades_via_tier2_osr_after_earlier_loop() {
+        let out = run_js(
+            r#"
+            function benchLike() {
+                var acc = 0;
+                var items = new Array(2000);
+                for (var i = 0; i < 2000; i++) {
+                    items[i] = { id: i, x: i * 1.5, y: i & 255, tag: "item_" + (i & 31) };
+                }
+                for (var pass = 0; pass < 10; pass++) {
+                    for (var j = 0; j < items.length; j++) {
+                        var o = items[j];
+                        acc += o.x + o.y + o.id;
+                    }
+                }
+                return Math.round(acc);
+            }
+            document.getElementById("out").textContent = String(benchLike());
+            "#,
+        )
+        .unwrap();
+        let expected: i64 = 10 * (0..2000i64).map(|i| i + (i & 255)).sum::<i64>()
+            + (10.0 * (0..2000).map(|i| i as f64 * 1.5).sum::<f64>()).round() as i64;
+        assert_eq!(out, expected.to_string());
+    }
 }

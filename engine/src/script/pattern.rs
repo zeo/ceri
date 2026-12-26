@@ -3,11 +3,103 @@
 // instruction set, and a backtracking matcher with an explicit stack and a step limit so a
 // pathological pattern fails instead of hanging the page; subjects are UTF-16 code units
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 const MAX_STEPS: u64 = 20_000_000;
 const MAX_PROGRAM: usize = 200_000;
 const MAX_LED_PROGRAM: usize = 4096;
+const PATTERN_CACHE_LIMIT: usize = 512;
+
+struct PatternCache {
+    entries: crate::hashing::HashMap<String, Vec<(Flags, Rc<Regex>)>>,
+    order: VecDeque<String>,
+    count: usize,
+}
+
+impl PatternCache {
+    fn new() -> Self {
+        Self {
+            entries: crate::hashing::HashMap::default(),
+            order: VecDeque::new(),
+            count: 0,
+        }
+    }
+
+    fn get(&self, pattern: &str, flags: Flags) -> Option<Rc<Regex>> {
+        self.entries
+            .get(pattern)
+            .and_then(|compiled| compiled.iter().find(|(known, _)| *known == flags))
+            .map(|(_, regex)| regex.clone())
+    }
+
+    fn insert(&mut self, pattern: String, flags: Flags, regex: Rc<Regex>) {
+        if self
+            .entries
+            .get(&pattern)
+            .is_some_and(|compiled| compiled.iter().any(|(known, _)| *known == flags))
+        {
+            return;
+        }
+        while self.count >= PATTERN_CACHE_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.count = self.count.saturating_sub(removed.len());
+            }
+        }
+        match self.entries.entry(pattern) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().push((flags, regex));
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.order.push_back(entry.key().clone());
+                entry.insert(vec![(flags, regex)]);
+            }
+        }
+        self.count += 1;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.count = 0;
+    }
+}
+
+thread_local! {
+    static PATTERN_CACHE: std::cell::RefCell<PatternCache> =
+        std::cell::RefCell::new(PatternCache::new());
+}
+
+pub(super) fn clear_pattern_cache() {
+    PATTERN_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+pub(super) fn compile_cached_js(pattern: &super::JsStr, flags: &str) -> Result<Rc<Regex>, String> {
+    let parsed = Flags::parse(flags)?;
+    let cacheable = !pattern.has_surrogates();
+    if cacheable
+        && let Some(regex) =
+            PATTERN_CACHE.with(|cache| cache.borrow().get(pattern.as_str(), parsed))
+    {
+        return Ok(regex);
+    }
+    let regex = Regex::new_js(pattern, parsed)
+        .map_err(|message| format!("Invalid regular expression: /{pattern}/{flags}: {message}"))?;
+    let regex = Rc::new(regex);
+    if cacheable {
+        PATTERN_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .insert(pattern.to_string(), parsed, regex.clone());
+        });
+    }
+    Ok(regex)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Flags {
@@ -2073,9 +2165,7 @@ fn parse_pattern_js(pattern: &super::JsStr, flags: Flags) -> Result<ParsedPatter
 }
 
 pub(super) fn validate_js(pattern: &super::JsStr, flags: &str) -> Result<(), String> {
-    let parsed = Flags::parse(flags)?;
-    let _ = parse_pattern_js(pattern, parsed)?;
-    Ok(())
+    compile_cached_js(pattern, flags).map(|_| ())
 }
 
 impl Regex {
@@ -3704,5 +3794,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pattern_cache_dedups_flag_order_evicts_fifo_and_skips_surrogates() {
+        clear_pattern_cache();
+
+        let p: super::super::JsStr = "flag_order_dedup".into();
+        let a = compile_cached_js(&p, "gi").unwrap();
+        let b = compile_cached_js(&p, "ig").unwrap();
+        assert!(Rc::ptr_eq(&a, &b));
+        PATTERN_CACHE.with(|cache| assert_eq!(cache.borrow().count, 1));
+
+        let lone = super::super::JsStr::from_utf16(&[0xd800]);
+        assert!(lone.has_surrogates());
+        let s1 = compile_cached_js(&lone, "").unwrap();
+        let s2 = compile_cached_js(&lone, "").unwrap();
+        assert!(!Rc::ptr_eq(&s1, &s2));
+        PATTERN_CACHE.with(|cache| assert_eq!(cache.borrow().count, 1));
+
+        clear_pattern_cache();
+        let mut first = None;
+        let mut last = None;
+        for i in 0..(PATTERN_CACHE_LIMIT + 10) {
+            let pat: super::super::JsStr = format!("fifo_pat_{i}").into();
+            let compiled = compile_cached_js(&pat, "").unwrap();
+            if i == 0 {
+                first = Some(compiled);
+            } else if i == PATTERN_CACHE_LIMIT + 9 {
+                last = Some(compiled);
+            }
+        }
+        PATTERN_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.count, PATTERN_CACHE_LIMIT);
+            assert!(!cache.entries.contains_key("fifo_pat_0"));
+            assert!(!cache.entries.contains_key("fifo_pat_9"));
+            assert!(cache.entries.contains_key("fifo_pat_10"));
+            assert!(
+                cache
+                    .entries
+                    .contains_key(&format!("fifo_pat_{}", PATTERN_CACHE_LIMIT + 9))
+            );
+        });
+        let p0: super::super::JsStr = "fifo_pat_0".into();
+        let first_again = compile_cached_js(&p0, "").unwrap();
+        assert!(!Rc::ptr_eq(first.as_ref().unwrap(), &first_again));
+        let plast: super::super::JsStr = format!("fifo_pat_{}", PATTERN_CACHE_LIMIT + 9).into();
+        let last_again = compile_cached_js(&plast, "").unwrap();
+        assert!(Rc::ptr_eq(last.as_ref().unwrap(), &last_again));
+        clear_pattern_cache();
     }
 }

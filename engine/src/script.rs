@@ -2083,8 +2083,6 @@ pub struct ScriptRuntime {
     // Web Locks requests, granted ones first in the order they were made
     lock_queue: RefCell<Vec<Rc<navigator_apis::LockRequest>>>,
     next_fetch_id: std::cell::Cell<u32>,
-    // by pattern, then by flags, so a lookup borrows both and allocates nothing
-    pattern_cache: HashMap<String, Vec<(String, Rc<pattern::Regex>)>>,
     random_state: u64,
     console_depth: usize,
     inspector: inspector::Inspector,
@@ -3522,7 +3520,6 @@ impl ScriptRuntime {
             adopted_sheets: RefCell::new(HashMap::default()),
             lock_queue: RefCell::new(Vec::new()),
             next_fetch_id: std::cell::Cell::new(0),
-            pattern_cache: HashMap::default(),
             random_state: numbers::random_seed(),
             console_depth: 0,
             inspector: inspector::Inspector::new(),
@@ -19606,7 +19603,6 @@ impl ScriptRuntime {
             adopted_sheets: _,
             lock_queue: _,
             next_fetch_id: _,
-            pattern_cache: _,
             random_state: _,
             console_depth: _,
             inspector: _,

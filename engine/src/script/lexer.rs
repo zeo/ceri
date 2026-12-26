@@ -855,7 +855,21 @@ impl<'a> Lexer<'a> {
                 let b = bytes[pos];
                 if b == q {
                     self.position = pos + 1;
-                    return Ok((super::JsStr::new(&self.source[start + 1..pos]), None));
+                    let raw = &self.source[start + 1..pos];
+                    let text = if raw.len() <= 64 {
+                        if let Some(existing) = self.names.get(raw) {
+                            existing.clone()
+                        } else if self.names.len() < 512 {
+                            let interned = super::JsStr::new(raw);
+                            self.names.insert(raw, interned.clone());
+                            interned
+                        } else {
+                            super::JsStr::new(raw)
+                        }
+                    } else {
+                        super::JsStr::new(raw)
+                    };
+                    return Ok((text, None));
                 }
                 if b == b'\\' || b == b'\n' || b == b'\r' {
                     break;
@@ -1235,5 +1249,71 @@ r""#
                 TokenKind::Identifier("$_".into()),
             ]
         );
+    }
+
+    #[test]
+    fn string_literals_intern_short_unescaped_and_bound_table() {
+        let mut lexer = Lexer::new(r#"'hello' "hello" 'a\x42' 'a\x42'"#);
+        let first = match lexer.next_token().unwrap().kind {
+            TokenKind::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        let second = match lexer.next_token().unwrap().kind {
+            TokenKind::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        assert_eq!(first.as_raw_ptr(), second.as_raw_ptr());
+        let esc1 = match lexer.next_token().unwrap().kind {
+            TokenKind::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        let esc2 = match lexer.next_token().unwrap().kind {
+            TokenKind::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        assert_ne!(esc1.as_raw_ptr(), esc2.as_raw_ptr());
+
+        let long_lit = "x".repeat(65);
+        let long_src = format!("'{long_lit}' '{long_lit}'");
+        let mut lexer = Lexer::new(&long_src);
+        let l1 = match lexer.next_token().unwrap().kind {
+            TokenKind::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        let l2 = match lexer.next_token().unwrap().kind {
+            TokenKind::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        assert_ne!(l1.as_raw_ptr(), l2.as_raw_ptr());
+
+        // identifiers share the same 512-entry intern table
+        let mut src = String::from("sharedId ");
+        for i in 0..512 {
+            src.push_str(&format!("'k{i}' "));
+        }
+        src.push_str("'k511' 'k511' 'sharedId'");
+        let mut lexer = Lexer::new(&src);
+        let id = match lexer.next_token().unwrap().kind {
+            TokenKind::Identifier(s) => s,
+            other => panic!("expected identifier, got {other:?}"),
+        };
+        for _ in 0..512 {
+            lexer.next_token().unwrap();
+        }
+        let extra1 = match lexer.next_token().unwrap().kind {
+            TokenKind::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        let extra2 = match lexer.next_token().unwrap().kind {
+            TokenKind::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        let shared = match lexer.next_token().unwrap().kind {
+            TokenKind::String(s) => s,
+            other => panic!("expected string, got {other:?}"),
+        };
+        assert_eq!(lexer.names.len(), 512);
+        assert_ne!(extra1.as_raw_ptr(), extra2.as_raw_ptr());
+        assert_eq!(id.as_raw_ptr(), shared.as_raw_ptr());
     }
 }

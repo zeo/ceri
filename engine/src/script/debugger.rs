@@ -170,7 +170,7 @@ impl Script {
         let mut found = Vec::new();
         if let Some(code) = &self.code {
             each_code(code, &mut |code| {
-                for (pc, offset) in &code.positions {
+                for (pc, offset) in code.positions.iter() {
                     found.push((*offset as usize, code.clone(), *pc));
                 }
             });

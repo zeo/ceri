@@ -3,10 +3,8 @@
 
 use super::object::{JsObject, ObjectClass, Property, Slot, new_object};
 use super::operations::is_callable;
-use super::pattern::{Flags, RegExpData, Regex, escape_source_js};
+use super::pattern::{RegExpData, Regex, escape_source_js};
 use super::*;
-
-const PATTERN_CACHE_LIMIT: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RegExpMethod {
@@ -82,34 +80,8 @@ fn advance(subject: &[u16], index: usize, unicode: bool) -> usize {
 impl ScriptRuntime {
     // compiles a pattern once per source and flags; literals in loops reuse the program
     fn compiled_pattern(&mut self, pattern: &JsStr, flags: &str) -> Result<Rc<Regex>, ScriptError> {
-        let cacheable = !pattern.has_surrogates();
-        if cacheable
-            && let Some((_, regex)) = self
-                .pattern_cache
-                .get(pattern.as_str())
-                .and_then(|compiled| compiled.iter().find(|(known, _)| known == flags))
-        {
-            return Ok(regex.clone());
-        }
-        let parsed =
-            Flags::parse(flags).map_err(|message| self.throw_error("SyntaxError", message))?;
-        let regex = Regex::new_js(pattern, parsed).map_err(|message| {
-            self.throw_error(
-                "SyntaxError",
-                format!("Invalid regular expression: /{pattern}/{flags}: {message}"),
-            )
-        })?;
-        let regex = Rc::new(regex);
-        if cacheable {
-            if self.pattern_cache.len() >= PATTERN_CACHE_LIMIT {
-                self.pattern_cache.clear();
-            }
-            self.pattern_cache
-                .entry(pattern.to_string())
-                .or_default()
-                .push((flags.to_string(), regex.clone()));
-        }
-        Ok(regex)
+        super::pattern::compile_cached_js(pattern, flags)
+            .map_err(|message| self.throw_error("SyntaxError", message))
     }
 
     pub(super) fn new_regexp(
