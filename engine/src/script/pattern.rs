@@ -71,32 +71,7 @@ impl Flags {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Property {
-    Letter,
-    Uppercase,
-    Lowercase,
-    Number,
-    Digit,
-    Alphabetic,
-    WhiteSpace,
-    Punctuation,
-    Any,
-    Ascii,
-    AsciiHexDigit,
-    Emoji,
-    EmojiModifier,
-    EmojiComponent,
-    EmojiModifierBase,
-    RegionalIndicator,
-    Han,
-    IdStart,
-    IdContinue,
-    Diacritic,
-    Category(super::pattern_unicode::Category),
-    Script(super::pattern_unicode::Script),
-    Binary(&'static [(u32, u32)]),
-}
+type Property = &'static [(u32, u32)];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Class {
@@ -447,10 +422,6 @@ fn subtract_ranges(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
     out
 }
 
-fn ascii_hex_ranges() -> Vec<(u32, u32)> {
-    vec![(0x30, 0x39), (0x41, 0x46), (0x61, 0x66)]
-}
-
 fn emoji_keycap_strings() -> Vec<Vec<u32>> {
     let mut out = Vec::with_capacity(12);
     out.push(vec![0x23, 0xfe0f, 0x20e3]);
@@ -459,44 +430,6 @@ fn emoji_keycap_strings() -> Vec<Vec<u32>> {
         out.push(vec![d, 0xfe0f, 0x20e3]);
     }
     out
-}
-
-fn property_ranges(property: Property, negated: bool) -> Vec<(u32, u32)> {
-    let mut ranges = match property {
-        Property::Ascii => vec![(0, 0x7f)],
-        Property::AsciiHexDigit => ascii_hex_ranges(),
-        Property::Any => vec![(0, 0x10ffff)],
-        Property::RegionalIndicator => vec![(0x1f1e6, 0x1f1ff)],
-        Property::EmojiModifier => vec![(0x1f3fb, 0x1f3ff)],
-        Property::WhiteSpace => space_ranges(),
-        Property::IdStart => crate::unicode_tables::ID_START.to_vec(),
-        Property::IdContinue => crate::unicode_tables::ID_CONTINUE.to_vec(),
-        Property::Diacritic => super::pattern_unicode::diacritic_ranges(),
-        Property::Category(category) => super::pattern_unicode::category_ranges(category),
-        Property::Script(script) => super::pattern_unicode::script_ranges(script),
-        Property::Binary(ranges) => ranges.to_vec(),
-        _ => {
-            let mut out = Vec::new();
-            let mut in_run = false;
-            let mut start = 0u32;
-            for cp in 0..=0x10ffffu32 {
-                let hit = has_property(property, cp);
-                if hit && !in_run {
-                    start = cp;
-                    in_run = true;
-                } else if !hit && in_run {
-                    out.push((start, cp - 1));
-                    in_run = false;
-                }
-            }
-            if in_run {
-                out.push((start, 0x10ffff));
-            }
-            out
-        }
-    };
-    normalize_ranges(&mut ranges);
-    if negated { complement(&ranges) } else { ranges }
 }
 
 fn case_fold_ranges_unicode(ranges: &mut Vec<(u32, u32)>) {
@@ -1193,7 +1126,7 @@ impl<'a> Parser<'a> {
                     let set = self.v_property_escape(negated)?;
                     return Ok(set.into_node(self.ignore_case));
                 }
-                let (property, _) = self.property()?;
+                let property = self.property()?;
                 Ok(Node::Class(Class {
                     ranges: Vec::new(),
                     properties: vec![(property, negated)],
@@ -1411,45 +1344,13 @@ impl<'a> Parser<'a> {
         Err(syntax("Invalid property name"))
     }
 
-    fn parse_property_name(name: &str) -> Result<Property, String> {
-        match name {
-            "L" | "Letter" => Ok(Property::Letter),
-            "Lu" | "Uppercase_Letter" | "Uppercase" => Ok(Property::Uppercase),
-            "Ll" | "Lowercase_Letter" | "Lowercase" => Ok(Property::Lowercase),
-            "N" | "Number" => Ok(Property::Number),
-            "Nd" | "Decimal_Number" | "digit" => Ok(Property::Digit),
-            "Alphabetic" | "Alpha" => Ok(Property::Alphabetic),
-            "White_Space" | "space" => Ok(Property::WhiteSpace),
-            "P" | "Punctuation" | "punct" => Ok(Property::Punctuation),
-            "Any" => Ok(Property::Any),
-            "ASCII" => Ok(Property::Ascii),
-            "ASCII_Hex_Digit" | "AHex" => Ok(Property::AsciiHexDigit),
-            "Emoji" | "Extended_Pictographic" | "ExtPict" | "Emoji_Presentation" | "EPres" => {
-                Ok(Property::Emoji)
-            }
-            "Regional_Indicator" | "RI" => Ok(Property::RegionalIndicator),
-            "Emoji_Modifier" | "EMod" => Ok(Property::EmojiModifier),
-            "Emoji_Component" | "EComp" => Ok(Property::EmojiComponent),
-            "Emoji_Modifier_Base" | "EBase" => Ok(Property::EmojiModifierBase),
-            "Script=Han" | "sc=Han" | "Script_Extensions=Han" | "scx=Han" => Ok(Property::Han),
-            "ID_Start" | "IDS" => Ok(Property::IdStart),
-            "ID_Continue" | "IDC" => Ok(Property::IdContinue),
-            "Diacritic" | "Dia" => Ok(Property::Diacritic),
-            _ => match super::pattern_unicode::parse_category(name) {
-                Some(category) => Ok(Property::Category(category)),
-                None => match super::pattern_unicode::parse_script(name) {
-                    Some(script) => Ok(Property::Script(script)),
-                    None => super::pattern_binary::binary_property(name)
-                        .map(Property::Binary)
-                        .ok_or_else(|| syntax(format!("Invalid property name {name}"))),
-                },
-            },
-        }
+    fn property(&mut self) -> Result<Property, String> {
+        Self::named_property(&self.read_property_name()?)
     }
 
-    fn property(&mut self) -> Result<(Property, bool), String> {
-        let name = self.read_property_name()?;
-        Ok((Self::parse_property_name(&name)?, false))
+    fn named_property(name: &str) -> Result<Property, String> {
+        super::pattern_unicode::property(name)
+            .ok_or_else(|| syntax(format!("Invalid property name {name}")))
     }
 
     fn v_property_escape(&mut self, negated: bool) -> Result<ClassSet, String> {
@@ -1480,8 +1381,7 @@ impl<'a> Parser<'a> {
             }
             return Ok(set);
         }
-        let prop = Self::parse_property_name(&name)?;
-        let mut ranges = property_ranges(prop, false);
+        let mut ranges = Self::named_property(&name)?.to_vec();
         if self.ignore_case {
             case_fold_ranges_unicode(&mut ranges);
         }
@@ -1509,7 +1409,7 @@ impl<'a> Parser<'a> {
             'S' => (space_ranges(), true),
             'p' | 'P' if self.flags.full_unicode() => {
                 self.position += 1;
-                let (property, _) = self.property()?;
+                let property = self.property()?;
                 return Ok(Some(Class {
                     ranges: Vec::new(),
                     properties: vec![(property, character == 'P')],
@@ -2621,7 +2521,7 @@ impl Regex {
                 || class
                     .properties
                     .iter()
-                    .any(|(property, negated)| has_property(*property, value) != *negated)
+                    .any(|(property, negated)| in_table(property, value) != *negated)
         };
         let mut found = test(value);
         if !found && class.ignore_case {
@@ -3219,39 +3119,11 @@ fn case_variants(value: u32, unicode: bool) -> Vec<u32> {
     out
 }
 
-fn is_emoji_base(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x00a9
-            | 0x00ae
-            | 0x203c
-            | 0x2049
-            | 0x2122
-            | 0x2139
-            | 0x2194..=0x2199
-            | 0x21a9..=0x21aa
-            | 0x231a..=0x231b
-            | 0x2328
-            | 0x23cf
-            | 0x23e9..=0x23f3
-            | 0x23f8..=0x23fa
-            | 0x24c2
-            | 0x25aa..=0x25ab
-            | 0x25b6
-            | 0x25c0
-            | 0x25fb..=0x25fe
-            | 0x2600..=0x27bf
-            | 0x2934..=0x2935
-            | 0x2b05..=0x2b07
-            | 0x2b1b..=0x2b1c
-            | 0x2b50
-            | 0x2b55
-            | 0x3030
-            | 0x303d
-            | 0x3297
-            | 0x3299
-            | 0x1f000..=0x1fbff
-    )
+fn is_emoji_base(value: u32) -> bool {
+    // digits, # and * are emoji only in a keycap sequence, and regional indicators only in pairs
+    value > 0x39
+        && !(0x1f1e6..=0x1f1ff).contains(&value)
+        && super::pattern_unicode::property("Emoji").is_some_and(|emoji| in_table(emoji, value))
 }
 
 fn in_table(ranges: &[(u32, u32)], value: u32) -> bool {
@@ -3266,80 +3138,6 @@ fn in_table(ranges: &[(u32, u32)], value: u32) -> bool {
             }
         })
         .is_ok()
-}
-
-fn has_property(property: Property, value: u32) -> bool {
-    let Some(character) = char::from_u32(value) else {
-        return matches!(property, Property::Any);
-    };
-    match property {
-        Property::Letter => character.is_alphabetic() && !character.is_numeric(),
-        Property::Uppercase => character.is_uppercase(),
-        Property::Lowercase => character.is_lowercase(),
-        Property::Number => character.is_numeric(),
-        Property::Digit => super::intl::decimal_digit(character).is_some(),
-        Property::Alphabetic => character.is_alphabetic(),
-        Property::WhiteSpace => character.is_whitespace(),
-        Property::Punctuation => {
-            character.is_ascii_punctuation()
-                || matches!(value, 0xa1 | 0xa7 | 0xab | 0xb6 | 0xb7 | 0xbb | 0xbf | 0x2010..=0x2027 | 0x2030..=0x205e | 0x3001..=0x3003 | 0x3008..=0x3011)
-        }
-        Property::Any => true,
-        Property::Ascii => value < 128,
-        Property::AsciiHexDigit => matches!(value, 0x30..=0x39 | 0x41..=0x46 | 0x61..=0x66),
-        Property::Emoji => is_emoji_base(value),
-        Property::EmojiModifier => matches!(value, 0x1f3fb..=0x1f3ff),
-        Property::EmojiComponent => matches!(
-            value,
-            0x0023
-                | 0x002a
-                | 0x0030..=0x0039
-                | 0x200d
-                | 0x20e3
-                | 0xfe0f
-                | 0x1f1e6..=0x1f1ff
-                | 0x1f3fb..=0x1f3ff
-                | 0x1f9b0..=0x1f9b3
-                | 0xe0020..=0xe007f
-        ),
-        Property::EmojiModifierBase => is_emoji_base(value),
-        Property::RegionalIndicator => matches!(value, 0x1f1e6..=0x1f1ff),
-        Property::Han => is_han(value),
-        Property::IdStart => in_table(crate::unicode_tables::ID_START, value),
-        Property::IdContinue => in_table(crate::unicode_tables::ID_CONTINUE, value),
-        Property::Diacritic => super::pattern_unicode::is_diacritic(value),
-        Property::Category(category) => super::pattern_unicode::matches_category(category, value),
-        Property::Script(script) => super::pattern_unicode::matches_script(script, value),
-        Property::Binary(ranges) => in_table(ranges, value),
-    }
-}
-
-fn is_han(value: u32) -> bool {
-    matches!(
-        value,
-        0x2e80..=0x2e99
-            | 0x2e9b..=0x2ef3
-            | 0x2f00..=0x2fd5
-            | 0x3005
-            | 0x3007
-            | 0x3021..=0x3029
-            | 0x3038..=0x303b
-            | 0x3400..=0x4dbf
-            | 0x4e00..=0x9fff
-            | 0xf900..=0xfa6d
-            | 0xfa70..=0xfad9
-            | 0x16fe2..=0x16fe3
-            | 0x16ff0..=0x16ff1
-            | 0x20000..=0x2a6df
-            | 0x2a700..=0x2b739
-            | 0x2b740..=0x2b81d
-            | 0x2b820..=0x2cea1
-            | 0x2ceb0..=0x2ebe0
-            | 0x2ebf0..=0x2ee5d
-            | 0x2f800..=0x2fa1d
-            | 0x30000..=0x3134a
-            | 0x31350..=0x323af
-    )
 }
 
 // the source text as RegExp.prototype.source shows it
@@ -3630,6 +3428,51 @@ mod tests {
                 .find(subject, 0, false)
                 .expect("named lookbehind succeeds");
             assert!(m2.is_some());
+        }
+    }
+
+    #[test]
+    fn property_escapes_follow_the_character_database() {
+        let found = |source: &str, text: &str| whole(source, "u", text).is_some();
+        for (name, inside, outside) in [
+            ("Script=Thai", "\u{e01}", "a"),
+            ("sc=Khmr", "\u{1780}", "\u{e01}"),
+            ("Script=Han", "\u{6f22}", "\u{3042}"),
+            ("P", "\u{ff0c}", "$"),
+            ("S", "$", "!"),
+            ("L", "\u{e01}", "\u{345}"),
+            ("Alphabetic", "\u{345}", "1"),
+            ("Lu", "A", "\u{24b6}"),
+            ("Uppercase", "\u{24b6}", "a"),
+            ("N", "\u{bd}", "\u{4e00}"),
+            ("LC", "\u{1c5}", "\u{aa}"),
+            ("Cs", "", "a"),
+            ("Emoji", "1", "a"),
+            ("Emoji_Presentation", "\u{1f600}", "\u{a9}"),
+            ("Emoji_Modifier_Base", "\u{1f44d}", "\u{1f600}"),
+        ] {
+            assert!(
+                inside.is_empty() || found(&format!(r"^\p{{{name}}}$"), inside),
+                "{name}"
+            );
+            assert!(!found(&format!(r"\p{{{name}}}"), outside), "{name}");
+            assert!(found(&format!(r"^\P{{{name}}}$"), outside), "{name}");
+        }
+        // shared by hiragana and katakana, so only the extensions of a script hold it
+        assert!(!found(r"\p{Script=Hiragana}", "\u{30fc}"));
+        assert!(found(r"\p{Script_Extensions=Hiragana}", "\u{30fc}"));
+        for unknown in [
+            "Script=Nope",
+            "Script",
+            "gc=Thai",
+            "thai",
+            "Other_Alphabetic",
+        ] {
+            let source = format!(r"\p{{{unknown}}}");
+            assert!(
+                Regex::new(&source, Flags::parse("u").unwrap()).is_err(),
+                "{unknown}"
+            );
         }
     }
 

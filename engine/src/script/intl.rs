@@ -25,7 +25,7 @@ use number_format::{
     plural_category, plural_range,
 };
 
-pub(super) use collation::{CaseFirst, Collation, Comparison, Sensitivity, decimal_digit};
+pub(super) use collation::{CaseFirst, Collation, Comparison, Sensitivity};
 pub(super) use number_format::{Amount, default_numbering, numbering_systems};
 
 // the decimal separator a locale writes with the digits it uses by itself
