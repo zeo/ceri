@@ -3225,7 +3225,7 @@ impl Marks {
     }
 
     // the elements the focus came to or left, and those whose ring came or went
-    fn refocused(&self, last: &Self) -> Vec<NodeId> {
+    pub(crate) fn refocused(&self, last: &Self) -> Vec<NodeId> {
         let ends = [last.focused.first(), self.focused.first()];
         if ends[0] == ends[1] && self.focus_visible == last.focus_visible {
             return Vec::new();
@@ -3238,7 +3238,6 @@ impl Marks {
         let mut found = self.rechecked(last, document);
         found.extend(self.revalued(last));
         found.extend(self.reabled(last, document));
-        found.extend(self.refocused(last));
         found.retain(|&node| document.is_element(node));
         found
     }
@@ -8959,8 +8958,8 @@ struct StylesheetIndexes {
     index: RuleIndex,
     class_keys: std::cell::OnceCell<ClassKeys>,
     key_uses: std::cell::OnceCell<HashMap<String, KeyUse>>,
-    // whether a rule takes on the background of the element around
-    inherits_background: std::cell::OnceCell<bool>,
+    // whether a rule takes on what is painted around the element that holds the one it styles
+    inherits_paint: std::cell::OnceCell<bool>,
     // indexed rules that declare a transition or an animation, checked before a full cascade
     motion_index: RuleIndex,
     // indexed rules that declare a custom property, so unchanged elements skip full cascades
@@ -9608,12 +9607,14 @@ type ChangedKeys<'a> = HashMap<NodeId, Vec<&'a String>>;
 struct KeyUse {
     // the compounds that ask for the key and that rules style
     own: crate::hashing::HashSet<Asker>,
+    // the same where the rules only paint the element's own box
+    painted: crate::hashing::HashSet<Asker>,
     // those that ask for it of an element above the one they style, with that one
     below: HashMap<Fit, crate::hashing::HashSet<Asker>>,
     // whether it can reach anything below, as through a scope or a value that is inherited
     whole: bool,
-    // true once any rule touching this key declares anything beyond plain background-color
-    not_bg_only: bool,
+    // true once a rule that asks for the key does more than paint a box
+    beyond_paint: bool,
 }
 
 // a compound whose match hangs on the siblings of the element: one after a + or ~, or one that
@@ -11659,7 +11660,7 @@ impl Stylesheet {
         Rc::new(StylesheetIndexes {
             index: RuleIndex::build(rules),
             key_uses: std::cell::OnceCell::new(),
-            inherits_background: std::cell::OnceCell::new(),
+            inherits_paint: std::cell::OnceCell::new(),
             class_keys: std::cell::OnceCell::new(),
             motion_index: RuleIndex::build_subset(rules, motion_rules),
             custom_prop_index: RuleIndex::build_subset(rules, custom_rules),
@@ -17347,6 +17348,21 @@ impl Stylesheet {
         answers: &mut HasAnswers,
         state: &StyleState,
     ) -> Option<Vec<NodeId>> {
+        let (mut roots, painted) =
+            self.restyled_by_marks_with_paint(document, last, next, answers, state)?;
+        roots.extend(painted);
+        Some(roots)
+    }
+
+    // the elements only painted otherwise apart from those that may look otherwise throughout
+    pub(crate) fn restyled_by_marks_with_paint(
+        &self,
+        document: &Document,
+        last: &Marks,
+        next: &Marks,
+        answers: &mut HasAnswers,
+        state: &StyleState,
+    ) -> Option<(Vec<NodeId>, Vec<NodeId>)> {
         let marked = next.moved(last, document);
         let asked = self.reads_marks();
         let mut keyed = Vec::new();
@@ -17385,7 +17401,8 @@ impl Stylesheet {
         for (node, key) in changes() {
             changed.entry(node).or_default().push(&key[0]);
         }
-        self.restyled_by_keys(document, changed, &mut roots);
+        let mut painted = Vec::new();
+        self.restyled_by_keys_with_paint(document, changed, &mut roots, &mut painted);
         let asked_by_has = with_user_agent_sheet(|ua| {
             [self, ua].iter().any(|sheet| {
                 sheet.has_anchors.as_ref().is_none_or(|anchors| {
@@ -17405,7 +17422,7 @@ impl Stylesheet {
                 Some((answers, state)),
             )?);
         }
-        Some(roots)
+        Some((roots, painted))
     }
 
     fn restyled_by_keys(
@@ -17444,6 +17461,22 @@ impl Stylesheet {
                     roots.push(node);
                     continue;
                 }
+                // what is in an element painted anew keeps its look unless it inherits it
+                let takes_on = |node: NodeId| {
+                    let inline = document.element(node).and_then(|it| it.attr("style"));
+                    inline.is_some_and(|value| contains_ascii_ci(value, b"inherit"))
+                };
+                let inherits_paint = [self, ua].iter().any(|sheet| sheet.inherits_paint());
+                if uses.iter().any(|used| used.painted.iter().any(asks)) {
+                    if inherits_paint
+                        || document.hosts_shadow(node)
+                        || document.children(node).iter().copied().any(takes_on)
+                    {
+                        roots.push(node);
+                        continue;
+                    }
+                    paint_only.push(node);
+                }
                 let below: crate::hashing::HashSet<&Fit> = uses
                     .iter()
                     .flat_map(|used| &used.below)
@@ -17453,28 +17486,20 @@ impl Stylesheet {
                 if below.is_empty() {
                     continue;
                 }
-                let bg_only = uses.iter().all(|used| !used.not_bg_only)
-                    && ![self, ua].iter().any(|sheet| sheet.inherits_background());
+                let paints = !inherits_paint && uses.iter().all(|used| !used.beyond_paint);
                 document.walk_subtree(node, |inner| {
                     let Some(element) = document.element(inner).filter(|_| inner != node) else {
                         return true;
                     };
                     let changed = changed.get(&inner);
                     let reached = below.iter().any(|fit| fit.could_fit(element, changed));
-                    // what is in an element painted anew keeps its look unless it inherits it
-                    let inherits = || {
-                        reached && document.hosts_shadow(inner)
-                            || element
-                                .attr("style")
-                                .is_some_and(|value| contains_ascii_ci(value, b"inherit"))
-                    };
-                    if bg_only && !inherits() {
+                    if paints && !(reached && document.hosts_shadow(inner)) && !takes_on(inner) {
                         if reached {
                             paint_only.push(inner);
                         }
                         return true;
                     }
-                    if reached || bg_only {
+                    if reached || paints {
                         roots.push(inner);
                         return false;
                     }
@@ -17484,16 +17509,18 @@ impl Stylesheet {
         });
     }
 
-    fn inherits_background(&self) -> bool {
-        *self.indexes.inherits_background.get_or_init(|| {
+    fn inherits_paint(&self) -> bool {
+        *self.indexes.inherits_paint.get_or_init(|| {
             let frames = self.keyframes.iter().flat_map(|frames| &frames.stops);
             (self.rules.iter().flat_map(|rule| rule.declarations.iter()))
                 .chain(frames.flat_map(|stop| &stop.declarations))
                 .any(|declaration| {
-                    matches!(
-                        declaration.property.as_str(),
-                        "background" | "background-color" | "all"
-                    ) && contains_ascii_ci(&declaration.value, b"inherit")
+                    let property = declaration.property.as_str();
+                    (property == "all"
+                        || ["background", "outline", "box-shadow"]
+                            .iter()
+                            .any(|painted| property.contains(painted)))
+                        && contains_ascii_ci(&declaration.value, b"inherit")
                 })
         })
     }
@@ -17503,10 +17530,10 @@ impl Stylesheet {
         self.indexes.key_uses.get_or_init(|| {
             let mut uses: HashMap<String, KeyUse> = HashMap::default();
             for rule in &self.rules {
-                let bg_only = is_plain_bg_color_rule(rule);
+                let paints = only_paints_a_box(rule);
                 for selector in rule.selectors.iter() {
-                    let bg_only = bg_only && !selector_contains_pseudo_element(selector);
-                    selector.key_uses(&mut uses, bg_only);
+                    let paints = paints && !selector_contains_pseudo_element(selector);
+                    selector.key_uses(&mut uses, paints);
                 }
             }
             let scopes = self.scope_chains.iter().flatten();
@@ -20901,7 +20928,7 @@ impl Selector {
         }
     }
 
-    fn key_uses(&self, uses: &mut HashMap<String, KeyUse>, bg_only: bool) {
+    fn key_uses(&self, uses: &mut HashMap<String, KeyUse>, paints: bool) {
         // the keys asked for above, with what asks for them
         let mut above: Vec<(String, Asker)> = Vec::new();
         for (index, part) in self.parts.iter().enumerate() {
@@ -20919,14 +20946,19 @@ impl Selector {
                     let used = uses.entry(key.clone()).or_default();
                     let askers = used.below.entry(fit.clone()).or_default();
                     askers.insert(asker.clone());
-                    used.not_bg_only |= !bg_only;
+                    used.beyond_paint |= !paints;
                 }
             }
             if index + 1 == self.parts.len() {
                 for key in &keys {
                     let used = uses.entry(key.clone()).or_default();
-                    used.own.insert(asker.clone());
-                    used.not_bg_only |= !bg_only;
+                    let own = if paints {
+                        &mut used.painted
+                    } else {
+                        &mut used.own
+                    };
+                    own.insert(asker.clone());
+                    used.beyond_paint |= !paints;
                 }
             }
             above.extend(keys.into_iter().map(|key| (key, asker.clone())));
@@ -23566,24 +23598,14 @@ fn scope_proximity_bits(hops: usize) -> usize {
     rank << (usize::BITS - 16)
 }
 
-fn is_plain_bg_color_rule(rule: &Rule) -> bool {
+// whether all a rule sets is how the box itself is painted, beneath and around what is in it
+fn only_paints_a_box(rule: &Rule) -> bool {
     !rule.declarations.is_empty()
-        && rule.declarations.iter().all(|decl| {
-            let prop = decl.property.as_str();
-            if prop == "background-color" {
-                !contains_ascii_ci(&decl.value, b"var(")
-            } else if prop == "background" {
-                let v = decl.value.trim();
-                !v.is_empty()
-                    && !contains_ascii_ci(v, b"var(")
-                    && !contains_ascii_ci(v, b"url(")
-                    && !contains_ascii_ci(v, b"gradient")
-                    && !v.contains([',', '/'])
-                    && v.split_ascii_whitespace().count() == 1
-                    && parse_color(v).is_some()
-            } else {
-                false
-            }
+        && rule.declarations.iter().all(|declaration| {
+            let property = declaration.property.as_str();
+            property == "box-shadow"
+                || property.starts_with("background")
+                || property.starts_with("outline")
         })
 }
 

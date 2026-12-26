@@ -11591,19 +11591,28 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             let (marks, now) = (kept.marks.clone(), crate::css::Marks::of(document, state));
             let answers = &mut kept.has_answers;
             let marked = if marks == now {
-                Some(Vec::new())
+                Some((Vec::new(), Vec::new()))
             } else {
                 stylesheet
-                    .restyled_by_marks(document, &marks, &now, answers, state)
-                    .map(|mut roots| {
-                        // a ticked or written control is drawn otherwise whatever the sheets say
+                    .restyled_by_marks_with_paint(document, &marks, &now, answers, state)
+                    .map(|(mut roots, mut painted)| {
+                        // a ticked or written control is drawn otherwise whatever the sheets
+                        // say, as is one with the focus, but for what it holds
                         roots.extend(now.redrawn(&marks, document));
-                        roots
+                        painted.extend(now.refocused(&marks));
+                        (roots, painted)
                     })
             };
             match hovered.zip(marked) {
-                Some((mut roots, marked)) => {
+                Some((mut roots, (marked, painted))) => {
                     roots.extend(marked);
+                    // slots tie a shadow tree to what its host holds
+                    let (apart, tied): (Vec<NodeId>, Vec<NodeId>) = (painted.into_iter())
+                        .filter(|&node| document.contains(node))
+                        .partition(|&node| {
+                            !document.hosts_shadow(node) && document.outermost_host(node).is_none()
+                        });
+                    roots.extend(tied);
                     let moved = changed_keys(&kept.transitions, &state.transitions)
                         .map(|(node, _)| node)
                         .chain(changed_keys(
@@ -11619,9 +11628,13 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                             &state.script_animations,
                         ));
                     roots.extend(moved.filter(|&node| document.contains(node)));
-                    if !roots.is_empty() {
+                    if !roots.is_empty() || !apart.is_empty() {
                         let mut stale = crate::hashing::HashSet::default();
                         add_restyled(document, roots, &mut stale);
+                        for node in apart {
+                            stale.insert(node);
+                            stale.extend(document.composed_ancestors(node));
+                        }
                         kept.forget_nodes(&stale);
                         kept.forget_referring();
                     }
@@ -38454,13 +38467,14 @@ mod tests {
         );
     }
 
-    // rules that only paint what is below a class
+    // rules that only paint an element or what is below it
     #[test]
-    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_background_rules() {
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_painting_rules() {
         for rules in [
             "",
             "b, i, td { background: inherit }",
             "li::before { background: inherit }",
+            "p, b, span { outline: inherit; box-shadow: inherit }",
         ] {
             check_kept_layouts_after_writes(
                 &format!(
@@ -38470,7 +38484,9 @@ mod tests {
                     @keyframes grow {{ from {{ width: 10px }} to {{ width: 90px }} }}
                     .hot p, .hot span {{ background: red }} .wide div {{ background-color: blue }}
                     .tall b {{ background: currentcolor }} .tall li {{ background: green }}
-                    .side li::before {{ background: blue }} {rules}
+                    .side li::before {{ background: blue }} :focus {{ outline: 2px solid red }}
+                    :focus-within {{ background: yellow }} .side, .wide {{ box-shadow: 0 0 2px red }}
+                    :active .hot, .clear {{ outline: 1px solid blue }} {rules}
                     </style>
                     <div id="root"><div class="row"><span>one <i>in</i></span><div><p>two <b>bold</b> words</p></div></div><div><p>three</p><div><span>four <b>five</b> six</span></div></div><ol><li>a</li><li>b</li></ol><table><tr><td>a</td><td><div>b</div></td></tr></table><p>tail <b>bold</b> text</p></div>"#
                 ),
