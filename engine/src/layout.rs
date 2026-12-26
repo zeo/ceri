@@ -17376,12 +17376,13 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 stretch: style.align_content == AlignContent::Stretch,
             },
             &row_items,
-            &mut |index, _| match &row_contributors {
+            &mut |index, need| match &row_contributors {
                 None => grid_item_row_with_shim(
                     &items[index],
                     style.align_items,
                     font_size,
                     &row_baselines,
+                    need,
                 ),
                 Some(contributors) => match &contributors[index] {
                     TrackContributor::Direct(item_index, _) => grid_item_row_with_shim(
@@ -17389,6 +17390,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                         style.align_items,
                         font_size,
                         &row_baselines,
+                        need,
                     ),
                     TrackContributor::SubgridEdge(_, size) => [*size, *size, *size],
                     TrackContributor::SubgridLeaf {
@@ -17409,7 +17411,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                         } else {
                             0.0
                         };
-                        grid_item_row_contribution(leaf, owner.font_size)
+                        grid_item_row_contribution(leaf, owner.font_size, need)
                             .map(|value| (value + *extra + shim).max(0.0))
                     }
                 },
@@ -23368,6 +23370,17 @@ fn clamp_subgrid_placement(
     }
 }
 
+// which contributions of a grid item its tracks ask for
+#[derive(Clone, Copy)]
+struct Contributions {
+    floor: bool,
+    // whether an automatic minimum size counts the content, which it does not for an item
+    // across several tracks when one of them is flexible
+    content_floor: bool,
+    min: bool,
+    max: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn grid_item_width_contribution(
     item: &GridItem<'_>,
@@ -23377,7 +23390,7 @@ fn grid_item_width_contribution(
     containing_height: Option<f32>,
     font_size: f32,
     style_ctx: (&Stylesheet, &StyleState),
-    [need_floor, need_min, need_max]: [bool; 3],
+    need: Contributions,
     cache: &mut (Option<f32>, Option<f32>),
 ) -> [f32; 3] {
     let (stylesheet, style_state) = style_ctx;
@@ -23446,12 +23459,12 @@ fn grid_item_width_contribution(
         }
         _ => false,
     };
-    let floor = if need_floor {
+    let floor = if need.floor {
         let scrolls = item.style.overflow_axes()[0] != Overflow::Visible;
         let own = item.style.min_width.resolve(content_width, font_size);
         match own {
             _ if preferred => get_min(cache),
-            None if !scrolls => get_min(cache),
+            None if !scrolls && need.content_floor => get_min(cache),
             own => {
                 let inner =
                     item.padding.left + item.padding.right + item.border.left + item.border.right;
@@ -23467,12 +23480,16 @@ fn grid_item_width_contribution(
     } else {
         0.0
     };
-    let minimum = if need_min { get_min(cache) } else { 0.0 };
-    let maximum = if need_max { get_max(cache) } else { 0.0 };
+    let minimum = if need.min { get_min(cache) } else { 0.0 };
+    let maximum = if need.max { get_max(cache) } else { 0.0 };
     [floor, minimum, maximum]
 }
 
-fn grid_item_row_contribution(item: &GridItem<'_>, font_size: f32) -> [f32; 3] {
+fn grid_item_row_contribution(
+    item: &GridItem<'_>,
+    font_size: f32,
+    need: Contributions,
+) -> [f32; 3] {
     let margins = item.margin.top + item.margin.bottom;
     let height = item
         .layout
@@ -23481,7 +23498,7 @@ fn grid_item_row_contribution(item: &GridItem<'_>, font_size: f32) -> [f32; 3] {
         + margins;
     let own = item.style.height;
     let scrolls = item.style.overflow_axes()[1] != Overflow::Visible;
-    let minimum = if (item.style.min_height != Length::Auto || scrolls)
+    let minimum = if (item.style.min_height != Length::Auto || scrolls || !need.content_floor)
         && (own == Length::Auto || own.has_percent())
     {
         let frame = item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
@@ -24090,8 +24107,9 @@ fn grid_item_row_with_shim(
     align_items: AlignItems,
     font_size: f32,
     row_baselines: &[f32],
+    need: Contributions,
 ) -> [f32; 3] {
-    let mut contrib = grid_item_row_contribution(item, font_size);
+    let mut contrib = grid_item_row_contribution(item, font_size, need);
     if row_baselines.is_empty() || item.area[1].1 != 1 {
         return contrib;
     }
@@ -24358,7 +24376,12 @@ fn prepare_subgrid_for_rows(
                     None,
                     sub.font_size,
                     (env.stylesheet, env.style_state),
-                    [false, true, true],
+                    Contributions {
+                        floor: false,
+                        content_floor: false,
+                        min: true,
+                        max: true,
+                    },
                     &mut cache,
                 );
                 let extras = if matches!(item.source, FlexSource::Text(_)) {
@@ -24525,7 +24548,12 @@ fn finalize_subgrid(
                         None,
                         sub.font_size,
                         (env.stylesheet, env.style_state),
-                        [false, true, true],
+                        Contributions {
+                            floor: false,
+                            content_floor: false,
+                            min: true,
+                            max: true,
+                        },
                         &mut cache,
                     );
                     let extras = if matches!(item.source, FlexSource::Text(_)) {
@@ -24637,12 +24665,13 @@ fn finalize_subgrid(
                 stretch: sub.style.align_content == AlignContent::Stretch,
             },
             &spans,
-            &mut |contrib_index, _| match &contributors[contrib_index] {
+            &mut |contrib_index, need| match &contributors[contrib_index] {
                 TrackContributor::Direct(index, _) => grid_item_row_with_shim(
                     &sub.items[*index],
                     sub.style.align_items,
                     sub.font_size,
                     &own_row_baselines,
+                    need,
                 ),
                 TrackContributor::SubgridEdge(_, size) => [*size, *size, *size],
                 TrackContributor::SubgridLeaf {
@@ -24663,7 +24692,7 @@ fn finalize_subgrid(
                     } else {
                         0.0
                     };
-                    grid_item_row_contribution(leaf, owner.font_size)
+                    grid_item_row_contribution(leaf, owner.font_size, need)
                         .map(|value| (value + *extra + shim).max(0.0))
                 }
             },
@@ -30546,6 +30575,30 @@ fn grow_tracks(sizes: &mut [f32], targets: &[usize], extra: f32) {
     }
 }
 
+// shares what an item across several tracks still needs among them: first up to each one's
+// growth limit, and past the limits only when all of them are full
+fn grow_tracks_to_limits(
+    sizes: &mut [f32],
+    targets: &[usize],
+    mut extra: f32,
+    limit: impl Fn(usize) -> f32,
+) {
+    let mut growable = targets.to_vec();
+    while extra > 0.01 {
+        growable.retain(|&track| sizes[track] + 0.01 < limit(track));
+        if growable.is_empty() {
+            break;
+        }
+        let share = extra / growable.len() as f32;
+        for &track in &growable {
+            let added = share.min(limit(track) - sizes[track]);
+            sizes[track] += added;
+            extra -= added;
+        }
+    }
+    grow_tracks(sizes, targets, extra);
+}
+
 // the grid track sizing algorithm (css grid 1, section 11), given each item's span and a way
 // to measure its minimum, min-content and max-content contributions; the minimum is what an
 // auto track must leave the item, which a min size of the item's own can set below its
@@ -30553,7 +30606,7 @@ fn grow_tracks(sizes: &mut [f32], targets: &[usize], extra: f32) {
 fn size_grid_tracks(
     axis: GridAxis<'_>,
     items: &[(usize, usize)],
-    contribution: &mut dyn FnMut(usize, [bool; 3]) -> [f32; 3],
+    contribution: &mut dyn FnMut(usize, Contributions) -> [f32; 3],
 ) -> Vec<f32> {
     let GridAxis {
         tracks,
@@ -30688,8 +30741,13 @@ fn size_grid_tracks(
         if !need_floor && !need_min && !need_max {
             continue;
         }
-        let [minimum, min_content, max_content] =
-            contribution(index, [need_floor, need_min, need_max]);
+        let need = Contributions {
+            floor: need_floor,
+            content_floor: !crosses_flex || span == 1,
+            min: need_min,
+            max: need_max,
+        };
+        let [minimum, min_content, max_content] = contribution(index, need);
         let floor = |targets: &[usize]| {
             if targets.iter().all(|track| mins[*track] == Sizing::Auto) {
                 minimum
@@ -30728,7 +30786,16 @@ fn size_grid_tracks(
         } else {
             floor(&targets)
         };
-        grow_tracks(&mut base, &targets, needed - gaps - spanned_base);
+        grow_tracks_to_limits(
+            &mut base,
+            &targets,
+            needed - gaps - spanned_base,
+            |track| match maxs[track] {
+                Sizing::Fixed(size) => size,
+                Sizing::FitContent(cap) => grown[track].min(cap),
+                _ => grown[track],
+            },
+        );
         let targets = range
             .clone()
             .filter(|track| intrinsic_max(*track))
@@ -43570,6 +43637,27 @@ mod tests {
             ["a"],
         );
         assert_eq!(x, 400.0);
+    }
+
+    #[test]
+    fn a_grid_item_across_rows_fills_them_before_it_stretches_them() {
+        let boxes = boxes_of(
+            "<style>body { margin: 0 } section { display: grid; width: 400px; grid-template-columns: 1fr 1fr }</style>\
+             <section id=grid><div style='height: 40px'></div>\
+             <div id=second style='grid-row: 2; overflow: hidden'><div style='height: 28px'></div></div>\
+             <div style='grid-row: 1 / 3; grid-column: 2; height: 60px'></div></section>",
+            ["grid", "second"],
+        );
+        assert_eq!(boxes, [(0.0, 0.0, 400.0, 68.0), (0.0, 40.0, 200.0, 28.0)]);
+        // one that also crosses a flexible row does not ask for its content's height
+        let boxes = boxes_of(
+            "<style>body { margin: 0 } section { display: grid; height: 100px; grid-template: auto 1fr / 50px 1fr }</style>\
+             <section><div style='grid-row: 1 / 3'><div style='height: 150px'></div></div>\
+             <div id=first style='height: 20px'></div><div id=rest></div></section>",
+            ["first", "rest"],
+        )
+        .map(|(_, y, _, height)| (y, height));
+        assert_eq!(boxes, [(0.0, 20.0), (20.0, 80.0)]);
     }
 
     #[test]
