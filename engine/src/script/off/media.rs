@@ -14,6 +14,10 @@ pub(super) struct MediaState {}
 impl MediaState {
     pub(super) fn trace(&self, _tracer: &mut super::heap::Tracer) {}
 
+    pub(super) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::empty()
+    }
+
     pub(super) fn take_reap_detached(
         &mut self,
         _candidates: &[NodeId],
@@ -200,6 +204,14 @@ impl ScriptRuntime {
         _generation: u64,
     ) -> Result<Value, ScriptError> {
         Ok(Value::Undefined)
+    }
+
+    pub(super) fn media_answered(
+        &mut self,
+        _node: NodeId,
+        _generation: u64,
+        _answer: PromiseOutcome,
+    ) {
     }
 
     pub(super) fn pump_media(&mut self) -> usize {
