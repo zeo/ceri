@@ -2234,6 +2234,10 @@ impl ScriptRuntime {
     }
 
     pub(super) fn node_boxes(&self, node: NodeId) -> Vec<BoxGeometry> {
+        // frameworks read the sizes of elements they have yet to insert
+        if !self.document.borrow().is_connected(node) {
+            return Vec::new();
+        }
         let Some(measured) = self.measure() else {
             return Vec::new();
         };
