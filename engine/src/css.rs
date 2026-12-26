@@ -7,7 +7,7 @@ use crate::keyframes::{
 };
 use crate::media::{ContainerQuery, MediaQueryList};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -19260,6 +19260,10 @@ impl Specificity {
 
 impl Selector {
     pub(crate) fn parse(source: &str) -> Result<Self, String> {
+        let nesting = Nesting::enter(&SELECTOR_NESTING);
+        if nesting.is_none() || source.len() > MAX_SELECTOR_LENGTH {
+            return Err("selector is nested too deep".to_string());
+        }
         let source = source.trim();
         if source.is_empty() {
             return Err("empty selector".to_string());
@@ -23988,7 +23992,38 @@ fn parse_stylesheet(
 // no name in a sheet starts with a space
 const ANONYMOUS_LAYER: &str = " anonymous ";
 
+// how deep rules and selectors go inside each other; what is nested further is dropped
+const MAX_CSS_NESTING: usize = 128;
+// two selectors nested in each other's lists double their text at every level
+const MAX_SELECTOR_LENGTH: usize = 1 << 20;
+
+thread_local! {
+    static RULE_NESTING: Cell<usize> = const { Cell::new(0) };
+    static SELECTOR_NESTING: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Nesting(&'static std::thread::LocalKey<Cell<usize>>);
+
+impl Nesting {
+    fn enter(depth: &'static std::thread::LocalKey<Cell<usize>>) -> Option<Self> {
+        if depth.get() >= MAX_CSS_NESTING || crate::stack::is_low() {
+            return None;
+        }
+        depth.set(depth.get() + 1);
+        Some(Self(depth))
+    }
+}
+
+impl Drop for Nesting {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
 fn parse_rules(source: &str, scope: &RuleScope, sink: &mut RuleSink<'_>) -> Result<(), String> {
+    let Some(_nesting) = Nesting::enter(&RULE_NESTING) else {
+        return Ok(());
+    };
     let mut cursor = 0;
     while let Some(item) = next_css_item(source, &mut cursor) {
         match item {
@@ -34994,7 +35029,15 @@ fn resolve_custom_value<'a>(
     }
     let mut output = String::with_capacity(value.len());
     let mut stack = Vec::new();
-    resolve_custom_value_into(value, first, properties, &mut stack, &mut output)?;
+    let mut budget = MAX_SUBSTITUTED;
+    resolve_custom_value_into(
+        value,
+        first,
+        properties,
+        &mut stack,
+        &mut budget,
+        &mut output,
+    )?;
     if let Cow::Owned(spaced) = spaced_tokens(&output) {
         output = spaced;
     }
@@ -35419,11 +35462,16 @@ fn push_var_literal(output: &mut String, prev_was_var: bool, literal: &str) {
     output.push_str(literal);
 }
 
+// what one value may take in from custom properties, in bytes: each of a chain of them that
+// names the one before twice doubles it
+const MAX_SUBSTITUTED: usize = 1 << 20;
+
 fn resolve_custom_value_into<'a>(
     value: &'a str,
     first: usize,
     properties: &'a BTreeMap<String, String>,
     stack: &mut Vec<&'a str>,
+    budget: &mut usize,
     output: &mut String,
 ) -> Option<()> {
     let mut cursor = 0;
@@ -35440,12 +35488,15 @@ fn resolve_custom_value_into<'a>(
         } else {
             parse_var_arguments(arguments)?
         };
-        let write_resolved =
+        *budget = budget.checked_sub(close - start)?;
+        let mut write_resolved =
             |raw: &'a str, stack: &mut Vec<&'a str>, out: &mut String| match find_var_function(raw)
             {
                 Some(at) => {
                     let saved = out.len();
-                    if resolve_custom_value_into(raw, at, properties, stack, out).is_none() {
+                    let written =
+                        resolve_custom_value_into(raw, at, properties, stack, budget, out);
+                    if written.is_none() {
                         out.truncate(saved);
                         None
                     } else {
@@ -35453,6 +35504,7 @@ fn resolve_custom_value_into<'a>(
                     }
                 }
                 None => {
+                    *budget = budget.checked_sub(raw.len())?;
                     out.push_str(raw);
                     Some(())
                 }
@@ -42367,6 +42419,42 @@ mod tests {
         assert!(
             !sheet.cascades.borrow().entries.is_empty(),
             "light DOM cascade should remain memoized even with shadow roots present"
+        );
+    }
+
+    #[test]
+    fn rules_and_selectors_nested_without_end_are_dropped() {
+        for (open, close) in [
+            ("@media all{", "}"),
+            ("a{", "}"),
+            (":not(", ")"),
+            (":is(", ")"),
+        ] {
+            let source = format!("{}b{}", open.repeat(20_000), close.repeat(20_000));
+            let _ = Stylesheet::parse(&format!("{source} {{}} p {{ color: red }}"));
+        }
+        assert!(Selector::parse(&format!("{}b{}", ":not(".repeat(20), ")".repeat(20))).is_ok());
+        assert!(Selector::parse(&format!("{}b{}", ":not(".repeat(200), ")".repeat(200))).is_err());
+        assert!(
+            Selector::parse("p").is_ok(),
+            "the depth is given back afterwards"
+        );
+    }
+
+    #[test]
+    fn custom_properties_that_double_each_other_end_as_invalid() {
+        let mut properties = BTreeMap::from([("--p0".to_string(), "aaaaaaaa".to_string())]);
+        for step in 1..64 {
+            let last = step - 1;
+            properties.insert(
+                format!("--p{step}"),
+                format!("var(--p{last}) var(--p{last})"),
+            );
+        }
+        assert_eq!(resolve_custom_value("var(--p63)", &properties), None);
+        assert_eq!(
+            resolve_custom_value("var(--p1)", &properties).as_deref(),
+            Some("aaaaaaaa aaaaaaaa")
         );
     }
 }
