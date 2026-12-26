@@ -138,6 +138,10 @@ impl MediaState {
         }
     }
 
+    pub(super) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.elements.keys().copied()
+    }
+
     pub(super) fn take_reap_detached(
         &mut self,
         candidates: &[NodeId],

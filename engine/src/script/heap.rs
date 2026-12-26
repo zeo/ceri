@@ -1456,6 +1456,8 @@ pub(super) struct Tracer {
     // closes over its own target can be collected
     target_listeners: super::HashMap<u32, Vec<events::Listener>>,
     target_handlers: super::HashMap<u32, Vec<(String, Value)>>,
+    // the detached trees this collection tries, which are no roots of it
+    pub(super) detached: Option<super::detached::Detached>,
 }
 
 // how far the bytes held outside the heap may grow before a collection is due, at the least
@@ -1596,6 +1598,7 @@ impl Tracer {
             host_objects: HashMap::default(),
             target_listeners: HashMap::default(),
             target_handlers: HashMap::default(),
+            detached: None,
             seen_rc: RcSet::default(),
         }
     }
@@ -1702,6 +1705,17 @@ impl Tracer {
 
     #[inline(always)]
     pub(super) fn trace_element(&mut self, handle: &ElementHandle) {
+        if self.detached.is_some() {
+            self.meet_detached(handle, true);
+        }
+        self.mark_object(handle.object.clone());
+    }
+
+    // for a handle made just now from a weak one, which is no reference of its own
+    fn trace_borrowed_element(&mut self, handle: &ElementHandle) {
+        if self.detached.is_some() {
+            self.meet_detached(handle, false);
+        }
         self.mark_object(handle.object.clone());
     }
 
@@ -2302,12 +2316,12 @@ impl Tracer {
             ObjectClass::Transfer(object) => object.transfer().trace(self),
             ObjectClass::Svg(value) => {
                 if let Some(owner) = value.owner() {
-                    self.trace_element(&owner);
+                    self.trace_borrowed_element(&owner);
                 }
             }
             ObjectClass::Internals(handle) | ObjectClass::CustomStates(handle) => {
                 if let Some(handle) = handle.upgrade() {
-                    self.trace_element(&handle);
+                    self.trace_borrowed_element(&handle);
                 }
             }
             ObjectClass::Canvas2d(context) => context.trace(self),
@@ -2471,7 +2485,7 @@ impl Tracer {
                     self.mark_scope_bits(parent.0.get());
                 }
             }
-            if !progressed {
+            if !progressed && !self.trace_waiting_trees() {
                 break;
             }
         }
@@ -2487,12 +2501,16 @@ impl Tracer {
             return;
         }
         loop {
-            let before = self.objects.len() + self.arrays.len() + self.scopes.len();
             let maps = self.weak_maps.clone();
             for collection in maps {
                 collection.borrow().trace_weak_values(self);
             }
-            if self.objects.len() + self.arrays.len() + self.scopes.len() == before {
+            // everything was followed before the tables were, so what waits now came from them
+            if self.objects.is_empty()
+                && self.arrays.is_empty()
+                && self.scopes.is_empty()
+                && !(self.detached.as_ref()).is_some_and(super::detached::Detached::is_waiting)
+            {
                 break;
             }
             self.drain();
@@ -2532,6 +2550,24 @@ impl ScriptRuntime {
     }
 
     fn collect_from(&mut self, young_from: Option<[u64; 3]>) -> usize {
+        self.collect_with(young_from, &mut None)
+    }
+
+    // a collection that holds these detached trees only as far as the page reaches them
+    pub(super) fn collect_around(
+        &mut self,
+        detached: super::detached::Detached,
+    ) -> super::detached::Detached {
+        let mut detached = Some(detached);
+        self.collect_with(None, &mut detached);
+        detached.expect("the collection gives the trees back")
+    }
+
+    fn collect_with(
+        &mut self,
+        young_from: Option<[u64; 3]>,
+        detached: &mut Option<super::detached::Detached>,
+    ) -> usize {
         let Some(heap_ptr) = heap_for(self.heap_id) else {
             return 0;
         };
@@ -2543,6 +2579,7 @@ impl ScriptRuntime {
         let function_proto_raw = self.intrinsics.function_prototype.raw_bits();
         let mut tracer = Tracer::new(heap_ptr, self.heap_id, object_proto_raw, function_proto_raw);
         tracer.host_objects = self.host_objects.take();
+        tracer.detached = detached.take();
         for id in self.signals.keys().chain(self.xhr.keys()) {
             let target = events::ListenerTarget::Object(*id);
             if let Some(listeners) = self.event_listeners.remove(&target) {
@@ -2589,7 +2626,10 @@ impl ScriptRuntime {
             }
         }
         tracer.mark_reachable();
+        tracer.count_detached();
         let released = self.unreached_realms(&mut tracer);
+        *detached = tracer.detached.take();
+        let doomed = detached.as_mut().map(super::detached::Detached::settle);
         let weak_maps = std::mem::take(&mut tracer.weak_maps);
         for (id, listeners) in std::mem::take(&mut tracer.target_listeners) {
             self.event_listeners
@@ -2655,6 +2695,9 @@ impl ScriptRuntime {
         for collection in weak_maps {
             if let Ok(mut collection) = collection.try_borrow_mut() {
                 collection.prune();
+                if let Some(doomed) = &doomed {
+                    collection.forget_nodes(doomed);
+                }
             }
         }
         cleared

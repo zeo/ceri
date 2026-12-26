@@ -197,6 +197,13 @@ impl ScriptRuntime {
         }
     }
 
+    // the images whose load or error event is still to come
+    pub(super) fn loading_images(&self) -> impl Iterator<Item = NodeId> + '_ {
+        (self.image_loads.iter())
+            .filter(|(_, load)| load.pending && !load.deferred)
+            .map(|(&node, _)| node)
+    }
+
     pub(super) fn frame_images_pending(&self, owner: NodeId) -> bool {
         (self.image_loads.iter())
             .any(|(&node, load)| load.pending && self.frame_of_node(node) == Some(owner))

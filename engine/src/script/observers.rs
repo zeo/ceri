@@ -678,6 +678,8 @@ impl ScriptRuntime {
     // calls each mutation observer with the records queued for it, in creation order
     pub(super) fn notify_mutation_observers(&mut self) -> Result<(), ScriptError> {
         self.queue_mutation_records();
+        // observers that keep changing the page can go on for long before the next task
+        self.relieve_memory();
         for id in self.observer_ids_where(|record| !record.queue.is_empty()) {
             let Some(record) = self.observers.get_mut(&id) else {
                 continue;

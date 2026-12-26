@@ -223,6 +223,22 @@ impl Collection {
         }
     }
 
+    // drops the entries of nodes about to be freed, given by the address of their handle
+    pub(super) fn forget_nodes(&mut self, handles: &HashSet<usize>) {
+        if handles.is_empty() {
+            return;
+        }
+        let gone: Vec<Value> = (self.entries.iter().flatten())
+            .filter(|(key, _)| {
+                matches!(key, Value::Element(node) if handles.contains(&(Rc::as_ptr(node) as usize)))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in gone {
+            self.delete(&key);
+        }
+    }
+
     pub(super) fn trace_strong(&self, tracer: &mut super::heap::Tracer) {
         for (key, value) in self.entries.iter().flatten() {
             tracer.trace_value(key);
@@ -234,6 +250,7 @@ impl Collection {
         for (position, entry) in self.entries.iter().enumerate() {
             if let Some((key, value)) = entry
                 && self.weak_keys.get(position).and_then(|k| *k).is_none()
+                && !matches!(key, Value::Element(node) if tracer.defers_entry(node))
             {
                 tracer.trace_value(key);
                 tracer.trace_value(value);
@@ -243,6 +260,13 @@ impl Collection {
 
     pub(super) fn trace_weak_values(&self, tracer: &mut super::heap::Tracer) {
         for (position, entry) in self.entries.iter().enumerate() {
+            if let Some((key @ Value::Element(node), value)) = entry
+                && tracer.keeps_deferred_entry(node)
+            {
+                tracer.trace_value(key);
+                tracer.trace_value(value);
+                continue;
+            }
             if let Some((_, value)) = entry
                 && let Some(Some(weak_key)) = self.weak_keys.get(position)
                 && tracer.is_object_marked(*weak_key)

@@ -34,6 +34,7 @@ mod custom;
 mod dates;
 mod debugger;
 mod declarations;
+mod detached;
 mod dialogs;
 mod encoding;
 mod events;
@@ -1109,6 +1110,9 @@ enum Value {
     ConstBinding(Rc<RefCell<Value>>) = 68,
 }
 
+// how many nodes the page may gain before removed ones are looked for, at the least
+const NODE_HEADROOM: usize = 32_768;
+
 const VALUE_TAG_UNDEFINED: u8 = 0;
 const VALUE_TAG_NULL: u8 = 1;
 const VALUE_TAG_UNINITIALIZED: u8 = 2;
@@ -2075,6 +2079,8 @@ pub struct ScriptRuntime {
     // detached trees that script still reached when last checked
     retained_orphans: Vec<NodeId>,
     orphan_recheck_at: usize,
+    // how many nodes the page may hold before a long run of microtasks stops to free some
+    node_ceiling: usize,
 }
 
 pub(crate) trait ModuleSourceLoader {
@@ -3497,6 +3503,7 @@ impl ScriptRuntime {
             interrupted: false,
             retained_orphans: Vec::new(),
             orphan_recheck_at: 64,
+            node_ceiling: NODE_HEADROOM,
         };
         runtime.init_runtime_hosts(heap_id);
         let factory = runtime.indexed_db_factory(&local_storage);
@@ -3763,32 +3770,10 @@ impl ScriptRuntime {
             self.drop_collected_webgpu();
             let mut still_retained = Vec::new();
             {
+                // detached nodes stay while a scheduled task still targets them
+                let busy = self.busy_nodes();
                 let mut document = self.document.borrow_mut();
                 let handles = self.node_handles.borrow();
-                let mut busy = document.range_nodes().into_iter().collect::<HashSet<_>>();
-                busy.extend(self.awaiting.iter().filter_map(ahead::Awaiting::node));
-                busy.extend(self.apart.iter().filter_map(netfetch::ApartFetch::node));
-                // keep detached nodes alive while a scheduled task still targets them
-                for task in &self.tasks {
-                    if let Value::Builtin(b) = &task.callback
-                        && let Builtin::Native(native) = b.as_ref()
-                    {
-                        match &**native {
-                            Native::ImageDeliver(node, _)
-                            | Native::MediaLoad(node, _)
-                            | Native::TrackLoad(node)
-                            | Native::DialogClose(node)
-                            | Native::Toggle(node)
-                            | Native::ScriptElement(node) => {
-                                busy.insert(*node);
-                            }
-                            Native::MediaCue(cue) => {
-                                busy.insert(cue.0);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
                 for root in candidates.drain(..) {
                     if !document.contains(root)
                         || root == document.root()
@@ -13914,12 +13899,9 @@ impl ScriptRuntime {
             // mutation observers are notified from the microtask queue, ahead of what follows
             if self.document.borrow().has_mutations() || self.mutation_records_waiting() {
                 self.notify_mutation_observers()?;
-                // observers that keep changing the page can go on for long before the next task
-                if self.gc_inhibit == 0 && heap::gc_due(self.heap_id) {
-                    self.collect_garbage();
-                }
                 continue;
             }
+            self.relieve_memory();
             let Some(task) = self.microtasks.pop_front() else {
                 break;
             };
@@ -13972,9 +13954,6 @@ impl ScriptRuntime {
                 }
             }
             executed += 1;
-            if self.gc_inhibit == 0 && heap::gc_due(self.heap_id) {
-                self.collect_garbage();
-            }
             if self.microtasks.is_empty() {
                 self.report_unhandled_rejections();
             }
@@ -19519,6 +19498,7 @@ impl ScriptRuntime {
             interrupted: _,
             retained_orphans: _,
             orphan_recheck_at: _,
+            node_ceiling: _,
             link_loads: _,
             next_link_generation: _,
         } = self;
@@ -19817,6 +19797,9 @@ impl ScriptRuntime {
             tracer.mark_object(meta.clone());
         }
         for handle in self.node_handles.borrow().values() {
+            if tracer.defers_entry(handle) {
+                continue;
+            }
             tracer.mark_object(handle.object.clone());
         }
         for known in self.remote_windows.borrow().values() {
