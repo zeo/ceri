@@ -3582,6 +3582,12 @@ impl HasAnswers {
     }
 }
 
+// a host whose tree may style a part, the names the part goes by there, and the tree's sheet
+type PartTree<'a> = (NodeId, Vec<&'a str>, Option<Rc<Stylesheet>>);
+
+// a cascade across shadow trees, each declaration with the depth of the tree it comes from
+type ShadowCascade<'a> = HashMap<Cow<'a, str>, (u32, Specificity, usize, Cow<'a, str>)>;
+
 type BorrowedCascade<'a> = HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>;
 
 // one cascade for every element whose declarations come out the same, hashing borrowed
@@ -16036,26 +16042,6 @@ impl Stylesheet {
         });
     }
 
-    fn matched_declarations(
-        &self,
-        element: &Element,
-        document: &Document,
-        node: NodeId,
-        pseudo: Option<PseudoElement>,
-        state: &StyleState,
-        host_only: bool,
-    ) -> Vec<(String, (Specificity, usize, String))> {
-        self.borrowed_declarations(element, document, node, pseudo, state, host_only)
-            .into_iter()
-            .map(|(property, (specificity, order, value))| {
-                (
-                    property.into_owned(),
-                    (specificity, order, value.into_owned()),
-                )
-            })
-            .collect()
-    }
-
     pub(crate) fn set_tree_links(&mut self, links: Vec<(NodeId, String)>) {
         self.tree_links = links;
         self.cascades.borrow_mut().shadows.entries.clear();
@@ -18222,10 +18208,10 @@ impl Stylesheet {
             });
         }
         with_user_agent_sheet(|ua| {
-            let mut values: BorrowedCascade<'_> = HashMap::default();
-            self.fill_cascade_borrowed(ua, element, document, node, pseudo, state, &mut values);
-            let mut cascades = self.cascades.borrow_mut();
-            share_borrowed_cascade(&mut cascades.shared, values)
+            self.with_borrowed_cascade(ua, element, document, node, pseudo, state, |values| {
+                let mut cascades = self.cascades.borrow_mut();
+                share_borrowed_cascade(&mut cascades.shared, values)
+            })
         })
     }
 
@@ -18242,27 +18228,26 @@ impl Stylesheet {
             return HashMap::default();
         };
         with_user_agent_sheet(|ua| {
-            let mut values: BorrowedCascade<'_> = HashMap::default();
-            self.fill_cascade_borrowed(ua, element, document, node, pseudo, state, &mut values);
-            values
-                .into_iter()
-                .map(|(property, (rank, order, value))| {
-                    (property.into_owned(), (rank, order, value.into_owned()))
-                })
-                .collect()
+            self.with_borrowed_cascade(ua, element, document, node, pseudo, state, |values| {
+                values
+                    .into_iter()
+                    .map(|(property, (rank, order, value))| {
+                        (property.into_owned(), (rank, order, value.into_owned()))
+                    })
+                    .collect()
+            })
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn collect_slotted_declarations<'a>(
-        &self,
+        &'a self,
         document: &Document,
         nodes: (NodeId, NodeId),
         pseudo: Option<PseudoElement>,
         state: &StyleState,
         depth: u32,
-        values: &mut BorrowedCascade<'a>,
-        depths: &mut HashMap<Cow<'a, str>, u32>,
+        out: &mut ShadowCascade<'a>,
     ) {
         let (slotted, slot) = nodes;
         for &(rule_idx, sel_idx) in &self.slotted_selectors {
@@ -18293,13 +18278,12 @@ impl Stylesheet {
             let specificity = selector.specificity();
             for (position, declaration) in rule.declarations.iter().enumerate() {
                 insert_shadow_declaration(
-                    values,
-                    depths,
-                    Cow::Owned(declaration.property.clone()),
+                    out,
+                    Cow::Borrowed(&declaration.property),
                     depth,
                     specificity.ranked(declaration.important, rule.layer),
                     proximity | (rule.order << 16) | position,
-                    Cow::Owned(declaration.value.clone()),
+                    Cow::Borrowed(&declaration.value),
                 );
             }
         }
@@ -18307,7 +18291,7 @@ impl Stylesheet {
 
     #[allow(clippy::too_many_arguments)]
     fn collect_part_declarations<'a>(
-        &self,
+        &'a self,
         document: &Document,
         part_node: NodeId,
         host: NodeId,
@@ -18315,8 +18299,7 @@ impl Stylesheet {
         pseudo: Option<PseudoElement>,
         state: &StyleState,
         depth: u32,
-        values: &mut BorrowedCascade<'a>,
-        depths: &mut HashMap<Cow<'a, str>, u32>,
+        out: &mut ShadowCascade<'a>,
     ) {
         for &(rule_idx, sel_idx) in &self.part_selectors {
             let Some(rule) = self.rules.get(rule_idx as usize) else {
@@ -18362,53 +18345,57 @@ impl Stylesheet {
             let specificity = selector.specificity();
             for (position, declaration) in rule.declarations.iter().enumerate() {
                 insert_shadow_declaration(
-                    values,
-                    depths,
-                    Cow::Owned(declaration.property.clone()),
+                    out,
+                    Cow::Borrowed(&declaration.property),
                     depth,
                     specificity.ranked(declaration.important, rule.layer),
                     proximity | (rule.order << 16) | position,
-                    Cow::Owned(declaration.value.clone()),
+                    Cow::Borrowed(&declaration.value),
                 );
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fill_shadow_cascade_borrowed<'a>(
-        &'a self,
-        ua: &'a Stylesheet,
-        element: &'a Element,
+    fn with_borrowed_shadow_cascade<R>(
+        &self,
+        ua: &Stylesheet,
+        element: &Element,
         document: &Document,
         node: NodeId,
         pseudo: Option<PseudoElement>,
         state: &StyleState,
-        values: &mut BorrowedCascade<'a>,
-    ) {
-        debug_assert!(values.is_empty());
-        let mut depths: HashMap<Cow<'a, str>, u32> = HashMap::default();
+        read: impl FnOnce(BorrowedCascade<'_>) -> R,
+    ) -> R {
+        let root = document.tree_root(node);
+        let node_depth = document.shadow_depth(node);
+        let in_shadow = document.shadow_host(root).is_some();
+        let tree_sheet = in_shadow
+            .then(|| self.shadow_sheet(document, root))
+            .flatten();
+        let shadow = document.shadow_root(node);
+        let host_sheet = shadow.and_then(|shadow| self.shadow_sheet(document, shadow));
+        let slots = self.slots_with_rules(document, node);
+        let parts = self.trees_naming_part(document, node, element);
+        let mut scoped = ShadowCascade::default();
         // user agent rules sit below every author declaration regardless of shadow depth
         for (property, (spec, order, value)) in
             ua.borrowed_declarations(element, document, node, pseudo, state, false)
         {
-            insert_shadow_declaration(values, &mut depths, property, 0, spec, order, value);
+            insert_shadow_declaration(&mut scoped, property, 0, spec, order, value);
         }
-        let root = document.tree_root(node);
-        let node_depth = document.shadow_depth(node);
-        let in_shadow = document.shadow_host(root).is_some();
         if in_shadow {
-            if let Some(sheet) = self.shadow_sheet(document, root) {
+            if let Some(sheet) = &tree_sheet {
                 for (property, (spec, order, value)) in
-                    sheet.matched_declarations(element, document, node, pseudo, state, false)
+                    sheet.borrowed_declarations(element, document, node, pseudo, state, false)
                 {
                     insert_shadow_declaration(
-                        values,
-                        &mut depths,
-                        Cow::Owned(property),
+                        &mut scoped,
+                        property,
                         node_depth,
                         spec,
                         order,
-                        Cow::Owned(value),
+                        value,
                     );
                 }
             }
@@ -18416,118 +18403,58 @@ impl Stylesheet {
             for (property, (spec, order, value)) in
                 self.borrowed_declarations(element, document, node, pseudo, state, false)
             {
-                insert_shadow_declaration(values, &mut depths, property, 0, spec, order, value);
+                insert_shadow_declaration(&mut scoped, property, 0, spec, order, value);
             }
         }
         // :host rules inside a host's shadow root belong to the inner shadow context
-        if let Some(shadow) = document.shadow_root(node)
-            && let Some(sheet) = self.shadow_sheet(document, shadow)
-        {
+        if let Some(sheet) = &host_sheet {
             for (property, (spec, order, value)) in
-                sheet.matched_declarations(element, document, node, pseudo, state, true)
+                sheet.borrowed_declarations(element, document, node, pseudo, state, true)
             {
                 insert_shadow_declaration(
-                    values,
-                    &mut depths,
-                    Cow::Owned(property),
+                    &mut scoped,
+                    property,
                     node_depth + 1,
                     spec,
                     order,
-                    Cow::Owned(value),
+                    value,
                 );
             }
         }
-        // ::slotted() rules in every shadow tree whose slot this element is assigned to
-        let mut assigned = document.assigned_slot(node);
-        while let Some(slot) = assigned {
-            let slot_root = document.tree_root(slot);
-            if document.shadow_host(slot_root).is_some()
-                && let Some(sheet) = self.shadow_sheet(document, slot_root)
-                && !sheet.slotted_selectors.is_empty()
-            {
-                let slot_depth = document.shadow_depth(slot);
-                sheet.collect_slotted_declarations(
-                    document,
-                    (node, slot),
-                    pseudo,
-                    state,
-                    slot_depth,
-                    values,
-                    &mut depths,
-                );
-            }
-            assigned = document.assigned_slot(slot);
+        for (slot, sheet) in &slots {
+            sheet.collect_slotted_declarations(
+                document,
+                (node, *slot),
+                pseudo,
+                state,
+                document.shadow_depth(*slot),
+                &mut scoped,
+            );
         }
-        // ::part() rules from enclosing host trees, following exportparts across nested shadows
-        if in_shadow && let Some(raw_parts) = element.attr("part") {
-            let mut exposed: Vec<&str> = raw_parts.split_ascii_whitespace().collect();
-            let mut current = node;
-            while !exposed.is_empty() {
-                let current_root = document.tree_root(current);
-                let Some((host, _)) = document.shadow_host(current_root) else {
-                    break;
-                };
-                let host_root = document.tree_root(host);
-                let host_depth = document.shadow_depth(host);
-                if document.shadow_host(host_root).is_some() {
-                    if let Some(sheet) = self.shadow_sheet(document, host_root)
-                        && !sheet.part_selectors.is_empty()
-                    {
-                        sheet.collect_part_declarations(
-                            document,
-                            node,
-                            host,
-                            &exposed,
-                            pseudo,
-                            state,
-                            host_depth,
-                            values,
-                            &mut depths,
-                        );
-                    }
-                } else if !self.part_selectors.is_empty() {
-                    self.collect_part_declarations(
-                        document,
-                        node,
-                        host,
-                        &exposed,
-                        pseudo,
-                        state,
-                        host_depth,
-                        values,
-                        &mut depths,
-                    );
-                }
-                let Some(host_el) = document.element(host) else {
-                    break;
-                };
-                let mappings = Document::exportparts_mappings(host_el);
-                if mappings.is_empty() {
-                    break;
-                }
-                let mut next = Vec::new();
-                for (inner_name, outer_name) in mappings {
-                    if exposed.contains(&inner_name) && !next.contains(&outer_name) {
-                        next.push(outer_name);
-                    }
-                }
-                exposed = next;
-                current = host;
-            }
+        for (host, exposed, sheet) in &parts {
+            sheet.as_deref().unwrap_or(self).collect_part_declarations(
+                document,
+                node,
+                *host,
+                exposed,
+                pseudo,
+                state,
+                document.shadow_depth(*host),
+                &mut scoped,
+            );
         }
         // presentation attributes beat user agent rules and lose to author rules
         if pseudo.is_none() {
             let author = Specificity(1 << LAYER_SHIFT, 0, 0);
             for (property, value) in attribute_hints(document, node, element) {
-                if values
+                if scoped
                     .get(property)
-                    .is_none_or(|current| current.0 < author)
+                    .is_none_or(|current| current.1 < author)
                 {
-                    values.insert(
+                    scoped.insert(
                         Cow::Borrowed(property),
-                        (PRESENTATION_HINT, 0, Cow::Owned(value.into_owned())),
+                        (node_depth, PRESENTATION_HINT, 0, value),
                     );
-                    depths.remove(property);
                 }
             }
         }
@@ -18545,8 +18472,7 @@ impl Stylesheet {
                     Specificity::INLINE
                 };
                 insert_shadow_declaration(
-                    values,
-                    &mut depths,
+                    &mut scoped,
                     Cow::Owned(declaration.property),
                     node_depth,
                     specificity,
@@ -18555,23 +18481,90 @@ impl Stylesheet {
                 );
             }
         }
+        read(
+            scoped
+                .into_iter()
+                .map(|(property, (_, spec, order, value))| (property, (spec, order, value)))
+                .collect(),
+        )
+    }
+
+    // the slots an element is assigned to whose shadow trees have ::slotted() rules
+    fn slots_with_rules(&self, document: &Document, node: NodeId) -> Vec<(NodeId, Rc<Stylesheet>)> {
+        let mut slots = Vec::new();
+        let mut assigned = document.assigned_slot(node);
+        while let Some(slot) = assigned {
+            let slot_root = document.tree_root(slot);
+            if document.shadow_host(slot_root).is_some()
+                && let Some(sheet) = self.shadow_sheet(document, slot_root)
+                && !sheet.slotted_selectors.is_empty()
+            {
+                slots.push((slot, sheet));
+            }
+            assigned = document.assigned_slot(slot);
+        }
+        slots
+    }
+
+    // the enclosing hosts whose trees have ::part() rules, with the names the element goes by
+    // there through exportparts and the sheet, or none where it is the page's own
+    fn trees_naming_part<'a>(
+        &self,
+        document: &'a Document,
+        node: NodeId,
+        element: &'a Element,
+    ) -> Vec<PartTree<'a>> {
+        let mut trees = Vec::new();
+        let Some(raw_parts) = element.attr("part") else {
+            return trees;
+        };
+        let mut exposed: Vec<&str> = raw_parts.split_ascii_whitespace().collect();
+        let mut current = node;
+        while !exposed.is_empty() {
+            let Some((host, _)) = document.shadow_host(document.tree_root(current)) else {
+                break;
+            };
+            let host_root = document.tree_root(host);
+            if document.shadow_host(host_root).is_some() {
+                if let Some(sheet) = self.shadow_sheet(document, host_root)
+                    && !sheet.part_selectors.is_empty()
+                {
+                    trees.push((host, exposed.clone(), Some(sheet)));
+                }
+            } else if !self.part_selectors.is_empty() {
+                trees.push((host, exposed.clone(), None));
+            }
+            let Some(host_el) = document.element(host) else {
+                break;
+            };
+            let mut next = Vec::new();
+            for (inner_name, outer_name) in Document::exportparts_mappings(host_el) {
+                if exposed.contains(&inner_name) && !next.contains(&outer_name) {
+                    next.push(outer_name);
+                }
+            }
+            exposed = next;
+            current = host;
+        }
+        trees
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fill_cascade_borrowed<'a>(
-        &'a self,
-        ua: &'a Stylesheet,
-        element: &'a Element,
+    fn with_borrowed_cascade<R>(
+        &self,
+        ua: &Stylesheet,
+        element: &Element,
         document: &Document,
         node: NodeId,
         pseudo: Option<PseudoElement>,
         state: &StyleState,
-        values: &mut BorrowedCascade<'a>,
-    ) {
+        read: impl FnOnce(BorrowedCascade<'_>) -> R,
+    ) -> R {
         if is_shadow_participant(document, node) {
-            self.fill_shadow_cascade_borrowed(ua, element, document, node, pseudo, state, values);
-            return;
+            return self
+                .with_borrowed_shadow_cascade(ua, element, document, node, pseudo, state, read);
         }
+        let mut values = BorrowedCascade::default();
         // the user agent's rules go in first and lose to any author rule for a property
         let target = CascadeTarget {
             element,
@@ -18582,8 +18575,8 @@ impl Stylesheet {
             host_only: false,
         };
         let ancestors = ancestor_bloom(document, node);
-        ua.collect_declarations_with_bloom(target, ancestors, values);
-        self.collect_declarations_with_bloom(target, ancestors, values);
+        ua.collect_declarations_with_bloom(target, ancestors, &mut values);
+        self.collect_declarations_with_bloom(target, ancestors, &mut values);
         // presentation attributes beat the user agent's rules and lose to every author rule
         if pseudo.is_none() {
             let author = Specificity(1 << LAYER_SHIFT, 0, 0);
@@ -18624,6 +18617,7 @@ impl Stylesheet {
                 }
             }
         }
+        read(values)
     }
 }
 
@@ -18717,31 +18711,20 @@ fn shadow_declaration_wins(
 }
 
 fn insert_shadow_declaration<'a>(
-    values: &mut BorrowedCascade<'a>,
-    depths: &mut HashMap<Cow<'a, str>, u32>,
+    scoped: &mut ShadowCascade<'a>,
     property: Cow<'a, str>,
     depth: u32,
     spec: Specificity,
     order: usize,
     value: Cow<'a, str>,
 ) {
-    let is_ua = (spec.0 & IMPORTANT) == 0 && spec.0 < (1 << LAYER_SHIFT);
-    if let Some(entry) = values.get_mut(&*property) {
-        let e_depth = depths.get(&*property).copied().unwrap_or(0);
-        if !shadow_declaration_wins((depth, spec, order), (e_depth, entry.0, entry.1)) {
-            return;
-        }
-        *entry = (spec, order, value);
-        if !is_ua && depth != 0 {
-            depths.insert(property, depth);
-        } else {
-            depths.remove(&*property);
-        }
-    } else {
-        if !is_ua && depth != 0 {
-            depths.insert(property.clone(), depth);
-        }
-        values.insert(property, (spec, order, value));
+    let wins = scoped
+        .get(&property)
+        .is_none_or(|&(e_depth, e_spec, e_order, _)| {
+            shadow_declaration_wins((depth, spec, order), (e_depth, e_spec, e_order))
+        });
+    if wins {
+        scoped.insert(property, (depth, spec, order, value));
     }
 }
 
@@ -44381,47 +44364,22 @@ mod tests {
     }
 
     #[test]
-    fn shadow_cascade_clears_stale_depth_when_light_beats_shadow() {
-        let mut values: BorrowedCascade<'_> = HashMap::default();
-        let mut depths: HashMap<Cow<'_, str>, u32> = HashMap::default();
-        let shadow_low = Specificity(1 << LAYER_SHIFT, 0, 1);
-        let light_normal = Specificity(1 << LAYER_SHIFT, 0, 0);
-        let shadow_high = Specificity(1 << LAYER_SHIFT, 1, 0);
-
-        insert_shadow_declaration(
-            &mut values,
-            &mut depths,
-            Cow::Borrowed("color"),
-            1,
-            shadow_low,
-            1,
-            Cow::Borrowed("red"),
-        );
-        assert_eq!(depths.get("color").copied(), Some(1));
-
-        // light-DOM normal beats shadow normal and removes stale depth entry
-        insert_shadow_declaration(
-            &mut values,
-            &mut depths,
-            Cow::Borrowed("color"),
-            0,
-            light_normal,
-            2,
-            Cow::Borrowed("green"),
-        );
-        assert_eq!(values["color"].2.as_ref(), "green");
-        assert!(!depths.contains_key("color"));
-
-        // another higher-specificity shadow normal must still lose to depth 0 light normal
-        insert_shadow_declaration(
-            &mut values,
-            &mut depths,
-            Cow::Borrowed("color"),
-            1,
-            shadow_high,
-            3,
-            Cow::Borrowed("blue"),
-        );
-        assert_eq!(values["color"].2.as_ref(), "green");
+    fn a_declaration_outside_a_shadow_tree_keeps_beating_those_inside() {
+        let mut scoped = ShadowCascade::default();
+        for (depth, ids, order, value, winner) in [
+            (1, 0, 1, "red", "red"),
+            (0, 0, 2, "green", "green"),
+            (1, 1, 3, "blue", "green"),
+        ] {
+            insert_shadow_declaration(
+                &mut scoped,
+                Cow::Borrowed("color"),
+                depth,
+                Specificity(1 << LAYER_SHIFT, ids, 0),
+                order,
+                Cow::Borrowed(value),
+            );
+            assert_eq!(scoped["color"].3, winner);
+        }
     }
 }
