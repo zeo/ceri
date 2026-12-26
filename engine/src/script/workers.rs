@@ -244,7 +244,7 @@ const WINDOW_INTERFACES: &str = "\
     ServiceWorkerContainer ShadowRoot StaticRange StereoPannerNode Storage StorageEvent \
     StylePropertyMap StylePropertyMapReadOnly StyleSheet StyleSheetList SubmitEvent Text \
     TextTrack TextTrackCue TextTrackCueList TextTrackList ToggleEvent TransitionEvent \
-    TreeWalker UIEvent VTTCue ValidityState ViewTransition VisualViewport WaveShaperNode \
+    TreeWalker UIEvent UserActivation VTTCue ValidityState ViewTransition VisualViewport WaveShaperNode \
     WheelEvent Window XMLDocument XMLSerializer XPathEvaluator XPathExpression XPathResult";
 
 // what a window answers by name and a worker does not have

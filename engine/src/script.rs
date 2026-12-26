@@ -133,6 +133,7 @@ mod pointer_lock;
 mod promises;
 mod ranges;
 mod realm;
+mod receivers;
 mod referrer;
 mod reflect;
 mod regexp;

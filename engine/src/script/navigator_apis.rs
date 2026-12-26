@@ -43,7 +43,7 @@ pub(super) enum NavFunction {
     DeviceJson,
     DeviceCapabilities,
     // a member of navigator.plugins or navigator.mimeTypes, which are empty as ceri has none
-    NoPlugins(&'static str),
+    NoPlugins { mimes: bool, member: &'static str },
     BarVisible,
     PostTask,
     Yield,
@@ -126,6 +126,8 @@ pub(super) struct NavigatorInterfaces {
     pub(super) picture_in_picture_window: ObjectHandle,
     pub(super) clipboard: ObjectHandle,
     pub(super) custom_elements: ObjectHandle,
+    pub(super) scheduler: ObjectHandle,
+    pub(super) bar: ObjectHandle,
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     media_error: ObjectHandle,
     pub(super) crypto_key: ObjectHandle,
@@ -184,13 +186,13 @@ pub(super) fn create(
     method(&locks, "request", NavFunction::LocksRequest, 2);
     method(&locks, "query", NavFunction::LocksQuery, 0);
     let plugins = plain(object_prototype, "PluginArray");
-    method(&plugins, "refresh", NavFunction::NoPlugins("refresh"), 0);
+    let none = |mimes: bool, member: &'static str| NavFunction::NoPlugins { mimes, member };
+    method(&plugins, "refresh", none(false, "refresh"), 0);
     let mime_types = plain(object_prototype, "MimeTypeArray");
-    for list in [&plugins, &mime_types] {
-        let length = native(NavFunction::NoPlugins("length"));
-        build.getter(list, "length", length, None);
-        method(list, "item", NavFunction::NoPlugins("item"), 1);
-        method(list, "namedItem", NavFunction::NoPlugins("namedItem"), 1);
+    for (list, mimes) in [(&plugins, false), (&mime_types, true)] {
+        build.getter(list, "length", native(none(mimes, "length")), None);
+        method(list, "item", none(mimes, "item"), 1);
+        method(list, "namedItem", none(mimes, "namedItem"), 1);
         build.method(list, "@@iterator", Native::ArrayValues, 0);
     }
     let user_activation = plain(object_prototype, "UserActivation");
@@ -448,6 +450,10 @@ pub(super) fn create(
     );
     globals.push(("OverconstrainedError", Value::Object(constructor)));
     for (prototype, name) in [
+        (&permissions, "Permissions"),
+        (&storage, "StorageManager"),
+        (&locks, "LockManager"),
+        (&user_activation, "UserActivation"),
         (&media_device_info, "MediaDeviceInfo"),
         (&input_device_info, "InputDeviceInfo"),
         (&clipboard, "Clipboard"),
@@ -493,12 +499,12 @@ pub(super) fn create(
         globals.push((name, Value::Object(constructor)));
     }
     NavigatorInterfaces {
-        permissions,
-        storage,
-        locks,
+        permissions: super::wake_lock::instance(&permissions),
+        storage: super::wake_lock::instance(&storage),
+        locks: super::wake_lock::instance(&locks),
         plugins: super::wake_lock::instance(&plugins),
         mime_types: super::wake_lock::instance(&mime_types),
-        user_activation,
+        user_activation: super::wake_lock::instance(&user_activation),
         permission_status,
         media_devices,
         input_device_info,
@@ -513,6 +519,8 @@ pub(super) fn create(
         picture_in_picture_window,
         clipboard,
         custom_elements,
+        scheduler,
+        bar,
         media_error,
         crypto_key,
         gamepad,
@@ -995,7 +1003,7 @@ impl ScriptRuntime {
                 ))))
             }
             NavFunction::JavaEnabled => Ok(Value::Bool(false)),
-            NavFunction::NoPlugins(member) => Ok(match member {
+            NavFunction::NoPlugins { member, .. } => Ok(match member {
                 "length" => Value::Number(0.0),
                 "refresh" => Value::Undefined,
                 _ => Value::Null,

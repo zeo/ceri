@@ -69,7 +69,7 @@ pub(super) struct AnimInterfaces {
     transition_prototype: ObjectHandle,
     css_prototype: ObjectHandle,
     effect_prototype: ObjectHandle,
-    timeline: ObjectHandle,
+    pub(super) timeline: ObjectHandle,
 }
 
 struct AnimState {

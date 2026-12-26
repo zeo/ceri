@@ -76,7 +76,7 @@ pub(super) struct TextTrackInterfaces {
     text_track_list: ObjectHandle,
     text_track: ObjectHandle,
     text_track_cue_list: ObjectHandle,
-    vtt_cue: ObjectHandle,
+    pub(super) vtt_cue: ObjectHandle,
 }
 
 struct TextTrackData {

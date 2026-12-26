@@ -21406,6 +21406,58 @@ b</code></pre>
     }
 
     #[test]
+    fn functions_refuse_objects_of_another_interface() {
+        let logs = logged(
+            "<p>x</p>",
+            r#"
+            const read = (type, key, object, ...given) => {
+                const { get, value } = Object.getOwnPropertyDescriptor(type.prototype, key);
+                try { return (get ?? value).call(object, ...given); } catch (error) { return error.message; }
+            };
+            const rect = new DOMRect(1, 2, 3, 4);
+            console.log(read(DOMRectReadOnly, "right", rect), read(DOMRectReadOnly, "right", { x: 1, width: 3 }));
+            console.log(read(VisualViewport, "scale", visualViewport), read(VisualViewport, "scale", {}));
+            console.log(read(FontFaceSet, "size", document.fonts), read(FontFaceSet, "size", new Set()));
+            console.log(read(PluginArray, "length", navigator.plugins), read(PluginArray, "length", navigator.mimeTypes));
+            console.log(read(TextEncoder, "encoding", new TextEncoder()), read(TextEncoder, "encoding", {}));
+            console.log(read(DOMImplementation, "hasFeature", document.implementation), read(DOMImplementation, "hasFeature", document));
+            console.log(read(UserActivation, "isActive", navigator.userActivation), read(UserActivation, "isActive", undefined));
+            for (const [name, object] of Object.entries({
+                Permissions: navigator.permissions, StorageManager: navigator.storage,
+                LockManager: navigator.locks, UserActivation: navigator.userActivation,
+            })) {
+                const type = window[name];
+                console.log(name, object instanceof type, String(object), Object.keys(object).length, Object.hasOwn(object, "query"));
+            }
+            read(MediaDevices, "enumerateDevices", {}).catch((error) => console.log(error.name, error.message));
+            read(Permissions, "query", {}, { name: "camera" }).catch((error) => console.log(error.name, error.message));
+            navigator.permissions.query({ name: "camera" }).then((status) => console.log(status.state));
+            scheduler.postTask(() => 1).constructor === Promise && console.log("posted");
+            "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "4 Illegal invocation",
+                "1 Illegal invocation",
+                "0 Illegal invocation",
+                "0 Illegal invocation",
+                "utf-8 Illegal invocation",
+                "true Illegal invocation",
+                "false Illegal invocation",
+                "Permissions true [object Permissions] 0 false",
+                "StorageManager true [object StorageManager] 0 false",
+                "LockManager true [object LockManager] 0 false",
+                "UserActivation true [object UserActivation] 0 false",
+                "posted",
+                "TypeError Illegal invocation",
+                "TypeError Illegal invocation",
+                "denied",
+            ]
+        );
+    }
+
+    #[test]
     fn methods_of_a_frame_work_on_the_objects_of_the_page_and_the_other_way_round() {
         let logs = logged(
             r#"<iframe id=f srcdoc="<p>x</p>"></iframe>"#,

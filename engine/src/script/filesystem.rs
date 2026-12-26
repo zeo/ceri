@@ -600,7 +600,7 @@ pub(super) enum FileMember {
 pub(super) struct FileSystemInterfaces {
     file: ObjectHandle,
     directory: ObjectHandle,
-    writable: ObjectHandle,
+    pub(super) writable: ObjectHandle,
     sync: ObjectHandle,
     listing: ObjectHandle,
     sync_constructor: ObjectHandle,

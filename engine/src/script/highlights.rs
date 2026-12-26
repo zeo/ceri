@@ -25,7 +25,7 @@ pub(super) enum HighlightMember {
 
 pub(super) struct HighlightInterfaces {
     pub(super) highlight: ObjectHandle,
-    registry: ObjectHandle,
+    pub(super) registry: ObjectHandle,
     entries: Rc<RefCell<Collection>>,
 }
 

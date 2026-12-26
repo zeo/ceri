@@ -83,7 +83,7 @@ impl FaceState {
 
 pub(super) struct FontInterfaces {
     face: ObjectHandle,
-    set: ObjectHandle,
+    pub(super) set: ObjectHandle,
 }
 
 fn native(member: FontMember) -> Native {

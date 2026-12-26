@@ -168,7 +168,7 @@ impl RuleState {
 }
 
 pub(super) struct CssomInterfaces {
-    sheet: ObjectHandle,
+    pub(super) sheet: ObjectHandle,
     rules: Vec<(&'static str, ObjectHandle)>,
     rule: ObjectHandle,
     rule_list: ObjectHandle,

@@ -48,7 +48,7 @@ impl PerfObserver {
 pub(super) struct PerfInterfaces {
     observer: ObjectHandle,
     list: ObjectHandle,
-    reporting: ObjectHandle,
+    pub(super) reporting: ObjectHandle,
     // by EntryInterface
     pub(super) entries: Vec<ObjectHandle>,
 }

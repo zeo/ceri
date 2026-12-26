@@ -24,10 +24,10 @@ pub(crate) enum ShapeMember {
 
 pub(super) struct ShapeInterfaces {
     rect: ObjectHandle,
-    rect_read_only: ObjectHandle,
+    pub(super) rect_read_only: ObjectHandle,
     point: ObjectHandle,
     pub(super) point_read_only: ObjectHandle,
-    quad: ObjectHandle,
+    pub(super) quad: ObjectHandle,
 }
 
 const RECT: [&str; 4] = ["x", "y", "width", "height"];

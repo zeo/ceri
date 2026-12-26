@@ -930,7 +930,6 @@ const HOST_INTERFACES: &[&str] = &[
     "TextMetrics",
     "IdleDeadline",
     "Lock",
-    "LockManager",
     "CanvasRenderingContext2D",
     "OffscreenCanvasRenderingContext2D",
     "ElementInternals",
@@ -3421,10 +3420,6 @@ fn init_platform_web_apis(
     let navigator_apis =
         super::navigator_apis::create(build, object_prototype, event_target_prototype, globals);
     navigator_apis
-        .locks
-        .borrow_mut()
-        .set_prototype(Some(hosts["LockManager"].clone()));
-    navigator_apis
         .overconstrained_error
         .borrow_mut()
         .set_prototype(Some(hosts["DOMException"].clone()));
@@ -5234,6 +5229,9 @@ impl ScriptRuntime {
         this: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
+        if let Some(answer) = self.wrong_receiver(native, &this) {
+            return answer;
+        }
         match native {
             Native::Dom(member) => self.call_dom(*member, this, arguments),
             Native::HtmlCollectionLength => match this {
