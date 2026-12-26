@@ -176,10 +176,12 @@ impl Closure {
                 FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor
             )
         {
-            return code
-                .shared_closure
-                .get_or_init(|| Rc::new(Self::new(code.clone(), None)))
-                .clone();
+            if let Some(closure) = code.shared_closure.borrow().upgrade() {
+                return closure;
+            }
+            let closure = Rc::new(Self::new(code.clone(), None));
+            code.shared_closure.replace(Rc::downgrade(&closure));
+            return closure;
         }
         let closure = Rc::new(Self::new(code, scope));
         if let Some(home) = home {

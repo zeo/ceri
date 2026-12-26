@@ -30974,6 +30974,22 @@ mod tests {
     }
 
     #[test]
+    fn code_that_made_closures_goes_with_its_page() {
+        let source = "function f() { return 1 } const g = [() => f(), () => f()]; g[0]() + g[1]()";
+        let script = parser::parse_script(source).unwrap();
+        let code = compiler::Compiler::new(source)
+            .compile_script(&script)
+            .unwrap();
+        let mut runtime = ScriptRuntime::new(document("<p></p>"));
+        runtime.run_script_code(code.clone()).unwrap();
+        drop(runtime);
+        let children = code.children.iter().map(Rc::downgrade).collect::<Vec<_>>();
+        assert!(children.len() >= 3);
+        drop(code);
+        assert!(children.iter().all(|child| child.upgrade().is_none()));
+    }
+
+    #[test]
     fn a_style_set_to_its_current_value_queues_no_mutation() {
         let doc =
             document("<div id='a' style='color: red; display: block'></div><div id='b'></div>");
