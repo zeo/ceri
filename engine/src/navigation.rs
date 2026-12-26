@@ -26073,6 +26073,53 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn what_a_page_script_writes_before_the_body_shows() {
+        let mut resources = bundle(
+            r#"<!doctype html><style>p{margin:0;height:20px}</style>
+            <script>[1, 2].forEach(n => document.write(`<p>${n}</p>`))</script>
+            <script src=/more.js></script><p>4</p><script>
+                console.log([...document.body.children].map((node) => node.nodeName).join());
+                console.log([...document.querySelectorAll("p")].map((p) => p.textContent + "@" + (p.offsetTop - document.body.offsetTop)).join());
+            </script>"#,
+        );
+        let more = b"document.write('<p>3</p>')".to_vec();
+        resources
+            .insert("/more.js", "text/javascript", more)
+            .unwrap();
+        let mut browser = Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(
+            browser.console_logs(),
+            ["P,P,SCRIPT,P,P,SCRIPT", "1@0,2@20,3@40,4@60"]
+        );
+    }
+
+    #[test]
+    fn a_body_a_head_script_starts_keeps_what_the_page_gives_it() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html><html><head><script>
+                document.write("<meta><i></i>");
+                document.write("<b></b>");
+            </script><style></style><script>document.write("<u></u>")</script></head>
+            <body class=page><div><script>document.write("<s></s>")</script><q></q></div><script>
+                const names = (part) => [...part.children].map((node) => node.nodeName).join();
+                console.log(names(document.documentElement), document.head.lastChild.nodeName);
+                console.log(names(document.body), names(document.querySelector("div")));
+                console.log(document.body.nextSibling);
+            </script></body></html>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(
+            browser.console_logs(),
+            [
+                "HEAD,BODY META",
+                "I,B,STYLE,SCRIPT,U,DIV,SCRIPT SCRIPT,S,Q",
+                "null",
+            ]
+        );
+    }
+
+    #[test]
     fn a_page_script_writes_markup_where_the_parser_stands() {
         let mut resources = bundle(
             r#"<!doctype html><html><head><script>

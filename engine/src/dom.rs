@@ -3064,6 +3064,31 @@ impl Document {
         self.document_child_named(document, "head")
     }
 
+    // whether markup may hold a node in the head without ending it
+    pub(crate) fn belongs_in_head(&self, id: NodeId) -> bool {
+        match self.kind(id) {
+            Some(NodeKind::Element(element)) => {
+                element.namespace == Namespace::Html
+                    && matches!(
+                        element.name.as_str(),
+                        "base"
+                            | "basefont"
+                            | "bgsound"
+                            | "link"
+                            | "meta"
+                            | "noframes"
+                            | "noscript"
+                            | "script"
+                            | "style"
+                            | "template"
+                            | "title"
+                    )
+            }
+            Some(NodeKind::Text(text)) => text.trim_ascii().is_empty(),
+            _ => true,
+        }
+    }
+
     pub fn title(&self) -> Option<String> {
         self.title_of(self.root)
     }

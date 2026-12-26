@@ -1464,7 +1464,7 @@ impl ScriptRuntime {
         }
     }
 
-    fn place_written(&mut self, script: FrameScript) -> Result<(), ScriptError> {
+    fn place_written(&mut self, mut script: FrameScript) -> Result<(), ScriptError> {
         if script.written.is_empty() || script.depth == WRITE_DEPTH {
             return Ok(());
         }
@@ -1472,19 +1472,20 @@ impl ScriptRuntime {
             .document
             .borrow_mut()
             .parse_fragment_in(Some(script.parent), &script.written);
-        self.insert_written(&script, fragment)
+        self.insert_written(&mut script, fragment)
     }
 
     fn insert_written(
         &mut self,
-        script: &FrameScript,
+        script: &mut FrameScript,
         fragment: NodeId,
     ) -> Result<(), ScriptError> {
         self.load_images_in(fragment);
+        let mut added = self.leave_head(script, fragment)?;
         let next = script
             .next
             .filter(|&next| self.document.borrow().parent(next) == Some(script.parent));
-        let added = self.insert_node(script.parent, fragment, next)?;
+        added.extend(self.insert_node(script.parent, fragment, next)?);
         self.run_element_reactions()?;
         let scripts: Vec<_> = {
             let document = self.document.borrow();
@@ -1498,6 +1499,53 @@ impl ScriptRuntime {
             self.run_markup_script(script.root, node, script.depth + 1)?;
         }
         Ok(())
+    }
+
+    // written markup that can't stand in a head ends it, as it would where the script stands: it
+    // goes into the body, ahead of what followed the script, which moves there too. returns
+    // what came before it, which stays in the head
+    fn leave_head(
+        &mut self,
+        script: &mut FrameScript,
+        fragment: NodeId,
+    ) -> Result<Vec<NodeId>, ScriptError> {
+        let head = script.parent;
+        let (written, split) = {
+            let document = self.document.borrow();
+            if document.head_of(script.root) != Some(head) {
+                return Ok(Vec::new());
+            }
+            let written = document.children(fragment).to_vec();
+            let split = written
+                .iter()
+                .position(|&node| !document.belongs_in_head(node));
+            (written, split)
+        };
+        let Some(split) = split else {
+            return Ok(Vec::new());
+        };
+        let body = self.document.borrow().body_of(script.root);
+        let Some(body) = body.or_else(|| self.start_body(script.root, head)) else {
+            return Ok(Vec::new());
+        };
+        let mut document = self.document.borrow_mut();
+        let headed = document.create_fragment();
+        for &node in &written[..split] {
+            let moved = document.append_child(headed, node);
+            moved.expect("a parsed node fits in a fragment");
+        }
+        let siblings = document.children(head);
+        let next = (script.next).and_then(|next| siblings.iter().position(|&node| node == next));
+        let rest = next.map_or_else(Vec::new, |next| siblings[next..].to_vec());
+        let first = document.children(body).first().copied();
+        for &node in &rest {
+            let moved = document.insert_before(body, node, first);
+            moved.expect("what a head holds fits in a body");
+        }
+        drop(document);
+        script.parent = body;
+        script.next = rest.first().copied().or(first);
+        self.insert_node(head, headed, None)
     }
 
     // the scripts of a frame's markup that have yet to run, then the events that end its load
@@ -1613,7 +1661,7 @@ impl ScriptRuntime {
         let mut outcome = Ok(());
         if let Some(fragment) = whole {
             script.written.clear();
-            outcome = self.insert_written(&script, fragment);
+            outcome = self.insert_written(&mut script, fragment);
         }
         self.frame_script = Some(script);
         outcome.map(|()| true)
@@ -2139,6 +2187,35 @@ mod tests {
              console.log([...f.contentDocument.body.children].map(e => e.tagName).join());",
         );
         assert_eq!(logs, ["7", "B,SCRIPT,I,SCRIPT,U"]);
+    }
+
+    #[test]
+    fn what_a_script_in_the_head_writes_goes_where_it_belongs() {
+        let (_, logs) = page(
+            "<iframe id=f></iframe>",
+            "const d = f.contentDocument;
+             const show = markup => {
+                 d.open();
+                 d.write(markup);
+                 d.close();
+                 const names = part => [...part.children].map(e => e.id || e.localName).join();
+                 console.log(names(d.head) + '|' + names(d.body));
+             };
+             const write = text => '<script>' + text + '<\\/script>';
+             show('<style></style>' + write('[1, 2].forEach(n => document.write(`<p id=p${n}></p>`))'));
+             show(write('document.write(`<meta><title>t</title> <p></p><link>`)') + '<style></style>' + write('document.write(`<i></i>`)') + '<b></b>');
+             show('<head>' + write('document.write(`<meta>`); document.write(`<u></u>`)') + '<style></style></head><body><b></b>');
+             show(write('document.write(`<meta>`)') + '<style></style><b></b>');",
+        );
+        assert_eq!(
+            logs,
+            [
+                "style,script|p1,p2",
+                "script,meta,title|p,link,style,script,i,b",
+                "script,meta|u,style,b",
+                "script,meta,style|b",
+            ]
+        );
     }
 
     #[test]

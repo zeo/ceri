@@ -42,6 +42,44 @@ impl ScriptRuntime {
         document.take_orphans();
     }
 
+    // puts the page's body in while a script in the head still holds it back, with what is left
+    // of the head to go into it, then what it held itself
+    pub(super) fn start_body(&mut self, root: NodeId, head: NodeId) -> Option<NodeId> {
+        let mut document = self.document.borrow_mut();
+        if root != document.root() {
+            return None;
+        }
+        let html = document.document_element_of(root)?;
+        let (group, index) = self.unparsed.iter().enumerate().find_map(|(group, held)| {
+            let index = held.iter().position(|&(parent, node)| {
+                parent == html && document.element(node).is_some_and(|it| it.name == "body")
+            })?;
+            Some((group, index))
+        })?;
+        let body = self.unparsed[group][index].1;
+        self.retained_orphans.extend(document.take_orphans());
+        let children = document.children(body).to_vec();
+        for &child in &children {
+            document.remove(child);
+        }
+        // these are on their way in and not left behind
+        document.take_orphans();
+        let children = children.into_iter().map(|child| (body, child));
+        self.unparsed[group].splice(index..=index, children);
+        for (parent, _) in &mut self.unparsed[group][..index] {
+            if *parent == html {
+                *parent = body;
+            }
+        }
+        for (parent, _) in self.unparsed.iter_mut().flatten() {
+            if *parent == head {
+                *parent = body;
+            }
+        }
+        document.append_child(html, body).ok()?;
+        Some(body)
+    }
+
     // puts back what the parser meets between a script that has run and the next one
     pub(crate) fn parse_on(&mut self) {
         let Some(held) = self.unparsed.pop() else {
