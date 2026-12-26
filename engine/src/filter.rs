@@ -324,15 +324,11 @@ pub(crate) fn blur_xy_edge(
     let sx = sigma_x.clamp(0.0, MAX_SIGMA);
     let sy = sigma_y.clamp(0.0, MAX_SIGMA);
     if edge == EdgeMode::None || width == 0 || height == 0 {
-        if let Some(mut pass) = ThreeBox::new(sx) {
-            for row in 0..height {
-                pass.pass(pixels, (row * width, 1), width);
-            }
+        if let Some(pass) = ThreeBox::new(sx) {
+            pass.rows(pixels, (width, height));
         }
-        if let Some(mut pass) = ThreeBox::new(sy) {
-            for column in 0..width {
-                pass.pass(pixels, (column, width), height);
-            }
+        if let Some(pass) = ThreeBox::new(sy) {
+            pass.columns(pixels, (width, height));
         }
         return;
     }
@@ -368,15 +364,11 @@ pub(crate) fn blur_xy_edge(
             padded[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
         }
     }
-    if let Some(mut pass) = ThreeBox::new(sx) {
-        for row in 0..ph {
-            pass.pass(&mut padded, (row * pw, 1), pw);
-        }
+    if let Some(pass) = ThreeBox::new(sx) {
+        pass.rows(&mut padded, (pw, ph));
     }
-    if let Some(mut pass) = ThreeBox::new(sy) {
-        for column in 0..pw {
-            pass.pass(&mut padded, (column, pw), ph);
-        }
+    if let Some(pass) = ThreeBox::new(sy) {
+        pass.columns(&mut padded, (pw, ph));
     }
     for row in 0..height {
         let src = ((row + pad_y) * pw + pad_x) * 4;
@@ -645,7 +637,7 @@ const MAX_SIGMA: f32 = 135.0;
 pub(crate) const MAX_SHADOW_SIGMA: f32 = 532.0;
 
 fn blur(pixels: &mut [u8], (width, height): (usize, usize), sigma: f32, mirrored: bool) {
-    let Some(mut pass) = ThreeBox::new(sigma.min(MAX_SIGMA)) else {
+    let Some(pass) = ThreeBox::new(sigma.min(MAX_SIGMA)) else {
         return;
     };
     if !mirrored {
@@ -749,13 +741,15 @@ fn drop_shadow_xy(
 // gaussian, with the sums kept whole between passes; chromium builds skia to take this path
 // for small blurs too
 struct ThreeBox {
+    window: usize,
     border: usize,
     factor: u64,
     half: u32,
-    trailing: [Vec<[u32; 4]>; 3],
-    line: Vec<[u8; 4]>,
-    output: Vec<[u8; 4]>,
 }
+
+// how many lines a pass takes side by side, and their channels
+const LINES: usize = 8;
+const LANES: usize = LINES * 4;
 
 impl ThreeBox {
     fn new(sigma: f32) -> Option<Self> {
@@ -767,6 +761,7 @@ impl ThreeBox {
         let odd = window % 2 == 1;
         let divisor = (window * window * window + if odd { 0 } else { window * window }) as u32;
         Some(Self {
+            window,
             border: if odd {
                 3 * ((window - 1) / 2)
             } else {
@@ -774,76 +769,102 @@ impl ThreeBox {
             },
             factor: (f64::from(divisor).recip() * 4_294_967_296.0).round() as u64,
             half: divisor.div_ceil(2),
-            trailing: [
-                vec![[0; 4]; window - 1],
-                vec![[0; 4]; window - 1],
-                vec![[0; 4]; if odd { window - 1 } else { window }],
-            ],
-            line: Vec::new(),
-            output: Vec::new(),
         })
     }
 
     // rows first, then columns, each read past its ends as transparent
-    fn blur(&mut self, pixels: &mut [u8], (width, height): (usize, usize)) {
-        for row in 0..height {
-            self.pass(pixels, (row * width, 1), width);
-        }
-        for column in 0..width {
-            self.pass(pixels, (column, width), height);
-        }
+    fn blur(&self, pixels: &mut [u8], size: (usize, usize)) {
+        self.rows(pixels, size);
+        self.columns(pixels, size);
     }
 
-    fn pass(&mut self, pixels: &mut [u8], (start, stride): (usize, usize), length: usize) {
-        let pixel = |index: usize| (start + index * stride) * 4;
-        self.line.clear();
-        self.line.extend((0..length).map(|index| {
-            let at = pixel(index);
-            [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
-        }));
-        self.sweep();
-        for (index, value) in self.output.iter().enumerate() {
-            let at = pixel(index);
-            pixels[at..at + 4].copy_from_slice(value);
+    fn rows(&self, pixels: &mut [u8], (width, height): (usize, usize)) {
+        self.lines(pixels, (width, 1), (height, width));
+    }
+
+    fn columns(&self, pixels: &mut [u8], (width, height): (usize, usize)) {
+        self.lines(pixels, (height, width), (width, 1));
+    }
+
+    // blurs a number of lines, given the length of each and the step between its pixels, and
+    // how many there are and the step from one to the next
+    fn lines(
+        &self,
+        pixels: &mut [u8],
+        (length, along): (usize, usize),
+        (count, across): (usize, usize),
+    ) {
+        let mut line = vec![[0_u8; LANES]; length];
+        let mut trailing = [
+            vec![[0_u32; LANES]; self.window - 1],
+            vec![[0; LANES]; self.window - 1],
+            vec![[0; LANES]; self.window - self.window % 2],
+        ];
+        for first in (0..count).step_by(LINES) {
+            let taken = LINES.min(count - first);
+            for (index, values) in line.iter_mut().enumerate() {
+                for (nth, value) in values.as_chunks_mut::<4>().0[..taken]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let at = ((first + nth) * across + index * along) * 4;
+                    value.copy_from_slice(&pixels[at..at + 4]);
+                }
+            }
+            self.sweep(&mut line, &mut trailing);
+            for (index, values) in line.iter().enumerate() {
+                for (nth, value) in values.as_chunks::<4>().0[..taken].iter().enumerate() {
+                    let at = ((first + nth) * across + index * along) * 4;
+                    pixels[at..at + 4].copy_from_slice(value);
+                }
+            }
         }
     }
 
     // each output pixel trails its leading edge by the border, so the line is fed that far
     // past its end
-    fn sweep(&mut self) {
-        let [first, second, third] = &mut self.trailing;
+    fn sweep(&self, line: &mut [[u8; LANES]], trailing: &mut [Vec<[u32; LANES]>; 3]) {
+        let [first, second, third] = trailing;
         for buffer in [&mut *first, &mut *second, &mut *third] {
-            buffer.fill([0; 4]);
+            buffer.fill([0; LANES]);
         }
         let mut cursors = [0_usize; 3];
-        let mut sums = [[0_u32; 4], [0; 4], [self.half; 4]];
-        self.output.clear();
-        for step in 0..self.line.len() + self.border {
-            let edge = self
-                .line
+        let mut sums = [[0_u32; LANES], [0; LANES], [self.half; LANES]];
+        for step in 0..line.len() + self.border {
+            let edge = line
                 .get(step)
-                .map_or([0; 4], |value| value.map(u32::from));
-            let mut blurred = [0_u8; 4];
-            for channel in 0..4 {
-                sums[0][channel] += edge[channel];
-                sums[1][channel] += sums[0][channel];
-                sums[2][channel] += sums[1][channel];
-                blurred[channel] = ((u64::from(sums[2][channel]) * self.factor) >> 32) as u8;
+                .map_or([0; LANES], |value| value.map(u32::from));
+            let [one, two, three] = &mut sums;
+            for lane in 0..LANES {
+                one[lane] += edge[lane];
+                two[lane] += one[lane];
+                three[lane] += two[lane];
+            }
+            // written behind the edge being read
+            if step >= self.border {
+                let blurred = &mut line[step - self.border];
+                for lane in 0..LANES {
+                    blurred[lane] = ((u64::from(three[lane]) * self.factor) >> 32) as u8;
+                }
             }
             // each sum drops its trailing edge, which the next sum stored before dropping its own
-            for (level, buffer) in [(2, &mut *third), (1, &mut *second), (0, &mut *first)] {
-                let trailing = std::mem::replace(
-                    &mut buffer[cursors[level]],
-                    if level == 0 { edge } else { sums[level - 1] },
-                );
-                for channel in 0..4 {
-                    sums[level][channel] -= trailing[channel];
+            let drop = |sum: &mut [u32; LANES],
+                        buffer: &mut [[u32; LANES]],
+                        cursor: &mut usize,
+                        stored: &[u32; LANES]| {
+                let slot = &mut buffer[*cursor];
+                for lane in 0..LANES {
+                    sum[lane] -= slot[lane];
                 }
-                cursors[level] = (cursors[level] + 1) % buffer.len();
-            }
-            if step >= self.border {
-                self.output.push(blurred);
-            }
+                *slot = *stored;
+                *cursor += 1;
+                if *cursor == buffer.len() {
+                    *cursor = 0;
+                }
+            };
+            drop(three, third, &mut cursors[2], two);
+            drop(two, second, &mut cursors[1], one);
+            drop(one, first, &mut cursors[0], &edge);
         }
     }
 }
@@ -851,6 +872,37 @@ impl ThreeBox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_blurred_side_by_side_match_each_alone() {
+        let size = (13_usize, 21_usize);
+        let pixels = (0..size.0 * size.1 * 4)
+            .map(|index| (index * 7919 % 251) as u8)
+            .collect::<Vec<_>>();
+        for sigma in [0.8, 1.4, 2.5] {
+            let pass = ThreeBox::new(sigma).expect("the blur should not be an identity");
+            let mut rows = pixels.clone();
+            pass.rows(&mut rows, size);
+            for (row, line) in pixels.chunks(size.0 * 4).enumerate() {
+                let mut alone = line.to_vec();
+                pass.rows(&mut alone, (size.0, 1));
+                assert_eq!(alone, rows[row * size.0 * 4..][..size.0 * 4], "row {row}");
+            }
+            let turn = |from: &[u8], (width, height): (usize, usize)| {
+                (0..width * height)
+                    .flat_map(|at| {
+                        let index = (at % height * width + at / height) * 4;
+                        from[index..index + 4].to_vec()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut columns = pixels.clone();
+            pass.columns(&mut columns, size);
+            let mut turned = turn(&pixels, size);
+            pass.rows(&mut turned, (size.1, size.0));
+            assert_eq!(turn(&columns, size), turned);
+        }
+    }
 
     fn line_alpha(line: &[u8], sigma: f32, mirrored: bool) -> Vec<u8> {
         let mut pixels = line
@@ -862,7 +914,7 @@ mod tests {
         } else {
             ThreeBox::new(sigma)
                 .expect("the blur should not be an identity")
-                .pass(&mut pixels, (0, 1), line.len());
+                .rows(&mut pixels, (line.len(), 1));
         }
         pixels
             .as_chunks::<4>()

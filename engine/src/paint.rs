@@ -11112,7 +11112,8 @@ fn paint_context(
     let rect = visual_rect_for(layout_box, ancestor_offset);
     let backdrop_for_layer = if skip.is_none() && has_backdrop {
         if needs_own_filter || needs_group_layer {
-            capture_backdrop_layer(canvas, layout_box, images, rect)
+            DeviceBounds::of(canvas, rect, None)
+                .and_then(|all| capture_backdrop_layer(canvas, layout_box, images, (rect, all)))
         } else {
             paint_backdrop(canvas, layout_box, images, rect, clip, opacity);
             None
@@ -11423,11 +11424,12 @@ fn clip_backdrop_layer(
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
+// the filtered backdrop of a box, right at least within the bounds that will show
 fn capture_backdrop_layer(
     canvas: &Canvas,
     layout_box: &LayoutBox,
     images: &[ImageLayer],
-    rect: Rect,
+    (rect, shown): (Rect, DeviceBounds),
 ) -> Option<Canvas> {
     let filters = layout_box.filters.backdrop();
     if filters.is_empty() {
@@ -11440,7 +11442,18 @@ fn capture_backdrop_layer(
     {
         return None;
     }
-    let input = DeviceBounds::of(canvas, rect, None)?;
+    let whole = DeviceBounds::of(canvas, rect, None)?;
+    // a pixel shows only what lies within the filters' reach of it
+    let reach = (crate::filter::reach(filters) * canvas.scale).ceil() as u32 + 1;
+    let input = DeviceBounds {
+        left: whole.left.max(shown.left.saturating_sub(reach)),
+        top: whole.top.max(shown.top.saturating_sub(reach)),
+        right: whole.right.min(shown.right.saturating_add(reach)),
+        bottom: whole.bottom.min(shown.bottom.saturating_add(reach)),
+    };
+    if input.left >= input.right || input.top >= input.bottom {
+        return None;
+    }
     let mut layer = canvas.layer(input);
     let row_bytes = layer.width as usize * 4;
     let stride = canvas.width as usize * 4;
@@ -11460,7 +11473,14 @@ fn capture_backdrop_layer(
     }
     for row in 0..layer.height {
         let row_start = row as usize * row_bytes;
+        let inside = match has_clip_or_mask {
+            true => 0..0,
+            false => shape.whole_run((input.top + row) as f32 + 0.5, input.left..input.right),
+        };
         for col in 0..layer.width {
+            if inside.contains(&(input.left + col)) {
+                continue;
+            }
             let center = (
                 (input.left + col) as f32 + 0.5,
                 (input.top + row) as f32 + 0.5,
@@ -11551,7 +11571,7 @@ fn paint_backdrop(
     let Some(shown) = DeviceBounds::of(canvas, rect, clip) else {
         return;
     };
-    let Some(layer) = capture_backdrop_layer(canvas, layout_box, images, rect) else {
+    let Some(layer) = capture_backdrop_layer(canvas, layout_box, images, (rect, shown)) else {
         return;
     };
     canvas.composite(layer, shown, opacity);
