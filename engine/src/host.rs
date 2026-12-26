@@ -1420,6 +1420,9 @@ fn run_live_engine_worker(
     // whether the page as it loaded, or as its last scripts left it, has yet to be drawn
     let mut fresh = true;
     let mut announced = false;
+    // when the window was told of a turn that took a while, and how long that took: it has as
+    // long to ask for its frame before the page runs on, so a busy page runs once a frame
+    let mut offered: Option<(Instant, Duration)> = None;
     let mut held = None;
     let mut last_frame: Option<Instant> = None;
     // renders asked for before their frame slot opens
@@ -1438,6 +1441,8 @@ fn run_live_engine_worker(
     const SCRIPTS_WITHIN: Duration = Duration::from_millis(500);
     // the least they run before the window has a turn
     const SCRIPTS_TURN: Duration = Duration::from_millis(100);
+    // a turn quicker than this is taken again sooner than the window could ask
+    const LONG_TURN: Duration = Duration::from_millis(8);
     let mut failed_at: Option<Instant> = None;
     // whether work from another thread waits for the page's next turn
     let mut woken = false;
@@ -1495,6 +1500,10 @@ fn run_live_engine_worker(
                 })
             }))
             .min();
+        let wait = match offered.filter(|_| !unfinished) {
+            Some((at, within)) if at.elapsed() < within => Some(within - at.elapsed()),
+            _ => wait,
+        };
         let waiting = Instant::now();
         let command = match held.take().or_else(|| queued.borrow_mut().pop_front()) {
             Some(command) => Some(command),
@@ -1606,7 +1615,12 @@ fn run_live_engine_worker(
                     || command
                         .as_ref()
                         .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }))));
-        if !skip_pre_tick {
+        // the frame of the turn the page has just taken
+        let in_turn = matches!(command, Some(EngineWorkerCommand::Render { .. }))
+            && offered.is_some_and(|(at, within)| at.elapsed() < within + LONG_TURN);
+        offered = None;
+        let turn = Instant::now();
+        if !skip_pre_tick && !in_turn {
             woken = false;
             let gone = last_tick.elapsed().as_millis() as u64;
             last_tick += Duration::from_millis(gone);
@@ -1623,9 +1637,10 @@ fn run_live_engine_worker(
                 send(EngineWorkerEvent::Failed(error));
                 break;
             }
-        } else {
+        } else if !in_turn {
             last_tick = Instant::now();
         }
+        let turn = turn.elapsed();
         let slot_open = last_frame.is_none_or(|at| at.elapsed() >= frame);
         let command = match command {
             Some(EngineWorkerCommand::Render { request_id })
@@ -1751,6 +1766,7 @@ fn run_live_engine_worker(
             && failed_at.is_none_or(|at| at.elapsed() >= RETRY_AFTER)
         {
             announced = true;
+            offered = (turn >= LONG_TURN).then(|| (Instant::now(), turn.min(frame)));
             if !send(EngineWorkerEvent::Invalidated) {
                 break;
             }
@@ -9803,6 +9819,57 @@ b
         let (turns, code) = failed.split_once(' ').expect("both");
         assert_eq!(code, "4");
         assert!(turns.parse::<u32>().expect("a count") >= 5, "{turns}");
+        worker.shutdown();
+    }
+
+    #[test]
+    fn a_busy_page_runs_one_turn_a_frame() {
+        let page = || {
+            let mut resources = ResourceBundle::default();
+            let body = "<body><script>
+                let turns = 0;
+                requestAnimationFrame(function turn() {
+                    turns++;
+                    const until = performance.now() + 30;
+                    while (performance.now() < until);
+                    document.body.style.background = `rgb(0, 0, ${turns})`;
+                    requestAnimationFrame(turn);
+                });
+                </script>";
+            resources.insert("/", "text/html", body).expect("a page");
+            Ok(Browser::new(resources))
+        };
+        let view = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        let mut worker = EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker");
+        worker
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate");
+        worker.render().expect("render");
+        let started = Instant::now();
+        let mut frames = 0;
+        while started.elapsed() < Duration::from_millis(1500) {
+            for event in worker.poll() {
+                match event {
+                    EngineWorkerEvent::Invalidated => {
+                        worker.render().expect("render");
+                    }
+                    EngineWorkerEvent::Frame { .. } => frames += 1,
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        worker.evaluate("turns").expect("evaluate");
+        let turns = wait_for(&mut worker, |event| match event {
+            EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+            _ => None,
+        });
+        let turns = turns.expect("a count").parse::<u32>().expect("a count");
+        assert!(frames >= 5, "{frames}");
+        assert!(turns <= frames + frames / 2 + 3, "{turns} {frames}");
         worker.shutdown();
     }
 
