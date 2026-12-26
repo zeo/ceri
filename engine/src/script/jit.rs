@@ -245,11 +245,9 @@ impl CallIcPair {
 
     #[inline(always)]
     fn select_slot(&mut self, handle: u64) -> &mut CallIc {
-        for idx in 0..4 {
-            if self.entries[idx].kind == CALL_IC_EMPTY || self.entries[idx].callee_handle == handle
-            {
-                return &mut self.entries[idx];
-            }
+        let fits = |entry: &CallIc| entry.kind == CALL_IC_EMPTY || entry.callee_handle == handle;
+        if let Some(idx) = self.entries.iter().position(fits) {
+            return &mut self.entries[idx];
         }
         let idx = (self.next & 3) as usize;
         self.next = self.next.wrapping_add(1);
@@ -5279,7 +5277,7 @@ extern "sysv64-unwind" fn leaf_call_dom(
     }
 }
 
-extern "C" fn helper_rem_f64(a: f64, b: f64) -> f64 {
+extern "sysv64-unwind" fn helper_rem_f64(a: f64, b: f64) -> f64 {
     a % b
 }
 
