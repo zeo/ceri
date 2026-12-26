@@ -5936,6 +5936,11 @@ impl ScriptRuntime {
         smooth: Option<bool>,
     ) {
         let node = self.scroller_of(node);
+        // every scroller can be at its start, so staying there needs no layout
+        if offset == (0.0, 0.0) && self.scroll_offset(node) == offset {
+            self.smooth_scrolls.remove(&node);
+            return;
+        }
         let offset = match self.scroll_range(node) {
             None => offset,
             Some(None) => return,
@@ -6115,7 +6120,10 @@ impl ScriptRuntime {
 
     fn set_scroll_offset_property(&mut self, node: NodeId, axis: usize, value: f64) {
         let mut offset = self.scroll_position(node);
-        let along = value as f32 * self.scroll_zoom(node);
+        let along = match value {
+            0.0 => 0.0,
+            _ => value as f32 * self.scroll_zoom(node),
+        };
         match axis {
             0 => offset.0 = along,
             _ => offset.1 = along,
