@@ -618,6 +618,8 @@ impl Motion {
             .then(|| stylesheet.starting_identity(document, node, state, &cascade))
             .flatten();
         let from = before.map(|before| &before.cascade).or(starting.as_ref());
+        // with nothing to move from, or the same values as before, only what is inherited is read
+        let unmoved = from.is_none_or(|from| pass.custom_unchanged && *from == cascade);
         let mut listed = Vec::new();
         let mut inherited_color = None;
         for transition in transitions.iter().filter(|_| shown) {
@@ -627,6 +629,9 @@ impl Motion {
                     continue;
                 }
                 listed.push(property);
+                if unmoved && property != AnimatableProperty::Color {
+                    continue;
+                }
                 let name = property.name();
                 let mut value = cascade.value(name, custom);
                 let mut from = from.and_then(|from| from.value(name, last_custom));

@@ -1998,7 +1998,14 @@ impl ScriptRuntime {
         let extras = &inputs.extras;
         // a frame's inputs hold what its elements' state is by the nodes of its copy
         let mut state = if self.in_frame_view {
-            extras.clone()
+            StyleState {
+                transitions: Shared::default(),
+                animation_clocks: Shared::default(),
+                image_sizes: Shared::default(),
+                marker_images: Shared::default(),
+                pictures: Shared::default(),
+                ..extras.clone()
+            }
         } else {
             self.style_state(extras.hovered)
         };
