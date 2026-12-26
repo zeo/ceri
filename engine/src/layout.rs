@@ -14900,7 +14900,7 @@ fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineConte
             let joined = line.iter().map(|(_, value)| *value).collect::<String>();
             let joined = context.text.transform.apply(&joined);
             let (narrowest, widest) =
-                text_extents(&joined, &context.text, context.font_size, &measure);
+                text_extents(&joined, 0.0, &context.text, context.font_size, &measure);
             match std::mem::take(&mut indent) {
                 0.0 => (narrowest, widest),
                 indent => {
@@ -14915,9 +14915,11 @@ fn text_intrinsic_widths(pieces: &[(Option<NodeId>, &str)], context: InlineConte
 }
 
 // a text's min-content width, its widest unbreakable piece, and its max-content width, its
-// widest line, as its white-space and word breaking settings shape them
+// widest line, as its white-space and word breaking settings shape them. before is what
+// stands ahead of it on its first line, which its tabs are counted from
 fn text_extents(
     value: &str,
+    before: f32,
     text: &InheritedText,
     font_size: f32,
     measure: &dyn Fn(&str) -> f32,
@@ -14926,12 +14928,13 @@ fn text_extents(
     // to its text never comes out narrower than the text it then lays out
     let scale = crate::font::device_scale();
     let snapped = |width: f32| ((width * scale * 64.0 - 1e-3).ceil() / 64.0 / scale).max(0.0);
-    let (narrowest, widest) = shaped_extents(value, text, font_size, measure);
+    let (narrowest, widest) = shaped_extents(value, before, text, font_size, measure);
     (snapped(narrowest), snapped(widest))
 }
 
 fn shaped_extents(
     value: &str,
+    before: f32,
     text: &InheritedText,
     font_size: f32,
     measure: &dyn Fn(&str) -> f32,
@@ -14945,14 +14948,17 @@ fn shaped_extents(
     } else {
         vec![value]
     };
-    let shown = |line: &str| {
+    let shown = |line: &str, before: f32| {
         let stripped = strip_soft_hyphens(line);
         let line = stripped.as_ref();
         if preserve {
             let mut parts = line.split('\t');
             let mut used = parts.next().map_or(0.0, measure);
             for part in parts {
-                used += text.tab_size.advance(used, measure(" "), font_size) + measure(part);
+                let tab = text
+                    .tab_size
+                    .advance(before + used, measure(" "), font_size);
+                used += tab + measure(part);
             }
             return used;
         }
@@ -14967,7 +14973,11 @@ fn shaped_extents(
             measure(line)
         }
     };
-    let widest = lines.iter().map(|line| shown(line)).fold(0.0, f32::max);
+    let widest = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| shown(line, if index == 0 { before } else { 0.0 }))
+        .fold(0.0, f32::max);
     if !text.wrap {
         return (widest, widest);
     }
@@ -29465,7 +29475,8 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     measure_text(value, text.family, font_size, font, letter_spacing)
                         + word_spacing_in(value, word_spacing)
                 };
-                let (narrowest, widest) = text_extents(&value, &text, font_size, &measure);
+                let already = if row_flex { 0.0 } else { inline };
+                let (narrowest, widest) = text_extents(&value, already, &text, font_size, &measure);
                 let (mut narrowest, mut widest) = (narrowest, widest);
                 if indent != 0.0 && !value.trim().is_empty() {
                     let first = value.split_whitespace().next().unwrap_or_default();
@@ -29509,7 +29520,8 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     ) && value.contains('\n');
                     if breaks {
                         // a kept line break ends the line the text began on and starts another
-                        let line = |line: &str| text_extents(line, &text, font_size, &measure).1;
+                        let line =
+                            |line: &str| text_extents(line, 0.0, &text, font_size, &measure).1;
                         let first = value.split('\n').next().unwrap_or_default();
                         let last = value.rsplit('\n').next().unwrap_or_default();
                         widest_block = widest_block.max(widest).max(inline + line(first));
@@ -41969,6 +41981,16 @@ mod tests {
             )[0]
                 .0,
             20.0
+        );
+    }
+
+    #[test]
+    fn a_tab_is_counted_from_what_stands_before_its_text() {
+        assert_eq!(
+            measured_in_squares(
+                "<i style='display: inline-block; white-space: pre; tab-size: 30px'><u style='display: inline-block; width: 20px'></u>\tA</i>"
+            )[0][2],
+            36.0
         );
     }
 
