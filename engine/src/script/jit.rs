@@ -41,38 +41,42 @@ pub(super) const RSP: u8 = 4;
 pub(super) const RBP: u8 = 5;
 pub(super) const RSI: u8 = 6;
 pub(super) const RDI: u8 = 7;
-const R8: u8 = 8;
-const R9: u8 = 9;
-const R10: u8 = 10;
-const R11: u8 = 11;
+pub(super) const R8: u8 = 8;
+pub(super) const R9: u8 = 9;
+pub(super) const R10: u8 = 10;
+pub(super) const R11: u8 = 11;
 pub(super) const R12: u8 = 12;
 pub(super) const R13: u8 = 13;
 pub(super) const R14: u8 = 14;
 pub(super) const R15: u8 = 15;
 
 // pinned callee-saved roles across generated code
-const R_RT: u8 = RBX;
-const R_HEAP: u8 = R12;
-const R_SP: u8 = R13;
-const R_REGS: u8 = R14;
-const R_CTX: u8 = R15;
+pub(super) const R_RT: u8 = RBX;
+pub(super) const R_HEAP: u8 = R12;
+pub(super) const R_SP: u8 = R13;
+pub(super) const R_REGS: u8 = R14;
+pub(super) const R_CTX: u8 = R15;
 
-const XMM0: u8 = 0;
-const XMM1: u8 = 1;
+pub(super) const XMM0: u8 = 0;
+pub(super) const XMM1: u8 = 1;
 
 // condition codes for 0F 8x rel32
-const CC_B: u8 = 0x2;
-const CC_AE: u8 = 0x3;
+pub(super) const CC_O: u8 = 0x0;
+pub(super) const CC_B: u8 = 0x2;
+pub(super) const CC_AE: u8 = 0x3;
 pub(super) const CC_E: u8 = 0x4;
-const CC_NE: u8 = 0x5;
-const CC_BE: u8 = 0x6;
-const CC_A: u8 = 0x7;
-const CC_S: u8 = 0x8;
-const CC_P: u8 = 0xA;
-const CC_L: u8 = 0xC;
+pub(super) const CC_NE: u8 = 0x5;
+pub(super) const CC_BE: u8 = 0x6;
+pub(super) const CC_A: u8 = 0x7;
+pub(super) const CC_S: u8 = 0x8;
+pub(super) const CC_P: u8 = 0xA;
+pub(super) const CC_L: u8 = 0xC;
+pub(super) const CC_GE: u8 = 0xD;
+pub(super) const CC_LE: u8 = 0xE;
+pub(super) const CC_G: u8 = 0xF;
 
 // layout constants checked at compile time and verified by heap::tests
-const VAL_SIZE: i32 = 16;
+pub(super) const VAL_SIZE: i32 = 16;
 const ENTRY_OBJ_SIZE: usize = std::mem::size_of::<Entry<JsObject>>();
 const OFF_ENTRY_BORROW: i32 = offset_of!(Entry<JsObject>, borrow) as i32;
 const OFF_ENTRY_VAL: i32 = offset_of!(Entry<JsObject>, value) as i32;
@@ -691,8 +695,8 @@ const OFF_CTX_RT: i32 = offset_of!(JitCtx, rt) as i32;
 const OFF_CTX_HEAP: i32 = offset_of!(JitCtx, heap) as i32;
 const OFF_CTX_STACK_END: i32 = offset_of!(JitCtx, stack_end) as i32;
 const OFF_CTX_STACK_SAFE_LIMIT: i32 = offset_of!(JitCtx, stack_safe_limit) as i32;
-const OFF_CTX_SP: i32 = offset_of!(JitCtx, sp) as i32;
-const OFF_CTX_REGS: i32 = offset_of!(JitCtx, regs) as i32;
+pub(super) const OFF_CTX_SP: i32 = offset_of!(JitCtx, sp) as i32;
+pub(super) const OFF_CTX_REGS: i32 = offset_of!(JitCtx, regs) as i32;
 const OFF_CTX_THIS_PTR: i32 = offset_of!(JitCtx, this_ptr) as i32;
 const OFF_CTX_NEXT_TARGET: i32 = offset_of!(JitCtx, next_target) as i32;
 const OFF_CTX_ARRAY_PROTO: i32 = offset_of!(JitCtx, array_proto) as i32;
@@ -702,8 +706,8 @@ const OFF_CTX_GLOBAL_VER_PTR: i32 = offset_of!(JitCtx, global_version_ptr) as i3
 const OFF_CTX_SCOPE_PTRS: i32 = offset_of!(JitCtx, scope_ptrs) as i32;
 const OFF_CTX_SCOPE_LENS: i32 = offset_of!(JitCtx, scope_lens) as i32;
 const OFF_CTX_CACHED_SCOPE_RAW: i32 = offset_of!(JitCtx, cached_scope_raw) as i32;
-const OFF_CTX_STEPS: i32 = offset_of!(JitCtx, steps) as i32;
-const OFF_CTX_SAFEPOINT: i32 = offset_of!(JitCtx, safepoint_at) as i32;
+pub(super) const OFF_CTX_STEPS: i32 = offset_of!(JitCtx, steps) as i32;
+pub(super) const OFF_CTX_SAFEPOINT: i32 = offset_of!(JitCtx, safepoint_at) as i32;
 const OFF_CTX_TOP: i32 = offset_of!(JitCtx, top) as i32;
 const OFF_CTX_FRAME_FLOOR: i32 = offset_of!(JitCtx, frame_floor) as i32;
 const OFF_CTX_MAX_PUSHES: i32 = offset_of!(JitCtx, max_pushes) as i32;
@@ -874,16 +878,28 @@ impl Asm {
         self.emit_u32(imm);
     }
 
-    fn mov_r_mem(&mut self, dst: u8, base: u8, disp: i32) {
+    pub(super) fn mov_r_mem(&mut self, dst: u8, base: u8, disp: i32) {
         self.rex(1, dst, 0, base);
         self.emit(0x8B);
         self.emit_mem(dst, base, disp);
     }
 
-    fn mov_mem_r(&mut self, base: u8, disp: i32, src: u8) {
+    pub(super) fn mov_mem_r(&mut self, base: u8, disp: i32, src: u8) {
         self.rex(1, src, 0, base);
         self.emit(0x89);
         self.emit_mem(src, base, disp);
+    }
+
+    pub(super) fn mov_r32_r32(&mut self, dst: u8, src: u8) {
+        self.rex_if(0, src, 0, dst);
+        self.emit(0x89);
+        self.modrm(3, src, dst);
+    }
+
+    pub(super) fn align16(&mut self) {
+        while (self.code.len() & 15) != 0 {
+            self.emit(0x90);
+        }
     }
 
     fn mov_r32_mem(&mut self, dst: u8, base: u8, disp: i32) {
@@ -926,7 +942,7 @@ impl Asm {
         self.emit_mem(dst, base, disp);
     }
 
-    fn mov_m8_imm(&mut self, base: u8, disp: i32, imm: u8) {
+    pub(super) fn mov_m8_imm(&mut self, base: u8, disp: i32, imm: u8) {
         self.rex_if(0, 0, 0, base);
         self.emit(0xC6);
         self.emit_mem(0, base, disp);
@@ -1001,26 +1017,112 @@ impl Asm {
         self.modrm(3, src, dst);
     }
 
-    fn and_r32_imm(&mut self, r: u8, imm: i32) {
+    pub(super) fn add_r32_rr(&mut self, dst: u8, src: u8) {
+        self.rex_if(0, src, 0, dst);
+        self.emit(0x01);
+        self.modrm(3, src, dst);
+    }
+
+    pub(super) fn add_r32_imm(&mut self, r: u8, imm: i32) {
+        self.rex_if(0, 0, 0, r);
+        if (-128..=127).contains(&imm) {
+            self.emit(0x83);
+            self.modrm(3, 0, r);
+            self.emit(imm as i8 as u8);
+        } else {
+            self.emit(0x81);
+            self.modrm(3, 0, r);
+            self.emit_i32(imm);
+        }
+    }
+
+    pub(super) fn sub_r32_rr(&mut self, dst: u8, src: u8) {
+        self.rex_if(0, src, 0, dst);
+        self.emit(0x29);
+        self.modrm(3, src, dst);
+    }
+
+    pub(super) fn sub_r32_imm(&mut self, r: u8, imm: i32) {
+        self.rex_if(0, 0, 0, r);
+        if (-128..=127).contains(&imm) {
+            self.emit(0x83);
+            self.modrm(3, 5, r);
+            self.emit(imm as i8 as u8);
+        } else {
+            self.emit(0x81);
+            self.modrm(3, 5, r);
+            self.emit_i32(imm);
+        }
+    }
+
+    pub(super) fn imul_r32_rr(&mut self, dst: u8, src: u8) {
+        self.rex_if(0, dst, 0, src);
+        self.emit(0x0F);
+        self.emit(0xAF);
+        self.modrm(3, dst, src);
+    }
+
+    pub(super) fn imul_r32_rri(&mut self, dst: u8, src: u8, imm: i32) {
+        self.rex_if(0, dst, 0, src);
+        if (-128..=127).contains(&imm) {
+            self.emit(0x6B);
+            self.modrm(3, dst, src);
+            self.emit(imm as i8 as u8);
+        } else {
+            self.emit(0x69);
+            self.modrm(3, dst, src);
+            self.emit_i32(imm);
+        }
+    }
+
+    pub(super) fn or_r32_imm(&mut self, r: u8, imm: i32) {
+        self.rex_if(0, 0, 0, r);
+        self.emit(0x81);
+        self.modrm(3, 1, r);
+        self.emit_i32(imm);
+    }
+
+    pub(super) fn xor_r32_imm(&mut self, r: u8, imm: i32) {
+        self.rex_if(0, 0, 0, r);
+        self.emit(0x81);
+        self.modrm(3, 6, r);
+        self.emit_i32(imm);
+    }
+
+    pub(super) fn shl_r32_ri(&mut self, r: u8, n: u8) {
+        self.rex_if(0, 0, 0, r);
+        self.emit(0xC1);
+        self.modrm(3, 4, r);
+        self.emit(n);
+    }
+
+    pub(super) fn sar_r32_ri(&mut self, r: u8, n: u8) {
+        self.rex_if(0, 0, 0, r);
+        self.emit(0xC1);
+        self.modrm(3, 7, r);
+        self.emit(n);
+    }
+
+    pub(super) fn and_r32_imm(&mut self, r: u8, imm: i32) {
         self.rex_if(0, 0, 0, r);
         self.emit(0x81);
         self.modrm(3, 4, r);
         self.emit_i32(imm);
     }
 
-    fn and_r32_rr(&mut self, dst: u8, src: u8) {
+    pub(super) fn and_r32_rr(&mut self, dst: u8, src: u8) {
         self.rex_if(0, src, 0, dst);
         self.emit(0x21);
         self.modrm(3, src, dst);
     }
 
-    fn or_r32_rr(&mut self, dst: u8, src: u8) {
+    pub(super) fn or_r32_rr(&mut self, dst: u8, src: u8) {
         self.rex_if(0, src, 0, dst);
         self.emit(0x09);
         self.modrm(3, src, dst);
     }
 
-    fn xor_r32_rr(&mut self, dst: u8, src: u8) {
+    pub(super) fn xor_r32_rr(&mut self, dst: u8, src: u8) {
         self.rex_if(0, src, 0, dst);
         self.emit(0x31);
         self.modrm(3, src, dst);
@@ -1047,13 +1149,13 @@ impl Asm {
         self.emit(n);
     }
 
-    fn shl_r32_cl(&mut self, r: u8) {
+    pub(super) fn shl_r32_cl(&mut self, r: u8) {
         self.rex_if(0, 0, 0, r);
         self.emit(0xD3);
         self.modrm(3, 4, r);
     }
 
-    fn sar_r32_cl(&mut self, r: u8) {
+    pub(super) fn sar_r32_cl(&mut self, r: u8) {
         self.rex_if(0, 0, 0, r);
         self.emit(0xD3);
         self.modrm(3, 7, r);
@@ -1104,13 +1206,13 @@ impl Asm {
         }
     }
 
-    fn cmp_r32_r32(&mut self, a: u8, b: u8) {
+    pub(super) fn cmp_r32_r32(&mut self, a: u8, b: u8) {
         self.rex_if(0, b, 0, a);
         self.emit(0x39);
         self.modrm(3, b, a);
     }
 
-    fn cmp_r_r(&mut self, a: u8, b: u8) {
+    pub(super) fn cmp_r_r(&mut self, a: u8, b: u8) {
         self.rex(1, b, 0, a);
         self.emit(0x39);
         self.modrm(3, b, a);
@@ -1129,7 +1231,7 @@ impl Asm {
         self.emit(imm);
     }
 
-    fn cmp_r32_imm(&mut self, r: u8, imm: i32) {
+    pub(super) fn cmp_r32_imm(&mut self, r: u8, imm: i32) {
         self.rex_if(0, 0, 0, r);
         self.emit(0x81);
         self.modrm(3, 7, r);
@@ -1163,7 +1265,7 @@ impl Asm {
         self.emit_mem(r, base, disp);
     }
 
-    fn cmp_m8_imm(&mut self, base: u8, disp: i32, imm: u8) {
+    pub(super) fn cmp_m8_imm(&mut self, base: u8, disp: i32, imm: u8) {
         self.rex_if(0, 0, 0, base);
         self.emit(0x80);
         self.emit_mem(7, base, disp);
@@ -1232,7 +1334,7 @@ impl Asm {
         self.emit_mem(xmm, base, disp);
     }
 
-    fn movsd_load(&mut self, xmm: u8, base: u8, disp: i32) {
+    pub(super) fn movsd_load(&mut self, xmm: u8, base: u8, disp: i32) {
         self.emit(0xF2);
         self.rex_if(0, xmm, 0, base);
         self.emit(0x0F);
@@ -1240,7 +1342,7 @@ impl Asm {
         self.emit_mem(xmm, base, disp);
     }
 
-    fn movsd_store(&mut self, base: u8, disp: i32, xmm: u8) {
+    pub(super) fn movsd_store(&mut self, base: u8, disp: i32, xmm: u8) {
         self.emit(0xF2);
         self.rex_if(0, xmm, 0, base);
         self.emit(0x0F);
@@ -1272,7 +1374,7 @@ impl Asm {
         self.sse_sd(0x5E, dst, src);
     }
 
-    fn ucomisd(&mut self, a: u8, b: u8) {
+    pub(super) fn ucomisd(&mut self, a: u8, b: u8) {
         self.emit(0x66);
         self.rex_if(0, a, 0, b);
         self.emit(0x0F);
@@ -1288,7 +1390,7 @@ impl Asm {
         self.modrm(3, a, b);
     }
 
-    fn cvttsd2si_r32(&mut self, dst: u8, xmm: u8) {
+    pub(super) fn cvttsd2si_r32(&mut self, dst: u8, xmm: u8) {
         self.emit(0xF2);
         self.rex_if(0, dst, 0, xmm);
         self.emit(0x0F);
@@ -1304,7 +1406,7 @@ impl Asm {
         self.modrm(3, dst, xmm);
     }
 
-    fn cvtsi2sd_r32(&mut self, xmm: u8, src: u8) {
+    pub(super) fn cvtsi2sd_r32(&mut self, xmm: u8, src: u8) {
         self.emit(0xF2);
         self.rex_if(0, xmm, 0, src);
         self.emit(0x0F);
@@ -3564,7 +3666,7 @@ extern "sysv64-unwind" fn helper_end_finally_normal(run: *mut JitRun) -> u32 {
     }
 }
 
-extern "sysv64-unwind" fn helper_safepoint(run: *mut JitRun) -> u32 {
+pub(super) extern "sysv64-unwind" fn helper_safepoint(run: *mut JitRun) -> u32 {
     unsafe {
         let rt = sync_from_jit(run);
         let sampling = (*run).ctx.sampling != 0;
@@ -3846,6 +3948,55 @@ unsafe fn try_fast_leaf_object_math(
                     std::ptr::write(stack_ptr.add(return_base), Value::Array(arr));
                     ctx.sp = stack_ptr.add(return_base + 1);
                     return true;
+                }
+            }
+            Native::ObjectValues | Native::ObjectEntries if count_usize == 1 => {
+                let want_entries = matches!(native_ref, Native::ObjectEntries);
+                if let Value::Object(target) = &*stack_ptr.add(arg_start)
+                    && let Some(target_obj) = heap.object_ref(target)
+                    && matches!(target_obj.class, ObjectClass::Ordinary)
+                    && (target_obj.jit_flags & JIT_FLAG_NO_PROTO_IC) == 0
+                    && target_obj.has_no_indexed_keys()
+                    && target_obj.has_no_accessors()
+                {
+                    let mut out = Vec::with_capacity(target_obj.shape.keys.len());
+                    let mut ok = true;
+                    for (idx, key) in target_obj.shape.keys.iter().enumerate() {
+                        if !target_obj.is_slot_enumerable(idx)
+                            || super::object::is_symbol_key(key)
+                            || super::object::is_private_key(key)
+                        {
+                            continue;
+                        }
+                        match target_obj.properties.get(idx).and_then(super::object::Slot::value) {
+                            Some(val)
+                                if !matches!(val, Value::Binding(_) | Value::ConstBinding(_)) =>
+                            {
+                                if want_entries {
+                                    let pair = heap.alloc_array_fast(ArrayData::from(vec![
+                                        Value::String(super::JsStr::from(&**key)),
+                                        val.clone(),
+                                    ]));
+                                    out.push(Value::Array(pair));
+                                } else {
+                                    out.push(val.clone());
+                                }
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        let arr = heap.alloc_array_fast(ArrayData::from(out));
+                        if is_method {
+                            drop_slot_fast(stack_ptr.add(return_base));
+                        }
+                        std::ptr::write(stack_ptr.add(return_base), Value::Array(arr));
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
                 }
             }
             Native::ObjectCreate
@@ -4334,7 +4485,8 @@ unsafe fn try_fast_leaf_array(
             | super::arrays::ArrayMethod::Some
             | super::arrays::ArrayMethod::Every
             | super::arrays::ArrayMethod::Find
-            | super::arrays::ArrayMethod::FindIndex)
+            | super::arrays::ArrayMethod::FindIndex
+            | super::arrays::ArrayMethod::FlatMap)
                 if count_usize >= 1 =>
             {
                 if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
@@ -4357,7 +4509,8 @@ unsafe fn try_fast_leaf_array(
                     if cb_ok {
                         let result = match m {
                             super::arrays::ArrayMethod::Map
-                            | super::arrays::ArrayMethod::Filter => {
+                            | super::arrays::ArrayMethod::Filter
+                            | super::arrays::ArrayMethod::FlatMap => {
                                 if array.is_plain_in((*ctx.rt).active_realm)
                                     && heap
                                         .object_ref(&(*ctx.rt).intrinsics.array_prototype)
@@ -5298,6 +5451,8 @@ fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8
         Native::ArrayIsArray
         | Native::ObjectGetOwnPropertyNames
         | Native::ObjectKeys
+        | Native::ObjectValues
+        | Native::ObjectEntries
         | Native::ObjectCreate
         | Native::ObjectDefineProperty
         | Native::ObjectGetOwnPropertyDescriptor
@@ -5324,7 +5479,8 @@ fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8
             | AM::Some
             | AM::Every
             | AM::Find
-            | AM::FindIndex,
+            | AM::FindIndex
+            | AM::FlatMap,
         ) if is_method => Some(leaf_call_array as *const () as *const u8),
         Native::Collection(
             CM::Get(_)
@@ -5398,6 +5554,8 @@ unsafe fn try_fast_leaf_native(
             Native::ArrayIsArray
             | Native::ObjectGetOwnPropertyNames
             | Native::ObjectKeys
+            | Native::ObjectValues
+            | Native::ObjectEntries
             | Native::ObjectCreate
             | Native::ObjectDefineProperty
             | Native::ObjectGetOwnPropertyDescriptor
@@ -9222,7 +9380,6 @@ impl Drop for Unwound {
 pub(super) fn can_compile(code: &Code) -> bool {
     !code.is_generator
         && !code.is_async
-        && code.self_scope.is_none()
         && !code.ops.is_empty()
         && code.ops.len() <= MAX_JIT_OPS
 }
@@ -11406,10 +11563,35 @@ impl<'a> Compiler<'a> {
             }
         }
         let mut op_pc = 0usize;
+        let mut active_loop_end: Option<usize> = None;
         while op_pc < ops_len {
-            self.asm.bind(self.pc_labels[op_pc]);
-            if is_target[op_pc] {
+            if active_loop_end.is_none()
+                && is_target[op_pc]
+                && let Some(plan) = super::jit_loop::match_numeric_for_loop(self.code, op_pc, &is_target)
+            {
+                let baseline_head = self.asm.label();
+                let entry_label = self.pc_labels[op_pc];
+                let exit_label = self.pc_labels[plan.exit_pc];
+                let epilogue = self.epilogue;
+                super::jit_loop::emit_numeric_for_loop(
+                    &mut self.asm,
+                    &plan,
+                    entry_label,
+                    baseline_head,
+                    exit_label,
+                    epilogue,
+                );
+                self.asm.bind(baseline_head);
                 self.block_start = op_pc;
+                active_loop_end = Some(plan.backedge_pc);
+            } else {
+                self.asm.bind(self.pc_labels[op_pc]);
+                if is_target[op_pc] {
+                    self.block_start = op_pc;
+                }
+            }
+            if active_loop_end == Some(op_pc) {
+                active_loop_end = None;
             }
             let op = self.code.ops[op_pc];
             if let Op::String(index) = op {

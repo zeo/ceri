@@ -293,12 +293,10 @@ impl ScriptRuntime {
         };
         self.with_realm(realm, |runtime| {
             let outer = runtime.current_script.replace(node);
-            let outcome = parser::parse_script(text)
-                .and_then(|script| compiler::Compiler::new(text).compile_script(&script))
-                .and_then(|code| {
-                    runtime.register_script(&code, "", false);
-                    runtime.run_script_code(code)
-                });
+            let outcome = compiler::compile_script_cached(text).and_then(|code| {
+                runtime.register_script(&code, "", false);
+                runtime.run_script_code(code)
+            });
             runtime.current_script = outer;
             if let Err(error) = outcome {
                 runtime.report_exception(error);

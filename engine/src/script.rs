@@ -88,6 +88,11 @@ mod html_dom;
     any(target_os = "windows", target_os = "linux")
 ))]
 mod jit;
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+mod jit_loop;
 mod jsstr;
 mod svg_dom;
 pub(crate) use jsstr::JsStr;
@@ -4733,8 +4738,7 @@ impl ScriptRuntime {
     // and the scripts after it still run
     pub(crate) fn execute_reporting(&mut self, source: &str) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        let compiled = parser::parse_script(source)
-            .and_then(|script| compiler::Compiler::new(source).compile_script(&script));
+        let compiled = compiler::compile_script_cached(source);
         if let Err(error) = &compiled {
             self.note_unparsed(source, error.offset);
         }

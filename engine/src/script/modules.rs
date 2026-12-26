@@ -989,8 +989,7 @@ impl ScriptRuntime {
         key: String,
         loader: &mut L,
     ) -> Result<(), ScriptError> {
-        let module = parser::parse_module(source)?;
-        let mut module = compiler::Compiler::new(source).compile_module(&module)?;
+        let mut module = compiler::compile_module_cached(source)?;
         module.code.set_url(&Rc::new(url.clone()));
         self.register_script(&module.code, &key, true);
         let scope = vm::Scope::new(module.code.layout.clone(), None);

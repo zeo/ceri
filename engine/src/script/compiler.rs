@@ -581,9 +581,89 @@ impl Code {
             class.constructor.set_url(url);
         }
     }
+
+    pub(super) fn fresh_copy(&self, text: &Rc<str>) -> Rc<Code> {
+        Rc::new(Code {
+            ops: self.ops.clone(),
+            names: self.names.clone(),
+            children: self
+                .children
+                .iter()
+                .map(|child| child.fresh_copy(text))
+                .collect(),
+            classes: self
+                .classes
+                .iter()
+                .map(|class| {
+                    Rc::new(ClassTemplate {
+                        constructor: class.constructor.fresh_copy(text),
+                    })
+                })
+                .collect(),
+            templates: self.templates.clone(),
+            layout: self.layout.clone(),
+            blocks: self.blocks.clone(),
+            param_slots: self.param_slots.clone(),
+            rest_slot: self.rest_slot,
+            kind: self.kind,
+            is_async: self.is_async,
+            is_generator: self.is_generator,
+            strict: self.strict,
+            name: self.name.clone(),
+            length: self.length,
+            source: self
+                .source
+                .as_ref()
+                .map(|(_, start, end)| (text.clone(), *start, *end)),
+            text: text.clone(),
+            positions: self.positions.clone(),
+            breakpoints: Cell::new(0),
+            self_scope: self.self_scope.clone(),
+            simple_params: self.simple_params,
+            reads_arguments: self.reads_arguments,
+            ctor_slot: self.ctor_slot,
+            eval_context: self.eval_context,
+            ics: (0..self.ics.len())
+                .map(|_| super::object::PropIc::default())
+                .collect(),
+            split_regex_cache: (0..self.split_regex_cache.len())
+                .map(|_| std::cell::OnceCell::new())
+                .collect(),
+            object_shapes: self
+                .object_shapes
+                .iter()
+                .map(|(keys, _)| (keys.clone(), std::cell::OnceCell::new()))
+                .collect(),
+            function_template: std::cell::OnceCell::new(),
+            shared_closure: std::cell::RefCell::default(),
+            entry: self.entry,
+            max_pushes: self.max_pushes,
+            uses_regs: self.uses_regs,
+            registers: self.registers,
+            linear_params: self.linear_params,
+            captures_nothing: self.captures_nothing,
+            max_scope_depth: self.max_scope_depth,
+            fast_call: self.fast_call,
+            strict_or_arrow: self.strict_or_arrow,
+            uses_lexical_this: self.uses_lexical_this,
+            uses_home: self.uses_home,
+            is_script: self.is_script,
+            url: std::cell::OnceCell::new(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "windows", target_os = "linux")
+            ))]
+            jit_hits: Cell::new(0),
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "windows", target_os = "linux")
+            ))]
+            jit_code: JitSlot::new(),
+        })
+    }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct TemplateSite {
     pub(super) cooked: Vec<Option<Name>>,
     pub(super) raw: Vec<Name>,
@@ -1038,6 +1118,24 @@ pub(super) struct ModuleCode {
     pub(super) hoisted_functions: Vec<(u16, u32)>,
     pub(super) lexical_slots: Vec<u16>,
     pub(super) has_tla: bool,
+}
+
+impl ModuleCode {
+    pub(super) fn fresh_copy(&self, text: &Rc<str>) -> Self {
+        Self {
+            code: self.code.fresh_copy(text),
+            requested: self.requested.clone(),
+            imports: self.imports.clone(),
+            exports: self.exports.clone(),
+            reexports: self.reexports.clone(),
+            star_exports: self.star_exports.clone(),
+            namespace_exports: self.namespace_exports.clone(),
+            source_exports: self.source_exports.clone(),
+            hoisted_functions: self.hoisted_functions.clone(),
+            lexical_slots: self.lexical_slots.clone(),
+            has_tla: self.has_tla,
+        }
+    }
 }
 
 // one of a direct eval caller's live scopes
@@ -6891,4 +6989,269 @@ fn is_using_finalizer(finalizer: Option<&[Stmt]>) -> bool {
         finalizer,
         Some([Stmt::Expression(expr)]) if is_disposal_end_expr(expr)
     )
+}
+
+const CODE_CACHE_MIN_BYTES: usize = 64;
+const CODE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const CODE_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CodeCacheKey {
+    hash: u64,
+    len: usize,
+    is_module: bool,
+}
+
+enum CachedTemplate {
+    Script(Rc<Code>),
+    Module(ModuleCode),
+}
+
+impl CachedTemplate {
+    fn text(&self) -> &Rc<str> {
+        match self {
+            Self::Script(code) => &code.text,
+            Self::Module(module) => &module.code.text,
+        }
+    }
+}
+
+struct CodeCache {
+    entries: HashMap<CodeCacheKey, CachedTemplate>,
+    order: std::collections::VecDeque<CodeCacheKey>,
+    bytes: usize,
+}
+
+impl CodeCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::default(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn get(&self, key: CodeCacheKey, source: &str) -> Option<&CachedTemplate> {
+        self.entries
+            .get(&key)
+            .filter(|template| template.text().as_ref() == source)
+    }
+
+    fn insert(&mut self, key: CodeCacheKey, template: CachedTemplate) {
+        let len = key.len;
+        if len > CODE_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(previous) = self.entries.remove(&key) {
+            self.bytes -= previous.text().len();
+            self.order.retain(|existing| *existing != key);
+        }
+        while self.entries.len() >= CODE_CACHE_MAX_ENTRIES
+            || self.bytes.saturating_add(len) > CODE_CACHE_MAX_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes -= removed.text().len();
+            }
+        }
+        self.bytes += len;
+        self.order.push_back(key);
+        self.entries.insert(key, template);
+    }
+}
+
+fn cache_key(source: &str, is_module: bool) -> CodeCacheKey {
+    use std::hash::Hasher;
+    let mut hasher = crate::hashing::Fast::default();
+    hasher.write(source.as_bytes());
+    CodeCacheKey {
+        hash: hasher.finish(),
+        len: source.len(),
+        is_module,
+    }
+}
+
+thread_local! {
+    static CODE_CACHE: std::cell::RefCell<CodeCache> = std::cell::RefCell::new(CodeCache::new());
+}
+
+pub(super) fn compile_script_cached(source: &str) -> Result<Rc<Code>, ScriptError> {
+    if source.len() < CODE_CACHE_MIN_BYTES || source.len() > CODE_CACHE_MAX_BYTES {
+        let script = super::parser::parse_script(source)?;
+        return Compiler::new(source).compile_script(&script);
+    }
+    let key = cache_key(source, false);
+    if let Some(copy) = CODE_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let Some(CachedTemplate::Script(template)) = cache.get(key, source) else {
+            return None;
+        };
+        let text: Rc<str> = Rc::from(source);
+        Some(template.fresh_copy(&text))
+    }) {
+        return Ok(copy);
+    }
+    let script = super::parser::parse_script(source)?;
+    let template = Compiler::new(source).compile_script(&script)?;
+    // never hand the cached template itself to callers so mutations stay isolated
+    let text: Rc<str> = Rc::from(source);
+    let copy = template.fresh_copy(&text);
+    CODE_CACHE.with(|cache| cache.borrow_mut().insert(key, CachedTemplate::Script(template)));
+    Ok(copy)
+}
+
+pub(super) fn compile_module_cached(source: &str) -> Result<ModuleCode, ScriptError> {
+    if source.len() < CODE_CACHE_MIN_BYTES || source.len() > CODE_CACHE_MAX_BYTES {
+        let module = super::parser::parse_module(source)?;
+        return Compiler::new(source).compile_module(&module);
+    }
+    let key = cache_key(source, true);
+    if let Some(copy) = CODE_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let Some(CachedTemplate::Module(template)) = cache.get(key, source) else {
+            return None;
+        };
+        let text: Rc<str> = Rc::from(source);
+        Some(template.fresh_copy(&text))
+    }) {
+        return Ok(copy);
+    }
+    let module = super::parser::parse_module(source)?;
+    let template = Compiler::new(source).compile_module(&module)?;
+    let text: Rc<str> = Rc::from(source);
+    let copy = template.fresh_copy(&text);
+    CODE_CACHE.with(|cache| cache.borrow_mut().insert(key, CachedTemplate::Module(template)));
+    Ok(copy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_script_copies_have_distinct_code_and_text_pointers() {
+        let source = "function helper_distinct(a, b) { return a + b; } class BoxDistinct { constructor(v) { this.v = v; } } helper_distinct(1, 2);";
+        let first = compile_script_cached(source).unwrap();
+        let second = compile_script_cached(source).unwrap();
+
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert!(!Rc::ptr_eq(&first.text, &second.text));
+        assert_eq!(first.text.as_ref(), source);
+        assert_eq!(second.text.as_ref(), source);
+
+        assert!(!first.children.is_empty());
+        assert!(!Rc::ptr_eq(&first.children[0], &second.children[0]));
+        assert!(!Rc::ptr_eq(&first.children[0].text, &second.children[0].text));
+        assert!(Rc::ptr_eq(
+            &first.children[0].source.as_ref().unwrap().0,
+            &first.text
+        ));
+        assert!(Rc::ptr_eq(
+            &second.children[0].source.as_ref().unwrap().0,
+            &second.text
+        ));
+
+        assert!(!first.classes.is_empty());
+        assert!(!Rc::ptr_eq(
+            &first.classes[0].constructor,
+            &second.classes[0].constructor
+        ));
+        assert!(!Rc::ptr_eq(
+            &first.classes[0].constructor.text,
+            &second.classes[0].constructor.text
+        ));
+        assert!(Rc::ptr_eq(
+            &second.classes[0].constructor.source.as_ref().unwrap().0,
+            &second.text
+        ));
+    }
+
+    #[test]
+    fn cached_script_resets_mutable_and_realm_bound_fields() {
+        let source = "function read_reset_len(arr) { return arr.length; } const reset_value = read_reset_len([1, 2, 3, 4]);";
+        let first = compile_script_cached(source).unwrap();
+        let url = Rc::new(super::super::AppUrl::parse_web("https://example.com/reset.js").unwrap());
+        first.set_url(&url);
+        first.breakpoints.set(5);
+        assert!(!first.children[0].ics.is_empty());
+        first.children[0].ics[0].record_array_length();
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        first.jit_hits.set(17);
+        let closure = super::super::vm::Closure::from_parts(
+            first.children[0].clone(),
+            None,
+            None,
+            None,
+        );
+        assert!(first.children[0].shared_closure.borrow().upgrade().is_some());
+
+        let second = compile_script_cached(source).unwrap();
+        assert!(second.url.get().is_none());
+        assert!(second.children[0].url.get().is_none());
+        assert_eq!(second.breakpoints.get(), 0);
+        assert!(!second.children[0].ics[0].is_array_length());
+        assert!(second.children[0].shared_closure.borrow().upgrade().is_none());
+        assert!(second.function_template.get().is_none());
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        assert_eq!(second.jit_hits.get(), 0);
+        drop(closure);
+        drop(first);
+    }
+
+    #[test]
+    fn script_and_module_cache_keys_are_separate() {
+        let source = "function shared_kind_fn(x) { return x * 2 + 1; } const shared_kind_result = shared_kind_fn(21);";
+        let script_key = cache_key(source, false);
+        let module_key = cache_key(source, true);
+        assert_ne!(script_key, module_key);
+
+        let script = compile_script_cached(source).unwrap();
+        let module = compile_module_cached(source).unwrap();
+        assert!(!Rc::ptr_eq(&script, &module.code));
+        assert!(!Rc::ptr_eq(&script.text, &module.code.text));
+
+        CODE_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert!(matches!(
+                cache.get(script_key, source),
+                Some(CachedTemplate::Script(_))
+            ));
+            assert!(matches!(
+                cache.get(module_key, source),
+                Some(CachedTemplate::Module(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn dropping_copies_leaves_cached_template_untouched_and_errors_not_cached() {
+        let source = "function keep_template_fn(n) { return n + 42; } const keep_template_val = keep_template_fn(1);";
+        let key = cache_key(source, false);
+        let first = compile_script_cached(source).unwrap();
+        let ops_len = first.ops.len();
+        let names_len = first.names.len();
+        drop(first);
+
+        let cached_present = CODE_CACHE.with(|cache| cache.borrow().get(key, source).is_some());
+        assert!(cached_present);
+
+        let second = compile_script_cached(source).unwrap();
+        assert_eq!(second.ops.len(), ops_len);
+        assert_eq!(second.names.len(), names_len);
+        assert!(second.url.get().is_none());
+
+        let broken = "function broken_uncached_fn( { return 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9; }";
+        assert!(broken.len() >= CODE_CACHE_MIN_BYTES);
+        assert!(compile_script_cached(broken).is_err());
+        let broken_key = cache_key(broken, false);
+        assert!(CODE_CACHE.with(|cache| cache.borrow().get(broken_key, broken).is_none()));
+    }
 }

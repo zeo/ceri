@@ -9316,6 +9316,8 @@ struct KeyUse {
     below: crate::hashing::HashSet<Fit>,
     // whether it can reach anything below, as through a scope or a value that is inherited
     whole: bool,
+    // true once any rule touching this key declares anything beyond plain background-color
+    not_bg_only: bool,
 }
 
 // a compound whose match hangs on the siblings of the element: one after a + or ~, or one that
@@ -16259,13 +16261,15 @@ impl Stylesheet {
         // a written element for its siblings where a selector reads them sideways
         let mut subjects = self.unversioned_subjects(document, &written.nodes, since);
         extra_roots.extend(&subjects);
-        let Some(siblings) = self.restyled_by_selectors(document, &subjects, &written, since)
+        let Some((siblings, paint_only)) =
+            self.restyled_by_selectors_with_paint(document, &subjects, &written, since)
         else {
             entries.clear();
             answers.clear();
             return;
         };
         extra_roots.extend(siblings);
+        let paint_only_set: crate::hashing::HashSet<NodeId> = paint_only.into_iter().collect();
         if self.selector_reach() == SelectorReach::Anywhere {
             subjects.extend(written.all());
             let kept = Some((&mut *answers, state));
@@ -16278,7 +16282,9 @@ impl Stylesheet {
             extra_roots.extend(roots);
         }
         // for localized writes walk only the dirty subtrees instead of scanning every kept entry
-        if (written.nodes.len() + extra_roots.len()).saturating_mul(16) < entries.len() {
+        if (written.nodes.len() + extra_roots.len() + paint_only_set.len()).saturating_mul(16)
+            < entries.len()
+        {
             let mut visited = crate::hashing::HashSet::default();
             for root in written.nodes.into_iter().chain(extra_roots) {
                 document.walk_subtree(root, |node| {
@@ -16292,12 +16298,18 @@ impl Stylesheet {
                     true
                 });
             }
+            for node in paint_only_set {
+                entries.remove(&(node, 0));
+            }
             return;
         }
-        if extra_roots.is_empty() {
+        if extra_roots.is_empty() && paint_only_set.is_empty() {
             entries.retain(|(node, _), _| document.unwritten_chain_since(*node, since));
         } else {
-            entries.retain(|(node, _), _| {
+            entries.retain(|(node, pseudo), _| {
+                if *pseudo == 0 && paint_only_set.contains(node) {
+                    return false;
+                }
                 document.unwritten_chain_since(*node, since)
                     && !extra_roots.contains(node)
                     && !document
@@ -16709,9 +16721,23 @@ impl Stylesheet {
         written: &crate::dom::Written,
         since: u64,
     ) -> Option<Vec<NodeId>> {
+        let (mut roots, paint_only) =
+            self.restyled_by_selectors_with_paint(document, subjects, written, since)?;
+        roots.extend(paint_only);
+        Some(roots)
+    }
+
+    pub(crate) fn restyled_by_selectors_with_paint(
+        &self,
+        document: &Document,
+        subjects: &[NodeId],
+        written: &crate::dom::Written,
+        since: u64,
+    ) -> Option<(Vec<NodeId>, Vec<NodeId>)> {
         let mut roots = self.restyled_siblings(document, subjects, &written.relisted, since)?;
+        let mut paint_only = Vec::new();
         if written.attributed.is_empty() {
-            return Some(roots);
+            return Some((roots, paint_only));
         }
         let attributed: crate::hashing::HashSet<NodeId> =
             written.attributed.iter().copied().collect();
@@ -16721,8 +16747,8 @@ impl Stylesheet {
                 changed.entry(node).or_default().extend(keys);
             }
         }
-        self.restyled_by_keys(document, changed, &mut roots);
-        Some(roots)
+        self.restyled_by_keys_with_paint(document, changed, &mut roots, &mut paint_only);
+        Some((roots, paint_only))
     }
 
     // what custom elements being set up restyles, or none where that is not worked out
@@ -16778,6 +16804,18 @@ impl Stylesheet {
         changed: HashMap<NodeId, Vec<&String>>,
         roots: &mut Vec<NodeId>,
     ) {
+        let mut paint_only = Vec::new();
+        self.restyled_by_keys_with_paint(document, changed, roots, &mut paint_only);
+        roots.extend(paint_only);
+    }
+
+    fn restyled_by_keys_with_paint(
+        &self,
+        document: &Document,
+        changed: HashMap<NodeId, Vec<&String>>,
+        roots: &mut Vec<NodeId>,
+        paint_only: &mut Vec<NodeId>,
+    ) {
         with_user_agent_sheet(|ua| {
             for (node, keys) in changed {
                 let Some(element) = document.element(node) else {
@@ -16802,13 +16840,18 @@ impl Stylesheet {
                 if below.is_empty() {
                     continue;
                 }
+                let bg_only = !uses.is_empty() && uses.iter().all(|used| !used.not_bg_only);
                 document.walk_subtree(node, |inner| {
                     let reached = inner != node
                         && document
                             .element(inner)
                             .is_some_and(|element| below.iter().any(|fit| fit.fits(element)));
                     if reached {
-                        roots.push(inner);
+                        if bg_only {
+                            paint_only.push(inner);
+                        } else {
+                            roots.push(inner);
+                        }
                     }
                     !reached
                 });
@@ -16821,8 +16864,9 @@ impl Stylesheet {
         self.indexes.key_uses.get_or_init(|| {
             let mut uses: HashMap<String, KeyUse> = HashMap::default();
             for rule in &self.rules {
+                let bg_only = is_plain_bg_color_rule(rule);
                 for selector in rule.selectors.iter() {
-                    selector.key_uses(&mut uses);
+                    selector.key_uses(&mut uses, bg_only);
                 }
             }
             let scopes = self.scope_chains.iter().flatten();
@@ -20107,7 +20151,7 @@ impl Selector {
         }
     }
 
-    fn key_uses(&self, uses: &mut HashMap<String, KeyUse>) {
+    fn key_uses(&self, uses: &mut HashMap<String, KeyUse>, bg_only: bool) {
         let mut above = std::collections::BTreeSet::new();
         for (index, part) in self.parts.iter().enumerate() {
             let compound = &part.compound;
@@ -20122,12 +20166,18 @@ impl Selector {
                 for key in &above {
                     let used = uses.entry(key.clone()).or_default();
                     used.below.insert(fit.clone());
+                    if !bg_only {
+                        used.not_bg_only = true;
+                    }
                 }
             }
             if index + 1 == self.parts.len() {
                 for key in &keys {
                     let used = uses.entry(key.clone()).or_default();
                     used.own.insert(compound.tag.clone());
+                    if !bg_only {
+                        used.not_bg_only = true;
+                    }
                 }
             }
             above.append(&mut keys);
@@ -22718,6 +22768,27 @@ fn scope_proximity_bits(hops: usize) -> usize {
 }
 
 #[inline]
+fn is_plain_bg_color_rule(rule: &Rule) -> bool {
+    !rule.declarations.is_empty()
+        && rule.declarations.iter().all(|decl| {
+            let prop = decl.property.as_str();
+            if prop == "background-color" {
+                !contains_ascii_ci(&decl.value, b"var(")
+            } else if prop == "background" {
+                let v = decl.value.trim();
+                !v.is_empty()
+                    && !contains_ascii_ci(v, b"var(")
+                    && !contains_ascii_ci(v, b"url(")
+                    && !contains_ascii_ci(v, b"gradient")
+                    && !v.contains([',', '/'])
+                    && v.split_ascii_whitespace().count() == 1
+                    && parse_color(v).is_some()
+            } else {
+                false
+            }
+        })
+}
+
 fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
     if haystack.len() < needle.len() {
         return false;
