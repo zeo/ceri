@@ -14585,8 +14585,9 @@ impl Stylesheet {
         state: &StyleState,
     ) -> Option<(Style, f32)> {
         document.element(node)?;
+        // a shadow tree inherits from its host, and a slotted element from its slot
         let mut chain = std::iter::once(node)
-            .chain(document.ancestors(node))
+            .chain(document.event_ancestors(node))
             .filter(|&current| document.element(current).is_some())
             .collect::<Vec<_>>();
         chain.reverse();

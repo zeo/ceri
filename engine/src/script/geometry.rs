@@ -1788,10 +1788,13 @@ fn parent_display(
     node: NodeId,
     state: &StyleState,
 ) -> Option<crate::Display> {
+    // an element without a box of its own leaves its children to the element around it
     document
-        .parent_element(node)
-        .and_then(|parent| stylesheet.computed_style(document, parent, state))
-        .map(|(parent, _)| parent.display)
+        .event_ancestors(node)
+        .filter(|&above| document.element(above).is_some())
+        .filter_map(|above| stylesheet.computed_style(document, above, state))
+        .map(|(style, _)| style.display)
+        .find(|&display| display != crate::Display::Contents)
 }
 
 fn is_flex_or_grid(display: Option<crate::Display>) -> bool {
@@ -3424,18 +3427,17 @@ impl ScriptRuntime {
             let ancestors = pseudo
                 .map(|_| node)
                 .into_iter()
-                .chain(document.ancestors(node))
+                .chain(document.event_ancestors(node))
                 .filter(|&ancestor| document.element(ancestor).is_some())
                 .map(|ancestor| declared_as(ancestor, None))
                 .collect::<Vec<_>>();
             let custom = stylesheet.resolved_custom_properties(document, node, state);
-            let parent = match pseudo {
-                Some(_) => Some(node),
-                None => document.parent_element(node),
-            };
-            let parent_display = parent
-                .and_then(|parent| stylesheet.computed_style(document, parent, state))
-                .map(|(parent, _)| parent.display);
+            let own_display = pseudo
+                .and_then(|_| stylesheet.computed_style(document, node, state))
+                .map(|(style, _)| style.display)
+                .filter(|&display| display != crate::Display::Contents);
+            let parent_display =
+                own_display.or_else(|| parent_display(stylesheet, document, node, state));
             let grid_item = is_grid(parent_display);
             let item = is_flex_or_grid(parent_display);
             let root = pseudo.is_none() && document.document_element() == Some(node);
@@ -3789,7 +3791,7 @@ impl ScriptRuntime {
                 .is_some_and(|value| crate::css::css_wide_keyword(value).is_some());
             let ancestors = if inherited_initial.is_some() || keyworded {
                 document
-                    .ancestors(node)
+                    .event_ancestors(node)
                     .filter(|&ancestor| document.element(ancestor).is_some())
                     .map(declared)
                     .collect::<Vec<_>>()
@@ -4984,7 +4986,7 @@ fn undisplayed_ancestor(
     node: NodeId,
     state: &StyleState,
 ) -> bool {
-    document.ancestors(node).any(|ancestor| {
+    document.event_ancestors(node).any(|ancestor| {
         document.element(ancestor).is_some()
             && stylesheet
                 .computed_style(document, ancestor, state)
@@ -6307,6 +6309,36 @@ mod tests {
             read,
             "100px|20px|calc(50% - 10px)|0|\"\"|\"\"|true|undefined|true|rgb(255, 0, 0)"
         );
+    }
+
+    #[test]
+    fn computed_styles_follow_the_boxes_through_shadow_trees_and_display_contents() {
+        let document = Rc::new(RefCell::new(
+            Document::parse("<div style='display: flex'><div style='display: contents'><b id='item' style='display: inline-flex'></b></div></div><p id='host' style='color: red'><u id='slotted'></u></p>").unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().version(),
+            unparsed_sheets: None,
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
+        })));
+        let read = runtime
+            .evaluate_script(
+                r#"const id = (name) => document.getElementById(name);
+                const root = id('host').attachShadow({ mode: 'open' });
+                root.innerHTML = '<span></span><div style="font-weight: 700"><slot></slot></div>';
+                const inner = getComputedStyle(root.firstChild);
+                [getComputedStyle(id('item')).display, inner.color, inner.getPropertyValue('color'),
+                    getComputedStyle(id('slotted')).fontWeight].join('|')"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(read, "flex|rgb(255, 0, 0)|rgb(255, 0, 0)|700");
     }
 
     #[test]

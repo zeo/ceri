@@ -2725,6 +2725,11 @@ impl Document {
         self.composed_parent(id)
     }
 
+    // the nodes an element inherits from, nearest first
+    pub(crate) fn event_ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(self.event_parent(id), |&above| self.event_parent(above))
+    }
+
     // the slot inside a shadow tree that a light child of its host renders in
     pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
         let host = self.parent(node)?;
