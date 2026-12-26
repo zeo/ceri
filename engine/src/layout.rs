@@ -38824,7 +38824,7 @@ mod tests {
             ".hot + .side b { padding: 4px } .tall ~ [data-k] p { width: 33px } .hot p::before { content: 'x' } [data-k]::before { content: attr(data-k) }",
             "div { --edge: attr(data-k, 1px); font-size: attr(data-k type(<length>), 14px) } p { padding-left: var(--edge, 2px) } b { width: attr(aria-label type(<length>), 10px) }",
             "@scope (.hot) to (.side) { p { padding: 6px } :scope > b { font-size: 17px } } .wide:has(.hot) p { width: 70px } [data-k]:has(> p) b { padding: 2px } .side.hot { --edge: 4px } p { margin-top: var(--edge, 0) }",
-            ".side [class*='o'] { padding: 3px } .wide > [class^='h'] p { width: 40px } #root [class$='ll'] b { font-size: 17px } .row + [class|='tall'] p { margin: 4px } .hot :is(.row [class], b) { --edge: 5px } .tall [class='row'] ~ p { height: 20px }",
+            ".side [class*='o'] { padding: 3px } [class^='ta'] { font-size: 16px } p[class|='hot'] { width: 70px } .wide > [class^='h'] p { width: 40px } #root [class$='ll'] b { font-size: 17px } .row + [class|='tall'] p { margin: 4px } .hot :is(.row [class], b) { --edge: 5px } .tall [class='row'] ~ p { height: 20px }",
             "#root:has(.hot .tall) p { width: 44px } .wide:has(> .side > p) { padding: 2px } div:has([data-k='1'] b:not(.hot)) { --edge: 3px } .side:has(.hot + p) b { padding: 1px } .hot:has(> b, .row span) { font-size: 17px } p { padding-left: var(--edge, 0) }",
         ];
         for rules in RULES {

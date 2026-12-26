@@ -9360,12 +9360,20 @@ fn selector_reach(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Sel
         .unwrap_or_default()
 }
 
+fn holds(element: &Element, class_part: &str) -> bool {
+    element
+        .attr("class")
+        .is_some_and(|classes| classes.contains(class_part))
+}
+
 // the plain parts of a compound, which an element it matches has
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Fit {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
+    // what a [class^=] or the like asks for, which one of its classes holds
+    class_parts: Vec<String>,
 }
 
 impl Fit {
@@ -9378,6 +9386,11 @@ impl Fit {
             tag: compound.tag.clone(),
             id: compound.id.clone(),
             classes: compound.classes.clone(),
+            class_parts: compound
+                .attributes
+                .iter()
+                .filter_map(AttributeSelector::class_part)
+                .collect(),
         }
     }
 
@@ -9391,6 +9404,7 @@ impl Fit {
                 .classes
                 .iter()
                 .all(|class| element.has_class_token_plain(class))
+            && self.class_parts.iter().all(|part| holds(element, part))
     }
 
     // whether it fits, or may have before these keys of the element changed
@@ -9412,6 +9426,13 @@ impl Fit {
                 .classes
                 .iter()
                 .all(|class| element.has_class_token_plain(class) || moved("class:", class))
+            && self.class_parts.iter().all(|part| {
+                holds(element, part)
+                    || changed.iter().any(|key| {
+                        key.strip_prefix("class:")
+                            .is_some_and(|class| class.contains(part.as_str()))
+                    })
+            })
     }
 }
 
@@ -19542,6 +19563,24 @@ enum AttributeOperator {
 }
 
 impl AttributeSelector {
+    // the text that one class of an element it matches holds, where it asks for one
+    fn class_part(&self) -> Option<String> {
+        match self {
+            Self::Match {
+                name,
+                value,
+                ignore_case: false,
+                ..
+            } if name.eq_ignore_ascii_case("class")
+                && !value.is_empty()
+                && !value.contains(|c: char| c.is_ascii_whitespace()) =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        }
+    }
+
     fn matches(&self, element: &Element) -> bool {
         match self {
             Self::Exists(name) => element.attr(name).is_some(),
