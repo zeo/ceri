@@ -3819,6 +3819,7 @@ pub(crate) fn forget_custom_property_passes() {
         }
     });
     KEPT_PARTS.with(|kept| *kept.borrow_mut() = KeptParts::default());
+    KEPT_INDEXES.with(|kept| *kept.borrow_mut() = KeptIndexes::default());
     KEPT_CASCADE_STYLES.with(|kept| *kept.borrow_mut() = KeptCascadeStyles::default());
     CASCADE_STYLES_ASIDE.with(|aside| aside.borrow_mut().clear());
     CUSTOM_MAPS_ASIDE.with(|aside| aside.borrow_mut().clear());
@@ -11682,7 +11683,13 @@ impl Stylesheet {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn from_parsed(mut parsed: ParsedSheet) -> Self {
+    fn from_parsed(parsed: ParsedSheet) -> Self {
+        Self::from_parsed_with(parsed, None)
+    }
+
+    // with the indexes of a sheet of the same rules, where they are known
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn from_parsed_with(mut parsed: ParsedSheet, known: Option<Rc<StylesheetIndexes>>) -> Self {
         parsed.rank_layers();
         let ParsedSheet {
             rules,
@@ -11798,14 +11805,16 @@ impl Stylesheet {
             })
             .map(|(index, _)| index)
             .collect();
-        let indexes = Self::build_indexes(
-            &rules,
-            &motion_rules,
-            &custom_rules,
-            &content_rules,
-            &writing_rules,
-            container_name_rules.as_deref(),
-        );
+        let indexes = known.unwrap_or_else(|| {
+            Self::build_indexes(
+                &rules,
+                &motion_rules,
+                &custom_rules,
+                &content_rules,
+                &writing_rules,
+                container_name_rules.as_deref(),
+            )
+        });
         let has_logical_properties = rules.iter().any(|rule| {
             rule.declarations.iter().any(|declaration| {
                 let p = declaration.property.as_str();
@@ -11909,13 +11918,25 @@ impl Stylesheet {
         let mut sheet = ParsedSheet::default();
         let mut dropped = Vec::new();
         let mut offset = 0;
+        let mut kept = Vec::new();
         for text in parts {
             let (part, lost) = parsed_part(&text);
             sheet.append(&part, offset);
             dropped.extend(lost.iter().cloned());
             offset += text.len() + 1;
+            kept.push(part);
         }
-        (Self::from_parsed(sheet), dropped)
+        let known = KEPT_INDEXES.with(|indexes| indexes.borrow().find(&kept));
+        let fresh = known.is_none();
+        let sheet = Self::from_parsed_with(sheet, known);
+        if fresh {
+            KEPT_INDEXES.with(|indexes| {
+                indexes
+                    .borrow_mut()
+                    .insert(&kept, sheet.rules.len(), sheet.indexes.clone());
+            });
+        }
+        (sheet, dropped)
     }
 
     pub fn register_property(
@@ -25295,8 +25316,50 @@ impl KeptParts {
     }
 }
 
+// the indexes of the last sheets made of kept texts, as a page that is opened again has the
+// same sheets and what a change restyles is worked out from all of their rules
+#[derive(Default)]
+struct KeptIndexes(std::collections::VecDeque<KeptIndex>);
+
+struct KeptIndex {
+    parts: Box<[std::rc::Weak<ParsedSheet>]>,
+    rules: usize,
+    indexes: Rc<StylesheetIndexes>,
+}
+
+impl KeptIndexes {
+    const RULES: usize = 16_384;
+
+    fn find(&self, parts: &[Rc<ParsedSheet>]) -> Option<Rc<StylesheetIndexes>> {
+        let alike = |kept: &&KeptIndex| {
+            kept.parts.len() == parts.len()
+                && (kept.parts.iter().zip(parts))
+                    .all(|(kept, part)| std::ptr::eq(kept.as_ptr(), Rc::as_ptr(part)))
+        };
+        let found = self.0.iter().find(alike)?;
+        Some(found.indexes.clone())
+    }
+
+    fn insert(&mut self, parts: &[Rc<ParsedSheet>], rules: usize, indexes: Rc<StylesheetIndexes>) {
+        self.0
+            .retain(|kept| kept.parts.iter().all(|part| part.strong_count() > 0));
+        self.0.push_back(KeptIndex {
+            parts: parts.iter().map(Rc::downgrade).collect(),
+            rules,
+            indexes,
+        });
+        let mut size = self.0.iter().map(|kept| kept.rules).sum::<usize>();
+        while size > Self::RULES
+            && let Some(oldest) = self.0.pop_front()
+        {
+            size -= oldest.rules;
+        }
+    }
+}
+
 thread_local! {
     static KEPT_PARTS: RefCell<KeptParts> = RefCell::default();
+    static KEPT_INDEXES: RefCell<KeptIndexes> = RefCell::default();
 }
 
 fn parsed_part(text: &str) -> (Rc<ParsedSheet>, Rc<[String]>) {
