@@ -26021,6 +26021,8 @@ fn collect_table_structure<'a>(
         style_state,
         |child, child_style, child_momentary| {
             if child_style.position.is_out_of_flow() {
+                // it sits in a row group of its own, which takes no height but is spaced as one
+                anonymous_group(&mut groups);
                 positioned.push(child);
                 return;
             }
@@ -26927,7 +26929,6 @@ fn table_column_limits(
     grid: &TableCellGrid<'_>,
 ) -> TableColumnSizes {
     let column_count = grid.column_count;
-    let use_collapsed_grid = grid.use_collapsed_grid;
     let row_count = structure.rows.len();
     let intrinsic = |cell: &TableCellSlot<'_>, minimum: bool, own_width: bool| {
         intrinsic_width(
@@ -26940,8 +26941,7 @@ fn table_column_limits(
                 containing_height: None,
                 own_width,
                 definite: true,
-                pre_style: use_collapsed_grid
-                    .then(|| (Rc::clone(&cell.style), cell.style_momentary)),
+                pre_style: Some((Rc::clone(&cell.style), cell.style_momentary)),
             },
             minimum,
         )
@@ -27549,9 +27549,8 @@ impl TableRowLayoutCtx<'_> {
                 style_state: self.style_state,
                 track_viewport: self.track_viewport,
             },
-            pre_style: self
-                .use_collapsed_grid
-                .then(|| (Rc::clone(&cell.style), cell.style_momentary)),
+            // worked out under the cell's own row and row group, which it inherits from
+            pre_style: Some((Rc::clone(&cell.style), cell.style_momentary)),
         });
         // a cell with nothing in it paints no borders or backgrounds under empty-cells: hide,
         // which collapsed borders ignore
@@ -28300,7 +28299,20 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let use_collapsed_grid = grid.use_collapsed_grid;
     let (spacing_x, spacing_y) = table_spacing(style);
     let (halves, outer, spacing_total) = table_edges(style, &structure, &grid);
-    let row_gaps = vec![spacing_y; row_count.saturating_sub(1)];
+    let mut row_gaps = vec![spacing_y; row_count.saturating_sub(1)];
+    let (mut top_edge, mut bottom_edge) = (outer.top, outer.bottom);
+    let mut row = 0;
+    for &group in &structure.group_order {
+        let after = row + structure.rows[row..].partition_point(|row| row.group == group);
+        if after == row && structure.groups[group].0.is_none() {
+            match row {
+                0 => top_edge += spacing_y,
+                _ if row == row_count => bottom_edge += spacing_y,
+                _ => row_gaps[row - 1] += spacing_y,
+            }
+        }
+        row = after;
+    }
 
     // a collapsed table's own border is the outer half of the lines around it
     let around = |size: Length| {
@@ -28424,8 +28436,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &structure,
         &mut grid,
         &row_gaps,
-        outer.top,
-        outer.bottom,
+        top_edge,
+        bottom_edge,
         keeps_heights,
         effective_content_height,
         table_y_origin,
@@ -43716,6 +43728,33 @@ mod tests {
         assert!(top("", "<u><b id=word>two</b></u> two", 9.0) > 0.0);
         assert!(top("", "<b>two</b> <i id=word></i>", space + 6.0) <= 0.0);
         assert!(top("", "<b>two</b> <i id=word></i>", 6.0) > 0.0);
+    }
+
+    #[test]
+    fn table_parts_keep_their_own_style_and_leave_room_beside_out_of_flow_ones() {
+        let sizes = |rows: &str| {
+            let [(_, _, width, height)] = boxes_of(
+                &format!(
+                    "<style>table {{ border-spacing: 3px 5px }} td, th {{ padding: 0 }}</style>\
+                     <table id=table>{rows}</table>"
+                ),
+                ["table"],
+            );
+            (width, height)
+        };
+        let cell = "<tbody><tr><td><div style='width: 20px; height: 10px'></div></td></tr></tbody>";
+        assert_eq!(
+            sizes(&format!(
+                "{cell}<caption style='position: absolute'></caption>"
+            )),
+            (26.0, 25.0)
+        );
+        assert_eq!(
+            sizes(
+                "<tr style='font-size: 5px'><th><div style='width: 2em; height: 1em'></div></th></tr>"
+            ),
+            (16.0, 15.0)
+        );
     }
 
     #[test]
