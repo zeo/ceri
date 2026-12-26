@@ -33195,15 +33195,11 @@ impl TextPlacer {
     // words apart would miss, so a line could break where the whole run still fits; gives the
     // kern before the space and the whole of it
     fn kerns_around_space(&self, previous: &InlineFragment, word: &str) -> (f32, f32) {
-        let same_font = previous.font_stack == self.context.text.family
-            && previous.font_size == self.context.font_size
-            && previous.font == self.font
-            && previous.letter_spacing == self.letter_spacing;
         let (Some(last), Some(first)) = (previous.text.chars().next_back(), word.chars().next())
         else {
             return (0.0, 0.0);
         };
-        if !same_font || last.is_whitespace() {
+        if !self.shares_font(previous) || last.is_whitespace() {
             return (0.0, 0.0);
         }
         let around = format!("{last} {first}");
@@ -33212,6 +33208,31 @@ impl TextPlacer {
         let after =
             self.measure(&around[space..]) - self.space - self.measure(&around[space + 1..]);
         (before, before + after)
+    }
+
+    // the same for the letters on either side of a place inside a word where the line may break
+    fn kern_between(&self, previous: &InlineFragment, word: &str) -> f32 {
+        let (Some(last), Some(first)) = (previous.text.chars().next_back(), word.chars().next())
+        else {
+            return 0.0;
+        };
+        // scripts that break between any two letters are not kerned
+        if !self.shares_font(previous)
+            || last.is_whitespace()
+            || !last.is_ascii() && !first.is_ascii()
+        {
+            return 0.0;
+        }
+        let pair = format!("{last}{first}");
+        let (last, first) = pair.split_at(last.len_utf8());
+        self.measure(&pair) - self.measure(last) - self.measure(first)
+    }
+
+    fn shares_font(&self, previous: &InlineFragment) -> bool {
+        previous.font_stack == self.context.text.family
+            && previous.font_size == self.context.font_size
+            && previous.font == self.font
+            && previous.letter_spacing == self.letter_spacing
     }
 
     fn measure(&self, text: &str) -> f32 {
@@ -33597,9 +33618,24 @@ impl TextPlacer {
         line: &mut InlineLine,
     ) {
         let content_width = self.context.content_width;
+        let mut space_width = self.space;
+        if let Some(previous) = line
+            .balance
+            .as_mut()
+            .filter(|balance| balance.pending_opening_edges.is_empty())
+            .and_then(|balance| balance.items.last_mut()?.fragments.last_mut())
+            .filter(|previous| previous.edge.is_none() && previous.atomic.is_none())
+        {
+            if space_before {
+                space_width += self.kerns_around_space(previous, visible).1;
+            } else if self.levels.is_none() {
+                previous.width += self.kern_between(previous, visible);
+            }
+        }
         let space_frag = if space_before && line.has_content() {
             let level = self.space_level_at(offset, line);
-            let mut space = self.make_fragment(" ".to_string(), self.space, offset, 0, level, true);
+            let mut space =
+                self.make_fragment(" ".to_string(), space_width, offset, 0, level, true);
             // a space inside the same text as the word after it is under that word's lines
             if offset > self.source.offset {
                 let (color, mut decoration) = self.context.glyph_paint();
@@ -33865,6 +33901,21 @@ impl TextPlacer {
             }
             None => self.space,
         };
+        let joined = match line.fragments.last() {
+            Some(previous)
+                if !space_before
+                    && self.levels.is_none()
+                    && previous.edge.is_none()
+                    && previous.atomic.is_none() =>
+            {
+                self.kern_between(previous, visible)
+            }
+            _ => 0.0,
+        };
+        if let Some(previous) = line.fragments.last_mut().filter(|_| joined != 0.0) {
+            previous.width += joined;
+            line.used += joined;
+        }
         let mut active_word = word;
         let mut active_offset = offset;
         let mut active_breakable = breakable;
@@ -41235,6 +41286,58 @@ mod tests {
         let rect = result.box_index()[&document.find_element_by_id("s").expect("element")][0].rect;
         // three squares of six pixels, each pair kerned in by one
         assert_eq!((rect.width, rect.height), (16.0, 10.0));
+    }
+
+    fn measured_in_squares(markup: &str) -> Vec<[f32; 4]> {
+        let face = crate::font::FontFace::parse(crate::font::tests::space_kerning_font())
+            .expect("the font should parse");
+        let fonts = Rc::new(crate::font::FontSet::new(Rc::new(face), None));
+        let _fonts = crate::font::use_fonts(fonts, 1.0);
+        let markup = format!(
+            "<style>* {{ margin: 0; }}</style><section style='font-size: 10px; line-height: 10px'>{markup}</section>"
+        );
+        let document = Document::parse_markup(&markup).expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 800.0,
+                height: 300.0,
+            },
+        );
+        let index = result.box_index();
+        document
+            .descendants(document.root())
+            .filter(|&node| {
+                document
+                    .element(node)
+                    .is_some_and(|element| element.name == "i")
+            })
+            .map(|node| {
+                let rect = index[&node][0].rect;
+                [rect.x, rect.y, rect.width, rect.height]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_box_sized_to_its_text_keeps_a_word_that_kerns_at_a_break_on_one_line() {
+        for wrap in ["wrap", "balance"] {
+            assert_eq!(
+                measured_in_squares(&format!(
+                    "<i style='display: block; width: max-content; word-break: break-all; text-wrap: {wrap}'>AAA A</i>"
+                )),
+                [[0.0, 0.0, 26.0, 10.0]]
+            );
+        }
+        // the line still ends there when the rest has no room
+        assert_eq!(
+            measured_in_squares(
+                "<i style='display: block; width: 15px; word-break: break-all'>AAA</i>"
+            ),
+            [[0.0, 0.0, 15.0, 20.0]]
+        );
     }
 
     #[test]
