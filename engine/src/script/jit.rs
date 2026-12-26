@@ -6415,6 +6415,7 @@ fn plain_native_value(
     use super::dates::DateMethod as DM;
     use super::numbers::MathFunction;
     use super::reflect::ReflectMethod;
+    use super::regexp::RegExpMethod;
     let first = arguments.first().unwrap_or(&Value::Undefined);
     let object_ref = |value: &Value| match value {
         // safety: nothing below runs script while the object is borrowed
@@ -6471,6 +6472,15 @@ fn plain_native_value(
                 return None;
             }
             Value::Bool(object.extensible)
+        }
+        Native::RegExp(method @ (RegExpMethod::Exec | RegExpMethod::Test))
+            if matches!(first, Value::String(_))
+                && rt.plain_regexp_data(heap, this).is_some()
+                && rt.regexp_flags_and_exec_intact(heap) =>
+        {
+            return rt
+                .call_regexp(*method, this.clone(), vec![first.clone()], None)
+                .ok();
         }
         Native::Reflect(ReflectMethod::Get) => {
             let Some(Value::String(key)) = arguments.get(1) else {
@@ -6617,6 +6627,7 @@ fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8
         | Native::NumberToString
         | Native::StringConstructor
         | Native::Date(DM::GetTime | DM::Get(..) | DM::GetDay(_) | DM::GetTimezoneOffset)
+        | Native::RegExp(super::regexp::RegExpMethod::Exec | super::regexp::RegExpMethod::Test)
         | Native::Reflect(super::reflect::ReflectMethod::Get) => {
             Some(leaf_call_plain as *const () as *const u8)
         }
@@ -17129,5 +17140,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "1ba,ac,qp,up,01,01,");
+    }
+
+    #[test]
+    fn steps_taken_in_place_match_the_interpreter() {
+        let body = r#"
+            class Base { get up() { return 'got ' + this.v; } name() { return 'base'; } }
+            class Kid extends Base {
+                #n = 1;
+                constructor(v) { super(); this.v = v; }
+                name() { return super.name() + super.v + super.up; }
+                bump() { this.#n = this.#n + 2; return this.#n; }
+                static has(o) { try { return o.#n; } catch (e) { return e.name; } }
+            }
+            const day = new Date(1000), odd = new Date(2000);
+            odd.valueOf = () => 7;
+            const floats = new Float64Array(3), bytes = new Uint8Array(2), clamped = new Uint8ClampedArray(2);
+            const shorts = new Int16Array(2), big = new BigInt64Array(1);
+            const list = document.querySelectorAll('p');
+            const strange = { [Symbol.hasInstance]: () => true };
+            function key(o, k) { return o[k]; }
+            function put(o, k, v) { o[k] = v; return o[k]; }
+            function mapped(a, b) { a = 'changed'; return arguments[0] + arguments[1] + arguments[5]; }
+            function step(i) {
+                const kid = new Kid(i % 2), own = Object.create(null), counts = [0, undefined];
+                counts[0]++; counts[1]++;
+                function Tagged() {}
+                Tagged.part = put(Tagged, 'extra', 'e');
+                return [
+                    kid.name(), kid.bump(), kid.bump(), Kid.has(kid), Kid.has({}), counts,
+                    put(floats, 1, i % 3 + 0.5), put(floats, 9, 1), key(floats, 'length'), key(floats, -1),
+                    put(bytes, 0, 257), put(bytes, 1, -1), put(clamped, 0, 2.5), put(clamped, 1, 999),
+                    put(shorts, 0, 40000), put(shorts, 1, 2 ** 63 + 2 ** 20), put(big, 0, 5n),
+                    kid instanceof Kid, kid instanceof Base, {} instanceof Base, 1 instanceof Base,
+                    [] instanceof Array, kid instanceof strange, Object.create(kid) instanceof Base,
+                    +day, day - 1, day > 5, odd - 1, +odd, -day, day + 1 === day.toString() + '1',
+                    '3' * '4', null + 1, undefined + 'x', true - '1', 'b' > 'a', '10' == 10, null == 0,
+                    key({ true: 't' }, true), key({ 7: 's' }, 7), key({ null: 'n' }, null), key(own, 'no'),
+                    put(own, 3.5, 'f'), 1 in [5], 0 in [5], 'length' in [5], 2 in { 2: 1 }, 'up' in kid,
+                    key(list, 0) === list[0], key(list, 9), key(list, 'length'),
+                    list[0] == document.querySelector('p'), mapped('a', 'b'), Tagged.part + Tagged.extra,
+                    /b(c)/.exec('abcd'), /x/.test('abc'), typeof key(5, Symbol.iterator),
+                ].map((v) => Array.isArray(v) ? '[' + v.join(' ') + ']' : String(v)).join();
+            }"#;
+        let run = |turns: usize| {
+            run_js(&format!(
+                "{body} let last; for (let i = 0; i < {turns}; i++) last = step(i); \
+                 document.getElementById('out').textContent = last;"
+            ))
+            .unwrap()
+        };
+        // one turn runs before anything is compiled, and both end on a turn with the same i % 6
+        assert_eq!(run(1), run(601));
+        assert!(run(1).starts_with("baseundefinedgot 0,3,5,5,TypeError,[1 NaN],0.5,undefined,3"));
+    }
+
+    #[test]
+    fn properties_are_found_down_long_prototype_chains() {
+        let out = run_js(
+            r#"
+            const seen = new Set();
+            for (const depth of [5, 6, 7, 8, 9, 10, 11, 30]) {
+                let top = { held: depth, get read() { return this.own; } };
+                for (let i = 0; i < depth; i++) top = Object.create(top);
+                const read = (o) => [o.held, o.read, o.missing, o['no' + 1]].join(':');
+                for (let i = 0; i < 300; i++) {
+                    const o = Object.create(top);
+                    o.own = 'own';
+                    seen.add(read(o));
+                }
+                Object.getPrototypeOf(top).missing = 'late';
+                seen.add(read(top));
+            }
+            document.getElementById("out").textContent = [...seen].join(" ");
+            "#,
+        )
+        .unwrap();
+        let expected: Vec<String> = [5, 6, 7, 8, 9, 10, 11, 30]
+            .iter()
+            .flat_map(|depth| [format!("{depth}:own::"), format!("{depth}::late:")])
+            .collect();
+        assert_eq!(out, expected.join(" "));
     }
 }

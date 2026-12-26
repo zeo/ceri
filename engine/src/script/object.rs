@@ -953,6 +953,9 @@ pub(super) struct BoundFunction {
 
 const PIC_SIZE: usize = 8;
 
+// the prototypes a cached lookup follows, enough to reach the end from an element
+const MOST_PROTOTYPES: usize = 9;
+
 // keeps a shape allocation pinned so its raw address stays unique while enabling single-cmp IC checks
 struct ShapePin {
     _weak: Weak<Shape>,
@@ -2008,7 +2011,7 @@ impl JsObject {
             return None;
         }
         let mut proto = self.prototype.as_ref();
-        for _ in 0..6 {
+        for _ in 0..MOST_PROTOTYPES {
             let Some(handle) = proto else {
                 return Some(IcGetHit::Missing);
             };
@@ -2097,9 +2100,10 @@ impl JsObject {
             }
             return;
         };
-        let mut skipped: [Option<(ObjectWeak, ShapePin)>; 6] = [const { None }; 6];
+        let mut skipped: [Option<(ObjectWeak, ShapePin)>; MOST_PROTOTYPES] =
+            [const { None }; MOST_PROTOTYPES];
         let mut current = first_proto;
-        for depth in 0..6 {
+        for depth in 0..MOST_PROTOTYPES {
             // safety: non-reentrant read of prototype chain inside leaf helper
             let Some(object) = (unsafe { heap.object_ref(&current) }) else {
                 return;
@@ -2438,6 +2442,12 @@ impl JsObject {
         )
     }
 
+    // whether writing a property here does no more than store it
+    #[inline(always)]
+    fn keeps_plain_writes(&self) -> bool {
+        matches!(self.class, ObjectClass::Ordinary | ObjectClass::Function(_))
+    }
+
     #[inline]
     pub(super) fn set_own_plain_data_or_add(
         &mut self,
@@ -2448,7 +2458,7 @@ impl JsObject {
         key: &str,
         value: Value,
     ) -> Result<(), Value> {
-        if !matches!(self.class, ObjectClass::Ordinary) {
+        if !self.keeps_plain_writes() {
             return Err(value);
         }
         let mask = key_bloom_mask(key);
@@ -2475,7 +2485,8 @@ impl JsObject {
         if !self.extensible || self.is_orphan() {
             return Err(value);
         }
-        if let Some(proto) = &self.prototype {
+        let mut next = self.prototype.as_ref();
+        while let Some(proto) = next {
             if ObjectHandle::ptr_eq(receiver, proto) {
                 return Err(value);
             }
@@ -2488,9 +2499,7 @@ impl JsObject {
                 if key == "__proto__" {
                     return Err(value);
                 }
-            } else if borrowed.prototype.is_some()
-                || borrowed.is_orphan()
-                || !matches!(borrowed.class, ObjectClass::Ordinary)
+            } else if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0
                 || borrowed
                     .shape
                     .position_with_mask_hash(key, mask, &mut hash32)
@@ -2498,6 +2507,7 @@ impl JsObject {
             {
                 return Err(value);
             }
+            next = borrowed.prototype.as_ref();
         }
         if self.shape.own || self.properties.len() >= SHARED_KEYS {
             self.own_shape().push_own(Rc::from(key), ATTR_DATA);
@@ -2632,7 +2642,7 @@ impl JsObject {
         ic: &PropIc,
         value: Value,
     ) -> Result<(), Value> {
-        if !matches!(self.class, ObjectClass::Ordinary) {
+        if !self.keeps_plain_writes() {
             return Err(value);
         }
         let shape_ptr = Rc::as_ptr(&self.shape);
@@ -2965,9 +2975,10 @@ impl JsObject {
         };
         // walk up to 6 prototype hops (covers HTML* -> Element -> Node -> EventTarget -> Object)
         // using a stack buffer so uncacheable chains allocate nothing
-        let mut skipped: [Option<(ObjectWeak, ShapePin)>; 6] = [const { None }; 6];
+        let mut skipped: [Option<(ObjectWeak, ShapePin)>; MOST_PROTOTYPES] =
+            [const { None }; MOST_PROTOTYPES];
         let mut current = first_proto;
-        for depth in 0..6 {
+        for depth in 0..MOST_PROTOTYPES {
             let Ok(object) = current.try_borrow() else {
                 return;
             };
@@ -3086,7 +3097,7 @@ impl JsObject {
         let mut next = self.prototype.clone();
         while let Some(prototype) = next {
             let borrowed = prototype.try_borrow().ok()?;
-            if chain.len() == 6
+            if chain.len() == MOST_PROTOTYPES
                 || borrowed.is_orphan()
                 || matches!(
                     borrowed.class,
@@ -3106,7 +3117,7 @@ impl JsObject {
     }
 
     pub(super) fn record_set_ic(&self, key: &str, from_shape: Option<Rc<Shape>>, ic: &PropIc) {
-        if self.shape.own || !matches!(self.class, ObjectClass::Ordinary) {
+        if self.shape.own || !self.keeps_plain_writes() {
             return;
         }
         let Some(index) = self.shape.position(key) else {
