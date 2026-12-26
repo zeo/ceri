@@ -28,8 +28,11 @@ const META_DIRTY: u32 = 1 << 28;
 const META_CACHED_SCOPE: u32 = 1 << 29;
 const META_IN_INTERIOR: u32 = 1 << 30;
 
-const NURSERY_THRESHOLD: usize = 131_072;
+// a quick collection costs mostly what it keeps, so few of them cost less than many
+const NURSERY_THRESHOLD: usize = 524_288;
 const MINIMUM_THRESHOLD: usize = 524_288;
+// how many entries ahead of itself a sweep asks for memory
+const SWEEP_AHEAD: usize = 16;
 
 #[derive(Debug)]
 pub(super) struct BorrowError;
@@ -488,6 +491,7 @@ impl<T> Slab<T> {
     fn sweep_young(
         &self,
         needs_interior: impl Fn(&T) -> bool,
+        fetch_contents: impl Fn(&T),
         mut on_dead: impl FnMut(&mut T),
     ) -> (usize, usize) {
         if self.active_borrows.get() != 0 {
@@ -500,7 +504,21 @@ impl<T> Slab<T> {
         let mut swept = 0usize;
         let mut promoted = 0usize;
         let mut live = self.live.get();
-        for index in young.drain(..) {
+        let entry_of = |index: u32| {
+            let chunk = unsafe { *chunks.get_unchecked((index as usize) >> CHUNK_SHIFT) };
+            (!chunk.is_null()).then(|| unsafe { chunk.add((index as usize) & CHUNK_MASK) })
+        };
+        for (at, &index) in young.iter().enumerate() {
+            if let Some(far) = young.get(at + SWEEP_AHEAD).and_then(|&far| entry_of(far)) {
+                fetch_ahead(far);
+            }
+            if let Some(near) = young
+                .get(at + SWEEP_AHEAD / 2)
+                .and_then(|&near| entry_of(near))
+                && let Some(value) = unsafe { (*(*near).value.get()).as_ref() }
+            {
+                fetch_contents(value);
+            }
             let chunk = (index as usize) >> CHUNK_SHIFT;
             let offset = (index as usize) & CHUNK_MASK;
             let base = unsafe { *chunks.get_unchecked(chunk) };
@@ -542,6 +560,7 @@ impl<T> Slab<T> {
                 swept += 1;
             }
         }
+        young.clear();
         unsafe { *self.young.get() = young };
         self.live.set(live);
         (swept, promoted)
@@ -2888,7 +2907,7 @@ impl Tracer {
 }
 
 #[inline(always)]
-fn value_has_interior(value: &Value) -> bool {
+pub(super) fn value_has_interior(value: &Value) -> bool {
     !matches!(
         value,
         Value::Undefined
@@ -2925,6 +2944,9 @@ fn class_has_interior(class: &ObjectClass) -> bool {
             .into_iter()
             .chain(&bound.arguments)
             .any(value_has_interior);
+    }
+    if let ObjectClass::Function(closure) = class {
+        return closure.may_change();
     }
     !matches!(
         class,
@@ -2973,6 +2995,37 @@ fn class_has_interior(class: &ObjectClass) -> bool {
             | ObjectClass::Internals(_)
             | ObjectClass::CustomStates(_)
     )
+}
+
+// asks for memory a loop reaches a few steps on, so that it is there by then
+#[inline(always)]
+fn fetch_ahead<T>(at: *const T) {
+    // safety: a hint alone, which reads nothing and faults on no address
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(at.cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = at;
+}
+
+#[inline(always)]
+fn fetch_object(object: &JsObject) {
+    fetch_ahead(object.properties.ptr.as_ptr());
+    if let ObjectClass::Function(closure) = &object.class {
+        fetch_ahead(Rc::as_ptr(closure));
+    }
+}
+
+#[inline(always)]
+fn fetch_array(array: &ArrayData) {
+    fetch_ahead(array.values.as_slice().as_ptr());
+}
+
+#[inline(always)]
+fn fetch_scope(scope: &Scope) {
+    fetch_ahead(scope.slots.as_ptr());
 }
 
 fn object_needs_old_interior(object: &JsObject) -> bool {
@@ -3136,17 +3189,20 @@ impl ScriptRuntime {
         // invalidate JIT GetGlobal inline caches before sweeping any handles
         self.global.bump_version();
         let (obj_swept, obj_promoted) =
-            heap.objects.sweep_young(object_needs_old_interior, |obj| {
-                obj.properties.recycle_into(heap)
-            });
+            heap.objects
+                .sweep_young(object_needs_old_interior, fetch_object, |obj| {
+                    obj.properties.recycle_into(heap)
+                });
         let (arr_swept, arr_promoted) =
-            heap.arrays.sweep_young(array_needs_old_interior, |array| {
-                array.values.recycle_into(heap)
-            });
+            heap.arrays
+                .sweep_young(array_needs_old_interior, fetch_array, |array| {
+                    array.values.recycle_into(heap)
+                });
         let (scope_swept, scope_promoted) =
-            heap.scopes.sweep_young(scope_needs_old_interior, |scope| {
-                heap.recycle_scope_slots(std::mem::take(&mut scope.slots))
-            });
+            heap.scopes
+                .sweep_young(scope_needs_old_interior, fetch_scope, |scope| {
+                    heap.recycle_scope_slots(std::mem::take(&mut scope.slots))
+                });
         let cleared = obj_swept + arr_swept + scope_swept;
         let promoted = obj_promoted + arr_promoted + scope_promoted;
         let stacks = unsafe { &mut *heap.error_stacks.get() };
@@ -3852,6 +3908,42 @@ mod tests {
         )
         .expect("the page should go on");
         page.execute(check).expect("nothing in use should be lost");
+    }
+
+    #[test]
+    fn quick_collections_look_again_only_at_old_functions_that_can_change() {
+        let looked_at = |make: &str| {
+            let mut page = test_runtime("<p></p>");
+            page.collect_garbage();
+            let count = |page: &ScriptRuntime| {
+                let heap = unsafe { &*heap_for(page.heap_id).unwrap() };
+                unsafe { (*heap.objects.old_interior.get()).len() }
+            };
+            let before = count(&page);
+            page.execute(&format!(
+                "globalThis.made = []; for (let i = 0; i < 500; i++) made.push({make});"
+            ))
+            .expect("the page should run");
+            page.collect_minor(None);
+            count(&page) - before
+        };
+        assert!(looked_at("() => i") < 100);
+        assert!(looked_at("function () { return i }") < 100);
+        assert!(looked_at("(function () { return () => this }).call({ i })") < 100);
+        assert!(looked_at("(function () { return () => this }).call(new Map([[i, {}]]))") >= 500);
+        assert!(looked_at("class { value = i }") >= 500);
+        assert!(looked_at("({ get() { return super.x + i } }).get") >= 500);
+    }
+
+    #[test]
+    fn an_old_arrow_keeps_what_the_map_it_calls_this_came_to_hold() {
+        after_a_minor_collection(
+            "<p></p>",
+            "globalThis.add = (function () { return (k, v) => v ? this.set(k, v) : this.get(k) })
+                .call(new Map());",
+            "for (let i = 0; i < 50; i++) add(i, { n: [i] });",
+            "for (let i = 0; i < 50; i++) if (add(i).n[0] !== i) throw new Error('lost ' + i);",
+        );
     }
 
     #[test]

@@ -278,6 +278,24 @@ impl Closure {
         });
     }
 
+    // whether what it holds can still change once it is made, or lead to something new: a class
+    // gains fields, a method learns its home object after it is made
+    pub(super) fn may_change(&self) -> bool {
+        match self.code.kind {
+            FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor => true,
+            kind if self.code.uses_home && kind != FunctionKind::Arrow => true,
+            _ => {
+                let ptr = self.meta.get();
+                // safety: non-null meta pointer is valid for self's lifetime
+                !ptr.is_null()
+                    && unsafe { &*ptr }
+                        .lexical_this
+                        .as_ref()
+                        .is_some_and(super::heap::value_has_interior)
+            }
+        }
+    }
+
     #[inline(always)]
     pub(super) fn has_meta(&self) -> bool {
         !self.meta.get().is_null()
