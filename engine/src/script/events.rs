@@ -584,6 +584,12 @@ pub(super) struct Listener {
     removed: Rc<Cell<bool>>,
 }
 
+impl Listener {
+    pub(super) fn calls(&self, is: impl Fn(&Value) -> bool) -> bool {
+        self.callback.as_ref().is_some_and(is)
+    }
+}
+
 pub(super) fn object_target(object: &ObjectHandle) -> Option<u32> {
     match object.borrow().class {
         ObjectClass::EventTarget(id) => Some(id),

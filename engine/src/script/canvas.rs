@@ -2459,6 +2459,7 @@ impl ScriptRuntime {
             let context = context.borrow();
             context.trace(tracer);
             if let Some(object) = context.object.as_ref().and_then(ObjectWeak::upgrade)
+                && !tracer.defers_node(*node)
                 && self.canvas_held(*node, trees)
             {
                 tracer.mark_object(object);
@@ -2466,11 +2467,26 @@ impl ScriptRuntime {
         }
         for (node, renderer) in &self.bitmap_renderers {
             if let Some(object) = renderer.object.upgrade()
+                && !tracer.defers_node(*node)
                 && self.canvas_held(*node, trees)
             {
                 tracer.mark_object(object);
             }
         }
+    }
+
+    // the objects of the 2d and bitmaprenderer contexts of the canvases among the nodes
+    pub(super) fn contexts_of(&self, nodes: &[NodeId]) -> Vec<ObjectHandle> {
+        if self.canvas_contexts.is_empty() && self.bitmap_renderers.is_empty() {
+            return Vec::new();
+        }
+        let object = |node: &NodeId| {
+            let drawing = self.canvas_contexts.get(node);
+            let shown = self.bitmap_renderers.get(node);
+            (drawing.and_then(|context| context.borrow().object.as_ref()?.upgrade()))
+                .or_else(|| shown?.object.upgrade())
+        };
+        nodes.iter().filter_map(object).collect()
     }
 
     // whether anything but its contexts reaches a canvas: it is in the document, or something

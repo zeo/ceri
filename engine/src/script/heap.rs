@@ -2677,8 +2677,18 @@ impl ScriptRuntime {
             }
         }
         tracer.mark_reachable();
-        tracer.count_detached();
-        let released = self.unreached_realms(&mut tracer);
+        let mut released = self.retired_realms();
+        self.trace_reached_realms(&mut released, &mut tracer);
+        while tracer.follow_met_trees() {
+            self.trace_reached_realms(&mut released, &mut tracer);
+        }
+        if tracer.count_detached() {
+            // a realm only the trees left over lead to goes with them, and refers to them too
+            let mut counted = released.clone();
+            self.trace_reached_realms(&mut counted, &mut tracer);
+            released = counted;
+            tracer.close_detached();
+        }
         *detached = tracer.detached.take();
         let doomed = detached.as_mut().map(super::detached::Detached::settle);
         let weak_maps = std::mem::take(&mut tracer.weak_maps);

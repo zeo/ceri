@@ -34,6 +34,10 @@ pub(super) struct PerfObserver {
 }
 
 impl PerfObserver {
+    pub(super) fn callback(&self) -> &Value {
+        &self.callback
+    }
+
     pub(super) fn trace(self: &Rc<Self>, tracer: &mut super::heap::Tracer) {
         if !tracer.visit_rc(self) {
             return;

@@ -156,6 +156,16 @@ pub(super) struct ObserverRecord {
 }
 
 impl ObserverRecord {
+    // an observer whose code is gone observes nothing more
+    pub(super) fn quiet(&mut self, gone: impl Fn(&Value) -> bool) {
+        if gone(&self.callback) {
+            self.callback = Value::Undefined;
+            self.held = None;
+            self.observations.clear();
+            self.queue.clear();
+        }
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         if let Some(held) = &self.held {
             tracer.mark_object(held.clone());

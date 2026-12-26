@@ -235,7 +235,7 @@ impl ScriptRuntime {
             .retain(|(node, _), _| stays(&ListenerTarget::Node(*node)));
     }
 
-    // the code of a frame that is gone hears no more timers
+    // the code of a frame that is gone hears no more timers, events or observers
     fn retire_realm(&mut self, realm: u16) {
         if let Some(extra) = &mut self.extra_realms[realm as usize - 1] {
             extra.retired = true;
@@ -244,6 +244,16 @@ impl ScriptRuntime {
             !matches!(&task.callback, Value::Object(callback)
                 if callback.borrow().realm == realm)
         });
+        let of_it = |callback: &Value| matches!(callback, Value::Object(callback) if callback.borrow().realm == realm);
+        self.event_listeners.retain(|_, listeners| {
+            listeners.retain(|listener| !listener.calls(of_it));
+            !listeners.is_empty()
+        });
+        for record in self.observers.values_mut() {
+            record.quiet(of_it);
+        }
+        self.perf_observers
+            .retain(|(_, observer)| !of_it(observer.callback()));
     }
 
     pub(super) fn discard_detached_frames(&mut self) {
@@ -2448,5 +2458,87 @@ mod tests {
         runtime.execute("f.remove()").expect("removed");
         runtime.advance_time(10).expect("time");
         assert_eq!(runtime.custom_registered, 2);
+    }
+
+    #[test]
+    fn a_node_takes_its_interface_from_the_window_of_its_document() {
+        let (mut runtime, _) = page(
+            r#"<p></p><iframe id="f" srcdoc="<i></i><script>top.met = parent.document.querySelector('p') instanceof parent.HTMLParagraphElement</script>"></iframe>"#,
+            "",
+        );
+        runtime
+            .execute(
+                "const inner = f.contentDocument.querySelector('i');
+                document.body.title = [met, inner instanceof HTMLElement, inner instanceof f.contentWindow.HTMLElement]",
+            )
+            .expect("read");
+        let document = runtime.document.borrow();
+        let body = document.body().expect("body");
+        assert_eq!(
+            document.element(body).and_then(|body| body.attr("title")),
+            Some("true,false,true")
+        );
+    }
+
+    #[test]
+    fn a_removed_frame_is_freed_whatever_its_scripts_left() {
+        for (left, script) in [
+            (0, "const a = document.querySelector('p'); a.own = () => a"),
+            (
+                0,
+                "class A extends HTMLElement {} customElements.define('x-a', A); document.body.append(new A())",
+            ),
+            (
+                0,
+                "new MutationObserver(() => 1).observe(document.body, { childList: true })",
+            ),
+            (
+                0,
+                "new ResizeObserver(() => 1).observe(document.body); new IntersectionObserver(() => 1).observe(document.body)",
+            ),
+            (
+                0,
+                "matchMedia('(width > 3px)').addEventListener('change', () => 1)",
+            ),
+            (
+                0,
+                "new PerformanceObserver(() => 1).observe({ entryTypes: ['mark'] })",
+            ),
+            (
+                0,
+                "parent.document.addEventListener('click', () => 1); parent.document.body.title = 'met'",
+            ),
+            (
+                0,
+                "const drawn = document.createElement('canvas').getContext('2d'); drawn.own = () => drawn; drawn.fillRect(0, 0, 1, 1)",
+            ),
+            (
+                0,
+                "const image = new Image(); image.onload = () => 1; image.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACw='",
+            ),
+            (1, "parent.kept = () => document"),
+            (
+                1,
+                "parent.document.body.kept = document.createElement('canvas').getContext('2d'); parent.document.body.kept.own = () => 1",
+            ),
+        ] {
+            let (mut runtime, _) = page(
+                &format!(
+                    r#"<iframe id="f" srcdoc="<p></p><script>for (let i = 0; i < 6000; i++) document.body.append(document.createElement('b')); {script}</script>"></iframe>"#
+                ),
+                "",
+            );
+            runtime.execute("f.remove()").expect("removed");
+            runtime.advance_time(10).expect("time");
+            for _ in 0..2 {
+                runtime.node_ceiling = 0;
+                runtime.drain_microtasks().expect("drained");
+            }
+            assert_eq!(
+                runtime.extra_realms.iter().flatten().count(),
+                left,
+                "{script}"
+            );
+        }
     }
 }

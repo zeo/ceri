@@ -4506,20 +4506,25 @@ impl ScriptRuntime {
     }
 
     // marks each retired realm that something marked belongs to, and returns the rest
-    fn unreached_realms(&self, tracer: &mut heap::Tracer) -> Vec<u16> {
+    // the realms of frames that are gone, which last while something refers to them
+    fn retired_realms(&self) -> Vec<u16> {
         if !self.may_release_realms() {
             return Vec::new();
         }
-        let mut waiting: Vec<u16> = (1..)
+        (1..)
             .zip(&self.extra_realms)
             .filter(|(_, realm)| realm.as_ref().is_some_and(|realm| realm.retired))
             .map(|(id, _)| id)
-            .collect();
+            .collect()
+    }
+
+    // follows the waiting realms something was found to refer to, and leaves the others
+    fn trace_reached_realms(&self, waiting: &mut Vec<u16>, tracer: &mut heap::Tracer) {
         while !waiting.is_empty() {
             let mut reached: std::collections::HashSet<u16> = (waiting.iter().copied())
                 .filter(|&realm| tracer.reached_realm(realm))
                 .collect();
-            for &id in &waiting {
+            for &id in waiting.iter() {
                 let realm = self.extra_realms[id as usize - 1].as_ref();
                 if realm.is_some_and(|realm| {
                     realm
@@ -4540,7 +4545,6 @@ impl ScriptRuntime {
             tracer.mark_reachable();
             waiting.retain(|realm| !reached.contains(realm));
         }
-        waiting
     }
 
     fn release_realms(&mut self, realms: &[u16]) {

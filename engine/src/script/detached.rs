@@ -25,6 +25,8 @@ struct Tree {
     listeners: Vec<(ListenerTarget, Vec<events::Listener>)>,
     handlers: Vec<((ListenerTarget, String), Value)>,
     attribute_handlers: Vec<((NodeId, String), (String, Value))>,
+    // what getContext answered for its canvases
+    contexts: Vec<ObjectHandle>,
     reached: bool,
 }
 
@@ -33,6 +35,8 @@ pub(super) struct Detached {
     trees: Vec<Tree>,
     // the tree of each handle, by the handle's address
     tree_of: HashMap<usize, usize>,
+    // the tree of each node
+    owner: HashMap<NodeId, usize>,
     waiting: Vec<usize>,
     // where each counted reference is stored, so that none counts twice
     places: HashSet<usize>,
@@ -54,6 +58,10 @@ impl Detached {
 
     pub(super) fn is_waiting(&self) -> bool {
         !self.waiting.is_empty()
+    }
+
+    fn holds_node(&self, node: NodeId) -> bool {
+        self.owner.contains_key(&node)
     }
 
     // a reference the tracer came across; `stored` when it is one that lives in the heap
@@ -127,6 +135,12 @@ impl Tracer {
         }
     }
 
+    pub(super) fn defers_node(&self, node: NodeId) -> bool {
+        self.detached
+            .as_ref()
+            .is_some_and(|detached| detached.holds_node(node))
+    }
+
     // whether a weak table's entry for this node waits until its tree is known to stay
     pub(super) fn defers_entry(&self, handle: &ElementHandle) -> bool {
         self.detached
@@ -155,11 +169,15 @@ impl Tracer {
             };
             let tree = &mut detached.trees[index];
             let handles = std::mem::take(&mut tree.handles);
+            let contexts = std::mem::take(&mut tree.contexts);
             let listeners = std::mem::take(&mut tree.listeners);
             let handlers = std::mem::take(&mut tree.handlers);
             let attribute_handlers = std::mem::take(&mut tree.attribute_handlers);
             for handle in handles.iter().filter_map(Weak::upgrade) {
                 self.mark_object(handle.object.clone());
+            }
+            for context in contexts {
+                self.mark_object(context);
             }
             for listener in listeners.iter().flat_map(|(_, listeners)| listeners) {
                 listener.trace(self);
@@ -181,42 +199,50 @@ impl Tracer {
         !waiting.is_empty()
     }
 
-    // once everything the page holds is marked: counts what the trees left over hold
-    pub(super) fn count_detached(&mut self) {
-        // a wrapper can be reached without its node, and stays whole then
-        loop {
-            let Some(detached) = &self.detached else {
-                return;
-            };
-            let met: Vec<_> = (detached.trees.iter().enumerate())
-                .filter(|(_, tree)| {
-                    !tree.reached
-                        && tree
-                            .handles
-                            .iter()
-                            .filter_map(Weak::upgrade)
-                            .any(|handle| self.is_object_marked(handle.object.downgrade()))
-                })
-                .map(|(index, _)| index)
-                .collect();
-            if met.is_empty() {
-                break;
-            }
-            if let Some(detached) = &mut self.detached {
-                for &index in &met {
-                    detached.trees[index].reached = true;
-                }
-                detached.waiting.extend(met);
-            }
-            self.mark_reachable();
+    // follows the trees whose wrappers were reached without their nodes, which stay whole
+    // then, and answers whether there were any
+    pub(super) fn follow_met_trees(&mut self) -> bool {
+        let Some(detached) = &self.detached else {
+            return false;
+        };
+        let met: Vec<_> = (detached.trees.iter().enumerate())
+            .filter(|(_, tree)| {
+                !tree.reached
+                    && tree
+                        .handles
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                        .any(|handle| self.is_object_marked(handle.object.downgrade()))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if met.is_empty() {
+            return false;
         }
         if let Some(detached) = &mut self.detached {
-            detached.stage = Stage::Count;
-            detached.waiting = (0..detached.trees.len())
-                .filter(|&index| !detached.trees[index].reached)
-                .collect();
+            for &index in &met {
+                detached.trees[index].reached = true;
+            }
+            detached.waiting.extend(met);
         }
         self.mark_reachable();
+        true
+    }
+
+    // once everything the page holds is marked: counts what the trees left over hold
+    pub(super) fn count_detached(&mut self) -> bool {
+        let Some(detached) = &mut self.detached else {
+            return false;
+        };
+        detached.stage = Stage::Count;
+        detached.waiting = (0..detached.trees.len())
+            .filter(|&index| !detached.trees[index].reached)
+            .collect();
+        self.mark_reachable();
+        true
+    }
+
+    pub(super) fn close_detached(&mut self) {
         if let Some(detached) = &mut self.detached {
             detached.stage = Stage::Closed;
         }
@@ -348,7 +374,7 @@ impl ScriptRuntime {
                 }
                 let index = trees.len();
                 let mut own = Vec::new();
-                for node in nodes {
+                for &node in &nodes {
                     owner.insert(node, index);
                     if let Some(handle) = handles.get(&node) {
                         tree_of.insert(address(handle), index);
@@ -361,6 +387,7 @@ impl ScriptRuntime {
                     listeners: Vec::new(),
                     handlers: Vec::new(),
                     attribute_handlers: Vec::new(),
+                    contexts: self.contexts_of(&nodes),
                     reached: false,
                 });
             }
@@ -399,6 +426,7 @@ impl ScriptRuntime {
             stage: Stage::Reach,
             trees,
             tree_of,
+            owner,
             waiting: Vec::new(),
             places: HashSet::default(),
             counts: HashMap::default(),
