@@ -28157,7 +28157,12 @@ fn layout_cached_table_row<'a>(
             let (reported, looked_up) =
                 (crate::css::moment_reports(), crate::svg::reference_reads());
             let sized = sized_mark();
+            let waiting = deferred_abspos_mark();
             let built = build_row(y);
+            // a box left for a containing block around the table is placed only when laid out
+            if deferred_abspos_mark() != waiting {
+                return built;
+            }
             let momentary = row_momentary || crate::css::moment_reports() != reported;
             let refers = crate::svg::reference_reads() != looked_up;
             let meta = row_meta.unwrap_or(TableRowMeta {
@@ -39991,6 +39996,35 @@ mod tests {
         let written = lay_out(&document);
         let fresh = page(hebrew);
         assert!(written.root == lay_out(&fresh).root);
+    }
+
+    #[test]
+    fn a_box_in_a_kept_table_row_still_follows_the_height_around_the_table() {
+        let mut document = Document::parse_markup(
+            r#"<style>#around { position: relative } #half { position: absolute; top: 0; height: 50% }
+            #tall { height: 200px }</style>
+            <div id="around"><table><tr><td><b id="half">x</b>a</td></tr></table><p id="tall">b</p></div>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let half = document.find_element_by_id("half").expect("half");
+        let tall = document.find_element_by_id("tall").expect("tall");
+        let text = document.children(tall)[0];
+        let viewport = Size {
+            width: 400.0,
+            height: 600.0,
+        };
+        let height = |document: &Document| {
+            let laid = layout_with_state(document, &stylesheet, viewport, &StyleState::default());
+            find_box_by_node(&laid.root, half)
+                .expect("half")
+                .rect
+                .height
+        };
+        let first = height(&document);
+        assert!(first > 100.0, "{first}");
+        document.set_character_data(text, "c".to_string());
+        assert_eq!(height(&document), first);
     }
 
     // a page makes several layouts between two changes, as a script measures and a frame
