@@ -2481,6 +2481,35 @@ mod tests {
     }
 
     #[test]
+    fn what_is_ticked_or_typed_in_a_frame_is_no_state_of_the_page_around_it() {
+        let (mut runtime, _) = page(
+            r#"<input id="own" type="checkbox"><iframe id="f" srcdoc="<input type='checkbox'><input id='text'>"></iframe>"#,
+            "",
+        );
+        runtime
+            .execute(
+                "own.checked = true;
+                const inner = f.contentDocument, [box, text] = inner.querySelectorAll('input');
+                box.checked = true;
+                text.value = 'typed';
+                text.focus();
+                document.body.title = [inner.querySelectorAll(':checked').length, inner.querySelectorAll(':focus').length, document.querySelectorAll(':checked').length]",
+            )
+            .expect("changed");
+        let state = runtime.style_state(None);
+        let document = runtime.document.borrow();
+        let body = document.body().expect("body");
+        let own = document.children(body)[0];
+        assert_eq!(state.checked.iter().copied().collect::<Vec<_>>(), [own]);
+        assert!(state.control_values.is_empty());
+        assert_eq!(state.focused, None);
+        assert_eq!(
+            document.element(body).and_then(|body| body.attr("title")),
+            Some("1,1,1")
+        );
+    }
+
+    #[test]
     fn a_removed_frame_is_freed_whatever_its_scripts_left() {
         for (left, script) in [
             (0, "const a = document.querySelector('p'); a.own = () => a"),

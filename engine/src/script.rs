@@ -5531,7 +5531,7 @@ impl ScriptRuntime {
             )
         };
         let script_animations = Shared::from_value(self.animation_snapshot());
-        StyleState {
+        let mut state = StyleState {
             scroll_offsets,
             text_selections,
             script_animations,
@@ -5539,6 +5539,47 @@ impl ScriptRuntime {
             resolution: self.viewport.device_pixel_ratio,
             in_browser: self.web_mode,
             ..self.selector_state(hovered_path)
+        };
+        if !self.frame_windows.is_empty() {
+            self.leave_out_other_documents(&mut state);
+        }
+        state
+    }
+
+    // what is ticked, typed, focused or scrolled in a frame says nothing about how the page
+    // around it looks, nor about another frame
+    fn leave_out_other_documents(&self, state: &mut StyleState) {
+        let document = self.document.borrow();
+        let here = |node: &NodeId| {
+            let root = document.shadow_including_root(*node);
+            root == document.root()
+                || !matches!(document.kind(root), Some(crate::dom::NodeKind::Document))
+        };
+        for nodes in [
+            &mut state.checked,
+            &mut state.unchecked,
+            &mut state.indeterminate,
+        ] {
+            if !nodes.iter().all(here) {
+                nodes.make_mut().retain(here);
+            }
+        }
+        if !state.control_values.keys().all(here) {
+            state.control_values.make_mut().retain(|node, _| here(node));
+        }
+        if !state.text_selections.keys().all(here) {
+            state
+                .text_selections
+                .make_mut()
+                .retain(|node, _| here(node));
+        }
+        if !state.scroll_offsets.keys().all(here) {
+            state.scroll_offsets.make_mut().retain(|node, _| here(node));
+        }
+        state.active = state.active.filter(here);
+        if state.focused.is_some_and(|node| !here(&node)) {
+            state.focused = None;
+            state.focus_visible = false;
         }
     }
 
