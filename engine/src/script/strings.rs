@@ -564,17 +564,18 @@ impl ScriptRuntime {
         Ok(None)
     }
 
-    pub(super) fn try_string_replace_ascii(
+    pub(super) fn try_string_replace_text(
         method: StringMethod,
         text: &JsStr,
         search_str: &JsStr,
         rep_str: &JsStr,
     ) -> Option<JsStr> {
-        if !(text.is_ascii_fast()
-            && search_str.is_ascii_fast()
-            && rep_str.is_ascii_fast()
-            && !search_str.is_empty()
-            && !rep_str.contains('$'))
+        // whole characters are found in the text where their units are in its units
+        if text.has_surrogates()
+            || search_str.has_surrogates()
+            || rep_str.has_surrogates()
+            || search_str.is_empty()
+            || rep_str.contains('$')
         {
             return None;
         }
@@ -588,13 +589,13 @@ impl ScriptRuntime {
                     out.push_str(&hay[..pos]);
                     out.push_str(rep_str);
                     out.push_str(&hay[pos + needle.len()..]);
-                    JsStr::new_ascii(&out)
+                    JsStr::new(&out)
                 }
             }
         } else if !hay.contains(needle) {
             text.clone()
         } else {
-            JsStr::new_ascii(&hay.replace(needle, rep_str))
+            JsStr::new(&hay.replace(needle, rep_str))
         })
     }
 
@@ -614,7 +615,7 @@ impl ScriptRuntime {
         } else {
             let rep_str = self.coerce_js_str(replacement)?;
             if let Some(replaced) =
-                Self::try_string_replace_ascii(method, &text, &search_str, &rep_str)
+                Self::try_string_replace_text(method, &text, &search_str, &rep_str)
             {
                 return Ok(Value::String(replaced));
             }
@@ -1347,6 +1348,33 @@ mod tests {
         ] {
             assert_eq!(decode_uri(malformed, ""), None, "{malformed}");
         }
+    }
+
+    #[test]
+    fn plain_text_is_replaced_the_same_in_any_language() {
+        let document = crate::dom::Document::parse("<p id='out'></p>").expect("doc");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"document.getElementById("out").textContent = [
+                    "né été né".replace("né", "\u{1f600}"),
+                    "né été né".replaceAll("né", "ne"),
+                    "aé".replace("x", "y"),
+                    "\u{1f600}\u{1f601}".replace("\u{1f601}", "b"),
+                    "\u{1f600}".replace("\ude00", "x").length,
+                    "\u{1f600}".replace("\ude00", "x").charCodeAt(0),
+                    "aé".replace("a", "\ud83d").charCodeAt(0),
+                    "aé".replace("", "-"),
+                    "aé".replace("a", "$&$&"),
+                ].join("|");"#,
+            )
+            .expect("replacing should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("\u{1f600} été né|ne été ne|aé|\u{1f600}b|2|55357|55357|-aé|aaé")
+        );
     }
 
     #[test]

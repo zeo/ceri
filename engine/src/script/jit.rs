@@ -5183,7 +5183,7 @@ unsafe fn try_fast_leaf_string_regexp(
                 if let Some(rep_str) = rep_prim {
                     match &*stack_ptr.add(arg_start) {
                         Value::String(needle) => {
-                            ScriptRuntime::try_string_replace_ascii(method, text, needle, &rep_str)
+                            ScriptRuntime::try_string_replace_text(method, text, needle, &rep_str)
                                 .map(Value::String)
                         }
                         pat @ Value::Object(pat_h)
