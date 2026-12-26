@@ -1736,11 +1736,20 @@ impl ScriptRuntime {
             .unwrap_or(Value::Null)
     }
 
-    // whether a listener could call off what a wheel does
-    pub(crate) fn may_refuse_wheels(&self) -> bool {
-        (self.event_listeners.values().flatten()).any(|listener| {
-            listener.event == "wheel" && !listener.passive && listener.callback.is_some()
-        })
+    // the nodes whose listeners could call off what a wheel over them does, none when the
+    // window's could
+    pub(crate) fn wheel_refusers(&self) -> Option<Vec<NodeId>> {
+        (self.event_listeners.iter())
+            .filter(|(_, listeners)| {
+                (listeners.iter()).any(|listener| listener.event == "wheel" && !listener.passive)
+            })
+            .filter_map(|(target, _)| match target {
+                ListenerTarget::Node(node) => Some(Some(*node)),
+                ListenerTarget::Window => Some(None),
+                // a frame is asked about its own wheels
+                ListenerTarget::Object(_) => None,
+            })
+            .collect()
     }
 
     // whether script added a listener to the target, its on* handlers aside
@@ -1829,6 +1838,7 @@ impl ScriptRuntime {
             self.follow_slots();
         }
         if !had {
+            let passive = self.passive_unless_told(target, event);
             self.event_listeners
                 .entry(target)
                 .or_default()
@@ -1837,7 +1847,7 @@ impl ScriptRuntime {
                     callback: None,
                     capture: false,
                     once: false,
-                    passive: false,
+                    passive,
                     signal: None,
                     removed: Rc::new(Cell::new(false)),
                 });

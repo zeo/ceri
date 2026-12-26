@@ -139,9 +139,6 @@ impl Between {
 
     // the wheels that wait behind nothing the page has to answer first
     fn take_wheels(&self, last: &LastFrame, held: &mut Held) {
-        if last.wheels_wait {
-            return;
-        }
         for command in self.queued.borrow().iter() {
             match command {
                 EngineWorkerCommand::Render { .. } | EngineWorkerCommand::Wake => {}
@@ -158,6 +155,9 @@ impl Between {
                 } if delta_x.is_finite() && delta_y.is_finite() => {
                     if held.taken.contains(request_id) {
                         continue;
+                    }
+                    if last.wheel_waits((*x, *y)) {
+                        return;
                     }
                     if let Some(scroll) = &mut held.scroll {
                         scroll.add(*delta_x, *delta_y);
@@ -357,13 +357,26 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_may_call_off_a_wheel_is_asked_first() {
-        let listener = "document.querySelector('p').addEventListener('wheel',
-            event => event.preventDefault());";
-        let mut window = Window::open(&rows(listener));
-        let frames = window.scroll_a_busy_page();
-        assert_eq!(frames.len(), 0);
-        window.worker.shutdown();
+    fn a_page_is_asked_first_only_where_it_may_call_off_the_wheel() {
+        // the pointer is over the seventh row
+        for (listener, asked) in [
+            ("row(7).addEventListener('wheel', refuse)", true),
+            ("row(7).onwheel = refuse", true),
+            (
+                "addEventListener('wheel', refuse, { passive: false })",
+                true,
+            ),
+            ("row(1).addEventListener('wheel', refuse)", false),
+            ("onwheel = refuse", false),
+        ] {
+            let mut window = Window::open(&rows(&format!(
+                "const row = at => document.querySelectorAll('p')[at - 1];
+                 function refuse(event) {{ event.preventDefault() }} {listener};"
+            )));
+            let frames = window.scroll_a_busy_page();
+            assert_eq!(frames.is_empty(), asked, "{listener}");
+            window.worker.shutdown();
+        }
     }
 
     #[test]
@@ -372,6 +385,8 @@ mod tests {
             ("addEventListener('wheel', refuse)", false),
             ("document.addEventListener('wheel', refuse)", false),
             ("document.body.addEventListener('wheel', refuse, {})", false),
+            ("document.body.onwheel = refuse", false),
+            ("document.querySelector('p').onwheel = refuse", true),
             (
                 "addEventListener('wheel', refuse, { passive: false })",
                 true,

@@ -2085,8 +2085,9 @@ pub(crate) struct LastFrame {
     pub(crate) scale: f32,
     zoom: f32,
     pub(crate) interval: std::time::Duration,
-    // a wheel may be called off by the page, which has to be asked first
-    pub(crate) wheels_wait: bool,
+    document: Rc<RefCell<Document>>,
+    // what may call off a wheel over it and has to be asked first, none when all of the page may
+    refusers: Option<Vec<NodeId>>,
 }
 
 pub(crate) enum Scrolled {
@@ -2097,6 +2098,27 @@ pub(crate) enum Scrolled {
 }
 
 impl LastFrame {
+    // whether the page has to be asked before a wheel at the point scrolls
+    pub(crate) fn wheel_waits(&self, (x, y): (f32, f32)) -> bool {
+        let Some(refusers) = &self.refusers else {
+            return true;
+        };
+        if refusers.is_empty() {
+            return false;
+        }
+        let (Ok(painted), Ok(document)) = (self.painted.try_borrow(), self.document.try_borrow())
+        else {
+            return true;
+        };
+        let hit = (painted.as_ref())
+            .and_then(|last| last.layout.hit_test(x / self.zoom, y / self.zoom))
+            .filter(|&node| document.contains(node));
+        hit.is_none_or(|node| {
+            refusers.contains(&node)
+                || (document.event_ancestors(node)).any(|above| refusers.contains(&above))
+        })
+    }
+
     pub(crate) fn scroller_at(
         &self,
         (x, y): (f32, f32),
@@ -2905,7 +2927,10 @@ impl Browser {
             scale,
             zoom: self.zoom,
             interval: std::time::Duration::from_millis(self.frame_interval),
-            wheels_wait: self.pointer_locked() || page.runtime.may_refuse_wheels(),
+            document: page.document.clone(),
+            refusers: (!self.pointer_locked())
+                .then(|| page.runtime.wheel_refusers())
+                .flatten(),
         })
     }
 
