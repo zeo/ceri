@@ -978,7 +978,7 @@ impl ScriptRuntime {
         self.ordinary_has_instance(constructor, value)
     }
 
-    fn is_default_has_instance(&self, checker: &Value) -> bool {
+    pub(super) fn is_default_has_instance(&self, checker: &Value) -> bool {
         matches!(checker, Value::Object(object) if matches!(object.borrow().class, ObjectClass::Native(ref native) if matches!(**native, Native::FunctionHasInstance)))
     }
 

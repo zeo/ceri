@@ -489,6 +489,7 @@ mod os_mem {
     }
 }
 
+mod in_place;
 mod shared;
 use shared::{PropSite, SHARED_CODE, SHARED_COUNT, Shared, SharedCode};
 
@@ -2681,6 +2682,25 @@ extern "sysv64-unwind" fn helper_set_index_leaf(
                 }
             }
         }
+        if let (Value::TypedArray(array), Value::Number(number), value @ Value::Number(_)) =
+            (&*obj_ptr, &*key_ptr, &*val_ptr)
+        {
+            let num = *number;
+            let view = array.borrow();
+            if !(num >= 0.0 && num.fract() == 0.0)
+                || view.kind.is_bigint()
+                || (*rt).is_immutable_buffer(&view.buffer)
+            {
+                return 0;
+            }
+            super::typed::write_element(&view, num as usize, value);
+            drop(view);
+            drop_slot_fast(obj_ptr);
+            if pop_all == 0 {
+                std::ptr::write(obj_ptr, std::ptr::read(val_ptr));
+            }
+            return 1;
+        }
         if pop_all != 0 {
             let val = std::ptr::read(val_ptr);
             match (*rt).jit_try_fast_set_index(&*heap, &*obj_ptr, &*key_ptr, val) {
@@ -4505,6 +4525,9 @@ extern "sysv64-unwind" fn helper_step_op(
     refresh_scopes: u32,
 ) -> u32 {
     unsafe {
+        if in_place::step_in_place(&mut (*run).ctx, op_pc) {
+            return STATUS_OK;
+        }
         let rt = sync_from_jit(run);
         let top = (*run).ctx.top;
         let frame_floor = (*run).ctx.frame_floor;

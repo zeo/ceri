@@ -111,44 +111,48 @@ impl ElementKind {
 
     // the element bytes for a number, with ToInt8 and friends or clamping
     pub(super) fn encode(self, number: f64) -> Vec<u8> {
-        let integer = |number: f64| -> i64 {
-            if number.is_finite() {
-                (number.trunc() as i128).rem_euclid(1 << 32) as i64
+        self.encode_word(number)[..self.size()].to_vec()
+    }
+
+    // the same bytes at the front of a word
+    fn encode_word(self, number: f64) -> [u8; 8] {
+        let integer = |number: f64| -> u64 {
+            if number.abs() < 9_007_199_254_740_992.0 {
+                number as i64 as u64
+            } else if number.is_finite() {
+                (number.trunc() as i128).rem_euclid(1 << 32) as u64
             } else {
                 0
             }
         };
-        match self {
-            ElementKind::Int8 | ElementKind::Uint8 => vec![integer(number) as u8],
+        let bits = match self {
+            ElementKind::Int8
+            | ElementKind::Uint8
+            | ElementKind::Int16
+            | ElementKind::Uint16
+            | ElementKind::Int32
+            | ElementKind::Uint32 => integer(number),
             ElementKind::Uint8Clamped => {
-                let value = if number.is_nan() {
-                    0.0
+                if number.is_nan() {
+                    0
                 } else {
                     // round half to even, then clamp
                     let clamped = number.clamp(0.0, 255.0);
                     let floor = clamped.floor();
                     let difference = clamped - floor;
                     if difference > 0.5 || (difference == 0.5 && floor % 2.0 != 0.0) {
-                        floor + 1.0
+                        floor as u64 + 1
                     } else {
-                        floor
+                        floor as u64
                     }
-                };
-                vec![value as u8]
+                }
             }
-            ElementKind::Int16 | ElementKind::Uint16 => {
-                (integer(number) as u16).to_le_bytes().to_vec()
-            }
-            ElementKind::Int32 | ElementKind::Uint32 => {
-                (integer(number) as u32).to_le_bytes().to_vec()
-            }
-            ElementKind::Float16 => half_bits(number).to_le_bytes().to_vec(),
-            ElementKind::Float32 => (number as f32).to_le_bytes().to_vec(),
-            ElementKind::Float64 => number.to_le_bytes().to_vec(),
-            ElementKind::BigInt64 | ElementKind::BigUint64 => {
-                (number as i64).to_le_bytes().to_vec()
-            }
-        }
+            ElementKind::Float16 => u64::from(half_bits(number)),
+            ElementKind::Float32 => u64::from((number as f32).to_bits()),
+            ElementKind::Float64 => number.to_bits(),
+            ElementKind::BigInt64 | ElementKind::BigUint64 => number as i64 as u64,
+        };
+        bits.to_le_bytes()
     }
 }
 
@@ -266,14 +270,27 @@ pub(super) fn write_element(array: &TypedArrayData, index: usize, value: &Value)
     }
     let size = array.kind.size();
     let offset = array.start + index * size;
-    let bytes = array.kind.encode_value(value);
+    let word = match (array.kind, value) {
+        (ElementKind::BigInt64 | ElementKind::BigUint64, Value::BigInt(value)) => {
+            value.to_u64().to_le_bytes()
+        }
+        (kind, Value::Number(number)) => kind.encode_word(*number),
+        _ => [0; 8],
+    };
+    let bytes = &word[..size];
     let mut buffer = array.buffer.borrow_mut();
     match buffer.bytes.get_mut(offset..offset + size) {
-        Some(slot) => slot.copy_from_slice(&bytes),
+        Some(slot) => slot.copy_from_slice(bytes),
         None => {
-            buffer.write(offset, &bytes);
+            buffer.write(offset, bytes);
         }
     }
+}
+
+// the element a whole number names, None for any other number
+pub(super) fn plain_read(array: &TypedArrayData, number: f64) -> Option<Value> {
+    (number >= 0.0 && number.fract() == 0.0)
+        .then(|| read_element(array, number as usize).unwrap_or(Value::Undefined))
 }
 
 pub(super) fn elements(array: &TypedArrayData) -> Vec<Value> {

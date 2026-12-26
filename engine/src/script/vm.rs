@@ -3744,6 +3744,9 @@ impl ScriptRuntime {
                 let data = unsafe { heap.object_ref(obj)? };
                 data.own_data_or_missing(heap, key)
             }
+            (Value::TypedArray(array), Value::Number(number)) => {
+                super::typed::plain_read(&array.borrow(), *number)
+            }
             (Value::String(text), Value::Number(number)) => {
                 let num = *number;
                 let idx = num as usize;
