@@ -11489,15 +11489,17 @@ impl Drop for KeptPass {
             // boxes beside the chain that changed, and not the ones inside them. a pass that
             // works nothing out takes the root box whole and uses nothing else; a page can
             // make several of those between two changes, as a script measures and a frame
-            // lays out, so they age nothing, and an answer goes once two passes that did
-            // work something out have not asked for it
+            // lays out, so they age nothing, and an answer goes once some passes that did
+            // work something out have not asked for it: after a large change, small ones come
+            // before the next that looks inside the same boxes
+            const PASSES: u64 = 8;
             if std::mem::take(&mut kept.worked) {
                 kept.works += 1;
             }
             let works = kept.works;
             fn prune<Key, Inputs, Answer>(map: &mut KeptMap<Key, Inputs, Answer>, works: u64) {
                 map.retain(|_, answers| {
-                    answers.retain(|kept| kept.used + 2 >= works && !kept.momentary);
+                    answers.retain(|kept| kept.used + PASSES >= works && !kept.momentary);
                     !answers.is_empty()
                 });
             }
