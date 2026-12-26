@@ -7004,7 +7004,7 @@ struct CodeCacheKey {
 
 enum CachedTemplate {
     Script(Rc<Code>),
-    Module(ModuleCode),
+    Module(Box<ModuleCode>),
 }
 
 impl CachedTemplate {
@@ -7129,7 +7129,7 @@ pub(super) fn compile_module_cached(source: &str) -> Result<ModuleCode, ScriptEr
     CODE_CACHE.with(|cache| {
         cache
             .borrow_mut()
-            .insert(key, CachedTemplate::Module(template))
+            .insert(key, CachedTemplate::Module(Box::new(template)))
     });
     Ok(copy)
 }

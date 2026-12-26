@@ -11736,7 +11736,7 @@ fn drop_reached_answers(
             return;
         };
         if !reached.is_empty() {
-            roots.extend(paint_only.drain(..));
+            roots.append(&mut paint_only);
             roots.extend(reached);
         }
     }
