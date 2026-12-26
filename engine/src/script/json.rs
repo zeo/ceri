@@ -1406,4 +1406,24 @@ mod tests {
             Some("")
         );
     }
+
+    #[test]
+    fn repeated_small_objects_own_their_text() {
+        let document = crate::dom::Document::parse("<p id='out'></p>").expect("a document");
+        let mut runtime = ScriptRuntime::new(Rc::new(std::cell::RefCell::new(document)));
+        runtime
+            .execute(
+                r#"
+                const source = Array.from({ length: 200 }, (_, i) => ({ id: i, name: 'the name ' + i }));
+                const rows = JSON.parse(JSON.stringify(source));
+                const more = JSON.parse('[' + JSON.stringify(source[0]) + ',{"id":"other text","a":"b"}]');
+                rows.forEach((row, i) => {
+                    row.name += '!';
+                    if (row.name !== 'the name ' + i + '!') throw new Error(row.name);
+                });
+                if (more[1].id !== 'other text') throw new Error(more[1].id);
+                "#,
+            )
+            .unwrap();
+    }
 }
