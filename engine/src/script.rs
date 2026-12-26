@@ -31315,6 +31315,40 @@ mod tests {
         assert_eq!(runtime.block_of(host, removed), host);
         assert_eq!(runtime.enclosure(host, removed), host);
     }
+
+    #[test]
+    fn arrays_that_inherit_from_proxies_and_typed_arrays_take_writes() {
+        let mut runtime = ScriptRuntime::new(document("<p></p>"));
+        let result = runtime
+            .evaluate_script(
+                r#"(() => {
+                    const seen = [];
+                    for (const parent of [new Proxy({}, {}), new Proxy([], {}), new Uint8Array(2)]) {
+                        const list = Object.setPrototypeOf([], parent);
+                        list.name = "a";
+                        list.name = "b";
+                        list[3] = "c";
+                        seen.push(list.name, list.length, Object.keys(list).join());
+                    }
+                    const frozen = Object.freeze(Object.setPrototypeOf([], new Proxy({}, {})));
+                    frozen.name = 1;
+                    seen.push("name" in frozen);
+                    try { (() => { "use strict"; frozen.name = 1; })(); }
+                    catch (error) { seen.push(error.name); }
+                    const loop = {};
+                    Object.setPrototypeOf(loop, new Proxy(Object.create(loop), {}));
+                    for (const use of [() => loop.none, () => { loop.none = 1; }, () => "none" in loop]) {
+                        try { use(); seen.push("done"); } catch (error) { seen.push(error.name); }
+                    }
+                    return seen.join("|");
+                })()"#,
+            )
+            .expect("the script should run");
+        assert_eq!(
+            result,
+            "b|4|3,name|b|4|3,name|b|0|name|false|TypeError|RangeError|RangeError|RangeError"
+        );
+    }
 }
 
 #[cfg(test)]

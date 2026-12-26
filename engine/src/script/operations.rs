@@ -2315,6 +2315,38 @@ impl ScriptRuntime {
                 }
                 return Ok(false);
             }
+            // its prototypes had their say on the way here, so only its own property is left
+            Value::Array(_) => {
+                let existing = self.own_property_of(receiver, key)?;
+                let writable = existing.as_ref().is_none_or(|property| {
+                    property.writable && matches!(property.slot, Slot::Data(_))
+                });
+                if !writable {
+                    return if throw_on_false {
+                        Err(self.type_error(format!(
+                            "Cannot assign to read only property '{}' of {}",
+                            display_key(key),
+                            receiver_label(receiver)
+                        )))
+                    } else {
+                        Ok(false)
+                    };
+                }
+                let new = existing.is_none();
+                return match self.apply_property_descriptor(
+                    receiver,
+                    key.to_string(),
+                    Property::data(value),
+                    [new, new, true, new, false, false],
+                ) {
+                    Ok(()) => Ok(true),
+                    Err(error) if throw_on_false => Err(error),
+                    Err(_) => {
+                        self.pending_exception = None;
+                        Ok(false)
+                    }
+                };
+            }
             other => match self.wrapper_object(other) {
                 Some(object) => object,
                 None => {
