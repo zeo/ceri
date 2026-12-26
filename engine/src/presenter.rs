@@ -741,7 +741,9 @@ impl Presenter {
                         .zip(target.as_chunks_mut::<4>().0.iter_mut())
                     {
                         let px = u32::from_ne_bytes(*from);
-                        *to = ((px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16))
+                        *to = ((px & 0xFF00_FF00)
+                            | ((px & 0x00FF_0000) >> 16)
+                            | ((px & 0x0000_00FF) << 16))
                             .to_ne_bytes();
                     }
                 }

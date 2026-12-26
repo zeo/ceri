@@ -12462,9 +12462,8 @@ impl Stylesheet {
                 )
             })
             .flatten();
-        let custom_properties = CustomPropsRef::Props(
-            own.as_deref().or(inherited).unwrap_or(&EMPTY_PROPS),
-        );
+        let custom_properties =
+            CustomPropsRef::Props(own.as_deref().or(inherited).unwrap_or(&EMPTY_PROPS));
         let Some(resolved) = resolve_custom_value(raw, custom_properties) else {
             return ContentResult::Normal;
         };
@@ -13456,9 +13455,7 @@ impl Stylesheet {
         let props = CustomPropsRef::Props(map);
         map.to_btree_map()
             .into_iter()
-            .filter_map(|(name, raw)| {
-                Some((name, resolve_custom_value(&raw, props)?.into_owned()))
-            })
+            .filter_map(|(name, raw)| Some((name, resolve_custom_value(&raw, props)?.into_owned())))
             .collect()
     }
 
@@ -13895,8 +13892,7 @@ impl Stylesheet {
         self.may_replace_content(document, node)
             && replacing_image(
                 &self.cascaded_values(document, node, None, state),
-                inherited_custom_map(state, document, node)
-                    .map(|map| CustomPropsRef::Props(&**map)),
+                inherited_custom_map(state, document, node).map(|map| CustomPropsRef::Props(map)),
             )
             .is_some()
     }
@@ -15371,11 +15367,8 @@ impl Stylesheet {
             }
             let props = inherited_custom_properties(state, document, node);
             let resolve_val = |raw: &str| -> Option<String> {
-                resolve_custom_value(
-                    raw,
-                    CustomPropsRef::Props(props.unwrap_or(&EMPTY_PROPS)),
-                )
-                .map(Cow::into_owned)
+                resolve_custom_value(raw, CustomPropsRef::Props(props.unwrap_or(&EMPTY_PROPS)))
+                    .map(Cow::into_owned)
             };
             if let Some(raw) = wm_raw
                 && let Some(val) = resolve_val(raw)
@@ -17845,8 +17838,9 @@ impl Stylesheet {
         STYLE_QUERY_DEPTH.with(|d| d.set(depth + 1));
         let cascaded = self.cascaded_values(document, node, None, state);
         STYLE_QUERY_DEPTH.with(|d| d.set(depth));
-        let props =
-            CustomPropsRef::Props(inherited_custom_properties(state, document, node).unwrap_or(&EMPTY_PROPS));
+        let props = CustomPropsRef::Props(
+            inherited_custom_properties(state, document, node).unwrap_or(&EMPTY_PROPS),
+        );
         let name_decl = cascaded.get("container-name");
         let short_decl = cascaded.get("container");
         let winning = match (name_decl, short_decl) {
@@ -18259,6 +18253,7 @@ impl Stylesheet {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_slotted_declarations<'a>(
         &self,
         document: &Document,
@@ -24627,8 +24622,7 @@ fn eval_style_query_expr(
             .any(|item| eval_style_query_expr(item, sheet, document, container, state)),
         StyleQueryExpr::CustomProp { name, value } => {
             let props = container_custom_props_for(sheet, document, container, state);
-            let props_ref =
-                CustomPropsRef::Props(props.as_deref().unwrap_or(&EMPTY_PROPS));
+            let props_ref = CustomPropsRef::Props(props.as_deref().unwrap_or(&EMPTY_PROPS));
             let reg = sheet.registered_property(document, name);
             let reg_initial = reg.and_then(|r| r.initial_value.as_deref());
             let actual = sheet
@@ -35515,10 +35509,7 @@ impl CascadeIdentity {
         out
     }
 
-    pub(crate) fn animations(
-        &self,
-        custom_properties: Option<&CustomProps>,
-    ) -> Vec<Animation> {
+    pub(crate) fn animations(&self, custom_properties: Option<&CustomProps>) -> Vec<Animation> {
         if !self.0.contains_key("animation") && !self.0.contains_key("animation-name") {
             return Vec::new();
         }
@@ -35917,7 +35908,11 @@ fn font_relative(value: &str) -> bool {
 }
 
 // the font size an element's registered lengths resolve against
-fn custom_font_size(raw: Option<&str>, properties: CustomPropsRef<'_>, parent_font_size: f32) -> f32 {
+fn custom_font_size(
+    raw: Option<&str>,
+    properties: CustomPropsRef<'_>,
+    parent_font_size: f32,
+) -> f32 {
     raw.and_then(|raw| resolve_custom_value(raw, properties))
         .and_then(|resolved| parse_length(&resolved))
         .and_then(|length| length.resolve(parent_font_size, parent_font_size))
@@ -44316,11 +44311,8 @@ mod tests {
             .map(|i| (format!("--k{i}"), format!("v{i}")))
             .collect();
         let ten = Rc::new(CustomProps::from_map(ten));
-        let half = CustomProps::layer(
-            &ten,
-            (0..5).map(|i| (format!("--k{i}"), Some("x".into()))),
-        )
-        .unwrap();
+        let half = CustomProps::layer(&ten, (0..5).map(|i| (format!("--k{i}"), Some("x".into()))))
+            .unwrap();
         assert!(matches!(half.repr, CustomPropsRepr::Flat(_)));
 
         // depth threshold flattens at MAX_CUSTOM_DEPTH
@@ -44329,13 +44321,11 @@ mod tests {
             .collect();
         let mut cur = Rc::new(CustomProps::from_map(big));
         for d in 1..MAX_CUSTOM_DEPTH {
-            cur = Rc::new(
-                CustomProps::layer(&cur, [(format!("--d{d}"), Some("1".into()))]).unwrap(),
-            );
+            cur =
+                Rc::new(CustomProps::layer(&cur, [(format!("--d{d}"), Some("1".into()))]).unwrap());
             assert!(matches!(cur.repr, CustomPropsRepr::Delta { depth, .. } if depth == d));
         }
-        let flattened =
-            CustomProps::layer(&cur, [("--last".into(), Some("1".into()))]).unwrap();
+        let flattened = CustomProps::layer(&cur, [("--last".into(), Some("1".into()))]).unwrap();
         assert!(matches!(flattened.repr, CustomPropsRepr::Flat(_)));
         assert_eq!(flattened.len(), 100 + MAX_CUSTOM_DEPTH as usize);
     }

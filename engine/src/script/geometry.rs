@@ -2103,9 +2103,11 @@ impl ScriptRuntime {
             } else if last.rules_version == document.rules_version()
                 && last.state.transitions.is_empty()
                 && last.state.script_animations.is_empty()
-                && stylesheet
-                    .sheet()
-                    .plain_bg_class_changes_only(&document, last.stamp, last.version)
+                && stylesheet.sheet().plain_bg_class_changes_only(
+                    &document,
+                    last.stamp,
+                    last.version,
+                )
             {
                 last.version = version;
                 last.stamp = document.change_stamp();

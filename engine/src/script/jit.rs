@@ -4519,24 +4519,22 @@ unsafe fn try_fast_leaf_array(
             }
             super::arrays::ArrayMethod::Concat => {
                 let rt = &*ctx.rt;
-                let protos_exact = heap
-                    .object_ref(&rt.intrinsics.array_prototype)
-                    .is_some_and(|p| {
-                        p.shape_id == rt.intrinsics.array_proto_shape
-                            && p.own_prototype().is_some_and(|proto| {
-                                ObjectHandle::ptr_eq(proto, &rt.intrinsics.object_prototype)
-                            })
-                            && p.array_constructor_intact(heap)
-                    })
-                    && heap
-                        .object_ref(&rt.intrinsics.object_prototype)
-                        .is_some_and(|o| {
-                            o.shape_id == rt.intrinsics.object_proto_shape
-                                && o.own_prototype().is_none()
-                        });
-                if protos_exact
-                    && let Value::Array(recv_h) = &*stack_ptr.add(return_base)
-                {
+                let protos_exact =
+                    heap.object_ref(&rt.intrinsics.array_prototype)
+                        .is_some_and(|p| {
+                            p.shape_id == rt.intrinsics.array_proto_shape
+                                && p.own_prototype().is_some_and(|proto| {
+                                    ObjectHandle::ptr_eq(proto, &rt.intrinsics.object_prototype)
+                                })
+                                && p.array_constructor_intact(heap)
+                        })
+                        && heap
+                            .object_ref(&rt.intrinsics.object_prototype)
+                            .is_some_and(|o| {
+                                o.shape_id == rt.intrinsics.object_proto_shape
+                                    && o.own_prototype().is_none()
+                            });
+                if protos_exact && let Value::Array(recv_h) = &*stack_ptr.add(return_base) {
                     let mut total_len = heap.array_ref(recv_h).and_then(|recv| {
                         (recv.is_plain_in(rt.active_realm)
                             && recv

@@ -266,7 +266,12 @@ impl<'a> JsonParser<'a> {
                 }
             }
             if let Some((key, value)) = demote {
-                let ObjBuilder::Predict { target, mut vals, len } = builder else {
+                let ObjBuilder::Predict {
+                    target,
+                    mut vals,
+                    len,
+                } = builder
+                else {
                     unreachable!();
                 };
                 let mut shape = self.root_shape.clone();
@@ -306,7 +311,11 @@ impl<'a> JsonParser<'a> {
                         ObjBuilder::Predict { target, vals, len } if len == target.len() => {
                             self.build_object_inline4(target, vals, len)
                         }
-                        ObjBuilder::Predict { target, mut vals, len } => {
+                        ObjBuilder::Predict {
+                            target,
+                            mut vals,
+                            len,
+                        } => {
                             let mut shape = self.root_shape.clone();
                             let mut slots = Vec::with_capacity(len);
                             for (i, slot_val) in vals.iter_mut().take(len).enumerate() {
@@ -314,7 +323,10 @@ impl<'a> JsonParser<'a> {
                                 shape = shape
                                     .transition_data_existing(k)
                                     .unwrap_or_else(|| shape.transition_data(k));
-                                slots.push(Slot::Data(std::mem::replace(slot_val, Value::Undefined)));
+                                slots.push(Slot::Data(std::mem::replace(
+                                    slot_val,
+                                    Value::Undefined,
+                                )));
                             }
                             if shape.len() <= 4 {
                                 self.prev_shape = Some(shape.clone());

@@ -26161,10 +26161,16 @@ rustup</i></span></p>
             .runtime
             .measure_layout()
             .unwrap();
-        assert!(Rc::ptr_eq(&first, &cached), "plain bg class toggle must reuse measured layout for offsetHeight");
+        assert!(
+            Rc::ptr_eq(&first, &cached),
+            "plain bg class toggle must reuse measured layout for offsetHeight"
+        );
         drop(cached);
         let after = browser.layout(viewport).unwrap();
-        assert!(!Rc::ptr_eq(&first, &after), "paint must rebuild after plain bg class change");
+        assert!(
+            !Rc::ptr_eq(&first, &after),
+            "paint must rebuild after plain bg class change"
+        );
         let canvas = browser.paint(viewport).unwrap();
         assert_eq!(pixel_at(&canvas, 100, 10), [1, 2, 3, 255]);
     }
