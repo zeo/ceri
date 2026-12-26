@@ -5224,12 +5224,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         }
         .to_string(),
         "display" => match style.alt_box.unwrap_or(style.display) {
-            crate::Display::Inline | crate::Display::InlineBlock if blockified => {
-                crate::Display::Block
-            }
-            crate::Display::InlineFlex if blockified => crate::Display::Flex,
-            crate::Display::InlineGrid if blockified => crate::Display::Grid,
-            crate::Display::InlineTable if blockified => crate::Display::Table,
+            display if blockified => display.blockified(),
             display => display,
         }
         .name()

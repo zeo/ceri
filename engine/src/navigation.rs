@@ -26128,6 +26128,35 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn computed_styles_tell_how_a_box_is_really_displayed_and_aligned() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html><body>
+            <div style="display: grid"><i id="inherits" style="display: inherit"></i></div>
+            <table><tbody><tr><td id="floats" style="float: left"></td></tr></tbody></table>
+            <b id="leaves" style="display: table-cell; position: absolute"></b>
+            <div style="display: flex"><b id="item" style="display: table-row"></b><b id="grid" style="display: inline-grid"></b></div>
+            <table><tr><th id="centered">a</th></tr></table>
+            <table style="text-align: left"><tr><th id="left">a</th></tr></table>
+            <table style="text-align: right"><tr><th id="own" style="text-align: center">a</th></tr></table>
+            <p id="out"></p>
+            <script>
+              const read = (name, ids) => ids.map((id) => getComputedStyle(document.getElementById(id))[name]);
+              document.getElementById("out").textContent = [
+                ...read("display", ["inherits", "floats", "leaves", "item", "grid"]),
+                ...read("textAlign", ["centered", "left", "own"]),
+              ].join(" ");
+            </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let document = browser.page.as_ref().unwrap().document.borrow();
+        let out = document.find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.element_text_content(out).as_deref(),
+            Some("grid block block block grid center left center")
+        );
+    }
+
+    #[test]
     fn a_host_rule_styles_only_the_host_of_its_own_shadow_tree() {
         let mut browser = Browser::new(bundle(
             r#"<!doctype html><body>

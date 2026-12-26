@@ -132,6 +132,18 @@ impl Display {
         }
     }
 
+    // what the display of a flex or grid item, a float or a positioned box computes to
+    pub(crate) fn blockified(self) -> Self {
+        match self {
+            Self::Inline | Self::InlineBlock => Self::Block,
+            Self::InlineFlex => Self::Flex,
+            Self::InlineGrid => Self::Grid,
+            Self::InlineTable => Self::Table,
+            other if other.is_table_part() => Self::Block,
+            other => other,
+        }
+    }
+
     // boxes that only stand inside a table
     pub(crate) fn is_table_part(self) -> bool {
         matches!(
@@ -13893,9 +13905,52 @@ impl Stylesheet {
                 "revert" | "revert-layer" => Some(from),
                 _ => Some(initial()),
             };
-            if let Some(from) = from {
+            if let Some(mut from) = from {
+                if keyword == "inherit" && property == "display" {
+                    from.display = self.parent_display(context, &from);
+                }
                 reset_property(style, &from, property);
             }
+        }
+    }
+
+    // the display an element's children inherit, which its place in a flex or grid container
+    // makes a block's
+    fn parent_display(&self, context: &StyleContext<'_>, parent: &Style) -> Display {
+        let document = context.document;
+        let node = match context.pseudo {
+            Some(_) => Some(context.node),
+            None => document.parent(context.node),
+        };
+        let item = || {
+            let mut above = node;
+            while let Some(node) = above {
+                let context = StyleContext {
+                    node,
+                    pseudo: None,
+                    ..context.clone()
+                };
+                match self.parent_style(&context).map(|style| style.display) {
+                    Some(Display::Contents) => above = document.parent(node),
+                    display => {
+                        return matches!(
+                            display,
+                            Some(
+                                Display::Flex
+                                    | Display::InlineFlex
+                                    | Display::Grid
+                                    | Display::InlineGrid
+                            )
+                        );
+                    }
+                }
+            }
+            false
+        };
+        if parent.float != Float::None || parent.position.is_out_of_flow() || item() {
+            parent.display.blockified()
+        } else {
+            parent.display
         }
     }
 
@@ -14416,6 +14471,11 @@ impl Stylesheet {
         }
         if style.clamped_lines().is_some() && style.display == Display::Block {
             style.display = Display::FlowRoot;
+        }
+        if style.display.is_table_part()
+            && (style.float != Float::None || style.position.is_out_of_flow())
+        {
+            style.display = style.display.blockified();
         }
         // a form control is one box: with its native look its inline and table displays become
         // inline-block or block, and it has no children of its own to show in its place
