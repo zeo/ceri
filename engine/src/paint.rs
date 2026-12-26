@@ -8816,6 +8816,17 @@ fn node_area_clipped(
     if nodes.is_empty() {
         return true;
     }
+    // a video on screen asks again for each of its frames, and most of a long page is out of
+    // sight then
+    if !layout_box.children.is_empty()
+        && let (bounds, true) = placed_extent(layout_box, ancestor_offset)
+        && (bounds.right() < clip.x
+            || bounds.bottom() < clip.y
+            || bounds.x > clip.right()
+            || bounds.y > clip.bottom())
+    {
+        return true;
+    }
     let matched = if nodes.len() == 1 {
         layout_box.node == nodes[0]
     } else {

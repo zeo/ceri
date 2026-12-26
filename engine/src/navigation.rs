@@ -6428,6 +6428,10 @@ impl Browser {
                     let cached = self.layout_cache.borrow();
                     cached.as_ref()?.key.state.scroll_offsets.clone()
                 };
+                // its scrollers are there already
+                if *last.offsets == *offsets {
+                    return None;
+                }
                 let moved = crate::layout::rescroll(&last.layout, &offsets)?;
                 let plan = crate::paint::scroll_repaint(&last.canvas, &last.layout, &moved)?;
                 match crate::paint::damage(
