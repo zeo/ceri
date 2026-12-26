@@ -1007,7 +1007,10 @@ impl Iterator for Descendants<'_> {
             let (children, index) = self.stack.last_mut()?;
             if let Some(&child) = children.get(*index) {
                 *index += 1;
-                self.stack.push((self.document.children(child), 0));
+                let below = self.document.children(child);
+                if !below.is_empty() {
+                    self.stack.push((below, 0));
+                }
                 return Some(child);
             }
             self.stack.pop();
@@ -4223,10 +4226,13 @@ impl Document {
         state: &'a crate::css::StyleState,
     ) -> Option<impl Iterator<Item = NodeId> + 'a> {
         let selectors = crate::css::Selector::parse_list(selector).ok()?;
-        Some(
-            self.descendants(scope)
-                .filter(move |&node| self.matches_selectors_in(node, &selectors, state)),
-        )
+        let (classes, attributes) = crate::css::Selector::blooms_of_any(&selectors);
+        Some(self.descendants(scope).filter(move |&node| {
+            self.element(node).is_some_and(|element| {
+                element.class_bloom() & classes == classes
+                    && element.attr_bloom() & attributes == attributes
+            }) && self.matches_selectors_in(node, &selectors, state)
+        }))
     }
 
     pub(crate) fn select_first_within(

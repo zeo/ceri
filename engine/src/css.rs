@@ -20597,6 +20597,29 @@ impl Selector {
             .collect()
     }
 
+    // the class and attribute blooms that every element one of the selectors matches holds
+    pub(crate) fn blooms_of_any(selectors: &[Self]) -> (u64, u64) {
+        selectors
+            .iter()
+            .map(|selector| {
+                selector.parts.last().map_or((0, 0), |part| {
+                    let attributes = part.compound.attributes.iter().map(|attribute| {
+                        let (AttributeSelector::Exists(name)
+                        | AttributeSelector::Match { name, .. }) = attribute;
+                        crate::dom::attr_bloom_mask(name)
+                    });
+                    (
+                        part.compound.class_bloom,
+                        attributes.fold(0, std::ops::BitOr::bitor),
+                    )
+                })
+            })
+            .reduce(|(classes, attributes), (more_classes, more_attributes)| {
+                (classes & more_classes, attributes & more_attributes)
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn matches(
         &self,
         document: &Document,
