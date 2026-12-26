@@ -304,8 +304,7 @@ pub(crate) struct Placement {
     // for a box out of the flow, which is kept after the children in flow: the index of the
     // first positioned one among them that comes after it in the document
     paints_before: Option<usize>,
-    // a sticky box's insets, and the padding of the box around it, which it also keeps inside
-    sticky: Option<(Edges, ResolvedEdges)>,
+    sticky: Option<Sticky>,
     // the part of the visual offset a translate makes, which offsetLeft and offsetTop leave out
     translated: (f32, f32),
     // a fieldset's legend: how far down the border and background start, so the top border
@@ -314,6 +313,17 @@ pub(crate) struct Placement {
     legend: Option<(f32, f32, f32)>,
     // the heights of a table's captions above and below its border
     captions: (f32, f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sticky {
+    inset: Edges,
+    // the padding of the box around it, which it also keeps inside
+    around: ResolvedEdges,
+    // the padding of the scroller it sticks in, and how far sticking has moved it, for a scroll
+    // to settle it again without a layout
+    port: ResolvedEdges,
+    stuck: (f32, f32),
 }
 
 // where the picture of a replaced element goes in its box
@@ -336,7 +346,12 @@ impl Placement {
     fn of(style: &Style) -> Option<Box<Self>> {
         (style.position == Position::Sticky).then(|| {
             Box::new(Self {
-                sticky: Some((style.inset, ResolvedEdges::default())),
+                sticky: Some(Sticky {
+                    inset: style.inset,
+                    around: ResolvedEdges::default(),
+                    port: ResolvedEdges::default(),
+                    stuck: (0.0, 0.0),
+                }),
                 ..Self::default()
             })
         })
@@ -10952,6 +10967,7 @@ struct KeptAnswers {
     image_sizes: Shared<BTreeMap<NodeId, crate::image::Natural>>,
     pictures: Shared<BTreeMap<NodeId, crate::image::Picture>>,
     script_animations: Shared<BTreeMap<NodeId, Vec<crate::keyframes::Effect>>>,
+    scroll_offsets: Shared<BTreeMap<NodeId, (f32, f32)>>,
     custom_elements: Shared<std::collections::BTreeSet<NodeId>>,
     // what each :has() answered for an element when a write last reached it
     has_answers: crate::css::HasAnswers,
@@ -11308,6 +11324,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 image_sizes: Shared::default(),
                 pictures: Shared::default(),
                 script_animations: Shared::default(),
+                scroll_offsets: Shared::default(),
                 custom_elements: Shared::default(),
                 ..state.clone()
             },
@@ -11372,6 +11389,24 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 }
             }
         }
+        // a scroller's box holds its content where it is scrolled to, and the page's own is no
+        // answer; what a scroller holds was laid out without regard to the scrolling
+        let mut scrolled = crate::hashing::HashSet::default();
+        for node in changed_keys(&kept.scroll_offsets, &state.scroll_offsets) {
+            if node != document.root() && document.contains(node) {
+                match document.outermost_host(node) {
+                    Some(_) => add_restyled(document, node, &mut scrolled),
+                    None => {
+                        scrolled.insert(node);
+                        scrolled.extend(document.composed_ancestors(node));
+                    }
+                }
+            }
+        }
+        if !scrolled.is_empty() {
+            kept.forget_boxes(&scrolled);
+            kept.forget_referring();
+        }
         if kept.under.is_some() {
             drop_reached_answers(&mut kept, document, stylesheet, state);
         }
@@ -11385,6 +11420,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         kept.image_sizes = state.image_sizes.clone();
         kept.pictures = state.pictures.clone();
         kept.script_animations = state.script_animations.clone();
+        kept.scroll_offsets = state.scroll_offsets.clone();
         kept.custom_elements = state.custom_elements.clone();
         kept.passes += 1;
         let stamp = document.change_stamp();
@@ -31371,9 +31407,9 @@ fn finalize_scroll(
     for child in &mut layout.children {
         if child.position == Position::Sticky
             && let Some(placement) = &mut Rc::make_mut(child).placement
-            && let Some((_, around)) = &mut placement.sticky
+            && let Some(sticky) = &mut placement.sticky
         {
-            *around = padding;
+            sticky.around = padding;
         }
     }
     if layout.visual_offset != (0.0, 0.0) {
@@ -31446,6 +31482,32 @@ fn finalize_scroll(
         .unwrap_or_default();
     let offset = settle_container_scroll_snap(layout, requested, span, None);
     layout.scroll_offset = offset;
+    if offset == (0.0, 0.0) {
+        if layout.children.iter().any(|child| holds_sticky(child)) {
+            if layout.child_shift != (0.0, 0.0) {
+                flush_child_shifts(layout, (0.0, 0.0));
+            } else {
+                for child in &mut layout.children {
+                    if holds_sticky(child) && child.has_child_shift {
+                        flush_sticky_child_shifts(Rc::make_mut(child));
+                    }
+                }
+            }
+            stick_contents(layout, padding);
+        }
+        return;
+    }
+    flush_child_shifts(layout, (0.0, 0.0));
+    scroll_contents(layout, contains_absolute, (-offset.0, -offset.1));
+    stick_contents(layout, padding);
+}
+
+// settles the sticky boxes a scroller holds where its scroll offset puts them
+fn stick_contents(layout: &mut LayoutBox, padding: ResolvedEdges) {
+    if !layout.children.iter().any(|child| holds_sticky(child)) {
+        return;
+    }
+    let offset = layout.scroll_offset;
     let scrollport = scrollbar_metrics(layout).scrollport;
     let border = layout.border.widths;
     let scroll_area = inner_rect(
@@ -31463,34 +31525,40 @@ fn finalize_scroll(
     );
     // a sticky box keeps its insets from the edges its scroller's own padding leaves
     let scrollport = inner_rect(inner_rect(scrollport, border), padding);
-    if offset == (0.0, 0.0) {
-        if layout.children.iter().any(|child| holds_sticky(child)) {
-            if layout.child_shift != (0.0, 0.0) {
-                flush_child_shifts(layout, (0.0, 0.0));
-            } else {
-                for child in &mut layout.children {
-                    if holds_sticky(child) && child.has_child_shift {
-                        flush_sticky_child_shifts(Rc::make_mut(child));
-                    }
-                }
-            }
-            apply_sticky_descendants(
-                &mut layout.children,
-                scrollport,
-                scroll_area,
-                layout.visual_offset,
-            );
-        }
-        return;
-    }
-    flush_child_shifts(layout, (0.0, 0.0));
-    scroll_contents(layout, contains_absolute, (-offset.0, -offset.1));
     apply_sticky_descendants(
         &mut layout.children,
-        scrollport,
+        (scrollport, padding),
         scroll_area,
         layout.visual_offset,
     );
+}
+
+// takes back how far the sticky boxes of a scroller were moved, and gives the padding of the
+// scroller they were settled in
+fn unstick_contents(children: &mut [Rc<LayoutBox>]) -> Option<ResolvedEdges> {
+    let mut port = None;
+    for child in children.iter_mut().filter(|child| holds_sticky(child)) {
+        let child = Rc::make_mut(child);
+        if let Some(sticky) = child
+            .placement
+            .as_mut()
+            .and_then(|held| held.sticky.as_mut())
+        {
+            port = Some(sticky.port);
+            let (x, y) = std::mem::take(&mut sticky.stuck);
+            child.visual_offset.0 -= x;
+            child.visual_offset.1 -= y;
+            child.cached_extent.clear();
+        }
+        if matches!(child.overflow, Overflow::Auto | Overflow::Hidden) {
+            continue;
+        }
+        if let Some(found) = unstick_contents(&mut child.children) {
+            port = Some(found);
+            child.cached_extent.clear();
+        }
+    }
+    port
 }
 
 // a subtree with no sticky box moves nothing, and is left shared as it is
@@ -31499,7 +31567,7 @@ fn holds_sticky(layout: &LayoutBox) -> bool {
 }
 
 // what laying out again with only the scroll offsets changed would give, by moving each
-// scroller's content as finalize_scroll does; none when a sticky box would have to settle again
+// scroller's content as finalize_scroll does; none where a box shows only once it is near
 pub(crate) fn rescroll(
     document: &LayoutDocument,
     offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
@@ -31541,13 +31609,10 @@ pub(crate) fn rescroll(
                 Some(layout.scroll_offset),
             );
             if offset != layout.scroll_offset {
-                if layout
-                    .children
-                    .iter()
-                    .any(|child| holds_sticky(child) || child.has_auto_visibility)
-                {
+                if (layout.children.iter()).any(|child| child.has_auto_visibility) {
                     return false;
                 }
+                let port = unstick_contents(&mut layout.children);
                 let shift = (
                     layout.scroll_offset.0 - offset.0,
                     layout.scroll_offset.1 - offset.1,
@@ -31556,6 +31621,9 @@ pub(crate) fn rescroll(
                 let contains = layout.anchoring.contains_absolute() || layout.is_document();
                 scroll_contents(layout, contains, shift);
                 layout.scroll_offset = offset;
+                if let Some(port) = port {
+                    stick_contents(layout, port);
+                }
             }
         }
         for child in &mut layout.children {
@@ -31575,14 +31643,15 @@ pub(crate) fn rescroll(
 
 fn apply_sticky_descendants(
     children: &mut [Rc<LayoutBox>],
-    scrollport: Rect,
+    (scrollport, port): (Rect, ResolvedEdges),
     containing_block: Rect,
     ancestor_offset: (f32, f32),
 ) {
     for child in children.iter_mut().filter(|child| holds_sticky(child)) {
         let child = Rc::make_mut(child);
         let child_rect = visual_rect_for(child, ancestor_offset);
-        if let Some((inset, around)) = child.placement.as_ref().and_then(|held| held.sticky) {
+        if let Some(sticky) = child.placement.as_ref().and_then(|held| held.sticky) {
+            let Sticky { inset, around, .. } = sticky;
             let containing_block = inner_rect(containing_block, around);
             let top = inset.top.resolve(scrollport.height, child.font_size);
             let bottom = inset.bottom.resolve(scrollport.height, child.font_size);
@@ -31597,7 +31666,7 @@ fn apply_sticky_descendants(
             let max_down =
                 (containing_block.bottom() - child.margin.bottom - child_rect.bottom()).max(0.0);
             let max_up = (containing_block.y + child.margin.top - child_rect.y).min(0.0);
-            child.visual_offset.1 += shift_y.clamp(max_up, max_down);
+            let shift_y = shift_y.clamp(max_up, max_down);
 
             let left = inset.left.resolve(scrollport.width, child.font_size);
             let right = inset.right.resolve(scrollport.width, child.font_size);
@@ -31611,7 +31680,16 @@ fn apply_sticky_descendants(
             let max_right =
                 (containing_block.right() - child.margin.right - child_rect.right()).max(0.0);
             let max_left = (containing_block.x + child.margin.left - child_rect.x).min(0.0);
-            child.visual_offset.0 += shift_x.clamp(max_left, max_right);
+            let shift_x = shift_x.clamp(max_left, max_right);
+            child.visual_offset.0 += shift_x;
+            child.visual_offset.1 += shift_y;
+            if let Some(placement) = &mut child.placement {
+                placement.sticky = Some(Sticky {
+                    port,
+                    stuck: (shift_x, shift_y),
+                    ..sticky
+                });
+            }
         }
         // any scroll container (auto/scroll/hidden, not clip) owns sticky descendants inside it
         if matches!(child.overflow, Overflow::Auto | Overflow::Hidden) {
@@ -31620,7 +31698,12 @@ fn apply_sticky_descendants(
         let child_offset = visual_offset_for(child, ancestor_offset);
         let child_rect = visual_rect_for(child, ancestor_offset);
         let child_inner = inner_rect(child_rect, child.border.widths);
-        apply_sticky_descendants(&mut child.children, scrollport, child_inner, child_offset);
+        apply_sticky_descendants(
+            &mut child.children,
+            (scrollport, port),
+            child_inner,
+            child_offset,
+        );
     }
 }
 
@@ -42652,19 +42735,96 @@ mod tests {
                 "{list_from},{root_from} to {list_to},{root_to}"
             );
         }
-        check_sticky_rescroll_none(size);
     }
 
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn check_sticky_rescroll_none(size: Size) {
-        let sticky = Document::parse_markup(
-            "<style>p { position: sticky; top: 0 } div { height: 300px }</style><p>s</p><div></div>",
-        )
+    #[test]
+    fn rescrolling_settles_sticky_boxes_again() {
+        let document = Document::parse_markup(concat!(
+            "<style>body { margin: 0 } #head { position: sticky; top: 0; height: 12px }",
+            "section { padding: 3px } section p { position: sticky; top: 14px; height: 9px }",
+            "#list { height: 40px; overflow: auto; padding: 4px } #list > div { height: 70px }",
+            "#list b { position: sticky; top: 2px; bottom: 3px; display: block; height: 8px }",
+            "#foot { position: sticky; bottom: 0; height: 7px } section { height: 90px }</style>",
+            "<div id='head'><i style='position: absolute'>x</i></div><section><p>a</p></section>",
+            "<div id='list'><div>one</div><b>held</b><div>two</div></div>",
+            "<section><p>b</p></section><section></section><div id='foot'></div>",
+        ))
         .expect("document should parse");
-        let stylesheet = Stylesheet::parse(&sticky.style_text()).expect("css should parse");
-        let old = layout_with_state(&sticky, &stylesheet, size, &StyleState::default());
-        let moved = std::collections::BTreeMap::from([(sticky.root(), (0.0, 20.0))]);
-        assert!(rescroll(&old, &moved).is_none());
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let list = document
+            .find_element_by_id("list")
+            .expect("the list exists");
+        let size = Size {
+            width: 120.0,
+            height: 100.0,
+        };
+        let state = |(list_to, root_to): (f32, f32)| {
+            let mut state = StyleState::default();
+            let offsets = state.scroll_offsets.make_mut();
+            offsets.insert(list, (0.0, list_to));
+            offsets.insert(document.root(), (0.0, root_to));
+            state
+        };
+        let mut at = (0.0, 0.0);
+        let mut layout = layout_with_state(&document, &stylesheet, size, &state(at));
+        for to in [
+            (0.0, 10.0),
+            (0.0, 75.0),
+            (30.0, 75.0),
+            (60.0, 120.0),
+            (500.0, 500.0),
+            (20.0, 40.0),
+            (0.0, 0.0),
+        ] {
+            let next = state(to);
+            let fresh = layout_with_state(&document, &stylesheet, size, &next);
+            layout = rescroll(&layout, &next.scroll_offsets).expect("sticky boxes should settle");
+            assert_eq!(layout, fresh, "{at:?} to {to:?}");
+            at = to;
+        }
+    }
+
+    #[test]
+    fn a_scroll_keeps_the_answers_a_layout_left() {
+        let document = Document::parse_markup(concat!(
+            "<style>#list { height: 40px; overflow: auto } #list p { height: 30px; margin: 0 }",
+            "#tall { height: 900px }</style><div id='list'><p>a</p><p>b</p><p>c</p></div>",
+            "<p>words beside it</p><div id='tall'><span>more</span></div>",
+        ))
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let list = document
+            .find_element_by_id("list")
+            .expect("the list exists");
+        let size = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+        let mut state = StyleState::default();
+        let mut laid_out = |scrolled: Option<(NodeId, f32)>| {
+            if let Some((node, to)) = scrolled {
+                (state.scroll_offsets.make_mut()).insert(node, (0.0, to));
+            }
+            crate::profile::enable(true);
+            let kept = layout_with_state(&document, &stylesheet, size, &state);
+            let count = (crate::profile::phases().iter())
+                .find(|(name, ..)| *name == "layout: element")
+                .map_or(0, |(.., calls)| *calls);
+            crate::profile::enable(false);
+            assert_eq!(kept, layout_afresh(&document, &stylesheet, size, &state));
+            count
+        };
+        let all = laid_out(None);
+        let page = laid_out(Some((document.root(), 50.0)));
+        let some = laid_out(Some((list, 20.0)));
+        // the recheck build works every kept answer out again
+        if !cfg!(feature = "recheck") {
+            assert_eq!(page, 0);
+            assert!(
+                some > 0 && some < all,
+                "{some} of {all} boxes were laid out"
+            );
+        }
     }
 
     #[test]
