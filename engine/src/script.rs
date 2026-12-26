@@ -59,6 +59,7 @@ mod iterator_helpers;
 mod json;
 pub use leaving::LEAVE_QUESTION;
 mod leaving;
+mod lookups;
 mod markup;
 mod matrices;
 mod messaging;

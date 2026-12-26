@@ -3,6 +3,7 @@
 
 use super::Value;
 pub(super) use super::heap::{ObjectHandle, ObjectWeak};
+use super::lookups::Found;
 use std::cell::{RefCell, UnsafeCell};
 use std::rc::{Rc, Weak};
 
@@ -600,10 +601,21 @@ pub(super) struct Shape {
     enum_keys_cache: std::cell::OnceCell<Rc<[super::jsstr::JsStr]>>,
 }
 
+thread_local! {
+    static NEXT_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+    // moves on when an object that remembered lookups went through changes
+    static CHAIN_EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+// an id for a shape only one object has, which can take one after every change and so must
+// leave half of them to shared shapes
+fn spare_shape_id() -> Option<u32> {
+    (NEXT_ID.get() < 1 << 31)
+        .then(next_shape_id)
+        .filter(|id| *id != 0)
+}
+
 fn next_shape_id() -> u32 {
-    thread_local! {
-        static NEXT_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
-    }
     NEXT_ID.with(|cell| {
         let id = cell.get();
         if id == 0 {
@@ -1154,6 +1166,8 @@ pub(super) struct PropIc(UnsafeCell<PropIcInner>);
 struct PropIcInner {
     mono: MonoIc,
     entries: Option<Box<[IcEntry; PIC_SIZE]>>,
+    // the name read here, once lookups are remembered for it
+    key: u32,
     next: u8,
 }
 
@@ -1162,6 +1176,7 @@ impl Default for PropIc {
         Self(UnsafeCell::new(PropIcInner {
             mono: MonoIc::EMPTY,
             entries: None,
+            key: 0,
             next: 0,
         }))
     }
@@ -1702,6 +1717,8 @@ pub(super) const JIT_FLAG_PROXY: u8 = 2;
 pub(super) const JIT_FLAG_NO_PROTO_IC: u8 = 4;
 // objects built by host code without a realm at hand inherit from Object.prototype
 const JIT_FLAG_ORPHAN: u8 = 8;
+// remembered lookups went through the object as a prototype
+const JIT_FLAG_WATCHED: u8 = 16;
 const ORPHAN_FLAGS: u8 = JIT_FLAG_ORPHAN | JIT_FLAG_NO_PROTO_IC;
 
 #[inline(always)]
@@ -1779,12 +1796,14 @@ pub(super) fn array_index(key: &str) -> Option<u32> {
 impl JsObject {
     #[inline(always)]
     fn set_shape(&mut self, shape: Rc<Shape>) {
+        self.leave_chains();
         self.shape_id = shape.id;
         self.shape = shape;
     }
 
     #[inline(always)]
     pub(super) fn set_class(&mut self, class: ObjectClass) {
+        self.leave_chains();
         self.jit_flags = class_jit_flags(&class) | if self.is_orphan() { ORPHAN_FLAGS } else { 0 };
         self.class = class;
     }
@@ -2000,33 +2019,27 @@ impl JsObject {
         }
     }
 
-    #[inline]
     pub(super) fn own_data_or_getter_or_missing(
         &self,
         heap: &super::heap::Heap,
         key: &str,
     ) -> Option<IcGetHit> {
+        self.read_found(heap, &self.find_plain(heap, key)?)
+    }
+
+    fn find_plain(&self, heap: &super::heap::Heap, key: &str) -> Option<Found> {
         if (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
             return None;
         }
         let mask = key_bloom_mask(key);
         let mut hash32 = 0u32;
         if let Some(index) = self.shape.position_with_mask_hash(key, mask, &mut hash32) {
-            return match self.properties.get(index)? {
-                Slot::Data(value) => Some(IcGetHit::Value(value.resolve())),
-                Slot::Accessor(accessors) => Some(match &accessors.get {
-                    Some(getter) => IcGetHit::Getter(getter.clone()),
-                    None => IcGetHit::Value(Value::Undefined),
-                }),
-            };
-        }
-        if self.is_orphan() {
-            return None;
+            return Some(Found::Own(index as u32));
         }
         let mut proto = self.prototype.as_ref();
         for _ in 0..MOST_PROTOTYPES {
             let Some(handle) = proto else {
-                return Some(IcGetHit::Missing);
+                return Some(Found::Missing);
             };
             // safety: non-reentrant read of plain prototype chain objects inside run_fast
             let borrowed = unsafe { heap.object_ref(handle)? };
@@ -2037,20 +2050,107 @@ impl JsObject {
                 .shape
                 .position_with_mask_hash(key, mask, &mut hash32)
             {
-                return match borrowed.properties.get(index)? {
-                    Slot::Data(value) => Some(IcGetHit::Value(value.resolve())),
-                    Slot::Accessor(accessors) => Some(match &accessors.get {
-                        Some(getter) => IcGetHit::Getter(getter.clone()),
-                        None => IcGetHit::Value(Value::Undefined),
-                    }),
-                };
-            }
-            if borrowed.is_orphan() {
-                return None;
+                return Some(Found::Held(handle.clone(), index as u32));
             }
             proto = borrowed.prototype.as_ref();
         }
         None
+    }
+
+    #[inline(always)]
+    fn read_found(&self, heap: &super::heap::Heap, found: &Found) -> Option<IcGetHit> {
+        let slot = match found {
+            Found::Own(index) => self.properties.get(*index as usize)?,
+            // safety: as above, and a prototype chain keeps what is on it alive
+            Found::Held(holder, index) => unsafe { heap.object_ref(holder)? }
+                .properties
+                .get(*index as usize)?,
+            Found::Missing => return Some(IcGetHit::Missing),
+        };
+        Some(match slot {
+            Slot::Data(value) => IcGetHit::Value(value.resolve()),
+            Slot::Accessor(accessors) => match &accessors.get {
+                Some(getter) => IcGetHit::Getter(getter.clone()),
+                None => IcGetHit::Value(Value::Undefined),
+            },
+        })
+    }
+
+    // a read at a place that sees too many shapes to cache them itself
+    pub(super) fn read_remembered(
+        handle: &ObjectHandle,
+        heap: &super::heap::Heap,
+        key: &str,
+        ic: &PropIc,
+    ) -> Option<IcGetHit> {
+        // safety: single-threaded VM, and nothing below runs script
+        let object = unsafe { heap.object_ref(handle)? };
+        if (object.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+            return None;
+        }
+        let lookups = unsafe { &mut *heap.lookups() };
+        // safety: single-threaded VM, never re-entered during mutation
+        let inner = unsafe { &mut *ic.0.get() };
+        if inner.key == 0 {
+            inner.key = lookups.key(key);
+        }
+        let prototype = object.prototype.as_ref();
+        let epoch = CHAIN_EPOCH.get();
+        if object.shape_id != 0
+            && let Some(found) = lookups.find(object.shape_id, inner.key, prototype, epoch)
+        {
+            return object.read_found(heap, found);
+        }
+        let found = object.find_plain(heap, key)?;
+        let hit = object.read_found(heap, &found);
+        if object.shape_id == 0 {
+            if let Some(object) = unsafe { heap.object_mut(handle) } {
+                object.name_unshared_shape();
+            }
+            return hit;
+        }
+        if !matches!(found, Found::Own(_)) {
+            Self::watch_chain(heap, prototype, &found);
+        }
+        lookups.remember(object.shape_id, inner.key, prototype, epoch, found);
+        hit
+    }
+
+    // marks the prototypes a lookup went through, whose change makes it stale
+    fn watch_chain(heap: &super::heap::Heap, first: Option<&ObjectHandle>, found: &Found) {
+        let mut next = first.cloned();
+        while let Some(handle) = next {
+            // safety: single-threaded VM, no other reference to the object is held here
+            let Some(object) = (unsafe { heap.object_mut(&handle) }) else {
+                // borrowed, so it cannot be marked, and no lookup may rest on it
+                CHAIN_EPOCH.set(CHAIN_EPOCH.get().wrapping_add(1));
+                return;
+            };
+            object.jit_flags |= JIT_FLAG_WATCHED;
+            next = match found {
+                Found::Held(holder, _) if *holder == handle => None,
+                _ => object.prototype.clone(),
+            };
+        }
+    }
+
+    #[inline(always)]
+    fn leave_chains(&mut self) {
+        if self.jit_flags & JIT_FLAG_WATCHED != 0 {
+            self.jit_flags &= !JIT_FLAG_WATCHED;
+            CHAIN_EPOCH.set(CHAIN_EPOCH.get().wrapping_add(1));
+        }
+    }
+
+    // lets lookups in an object with a shape of its own be remembered until it changes
+    fn name_unshared_shape(&mut self) {
+        if let Some(shape) = Rc::get_mut(&mut self.shape)
+            && shape.own
+            && let Some(id) = spare_shape_id()
+        {
+            shape.id = id;
+            self.shape_id = id;
+        }
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -3395,6 +3495,7 @@ impl JsObject {
     }
 
     pub(super) fn set_prototype(&mut self, prototype: Option<ObjectHandle>) {
+        self.leave_chains();
         self.prototype = prototype;
         self.jit_flags = class_jit_flags(&self.class);
     }
@@ -3405,6 +3506,7 @@ impl JsObject {
 
     // the object's own shape, made from the shared one the first time it is changed in place
     fn own_shape(&mut self) -> &mut Shape {
+        self.leave_chains();
         // a cloned object holds the same own shape until one of the two changes it, and one a
         // cache has noted changes into a copy at a new address, so the cache sees it is not
         // the shape it noted

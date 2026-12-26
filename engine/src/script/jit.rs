@@ -2045,7 +2045,18 @@ unsafe fn ic_get_leaf_value(
     recv: &Value,
     key_ptr: *const JsStr,
 ) -> Option<Value> {
-    match rt.jit_ic_get_hit(heap, recv, ic) {
+    let hit = match recv {
+        Value::Object(handle) if ic.is_megamorphic() => {
+            JsObject::read_remembered(handle, heap, unsafe { &*key_ptr }, ic)
+                .or_else(|| rt.jit_ic_get_hit(heap, recv, ic))
+        }
+        Value::Element(element) if ic.is_megamorphic() => {
+            JsObject::read_remembered(&element.object, heap, unsafe { &*key_ptr }, ic)
+                .or_else(|| rt.jit_ic_get_hit(heap, recv, ic))
+        }
+        _ => rt.jit_ic_get_hit(heap, recv, ic),
+    };
+    match hit {
         Some(IcGetHit::Value(val)) => return Some(val),
         Some(IcGetHit::Missing) => return Some(Value::Undefined),
         Some(IcGetHit::Getter(getter)) => {
@@ -17250,6 +17261,49 @@ mod tests {
             format!(
                 "9,7,2|9,,1|1,function,true,false|1,x|0,1,{names},undefined|0,1,2,3,4,5,6,7,8,9,10,{names},undefined"
             )
+        );
+    }
+
+    #[test]
+    fn remembered_lookups_follow_changes() {
+        let out = run_js(
+            r#"
+            const read = (o) => o.p;
+            const base = { p: "base" }, middle = Object.create(base), dict = {};
+            for (let i = 0; i < 300; i++) { dict["k" + i] = i; delete dict["k" + (i - 3)]; }
+            const objects = [];
+            for (let i = 0; i < 60; i++) {
+                const o = i % 3 ? Object.create(i % 3 === 1 ? middle : null) : { p: "own" };
+                o["a" + i] = i;
+                objects.push(o);
+            }
+            objects.push(dict);
+            const seen = () => {
+                let last;
+                for (let i = 0; i < 20; i++) last = objects.map(read);
+                return [last[0], last[1], last[2], last[60]].join();
+            };
+            const out = [seen()];
+            const then = (change) => { change(); out.push(seen()); };
+            then(() => { base.p = "written"; });
+            then(() => { middle.p = "nearer"; });
+            then(() => { delete middle.p; });
+            then(() => { Object.defineProperty(base, "p", { get() { return "got"; }, configurable: true }); });
+            then(() => { dict.p = "added"; });
+            then(() => { delete dict.p; Object.prototype.p = "root"; });
+            then(() => { delete Object.prototype.p; delete base.p; });
+            then(() => { Object.setPrototypeOf(middle, { p: "moved" }); });
+            then(() => { Object.setPrototypeOf(objects[2], base); base.p = "back"; });
+            then(() => { Object.setPrototypeOf(middle, new Proxy({}, { get: () => "trap" })); });
+            then(() => { objects[0].p = "changed"; });
+            document.getElementById("out").textContent = out.join("|");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "own,base,,|own,written,,|own,nearer,,|own,written,,|own,got,,|own,got,,added|\
+             own,got,,root|own,,,|own,moved,,|own,moved,back,|own,trap,back,|changed,trap,back,"
         );
     }
 }

@@ -754,6 +754,7 @@ pub(super) struct Heap {
     // recycled 4-slot ArrayVec buffers avoiding mimalloc churn on small array literals and rest args
     array4_pool: UnsafeCell<Vec<*mut Value>>,
     error_stacks: UnsafeCell<HashMap<NonZeroU64, JsStr>>,
+    lookups: UnsafeCell<Option<super::lookups::Lookups>>,
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "windows", target_os = "linux")
@@ -803,6 +804,12 @@ impl Heap {
         ]
     }
 
+    #[inline(always)]
+    pub(super) fn lookups(&self) -> *mut super::lookups::Lookups {
+        // safety: single-threaded, and the caller holds no reference from an earlier call
+        unsafe { (*self.lookups.get()).get_or_insert_default() }
+    }
+
     fn new(id: u16) -> Box<Self> {
         Box::new(Self {
             id,
@@ -820,6 +827,7 @@ impl Heap {
             prop_slot4_pool: UnsafeCell::new(Vec::new()),
             array4_pool: UnsafeCell::new(Vec::new()),
             error_stacks: UnsafeCell::new(HashMap::default()),
+            lookups: UnsafeCell::new(None),
             #[cfg(all(
                 target_arch = "x86_64",
                 any(target_os = "windows", target_os = "linux")
