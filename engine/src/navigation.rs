@@ -1820,6 +1820,35 @@ struct Unfinished {
     html: Option<String>,
 }
 
+// the first of the scripts with something to see in the page's body before it
+fn script_behind_content(document: &Document, scripts: &[NodeId]) -> Option<usize> {
+    let mut content = false;
+    let mut pending = vec![document.body()?];
+    while let Some(node) = pending.pop() {
+        let Some(element) = document.element(node) else {
+            content |= (document.text(node)).is_some_and(|text| !text.trim().is_empty());
+            continue;
+        };
+        match element.name.as_str() {
+            "script" if content => {
+                let found = scripts.iter().position(|&script| script == node);
+                if found.is_some() {
+                    return found;
+                }
+            }
+            "script" | "style" | "template" | "noscript" | "title" => {}
+            name => {
+                content |= matches!(
+                    name,
+                    "img" | "svg" | "video" | "canvas" | "input" | "button"
+                );
+                pending.extend(document.children(node).iter().rev());
+            }
+        }
+    }
+    None
+}
+
 struct PageScripts {
     all: Vec<PageScript>,
     // how many of them run before the parser is done, the rest after
@@ -2737,6 +2766,7 @@ impl Browser {
         runtime: &mut ScriptRuntime,
     ) {
         self.read_parsed_sheets(url, base, layout_inputs, runtime);
+        layout_inputs.borrow_mut().unparsed_sheets = None;
         if let Err(error) = runtime.finish_parsing() {
             runtime.report(format!("page load events failed: {error}"));
         }
@@ -2757,7 +2787,6 @@ impl Browser {
             base,
             &|target, asks| self.load_sheet_resource(provider.as_deref(), url, target, asks),
         );
-        layout_inputs.borrow_mut().unparsed_sheets = None;
     }
 
     pub fn with_time_zone(mut self, time_zone: Rc<dyn crate::TimeZone>) -> Self {
@@ -3577,6 +3606,10 @@ impl Browser {
             .iter()
             .map(|(node, ..)| *node)
             .collect::<Vec<_>>();
+        // the script to draw the page before, with what the parser has come to by then
+        let early = (self.draws_early && self.web_mode).then(|| {
+            script_behind_content(&document.borrow(), &blocking_nodes).unwrap_or(blocking_scripts)
+        });
         runtime.hold_unparsed(&blocking_nodes);
         layout_inputs.borrow_mut().unparsed_sheets = Some(Vec::new());
         runtime.load_document_frames();
@@ -3598,18 +3631,22 @@ impl Browser {
             blocking: blocking_scripts,
             places: Cell::default(),
         };
-        let early = self.draws_early && self.web_mode && scripts.blocking < scripts.all.len();
-        let run = 0..match early {
-            true => scripts.blocking,
-            false => scripts.all.len(),
-        };
+        let early = early.filter(|&next| next < scripts.all.len());
+        let run = 0..early.unwrap_or(scripts.all.len());
         self.execute_scripts(&url, html, &scripts, run, &policies, &mut runtime);
-        if early {
-            self.read_parsed_sheets(&url, &base, &layout_inputs, &runtime);
-        } else {
-            self.end_parsing(&url, &base, &layout_inputs, &mut runtime);
+        match early {
+            Some(next) => {
+                self.read_parsed_sheets(&url, &base, &layout_inputs, &runtime);
+                // a sheet the parser has yet to come to is not to be fetched again then
+                if next == scripts.blocking {
+                    layout_inputs.borrow_mut().unparsed_sheets = None;
+                }
+            }
+            None => self.end_parsing(&url, &base, &layout_inputs, &mut runtime),
         }
-        if !early && let Err(error) = runtime.apply_autofocus() {
+        if early.is_none()
+            && let Err(error) = runtime.apply_autofocus()
+        {
             let error = NavigationError::Script(error.to_string());
             let status = recovery_status(&error);
             self.install_error_page(&url, status, &error.to_string());
@@ -3631,11 +3668,11 @@ impl Browser {
             )
         }));
         self.put_page_away(around);
-        let unfinished = early.then(|| Unfinished {
+        let unfinished = early.map(|next| Unfinished {
             url: url.clone(),
             base,
             policies,
-            next: scripts.blocking,
+            next,
             scripts,
             html: inspecting.then_some(source),
         });
@@ -7181,11 +7218,9 @@ impl Browser {
         let blocking = scripts.blocking;
         for index in run {
             let (node, nonce, source) = &scripts.all[index];
-            if (1..=blocking).contains(&index) {
-                runtime.parse_on();
-            }
             // an earlier script took this one, or what it stands in, out of the document
             if index < blocking && !runtime.connected_to_document(*node) {
+                runtime.parse_on();
                 continue;
             }
             if index == blocking
@@ -7245,8 +7280,10 @@ impl Browser {
             ) {
                 runtime.announce_script(*node, loaded);
             }
+            if index < blocking {
+                runtime.parse_on();
+            }
         }
-        runtime.parse_on();
     }
 
     // whether the script was let run
@@ -26352,6 +26389,53 @@ rustup</i></span></p>
                 "null",
             ]
         );
+    }
+
+    #[test]
+    fn a_page_is_drawn_before_the_first_script_that_has_content_ahead_of_it() {
+        let page = r#"<!doctype html><html><head><style>p { width: 33px }</style>
+            <script>window.seen = ["head " + !!document.body];
+                const at = () => [...document.querySelectorAll("p")].map((p) => p.id + p.offsetWidth).join("+");
+                document.addEventListener("DOMContentLoaded", () => seen.push("loaded " + at()));</script></head>
+            <body><script>seen.push("empty " + at());</script><noscript>no scripts</noscript>
+            <p id="a">one</p>
+            <script>seen.push("first " + at()); setTimeout(() => seen.push("timer " + document.readyState), 0);</script>
+            <link rel="stylesheet" href="/site.css"><style>#b { width: 44px }</style><p id="b">two</p>
+            <script src="data:text/javascript,seen.push('second ' %2B at()); document.write('<p id=w></p>')"></script>
+            <p id="site">three</p>
+            <script defer src="data:text/javascript,seen.push('late ' %2B document.readyState %2B ' ' %2B at())"></script>
+            </body></html>"#;
+        let site = Rc::new(SiteProvider {
+            page: page.to_string(),
+            asked: RefCell::default(),
+        });
+        let shown = |browser: &Browser| {
+            let document = browser.document().expect("a page");
+            let document = document.borrow();
+            ["a", "b", "w", "site"].map(|id| document.find_element_by_id(id).is_some())
+        };
+        let mut browser = Browser::with_resource_provider(ResourceBundle::default(), site.clone())
+            .with_web_mode(true);
+        browser.draw_early();
+        browser.navigate("https://a.test/").unwrap();
+        assert!(browser.is_unfinished());
+        assert_eq!(shown(&browser), [true, false, false, false]);
+
+        let turn = Some(std::time::Duration::ZERO);
+        browser.finish_page(turn).unwrap();
+        assert_eq!(shown(&browser), [true, true, false, false]);
+        browser.advance_time(5).unwrap();
+        browser.finish_page(turn).unwrap();
+        assert_eq!(shown(&browser), [true; 4]);
+        assert!(browser.is_unfinished());
+        browser.finish_page(turn).unwrap();
+        assert!(!browser.is_unfinished());
+        assert_eq!(
+            browser.evaluate_script("seen.join()").unwrap(),
+            "head false,empty ,first a33,timer loading,second a33+b44,late interactive a33+b44+w33+site30,loaded a33+b44+w33+site30"
+        );
+        let asked = site.asked.borrow();
+        assert_eq!(asked.iter().filter(|url| url.ends_with(".css")).count(), 1);
     }
 
     #[test]
