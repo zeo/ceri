@@ -17589,27 +17589,40 @@ impl Stylesheet {
             // gathered per parent so bulk child writes stay linear
             // with the one child asked for, which is no sibling of itself, or none for several
             let mut parents: HashMap<NodeId, HashMap<usize, Option<NodeId>>> = HashMap::default();
-            let mut ask = |parent, child: Option<NodeId>, asks: &dyn Fn(&SiblingUse) -> bool| {
+            let mut ask = |parent, child: Option<NodeId>, asks: &dyn Fn(usize) -> bool| {
                 let asked = parents.entry(parent).or_default();
-                for (index, _) in uses.iter().enumerate().filter(|(_, used)| asks(used)) {
+                for index in (0..uses.len()).filter(|&index| asks(index)) {
                     let only = asked.entry(index).or_insert(child);
                     if *only != child {
                         *only = None;
                     }
                 }
             };
+            let asked_all: crate::hashing::HashSet<NodeId> = relisted.iter().copied().collect();
+            for &parent in &asked_all {
+                ask(parent, None, &|_| true);
+            }
+            let parent_to_ask = |node| {
+                (document.parent(node))
+                    .filter(|&parent| document.children(parent).len() > 1)
+                    .filter(|parent| !asked_all.contains(parent))
+            };
+            // elements made alike change alike, so what the last one asked answers most
+            let mut last: Option<(&[String], Vec<bool>)> = None;
             for (node, changed) in changes {
-                if let Some(parent) = document.parent(node) {
-                    ask(parent, Some(node), &|used| used.reads(changed));
+                if let Some(parent) = parent_to_ask(node) {
+                    if last.as_ref().is_none_or(|(names, _)| *names != changed) {
+                        let reads = uses.iter().map(|used| used.reads(changed)).collect();
+                        last = Some((changed, reads));
+                    }
+                    let (_, reads) = last.as_ref().expect("set above");
+                    ask(parent, Some(node), &|index| reads[index]);
                 }
             }
             for &node in subjects {
-                if let Some(parent) = document.parent(node) {
-                    ask(parent, Some(node), &|used| used.unversioned);
+                if let Some(parent) = parent_to_ask(node) {
+                    ask(parent, Some(node), &|index| uses[index].unversioned);
                 }
-            }
-            for &parent in relisted {
-                ask(parent, None, &|_| true);
             }
             let mut found = Vec::new();
             for (parent, asked) in parents {
