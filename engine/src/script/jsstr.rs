@@ -464,6 +464,9 @@ impl JsStr {
     pub(crate) fn concat_str_i64(a: &JsStr, n: i64) -> Self {
         let mut buf = [0u8; 24];
         let digits = format_i64_bytes(n, &mut buf);
+        if (a.header().flags.get() & HAS_SURROGATE) != 0 {
+            return Self::concat_js(a, &Self::new(digits));
+        }
         let flags = if a.is_ascii_fast() {
             ASCII_YES
         } else {
@@ -476,6 +479,9 @@ impl JsStr {
     pub(crate) fn concat_i64_str(n: i64, b: &JsStr) -> Self {
         let mut buf = [0u8; 24];
         let digits = format_i64_bytes(n, &mut buf);
+        if (b.header().flags.get() & HAS_SURROGATE) != 0 {
+            return Self::concat_js(&Self::new(digits), b);
+        }
         let flags = if b.is_ascii_fast() {
             ASCII_YES
         } else {

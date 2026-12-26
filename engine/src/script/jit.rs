@@ -17455,4 +17455,21 @@ mod tests {
         .unwrap();
         assert_eq!(out, "0,39,7,s39:7,41:7,x:7:43|624");
     }
+
+    #[test]
+    fn half_a_pair_survives_adding_a_number() {
+        let out = run_js(
+            r#"
+            function add(a, b) { return a + b; }
+            const seen = new Set();
+            for (let i = 0; i < 400; i++) {
+                const after = add('\uD83D', i), before = add(i, '\uDE00');
+                seen.add(after.charCodeAt(0) + ',' + before.charCodeAt(before.length - 1));
+            }
+            document.getElementById("out").textContent = [...seen].join("/");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "55357,56832");
+    }
 }
