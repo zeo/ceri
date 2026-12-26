@@ -12497,10 +12497,42 @@ fn layout_element_with_clamp(
             })
         })
         .or(control_size.1);
+    let measure = |own_width: bool, minimum: bool| {
+        intrinsic_width(
+            MaxContentInput {
+                node,
+                stylesheet,
+                style_state,
+                parent: parent.clone(),
+                containing_width,
+                containing_height: style
+                    .writing_mode
+                    .is_vertical()
+                    .then_some(containing_height)
+                    .flatten(),
+                own_width,
+                definite: true,
+                pre_style: None,
+            },
+            minimum,
+        )
+    };
     let min_width = style
         .min_width
         .resolve(percent_width, font_size)
         .map(inner_width)
+        .or_else(|| {
+            let least = match style.min_content_size[0] {
+                _ if style.writing_mode.is_vertical() => return None,
+                ContentSize::Max => measure(false, false),
+                ContentSize::Min => measure(false, true),
+                ContentSize::Fit => {
+                    measure(false, false).min(containing_width.max(measure(false, true)))
+                }
+                ContentSize::None | ContentSize::Stretch => return None,
+            };
+            Some(least - horizontal_extras)
+        })
         .unwrap_or(0.0);
     let max_width = style
         .max_width
@@ -12686,35 +12718,15 @@ fn layout_element_with_clamp(
                     )
                     .unwrap_or(0.0);
                 }
-                let measure = |minimum: bool| {
-                    intrinsic_width(
-                        MaxContentInput {
-                            node,
-                            stylesheet,
-                            style_state,
-                            parent: parent.clone(),
-                            containing_width,
-                            containing_height: style
-                                .writing_mode
-                                .is_vertical()
-                                .then_some(containing_height)
-                                .flatten(),
-                            own_width: true,
-                            definite: true,
-                            pre_style: None,
-                        },
-                        minimum,
-                    )
-                };
                 let room = if mode == LayoutMode::Flow {
                     containing_width
                 } else {
                     position_block.width - inset.left.unwrap_or(0.0) - inset.right.unwrap_or(0.0)
                 };
                 let width = match style.content_size[0] {
-                    ContentSize::Max => measure(false),
-                    ContentSize::Min => measure(true),
-                    _ => measure(false).min(room.max(measure(true))),
+                    ContentSize::Max => measure(true, false),
+                    ContentSize::Min => measure(true, true),
+                    _ => measure(true, false).min(room.max(measure(true, true))),
                 };
                 width - horizontal_extras
             })
@@ -29379,6 +29391,8 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         ContentSize::Min if own_width => true,
         _ => minimum,
     };
+    let least = style.min_content_size[0];
+    let minimum = minimum && !(own_width && least == ContentSize::Max);
     let font_size = style
         .font_size
         .resolve(parent.font_size, parent.font_size)
@@ -29464,7 +29478,24 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             );
     }
     if own_width && let Some(width) = sized(style.width) {
-        return extras + bounded(content_box(width).max(0.0));
+        let width = extras + bounded(content_box(width).max(0.0));
+        if matches!(least, ContentSize::None | ContentSize::Stretch) {
+            return width;
+        }
+        return width.max(intrinsic_width(
+            MaxContentInput {
+                node,
+                stylesheet,
+                style_state,
+                parent,
+                containing_width,
+                containing_height,
+                own_width: false,
+                definite,
+                pre_style: Some((style, false)),
+            },
+            minimum || least == ContentSize::Min,
+        ));
     }
     if style.content_visibility == ContentVisibility::Hidden {
         let intrinsic = resolve_contain_intrinsic(&style, 0, node.document, node.own(), font_size)
@@ -41754,6 +41785,31 @@ mod tests {
         );
         assert_eq!(find_box(&result.root, "nav").expect("nav").rect.width, 76.0);
         assert_eq!(find_box(&result.root, "u").expect("u").rect.width, 10.0);
+    }
+
+    #[test]
+    fn a_box_is_never_narrower_than_the_content_its_min_width_names() {
+        let markup = "<style>* { margin: 0; } i { display: inline-block; width: 30px; height: 5px; } .grid { display: grid; width: 400px; grid-template-columns: 1fr min-content; } .small { width: 40px; } nav, aside, main { min-width: max-content; } aside, main, u { width: 10px; } main { padding: 0 5px; box-sizing: border-box; } u { display: block; min-width: min-content; } .around { float: left; }</style><div class=grid><b></b><nav><i></i><i></i></nav></div><div class=small><aside><i></i><i></i></aside></div><section class=around><main><i></i><i></i></main></section><div class=small><u><i></i><i></i></u></div>";
+        let document = Document::parse_markup(markup).expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 600.0,
+                height: 200.0,
+            },
+        );
+        for (name, width) in [
+            ("nav", 60.0),
+            ("aside", 60.0),
+            ("main", 70.0),
+            ("section", 70.0),
+            ("u", 30.0),
+        ] {
+            let found = find_box(&result.root, name).expect(name);
+            assert_eq!(found.rect.width, width, "{name}");
+        }
     }
 
     #[test]
