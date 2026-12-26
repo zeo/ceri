@@ -126,20 +126,68 @@ const MAX_FEATURE_LOOKUPS: usize = 4096;
 // a feature tag and the value it is set to
 type Feature = ([u8; 4], u32);
 
+// where a variable font swaps features of a layout table for others at an instance's
+// coordinates, as one that draws another shape at small sizes does
+fn feature_swaps(data: &[u8], table: usize, coordinates: &[f32]) -> Option<usize> {
+    if u16_at(data, table + 2)? == 0 {
+        return None;
+    }
+    let list = table
+        + usize::try_from(u32_at(data, table + 10)?)
+            .ok()
+            .filter(|&at| at != 0)?;
+    let count = (u32_at(data, list + 4)? as usize).min(MAX_FEATURE_LOOKUPS);
+    let holds = |set: usize| -> Option<bool> {
+        let conditions = usize::from(u16_at(data, set)?);
+        for index in 0..conditions {
+            let condition = set + u32_at(data, set + 2 + index * 4)? as usize;
+            if u16_at(data, condition)? != 1 {
+                return Some(false);
+            }
+            let axis = usize::from(u16_at(data, condition + 2)?);
+            // the default instance keeps no coordinates, all of which are zero
+            let at = (coordinates.get(axis).copied().unwrap_or(0.0) * 16384.0).round() as i32;
+            let bound = |offset: usize| Some(i32::from(u16_at(data, condition + offset)? as i16));
+            if at < bound(4)? || at > bound(6)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
+    for index in 0..count {
+        let record = list + 8 + index * 8;
+        let conditions = u32_at(data, record)? as usize;
+        if conditions == 0 || holds(list + conditions)? {
+            let swaps = u32_at(data, record + 4)? as usize;
+            return (swaps != 0).then_some(list + swaps);
+        }
+    }
+    None
+}
+
+// the table a feature is swapped for
+fn swapped_feature(data: &[u8], swaps: usize, feature: usize) -> Option<usize> {
+    let count = usize::from(u16_at(data, swaps + 4)?);
+    (0..count)
+        .map(|index| swaps + 6 + index * 6)
+        .find(|&record| u16_at(data, record).map(usize::from) == Some(feature))
+        .and_then(|record| Some(swaps + u32_at(data, record + 2)? as usize))
+}
+
 // the lookups, in lookup list order, that a script's default language system turns on for the
 // features asked for, each with the feature tag and value that turned it on
 fn feature_lookups(
     data: &[u8],
-    table: usize,
+    (table, swaps): (usize, Option<usize>),
     scripts: &[&[u8; 4]],
     features: &[Feature],
 ) -> Vec<(u16, Feature)> {
-    feature_lookups_with_script(data, table, scripts, features).1
+    feature_lookups_with_script(data, (table, swaps), scripts, features).1
 }
 
 fn feature_lookups_with_script(
     data: &[u8],
-    table: usize,
+    (table, swaps): (usize, Option<usize>),
     scripts: &[&[u8; 4]],
     features: &[Feature],
 ) -> (Option<[u8; 4]>, Vec<(u16, Feature)>) {
@@ -176,7 +224,10 @@ fn feature_lookups_with_script(
             let Some(wanted) = features.iter().find(|(wanted, _)| wanted.as_slice() == tag) else {
                 continue;
             };
-            let feature_table = feature_list + usize::from(u16_at(data, record + 4)?);
+            let feature_table = match swaps.and_then(|at| swapped_feature(data, at, feature)) {
+                Some(swapped) => swapped,
+                None => feature_list + usize::from(u16_at(data, record + 4)?),
+            };
             let lookup_count = usize::from(u16_at(data, feature_table + 2)?);
             for lookup in 0..lookup_count.min(MAX_FEATURE_LOOKUPS - lookups.len()) {
                 lookups.push((u16_at(data, feature_table + 4 + lookup * 2)?, *wanted));
@@ -608,6 +659,8 @@ struct PlanKey {
     data_len: usize,
     gsub: Option<usize>,
     gpos: Option<usize>,
+    // the feature swaps an instance of a variable font makes in the two tables
+    swaps: (Option<usize>, Option<usize>),
     sfnt_head: [u8; 64],
     gsub_head: [u8; 16],
     gpos_head: [u8; 16],
@@ -865,13 +918,13 @@ fn gpos_subtable_has_placement(data: &[u8], kind: u16, subtable: usize) -> bool 
 
 fn compile_gsub_lookups(
     data: &[u8],
-    gsub_table: usize,
+    (gsub_table, swaps): (usize, Option<usize>),
     scripts: &[&[u8; 4]],
     features: &[Feature],
     arabic: bool,
 ) -> (Option<[u8; 4]>, Vec<CachedGsubLookup>) {
     let (matched_script, raw_lookups) =
-        feature_lookups_with_script(data, gsub_table, scripts, features);
+        feature_lookups_with_script(data, (gsub_table, swaps), scripts, features);
     let mut out = Vec::new();
     for (lookup, (feature, value)) in raw_lookups {
         let Some((kind, flag, mark_filter_set, raw_subtables)) =
@@ -934,7 +987,7 @@ fn indic_stage_features(base: &[[u8; 4]], overrides: &[Feature]) -> Vec<Feature>
 
 fn build_indic_plan(
     data: &[u8],
-    gsub_table: usize,
+    gsub_table: (usize, Option<usize>),
     scripts: &[&[u8; 4]],
     overrides: &[Feature],
 ) -> IndicPlan {
@@ -1006,6 +1059,8 @@ fn build_shaping_plan(
     let gpos_head = gpos.map_or([0; 16], |off| head_bytes::<16>(data, off));
     let data_ptr = data.as_ptr() as usize;
     let data_len = data.len();
+    let swaps_of = |table: Option<usize>| feature_swaps(data, table?, face.coordinates());
+    let (gsub_swaps, gpos_swaps) = (swaps_of(gsub), swaps_of(gpos));
 
     let hit = SHAPING_PLANS.with(|plans| {
         plans.borrow().iter().find_map(|plan| {
@@ -1014,6 +1069,7 @@ fn build_shaping_plan(
                 && k.data_len == data_len
                 && k.gsub == gsub
                 && k.gpos == gpos
+                && k.swaps == (gsub_swaps, gpos_swaps)
                 && k.script == script
                 && k.overrides.as_slice() == overrides
                 && k.sfnt_head == sfnt_head
@@ -1028,9 +1084,11 @@ fn build_shaping_plan(
 
     // required ligatures apply in every script, as harfbuzz has them; icon fonts such as
     // material icons turn their names into glyphs with nothing else
-    let mut gsub_features = [*b"ccmp", *b"locl", *b"rlig", *b"liga", *b"clig", *b"calt"]
-        .map(|tag| (tag, 1))
-        .to_vec();
+    let mut gsub_features = [
+        *b"rvrn", *b"ccmp", *b"locl", *b"rlig", *b"liga", *b"clig", *b"calt",
+    ]
+    .map(|tag| (tag, 1))
+    .to_vec();
     if script == ScriptHint::Arabic {
         gsub_features.extend([*b"isol", *b"init", *b"medi", *b"fina"].map(|tag| (tag, 1)));
     }
@@ -1052,12 +1110,17 @@ fn build_shaping_plan(
         if script.is_indic() {
             (
                 Vec::new(),
-                Some(build_indic_plan(data, gsub_table, scripts, overrides)),
+                Some(build_indic_plan(
+                    data,
+                    (gsub_table, gsub_swaps),
+                    scripts,
+                    overrides,
+                )),
             )
         } else {
             let (_, lookups) = compile_gsub_lookups(
                 data,
-                gsub_table,
+                (gsub_table, gsub_swaps),
                 scripts,
                 &gsub_features,
                 script == ScriptHint::Arabic,
@@ -1072,7 +1135,7 @@ fn build_shaping_plan(
     let mut gpos_has_placement = false;
     let mut gpos_lookups = Vec::new();
     if let Some(gpos_table) = gpos {
-        let lookups = feature_lookups(data, gpos_table, scripts, &gpos_features);
+        let lookups = feature_lookups(data, (gpos_table, gpos_swaps), scripts, &gpos_features);
         for (lookup, (feature, _)) in lookups {
             if &feature == b"kern" {
                 gpos_has_kern_lookups = true;
@@ -1123,6 +1186,7 @@ fn build_shaping_plan(
             data_len,
             gsub,
             gpos,
+            swaps: (gsub_swaps, gpos_swaps),
             sfnt_head,
             gsub_head,
             gpos_head,
@@ -3975,6 +4039,49 @@ mod tests {
         }
         out.extend(cov);
         out
+    }
+
+    #[test]
+    fn a_feature_variation_swaps_a_features_lookups_where_its_conditions_hold() {
+        let mut gsub = build_ot_layout(
+            *b"DFLT",
+            &[(*b"rvrn", vec![])],
+            &[(1, 0, vec![build_single_sub_f2(&[(1, 2)])])],
+        );
+        gsub[2..4].copy_from_slice(&1_u16.to_be_bytes());
+        // the header has no room for the offset of the variations, so everything moves by it
+        gsub.splice(10..10, [0; 4]);
+        for at in [4, 6, 8] {
+            let offset = u16_at(&gsub, at).expect("offset") + 4;
+            gsub[at..at + 2].copy_from_slice(&offset.to_be_bytes());
+        }
+        let variations = gsub.len() as u32;
+        gsub[10..14].copy_from_slice(&variations.to_be_bytes());
+        push_u32(&mut gsub, 0x0001_0000);
+        push_u32(&mut gsub, 1);
+        push_u32(&mut gsub, 16);
+        push_u32(&mut gsub, 30);
+        // one condition: the first axis from a half to its end
+        push_u16(&mut gsub, 1);
+        push_u32(&mut gsub, 6);
+        for value in [1, 0, 0x2000, 0x4000] {
+            push_u16(&mut gsub, value);
+        }
+        // the first feature is swapped for one that turns on the first lookup
+        push_u32(&mut gsub, 0x0001_0000);
+        push_u16(&mut gsub, 1);
+        push_u16(&mut gsub, 0);
+        push_u32(&mut gsub, 12);
+        for value in [0, 1, 0] {
+            push_u16(&mut gsub, value);
+        }
+        let lookups = |coordinates: &[f32]| {
+            let swaps = feature_swaps(&gsub, 0, coordinates);
+            feature_lookups(&gsub, (0, swaps), &[b"DFLT"], &[(*b"rvrn", 1)])
+        };
+        assert_eq!(lookups(&[]), []);
+        assert_eq!(lookups(&[0.25]), []);
+        assert_eq!(lookups(&[0.75]), [(0, (*b"rvrn", 1))]);
     }
 
     fn build_lig_sub_f1(first: u16, lig_gid: u16, rest: &[u16]) -> Vec<u8> {

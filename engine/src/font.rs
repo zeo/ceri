@@ -320,6 +320,10 @@ impl FontFace {
             })
     }
 
+    pub(crate) fn coordinates(&self) -> &[f32] {
+        &self.coordinates
+    }
+
     pub fn units_per_em(&self) -> f32 {
         self.units_per_em
     }
