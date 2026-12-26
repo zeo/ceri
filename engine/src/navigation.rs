@@ -1235,6 +1235,9 @@ pub trait ScriptDialogs {
 
     // the text entered, none when the prompt is dismissed
     fn prompt(&self, title: &str, message: &str, default: &str) -> Option<String>;
+
+    // the page asked to be printed
+    fn print(&self) {}
 }
 
 #[derive(Clone, Debug, Default)]
@@ -10852,6 +10855,20 @@ mod tests {
         fn prompt(&self, _: &str, _: &str, _: &str) -> Option<String> {
             None
         }
+        fn print(&self) {
+            self.1.set(self.1.get() + 1);
+        }
+    }
+
+    #[test]
+    fn a_page_that_prints_tells_the_host_once() {
+        let dialogs = Rc::new(Leaving(false.into(), 0.into()));
+        let mut browser = Browser::new(bundle("<p>page</p>")).with_script_dialogs(dialogs.clone());
+        browser.navigate("https://app.ceri.invalid/").expect("page");
+        browser
+            .evaluate_script(r#"addEventListener("beforeprint", () => print()); print()"#)
+            .expect("print");
+        assert_eq!(dialogs.1.get(), 1);
     }
 
     fn two_pages(home: &str) -> ResourceBundle {

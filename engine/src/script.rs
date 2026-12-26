@@ -11819,6 +11819,9 @@ impl ScriptRuntime {
                     if let Some(handler) = self.print_handler.clone() {
                         handler();
                     }
+                    if let Some(dialogs) = self.script_dialogs.clone() {
+                        dialogs.print();
+                    }
                 }
                 let after = self.fire(
                     ListenerTarget::Window,
