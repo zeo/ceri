@@ -10,8 +10,8 @@ use crate::layout::{
 use crate::paint::Canvas;
 use crate::script::cors::ElementLoad;
 use crate::script::{
-    Arrival, EntryRecord, FrameNodes, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers,
-    LayoutInputs, Load, LoadLog, ModuleSourceLoader, NavigationRequest, ScriptRuntime, StorageData,
+    Arrival, EntryRecord, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers, LayoutInputs,
+    Load, LoadLog, ModuleSourceLoader, NavigationRequest, ScriptRuntime, StorageData,
     StorageHandle, ViewportMetrics, runtime_error,
 };
 use std::cell::{Cell, RefCell};
@@ -1943,18 +1943,8 @@ fn place_pointer(page: &mut Page, inner: Option<&FrameHit>, x: f32, y: f32) {
     page.runtime.place_pointer(frame, point, (x, y));
 }
 
-// a node of a layout by its name in the page, which a frame's layout has a copy of
-fn page_node(nodes: Option<&FrameNodes>, node: NodeId) -> Option<NodeId> {
-    nodes.map_or(Some(node), |nodes| nodes.original(node))
-}
-
-fn page_boundary(
-    document: &Document,
-    nodes: Option<&FrameNodes>,
-    position: usize,
-) -> Option<Boundary> {
+fn page_boundary(document: &Document, position: usize) -> Option<Boundary> {
     let (node, offset) = document.text_point(position)?;
-    let node = page_node(nodes, node)?;
     Some(Boundary { node, offset })
 }
 
@@ -4208,16 +4198,11 @@ impl Browser {
         let hit = self.input_hit(viewport, x, y)?;
         if let Some(inner) = self.frame_hit(viewport, hit, x, y)?
             && let Some(page) = &mut self.page
-            && let Some(Some(target)) =
-                page.runtime
-                    .read_frame_layout(inner.owner, |layout, _, nodes| {
-                        let (target, (delta_x, delta_y)) = layout.scroll_target(
-                            inner.point.0,
-                            inner.point.1,
-                            (delta_x, delta_y),
-                        )?;
-                        Some((nodes.original(target.node)?, delta_x, delta_y))
-                    })
+            && let Some(Some(target)) = page.runtime.read_frame_layout(inner.owner, |layout, _| {
+                let (target, (delta_x, delta_y)) =
+                    layout.scroll_target(inner.point.0, inner.point.1, (delta_x, delta_y))?;
+                Some((target.node, delta_x, delta_y))
+            })
         {
             return Ok(Some(target));
         }
@@ -4237,9 +4222,7 @@ impl Browser {
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let target = match page.runtime.frame_of_node(node) {
             Some(owner) => (page.runtime)
-                .read_frame_layout(owner, |layout, _, nodes| {
-                    layout.scroll_box(nodes.copy(node)?)
-                })
+                .read_frame_layout(owner, |layout, _| layout.scroll_box(node))
                 .flatten(),
             None => self.layout(viewport)?.scroll_box(node),
         };
@@ -4276,15 +4259,11 @@ impl Browser {
         &mut self,
         viewport: Size,
         frame: Option<NodeId>,
-        read: impl FnOnce(&LayoutDocument, &Document, Option<&FrameNodes>) -> Option<T>,
+        read: impl FnOnce(&LayoutDocument, &Document) -> Option<T>,
     ) -> Result<Option<T>, NavigationError> {
         if let Some(owner) = frame {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-            let found = page
-                .runtime
-                .read_frame_layout(owner, |layout, document, nodes| {
-                    read(layout, document, Some(nodes))
-                });
+            let found = page.runtime.read_frame_layout(owner, read);
             return Ok(found.flatten());
         }
         let _fonts = crate::font::use_fonts(
@@ -4293,7 +4272,7 @@ impl Browser {
         );
         let layout = self.layout(viewport)?;
         let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
-        Ok(read(&layout, &page.document.borrow(), None))
+        Ok(read(&layout, &page.document.borrow()))
     }
 
     // the frame that took the press, until the next one
@@ -4344,10 +4323,10 @@ impl Browser {
             let Some((x, y)) = self.point_in(viewport, frame, point)? else {
                 continue;
             };
-            let found = self.read_document(viewport, frame, |layout, _, nodes| {
+            let found = self.read_document(viewport, frame, |layout, _| {
                 let (node, part) = read(layout, x, y)?;
                 Some(PressedPart {
-                    node: page_node(nodes, node)?,
+                    node,
                     part,
                     point: (x, y),
                 })
@@ -4520,14 +4499,13 @@ impl Browser {
         let host = hit.and_then(|hit| page.runtime.editing_host(hit));
         let (frame, (px, py)) =
             (inner.as_ref()).map_or((None, (x, y)), |inner| (Some(inner.owner), inner.point));
-        let caret = self.read_document(viewport, frame, |layout, document, nodes| {
+        let caret = self.read_document(viewport, frame, |layout, document| {
             let (node, offset) = layout.pressed_control_at(document, px, py).or_else(|| {
                 let (host, _) = host?;
-                let host = nodes.map_or(Some(host), |nodes| nodes.copy(host))?;
                 let place = layout.host_place_at(document, host, px, py)?;
                 Some((place.node, place.offset))
             })?;
-            Some((page_node(nodes, node)?, offset))
+            Some((node, offset))
         })?;
         self.cursor = match &inner {
             Some(inner) => inner.cursor,
@@ -4717,7 +4695,7 @@ impl Browser {
             return Ok(false);
         };
         // a control and a point off every box start no selection of the document's text
-        let pressed = self.read_document(viewport, frame, |layout, document, nodes| {
+        let pressed = self.read_document(viewport, frame, |layout, document| {
             if layout.pressed_control_at(document, x_in, y_in).is_some() {
                 return Some((true, None));
             }
@@ -4738,7 +4716,7 @@ impl Browser {
                 .map(|(text, _)| text)
                 .filter(|&text| document.is_inclusive_ancestor(hit, text))
                 .unwrap_or(hit);
-            Some((false, page_node(nodes, target)))
+            Some((false, Some(target)))
         })?;
         let Some((mut extend_from, target)) = pressed else {
             return Ok(false);
@@ -4787,25 +4765,21 @@ impl Browser {
         let Some((x, y)) = self.point_in(viewport, frame, point)? else {
             return Ok(false);
         };
-        let found = self.read_document(viewport, frame, |layout, document, nodes| {
+        let found = self.read_document(viewport, frame, |layout, document| {
             let control = if extend {
                 layout.control_text_offset_at(x, y)
             } else {
                 layout.pressed_control_at(document, x, y)
             };
             if let Some((node, offset)) = control {
-                return Some(TextHit::Control(page_node(nodes, node)?, offset));
+                return Some(TextHit::Control(node, offset));
             }
             let (node, offset) = layout.prose_text_offset_at(x, y, extend).or_else(|| {
-                let host = host.and_then(|host| match nodes {
-                    Some(nodes) => nodes.copy(host),
-                    None => Some(host),
-                })?;
-                let place = layout.host_place_at(document, host, x, y)?;
+                let place = layout.host_place_at(document, host?, x, y)?;
                 Some((place.node, place.offset))
             })?;
             let Some(unit) = unit else {
-                return Some(TextHit::Prose(page_node(nodes, node)?, offset));
+                return Some(TextHit::Prose(node, offset));
             };
             // a drag after a multi-click grows by whole units from the clicked one
             let position = document.node_text_offset(node)? + offset;
@@ -4820,8 +4794,8 @@ impl Browser {
                 (unit.start, word_end.max(unit.end))
             };
             Some(TextHit::Units(
-                page_boundary(document, nodes, anchor)?,
-                page_boundary(document, nodes, focus)?,
+                page_boundary(document, anchor)?,
+                page_boundary(document, focus)?,
                 unit,
             ))
         })?;
@@ -4857,9 +4831,9 @@ impl Browser {
         let Some((x, y)) = self.point_in(viewport, frame, point)? else {
             return Ok(false);
         };
-        let found = self.read_document(viewport, frame, |layout, document, nodes| {
+        let found = self.read_document(viewport, frame, |layout, document| {
             if let Some((node, offset)) = layout.pressed_control_at(document, x, y) {
-                return Some(TextHit::Control(page_node(nodes, node)?, offset));
+                return Some(TextHit::Control(node, offset));
             }
             let (node, offset) = layout.prose_text_offset_at(x, y, false)?;
             let (start, end) = if words {
@@ -4869,8 +4843,8 @@ impl Browser {
                 crate::selection::ProseText::new(layout, document).block_around(position)?
             };
             Some(TextHit::Units(
-                page_boundary(document, nodes, start)?,
-                page_boundary(document, nodes, end)?,
+                page_boundary(document, start)?,
+                page_boundary(document, end)?,
                 SelectionUnit { start, end, words },
             ))
         })?;
@@ -4914,9 +4888,8 @@ impl Browser {
                 .boundary_text_position(anchor)
                 .zip(document.boundary_text_position(focus)));
         };
-        let points = page.runtime.read_frame_layout(owner, |_, document, nodes| {
+        let points = page.runtime.read_frame_layout(owner, |_, document| {
             let position = |Boundary { node, offset }| {
-                let node = nodes.copy(node)?;
                 document.boundary_text_position(Boundary { node, offset })
             };
             position(anchor).zip(position(focus))
@@ -4931,7 +4904,7 @@ impl Browser {
         let Some((anchor, focus)) = self.prose_points(frame)? else {
             return Ok(String::new());
         };
-        let text = self.read_document(viewport, frame, |layout, document, _| {
+        let text = self.read_document(viewport, frame, |layout, document| {
             Some(
                 crate::selection::ProseText::new(layout, document)
                     .text_between(anchor.min(focus), anchor.max(focus)),
@@ -4987,12 +4960,12 @@ impl Browser {
             }
             return Ok(Some(true));
         }
-        let selection = self.read_document(viewport, frame, |layout, document, nodes| {
+        let selection = self.read_document(viewport, frame, |layout, document| {
             let prose = crate::selection::ProseText::new(layout, document);
-            let place = |position| page_boundary(document, nodes, position);
+            let place = |position| page_boundary(document, position);
             let Some((anchor, focus)) = points.filter(|_| action == ProseKey::Extend) else {
                 let (start, end) = prose.bounds()?;
-                let body = document.body().and_then(|body| page_node(nodes, body));
+                let body = document.body();
                 return Some((place(start)?, place(end)?, body));
             };
             let forward = matches!(key, "ArrowRight" | "End");
@@ -5375,7 +5348,7 @@ impl Browser {
         };
         let found = page
             .runtime
-            .read_frame_layout(owner, |layout, _, nodes| read(layout, nodes.copy(node)?));
+            .read_frame_layout(owner, |layout, _| read(layout, node));
         Ok(found.flatten())
     }
 
@@ -5686,13 +5659,7 @@ impl Browser {
         let rect = match frame {
             Some(owner) => {
                 let runtime = &mut self.page.as_mut()?.runtime;
-                let inner = runtime.read_frame_layout(owner, |tree, _, nodes| {
-                    let caret = match caret {
-                        Some((node, offset)) => Some((nodes.copy(node)?, offset)),
-                        None => None,
-                    };
-                    find(tree, caret)
-                })??;
+                let inner = runtime.read_frame_layout(owner, |tree, _| find(tree, caret))??;
                 let tree = self.layout(viewport).ok()?;
                 let (x, y) = tree.frame_place(owner, inner.x, inner.y)?;
                 let (right, bottom) = tree.frame_place(owner, inner.right(), inner.bottom())?;
@@ -5944,19 +5911,17 @@ impl Browser {
             return Ok(None);
         }
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        let hit = page
-            .runtime
-            .read_frame_layout(owner, |layout, document, nodes| {
-                let node = layout
-                    .hit_test_where(x, y, |node| crate::layout::is_inert(document, node))
-                    .or_else(|| document.document_element())?;
-                Some(FrameHit {
-                    owner,
-                    node: nodes.original(node)?,
-                    point: (x, y),
-                    cursor: layout.cursor_at(x, y),
-                })
-            });
+        let hit = page.runtime.read_frame_layout(owner, |layout, document| {
+            let node = layout
+                .hit_test_where(x, y, |node| crate::layout::is_inert(document, node))
+                .or_else(|| document.document_element())?;
+            Some(FrameHit {
+                owner,
+                node,
+                point: (x, y),
+                cursor: layout.cursor_at(x, y),
+            })
+        });
         Ok(hit.flatten())
     }
 
@@ -21685,6 +21650,55 @@ b</code></pre>
                 "33 33px",
                 "77",
                 "[] 0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_frame_and_its_page_are_each_measured_again_after_a_write_to_either() {
+        let logs = framed(
+            vec![
+                (
+                    "/",
+                    "",
+                    "",
+                    "<style>.w { width: 50px }</style><iframe id=f src=/in/one.html width=300 height=200></iframe>
+                     <div id=p class=w>y</div>",
+                ),
+                (
+                    "/in/one.html",
+                    "",
+                    "",
+                    "<!DOCTYPE html><style>.w { width: 80px } body { margin: 0 }</style>
+                     <div id=a class=w style='height: 10px'></div><div id=b>x</div>",
+                ),
+            ],
+            "onload = () => {
+               const d = f.contentDocument, a = d.getElementById('a'), b = d.getElementById('b');
+               console.log(a.offsetWidth, b.offsetTop, b.offsetWidth, p.offsetWidth);
+               a.style.height = '30px';
+               console.log(b.offsetTop, p.offsetWidth);
+               p.className = '';
+               console.log(a.offsetWidth, p.offsetWidth > 300, b.offsetTop);
+               a.className = '';
+               console.log(a.offsetWidth);
+               f.width = 200;
+               console.log(a.offsetWidth, b.offsetTop, a.getBoundingClientRect().left);
+               const sheet = d.createElement('style');
+               sheet.textContent = 'div { margin-top: 7px }';
+               d.head.append(sheet);
+               console.log(b.offsetTop, f.contentWindow.getComputedStyle(b).marginTop, getComputedStyle(p).marginTop);
+             }",
+        );
+        assert_eq!(
+            logs,
+            [
+                "80 10 300 50",
+                "30 50",
+                "80 true 30",
+                "300",
+                "200 30 0",
+                "44 7px 0px"
             ]
         );
     }

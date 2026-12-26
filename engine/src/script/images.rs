@@ -256,11 +256,7 @@ impl ScriptRuntime {
             .is_some_and(|load| !load.pending && load.natural.is_none())
     }
 
-    // the sizes known of a frame's pictures, by the nodes of the copy it is laid out from
-    pub(super) fn image_sizes_in(
-        &self,
-        nodes: &super::frame_views::FrameNodes,
-    ) -> std::collections::BTreeMap<NodeId, Natural> {
+    pub(super) fn known_image_sizes(&self) -> std::collections::BTreeMap<NodeId, Natural> {
         self.image_loads
             .iter()
             .filter_map(|(&node, load)| {
@@ -269,15 +265,12 @@ impl ScriptRuntime {
                     None if self.image_failed(node) => Natural::FAILED,
                     None => return None,
                 };
-                Some((nodes.copy(node)?, natural))
+                Some((node, natural))
             })
             .collect()
     }
 
-    pub(super) fn pictures_in(
-        &self,
-        nodes: &super::frame_views::FrameNodes,
-    ) -> std::collections::BTreeMap<NodeId, Picture> {
+    pub(super) fn known_pictures(&self) -> std::collections::BTreeMap<NodeId, Picture> {
         let document = self.document.borrow();
         let images = self.images.borrow();
         self.image_loads
@@ -285,7 +278,7 @@ impl ScriptRuntime {
             .filter(|&(&node, load)| load.natural.is_some() && is_drawn_image(&document, node))
             .filter_map(|(&node, load)| {
                 let image = images.get(load.url.as_ref()?)?.clone()?;
-                Some((nodes.copy(node)?, Picture(image)))
+                Some((node, Picture(image)))
             })
             .collect()
     }

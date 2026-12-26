@@ -102,6 +102,7 @@ const OFF_ARR_PTR: i32 =
 const OFF_ARR_LEN: i32 =
     OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, values) as i32 + offset_of!(ArrayVec, len) as i32;
 const OFF_ARR_EXTRA: i32 = OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, extra) as i32;
+const OFF_ARR_REALM: i32 = OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, realm) as i32;
 
 pub(super) const MAX_FAST_FRAMES: usize = 64;
 
@@ -615,6 +616,8 @@ pub(super) struct JitCtx {
     pub(super) array_proto: u64,
     pub(super) string_proto: u64,
     pub(super) global_version_ptr: *const u64,
+    // the realm whose code runs, as arrays carry it
+    pub(super) realm: u32,
     pub(super) scope_ptrs: [*mut Value; SCOPE_CACHE_DEPTH],
     pub(super) scope_lens: [usize; SCOPE_CACHE_DEPTH],
     // head ScopeRef raw bits and valid depth currently cached in scope_ptrs/scope_lens
@@ -693,6 +696,7 @@ const OFF_CTX_REGS: i32 = offset_of!(JitCtx, regs) as i32;
 const OFF_CTX_THIS_PTR: i32 = offset_of!(JitCtx, this_ptr) as i32;
 const OFF_CTX_NEXT_TARGET: i32 = offset_of!(JitCtx, next_target) as i32;
 const OFF_CTX_ARRAY_PROTO: i32 = offset_of!(JitCtx, array_proto) as i32;
+const OFF_CTX_REALM: i32 = offset_of!(JitCtx, realm) as i32;
 const OFF_CTX_STRING_PROTO: i32 = offset_of!(JitCtx, string_proto) as i32;
 const OFF_CTX_GLOBAL_VER_PTR: i32 = offset_of!(JitCtx, global_version_ptr) as i32;
 const OFF_CTX_SCOPE_PTRS: i32 = offset_of!(JitCtx, scope_ptrs) as i32;
@@ -1357,11 +1361,19 @@ impl Asm {
     }
 }
 
+// a function compiled code may enter or answer for in place: one of another realm switches to
+// it first, which the general call path does
+#[inline(always)]
+unsafe fn callee_ref<'a>(
+    rt: &ScriptRuntime,
+    heap: &'a Heap,
+    handle: &ObjectHandle,
+) -> Option<&'a super::object::JsObject> {
+    unsafe { heap.object_ref(handle) }.filter(|object| object.realm == rt.active_realm)
+}
+
 #[inline(always)]
 fn compute_fast_limit(rt: &ScriptRuntime) -> u32 {
-    if !rt.extra_realms.is_empty() {
-        return 0;
-    }
     MAX_FRAMES
         .saturating_sub(rt.frames.len())
         .min(MAX_FAST_FRAMES) as u32
@@ -1650,9 +1662,6 @@ unsafe fn fill_scope_cache_fast(
 #[inline(always)]
 unsafe fn try_dispatch_top(run: *mut JitRun, rt: &mut ScriptRuntime) -> u32 {
     unsafe {
-        if !rt.extra_realms.is_empty() {
-            return STATUS_FRAME_CHANGED;
-        }
         let new_top = rt.frames.len() - 1;
         let frame = rt.frames.get_unchecked(new_top);
         let code_ref: &Code = &frame.code;
@@ -1739,7 +1748,7 @@ unsafe fn try_leaf_dom_getter(
     recv: &Value,
     getter: &Value,
 ) -> Option<Value> {
-    if !matches!(recv, Value::Element(_)) || !rt.custom_definitions.is_empty() {
+    if !matches!(recv, Value::Element(_)) || rt.has_custom_elements() {
         return None;
     }
     let Value::Object(fn_handle) = getter else {
@@ -2004,7 +2013,8 @@ unsafe fn jit_get_index_fast_ext(
                         {
                             return IndexLeafOutcome::Value(val.clone());
                         }
-                        if data.extra.is_none() && rt_ref.array_protos_clean(heap) {
+                        if data.is_plain_in(rt_ref.active_realm) && rt_ref.array_protos_clean(heap)
+                        {
                             return IndexLeafOutcome::Value(Value::Undefined);
                         }
                     }
@@ -2082,8 +2092,7 @@ unsafe fn try_push_index_getter_fast(
             return 0;
         }
         let rt = &*ctx.rt;
-        if !rt.extra_realms.is_empty()
-            || ctx.fast_depth >= ctx.fast_limit
+        if ctx.fast_depth >= ctx.fast_limit
             || rt.frames.len() + (ctx.fast_depth as usize) >= MAX_FRAMES
         {
             getter_val.fast_drop();
@@ -2093,7 +2102,7 @@ unsafe fn try_push_index_getter_fast(
             getter_val.fast_drop();
             return 0;
         };
-        let Some(fn_obj) = heap.object_ref(fn_h) else {
+        let Some(fn_obj) = callee_ref(rt, heap, fn_h) else {
             getter_val.fast_drop();
             return 0;
         };
@@ -2105,7 +2114,7 @@ unsafe fn try_push_index_getter_fast(
                         getter_val.fast_drop();
                         return 0;
                     };
-                    let Some(target_obj) = heap.object_ref(target_h) else {
+                    let Some(target_obj) = callee_ref(rt, heap, target_h) else {
                         getter_val.fast_drop();
                         return 0;
                     };
@@ -2156,7 +2165,7 @@ unsafe fn try_push_index_getter_fast(
                 if closure.code.strict_or_arrow || !matches!(bt, Value::Undefined | Value::Null) {
                     bt.clone()
                 } else {
-                    Value::Window
+                    (*ctx.rt).global_this_value()
                 }
             } else {
                 (*recv_ptr).clone()
@@ -2256,7 +2265,7 @@ extern "sysv64-unwind" fn helper_get_index_push(
                     }
                     if (idx as f64) == num
                         && idx < u32::MAX as usize
-                        && data.extra.is_none()
+                        && data.is_plain_in((*ctx.rt).active_realm)
                         && (*ctx.rt).array_protos_clean(heap)
                     {
                         std::ptr::write(out_ptr, Value::Undefined);
@@ -2334,7 +2343,7 @@ extern "sysv64-unwind" fn helper_get_index_replace(
                     return 1;
                 }
                 if idx < u32::MAX as usize
-                    && data.extra.is_none()
+                    && data.is_plain_in((*ctx.rt).active_realm)
                     && (*ctx.rt).array_protos_clean(heap)
                 {
                     std::ptr::write(arr_ptr, Value::Undefined);
@@ -2612,7 +2621,7 @@ extern "sysv64-unwind" fn helper_array_spread_leaf(
         }
         let rt = &*rt;
         let heap = &*heap;
-        if !rt.extra_realms.is_empty() || !rt.array_protos_clean(heap) {
+        if !rt.array_protos_clean(heap) {
             return 0;
         }
         let iter_ok = heap
@@ -2640,7 +2649,7 @@ extern "sysv64-unwind" fn helper_array_spread_leaf(
         let Some(src) = heap.array_ref(src_h) else {
             return 0;
         };
-        if src.extra.is_some() {
+        if !src.is_plain_in(rt.active_realm) {
             return 0;
         }
         let src_len = src.values.len();
@@ -2823,6 +2832,10 @@ extern "sysv64-unwind" fn helper_init_this_slot(
         old.fast_drop();
         1
     }
+}
+
+extern "sysv64-unwind" fn helper_global_this_leaf(rt: *const ScriptRuntime, out: *mut Value) {
+    unsafe { std::ptr::write(out, (*rt).global_this_value()) };
 }
 
 extern "sysv64-unwind" fn helper_typeof_leaf(rt: *const ScriptRuntime, slot: *mut Value) {
@@ -4167,7 +4180,7 @@ unsafe fn try_fast_leaf_array(
             super::arrays::ArrayMethod::Pop => {
                 if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
                     && let Some(array) = heap.array_mut(arr_h)
-                    && array.extra.is_none()
+                    && array.is_plain_in((*ctx.rt).active_realm)
                     && (&*ctx.rt).array_protos_clean(heap)
                 {
                     let value = array.values.pop().unwrap_or(Value::Undefined).filled();
@@ -4182,7 +4195,7 @@ unsafe fn try_fast_leaf_array(
             super::arrays::ArrayMethod::Push => {
                 if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
                     && let Some(array) = heap.array_mut(arr_h)
-                    && array.extra.is_none()
+                    && array.is_plain_in((*ctx.rt).active_realm)
                     && (&*ctx.rt).array_protos_clean(heap)
                     && array.values.len().saturating_add(count_usize) <= MAX_RUNTIME_ARRAY_LENGTH
                 {
@@ -4203,7 +4216,7 @@ unsafe fn try_fast_leaf_array(
             super::arrays::ArrayMethod::IndexOf if count_usize == 1 => {
                 if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
                     && let Some(array) = heap.array_ref(arr_h)
-                    && array.extra.is_none()
+                    && array.is_plain_in((*ctx.rt).active_realm)
                     && (&*ctx.rt).array_protos_clean(heap)
                 {
                     let needle = &*stack_ptr.add(arg_start);
@@ -4223,7 +4236,7 @@ unsafe fn try_fast_leaf_array(
             super::arrays::ArrayMethod::Includes if count_usize == 1 => {
                 if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
                     && let Some(array) = heap.array_ref(arr_h)
-                    && array.extra.is_none()
+                    && array.is_plain_in((*ctx.rt).active_realm)
                     && (&*ctx.rt).array_protos_clean(heap)
                 {
                     let needle = &*stack_ptr.add(arg_start);
@@ -4252,7 +4265,7 @@ unsafe fn try_fast_leaf_array(
                         .iter()
                         .any(|j| ArrayHandle::ptr_eq(j, arr_h))
                     && let Some(array) = heap.array_ref(arr_h)
-                    && array.extra.is_none()
+                    && array.is_plain_in((*ctx.rt).active_realm)
                     && (&*ctx.rt).array_protos_clean(heap)
                 {
                     let sep_opt: Option<std::borrow::Cow<'_, str>> = if count_usize == 0 {
@@ -4345,7 +4358,7 @@ unsafe fn try_fast_leaf_array(
                         let result = match m {
                             super::arrays::ArrayMethod::Map
                             | super::arrays::ArrayMethod::Filter => {
-                                if array.extra.is_none()
+                                if array.is_plain_in((*ctx.rt).active_realm)
                                     && heap
                                         .object_ref(&(*ctx.rt).intrinsics.array_prototype)
                                         .is_some_and(|p| p.array_constructor_intact(heap))
@@ -4872,7 +4885,7 @@ unsafe fn try_fast_leaf_dom(
         ..
     } = call;
     unsafe {
-        if count_usize > 4 || !(*ctx.rt).custom_definitions.is_empty() || !member.is_hot() {
+        if count_usize > 4 || (*ctx.rt).has_custom_elements() || !member.is_hot() {
             return false;
         }
         let stack_ptr = ctx.stack_ptr;
@@ -4896,27 +4909,22 @@ unsafe fn try_fast_leaf_dom(
 
 #[inline(always)]
 unsafe fn prep_leaf_call(ctx: &JitCtx, count: u32, is_method: bool) -> Option<LeafCall> {
-    unsafe {
-        if !(*ctx.rt).extra_realms.is_empty() {
-            return None;
-        }
-        let count_usize = count as usize;
-        let sp_len = (ctx.sp as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
-        if sp_len < count_usize + 1 + usize::from(is_method) {
-            return None;
-        }
-        let arg_start = sp_len - count_usize;
-        let callee_at = arg_start - 1;
-        let return_base = callee_at - usize::from(is_method);
-        Some(LeafCall {
-            count: count_usize,
-            is_method,
-            sp_len,
-            arg_start,
-            callee_at,
-            return_base,
-        })
+    let count_usize = count as usize;
+    let sp_len = (ctx.sp as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
+    if sp_len < count_usize + 1 + usize::from(is_method) {
+        return None;
     }
+    let arg_start = sp_len - count_usize;
+    let callee_at = arg_start - 1;
+    let return_base = callee_at - usize::from(is_method);
+    Some(LeafCall {
+        count: count_usize,
+        is_method,
+        sp_len,
+        arg_start,
+        callee_at,
+        return_base,
+    })
 }
 
 #[cold]
@@ -5361,9 +5369,6 @@ unsafe fn try_fast_leaf_native(
     resolved_native: *const Native,
 ) -> bool {
     unsafe {
-        if !(*ctx.rt).extra_realms.is_empty() {
-            return false;
-        }
         let sp_len = (ctx.sp as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
         if sp_len < count_usize + 1 + usize::from(is_method) {
             return false;
@@ -5457,9 +5462,13 @@ enum CallApplyTarget {
 
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline(never))]
-unsafe fn resolve_call_apply_target(heap: &Heap, val: &Value) -> Option<CallApplyTarget> {
+unsafe fn resolve_call_apply_target(
+    rt: &ScriptRuntime,
+    heap: &Heap,
+    val: &Value,
+) -> Option<CallApplyTarget> {
     match val {
-        Value::Object(target_h) => match unsafe { heap.object_ref(target_h) }?.class {
+        Value::Object(target_h) => match unsafe { callee_ref(rt, heap, target_h) }?.class {
             ObjectClass::Function(ref closure) => {
                 if closure.code.fast_call != 0
                     && unsafe { resolve_closure_jit_entry(heap, &closure.code) }.is_some()
@@ -5473,7 +5482,7 @@ unsafe fn resolve_call_apply_target(heap: &Heap, val: &Value) -> Option<CallAppl
                 let Value::Object(inner_h) = &bound.target else {
                     return None;
                 };
-                let inner_obj = unsafe { heap.object_ref(inner_h)? };
+                let inner_obj = unsafe { callee_ref(rt, heap, inner_h)? };
                 let ObjectClass::Function(closure) = &inner_obj.class else {
                     return None;
                 };
@@ -5509,7 +5518,7 @@ unsafe fn try_rewrite_function_call_apply(
     count_usize: usize,
 ) -> Option<(usize, CallApplyTarget)> {
     unsafe {
-        let target_kind = resolve_call_apply_target(heap, &*this_ptr_slot)?;
+        let target_kind = resolve_call_apply_target(&*ctx.rt, heap, &*this_ptr_slot)?;
         match native {
             Native::FunctionCall => {
                 let new_count = if count_usize == 0 {
@@ -5606,7 +5615,6 @@ extern "sysv64-unwind" fn helper_call_native(
                 &*resolved_native,
                 Native::FunctionCall | Native::FunctionApply
             )
-            && (*ctx.rt).extra_realms.is_empty()
         {
             let stack_ptr = ctx.stack_ptr;
             let sp_len = (ctx.sp as usize - stack_ptr as usize) / std::mem::size_of::<Value>();
@@ -6548,8 +6556,7 @@ extern "sysv64-unwind" fn helper_call_scoped_ic(
         let needed_prefix = count_usize + 1 + usize::from(is_method);
         let cap_slots =
             (ctx.stack_end as usize - stack_ptr as usize) / std::mem::size_of::<Value>();
-        if rt.extra_realms.is_empty()
-            && ctx.fast_depth < ctx.fast_limit
+        if ctx.fast_depth < ctx.fast_limit
             && sp_len >= needed_prefix
             && (sp_len - count_usize) + max_pushes <= cap_slots
         {
@@ -6569,12 +6576,12 @@ extern "sysv64-unwind" fn helper_call_scoped_ic(
                 {
                     raw_this
                 } else {
-                    Value::Window
+                    rt.global_this_value()
                 }
             } else if (ic.flags & CALL_IC_FLAG_STRICT) != 0 {
                 Value::Undefined
             } else {
-                Value::Window
+                rt.global_this_value()
             };
             let limit = (ic.max_scope_depth as usize).min(SCOPE_CACHE_DEPTH);
             let parent_hint = match limit {
@@ -6706,11 +6713,11 @@ unsafe fn helper_call_bound(
         let resolved = match &*stack_ptr.add(callee_at) {
             Value::Object(obj) => {
                 let callee_bits = obj.raw_bits();
-                if let Some(borrowed) = heap.object_ref(obj)
+                if let Some(borrowed) = callee_ref(&*ctx.rt, heap, obj)
                     && let ObjectClass::Bound(bound) = &borrowed.class
                     && bound.arguments.len() <= 8
                     && let Value::Object(target_h) = &bound.target
-                    && let Some(target_obj) = heap.object_ref(target_h)
+                    && let Some(target_obj) = callee_ref(&*ctx.rt, heap, target_h)
                     && let ObjectClass::Function(closure) = &target_obj.class
                     && closure.code.fast_call != 0
                     && let Some(jit) = closure.code.jit_code.get()
@@ -6726,7 +6733,7 @@ unsafe fn helper_call_bound(
                     {
                         bound.this.clone()
                     } else {
-                        Value::Window
+                        (*ctx.rt).global_this_value()
                     };
                     if fast_call == 1 {
                         if bound_len == 0 {
@@ -7009,14 +7016,13 @@ extern "sysv64-unwind" fn helper_call(
         let needed_bytes =
             (count_usize + 1 + usize::from(is_method)) * std::mem::size_of::<Value>();
         // fused zero-sync fast path for plain JIT-to-JIT JS calls
-        if rt.extra_realms.is_empty()
-            && rt.frames.len() + (ctx.fast_depth as usize) < MAX_FRAMES
+        if rt.frames.len() + (ctx.fast_depth as usize) < MAX_FRAMES
             && (sp as usize - stack_ptr as usize) >= needed_bytes
         {
             let arg_start_ptr = sp.sub(count_usize);
             let callee_ptr = arg_start_ptr.sub(1);
             let (fast_call, entry_target, closure) = match &*callee_ptr {
-                Value::Object(obj) => match heap.object_ref(obj) {
+                Value::Object(obj) => match callee_ref(rt, heap, obj) {
                     Some(borrowed) => match &borrowed.class {
                         ObjectClass::Function(closure) => {
                             let fast_call = closure.code.fast_call;
@@ -7063,7 +7069,7 @@ extern "sysv64-unwind" fn helper_call(
                                         {
                                             raw_this
                                         } else {
-                                            Value::Window
+                                            rt.global_this_value()
                                         };
                                         return push_fast_frame_rust(
                                             run,
@@ -7121,7 +7127,7 @@ extern "sysv64-unwind" fn helper_call(
                                         {
                                             raw_this
                                         } else {
-                                            Value::Window
+                                            rt.global_this_value()
                                         };
                                         return push_scoped_fast_frame_rust(
                                             run,
@@ -7226,7 +7232,7 @@ extern "sysv64-unwind" fn helper_call(
             } else if code.strict_or_arrow || !matches!(raw_this, Value::Undefined | Value::Null) {
                 raw_this
             } else {
-                Value::Window
+                rt.global_this_value()
             };
             let handler_base = rt.vm_handlers.len() as u32;
             let chain_base = rt.vm_chains.len() as u32;
@@ -7462,6 +7468,7 @@ unsafe fn helper_tail_call_slow(run: *mut JitRun, count_usize: usize, try_plain:
 #[cfg_attr(debug_assertions, inline(never))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn resolve_tail_call_this(
+    rt: &ScriptRuntime,
     closure: &Closure,
     this_ptr_slot: *mut Value,
     bound_this: Option<&Value>,
@@ -7476,7 +7483,7 @@ unsafe fn resolve_tail_call_this(
             {
                 bt.clone()
             } else {
-                Value::Window
+                rt.global_this_value()
             }
         } else {
             let raw_this = std::ptr::replace(this_ptr_slot, Value::Undefined);
@@ -7488,7 +7495,7 @@ unsafe fn resolve_tail_call_this(
             {
                 raw_this
             } else {
-                Value::Window
+                rt.global_this_value()
             }
         }
     }
@@ -7537,7 +7544,7 @@ unsafe fn try_tail_call_fast_js(
         ctx.cached_scope_raw = saved_raw;
         ctx.cached_scope_depth = saved_depth;
         let scope_switch = scope_switch?;
-        let new_this = resolve_tail_call_this(closure, this_ptr_slot, bound_this);
+        let new_this = resolve_tail_call_this(&*ctx.rt, closure, this_ptr_slot, bound_this);
         if bound_args.is_empty() && !call_ic.is_null() {
             populate_call_ic_js(
                 heap,
@@ -7703,7 +7710,7 @@ unsafe fn try_tail_call_scoped_js(
         }
         let parent_hint =
             resolve_parent_scope_hint(ctx, heap, closure, closure.code.max_scope_depth)?;
-        let new_this = resolve_tail_call_this(closure, this_ptr_slot, bound_this);
+        let new_this = resolve_tail_call_this(&*ctx.rt, closure, this_ptr_slot, bound_this);
         if bound_args.is_empty() && !call_ic.is_null() {
             populate_call_ic_scoped(
                 heap,
@@ -7779,7 +7786,7 @@ extern "sysv64-unwind" fn helper_tail_call_scoped_ic(
             {
                 raw_this
             } else {
-                Value::Window
+                (*ctx.rt).global_this_value()
             }
         };
         let limit = (ic.max_scope_depth as usize).min(SCOPE_CACHE_DEPTH);
@@ -7825,7 +7832,7 @@ unsafe fn try_tail_call_fast_frame_inner(
         let ctx = &mut (*run).ctx;
         match &*callee_ptr {
             Value::Object(obj) => {
-                let borrowed = heap.object_ref(obj)?;
+                let borrowed = callee_ref(&*ctx.rt, heap, obj)?;
                 match &borrowed.class {
                     ObjectClass::Function(closure)
                         if closure.code.fast_call == 1
@@ -7875,7 +7882,7 @@ unsafe fn try_tail_call_fast_frame_inner(
                     ObjectClass::Bound(bound)
                         if bound.arguments.len() <= 8
                             && let Value::Object(target_h) = &bound.target
-                            && let Some(target_obj) = heap.object_ref(target_h)
+                            && let Some(target_obj) = callee_ref(&*ctx.rt, heap, target_h)
                             && let ObjectClass::Function(closure) = &target_obj.class
                             && (closure.code.fast_call == 1
                                 || (closure.code.fast_call == 2 && !closure.code.layout.grows))
@@ -7967,14 +7974,12 @@ unsafe fn try_tail_call_fast_frame(
         }
         let caller_ret_base = (*ff_ptr).caller_return_base;
         let call_apply = if let Value::Object(obj) = &*callee_ptr
-            && let Some(borrowed) = heap.object_ref(obj)
+            && let Some(borrowed) = callee_ref(&*ctx.rt, heap, obj)
             && let ObjectClass::Native(native) = &borrowed.class
             && matches!(
                 native.as_ref(),
                 Native::FunctionCall | Native::FunctionApply
-            )
-            && (*ctx.rt).extra_realms.is_empty()
-        {
+            ) {
             Some((obj.raw_bits(), native.as_ref() as *const Native))
         } else {
             None
@@ -8060,7 +8065,7 @@ extern "sysv64-unwind" fn helper_tail_call(
         let stack_ptr = ctx.stack_ptr;
         let sp = ctx.sp;
         let needed_bytes = (count_usize + 2) * std::mem::size_of::<Value>();
-        if !rt.extra_realms.is_empty() || (sp as usize - stack_ptr as usize) < needed_bytes {
+        if (sp as usize - stack_ptr as usize) < needed_bytes {
             return helper_step_op(run, op_pc, 0);
         }
         let mut count_usize = count_usize;
@@ -8069,7 +8074,7 @@ extern "sysv64-unwind" fn helper_tail_call(
         let callee_ptr = arg_start_ptr.sub(1);
         let this_ptr_slot = callee_ptr.sub(1);
         let call_apply = if let Value::Object(obj) = &*callee_ptr
-            && let Some(borrowed) = heap.object_ref(obj)
+            && let Some(borrowed) = callee_ref(rt, heap, obj)
             && let ObjectClass::Native(native) = &borrowed.class
             && matches!(
                 native.as_ref(),
@@ -8165,7 +8170,7 @@ extern "sysv64-unwind" fn helper_tail_call(
             Slow,
         }
         let target = match &*callee_ptr {
-            Value::Object(obj) => match heap.object_ref(obj) {
+            Value::Object(obj) => match callee_ref(rt, heap, obj) {
                 Some(borrowed) => match &borrowed.class {
                     ObjectClass::Function(closure) => {
                         let fast_call = closure.code.fast_call;
@@ -8210,7 +8215,7 @@ extern "sysv64-unwind" fn helper_tail_call(
                     }
                     ObjectClass::Bound(bound) if bound.arguments.len() <= 8 => {
                         if let Value::Object(target_h) = &bound.target
-                            && let Some(target_obj) = heap.object_ref(target_h)
+                            && let Some(target_obj) = callee_ref(rt, heap, target_h)
                             && let ObjectClass::Function(closure) = &target_obj.class
                             && closure.code.fast_call != 0
                             && (closure.code.fast_call == 1 || !closure.code.layout.grows)
@@ -8226,7 +8231,7 @@ extern "sysv64-unwind" fn helper_tail_call(
                                 {
                                     bound.this.clone()
                                 } else {
-                                    Value::Window
+                                    rt.global_this_value()
                                 };
                                 if closure.code.fast_call == 1 {
                                     populate_call_ic_js(
@@ -8346,7 +8351,7 @@ extern "sysv64-unwind" fn helper_tail_call(
                 {
                     raw_this
                 } else {
-                    Value::Window
+                    rt.global_this_value()
                 };
                 let new_reg_base = saved_return_base + 1;
                 if fast_call == 1 {
@@ -8828,8 +8833,7 @@ extern "sysv64-unwind" fn helper_ic_getter(
             return STATUS_FALLBACK;
         }
         let rt = &mut *ctx.rt;
-        if !rt.extra_realms.is_empty() || rt.frames.len() + (ctx.fast_depth as usize) >= MAX_FRAMES
-        {
+        if rt.frames.len() + (ctx.fast_depth as usize) >= MAX_FRAMES {
             return STATUS_FALLBACK;
         }
         let Value::Object(recv_handle) = &*recv_ptr else {
@@ -8866,7 +8870,7 @@ extern "sysv64-unwind" fn helper_ic_getter(
             return STATUS_FALLBACK;
         };
         let getter_val = getter_val.clone();
-        let Some(fn_obj) = heap.object_ref(fn_handle) else {
+        let Some(fn_obj) = callee_ref(rt, heap, fn_handle) else {
             return STATUS_FALLBACK;
         };
         let (closure, is_bound, bound_this) = match &fn_obj.class {
@@ -8875,7 +8879,7 @@ extern "sysv64-unwind" fn helper_ic_getter(
                 let Value::Object(target_h) = &bound.target else {
                     return STATUS_FALLBACK;
                 };
-                let Some(target_obj) = heap.object_ref(target_h) else {
+                let Some(target_obj) = callee_ref(rt, heap, target_h) else {
                     return STATUS_FALLBACK;
                 };
                 let ObjectClass::Function(closure) = &target_obj.class else {
@@ -8924,7 +8928,7 @@ extern "sysv64-unwind" fn helper_ic_getter(
                 if closure.code.strict_or_arrow || !matches!(bt, Value::Undefined | Value::Null) {
                     bt.clone()
                 } else {
-                    Value::Window
+                    rt.global_this_value()
                 }
             } else {
                 Value::Object(recv_handle.clone())
@@ -9227,13 +9231,14 @@ pub(super) fn compile(heap: &Heap, code: &Code) -> Option<JitCode> {
     if !can_compile(code) {
         return None;
     }
-    let mut c = Compiler::new(code);
+    let mut c = Compiler::new(heap.realm(), code);
     c.emit_all();
     c.finish(heap)
 }
 
 struct Compiler<'a> {
     code: &'a Code,
+    realm: u16,
     asm: Asm,
     pc_labels: Vec<usize>,
     epilogue: usize,
@@ -9368,7 +9373,7 @@ enum Stub {
 }
 
 impl<'a> Compiler<'a> {
-    fn new(code: &'a Code) -> Self {
+    fn new(realm: u16, code: &'a Code) -> Self {
         let mut asm = Asm::new(code.ops.len() * 32 + 192);
         let mut pc_labels = Vec::with_capacity(code.ops.len() + 1);
         for _ in 0..=code.ops.len() {
@@ -9421,6 +9426,7 @@ impl<'a> Compiler<'a> {
             .collect();
         Self {
             code,
+            realm,
             asm,
             pc_labels,
             epilogue,
@@ -10508,7 +10514,7 @@ impl<'a> Compiler<'a> {
         self.emit_array_entry_lookup(array_len_slow);
         self.asm.cmp_m64_imm(R8, OFF_ARR_EXTRA, 0);
         self.asm.jcc(CC_NE, array_len_slow);
-        self.asm.mov_r_mem(RAX, R8, OFF_ARR_LEN);
+        self.asm.mov_r32_mem(RAX, R8, OFF_ARR_LEN);
         self.asm.cvtsi2sd_r64(XMM0, RAX);
         self.asm.mov_m8_imm(out_base, out_disp, VALUE_TAG_NUMBER);
         self.asm.movsd_store(out_base, out_disp + 8, XMM0);
@@ -10528,6 +10534,9 @@ impl<'a> Compiler<'a> {
         self.asm.mov_r_mem(RCX, recv_base, recv_disp + 8);
         self.emit_array_entry_lookup(miss);
         self.asm.cmp_m64_imm(R8, OFF_ARR_EXTRA, 0);
+        self.asm.jcc(CC_NE, miss);
+        self.asm.movzx_r_m16(RAX, R8, OFF_ARR_REALM);
+        self.asm.cmp_r32_mem(RAX, R_CTX, OFF_CTX_REALM);
         self.asm.jcc(CC_NE, miss);
         self.asm.mov_r_mem(RCX, R_CTX, OFF_CTX_ARRAY_PROTO);
         self.asm.jmp(load_proto_method);
@@ -11539,7 +11548,14 @@ impl<'a> Compiler<'a> {
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::GlobalThis => {
-                self.asm.mov_m8_imm(R_SP, 0, Value::Window.tag());
+                if self.realm == 0 {
+                    self.asm.mov_m8_imm(R_SP, 0, Value::Window.tag());
+                } else {
+                    self.asm.mov_rr(RDI, R_RT);
+                    self.asm.mov_rr(RSI, R_SP);
+                    self.asm
+                        .call_abs(helper_global_this_leaf as *const () as usize);
+                }
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::Pop => {
@@ -12033,7 +12049,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(R9, RAX);
                 self.asm.mov_r_mem(RCX, R_SP, -2 * VAL_SIZE + 8);
                 self.emit_array_entry_lookup(slow_leaf);
-                self.asm.cmp_r_mem(R9, R8, OFF_ARR_LEN);
+                self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, slow_leaf);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
                 self.asm.shl_ri(R9, 4);
@@ -12071,7 +12087,7 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(R9, RAX);
                 self.asm.mov_r_mem(RCX, R_REGS, aoff + 8);
                 self.emit_array_entry_lookup(slow_leaf);
-                self.asm.cmp_r_mem(R9, R8, OFF_ARR_LEN);
+                self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, slow_leaf);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
                 self.asm.shl_ri(R9, 4);
@@ -12189,7 +12205,7 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_E, push_undef);
                 self.asm.mov_r_mem(RCX, R11, 0);
                 self.emit_array_entry_lookup(slow);
-                self.asm.cmp_r_mem(R9, R8, OFF_ARR_LEN);
+                self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, mark_exhausted);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
                 self.asm.mov_rr(RAX, R9);
@@ -12229,7 +12245,7 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_E, done_iter);
                 self.asm.mov_r_mem(RCX, R11, 0);
                 self.emit_array_entry_lookup(slow);
-                self.asm.cmp_r_mem(R9, R8, OFF_ARR_LEN);
+                self.asm.cmp_r32_mem(R9, R8, OFF_ARR_LEN);
                 self.asm.jcc(CC_AE, mark_done);
                 self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
                 self.asm.mov_rr(RAX, R9);
@@ -13879,6 +13895,7 @@ pub(super) fn run_jit_frame(
             array_proto: rt.intrinsics.array_prototype.id() as u64,
             string_proto: rt.intrinsics.string_prototype.id() as u64,
             global_version_ptr: global_ver_ptr,
+            realm: u32::from(rt.active_realm),
             scope_ptrs: [std::ptr::null_mut(); SCOPE_CACHE_DEPTH],
             scope_lens: [0; SCOPE_CACHE_DEPTH],
             cached_scope_raw: 0,
@@ -13961,7 +13978,9 @@ impl<'a> JitCallbackSession<'a> {
         body: impl FnOnce(&mut JitCallbackSession<'_>) -> Result<R, ScriptError>,
     ) -> Option<Result<R, ScriptError>> {
         let code = &closure.code;
-        if !rt.extra_realms.is_empty() || code.fast_call != 1 {
+        let foreign = matches!(&callee, Value::Object(object)
+            if object.borrow().realm != rt.active_realm);
+        if foreign || code.fast_call != 1 {
             return None;
         }
         let marker = 0u8;
@@ -13992,7 +14011,7 @@ impl<'a> JitCallbackSession<'a> {
         } else if code.strict_or_arrow || !matches!(receiver, Value::Undefined | Value::Null) {
             receiver
         } else {
-            Value::Window
+            rt.global_this_value()
         };
         let reg_count = code.registers as usize;
         let param_count = code.param_slots.len();
@@ -14033,6 +14052,7 @@ impl<'a> JitCallbackSession<'a> {
                 array_proto: rt.intrinsics.array_prototype.id() as u64,
                 string_proto: rt.intrinsics.string_prototype.id() as u64,
                 global_version_ptr: global_ver_ptr,
+                realm: u32::from(rt.active_realm),
                 scope_ptrs: [std::ptr::null_mut(); SCOPE_CACHE_DEPTH],
                 scope_lens: [0; SCOPE_CACHE_DEPTH],
                 cached_scope_raw: 0,

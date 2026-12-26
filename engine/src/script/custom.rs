@@ -15,6 +15,8 @@ pub(crate) enum RegistryMethod {
 }
 
 pub(super) struct Definition {
+    // the document whose registry has it, and an empty name once that is gone
+    root: NodeId,
     name: String,
     constructor: Value,
     observed: Vec<String>,
@@ -70,8 +72,75 @@ impl ScriptRuntime {
         self.custom_definitions[definition].internals_disabled
     }
 
+    #[inline]
     pub(super) fn has_custom_elements(&self) -> bool {
-        !self.custom_definitions.is_empty()
+        self.custom_registered != 0
+    }
+
+    // forgets what a frame's document that is gone defined, whose code would keep its realm
+    // alive. its elements stay what they are
+    pub(super) fn forget_definitions(&mut self, root: NodeId) {
+        self.when_defined.retain(|(of, _), _| *of != root);
+        for definition in &mut self.custom_definitions {
+            if definition.root == root && !definition.name.is_empty() {
+                *definition = Definition {
+                    root,
+                    name: String::new(),
+                    constructor: Value::Undefined,
+                    observed: Vec::new(),
+                    connected: Value::Undefined,
+                    disconnected: Value::Undefined,
+                    attribute_changed: Value::Undefined,
+                    construction_stack: std::mem::take(&mut definition.construction_stack),
+                    form_associated: definition.form_associated,
+                    form_callbacks: [Value::Undefined, Value::Undefined, Value::Undefined],
+                    internals_disabled: definition.internals_disabled,
+                };
+                self.custom_registered -= 1;
+            }
+        }
+        if self.custom_registered == 0 {
+            self.document.borrow_mut().record_element_changes(false);
+        }
+    }
+
+    // the document whose registry names a node's element: the one it is in, or while it is in
+    // none the one whose code runs
+    fn registry_root(&self, node: NodeId) -> NodeId {
+        let root = self.document.borrow().shadow_including_root(node);
+        if self.is_document_root(root) {
+            root
+        } else {
+            self.active_root()
+        }
+    }
+
+    fn active_root(&self) -> NodeId {
+        self.frame_of_realm(self.active_realm)
+            .and_then(|(owner, _)| self.frame_root(owner))
+            .unwrap_or_else(|| self.document.borrow().root())
+    }
+
+    pub(super) fn is_document_root(&self, node: NodeId) -> bool {
+        node == self.document.borrow().root() || self.frame_owner(node).is_some()
+    }
+
+    // the elements of a subtree and of the shadow trees in it, each host before what it holds
+    fn elements_within(&self, node: NodeId) -> Vec<NodeId> {
+        let document = self.document.borrow();
+        let mut elements = Vec::new();
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if !document.contains(node) {
+                continue;
+            }
+            if document.element(node).is_some() {
+                elements.push(node);
+            }
+            pending.extend(document.children(node).iter().rev());
+            pending.extend(document.shadow_root(node));
+        }
+        elements
     }
 
     pub(super) fn has_form_associated(&self) -> bool {
@@ -99,10 +168,23 @@ impl ScriptRuntime {
             .is_some_and(|definition| self.custom_definitions[definition].form_associated)
     }
 
-    fn definition_index(&self, name: &str) -> Option<usize> {
+    // the document whose registry an object is
+    fn registry_of(&self, object: &Value) -> Option<NodeId> {
+        if values_equal(object, &self.custom_registry) {
+            return Some(self.document.borrow().root());
+        }
+        let (_, frame) = (self.frame_windows.iter())
+            .find(|(_, frame)| values_equal(object, &frame.custom_registry))?;
+        Some(frame.document.as_ref()?.id)
+    }
+
+    fn definition_index(&self, root: NodeId, name: &str) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
         self.custom_definitions
             .iter()
-            .position(|definition| definition.name == name)
+            .position(|definition| definition.root == root && definition.name == name)
     }
 
     fn definition_for_constructor(&self, constructor: &Value) -> Option<usize> {
@@ -117,21 +199,21 @@ impl ScriptRuntime {
         this: &Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
-        if !values_equal(this, &self.custom_registry) {
+        let Some(registry) = self.registry_of(this) else {
             return Err(self.type_error("Illegal invocation"));
-        }
+        };
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         match method {
             RegistryMethod::Define => {
                 let name = self.coerce_string(first)?;
                 let constructor = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                self.define_custom_element(name, constructor)?;
+                self.define_custom_element(registry, name, constructor)?;
                 Ok(Value::Undefined)
             }
             RegistryMethod::Get => {
                 let name = self.coerce_string(first)?;
                 Ok(self
-                    .definition_index(&name)
+                    .definition_index(registry, &name)
                     .map_or(Value::Undefined, |index| {
                         self.custom_definitions[index].constructor.clone()
                     }))
@@ -149,13 +231,13 @@ impl ScriptRuntime {
                         &format!("\"{name}\" is not a valid custom element name"),
                     ))));
                 }
-                if let Some(index) = self.definition_index(&name) {
+                if let Some(index) = self.definition_index(registry, &name) {
                     let constructor = self.custom_definitions[index].constructor.clone();
                     return Ok(Value::Promise(self.fulfilled_promise(constructor)));
                 }
                 let promise = self
                     .when_defined
-                    .entry(name)
+                    .entry((registry, name))
                     .or_insert_with(Self::pending_promise)
                     .clone();
                 Ok(Value::Promise(promise))
@@ -178,6 +260,7 @@ impl ScriptRuntime {
 
     fn define_custom_element(
         &mut self,
+        root: NodeId,
         name: String,
         constructor: Value,
     ) -> Result<(), ScriptError> {
@@ -192,7 +275,7 @@ impl ScriptRuntime {
                 &format!("Failed to execute 'define' on 'CustomElementRegistry': \"{name}\" is not a valid custom element name"),
             )));
         }
-        if self.definition_index(&name).is_some() {
+        if self.definition_index(root, &name).is_some() {
             return Err(self.throw_value(dom_exception(
                 "NotSupportedError",
                 &format!("Failed to execute 'define' on 'CustomElementRegistry': the name \"{name}\" has already been used with this registry"),
@@ -251,7 +334,9 @@ impl ScriptRuntime {
         } else {
             [Value::Undefined, Value::Undefined, Value::Undefined]
         };
+        self.custom_registered += 1;
         self.custom_definitions.push(Definition {
+            root,
             name: name.clone(),
             constructor: constructor.clone(),
             observed,
@@ -265,9 +350,9 @@ impl ScriptRuntime {
         });
         self.document.borrow_mut().record_element_changes(true);
         let candidates = {
+            let elements = self.elements_within(root);
             let document = self.document.borrow();
-            document
-                .descendants(document.root())
+            (elements.into_iter())
                 .filter(|&node| {
                     document
                         .element(node)
@@ -279,7 +364,7 @@ impl ScriptRuntime {
             self.try_upgrade(node)?;
         }
         self.report_form_associated()?;
-        if let Some(promise) = self.when_defined.remove(&name) {
+        if let Some(promise) = self.when_defined.remove(&(root, name)) {
             self.resolve_promise(&promise, constructor)?;
         }
         Ok(())
@@ -336,7 +421,7 @@ impl ScriptRuntime {
         &mut self,
         name: &str,
     ) -> Result<Option<Value>, ScriptError> {
-        let Some(index) = self.definition_index(name) else {
+        let Some(index) = self.definition_index(self.active_root(), name) else {
             return Ok(None);
         };
         let constructor = self.custom_definitions[index].constructor.clone();
@@ -360,17 +445,10 @@ impl ScriptRuntime {
 
     // upgrades a node and everything below it in tree order, leaving template contents alone
     pub(super) fn upgrade_tree(&mut self, root: NodeId) -> Result<(), ScriptError> {
-        if self.custom_definitions.is_empty() {
+        if !self.has_custom_elements() {
             return Ok(());
         }
-        let nodes = {
-            let document = self.document.borrow();
-            std::iter::once(root)
-                .chain(document.descendants(root))
-                .filter(|&node| document.element(node).is_some())
-                .collect::<Vec<_>>()
-        };
-        for node in nodes {
+        for node in self.elements_within(root) {
             self.try_upgrade(node)?;
         }
         Ok(())
@@ -382,10 +460,10 @@ impl ScriptRuntime {
             return Ok(());
         }
         let name = match self.document.borrow().element(node) {
-            Some(element) => element.name.clone(),
-            None => return Ok(()),
+            Some(element) if element.name.contains('-') => element.name.clone(),
+            _ => return Ok(()),
         };
-        let Some(index) = self.definition_index(&name) else {
+        let Some(index) = self.definition_index(self.registry_root(node), &name) else {
             return Ok(());
         };
         let constructor = self.custom_definitions[index].constructor.clone();
@@ -417,7 +495,7 @@ impl ScriptRuntime {
         for (attribute, value) in attributes {
             self.attribute_changed(node, &attribute, None, Some(value))?;
         }
-        if self.document.borrow().is_connected(node) {
+        if self.connected_to_document(node) {
             self.lifecycle(node, |definition| definition.connected.clone(), Vec::new())?;
         }
         Ok(())
@@ -489,11 +567,12 @@ impl ScriptRuntime {
             for entry in entries {
                 match entry.mutation {
                     Mutation::ChildList { added, removed, .. } => {
-                        let root = self.document.borrow().root();
-                        let was_connected = entry.target == root || entry.ancestors.contains(&root);
+                        let was_connected = (std::iter::once(&entry.target))
+                            .chain(&entry.ancestors)
+                            .any(|&node| self.is_document_root(node));
                         for node in removed {
                             self.report_form_removal(node)?;
-                            if !was_connected || self.document.borrow().is_connected(node) {
+                            if !was_connected || self.connected_to_document(node) {
                                 continue;
                             }
                             for element in self.custom_subtree(node) {
@@ -505,19 +584,9 @@ impl ScriptRuntime {
                             }
                         }
                         for node in added {
-                            let elements = {
-                                let document = self.document.borrow();
-                                if !document.contains(node) {
-                                    continue;
-                                }
-                                std::iter::once(node)
-                                    .chain(document.descendants(node))
-                                    .filter(|&node| document.element(node).is_some())
-                                    .collect::<Vec<_>>()
-                            };
-                            for element in elements {
+                            for element in self.elements_within(node) {
                                 if self.custom_states.contains_key(&element) {
-                                    if self.document.borrow().is_connected(element) {
+                                    if self.connected_to_document(element) {
                                         self.lifecycle(
                                             element,
                                             |definition| definition.connected.clone(),
@@ -546,13 +615,8 @@ impl ScriptRuntime {
     }
 
     pub(super) fn custom_subtree(&self, node: NodeId) -> Vec<NodeId> {
-        let document = self.document.borrow();
-        if !document.contains(node) {
-            return Vec::new();
-        }
-        std::iter::once(node)
-            .chain(document.descendants(node))
-            .filter(|node| self.custom_states.contains_key(node))
-            .collect()
+        let mut elements = self.elements_within(node);
+        elements.retain(|node| self.custom_states.contains_key(node));
+        elements
     }
 }

@@ -2327,9 +2327,7 @@ impl ScriptRuntime {
                 node = parent;
             }
             let geometry = self
-                .in_frame(node, |runtime, node| {
-                    runtime.node_boxes(node).first().copied()
-                })
+                .in_frame(node, |runtime| runtime.node_boxes(node).first().copied())
                 .unwrap_or_else(|| self.node_boxes(node).first().copied());
             if let Some(geometry) = geometry {
                 let (client, start, scale, border) = if name == "offsetX" {

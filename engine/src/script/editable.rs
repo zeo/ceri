@@ -2246,7 +2246,7 @@ impl ScriptRuntime {
         };
         let rect = match self.frame_of_node(node) {
             Some(_) => self
-                .in_frame(node, |runtime, copy| caret(runtime, copy))
+                .in_frame(node, |runtime| caret(runtime, node))
                 .flatten(),
             None => caret(self, node),
         };

@@ -188,7 +188,7 @@ pub(crate) use canvas::{base64, canvas_size};
 pub(crate) use custom::valid_custom_element_name;
 pub use dates::TimeZone;
 pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
-pub(crate) use frame_views::{FrameNodes, FramePaint};
+pub(crate) use frame_views::FramePaint;
 pub(crate) use frames::ForeignLoad;
 pub(crate) use geometry::LayoutInputs;
 pub(crate) use images::{image_key, image_reference, is_drawn_image};
@@ -254,11 +254,17 @@ struct ArrayExtra {
 #[repr(C)]
 struct ArrayVec {
     ptr: std::ptr::NonNull<Value>,
-    len: usize,
-    cap: usize,
+    len: u32,
+    cap: u32,
 }
 
 impl ArrayVec {
+    // arrays stay far below what 32 bits count, and a buffer that did not would be unsound here
+    #[inline(always)]
+    fn count(count: usize) -> u32 {
+        u32::try_from(count).expect("an array's buffer holds fewer than 2^32 values")
+    }
+
     #[inline(always)]
     fn new() -> Self {
         Self {
@@ -274,8 +280,8 @@ impl ArrayVec {
         let ptr = unsafe { std::ptr::NonNull::new_unchecked(md.as_mut_ptr()) };
         Self {
             ptr,
-            len: md.len(),
-            cap: md.capacity(),
+            len: Self::count(md.len()),
+            cap: Self::count(md.capacity()),
         }
     }
 
@@ -291,7 +297,7 @@ impl ArrayVec {
         }
         Self {
             ptr,
-            len: count,
+            len: count as u32,
             cap: 4,
         }
     }
@@ -302,7 +308,7 @@ impl ArrayVec {
             return;
         }
         let ptr = self.ptr.as_ptr();
-        let len = self.len;
+        let len = self.len as usize;
         unsafe {
             for i in 0..len {
                 let slot = ptr.add(i);
@@ -320,22 +326,22 @@ impl ArrayVec {
     #[inline(always)]
     fn into_vec(self) -> Vec<Value> {
         let md = std::mem::ManuallyDrop::new(self);
-        unsafe { Vec::from_raw_parts(md.ptr.as_ptr(), md.len, md.cap) }
+        unsafe { Vec::from_raw_parts(md.ptr.as_ptr(), md.len as usize, md.cap as usize) }
     }
 
     #[inline(always)]
     fn as_slice(&self) -> &[Value] {
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
     }
 
     #[inline(always)]
     fn as_mut_slice(&mut self) -> &mut [Value] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
     }
 
     #[inline(always)]
     fn capacity(&self) -> usize {
-        self.cap
+        self.cap as usize
     }
 
     #[inline(always)]
@@ -347,11 +353,12 @@ impl ArrayVec {
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
                 self.dst.ptr = unsafe { std::ptr::NonNull::new_unchecked(self.vec.as_mut_ptr()) };
-                self.dst.len = self.vec.len();
-                self.dst.cap = self.vec.capacity();
+                self.dst.len = ArrayVec::count(self.vec.len());
+                self.dst.cap = ArrayVec::count(self.vec.capacity());
             }
         }
-        let vec = unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len, self.cap) };
+        let vec =
+            unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len as usize, self.cap as usize) };
         self.ptr = std::ptr::NonNull::dangling();
         self.len = 0;
         self.cap = 0;
@@ -366,7 +373,7 @@ impl ArrayVec {
     fn push(&mut self, value: Value) {
         if self.len < self.cap {
             unsafe {
-                self.ptr.as_ptr().add(self.len).write(value);
+                self.ptr.as_ptr().add(self.len as usize).write(value);
             }
             self.len += 1;
         } else {
@@ -386,31 +393,31 @@ impl ArrayVec {
             None
         } else {
             self.len -= 1;
-            Some(unsafe { self.ptr.as_ptr().add(self.len).read() })
+            Some(unsafe { self.ptr.as_ptr().add(self.len as usize).read() })
         }
     }
 
     #[inline(always)]
     fn reserve(&mut self, additional: usize) {
-        if self.cap - self.len < additional {
+        if ((self.cap - self.len) as usize) < additional {
             self.with_vec(|v| v.reserve(additional));
         }
     }
 
     #[inline(always)]
     fn reserve_exact(&mut self, additional: usize) {
-        if self.cap - self.len < additional {
+        if ((self.cap - self.len) as usize) < additional {
             self.with_vec(|v| v.reserve_exact(additional));
         }
     }
 
     #[inline]
     fn truncate(&mut self, new_len: usize) {
-        if new_len >= self.len {
+        if new_len >= self.len as usize {
             return;
         }
-        let old_len = self.len;
-        self.len = new_len;
+        let old_len = self.len as usize;
+        self.len = new_len as u32;
         let ptr = self.ptr.as_ptr();
         unsafe {
             for i in new_len..old_len {
@@ -450,8 +457,8 @@ impl Drop for ArrayVec {
     fn drop(&mut self) {
         if self.cap != 0 {
             let ptr = self.ptr.as_ptr();
-            let len = self.len;
-            let cap = self.cap;
+            let len = self.len as usize;
+            let cap = self.cap as usize;
             self.len = 0;
             self.cap = 0;
             unsafe {
@@ -472,11 +479,11 @@ impl Clone for ArrayVec {
         if self.len == 0 {
             return Self::new();
         }
-        let mut out: Vec<Value> = Vec::with_capacity(self.len);
+        let mut out: Vec<Value> = Vec::with_capacity(self.len as usize);
         let src = self.ptr.as_ptr();
         let dst: *mut Value = out.as_mut_ptr();
         unsafe {
-            for i in 0..self.len {
+            for i in 0..self.len as usize {
                 let v = &*src.add(i);
                 if v.is_copy() {
                     std::ptr::copy_nonoverlapping(v as *const Value, dst.add(i), 1);
@@ -484,7 +491,7 @@ impl Clone for ArrayVec {
                     std::ptr::write(dst.add(i), v.clone());
                 }
             }
-            out.set_len(self.len);
+            out.set_len(self.len as usize);
         }
         Self::from_vec(out)
     }
@@ -549,6 +556,9 @@ impl IntoIterator for ArrayVec {
 struct ArrayData {
     values: ArrayVec,
     extra: Option<Box<ArrayExtra>>,
+    // the realm whose Array.prototype it inherits from while extra names no other, set as it
+    // is allocated
+    realm: u16,
 }
 
 impl ArrayData {
@@ -567,6 +577,12 @@ impl ArrayData {
         self.extra
             .as_ref()
             .is_some_and(|extra| extra.sparse_len.is_some())
+    }
+
+    // an array of a realm with nothing out of the ordinary, which its Array.prototype serves
+    #[inline(always)]
+    fn is_plain_in(&self, realm: u16) -> bool {
+        self.extra.is_none() && self.realm == realm
     }
 
     #[inline]
@@ -625,6 +641,7 @@ impl From<Vec<Value>> for ArrayData {
         ArrayData {
             values: ArrayVec::from_vec(values),
             extra: None,
+            realm: 0,
         }
     }
 }
@@ -635,6 +652,7 @@ impl From<ArrayVec> for ArrayData {
         ArrayData {
             values,
             extra: None,
+            realm: 0,
         }
     }
 }
@@ -1581,7 +1599,7 @@ impl GlobalEnv {
     }
 }
 
-type RealmSlot = Option<(Box<Intrinsics>, GlobalEnv)>;
+type RealmSlot = Option<(Box<Intrinsics>, GlobalEnv, Box<modules::ModuleMap>)>;
 
 struct ExtraRealm {
     global_object: ObjectHandle,
@@ -1679,7 +1697,6 @@ pub struct ScriptRuntime {
     active_realm: u16,
     realm_slots: Vec<RealmSlot>,
     extra_realms: Vec<Option<ExtraRealm>>,
-    realm_of_object: RefCell<HashMap<ObjectHandle, u16>>,
     has_proxies: bool,
     location: LocationHandle,
     history: HistoryHandle,
@@ -1900,6 +1917,8 @@ pub struct ScriptRuntime {
     observing_mutations: bool,
     slots: slots::Slots,
     custom_definitions: Vec<custom::Definition>,
+    // how many of them documents still have
+    custom_registered: usize,
     // custom elements by the index of their definition
     custom_states: HashMap<NodeId, usize>,
     // counts changes to custom_states, which keys the set :defined reads
@@ -1909,7 +1928,7 @@ pub struct ScriptRuntime {
     internals: HashMap<NodeId, internals::Internals>,
     // the form owner and disabled state last told to each form-associated custom element
     form_reported: HashMap<NodeId, (Option<NodeId>, bool)>,
-    when_defined: HashMap<String, PromiseHandle>,
+    when_defined: HashMap<(NodeId, String), PromiseHandle>,
     custom_registry: Value,
     import_map: import_map::ImportMap,
     selected_files: HashMap<NodeId, Vec<FileHandle>>,
@@ -2071,9 +2090,9 @@ pub struct ScriptRuntime {
     collation: std::cell::OnceCell<Arc<intl::Collation>>,
     host_runtime_info: Option<HostRuntimeInfo>,
     bridge: Option<Box<bridge::BridgeState>>,
-    module_cache: BTreeMap<String, ModuleNamespace>,
+    // the module map of the active realm, as each document has its own
+    modules: Box<modules::ModuleMap>,
     resolved_module_urls: HashMap<String, AppUrl>,
-    cyclic_modules: HashMap<String, modules::CyclicModule>,
     next_async_eval_order: u64,
     wasm_state: wasm_api::WasmRuntimeState,
     async_waits: Vec<atomics::AsyncWait>,
@@ -3238,7 +3257,6 @@ impl ScriptRuntime {
             active_realm: 0,
             realm_slots: Vec::new(),
             extra_realms: Vec::new(),
-            realm_of_object: RefCell::new(HashMap::default()),
             has_proxies: false,
             location,
             history,
@@ -3387,6 +3405,7 @@ impl ScriptRuntime {
             observing_mutations: false,
             slots: slots::Slots::default(),
             custom_definitions: Vec::new(),
+            custom_registered: 0,
             custom_states: HashMap::default(),
             custom_version: 0,
             custom_elements: RefCell::new(None),
@@ -3506,9 +3525,8 @@ impl ScriptRuntime {
             locale: "en-US".to_string(),
             collation: std::cell::OnceCell::new(),
             host_runtime_info,
-            module_cache: BTreeMap::new(),
+            modules: Box::default(),
             resolved_module_urls: HashMap::default(),
-            cyclic_modules: HashMap::default(),
             next_async_eval_order: 0,
             wasm_state: wasm_api::WasmRuntimeState::default(),
             async_waits: Vec::new(),
@@ -4204,7 +4222,7 @@ impl ScriptRuntime {
     #[inline]
     fn page_global(&self) -> &GlobalEnv {
         match &self.realm_slots.first() {
-            Some(Some((_, global))) => global,
+            Some(Some((_, global, _))) => global,
             _ => &self.global,
         }
     }
@@ -4223,19 +4241,13 @@ impl ScriptRuntime {
         if self.extra_realms.is_empty() {
             0
         } else {
-            self.realm_of_object
-                .borrow()
-                .get(object)
-                .copied()
-                .unwrap_or(0)
+            object.borrow().realm
         }
     }
 
     fn tag_object_realm(&self, object: &ObjectHandle) {
         if self.active_realm != 0 {
-            self.realm_of_object
-                .borrow_mut()
-                .insert(object.clone(), self.active_realm);
+            object.borrow_mut().realm = self.active_realm;
         }
     }
 
@@ -4266,13 +4278,16 @@ impl ScriptRuntime {
     #[inline(never)]
     fn switch_realm_slow(&mut self, target: u16) -> u16 {
         let prev = self.active_realm;
-        let (next_intrinsics, next_global) = self.realm_slots[target as usize]
+        let (next_intrinsics, next_global, next_modules) = self.realm_slots[target as usize]
             .take()
             .expect("inactive realm slot must be populated");
         let prev_intrinsics = std::mem::replace(&mut self.intrinsics, next_intrinsics);
         let prev_global = std::mem::replace(&mut self.global, next_global);
-        self.realm_slots[prev as usize] = Some((prev_intrinsics, prev_global));
+        let prev_modules = std::mem::replace(&mut self.modules, next_modules);
+        self.realm_slots[prev as usize] = Some((prev_intrinsics, prev_global, prev_modules));
         self.active_realm = target;
+        // safety: the heap lives as long as the runtime does
+        unsafe { &*heap::heap_ptr(self.heap_id) }.set_realm(target);
         prev
     }
 
@@ -4288,14 +4303,9 @@ impl ScriptRuntime {
     }
 
     fn make_array(&self, values: Vec<Value>) -> Value {
-        let array = Self::new_array(values);
-        if self.active_realm != 0
-            && let Value::Array(handle) = &array
-        {
-            handle.borrow_mut().extra_mut().prototype =
-                Some(Some(self.intrinsics.array_prototype.clone()));
-        }
-        array
+        // safety: the heap lives as long as the runtime does
+        let heap = unsafe { &*heap::heap_ptr(self.heap_id) };
+        Value::Array(heap.alloc_array_fast(ArrayData::from(values)))
     }
 
     fn build_host_realm_object(&self, realm_id: u16, global_value: Value) -> Value {
@@ -4321,12 +4331,8 @@ impl ScriptRuntime {
                     ..object::Property::hidden(Value::String(name.to_string().into()))
                 },
             );
+            obj.realm = realm_id;
             let handle = object::new_object(obj);
-            if realm_id != 0 {
-                self.realm_of_object
-                    .borrow_mut()
-                    .insert(handle.clone(), realm_id);
-            }
             Value::Object(handle)
         };
         let agent = object::new_object(JsObject::with_prototype(
@@ -4443,14 +4449,11 @@ impl ScriptRuntime {
                 );
             }
         }
-        {
-            let mut map = self.realm_of_object.borrow_mut();
-            for handle in &tracked {
-                map.insert(handle.clone(), realm_id);
-            }
+        for handle in &tracked {
+            handle.borrow_mut().realm = realm_id;
         }
         intrinsics.collect_roots(&mut tracked);
-        let slot = Some((Box::new(intrinsics), GlobalEnv::new()));
+        let slot = Some((Box::new(intrinsics), GlobalEnv::new(), Box::default()));
         let realm = Some(ExtraRealm {
             global_object: global_object.clone(),
             this_value,
@@ -4475,7 +4478,8 @@ impl ScriptRuntime {
     }
 
     fn trace_realm(&self, realm: u16, tracer: &mut heap::Tracer) {
-        if let Some((_, env)) = &self.realm_slots[realm as usize] {
+        if let Some((_, env, modules)) = &self.realm_slots[realm as usize] {
+            modules.trace(tracer);
             let env = env.borrow();
             for value in env.values.values() {
                 tracer.trace_value(value);
@@ -4507,14 +4511,8 @@ impl ScriptRuntime {
             .map(|(id, _)| id)
             .collect();
         while !waiting.is_empty() {
-            let mut reached: std::collections::HashSet<u16> = self
-                .realm_of_object
-                .borrow()
-                .iter()
-                .filter(|(object, realm)| {
-                    waiting.contains(realm) && tracer.is_object_marked(object.downgrade())
-                })
-                .map(|(_, &realm)| realm)
+            let mut reached: std::collections::HashSet<u16> = (waiting.iter().copied())
+                .filter(|&realm| tracer.reached_realm(realm))
                 .collect();
             for &id in &waiting {
                 let realm = self.extra_realms[id as usize - 1].as_ref();
@@ -4813,7 +4811,7 @@ impl ScriptRuntime {
                     "a data: module was refused by the content security policy",
                 ));
             }
-            if let Some(cached) = self.module_cache.get(&key).cloned() {
+            if let Some(cached) = self.modules.cache.get(&key).cloned() {
                 let promises = self.start_cached_module_evaluation(&key, defer_phase);
                 return Ok((cached, promises));
             }
@@ -4867,7 +4865,7 @@ impl ScriptRuntime {
             Some(DynamicImportType::Text) => format!("text:{cached_url}"),
             Some(DynamicImportType::Bytes) => format!("bytes:{cached_url}"),
         };
-        if let Some(cached) = self.module_cache.get(&cache_key).cloned() {
+        if let Some(cached) = self.modules.cache.get(&cache_key).cloned() {
             let promises = if import_type.is_none() {
                 self.start_cached_module_evaluation(&cache_key, defer_phase)
             } else {
@@ -4928,7 +4926,7 @@ impl ScriptRuntime {
                     )));
                 }
                 let key = format!("json:{url}");
-                if let Some(cached) = self.module_cache.get(&key) {
+                if let Some(cached) = self.modules.cache.get(&key) {
                     return Ok((cached.clone(), Vec::new()));
                 }
                 let source = String::from_utf8(resource.body().to_vec())
@@ -4937,24 +4935,24 @@ impl ScriptRuntime {
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), value);
                 let ns = ModuleNamespace::with_key(key.as_str(), values);
-                self.module_cache.insert(key, ns.clone());
+                self.modules.cache.insert(key, ns.clone());
                 Ok((ns, Vec::new()))
             }
             Some(DynamicImportType::Text) => {
                 let key = format!("text:{url}");
-                if let Some(cached) = self.module_cache.get(&key) {
+                if let Some(cached) = self.modules.cache.get(&key) {
                     return Ok((cached.clone(), Vec::new()));
                 }
                 let source = modules::decode_utf8_text(resource.body().to_vec());
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), Value::String(source.into()));
                 let ns = ModuleNamespace::with_key(key.as_str(), values);
-                self.module_cache.insert(key, ns.clone());
+                self.modules.cache.insert(key, ns.clone());
                 Ok((ns, Vec::new()))
             }
             Some(DynamicImportType::Bytes) => {
                 let key = format!("bytes:{url}");
-                if let Some(cached) = self.module_cache.get(&key) {
+                if let Some(cached) = self.modules.cache.get(&key) {
                     return Ok((cached.clone(), Vec::new()));
                 }
                 let bytes = resource.body().to_vec();
@@ -4965,7 +4963,7 @@ impl ScriptRuntime {
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), value);
                 let ns = ModuleNamespace::with_key(key.as_str(), values);
-                self.module_cache.insert(key, ns.clone());
+                self.modules.cache.insert(key, ns.clone());
                 Ok((ns, Vec::new()))
             }
         }
@@ -5877,7 +5875,7 @@ impl ScriptRuntime {
     fn scroll_range(&mut self, node: NodeId) -> Option<Option<ScrollRange>> {
         let range = |runtime: &mut Self, node| Some(runtime.measure_layout()?.scroll_range(node));
         if self.frame_of_node(node).is_some() {
-            return self.in_frame(node, |runtime, copy| range(runtime, copy).flatten());
+            return self.in_frame(node, |runtime| range(runtime, node).flatten());
         }
         range(self, node)
     }
@@ -5894,7 +5892,7 @@ impl ScriptRuntime {
 
     // where a scroll by some distance ends, given where it would without snapping
     pub(super) fn step_scroll_end(&mut self, node: NodeId, to: (f32, f32)) -> (f32, f32) {
-        if let Some(end) = self.in_frame(node, |runtime, copy| runtime.step_scroll_end(copy, to)) {
+        if let Some(end) = self.in_frame(node, |runtime| runtime.step_scroll_end(node, to)) {
             return end;
         }
         let from = self.scroll_position(node);
@@ -5905,7 +5903,7 @@ impl ScriptRuntime {
 
     // script scrolls an element in its own pixels, and the page in the viewport's
     pub(super) fn scroll_zoom(&mut self, node: NodeId) -> f32 {
-        if let Some(found) = self.in_frame(node, Self::scroll_zoom) {
+        if let Some(found) = self.in_frame(node, |runtime| runtime.scroll_zoom(node)) {
             return found;
         }
         if self.scroller_of(node) != node {
@@ -5960,7 +5958,7 @@ impl ScriptRuntime {
     // the page's scroll-behavior is its root element's; most pages never set it, and asking
     // for a computed style after each scroll would cost those pages a style pass
     fn scrolls_smoothly(&mut self, scroller: NodeId) -> bool {
-        if let Some(found) = self.in_frame(scroller, Self::scrolls_smoothly) {
+        if let Some(found) = self.in_frame(scroller, |runtime| runtime.scrolls_smoothly(scroller)) {
             return found;
         }
         let Some(inputs) = self.layout_inputs.clone() else {
@@ -19296,7 +19294,6 @@ impl ScriptRuntime {
             active_realm: _,
             realm_slots: _,
             extra_realms: _,
-            realm_of_object: _,
             has_proxies: _,
             location: _,
             history: _,
@@ -19444,6 +19441,7 @@ impl ScriptRuntime {
             observing_mutations: _,
             slots: _,
             custom_definitions: _,
+            custom_registered: _,
             custom_states: _,
             custom_version: _,
             custom_elements: _,
@@ -19565,9 +19563,8 @@ impl ScriptRuntime {
             collation: _,
             host_runtime_info: _,
             bridge: _,
-            module_cache: _,
+            modules: _,
             resolved_module_urls: _,
-            cyclic_modules: _,
             next_async_eval_order: _,
             wasm_state: _,
             async_waits: _,
@@ -19869,25 +19866,9 @@ impl ScriptRuntime {
         if let Some(state) = &self.bridge {
             state.trace(tracer);
         }
-        for namespace in self.module_cache.values() {
-            for value in namespace.values.values() {
-                tracer.trace_value(value);
-            }
-            if let Some(object) = namespace.object.borrow().as_ref() {
-                tracer.trace_value(object);
-            }
-            if let Some(object) = namespace.deferred_object.borrow().as_ref() {
-                tracer.trace_value(object);
-            }
-            if let Some(source) = &namespace.module_source {
-                tracer.trace_value(source);
-            }
-        }
+        self.modules.trace(tracer);
         if let Some(source) = &self.test262_module_source {
             tracer.mark_object(source.clone());
-        }
-        for module in self.cyclic_modules.values() {
-            module.trace(tracer);
         }
         for meta in self.import_metas.values() {
             tracer.mark_object(meta.clone());
@@ -19905,6 +19886,7 @@ impl ScriptRuntime {
             tracer.mark_object(frame.window.clone());
             tracer.mark_object(frame.inner.clone());
             tracer.trace_value(&frame.location);
+            tracer.trace_value(&frame.custom_registry);
             tracer.mark_object(frame.selection.object.clone());
             if let Some(range) = frame.selection.range() {
                 tracer.mark_object(range.object.clone());

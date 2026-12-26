@@ -1023,9 +1023,13 @@ impl ScriptRuntime {
 
     pub(super) fn array_prototype_wrapper(&self, array: &ArrayHandle) -> ObjectHandle {
         new_object(JsObject::with_prototype(
-            None,
+            Some(self.array_prototype_in(array.borrow().realm)),
             ObjectClass::ArrayProto(array.clone()),
         ))
+    }
+
+    fn array_prototype_in(&self, realm: u16) -> ObjectHandle {
+        self.intrinsics_of(realm).array_prototype.clone()
     }
 
     pub(super) fn typed_prototype_wrapper(&self, array: &TypedArrayHandle) -> ObjectHandle {
@@ -1247,7 +1251,7 @@ impl ScriptRuntime {
             Value::Symbol(_) => intrinsics.symbol_prototype.clone(),
             Value::BigInt(_) => intrinsics.bigint_prototype.clone(),
             Value::Array(array) => match array.borrow().prototype() {
-                None => intrinsics.array_prototype.clone(),
+                None => self.array_prototype_in(array.borrow().realm),
                 Some(prototype) => return prototype.clone(),
             },
             Value::Error(error) if error.class_name == "DOMException" => {
@@ -2882,7 +2886,7 @@ impl ScriptRuntime {
             Value::Dataset(handle) => {
                 if self.dataset_has(target, key) {
                     self.remove_element_attribute(handle, &super::dataset_attribute_name(key));
-                    if !self.custom_definitions.is_empty() {
+                    if self.has_custom_elements() {
                         self.run_element_reactions()?;
                     }
                 }

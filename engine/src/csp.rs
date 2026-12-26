@@ -456,6 +456,10 @@ impl Policies {
     }
 
     // a header value may hold several policies separated by commas
+    pub(crate) fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
     pub(crate) fn add(&mut self, text: &str) {
         self.list.extend(text.split(',').filter_map(Policy::parse));
     }

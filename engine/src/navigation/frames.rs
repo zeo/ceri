@@ -15,6 +15,9 @@ use std::sync::Arc;
 // the picture an iframe last showed, and all it was painted from
 pub(super) struct FramePicture {
     document: Rc<RefCell<Document>>,
+    stand: (NodeId, u64),
+    change_stamp: u64,
+    rules_version: u64,
     inputs: Rc<RefCell<LayoutInputs>>,
     // the markup of a document only the painter knows
     srcdoc: Option<String>,
@@ -76,6 +79,27 @@ fn frame_size(
     crate::image::check_dimensions(width, height).ok()?;
     *remaining = remaining.checked_sub(width as usize * height as usize)?;
     Some((viewport, scale))
+}
+
+// a document read as the one in a frame for as long as this is held
+struct Standing {
+    document: Rc<RefCell<Document>>,
+    before: (NodeId, u64),
+}
+
+impl Standing {
+    fn at(document: &Rc<RefCell<Document>>, stand: (NodeId, u64)) -> Self {
+        Self {
+            document: document.clone(),
+            before: document.borrow().stand_at(stand),
+        }
+    }
+}
+
+impl Drop for Standing {
+    fn drop(&mut self) {
+        self.document.borrow().stand_at(self.before);
+    }
 }
 
 impl Browser {
@@ -158,6 +182,7 @@ impl Browser {
             }
             self.load_sheet_resource(provider.as_deref(), page_url, url, asks)
         };
+        let _standing = Standing::at(&paint.document, paint.stand);
         refresh_stylesheet(&paint.document.borrow(), &paint.inputs, &paint.base, &load);
         let notes = std::mem::take(&mut paint.inputs.borrow_mut().notes);
         page.layout_inputs.borrow_mut().notes.extend(notes);
@@ -214,6 +239,9 @@ impl Browser {
         let drawn_pictures = page.runtime.drawn_pictures();
         let kept = held.as_ref().filter(|held| {
             Rc::ptr_eq(&held.document, &paint.document)
+                && held.stand == paint.stand
+                && held.rules_version == document.rules_version()
+                && document.unwritten_since(paint.stand.0, held.change_stamp)
                 && Rc::ptr_eq(&held.styled, &styled)
                 && held.viewport == viewport
                 && held.scale == scale
@@ -281,9 +309,13 @@ impl Browser {
             })
             .map(|held| held.image.clone())
             .unwrap_or_else(|| Arc::new(crate::paint::paint_frame_image(&layout, &layers, scale)));
+        let (change_stamp, rules_version) = (document.change_stamp(), document.rules_version());
         drop(document);
         Some(FramePicture {
             document: paint.document,
+            stand: paint.stand,
+            change_stamp,
+            rules_version,
             inputs: paint.inputs,
             srcdoc,
             sheet,
@@ -335,8 +367,10 @@ impl Browser {
                 .map(|(node, _)| (node, document.attribute(node, "src").map(str::to_string)))
                 .collect()
         };
+        let stand = document.borrow().standing_at();
         let paint = FramePaint {
             document,
+            stand,
             inputs,
             base: self.current_url.clone()?,
             pictures,

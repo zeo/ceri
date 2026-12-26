@@ -131,6 +131,35 @@ fn module_cache_key(url: &AppUrl, kind: &ast::ImportKind) -> String {
     }
 }
 
+// the modules a document has loaded, by address, and how far each has run
+#[derive(Default)]
+pub(super) struct ModuleMap {
+    pub(super) cache: BTreeMap<String, ModuleNamespace>,
+    pub(super) cyclic: HashMap<String, CyclicModule>,
+}
+
+impl ModuleMap {
+    pub(super) fn trace(&self, tracer: &mut heap::Tracer) {
+        for namespace in self.cache.values() {
+            for value in namespace.values.values() {
+                tracer.trace_value(value);
+            }
+            if let Some(object) = namespace.object.borrow().as_ref() {
+                tracer.trace_value(object);
+            }
+            if let Some(object) = namespace.deferred_object.borrow().as_ref() {
+                tracer.trace_value(object);
+            }
+            if let Some(source) = &namespace.module_source {
+                tracer.trace_value(source);
+            }
+        }
+        for module in self.cyclic.values() {
+            module.trace(tracer);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ModuleGraph {
     records: HashMap<String, ModuleRecord>,
@@ -206,7 +235,7 @@ impl ScriptRuntime {
         defer_phase: bool,
     ) -> Result<(ModuleNamespace, Vec<PromiseHandle>), ScriptError> {
         let key = key.unwrap_or_else(|| url.to_string());
-        if !self.module_cache.contains_key(&key) {
+        if !self.modules.cache.contains_key(&key) {
             let mut graph = ModuleGraph::default();
             self.instantiate(&mut graph, source, url, key.clone(), loader)?;
             self.link(&mut graph)?;
@@ -218,7 +247,7 @@ impl ScriptRuntime {
                 if let Some(record) = graph.records.get(current) {
                     namespace.module_source = record.module_source.clone();
                 }
-                self.module_cache.insert(current.clone(), namespace);
+                self.modules.cache.insert(current.clone(), namespace);
             }
             for current in &keys {
                 if let Some(record) = graph.records.remove(current)
@@ -230,7 +259,7 @@ impl ScriptRuntime {
                         .into_iter()
                         .map(|(_, _, deferred, dep_key)| (dep_key, deferred))
                         .collect();
-                    self.cyclic_modules.insert(
+                    self.modules.cyclic.insert(
                         current.clone(),
                         CyclicModule {
                             url: record.url,
@@ -253,7 +282,7 @@ impl ScriptRuntime {
             }
         }
         let promises = self.start_cached_module_evaluation(&key, defer_phase);
-        Ok((self.module_cache[&key].clone(), promises))
+        Ok((self.modules.cache[&key].clone(), promises))
     }
 
     pub(super) fn start_cached_module_evaluation(
@@ -274,11 +303,12 @@ impl ScriptRuntime {
     }
 
     fn is_module_scc_evaluated(&self, key: &str) -> bool {
-        let Some(rec) = self.cyclic_modules.get(key) else {
+        let Some(rec) = self.modules.cyclic.get(key) else {
             return true;
         };
         if let Some(root) = &rec.cycle_root {
-            self.cyclic_modules
+            self.modules
+                .cyclic
                 .get(root)
                 .is_none_or(|root_rec| root_rec.status == ModuleStatus::Evaluated)
         } else {
@@ -295,7 +325,7 @@ impl ScriptRuntime {
         if !seen.insert(key.to_string()) {
             return;
         }
-        let Some(rec) = self.cyclic_modules.get(key) else {
+        let Some(rec) = self.modules.cyclic.get(key) else {
             return;
         };
         if rec.status == ModuleStatus::Evaluating || self.is_module_scc_evaluated(key) {
@@ -314,7 +344,7 @@ impl ScriptRuntime {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn evaluate_cyclic_module(&mut self, key: &str) -> PromiseHandle {
-        let Some(target) = self.cyclic_modules.get(key).map(|rec| {
+        let Some(target) = self.modules.cyclic.get(key).map(|rec| {
             if matches!(
                 rec.status,
                 ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated
@@ -327,14 +357,15 @@ impl ScriptRuntime {
             return self.fulfilled_promise(Value::Undefined);
         };
         if let Some(existing) = self
-            .cyclic_modules
+            .modules
+            .cyclic
             .get(&target)
             .and_then(|rec| rec.top_level_capability.clone())
         {
             return existing;
         }
         let capability = Self::pending_promise();
-        if let Some(rec) = self.cyclic_modules.get_mut(&target) {
+        if let Some(rec) = self.modules.cyclic.get_mut(&target) {
             rec.top_level_capability = Some(capability.clone());
         }
         let mut stack = Vec::new();
@@ -342,7 +373,7 @@ impl ScriptRuntime {
             Err(error) => {
                 let reason = self.take_thrown(error);
                 for member in stack {
-                    if let Some(rec) = self.cyclic_modules.get_mut(&member) {
+                    if let Some(rec) = self.modules.cyclic.get_mut(&member) {
                         rec.status = ModuleStatus::Evaluated;
                         rec.evaluation_error = Some(reason.clone());
                         if rec.cycle_root.is_none() {
@@ -350,7 +381,7 @@ impl ScriptRuntime {
                         }
                     }
                 }
-                if let Some(rec) = self.cyclic_modules.get_mut(&target) {
+                if let Some(rec) = self.modules.cyclic.get_mut(&target) {
                     rec.status = ModuleStatus::Evaluated;
                     rec.evaluation_error = Some(reason.clone());
                     if rec.cycle_root.is_none() {
@@ -361,7 +392,8 @@ impl ScriptRuntime {
             }
             Ok(_) => {
                 let still_async = self
-                    .cyclic_modules
+                    .modules
+                    .cyclic
                     .get(&target)
                     .is_some_and(CyclicModule::is_async_evaluating);
                 if !still_async {
@@ -379,12 +411,12 @@ impl ScriptRuntime {
         stack: &mut Vec<String>,
         mut index: u32,
     ) -> Result<u32, ScriptError> {
-        let Some(status) = self.cyclic_modules.get(key).map(|rec| rec.status) else {
+        let Some(status) = self.modules.cyclic.get(key).map(|rec| rec.status) else {
             return Ok(index);
         };
         match status {
             ModuleStatus::Evaluated => {
-                if let Some(error) = self.cyclic_modules[key].evaluation_error.clone() {
+                if let Some(error) = self.modules.cyclic[key].evaluation_error.clone() {
                     return Err(self.throw_value(error));
                 }
                 return Ok(index);
@@ -394,7 +426,8 @@ impl ScriptRuntime {
         }
         {
             let rec = self
-                .cyclic_modules
+                .modules
+                .cyclic
                 .get_mut(key)
                 .expect("module checked above");
             rec.status = ModuleStatus::Evaluating;
@@ -405,7 +438,7 @@ impl ScriptRuntime {
         index += 1;
         stack.push(key.to_string());
 
-        let deps = self.cyclic_modules[key].dependencies.clone();
+        let deps = self.modules.cyclic[key].dependencies.clone();
         let mut evaluation_list = Vec::new();
         for (dep_key, is_deferred) in deps {
             if is_deferred {
@@ -423,25 +456,26 @@ impl ScriptRuntime {
 
         for req in evaluation_list {
             index = self.inner_module_evaluation(&req, stack, index)?;
-            let Some(req_status) = self.cyclic_modules.get(&req).map(|rec| rec.status) else {
+            let Some(req_status) = self.modules.cyclic.get(&req).map(|rec| rec.status) else {
                 continue;
             };
             let effective_req = if req_status == ModuleStatus::Evaluating {
-                let req_anc = self.cyclic_modules[&req]
+                let req_anc = self.modules.cyclic[&req]
                     .dfs_ancestor_index
                     .expect("evaluating module has ancestor index");
-                if let Some(cur) = self.cyclic_modules.get_mut(key) {
+                if let Some(cur) = self.modules.cyclic.get_mut(key) {
                     let prev = cur.dfs_ancestor_index.unwrap_or(req_anc);
                     cur.dfs_ancestor_index = Some(prev.min(req_anc));
                 }
                 req
             } else {
-                let root = self.cyclic_modules[&req]
+                let root = self.modules.cyclic[&req]
                     .cycle_root
                     .clone()
                     .unwrap_or_else(|| req.clone());
                 if let Some(error) = self
-                    .cyclic_modules
+                    .modules
+                    .cyclic
                     .get(&root)
                     .and_then(|rec| rec.evaluation_error.clone())
                 {
@@ -450,27 +484,28 @@ impl ScriptRuntime {
                 root
             };
             if self
-                .cyclic_modules
+                .modules
+                .cyclic
                 .get(&effective_req)
                 .is_some_and(CyclicModule::is_async_evaluating)
             {
-                if let Some(cur) = self.cyclic_modules.get_mut(key) {
+                if let Some(cur) = self.modules.cyclic.get_mut(key) {
                     cur.pending_async_deps += 1;
                 }
-                if let Some(dep_rec) = self.cyclic_modules.get_mut(&effective_req) {
+                if let Some(dep_rec) = self.modules.cyclic.get_mut(&effective_req) {
                     dep_rec.async_parent_modules.push(key.to_string());
                 }
             }
         }
 
         let (pending_async_deps, has_tla) = {
-            let rec = &self.cyclic_modules[key];
+            let rec = &self.modules.cyclic[key];
             (rec.pending_async_deps, rec.has_tla)
         };
         if pending_async_deps > 0 || has_tla {
             let order = self.next_async_eval_order;
             self.next_async_eval_order += 1;
-            if let Some(rec) = self.cyclic_modules.get_mut(key) {
+            if let Some(rec) = self.modules.cyclic.get_mut(key) {
                 rec.async_eval_order = Some(order);
             }
             if pending_async_deps == 0 {
@@ -478,20 +513,20 @@ impl ScriptRuntime {
             }
         } else {
             let (code, scope, url) = {
-                let rec = &self.cyclic_modules[key];
+                let rec = &self.modules.cyclic[key];
                 (rec.code.clone(), rec.scope.clone(), rec.url.clone())
             };
             let _ = self.run_module_code_step(code, scope, url)?;
         }
 
         let is_scc_root = {
-            let rec = &self.cyclic_modules[key];
+            let rec = &self.modules.cyclic[key];
             rec.dfs_ancestor_index == rec.dfs_index
         };
         if is_scc_root {
             loop {
                 let popped = stack.pop().expect("scc root is on stack");
-                if let Some(rec) = self.cyclic_modules.get_mut(&popped) {
+                if let Some(rec) = self.modules.cyclic.get_mut(&popped) {
                     rec.cycle_root = Some(key.to_string());
                     if rec.async_eval_order.is_none() {
                         rec.status = ModuleStatus::Evaluated;
@@ -510,7 +545,7 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn execute_async_module(&mut self, key: &str) -> Result<(), ScriptError> {
         let (code, scope, url) = {
-            let rec = &self.cyclic_modules[key];
+            let rec = &self.modules.cyclic[key];
             (rec.code.clone(), rec.scope.clone(), rec.url.clone())
         };
         let promise = match self.run_module_code_step(code, scope, url) {
@@ -563,7 +598,8 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn gather_available_ancestors(&mut self, key: &str, exec_list: &mut Vec<String>) {
         let parents = self
-            .cyclic_modules
+            .modules
+            .cyclic
             .get(key)
             .map(|rec| rec.async_parent_modules.clone())
             .unwrap_or_default();
@@ -572,16 +608,17 @@ impl ScriptRuntime {
                 continue;
             }
             let root_has_error = self
-                .cyclic_modules
+                .modules
+                .cyclic
                 .get(&parent)
                 .and_then(|rec| rec.cycle_root.as_deref())
-                .and_then(|root| self.cyclic_modules.get(root))
+                .and_then(|root| self.modules.cyclic.get(root))
                 .is_some_and(|root_rec| root_rec.evaluation_error.is_some());
             if root_has_error {
                 continue;
             }
             let (ready, has_tla) = {
-                let Some(rec) = self.cyclic_modules.get_mut(&parent) else {
+                let Some(rec) = self.modules.cyclic.get_mut(&parent) else {
                     continue;
                 };
                 rec.pending_async_deps = rec.pending_async_deps.saturating_sub(1);
@@ -599,7 +636,7 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn async_module_execution_fulfilled(&mut self, key: &str) -> Result<(), ScriptError> {
         let cap = {
-            let Some(rec) = self.cyclic_modules.get_mut(key) else {
+            let Some(rec) = self.modules.cyclic.get_mut(key) else {
                 return Ok(());
             };
             if rec.status == ModuleStatus::Evaluated {
@@ -615,14 +652,16 @@ impl ScriptRuntime {
         let mut exec_list = Vec::new();
         self.gather_available_ancestors(key, &mut exec_list);
         exec_list.sort_by_key(|k| {
-            self.cyclic_modules
+            self.modules
+                .cyclic
                 .get(k)
                 .and_then(|rec| rec.async_eval_order)
                 .unwrap_or(u64::MAX)
         });
         for item in exec_list {
             let Some((status, has_tla)) = self
-                .cyclic_modules
+                .modules
+                .cyclic
                 .get(&item)
                 .map(|rec| (rec.status, rec.has_tla))
             else {
@@ -635,7 +674,7 @@ impl ScriptRuntime {
                 self.execute_async_module(&item)?;
             } else {
                 let (code, scope, url) = {
-                    let rec = &self.cyclic_modules[&item];
+                    let rec = &self.modules.cyclic[&item];
                     (rec.code.clone(), rec.scope.clone(), rec.url.clone())
                 };
                 match self.run_module_code_step(code, scope, url) {
@@ -645,7 +684,7 @@ impl ScriptRuntime {
                     }
                     Ok(_) => {
                         let cap = {
-                            let rec = self.cyclic_modules.get_mut(&item).expect("module exists");
+                            let rec = self.modules.cyclic.get_mut(&item).expect("module exists");
                             rec.async_eval_order = Some(ASYNC_EVAL_DONE);
                             rec.status = ModuleStatus::Evaluated;
                             rec.top_level_capability.clone()
@@ -663,7 +702,7 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn async_module_execution_rejected(&mut self, key: &str, error: Value) {
         let (cap, parents) = {
-            let Some(rec) = self.cyclic_modules.get_mut(key) else {
+            let Some(rec) = self.modules.cyclic.get_mut(key) else {
                 return;
             };
             if rec.status == ModuleStatus::Evaluated {
@@ -689,7 +728,7 @@ impl ScriptRuntime {
         if !seen.insert(key.to_string()) {
             return true;
         }
-        let Some(rec) = self.cyclic_modules.get(key) else {
+        let Some(rec) = self.modules.cyclic.get(key) else {
             return true;
         };
         if self.is_module_scc_evaluated(key) {
@@ -713,16 +752,17 @@ impl ScriptRuntime {
     }
 
     pub(super) fn ensure_deferred_evaluated(&mut self, key: &str) -> Result<(), ScriptError> {
-        let Some(rec) = self.cyclic_modules.get(key) else {
+        let Some(rec) = self.modules.cyclic.get(key) else {
             return Ok(());
         };
         if self.is_module_scc_evaluated(key) {
             let root_key = rec.cycle_root.as_deref().unwrap_or(key);
             if let Some(error) = self
-                .cyclic_modules
+                .modules
+                .cyclic
                 .get(root_key)
                 .and_then(|r| r.evaluation_error.clone())
-                .or_else(|| self.cyclic_modules[key].evaluation_error.clone())
+                .or_else(|| self.modules.cyclic[key].evaluation_error.clone())
             {
                 return Err(self.throw_value(error));
             }
@@ -758,7 +798,7 @@ impl ScriptRuntime {
             &url.to_string(),
             Initiator::default(),
         );
-        if self.module_cache.contains_key(&key) || check.is_err() {
+        if self.modules.cache.contains_key(&key) || check.is_err() {
             return None;
         }
         crate::navigation::read_element_ahead(
@@ -1029,7 +1069,7 @@ impl ScriptRuntime {
             let known = url.resolve(target).is_ok_and(|asked| {
                 let loaded = self.resolved_module_urls.get(&asked.to_string());
                 let key = module_cache_key(loaded.unwrap_or(&asked), kind);
-                graph.records.contains_key(&key) || self.module_cache.contains_key(&key)
+                graph.records.contains_key(&key) || self.modules.cache.contains_key(&key)
             });
             if !known {
                 loader.read_ahead(&url, target);
@@ -1049,7 +1089,7 @@ impl ScriptRuntime {
                     ));
                 }
                 if !graph.records.contains_key(&dependency)
-                    && !self.module_cache.contains_key(&dependency)
+                    && !self.modules.cache.contains_key(&dependency)
                 {
                     graph.order.push(dependency.clone());
                     graph.records.insert(
@@ -1076,7 +1116,7 @@ impl ScriptRuntime {
                     .get(&resolved_req.to_string())
                     .unwrap_or(resolved_req);
                 let dep = module_cache_key(final_url, &kind);
-                (graph.records.contains_key(&dep) || self.module_cache.contains_key(&dep))
+                (graph.records.contains_key(&dep) || self.modules.cache.contains_key(&dep))
                     .then_some(dep)
             });
             let dependency = if let Some(existing) = cached_dependency {
@@ -1092,7 +1132,7 @@ impl ScriptRuntime {
                         .insert(resolved_req.to_string(), dependency_url.clone());
                 }
                 let dep = module_cache_key(&dependency_url, &kind);
-                if !graph.records.contains_key(&dep) && !self.module_cache.contains_key(&dep) {
+                if !graph.records.contains_key(&dep) && !self.modules.cache.contains_key(&dep) {
                     if matches!(kind, ast::ImportKind::Script) {
                         let dependency_source = String::from_utf8(bytes).map_err(|_| {
                             runtime_error(format!("module {} is not UTF-8", dependency_url.path()))
@@ -1130,7 +1170,7 @@ impl ScriptRuntime {
         name: &str,
         visiting: &mut Vec<(String, String)>,
     ) -> ExportResolution {
-        if let Some(namespace) = self.module_cache.get(key) {
+        if let Some(namespace) = self.modules.cache.get(key) {
             return match namespace.values.get(name) {
                 Some(value) => ExportResolution::Found(value.clone()),
                 None => ExportResolution::NotFound,
@@ -1164,7 +1204,8 @@ impl ScriptRuntime {
                     return ExportResolution::NotFound;
                 };
                 if let Some(cached) = self
-                    .module_cache
+                    .modules
+                    .cache
                     .get(source)
                     .or_else(|| graph.namespaces.get(source))
                 {
@@ -1183,7 +1224,8 @@ impl ScriptRuntime {
                     .get(source)
                     .and_then(|r| r.module_source.clone())
                     .or_else(|| {
-                        self.module_cache
+                        self.modules
+                            .cache
                             .get(source)
                             .and_then(|ns| ns.module_source.clone())
                     })
@@ -1228,7 +1270,7 @@ impl ScriptRuntime {
         key: &str,
         visiting: &mut Vec<(String, String)>,
     ) -> Result<BTreeMap<String, Value>, ScriptError> {
-        if let Some(namespace) = self.module_cache.get(key) {
+        if let Some(namespace) = self.modules.cache.get(key) {
             return Ok(namespace.values.clone());
         }
         let Some(record) = graph.records.get(key) else {
@@ -1366,7 +1408,8 @@ impl ScriptRuntime {
                             }
                             ast::ImportBinding::Namespace(_) => {
                                 if let Some(cached) = self
-                                    .module_cache
+                                    .modules
+                                    .cache
                                     .get(&source)
                                     .or_else(|| graph.namespaces.get(&source))
                                 {
@@ -1392,7 +1435,8 @@ impl ScriptRuntime {
                                     .get(&source)
                                     .and_then(|r| r.module_source.clone())
                                     .or_else(|| {
-                                        self.module_cache
+                                        self.modules
+                                            .cache
                                             .get(&source)
                                             .and_then(|ns| ns.module_source.clone())
                                     }) {

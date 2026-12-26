@@ -1686,6 +1686,9 @@ impl std::fmt::Debug for ObjectTemplate {
 pub(super) const JIT_FLAG_ORDINARY: u8 = 1;
 pub(super) const JIT_FLAG_PROXY: u8 = 2;
 pub(super) const JIT_FLAG_NO_PROTO_IC: u8 = 4;
+// objects built by host code without a realm at hand inherit from Object.prototype
+const JIT_FLAG_ORPHAN: u8 = 8;
+const ORPHAN_FLAGS: u8 = JIT_FLAG_ORPHAN | JIT_FLAG_NO_PROTO_IC;
 
 #[inline(always)]
 fn class_jit_flags(class: &ObjectClass) -> u8 {
@@ -1720,9 +1723,9 @@ pub(super) struct JsObject {
     // cached shape id and class flags sit in existing padding for inline JIT checks
     pub(super) shape_id: u32,
     pub(super) jit_flags: u8,
-    // objects built by host code without a realm at hand inherit from Object.prototype
-    orphan: bool,
     pub(super) extensible: bool,
+    // the realm a function calls into, zero for the page's own
+    pub(super) realm: u16,
     pub(super) class: ObjectClass,
 }
 
@@ -1768,8 +1771,7 @@ impl JsObject {
 
     #[inline(always)]
     pub(super) fn set_class(&mut self, class: ObjectClass) {
-        self.jit_flags =
-            class_jit_flags(&class) | if self.orphan { JIT_FLAG_NO_PROTO_IC } else { 0 };
+        self.jit_flags = class_jit_flags(&class) | if self.is_orphan() { ORPHAN_FLAGS } else { 0 };
         self.class = class;
     }
 
@@ -1781,9 +1783,9 @@ impl JsObject {
             properties: Properties::default(),
             prototype: None,
             shape_id,
-            jit_flags: JIT_FLAG_ORDINARY | JIT_FLAG_NO_PROTO_IC,
-            orphan: true,
+            jit_flags: JIT_FLAG_ORDINARY | ORPHAN_FLAGS,
             extensible: true,
+            realm: 0,
             class: ObjectClass::Ordinary,
         }
     }
@@ -1793,7 +1795,6 @@ impl JsObject {
         Self {
             prototype,
             jit_flags,
-            orphan: false,
             class,
             ..Self::new()
         }
@@ -1813,8 +1814,8 @@ impl JsObject {
             prototype,
             shape_id,
             jit_flags: JIT_FLAG_ORDINARY,
-            orphan: false,
             extensible: true,
+            realm: 0,
             class: ObjectClass::Ordinary,
         }
     }
@@ -1833,8 +1834,8 @@ impl JsObject {
             prototype,
             shape_id,
             jit_flags: JIT_FLAG_ORDINARY,
-            orphan: false,
             extensible: true,
+            realm: 0,
             class: ObjectClass::Ordinary,
         }
     }
@@ -1864,15 +1865,15 @@ impl JsObject {
             prototype,
             shape_id,
             jit_flags: JIT_FLAG_ORDINARY,
-            orphan: false,
             extensible: true,
+            realm: 0,
             class: ObjectClass::Ordinary,
         }
     }
 
     #[inline(always)]
     pub(super) fn is_orphan(&self) -> bool {
-        self.orphan
+        self.jit_flags & JIT_FLAG_ORPHAN != 0
     }
 
     pub(super) fn from_shape_orphan(shape: Rc<Shape>, slots: Vec<Slot>) -> Self {
@@ -1883,9 +1884,9 @@ impl JsObject {
             properties: Properties::from_vec(slots),
             prototype: None,
             shape_id,
-            jit_flags: JIT_FLAG_ORDINARY | JIT_FLAG_NO_PROTO_IC,
-            orphan: true,
+            jit_flags: JIT_FLAG_ORDINARY | ORPHAN_FLAGS,
             extensible: true,
+            realm: 0,
             class: ObjectClass::Ordinary,
         }
     }
@@ -1913,8 +1914,8 @@ impl JsObject {
                 prototype: template.prototype.clone(),
                 shape_id: template.shape.id,
                 jit_flags: template.jit_flags,
-                orphan: template.orphan,
                 extensible: template.extensible,
+                realm: 0,
                 class: template.class.clone(),
             };
         }
@@ -1926,8 +1927,8 @@ impl JsObject {
             prototype: template.prototype.clone(),
             shape_id,
             jit_flags: template.jit_flags,
-            orphan: template.orphan,
             extensible: template.extensible,
+            realm: 0,
             class: template.class.clone(),
         };
         for (key, property) in template.shape.keys.iter().zip(properties) {
@@ -1969,7 +1970,7 @@ impl JsObject {
                 }),
             };
         }
-        if self.orphan {
+        if self.is_orphan() {
             return None;
         }
         let mut proto = self.prototype.as_ref();
@@ -1994,7 +1995,7 @@ impl JsObject {
                     }),
                 };
             }
-            if borrowed.orphan {
+            if borrowed.is_orphan() {
                 return None;
             }
             proto = borrowed.prototype.as_ref();
@@ -2047,7 +2048,7 @@ impl JsObject {
             return;
         }
         let Some(first_proto) = self.prototype.clone() else {
-            if !self.orphan {
+            if !self.is_orphan() {
                 ic.replace_or_insert(
                     |existing| {
                         matches!(existing, IcEntry::Missing { receiver, .. } if receiver.matches(shape_ptr))
@@ -2128,7 +2129,7 @@ impl JsObject {
                 return;
             }
             if object.prototype.is_none() {
-                if !object.orphan && !self.orphan {
+                if !object.is_orphan() && !self.is_orphan() {
                     let entry = if depth == 0 {
                         IcEntry::Missing {
                             receiver: ShapePin::new(&self.shape),
@@ -2169,7 +2170,7 @@ impl JsObject {
                 }
                 return;
             }
-            if object.orphan {
+            if object.is_orphan() {
                 ic.note_uncacheable();
                 return;
             }
@@ -2437,7 +2438,7 @@ impl JsObject {
             }
             return Ok(());
         }
-        if !self.extensible || self.orphan {
+        if !self.extensible || self.is_orphan() {
             return Err(value);
         }
         if let Some(proto) = &self.prototype {
@@ -2454,7 +2455,7 @@ impl JsObject {
                     return Err(value);
                 }
             } else if borrowed.prototype.is_some()
-                || borrowed.orphan
+                || borrowed.is_orphan()
                 || !matches!(borrowed.class, ObjectClass::Ordinary)
                 || borrowed
                     .shape
@@ -2565,7 +2566,7 @@ impl JsObject {
                 IcEntry::Missing { receiver, proto }
                     if receiver.matches(shape_ptr)
                         && !matches!(self.class, ObjectClass::String(_))
-                        && !self.orphan
+                        && !self.is_orphan()
                         && Self::check_missing_proto_fast(
                             heap,
                             &self.prototype,
@@ -2578,7 +2579,7 @@ impl JsObject {
                 IcEntry::DeepMissing { receiver, chain } => {
                     if receiver.matches(shape_ptr)
                         && !matches!(self.class, ObjectClass::String(_))
-                        && !self.orphan
+                        && !self.is_orphan()
                         && let Some(prototype) = &self.prototype
                         && Self::check_deep_missing_fast(heap, prototype, &chain.chain)
                     {
@@ -2636,7 +2637,7 @@ impl JsObject {
                 IcEntry::OwnAdd { from, to, proto } => {
                     if from.matches(shape_ptr)
                         && self.extensible
-                        && !self.orphan
+                        && !self.is_orphan()
                         && Self::check_missing_proto_fast(
                             heap,
                             &self.prototype,
@@ -2740,7 +2741,7 @@ impl JsObject {
                     return false;
                 };
                 borrowed.prototype.is_none()
-                    && !borrowed.orphan
+                    && !borrowed.is_orphan()
                     && !matches!(
                         borrowed.class,
                         ObjectClass::Proxy(_)
@@ -2769,7 +2770,7 @@ impl JsObject {
             let Some(borrowed) = (unsafe { heap.object_ref(cursor) }) else {
                 return false;
             };
-            if borrowed.orphan
+            if borrowed.is_orphan()
                 || matches!(
                     borrowed.class,
                     ObjectClass::Proxy(_)
@@ -2919,7 +2920,7 @@ impl JsObject {
             return;
         }
         let Some(first_proto) = self.prototype.clone() else {
-            if !self.orphan {
+            if !self.is_orphan() {
                 ic.replace_or_insert(
                     |existing| {
                         matches!(existing, IcEntry::Missing { receiver, .. } if receiver.matches(shape_ptr))
@@ -3000,7 +3001,7 @@ impl JsObject {
                 return;
             }
             if object.prototype.is_none() {
-                if !object.orphan && !self.orphan {
+                if !object.is_orphan() && !self.is_orphan() {
                     let entry = if depth == 0 {
                         IcEntry::Missing {
                             receiver: ShapePin::new(&self.shape),
@@ -3038,7 +3039,7 @@ impl JsObject {
                 }
                 return;
             }
-            if object.orphan {
+            if object.is_orphan() {
                 ic.note_uncacheable();
                 return;
             }
@@ -3070,13 +3071,13 @@ impl JsObject {
             && self.shape.keys.len() == from.keys.len() + 1
             && index == from.keys.len()
             && attrs == ATTR_DATA
-            && !self.orphan
+            && !self.is_orphan()
         {
             let proto_guard = match &self.prototype {
                 None => Some(None),
                 Some(proto) => proto.try_borrow().ok().and_then(|borrowed| {
                     (borrowed.prototype.is_none()
-                        && !borrowed.orphan
+                        && !borrowed.is_orphan()
                         && !borrowed.shape.own
                         && !matches!(
                             borrowed.class,
@@ -3196,8 +3197,8 @@ impl JsObject {
             prototype,
             shape_id: template.shape.id,
             jit_flags,
-            orphan: false,
             extensible: true,
+            realm: 0,
             class,
         }
     }
@@ -3235,8 +3236,8 @@ impl JsObject {
             prototype,
             shape_id: template.shape.id,
             jit_flags,
-            orphan: false,
             extensible: true,
+            realm: 0,
             class,
         }
     }
@@ -3257,7 +3258,7 @@ impl JsObject {
         &self,
         intrinsics: &super::realm::Intrinsics,
     ) -> Option<ObjectHandle> {
-        if (self.jit_flags & JIT_FLAG_NO_PROTO_IC) == 0 && !self.orphan {
+        if (self.jit_flags & JIT_FLAG_NO_PROTO_IC) == 0 {
             return self.prototype.clone();
         }
         self.prototype_or_slow(intrinsics)
@@ -3268,7 +3269,9 @@ impl JsObject {
     fn prototype_or_slow(&self, intrinsics: &super::realm::Intrinsics) -> Option<ObjectHandle> {
         if let ObjectClass::ArrayProto(array) = &self.class {
             return match array.borrow().prototype() {
-                None => Some(intrinsics.array_prototype.clone()),
+                None => {
+                    (self.prototype.clone()).or_else(|| Some(intrinsics.array_prototype.clone()))
+                }
                 Some(prototype) => prototype.clone(),
             };
         }
@@ -3285,7 +3288,7 @@ impl JsObject {
         }
         match &self.prototype {
             Some(prototype) => Some(prototype.clone()),
-            None if self.orphan => Some(match &self.class {
+            None if self.is_orphan() => Some(match &self.class {
                 ObjectClass::FileSystem(object) => object.prototype(&intrinsics.file_system),
                 ObjectClass::Transfer(object) => intrinsics.hosts[object.interface()].clone(),
                 ObjectClass::CryptoKey(_) => intrinsics.navigator_apis.crypto_key.clone(),
@@ -3321,7 +3324,7 @@ impl JsObject {
 
     // a host-built object of a class, whose prototype comes from the realm that reads it
     pub(super) fn with_class(class: ObjectClass) -> Self {
-        let jit_flags = class_jit_flags(&class) | JIT_FLAG_NO_PROTO_IC;
+        let jit_flags = class_jit_flags(&class) | ORPHAN_FLAGS;
         Self {
             jit_flags,
             class,
@@ -3336,7 +3339,6 @@ impl JsObject {
 
     pub(super) fn set_prototype(&mut self, prototype: Option<ObjectHandle>) {
         self.prototype = prototype;
-        self.orphan = false;
         self.jit_flags = class_jit_flags(&self.class);
     }
 

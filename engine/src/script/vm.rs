@@ -360,6 +360,8 @@ impl AsyncGeneratorData {
 }
 
 pub(super) struct AsyncFunctionData {
+    // whose code it runs, whichever realm settles what it awaits
+    pub(super) realm: u16,
     pub(super) frame: Option<Box<Frame>>,
     pub(super) promise: PromiseHandle,
     // set when the function is an async generator waiting on an await
@@ -862,6 +864,7 @@ impl ScriptRuntime {
                 // module evaluation inspects and propagates rejection directly
                 promise.borrow_mut().handled = true;
                 let state = Rc::new(RefCell::new(AsyncFunctionData {
+                    realm: self.active_realm,
                     frame: Some(frame),
                     promise: promise.clone(),
                     generator: None,
@@ -2774,11 +2777,17 @@ impl ScriptRuntime {
                 let ObjectClass::Function(closure) = &borrowed.class else {
                     return false;
                 };
+                if borrowed.realm != self.active_realm {
+                    return false;
+                }
                 closure.clone()
             } else {
                 let Ok(borrowed) = object.try_borrow() else {
                     return false;
                 };
+                if borrowed.realm != self.active_realm {
+                    return false;
+                }
                 let ObjectClass::Function(closure) = &borrowed.class else {
                     return false;
                 };
@@ -2786,8 +2795,7 @@ impl ScriptRuntime {
             }
         };
         let code = closure.code.clone();
-        if !self.extra_realms.is_empty()
-            || code.reads_arguments
+        if code.reads_arguments
             || code.self_scope.is_some()
             || code.is_generator
             || code.is_async
@@ -2811,7 +2819,7 @@ impl ScriptRuntime {
         } else if code.strict || code.kind == FunctionKind::Arrow {
             this
         } else if matches!(this, Value::Undefined | Value::Null) {
-            Value::Window
+            self.global_this_value()
         } else if super::operations::is_primitive(&this) {
             match self.coerce_object(this) {
                 Ok(object) => object,
@@ -3251,9 +3259,6 @@ impl ScriptRuntime {
         count: usize,
         method: bool,
     ) -> Result<FastNativeCall, ScriptError> {
-        if !self.extra_realms.is_empty() {
-            return Ok(FastNativeCall::NotHandled);
-        }
         let Some(arg_start) = self.vm_stack.len().checked_sub(count) else {
             return Ok(FastNativeCall::NotHandled);
         };
@@ -3284,6 +3289,9 @@ impl ScriptRuntime {
                 let Some(borrowed) = (unsafe { heap.object_ref(object) }) else {
                     return Ok(FastNativeCall::NotHandled);
                 };
+                if borrowed.realm != self.active_realm {
+                    return Ok(FastNativeCall::NotHandled);
+                }
                 match &borrowed.class {
                     ObjectClass::Bound(bound) if bound.arguments.len() + count <= 16 => {
                         HotNative::Bound
@@ -3345,7 +3353,7 @@ impl ScriptRuntime {
                         Native::Dom(member)
                             if method
                                 && count <= 4
-                                && self.custom_definitions.is_empty()
+                                && !self.has_custom_elements()
                                 && member.is_hot() =>
                         {
                             HotNative::Dom(*member)
@@ -3462,7 +3470,7 @@ impl ScriptRuntime {
                 let Some(array) = (unsafe { heap.array_mut(&array_handle) }) else {
                     return Ok(FastNativeCall::NotHandled);
                 };
-                if array.extra.is_some()
+                if !array.is_plain_in(self.active_realm)
                     || !self.array_protos_clean(heap)
                     || array.values.len().saturating_add(count) > MAX_RUNTIME_ARRAY_LENGTH
                 {
@@ -3496,7 +3504,7 @@ impl ScriptRuntime {
                 let Some(array) = (unsafe { heap.array_mut(&array_handle) }) else {
                     return Ok(FastNativeCall::NotHandled);
                 };
-                if array.extra.is_some() || !self.array_protos_clean(heap) {
+                if !array.is_plain_in(self.active_realm) || !self.array_protos_clean(heap) {
                     return Ok(FastNativeCall::NotHandled);
                 }
                 let value = array.values.pop().unwrap_or(Value::Undefined).filled();
@@ -3658,7 +3666,9 @@ impl ScriptRuntime {
                 if cache.is_array_length() {
                     unsafe { heap.array_ref(array) }
                         .map(|a| IcGetHit::Value(Value::Number(a.logical_len() as f64)))
-                } else if unsafe { heap.array_ref(array) }.is_some_and(|a| a.extra.is_none()) {
+                } else if unsafe { heap.array_ref(array) }
+                    .is_some_and(|a| a.is_plain_in(self.active_realm))
+                {
                     JsObject::ic_array_get_fast(heap, &self.intrinsics.array_prototype, cache)
                         .map(IcGetHit::Value)
                 } else {
@@ -3732,7 +3742,7 @@ impl ScriptRuntime {
                 let Some(data) = (unsafe { heap.array_mut(array) }) else {
                     return Err(value);
                 };
-                if data.extra.is_some() {
+                if !data.is_plain_in(self.active_realm) {
                     return Err(value);
                 }
                 let len = data.values.len();
@@ -4163,9 +4173,6 @@ impl ScriptRuntime {
         safepoint_at: &mut u64,
     ) -> Result<Option<RunResult>, ScriptError> {
         loop {
-            if !self.extra_realms.is_empty() {
-                return Ok(None);
-            }
             let code_ref = unsafe { &**code };
             let jit_opt = if let Some(cached) = code_ref.jit_code.get_cached() {
                 cached
@@ -4676,10 +4683,6 @@ impl ScriptRuntime {
             }
             Op::NewArray => {
                 let array = unsafe { &*heap_ptr }.alloc_array_fast(ArrayData::default());
-                if self.active_realm != 0 {
-                    array.borrow_mut().extra_mut().prototype =
-                        Some(Some(self.intrinsics.array_prototype.clone()));
-                }
                 unsafe { push_unchecked(&mut self.vm_stack, Value::Array(array)) };
             }
             Op::ArrayPush => {
@@ -5685,8 +5688,8 @@ impl ScriptRuntime {
             Op::GetIterator(callsite) => {
                 let fast = if let Some(Value::Array(array)) = self.vm_stack.last() {
                     let heap = unsafe { &*heap_ptr };
-                    let plain_array =
-                        unsafe { heap.array_ref(array) }.is_some_and(|a| a.extra.is_none());
+                    let plain_array = unsafe { heap.array_ref(array) }
+                        .is_some_and(|a| a.is_plain_in(self.active_realm));
                     let proto_ok = plain_array
                         && unsafe { heap.object_ref(&self.intrinsics.array_prototype) }
                             .is_some_and(|p| {
@@ -6134,10 +6137,6 @@ impl ScriptRuntime {
             self.vm_stack.split_off(start)
         };
         let array = heap.alloc_array_fast(ArrayData::from(values));
-        if self.active_realm != 0 {
-            array.borrow_mut().extra_mut().prototype =
-                Some(Some(self.intrinsics.array_prototype.clone()));
-        }
         self.vm_stack.push(Value::Array(array));
     }
 
@@ -6611,7 +6610,7 @@ impl ScriptRuntime {
                 let Some(data) = (unsafe { heap.array_mut(array) }) else {
                     return Err(value);
                 };
-                if data.extra.is_some() {
+                if !data.is_plain_in(self.active_realm) {
                     return Err(value);
                 }
                 let len = data.values.len();
@@ -6866,7 +6865,7 @@ impl ScriptRuntime {
     #[inline]
     pub(super) fn jit_get_global_fast(&self, key: &str) -> Option<(Value, bool)> {
         if self.active_realm != 0 {
-            return None;
+            return self.frame_global_fast(key).map(|value| (value, false));
         }
         let global = self.global.borrow();
         if global.lexicals.is_empty() || !global.lexicals.contains(key) {
@@ -6891,6 +6890,37 @@ impl ScriptRuntime {
             }
         } else {
             None
+        }
+    }
+
+    // a plain global of the frame whose code runs, found on its global object or what that
+    // inherits from
+    fn frame_global_fast(&self, key: &str) -> Option<Value> {
+        let global = self.global.borrow();
+        if !global.lexicals.is_empty() && global.lexicals.contains(key) {
+            return (global
+                .values
+                .get(&super::operations::global_lexical_key(key)))
+            .filter(|value| !matches!(value, Value::Uninitialized))
+            .map(Value::resolve);
+        }
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        let mut holder = &self.active_extra_realm()?.global_object;
+        loop {
+            // safety: nothing here writes to the heap
+            let object = unsafe { heap.object_ref(holder) }?;
+            if (object.jit_flags & super::object::JIT_FLAG_PROXY) != 0 {
+                return None;
+            }
+            if let Some(property) = object.property(key) {
+                return match property.slot {
+                    Slot::Data(value) if !matches!(value, Value::Uninitialized) => {
+                        Some(value.resolve())
+                    }
+                    _ => None,
+                };
+            }
+            holder = object.own_prototype()?;
         }
     }
 
@@ -6926,7 +6956,8 @@ impl ScriptRuntime {
         let Value::Array(array) = slot else {
             return false;
         };
-        let plain = unsafe { heap.array_ref(array) }.is_some_and(|a| a.extra.is_none());
+        let plain =
+            unsafe { heap.array_ref(array) }.is_some_and(|a| a.is_plain_in(self.active_realm));
         let proto_ok = plain
             && unsafe { heap.object_ref(&self.intrinsics.array_prototype) }
                 .is_some_and(|p| p.array_iterator_intact(&self.intrinsics.array_values));
@@ -7954,10 +7985,6 @@ impl ScriptRuntime {
             }
             Op::NewArray => {
                 let array = heap.alloc_array_fast(ArrayData::default());
-                if self.active_realm != 0 {
-                    array.borrow_mut().extra_mut().prototype =
-                        Some(Some(self.intrinsics.array_prototype.clone()));
-                }
                 self.vm_stack.push(Value::Array(array));
             }
             Op::MakeArray(count) => {
@@ -7969,10 +7996,6 @@ impl ScriptRuntime {
                     self.vm_stack.split_off(start)
                 };
                 let array = heap.alloc_array_fast(ArrayData::from(values));
-                if self.active_realm != 0 {
-                    array.borrow_mut().extra_mut().prototype =
-                        Some(Some(self.intrinsics.array_prototype.clone()));
-                }
                 self.vm_stack.push(Value::Array(array));
             }
             Op::ArrayPush => {
@@ -8186,8 +8209,8 @@ impl ScriptRuntime {
             }
             Op::GetIterator(callsite) => {
                 let fast = if let Some(Value::Array(array)) = self.vm_stack.last() {
-                    let plain_array =
-                        unsafe { heap.array_ref(array) }.is_some_and(|a| a.extra.is_none());
+                    let plain_array = unsafe { heap.array_ref(array) }
+                        .is_some_and(|a| a.is_plain_in(self.active_realm));
                     let proto_ok = plain_array
                         && unsafe { heap.object_ref(&self.intrinsics.array_prototype) }
                             .is_some_and(|p| {
@@ -8544,7 +8567,9 @@ impl ScriptRuntime {
                 Value::Array(array) => {
                     if &*key == "length" {
                         cache.record_array_length();
-                    } else if array.borrow().extra.is_none() && key.parse::<usize>().is_err() {
+                    } else if array.borrow().is_plain_in(self.active_realm)
+                        && key.parse::<usize>().is_err()
+                    {
                         JsObject::record_array_method_ic(
                             &self.intrinsics.array_prototype,
                             &key,
@@ -8577,12 +8602,12 @@ impl ScriptRuntime {
                 arguments,
             } => {
                 if arguments.is_empty()
-                    && self.extra_realms.is_empty()
-                    && self.custom_definitions.is_empty()
+                    && !self.has_custom_elements()
                     && let Value::Object(obj) = &callee
                     && let Some(member) = unsafe {
                         (&*super::heap::heap_ptr(self.heap_id))
                             .object_ref(obj)
+                            .filter(|o| o.realm == self.active_realm)
                             .and_then(|o| match &o.class {
                                 ObjectClass::Native(n) => match n.as_ref() {
                                     Native::Dom(m) if m.is_hot() => Some(*m),
@@ -11639,7 +11664,8 @@ impl ScriptRuntime {
         } else {
             frame.extra_mut().resume = Some((mode, value));
         }
-        match self.run(*frame) {
+        let realm = self.frame_realm_of(&frame);
+        match self.with_realm(realm, |runtime| runtime.run(*frame)) {
             Ok(RunResult::Yield(value, frame)) => {
                 *state.borrow_mut() = GeneratorState::Suspended(frame);
                 Ok(self.iterator_result(value, false))
@@ -11668,6 +11694,7 @@ impl ScriptRuntime {
     fn start_async(&mut self, frame: Frame) -> Result<Value, ScriptError> {
         let promise = new_promise(PromiseOutcome::Pending);
         let state = Rc::new(RefCell::new(AsyncFunctionData {
+            realm: self.active_realm,
             frame: Some(Box::new(frame)),
             promise: promise.clone(),
             generator: None,
@@ -11819,6 +11846,7 @@ impl ScriptRuntime {
                 data.borrow_mut().awaiting = true;
                 let promise = new_promise(PromiseOutcome::Pending);
                 let state = Rc::new(RefCell::new(AsyncFunctionData {
+                    realm: self.active_realm,
                     frame: Some(frame),
                     promise,
                     generator: Some(data.clone()),
@@ -11868,7 +11896,8 @@ impl ScriptRuntime {
         if resume.is_some() {
             frame.extra_mut().resume = resume;
         }
-        let outcome = self.run(frame);
+        let realm = self.frame_realm_of(&frame);
+        let outcome = self.with_realm(realm, |runtime| runtime.run(frame));
         let request = data.borrow_mut().queue.pop_front();
         match outcome {
             Ok(RunResult::Yield(value, frame)) => {
@@ -11899,6 +11928,7 @@ impl ScriptRuntime {
                 data.borrow_mut().awaiting = true;
                 let promise = new_promise(PromiseOutcome::Pending);
                 let state = Rc::new(RefCell::new(AsyncFunctionData {
+                    realm: self.active_realm,
                     frame: Some(frame),
                     promise,
                     generator: Some(data.clone()),
@@ -11923,6 +11953,14 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    // the realm of the function a suspended frame runs
+    fn frame_realm_of(&self, frame: &Frame) -> u16 {
+        match &frame.function {
+            Value::Object(function) => self.object_realm(function),
+            _ => self.active_realm,
+        }
+    }
+
     // resumes a suspended async frame after the awaited promise settled
     pub(super) fn async_resume(
         &mut self,
@@ -11930,6 +11968,12 @@ impl ScriptRuntime {
         value: Value,
         rejected: bool,
     ) -> Result<(), ScriptError> {
+        let realm = state.borrow().realm;
+        if realm != self.active_realm {
+            return self.with_realm(realm, |runtime| {
+                runtime.async_resume(state, value, rejected)
+            });
+        }
         let mode = if rejected {
             ResumeMode::Throw
         } else if state.borrow().await_return {

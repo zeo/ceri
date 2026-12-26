@@ -86,6 +86,7 @@ pub(super) struct FrameWindow {
     pub(super) opened: u64,
     pub(super) selection: SelectionHandle,
     pub(super) reported_selection: SelectionSnapshot,
+    pub(super) custom_registry: Value,
 }
 
 impl FrameWindow {
@@ -198,6 +199,7 @@ impl ScriptRuntime {
             self.event_listeners.remove(&ListenerTarget::Object(id));
             if let Some((realm, document)) = frame.realm.zip(frame.document) {
                 self.retire_realm(realm);
+                self.forget_definitions(document.id);
                 self.quiet_document(document.id);
                 self.move_wrappers(document.id, realm, 0);
             }
@@ -238,10 +240,9 @@ impl ScriptRuntime {
         if let Some(extra) = &mut self.extra_realms[realm as usize - 1] {
             extra.retired = true;
         }
-        let realms = self.realm_of_object.borrow();
         self.tasks.retain(|task| {
             !matches!(&task.callback, Value::Object(callback)
-                if realms.get(callback) == Some(&realm))
+                if callback.borrow().realm == realm)
         });
     }
 
@@ -758,6 +759,7 @@ impl ScriptRuntime {
                 loaded_at: self.document.borrow().change_stamp(),
                 document,
                 realm: None,
+                custom_registry: Value::Undefined,
                 scripts: source.scripts,
                 load_pending,
                 left: false,
@@ -1177,7 +1179,7 @@ impl ScriptRuntime {
             let document = self.document.borrow();
             let root = document.shadow_including_root(node);
             let served = self.frame_policy(owner).map(String::from);
-            let written = document.snapshot_document(root).meta_policies();
+            let written = document.meta_policies_of(root);
             for policy in served.into_iter().chain(written) {
                 Rc::make_mut(&mut policies).add(&policy);
             }
@@ -1313,6 +1315,15 @@ impl ScriptRuntime {
                     members.push((name, Slot::accessor(Some(getter), None)));
                     continue;
                 }
+                "customElements" => {
+                    let registry = Value::Object(super::wake_lock::instance(
+                        &self.intrinsics.navigator_apis.custom_elements,
+                    ));
+                    if let Some(frame) = self.frame_windows.get_mut(&owner) {
+                        frame.custom_registry = registry.clone();
+                    }
+                    registry
+                }
                 "matchMedia" => {
                     self.native_function(Native::Frame(FrameMethod::MatchMedia(owner)), name, 1)
                 }
@@ -1421,6 +1432,9 @@ impl ScriptRuntime {
             {
                 self.run_script_element(node).map(drop)
             }
+            // a module runs before the document's load, which waits for it
+            crate::dom::ScriptSource::ExternalModule(_)
+            | crate::dom::ScriptSource::InlineModule(_) => self.run_script_element(node).map(drop),
             source => {
                 self.start_script(node, source);
                 Ok(())
@@ -2309,5 +2323,114 @@ mod tests {
             .expect("another");
         runtime.advance_time(10).expect("time");
         assert_eq!(runtime.logs().last().map(String::as_str), Some("true"));
+    }
+
+    #[test]
+    fn hot_code_of_a_frame_and_its_page_keep_their_own_globals_and_arrays() {
+        let (_, logs) = page(
+            r#"<iframe id="f" srcdoc="<script>
+                var tag = 'frame'; let step = 1; const list = [];
+                function self_() { return this }
+                function name() { return tag }
+                function add(n) { const out = []; for (let i = 0; i < n; i++) { out.push(i); step += 0 } return out }
+                function each(back, n) { let last; for (let i = 0; i < n; i++) last = back(); return last }
+            </script>"></iframe>"#,
+            "var tag = 'page'; function mine() { return tag } function whole() { return this } function made() { return [1] }
+             f.onload = () => {
+                const w = f.contentWindow; let a, b, c, d;
+                for (let i = 0; i < 3000; i++) { a = w.name(); b = mine(); c = w.self_(); d = w.add(3); [w.name, mine][i % 2]() }
+                console.log(a, b, c === w, whole() === window, c === window);
+                console.log(d.length, d instanceof Array, d instanceof w.Array, Array.isArray(d), d.concat([9]).join());
+                console.log(w.each(mine, 3000), w.each(w.name, 3000), w.each(whole, 3000) === window, w.each(w.self_, 3000) === w);
+                console.log(w.each(made, 3000) instanceof Array, w.each(() => w.add(1), 3000) instanceof Array);
+                w.tag = 'changed'; console.log(w.each(w.name, 3000), mine());
+                w.Array.prototype.push = () => 'patched'; console.log(w.add(2).length, made().push(1));
+             }",
+        );
+        assert_eq!(
+            logs,
+            [
+                "frame page true true false",
+                "3 false true true 0,1,2,9",
+                "page frame true true",
+                "true false",
+                "changed page",
+                "0 2",
+            ]
+        );
+    }
+
+    fn page_with_address(html: &str, source: &str) -> Vec<String> {
+        let document = crate::dom::Document::parse(html).expect("document");
+        let mut runtime = ScriptRuntime::with_resources(
+            Rc::new(RefCell::new(document)),
+            crate::ResourceBundle::default(),
+            AppUrl::parse("https://app.ceri.invalid/").expect("address"),
+        );
+        runtime.load_document_frames();
+        runtime.execute(source).expect("page script");
+        for _ in 0..5 {
+            runtime.advance_time(10).expect("time");
+        }
+        runtime.logs().to_vec()
+    }
+
+    #[test]
+    fn modules_of_a_frame_run_before_its_load_and_belong_to_it() {
+        let logs = page_with_address(
+            r#"<iframe id="f" srcdoc="<script type=module>parent.console.log('module', window !== parent)</script>"></iframe>"#,
+            "f.onload = () => console.log('load')",
+        );
+        assert_eq!(logs, ["module true", "load"]);
+    }
+
+    #[test]
+    fn code_of_a_frame_goes_on_in_it_after_an_await() {
+        let (_, logs) = page(
+            r#"<iframe id="f" srcdoc="<p id=here></p><script>
+                async function wait(on) { await on; parent.console.log(!!document.getElementById('here'), window !== parent, [] instanceof Array) }
+                function* count() { yield window !== parent; yield [] instanceof Array }
+            </script>"></iframe>"#,
+            "f.onload = async () => { const w = f.contentWindow; w.wait(Promise.resolve()); w.wait(1); const it = w.count(); console.log(it.next().value, it.next().value) }",
+        );
+        assert_eq!(logs, ["true true", "true true true", "true true true"]);
+    }
+
+    #[test]
+    fn a_frame_defines_custom_elements_of_its_own() {
+        let define = "class A extends HTMLElement {
+                constructor() { super(); this.attachShadow({ mode: 'open' }).append(document.createElement('x-b')) }
+                connectedCallback() { say(this.localName + ' in') }
+                disconnectedCallback() { say(this.localName + ' out') }
+                static observedAttributes = ['k'];
+                attributeChangedCallback(name, old, now) { say(name + now) } }
+            class B extends HTMLElement { connectedCallback() { say('b in') } }
+            customElements.define('x-b', B); customElements.define('x-a', A);
+            const a = document.querySelector('x-a'); a.setAttribute('k', 1);
+            say(a instanceof A, customElements.get('x-a') === A, document.createElement('x-a') instanceof A);
+            a.remove()";
+        let (mut runtime, logs) = page(
+            &format!(
+                r#"<x-a></x-a><iframe id="f" srcdoc="<x-a></x-a><script>const say = (...a) => parent.console.log('frame', ...a); {define}</script>"></iframe>"#
+            ),
+            &format!(
+                "const say = (...a) => console.log('page', ...a); {define}; say(f.contentWindow.customElements !== customElements)"
+            ),
+        );
+        let steps = |who: &str| {
+            ["b in", "x-a in", "k1", "true true true", "x-a out"]
+                .map(|step| format!("{who} {step}"))
+        };
+        for who in ["frame", "page"] {
+            let mut said: Vec<_> = (logs.iter())
+                .filter(|line| line.starts_with(who) && *line != "page true")
+                .cloned()
+                .collect();
+            said[..2].sort();
+            assert_eq!(said, steps(who));
+        }
+        runtime.execute("f.remove()").expect("removed");
+        runtime.advance_time(10).expect("time");
+        assert_eq!(runtime.custom_registered, 2);
     }
 }

@@ -421,7 +421,7 @@ impl ScriptRuntime {
                 let value =
                     self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
                 self.set_attr_value(&record, value);
-                if !self.custom_definitions.is_empty() {
+                if self.has_custom_elements() {
                     self.run_element_reactions()?;
                 }
                 return Ok(Value::Undefined);
@@ -470,7 +470,7 @@ impl ScriptRuntime {
             }
             "setNamedItem" | "setNamedItemNS" => {
                 let old = self.put_attribute(&owner, first, &failed)?;
-                if !self.custom_definitions.is_empty() {
+                if self.has_custom_elements() {
                     self.run_element_reactions()?;
                 }
                 Ok(old)
@@ -498,7 +498,7 @@ impl ScriptRuntime {
                     )));
                 };
                 self.remove_element_attribute(&owner, &record.name);
-                if !self.custom_definitions.is_empty() {
+                if self.has_custom_elements() {
                     self.run_element_reactions()?;
                 }
                 Ok(attr)

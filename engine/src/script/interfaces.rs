@@ -2694,8 +2694,12 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         if member.name() == "createElement"
-            && matches!(this, Value::Document)
-            && !self.custom_definitions.is_empty()
+            && match &this {
+                Value::Document => true,
+                Value::Element(handle) => self.is_document_root(handle.id),
+                _ => false,
+            }
+            && self.has_custom_elements()
         {
             let name = match arguments.first() {
                 Some(name) => self.coerce_string(name.clone())?.to_ascii_lowercase(),
@@ -2706,7 +2710,7 @@ impl ScriptRuntime {
             }
         }
         let result = self.call_dom_member(member, this, arguments);
-        if !self.custom_definitions.is_empty() {
+        if self.has_custom_elements() {
             self.run_element_reactions()?;
         }
         result
@@ -2714,7 +2718,7 @@ impl ScriptRuntime {
 
     #[inline]
     fn create_dom_node_fast(&mut self, member: DomMember, arguments: &[Value]) -> Option<Value> {
-        if !self.custom_definitions.is_empty() {
+        if self.has_custom_elements() {
             return None;
         }
         let created = match member.name() {
@@ -2911,7 +2915,7 @@ impl ScriptRuntime {
         let name = member.name();
         match (this, name, member.access) {
             (Value::Element(handle), "setAttribute", Access::Call) => {
-                if self.custom_definitions.is_empty()
+                if !self.has_custom_elements()
                     && !self.observing_mutations
                     && let (Some(Value::String(attr_s)), Some(val_arg)) =
                         (arguments.first(), arguments.get(1))
@@ -3816,7 +3820,7 @@ impl ScriptRuntime {
                     return Ok(Some(Value::Undefined));
                 }
                 // the rendered size, else the attribute, else the picture's own
-                let sizes = self.in_frame(node, |rt, copy| rt.box_sizes(copy));
+                let sizes = self.in_frame(node, |rt| rt.box_sizes(node));
                 let sizes = sizes.unwrap_or_else(|| self.box_sizes(node));
                 let rendered = sizes.map(|(_, content)| {
                     if horizontal {
@@ -4297,13 +4301,11 @@ impl ScriptRuntime {
             ("elementsFromPoint", Access::Call) => {
                 let x = self.coerce_number(first.clone())?;
                 let y = self.coerce_number(second.clone())?;
-                let elements = match self.read_frame(node, |runtime, nodes| {
-                    let found = runtime.elements_from_point(x, y).into_iter();
-                    found.filter_map(|node| nodes.original(node)).collect()
-                }) {
-                    Some(elements) => elements,
-                    None => self.elements_from_point(x, y),
-                };
+                let elements =
+                    match self.in_frame(node, |runtime| runtime.elements_from_point(x, y)) {
+                        Some(elements) => elements,
+                        None => self.elements_from_point(x, y),
+                    };
                 // the document sees a node inside a shadow tree as its host
                 Self::new_array(
                     elements
@@ -4818,9 +4820,7 @@ impl ScriptRuntime {
             ("elementFromPoint", Access::Call) => {
                 let x = self.coerce_number(first.clone())?;
                 let y = self.coerce_number(second.clone())?;
-                let found = match self.read_frame(node, |runtime, nodes| {
-                    nodes.original(runtime.element_from_point(x, y)?)
-                }) {
+                let found = match self.in_frame(node, |runtime| runtime.element_from_point(x, y)) {
                     Some(found) => found,
                     None => self.element_from_point(x, y),
                 };
@@ -4831,10 +4831,7 @@ impl ScriptRuntime {
             ("caretPositionFromPoint" | "caretRangeFromPoint", Access::Call) if on_document => {
                 let x = self.coerce_number(first.clone())?;
                 let y = self.coerce_number(second.clone())?;
-                let caret = match self.read_frame(node, |runtime, nodes| {
-                    let (node, offset, rect) = runtime.caret_from_point(x, y)?;
-                    Some((nodes.original(node)?, offset, rect))
-                }) {
+                let caret = match self.in_frame(node, |runtime| runtime.caret_from_point(x, y)) {
                     Some(caret) => caret,
                     None => self.caret_from_point(x, y),
                 };

@@ -12,8 +12,8 @@ use crate::css::{
 };
 use crate::font::FontSet;
 use crate::layout::{
-    BoxGeometry, LayoutDocument, Rect, ScrollTarget, Size, layout_with_state, resolve_edges,
-    resolve_margins, used_border,
+    BoxGeometry, LayoutDocument, Rect, Size, layout_with_state, resolve_edges, resolve_margins,
+    used_border,
 };
 
 // what the embedder adds to a layout beyond the document and the runtime's own state
@@ -85,6 +85,7 @@ impl BoxCache {
 // a layout of the document as it stood, shared with the frame and indexed lazily on box reads
 pub(super) struct MeasuredLayout {
     version: u64,
+    rules_version: u64,
     stamp: u64,
     // the sheet it was styled by, which devtools can replace while the document stays
     stylesheet: crate::navigation::SheetIdentity,
@@ -1998,9 +1999,11 @@ impl ScriptRuntime {
             && let Some(last) = measured.as_mut()
             && last.version != version
             && last.stylesheet == *stylesheet
-            && stylesheet
-                .sheet()
-                .ignores_class_changes(&document, last.stamp, last.version)
+            && (last.rules_version == document.rules_version()
+                && document.unwritten_since(document.root(), last.stamp)
+                || stylesheet
+                    .sheet()
+                    .ignores_class_changes(&document, last.stamp, last.version))
         {
             last.version = version;
             last.stamp = document.change_stamp();
@@ -2100,6 +2103,7 @@ impl ScriptRuntime {
             let wake_at = wake.map(|delay| state.clock.saturating_add(delay));
             *self.measured.borrow_mut() = Some(MeasuredLayout {
                 version,
+                rules_version: self.document.borrow().rules_version(),
                 stamp: self.document.borrow().change_stamp(),
                 stylesheet,
                 timeless: crate::css::clock_reads() == reported && state.transitions.is_empty(),
@@ -2229,6 +2233,7 @@ impl ScriptRuntime {
         *self.revealed.borrow_mut() = Default::default();
         *self.measured.borrow_mut() = Some(MeasuredLayout {
             version,
+            rules_version: self.document.borrow().rules_version(),
             stamp: self.document.borrow().change_stamp(),
             stylesheet,
             timeless,
@@ -2455,7 +2460,7 @@ impl ScriptRuntime {
 
     // whether an element has a box to see, as far as a document nobody lays out can tell
     pub(super) fn is_shown(&mut self, node: NodeId) -> bool {
-        if let Some(found) = self.in_frame(node, Self::is_shown) {
+        if let Some(found) = self.in_frame(node, |runtime| runtime.is_shown(node)) {
             return found;
         }
         self.layout_inputs.is_none()
@@ -2487,7 +2492,7 @@ impl ScriptRuntime {
     }
 
     fn renders(&mut self, node: NodeId, opacity: bool, visibility: bool) -> bool {
-        if let Some(found) = self.in_frame(node, |rt, copy| rt.renders(copy, opacity, visibility)) {
+        if let Some(found) = self.in_frame(node, |rt| rt.renders(node, opacity, visibility)) {
             return found;
         }
         if self.node_boxes(node).is_empty() {
@@ -2600,7 +2605,7 @@ impl ScriptRuntime {
             let rect = runtime.bounding_box(node)?;
             Some((rect, runtime.measure()?.layout.scroll_margin(node)))
         };
-        let placed = match self.in_frame(node, place) {
+        let placed = match self.in_frame(node, |runtime| place(runtime, node)) {
             Some(placed) => placed,
             None => place(self, node),
         };
@@ -2630,13 +2635,9 @@ impl ScriptRuntime {
         let owner = (ancestors.first()).and_then(|&holder| self.frame_of_node(holder));
         let boxes: Vec<_> = match owner {
             Some(_) => self
-                .read_frame(ancestors[0], |runtime, nodes| {
+                .in_frame(ancestors[0], |runtime| {
                     let layout = runtime.measure_layout()?;
-                    let scroller = |&ancestor: &NodeId| {
-                        let (target, port) = layout.scroll_box(nodes.copy(ancestor)?)?;
-                        let node = nodes.original(target.node)?;
-                        Some((ScrollTarget { node, ..target }, port))
-                    };
+                    let scroller = |&ancestor: &NodeId| layout.scroll_box(ancestor);
                     Some(ancestors.iter().filter_map(scroller).collect())
                 })
                 .flatten()
@@ -2673,9 +2674,7 @@ impl ScriptRuntime {
     // a range's rects as cssom view lists them: the boxes of each element it selects whose
     // parent it does not, then the selected part of each text node, one rect per line
     pub(super) fn range_rects(&mut self, range: crate::dom::LiveRange) -> Vec<Rect> {
-        if let Some(Some(rects)) = self.read_frame(range.start.node, |runtime, nodes| {
-            Some(runtime.range_rects(nodes.range(range)?))
-        }) {
+        if let Some(rects) = self.in_frame(range.start.node, |runtime| runtime.range_rects(range)) {
             return rects;
         }
         let Some(measured) = self.measure() else {
@@ -3030,12 +3029,30 @@ impl ScriptRuntime {
         node: NodeId,
         name: &str,
     ) -> Result<Option<Value>, ScriptError> {
+        // only the page's and a frame's layout answer these, and reading a frame's costs a
+        // look at its state
+        if !matches!(
+            name,
+            "offsetParent"
+                | "getBoundingClientRect"
+                | "getClientRects"
+                | "offsetWidth"
+                | "offsetHeight"
+                | "offsetTop"
+                | "offsetLeft"
+                | "clientWidth"
+                | "clientHeight"
+                | "clientTop"
+                | "clientLeft"
+                | "scrollWidth"
+                | "scrollHeight"
+                | "currentCSSZoom"
+        ) {
+            return Ok(None);
+        }
         if name == "offsetParent" {
-            let parent = match self.read_frame(node, |runtime, nodes| {
-                let copy = nodes
-                    .copy(node)
-                    .filter(|&copy| !runtime.displays_contents(copy))?;
-                nodes.original(runtime.offset_parent(copy)?)
+            let parent = match self.in_frame(node, |runtime| {
+                (!runtime.displays_contents(node)).then(|| runtime.offset_parent(node))?
             }) {
                 Some(parent) => parent,
                 None if self.displays_contents(node) => None,
@@ -3045,7 +3062,7 @@ impl ScriptRuntime {
                 parent.map_or(Value::Null, |parent| self.node_value(parent)),
             ));
         }
-        if let Some(found) = self.in_frame(node, |rt, copy| rt.element_geometry(copy, name)) {
+        if let Some(found) = self.in_frame(node, |rt| rt.element_geometry(node, name)) {
             return found;
         }
         if matches!(
@@ -3382,7 +3399,7 @@ impl ScriptRuntime {
 
     // innerText: the text as the page lays it out, or the text content of what is not rendered
     pub(super) fn rendered_text(&mut self, node: NodeId) -> String {
-        if let Some(text) = self.in_frame(node, Self::rendered_text) {
+        if let Some(text) = self.in_frame(node, |runtime| runtime.rendered_text(node)) {
             return text;
         }
         self.rendered_text_in(node, None)
@@ -3390,9 +3407,8 @@ impl ScriptRuntime {
 
     // the rendered text of what a selection holds, without what is inert
     pub(super) fn selected_text(&mut self, range: crate::dom::LiveRange) -> String {
-        if let Some(Some(text)) = self.read_frame(range.start.node, |runtime, nodes| {
-            Some(runtime.selected_text(nodes.range(range)?))
-        }) {
+        if let Some(text) = self.in_frame(range.start.node, |runtime| runtime.selected_text(range))
+        {
             return text;
         }
         let root = {
@@ -3478,9 +3494,7 @@ impl ScriptRuntime {
         pseudo: Option<crate::css::PseudoElement>,
         typed: bool,
     ) -> BTreeMap<String, String> {
-        if let Some(values) =
-            self.in_frame(node, |rt, copy| rt.computed_values(copy, pseudo, typed))
-        {
+        if let Some(values) = self.in_frame(node, |rt| rt.computed_values(node, pseudo, typed)) {
             return values;
         }
         let mut values = BTreeMap::new();
@@ -3786,8 +3800,7 @@ impl ScriptRuntime {
     }
 
     fn computed_custom_property(&mut self, node: NodeId, name: &str) -> Option<String> {
-        if let Some(value) = self.in_frame(node, |rt, copy| rt.computed_custom_property(copy, name))
-        {
+        if let Some(value) = self.in_frame(node, |rt| rt.computed_custom_property(node, name)) {
             return value;
         }
         let inputs = self.layout_inputs.clone()?;
@@ -3808,9 +3821,7 @@ impl ScriptRuntime {
     }
 
     fn computed_single_property(&mut self, node: NodeId, property: &str) -> Option<String> {
-        if let Some(value) =
-            self.in_frame(node, |rt, copy| rt.computed_single_property(copy, property))
-        {
+        if let Some(value) = self.in_frame(node, |rt| rt.computed_single_property(node, property)) {
             return value;
         }
         if property.starts_with("--") {
@@ -4211,7 +4222,7 @@ impl ScriptRuntime {
                 viewport: (runtime.viewport.width, runtime.viewport.height),
             }
         };
-        let in_frame = self.in_frame(node, |runtime, _| stamp_of(runtime));
+        let in_frame = self.in_frame(node, |runtime| stamp_of(runtime));
         let framed = in_frame.is_some();
         let stamp = in_frame.unwrap_or_else(|| stamp_of(self));
         if !self.computed_style_handlers.contains_key(&(node, pseudo)) {
@@ -4232,7 +4243,7 @@ impl ScriptRuntime {
         }
         let first = shared.filled_at.is_none();
         let mut values = self
-            .in_frame(node, |rt, copy| rt.style_snapshot(copy, pseudo))
+            .in_frame(node, |rt| rt.style_snapshot(node, pseudo))
             .unwrap_or_else(|| self.style_snapshot(node, pseudo));
         // an element out of the document has no style: every property reads empty and none
         // are listed
@@ -4321,9 +4332,8 @@ impl ScriptRuntime {
         pseudo: Option<crate::css::PseudoElement>,
         name: &str,
     ) -> Option<String> {
-        if let Some(value) = self.in_frame(node, |rt, copy| {
-            rt.live_computed_property(copy, pseudo, name)
-        }) {
+        if let Some(value) = self.in_frame(node, |rt| rt.live_computed_property(node, pseudo, name))
+        {
             return value;
         }
         if !self.document.borrow().is_connected(node) {

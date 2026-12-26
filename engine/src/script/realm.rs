@@ -7712,15 +7712,9 @@ impl ScriptRuntime {
                 {
                     handle.borrow_mut().extra_mut().sparse_len = Some(len);
                 }
-                if (subclass || self.active_realm != 0)
-                    && let Value::Array(handle) = &array
-                {
+                if subclass && let Value::Array(handle) = &array {
                     let default = self.intrinsics.array_prototype.clone();
-                    let prototype = if subclass {
-                        self.prototype_from_constructor_or(&new_target, &default)?
-                    } else {
-                        default
-                    };
+                    let prototype = self.prototype_from_constructor_or(&new_target, &default)?;
                     handle.borrow_mut().extra_mut().prototype = Some(Some(prototype));
                 }
                 Ok(array)

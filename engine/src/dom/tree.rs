@@ -867,7 +867,7 @@ impl<'d> TreeBuilder<'d> {
             false,
         );
         // a script in a template of the page itself is a master copy, which each clone runs
-        if script && !(self.parent == self.document.root && self.in_plain_template()) {
+        if script && !(self.parent == self.document.root.get() && self.in_plain_template()) {
             self.document.started_scripts.insert(id);
         }
         id

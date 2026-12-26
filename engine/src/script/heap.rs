@@ -495,6 +495,8 @@ pub(super) struct Heap {
     objects: Slab<JsObject>,
     arrays: Slab<ArrayData>,
     scopes: Slab<Scope>,
+    // the realm whose code runs, which new arrays belong to
+    realm: Cell<u16>,
     allocs_since_gc: Cell<usize>,
     swept: Cell<bool>,
     gc_threshold: Cell<usize>,
@@ -563,6 +565,7 @@ impl Heap {
             arrays: Slab::default(),
             scopes: Slab::default(),
             allocs_since_gc: Cell::new(0),
+            realm: Cell::new(0),
             swept: Cell::new(false),
             gc_threshold: Cell::new(MINIMUM_THRESHOLD),
             held_ceiling: Cell::new(HELD_HEADROOM),
@@ -903,8 +906,17 @@ impl Heap {
         ObjectHandle(pack_handle(self.id, epoch, index))
     }
 
+    pub(super) fn realm(&self) -> u16 {
+        self.realm.get()
+    }
+
+    pub(super) fn set_realm(&self, realm: u16) {
+        self.realm.set(realm);
+    }
+
     #[inline(always)]
-    pub(super) fn alloc_array_fast(&self, array: ArrayData) -> ArrayHandle {
+    pub(super) fn alloc_array_fast(&self, mut array: ArrayData) -> ArrayHandle {
+        array.realm = self.realm.get();
         let (index, epoch) = self.arrays.alloc(array);
         self.allocs_since_gc.set(self.allocs_since_gc.get() + 1);
         ArrayHandle(pack_handle(self.id, epoch, index))
@@ -1285,8 +1297,9 @@ pub(super) fn charge_allocations(count: usize) {
 }
 
 #[inline]
-pub(super) fn alloc_array(array: ArrayData) -> ArrayHandle {
+pub(super) fn alloc_array(mut array: ArrayData) -> ArrayHandle {
     let heap = unsafe { &*active_heap() };
+    array.realm = heap.realm.get();
     let (index, epoch) = heap.arrays.alloc(array);
     heap.allocs_since_gc.set(heap.allocs_since_gc.get() + 1);
     ArrayHandle(pack_handle(heap.id, epoch, index))
@@ -1472,6 +1485,8 @@ pub(super) struct Tracer {
     // closes over its own target can be collected
     target_listeners: super::HashMap<u32, Vec<events::Listener>>,
     target_handlers: super::HashMap<u32, Vec<(String, Value)>>,
+    // realms some marked function or array belongs to
+    realms: Vec<bool>,
     // the detached trees this collection tries, which are no roots of it
     pub(super) detached: Option<super::detached::Detached>,
 }
@@ -1614,6 +1629,7 @@ impl Tracer {
             host_objects: HashMap::default(),
             target_listeners: HashMap::default(),
             target_handlers: HashMap::default(),
+            realms: Vec::new(),
             detached: None,
             seen_rc: RcSet::default(),
         }
@@ -1683,6 +1699,20 @@ impl Tracer {
     #[inline(always)]
     pub(super) fn mark_scope(&mut self, handle: ScopeRef) {
         self.mark_scope_bits(handle.0.get());
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reach_realm(&mut self, realm: u16) {
+        let index = usize::from(realm);
+        if self.realms.len() <= index {
+            self.realms.resize(index + 1, false);
+        }
+        self.realms[index] = true;
+    }
+
+    pub(super) fn reached_realm(&self, realm: u16) -> bool {
+        self.realms.get(usize::from(realm)) == Some(&true)
     }
 
     #[inline]
@@ -2232,6 +2262,9 @@ impl Tracer {
     }
 
     pub(super) fn trace_jsobject(&mut self, object: &JsObject) {
+        if object.realm != 0 {
+            self.reach_realm(object.realm);
+        }
         if object.properties.len != 0
             && object.properties.cap != super::object::SHARED_PRIMITIVE_CAP
         {
@@ -2449,6 +2482,9 @@ impl Tracer {
                 progressed = true;
                 // safety: marked entries stay alive and chunks do not move during marking
                 let array = unsafe { (*(*entry).value.get()).as_ref().unwrap_unchecked() };
+                if array.realm != 0 {
+                    self.reach_realm(array.realm);
+                }
                 for value in array.values.as_slice() {
                     let raw_ptr = value as *const Value as *const u8;
                     let tag = unsafe { *raw_ptr };
@@ -2682,15 +2718,6 @@ impl ScriptRuntime {
                 heap.objects.entry_if_alive(index, epoch).is_some()
             });
         }
-        {
-            let mut realm_map = self.realm_of_object.borrow_mut();
-            if !realm_map.is_empty() {
-                realm_map.retain(|handle, _| {
-                    let (_, epoch, index) = unpack_handle(handle.0);
-                    heap.objects.entry_if_alive(index, epoch).is_some()
-                });
-            }
-        }
         let survivors = heap.live_count();
         heap.allocs_since_gc.set(0);
         heap.swept.set(true);
@@ -2840,7 +2867,7 @@ mod tests {
             + std::mem::offset_of!(ArrayData, values)
             + std::mem::offset_of!(ArrayVec, len);
         let raw_ptr = unsafe { *((pop_base + ptr_off) as *const *const Value) };
-        let raw_len = unsafe { *((pop_base + len_off) as *const usize) };
+        let raw_len = unsafe { *((pop_base + len_off) as *const u32) };
         assert_eq!(raw_len, 2);
         assert!(matches!(unsafe { &*raw_ptr }, Value::Number(n) if *n == 7.0));
         assert!(matches!(unsafe { &*raw_ptr.add(1) }, Value::Number(n) if *n == 9.0));

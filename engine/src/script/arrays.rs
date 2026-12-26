@@ -185,14 +185,11 @@ impl ScriptRuntime {
     }
 
     fn is_plain_array_fast(&self, value: &Value) -> bool {
-        if self.active_realm != 0 {
-            return false;
-        }
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
         let Value::Array(array) = value else {
             return false;
         };
-        unsafe { heap.array_ref(array) }.is_some_and(|a| a.extra.is_none())
+        unsafe { heap.array_ref(array) }.is_some_and(|a| a.is_plain_in(self.active_realm))
             && unsafe { heap.object_ref(&self.intrinsics.array_prototype) }
                 .is_some_and(|p| p.array_constructor_intact(heap))
     }
@@ -255,7 +252,7 @@ impl ScriptRuntime {
         original: &Value,
         length: u64,
     ) -> Result<Value, ScriptError> {
-        if self.active_realm == 0 && self.is_plain_array_fast(original) {
+        if self.is_plain_array_fast(original) {
             return self.array_create_checked(length);
         }
         if !self.is_array(original)? {
@@ -289,7 +286,7 @@ impl ScriptRuntime {
         set_length: bool,
     ) -> Result<Value, ScriptError> {
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-        if self.active_realm == 0 && self.is_plain_array_fast(original) {
+        if self.is_plain_array_fast(original) {
             return Ok(Value::Array(heap.alloc_array_fast(ArrayData::from(values))));
         }
         if !self.is_array(original)? {
@@ -1854,7 +1851,7 @@ impl ScriptRuntime {
             let generic = match &this {
                 Value::Array(array) => {
                     let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-                    !self.array_protos_clean(heap) || array.borrow().extra.is_some()
+                    !self.array_protos_clean(heap) || !array.borrow().is_plain_in(self.active_realm)
                 }
                 _ => true,
             };

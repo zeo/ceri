@@ -854,7 +854,7 @@ impl ScriptRuntime {
         let mut entries = Vec::new();
         for (index, node) in nodes.into_iter().enumerate() {
             let (border, content) = self
-                .in_frame(node, |rt, copy| rt.box_sizes(copy))
+                .in_frame(node, |rt| rt.box_sizes(node))
                 .unwrap_or_else(|| self.box_sizes(node))
                 .unwrap_or((Rect::default(), Rect::default()));
             let Some(Observation::Resize {
@@ -1044,12 +1044,8 @@ impl ScriptRuntime {
             .collect::<Vec<_>>();
         let mut entries = Vec::new();
         for (index, node) in nodes.into_iter().enumerate() {
-            let sight = match self.read_frame(node, |runtime, nodes| {
-                let root = match config.root {
-                    Some(root) => Some(nodes.copy(root)?),
-                    None => None,
-                };
-                runtime.sight(nodes.copy(node)?, root, config.margin)
+            let sight = match self.in_frame(node, |runtime| {
+                runtime.sight(node, config.root, config.margin)
             }) {
                 Some(sight) => sight,
                 None => self.sight(node, config.root, config.margin),

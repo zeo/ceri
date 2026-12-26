@@ -1400,7 +1400,7 @@ impl ScriptRuntime {
                 element(self, last)
             }
             "getBBox" => self
-                .in_frame(node, |rt, copy| rt.svg_bounding_box(copy))
+                .in_frame(node, |rt| rt.svg_bounding_box(node))
                 .unwrap_or_else(|| self.svg_bounding_box(node)),
             "getCTM" | "getScreenCTM" => {
                 let space = self.svg_space(node, name == "getScreenCTM");

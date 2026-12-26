@@ -673,11 +673,11 @@ impl Clone for LiveRanges {
 // tells a document from every other, a copy of it included: what is kept about one must
 // not be taken for the other once they differ
 #[derive(Debug)]
-struct Identity(u64);
+struct Identity(std::cell::Cell<u64>);
 
 impl Clone for Identity {
     fn clone(&self) -> Self {
-        Self(next_stamp())
+        Self(std::cell::Cell::new(next_stamp()))
     }
 }
 
@@ -761,7 +761,7 @@ pub(crate) fn text_has_bidi_trigger(text: &str) -> bool {
 pub struct Document {
     slots: Vec<Slot>,
     free: Vec<u32>,
-    root: NodeId,
+    root: std::cell::Cell<NodeId>,
     identity: Identity,
     // bumped by every change to the tree, an attribute or character data
     version: u64,
@@ -809,6 +809,8 @@ pub struct Document {
     // the same changes for custom element reactions, recorded once an element is defined
     element_changes: Option<Vec<MutationEntry>>,
     content_security_policy: Rc<crate::csp::Policies>,
+    // the policies of the documents in frames, by their roots
+    frame_policies: HashMap<NodeId, Rc<crate::csp::Policies>>,
     // elements whose markup style attribute the policy refused, until script sets one
     blocked_styles: HashSet<NodeId>,
     // the rules of a style element's sheet once script changed them through the CSSOM, with
@@ -819,7 +821,7 @@ pub struct Document {
     // explicit CSSOM choices take precedence over the initially preferred sheet set
     disabled_sheets: HashSet<NodeId>,
     enabled_sheets: HashSet<NodeId>,
-    preferred_sheet_title: std::cell::OnceCell<String>,
+    preferred_sheet_titles: std::cell::RefCell<HashMap<NodeId, String>>,
     // faces script added through document.fonts, and a count of the changes to them
     script_fonts: Vec<ScriptFont>,
     script_fonts_stamp: u64,
@@ -1034,8 +1036,8 @@ impl Document {
         let mut document = Self {
             slots: Vec::new(),
             free: Vec::new(),
-            root: NodeId::new(0, 0),
-            identity: Identity(next_stamp()),
+            root: std::cell::Cell::new(NodeId::new(0, 0)),
+            identity: Identity(std::cell::Cell::new(next_stamp())),
             version: 0,
             stamp: next_stamp(),
             stamp_read: std::cell::Cell::new(false),
@@ -1060,12 +1062,13 @@ impl Document {
             mutations: None,
             element_changes: None,
             content_security_policy: Rc::default(),
+            frame_policies: HashMap::default(),
             blocked_styles: HashSet::default(),
             sheet_rules: HashMap::default(),
             adopted_sheets: HashMap::default(),
             disabled_sheets: HashSet::default(),
             enabled_sheets: HashSet::default(),
-            preferred_sheet_title: std::cell::OnceCell::new(),
+            preferred_sheet_titles: Default::default(),
             script_fonts: Vec::new(),
             script_fonts_stamp: 0,
             has_inline_content_visibility: false,
@@ -1077,14 +1080,15 @@ impl Document {
             view_transition: None,
             next_view_transition_id: 1,
         };
-        document.root = document.allocate(NodeKind::Document);
+        let root = document.allocate(NodeKind::Document);
+        document.root.set(root);
         document.orphans.clear();
         document
     }
 
     pub fn parse(source: &str) -> Result<Self, ParseError> {
         let mut document = Self::new();
-        let root = document.root;
+        let root = document.root();
         let page = Source::Document { scripting: true };
         if document
             .parse_into(root, without_mark(source), page)
@@ -1142,7 +1146,7 @@ impl Document {
     // is built
     pub(crate) fn parse_markup(source: &str) -> Result<Self, ParseError> {
         let mut document = Self::new();
-        let root = document.root;
+        let root = document.root();
         document.parse_into(root, source, Source::Bare);
         document.orphans.clear();
         Ok(document)
@@ -1171,41 +1175,18 @@ impl Document {
         self.allocate(NodeKind::Document)
     }
 
-    // layout needs an independent root, without serializing script edits back to markup
-    pub(crate) fn snapshot_document(&self, root: NodeId) -> Self {
-        let mut document = Self::new();
-        if root == self.root {
-            document.preferred_sheet_title = self.preferred_sheet_title.clone();
-        }
-        let mut pending = vec![(root, document.root)];
-        while let Some((parent, copy)) = pending.pop() {
-            for &child in self.children(parent) {
-                let kind = self
-                    .kind(child)
-                    .expect("an attached child has a node")
-                    .clone();
-                let node = document.allocate_inner(kind, false);
-                document.append_raw(copy, node);
-                if let Some(rules) = self.sheet_rules.get(&child) {
-                    document.sheet_rules.insert(node, rules.clone());
-                }
-                if self.disabled_sheets.contains(&child) {
-                    document.disabled_sheets.insert(node);
-                }
-                if self.enabled_sheets.contains(&child) {
-                    document.enabled_sheets.insert(node);
-                }
-                if let Some(&shadow) = self.shadow_roots.get(&child)
-                    && let Some(target) = document.attach_shadow(node, self.shadow_hosts[&shadow].1)
-                {
-                    pending.push((shadow, target));
-                }
-                if !self.children(child).is_empty() {
-                    pending.push((child, node));
-                }
-            }
-        }
-        document
+    // has styles and layout read the document under a root as the whole one, until it is told
+    // to go back. what they keep about it goes by the identity
+    pub(crate) fn stand_at(&self, (root, identity): (NodeId, u64)) -> (NodeId, u64) {
+        (self.root.replace(root), self.identity.0.replace(identity))
+    }
+
+    pub(crate) fn standing_at(&self) -> (NodeId, u64) {
+        (self.root.get(), self.identity())
+    }
+
+    pub(crate) fn new_identity() -> u64 {
+        next_stamp()
     }
 
     // parses markup into a new fragment of this document, as a body would hold it
@@ -1614,7 +1595,7 @@ impl Document {
     // the node reached by child indices from the root, for tests written against tree shape
     #[cfg(test)]
     pub(crate) fn node_at(&self, path: &[usize]) -> NodeId {
-        path.iter().fold(self.root, |node, &index| {
+        path.iter().fold(self.root.get(), |node, &index| {
             *self
                 .children(node)
                 .get(index)
@@ -1623,7 +1604,7 @@ impl Document {
     }
 
     pub fn root(&self) -> NodeId {
-        self.root
+        self.root.get()
     }
 
     pub fn version(&self) -> u64 {
@@ -2031,7 +2012,7 @@ impl Document {
     // found by following only the chains stamped as holding a write
     pub(crate) fn written_since(&self, stamp: u64) -> Written {
         let mut written = Written::default();
-        let mut pending = vec![self.root];
+        let mut pending = vec![self.root.get()];
         while let Some(node) = pending.pop() {
             let Some(data) = self.data(node).filter(|data| data.written_within > stamp) else {
                 continue;
@@ -2083,7 +2064,7 @@ impl Document {
     }
 
     pub(crate) fn identity(&self) -> u64 {
-        self.identity.0
+        self.identity.0.get()
     }
 
     fn is_character_data(&self, id: NodeId) -> bool {
@@ -2367,15 +2348,29 @@ impl Document {
     }
 
     pub(crate) fn content_security_policy(&self) -> &Rc<crate::csp::Policies> {
-        &self.content_security_policy
+        if self.frame_policies.is_empty() {
+            return &self.content_security_policy;
+        }
+        (self.frame_policies.get(&self.root.get())).unwrap_or(&self.content_security_policy)
     }
 
     // the policy for a freshly parsed document, which drops the style attributes it refuses
     pub(crate) fn set_content_security_policy(&mut self, policies: Rc<crate::csp::Policies>) {
-        self.blocked_styles = self
-            .connected_elements()
-            .filter_map(|(node, element)| {
-                let style = element.attr("style")?;
+        self.blocked_styles.clear();
+        self.block_styles(self.root.get(), &policies);
+        self.content_security_policy = policies;
+    }
+
+    // the policy of a frame's document, where that differs from the one it has
+    pub(crate) fn set_frame_policy(&mut self, root: NodeId, policies: Rc<crate::csp::Policies>) {
+        self.block_styles(root, &policies);
+        self.frame_policies.insert(root, policies);
+    }
+
+    fn block_styles(&mut self, root: NodeId, policies: &crate::csp::Policies) {
+        let blocked = (self.descendants(root))
+            .filter_map(|node| {
+                let style = self.element(node)?.attr("style")?;
                 let check = policies.inline(
                     crate::csp::Directive::StyleAttr,
                     style,
@@ -2386,12 +2381,12 @@ impl Document {
                 );
                 (!policies.permits(check)).then_some(node)
             })
-            .collect();
-        if !self.blocked_styles.is_empty() {
+            .collect::<Vec<_>>();
+        if !blocked.is_empty() {
+            self.blocked_styles.extend(blocked);
             self.inline_style_version = next_stamp();
             self.custom_style_version = next_stamp();
         }
-        self.content_security_policy = policies;
         // which style attributes apply is no node's own write
         self.selector_version = next_stamp();
         self.rules_version += 1;
@@ -2403,18 +2398,22 @@ impl Document {
 
     // policies from <meta http-equiv="content-security-policy"> in the head
     pub(crate) fn meta_policies(&self) -> Vec<String> {
-        self.connected_elements()
-            .filter(|(node, element)| {
+        self.meta_policies_of(self.root.get())
+    }
+
+    pub(crate) fn meta_policies_of(&self, root: NodeId) -> Vec<String> {
+        let Some(head) = self.head_of(root) else {
+            return Vec::new();
+        };
+        (self.element_children(head))
+            .filter_map(|child| self.element(child))
+            .filter(|element| {
                 element.name == "meta"
                     && element.attr("http-equiv").is_some_and(|name| {
                         name.trim().eq_ignore_ascii_case("content-security-policy")
                     })
-                    && self
-                        .parent_element(*node)
-                        .and_then(|parent| self.element(parent))
-                        .is_some_and(|parent| parent.name == "head")
             })
-            .filter_map(|(_, element)| element.attr("content").map(str::to_string))
+            .filter_map(|element| element.attr("content").map(str::to_string))
             .collect()
     }
 
@@ -2661,7 +2660,7 @@ impl Document {
     // connected through any number of shadow roots to their hosts, as the DOM's
     // shadow-including root defines it
     pub fn is_connected(&self, id: NodeId) -> bool {
-        self.contains(id) && self.shadow_including_root(id) == self.root
+        self.contains(id) && self.shadow_including_root(id) == self.root.get()
     }
 
     pub fn shadow_including_root(&self, id: NodeId) -> NodeId {
@@ -2900,6 +2899,7 @@ impl Document {
         self.script_fonts = fonts;
         self.script_fonts_stamp += 1;
         self.version += 1;
+        self.rules_version += 1;
     }
 
     // a link's disabled property reflects its attribute, unlike the CSSStyleSheet's flag,
@@ -2915,7 +2915,8 @@ impl Document {
     // The first non-alternate, enabled named sheet establishes the document's preferred
     // set. The name persists through later CSSOM enable/disable operations.
     pub(crate) fn prepare_stylesheet_set(&self, sheets: &[(NodeId, StylesheetSource)]) {
-        if self.preferred_sheet_title.get().is_some() {
+        let root = self.root.get();
+        if self.preferred_sheet_titles.borrow().contains_key(&root) {
             return;
         }
         for &(node, _) in sheets {
@@ -2927,7 +2928,9 @@ impl Document {
                     .any(|token| token.eq_ignore_ascii_case("alternate"))
             });
             if !alternate && self.attribute(node, "disabled").is_none() {
-                let _ = self.preferred_sheet_title.set(title.to_owned());
+                self.preferred_sheet_titles
+                    .borrow_mut()
+                    .insert(root, title.to_owned());
                 return;
             }
         }
@@ -2938,7 +2941,7 @@ impl Document {
         let title = self
             .attribute(node, "title")
             .filter(|title| !title.is_empty())?;
-        (self.tree_root(node) == self.root).then_some(title)
+        (self.tree_root(node) == self.root.get()).then_some(title)
     }
 
     // A caller gathering all sheets has already established the preferred set.
@@ -2956,14 +2959,15 @@ impl Document {
             return true;
         }
         self.sheet_set_title(node).is_some_and(|title| {
-            self.preferred_sheet_title
-                .get()
+            (self.preferred_sheet_titles.borrow().get(&self.root.get()))
                 .is_none_or(|preferred| preferred != title)
         })
     }
 
     pub(crate) fn sheet_disabled(&self, node: NodeId) -> bool {
-        if self.preferred_sheet_title.get().is_none() && self.sheet_set_title(node).is_some() {
+        if self.sheet_set_title(node).is_some()
+            && !(self.preferred_sheet_titles.borrow()).contains_key(&self.root.get())
+        {
             self.prepare_stylesheet_set(&self.stylesheet_elements());
         }
         self.sheet_disabled_in_set(node)
@@ -3032,7 +3036,7 @@ impl Document {
     }
 
     pub fn document_element(&self) -> Option<NodeId> {
-        self.document_element_of(self.root)
+        self.document_element_of(self.root.get())
     }
 
     // the same parts of any document node, such as one DOMParser made
@@ -3049,7 +3053,7 @@ impl Document {
     }
 
     pub fn body(&self) -> Option<NodeId> {
-        self.body_of(self.root)
+        self.body_of(self.root.get())
     }
 
     pub fn body_of(&self, document: NodeId) -> Option<NodeId> {
@@ -3057,7 +3061,7 @@ impl Document {
     }
 
     pub fn head(&self) -> Option<NodeId> {
-        self.head_of(self.root)
+        self.head_of(self.root.get())
     }
 
     pub fn head_of(&self, document: NodeId) -> Option<NodeId> {
@@ -3090,7 +3094,7 @@ impl Document {
     }
 
     pub fn title(&self) -> Option<String> {
-        self.title_of(self.root)
+        self.title_of(self.root.get())
     }
 
     pub fn title_of(&self, document: NodeId) -> Option<String> {
@@ -3258,7 +3262,7 @@ impl Document {
 
     // frees a parentless node and everything below it, including template contents
     pub fn free_tree(&mut self, id: NodeId) -> Vec<NodeId> {
-        if id == self.root || self.parent(id).is_some() || !self.contains(id) {
+        if id == self.root.get() || self.parent(id).is_some() || !self.contains(id) {
             return Vec::new();
         }
         let freed = self.subtree(id);
@@ -3272,6 +3276,8 @@ impl Document {
             self.template_contents.remove(&node);
             self.parsed_forms.remove(&node);
             self.quirks_documents.remove(&node);
+            self.frame_policies.remove(&node);
+            self.preferred_sheet_titles.borrow_mut().remove(&node);
             if let Some(root) = self.shadow_roots.remove(&node) {
                 self.shadow_hosts.remove(&root);
             }
@@ -3581,7 +3587,7 @@ impl Document {
     }
 
     pub fn document_text(&self) -> String {
-        self.text_content(self.root)
+        self.text_content(self.root.get())
     }
 
     // the flat UTF-16 offset of a node in the document's concatenated text
@@ -3590,7 +3596,7 @@ impl Document {
             return None;
         }
         let mut offset = 0;
-        for node in self.descendants(self.root) {
+        for node in self.descendants(self.root.get()) {
             if node == id {
                 return Some(offset);
             }
@@ -3605,7 +3611,7 @@ impl Document {
     pub fn text_node_offsets(&self) -> HashMap<NodeId, usize> {
         let mut offsets = HashMap::default();
         let mut position = 0;
-        for node in self.descendants(self.root) {
+        for node in self.descendants(self.root.get()) {
             if let Some(text) = self.text(node) {
                 offsets.insert(node, position);
                 position += text.encode_utf16().count();
@@ -3621,7 +3627,7 @@ impl Document {
             return spans;
         }
         let mut position = 0;
-        for node in self.descendants(self.root) {
+        for node in self.descendants(self.root.get()) {
             if position >= end {
                 break;
             }
@@ -3707,7 +3713,7 @@ impl Document {
 
     pub fn style_text(&self) -> String {
         let mut output = String::new();
-        for node in self.descendants(self.root) {
+        for node in self.descendants(self.root.get()) {
             if self
                 .element(node)
                 .is_some_and(|element| element.name == "style")
@@ -3719,7 +3725,7 @@ impl Document {
     }
 
     pub fn script_text(&self) -> Vec<String> {
-        self.descendants(self.root)
+        self.descendants(self.root.get())
             .filter(|&node| {
                 self.element(node).is_some_and(|element| {
                     element.name == "script" && element.attr("src").is_none()
@@ -3737,7 +3743,7 @@ impl Document {
     }
 
     pub(crate) fn script_elements(&self) -> Vec<(NodeId, ScriptSource)> {
-        self.descendants(self.root)
+        self.descendants(self.root.get())
             .filter_map(|node| Some((node, self.script_source(node)?)))
             .collect()
     }
@@ -3861,18 +3867,23 @@ impl Document {
                 }
             }
         } else {
-            for node in self.descendants(self.root) {
+            for node in self.descendants(self.root.get()) {
                 push_node(node);
             }
         }
-        for text in self.adopted_sheets.get(&self.root).into_iter().flatten() {
-            stylesheets.push((self.root, StylesheetSource::Cssom(text.clone())));
+        for text in self
+            .adopted_sheets
+            .get(&self.root.get())
+            .into_iter()
+            .flatten()
+        {
+            stylesheets.push((self.root.get(), StylesheetSource::Cssom(text.clone())));
         }
         stylesheets
     }
 
     pub(crate) fn connected_elements(&self) -> impl Iterator<Item = (NodeId, &Element)> + '_ {
-        self.descendants(self.root)
+        self.descendants(self.root.get())
             .filter_map(|node| self.element(node).map(|element| (node, element)))
     }
 
@@ -4019,11 +4030,11 @@ impl Document {
     }
 
     pub fn find_element_by_selector(&self, selector: &str) -> Option<NodeId> {
-        self.find_element_by_selector_within(self.root, selector)
+        self.find_element_by_selector_within(self.root.get(), selector)
     }
 
     pub fn find_elements_by_selector(&self, selector: &str) -> Option<Vec<NodeId>> {
-        self.find_elements_by_selector_within(self.root, selector)
+        self.find_elements_by_selector_within(self.root.get(), selector)
     }
 
     pub fn find_element_by_selector_within(&self, scope: NodeId, selector: &str) -> Option<NodeId> {
@@ -4103,10 +4114,10 @@ impl Document {
             role: "document".to_string(),
             name: String::new(),
             value: None,
-            node: self.root,
+            node: self.root.get(),
             disabled: false,
             focusable: false,
-            children: self.accessibility_children(self.root),
+            children: self.accessibility_children(self.root.get()),
         }
     }
 
