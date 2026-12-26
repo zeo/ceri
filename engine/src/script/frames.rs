@@ -1164,6 +1164,22 @@ impl ScriptRuntime {
             .filter(|owner| self.frame_windows[owner].scripts)
     }
 
+    // a document's nodes take their interfaces from its own window, whichever script meets them
+    // first, and a node outside every document from the script that does
+    pub(super) fn wrapper_realm(&self, node: NodeId) -> u16 {
+        if self.frame_windows.is_empty() {
+            return self.active_realm;
+        }
+        let document = self.document.borrow();
+        let root = document.shadow_including_root(node);
+        if root == document.root() {
+            return 0;
+        }
+        self.frame_owner(root)
+            .and_then(|owner| self.frame_windows[&owner].realm)
+            .unwrap_or(self.active_realm)
+    }
+
     // the realm a node's scripts run in, or none where they may not run
     pub(super) fn node_realm(&mut self, node: NodeId) -> Option<u16> {
         match self.frame_of_node(node) {

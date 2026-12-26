@@ -2663,8 +2663,9 @@ impl ScriptRuntime {
 
     pub(super) fn new_node_wrapper(&self, node: NodeId) -> ObjectHandle {
         let interface = self.node_interface(node);
+        let realm = self.wrapper_realm(node);
         let mut wrapper = JsObject::with_prototype(
-            Some(self.intrinsics.dom.prototype(interface)),
+            Some(self.intrinsics_of(realm).dom.prototype(interface)),
             ObjectClass::Ordinary,
         );
         // a form's controls read as its members, which a cached miss would hide
