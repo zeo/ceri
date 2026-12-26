@@ -2039,6 +2039,21 @@ impl Document {
         written
     }
 
+    // the stamp of the last write to the node or to one it lies in, its shadow hosts included,
+    // that reached everything below, as putting it into the tree does
+    pub(crate) fn last_written_around(&self, node: NodeId) -> u64 {
+        let mut last = 0;
+        let mut around = Some(node);
+        while let Some(data) = around.and_then(|node| self.data(node).map(|data| (node, data))) {
+            let (node, data) = data;
+            last = last.max(data.written);
+            around = data
+                .parent
+                .or_else(|| self.shadow_hosts.get(&node).map(|&(host, _)| host));
+        }
+        last
+    }
+
     // whether a write after the stamp reaches what lies below the node, new children being
     // written themselves
     pub(crate) fn reaches_below_since(&self, node: NodeId, stamp: u64) -> bool {

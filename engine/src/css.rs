@@ -3310,11 +3310,22 @@ struct Cascades {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HasAnswers {
-    // an element that answers yes, by the one asked and the :has() argument's place among the
-    // sheets' anchors
-    known: HashMap<(NodeId, usize), Option<NodeId>>,
+    // by the element asked
+    known: HashMap<NodeId, Vec<HasAnswer>>,
+    // how many elements are held before the removed ones are looked for
+    roomy: usize,
     // whether the elements that hold much of the page were asked since the last clearing
     seeded: bool,
+}
+
+#[derive(Clone, Debug)]
+struct HasAnswer {
+    // the :has() argument's place among the sheets' anchors
+    index: usize,
+    // an element that answers yes
+    found: Option<NodeId>,
+    // the document's change stamp when it was asked
+    asked: u64,
 }
 
 impl HasAnswers {
@@ -3323,10 +3334,32 @@ impl HasAnswers {
         self.seeded = false;
     }
 
-    // writes to an element out of the tree are not heard of
     fn forget_removed(&mut self, document: &Document) {
-        self.known
-            .retain(|(node, _), _| document.is_connected(*node));
+        const FEW: usize = 256;
+        if self.known.len() > self.roomy.max(FEW) {
+            self.known.retain(|&node, _| document.is_connected(node));
+            self.roomy = self.known.len() * 2;
+        }
+    }
+
+    // an answer from before the element or one above it was written whole is none: that may
+    // have put it back in the tree, and writes out of the tree are not heard of
+    fn of(&self, node: NodeId, index: usize, written: u64) -> Option<Option<NodeId>> {
+        let answer = self.known.get(&node)?.iter().find(|a| a.index == index)?;
+        (answer.asked >= written).then_some(answer.found)
+    }
+
+    fn note(&mut self, node: NodeId, index: usize, found: Option<NodeId>, asked: u64) {
+        let answers = self.known.entry(node).or_default();
+        let answer = HasAnswer {
+            index,
+            found,
+            asked,
+        };
+        match answers.iter_mut().find(|answer| answer.index == index) {
+            Some(last) => *last = answer,
+            None => answers.push(answer),
+        }
     }
 }
 
@@ -16181,7 +16214,7 @@ impl Stylesheet {
                 for (index, anchor) in anchors.iter().enumerate() {
                     if anchor.matches_element(element) {
                         let answer = anchor.relative.found_from_anchor(document, node, state);
-                        answers.known.insert((node, index), answer);
+                        answers.note(node, index, answer, document.change_stamp());
                     }
                 }
                 let children = document.element_children(node);
@@ -16269,17 +16302,21 @@ impl Stylesheet {
             };
             if let Some((kept, _)) = &mut answers {
                 // one that a write kept from matching is not asked about the writes below it
-                let own: crate::hashing::HashSet<NodeId> = written.iter().copied().collect();
-                kept.known.retain(|&(node, index), _| {
-                    !own.contains(&node)
-                        || document
-                            .element(node)
-                            .is_some_and(|element| anchors[index].matches_element(element))
-                });
+                for node in written {
+                    let Some(known) = kept.known.get_mut(node) else {
+                        continue;
+                    };
+                    let element = document.element(*node);
+                    known.retain(|answer| {
+                        element.is_some_and(|e| anchors[answer.index].matches_element(e))
+                    });
+                }
             }
             // where the last answers are kept, an element is reached only if its answer moved.
             // the value tells an answer that stands from a no that the next write can turn
             let mut asked: HashMap<(NodeId, usize), bool> = HashMap::default();
+            let mut written_above: HashMap<NodeId, u64> = HashMap::default();
+            let now = document.change_stamp();
             let mut reach = |candidate: NodeId, index: usize, anchor: &HasAnchor, node: NodeId| {
                 let Some((kept, state)) = &mut answers else {
                     push_effect(candidate, anchor.effect);
@@ -16291,7 +16328,14 @@ impl Stylesheet {
                 if stands == Some(true) {
                     return;
                 }
-                let before = kept.known.get(&key).copied();
+                // a second look is at what the first one noted
+                let above = match stands {
+                    Some(_) => 0,
+                    None => *written_above
+                        .entry(candidate)
+                        .or_insert_with(|| document.last_written_around(candidate)),
+                };
+                let before = kept.of(candidate, index, above);
                 let turnable = before == Some(None) && anchor.from_above;
                 let found = match (before, since) {
                     (Some(Some(found)), _)
@@ -16315,11 +16359,12 @@ impl Stylesheet {
                     _ => relative.found_from_anchor(document, candidate, state),
                 };
                 asked.insert(key, found.is_some() || !turnable);
-                kept.known.insert(key, found);
+                kept.note(candidate, index, found, now);
                 if before.is_none_or(|before| before.is_some() != found.is_some()) {
                     push_effect(candidate, anchor.effect);
                 }
             };
+            let mut fitting: HashMap<NodeId, Vec<usize>> = HashMap::default();
             for &node in written {
                 let is_el = document.element(node).is_some();
                 let node_keys = if key_filter_valid {
@@ -16327,16 +16372,41 @@ impl Stylesheet {
                 } else {
                     None
                 };
-                for (index, anchor) in anchors.iter().enumerate() {
-                    if key_filter_valid
+                // an inline style or text write cannot change selector keys where no structural
+                // edit occurred
+                let untouched = |anchor: &HasAnchor| {
+                    key_filter_valid
                         && !anchor.unnoted
-                        && let Some(keys) = node_keys
-                        && !anchor.keys_overlap(keys)
-                    {
-                        continue;
+                        && match node_keys {
+                            Some(keys) => !anchor.keys_overlap(keys),
+                            None => is_el,
+                        }
+                };
+                let mut above = if attr_only {
+                    document.parent(node)
+                } else {
+                    Some(node)
+                };
+                while let Some(candidate) = above {
+                    let fitting = fitting.entry(candidate).or_insert_with(|| {
+                        let element = document.element(candidate);
+                        let fits = |anchor: &HasAnchor| {
+                            anchor.relation == HasRelation::Descendant
+                                && element.is_some_and(|element| anchor.matches_element(element))
+                        };
+                        (0..anchors.len())
+                            .filter(|&index| fits(anchors[index]))
+                            .collect()
+                    });
+                    for &index in fitting.iter() {
+                        if !untouched(anchors[index]) {
+                            reach(candidate, index, anchors[index], node);
+                        }
                     }
-                    if key_filter_valid && !anchor.unnoted && node_keys.is_none() && is_el {
-                        // inline-style or text-only write cannot change selector keys when no structural edit occurred
+                    above = document.parent(candidate);
+                }
+                for (index, anchor) in anchors.iter().enumerate() {
+                    if untouched(anchor) {
                         continue;
                     }
                     match anchor.relation {
@@ -16354,22 +16424,8 @@ impl Stylesheet {
                                 reach(parent, index, anchor, node);
                             }
                         }
-                        HasRelation::Descendant => {
-                            let start = if attr_only {
-                                document.parent(node)
-                            } else {
-                                Some(node)
-                            };
-                            let mut cur = start;
-                            while let Some(above) = cur {
-                                if let Some(el) = document.element(above)
-                                    && anchor.matches_element(el)
-                                {
-                                    reach(above, index, anchor, node);
-                                }
-                                cur = document.parent(above);
-                            }
-                        }
+                        // asked of the elements above, each with the few that fit it
+                        HasRelation::Descendant => {}
                         HasRelation::NextSibling => {
                             if let Some(prev) = document.element_sibling(node, false)
                                 && let Some(el) = document.element(prev)
@@ -16443,7 +16499,7 @@ impl Stylesheet {
                 for (candidate, index) in asked.into_keys() {
                     let relative = &anchors[index].relative;
                     assert_eq!(
-                        kept.known[&(candidate, index)].is_some(),
+                        kept.of(candidate, index, 0).flatten().is_some(),
                         relative
                             .found_from_anchor(document, candidate, state)
                             .is_some(),
