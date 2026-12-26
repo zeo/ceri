@@ -364,6 +364,7 @@ mod replay;
 mod script;
 mod segment;
 mod selection;
+mod shapes;
 mod shaping;
 mod shared_bytes;
 mod sound;

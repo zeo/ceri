@@ -6276,6 +6276,7 @@ impl Browser {
         self.rest_layout_caches();
         crate::paint::forget_backdrop();
         crate::paint::forget_layers();
+        crate::shapes::forget();
         crate::release_memory();
     }
 

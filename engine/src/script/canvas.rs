@@ -1666,7 +1666,10 @@ impl CanvasContextData {
         let filtered = self.begin_filter();
         let [_, _, _, _, e, f] = self.state.transform;
         let offset = [1.0, 0.0, 0.0, 1.0, e - before[4], f - before[5]];
-        let coverage = crate::svg::path_coverage(path, offset, None, even_odd, self.size());
+        let size = self.size();
+        let coverage = crate::shapes::coverage(path, offset, None, even_odd, size, || {
+            crate::svg::path_coverage(path, offset, None, even_odd, size)
+        });
         let paint = self.state.fill_style.clone();
         self.paint(coverage, &paint);
         self.end_filter(filtered);
@@ -1687,19 +1690,27 @@ impl CanvasContextData {
             dash: &self.state.dash,
             dash_offset: self.state.dash_offset,
         };
-        let coverage = if self.state.dash.is_empty()
-            && path.len() >= 16
-            && path
-                .iter()
-                .all(|segment| !matches!(segment, Segment::Cubic(..)))
-        {
-            stroke_polyline_coverage(path, back, self.state.transform, pen, self.size())
-        } else {
+        let (transform, size) = (self.state.transform, self.size());
+        let make = || {
+            if pen.dash.is_empty()
+                && path.len() >= 16
+                && path
+                    .iter()
+                    .all(|segment| !matches!(segment, Segment::Cubic(..)))
+            {
+                return stroke_polyline_coverage(path, back, transform, pen, size);
+            }
             let user = path
                 .iter()
                 .map(|&segment| map_segment(back, segment))
                 .collect::<Vec<_>>();
-            crate::svg::path_coverage(&user, self.state.transform, Some(pen), false, self.size())
+            crate::svg::path_coverage(&user, transform, Some(pen), false, size)
+        };
+        // a filter moves the transform but not `back`, which the kept shapes don't know of
+        let coverage = if filtered.is_some() {
+            make()
+        } else {
+            crate::shapes::coverage(path, transform, Some(pen), false, size, make)
         };
         let paint = self.state.stroke_style.clone();
         self.paint(coverage, &paint);

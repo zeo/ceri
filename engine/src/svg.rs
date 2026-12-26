@@ -7427,6 +7427,7 @@ fn paint_shape(shape: &Shape, image: &mut Image, transform: Affine, fade: f32, l
 }
 
 // how much of each pixel in a rectangle of a surface a shape covers, out of 255, row by row
+#[derive(Clone)]
 pub(crate) struct Coverage {
     pub(crate) left: i32,
     pub(crate) top: i32,
