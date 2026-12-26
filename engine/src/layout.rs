@@ -30503,10 +30503,13 @@ fn size_grid_tracks(
                 .clone()
                 .filter(|track| flexible(*track) && intrinsic_min(*track))
                 .all(|track| mins[track] == Sizing::Auto);
+            let any_max = range
+                .clone()
+                .any(|track| flexible(track) && mins[track] == Sizing::MaxContent);
             (
                 any_flex_min && all_auto,
                 any_flex_min && !all_auto,
-                available.is_none(),
+                available.is_none() || any_max,
             )
         } else {
             let min_uses_max = range
@@ -30550,6 +30553,12 @@ fn size_grid_tracks(
                 .filter(|track| flexible(*track) && intrinsic_min(*track))
                 .collect::<Vec<_>>();
             grow_tracks(&mut base, &targets, floor(&targets) - gaps - spanned_base);
+            let targets = targets
+                .into_iter()
+                .filter(|track| mins[*track] == Sizing::MaxContent)
+                .collect::<Vec<_>>();
+            let spanned_base = range.clone().map(|track| base[track]).sum::<f32>();
+            grow_tracks(&mut base, &targets, max_content - gaps - spanned_base);
             if available.is_none() {
                 flex_items.push((range, max_content));
             }
@@ -41901,6 +41910,17 @@ mod tests {
         let mut sizes = Vec::new();
         collect(&result.root, &mut sizes);
         sizes
+    }
+
+    #[test]
+    fn a_grid_column_with_a_max_content_minimum_holds_its_widest_line() {
+        assert_eq!(
+            sizes_of_items(
+                "<section style='display: grid; grid-template-columns: minmax(max-content, 1fr) minmax(max-content, 1fr)'><i></i><i><b style='display: inline-block; width: 40px'></b><b style='display: inline-block; width: 40px'></b></i></section>"
+            )[0]
+                .0,
+            20.0
+        );
     }
 
     #[test]
