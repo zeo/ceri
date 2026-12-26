@@ -12403,11 +12403,17 @@ fn layout_element_with_clamp(
         }
     };
     // a limit on the height of a picture reaches its auto width through its ratio
-    let carried = |width: f32| match style.aspect_ratio {
-        Some(ratio) if node.replaced(style) => {
-            width.min(max_height * ratio).max(min_height * ratio)
+    let carried = |width: f32| {
+        let inner = (horizontal_inner, vertical_inner);
+        match (
+            style.ratio_width(max_height, inner),
+            style.ratio_width(min_height, inner),
+        ) {
+            (Some(most), Some(least)) if node.replaced(style) => width
+                .min(most)
+                .max(if min_height > 0.0 { least } else { 0.0 }),
+            _ => width,
         }
-        _ => width,
     };
     let specified_width = style
         .width
@@ -12424,10 +12430,8 @@ fn layout_element_with_clamp(
             })
         })
         .or_else(|| {
-            style
-                .aspect_ratio
-                .zip(explicit_height)
-                .map(|(ratio, height)| height.min(max_height).max(min_height) * ratio)
+            let height = explicit_height?.min(max_height).max(min_height);
+            style.ratio_width(height, (horizontal_inner, vertical_inner))
         })
         .or_else(|| {
             (!skip_contents)
@@ -12539,7 +12543,7 @@ fn layout_element_with_clamp(
         Some(height) if style.display == Display::TableCell => Some(height),
         height => height
             .or(explicit_height)
-            .or_else(|| style.aspect_ratio.map(|ratio| content_width / ratio))
+            .or_else(|| style.ratio_height(content_width, (horizontal_inner, vertical_inner)))
             .map(|height| height.min(max_height).max(min_height)),
     };
     // a box shorter than its scrollbar keeps its height and cuts the bar
@@ -15577,7 +15581,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 if row
                     && !vertical
                     && (!minimum || child.replaced(&item.style))
-                    && let Some(ratio) = item.style.aspect_ratio
+                    && item.style.aspect_ratio.is_some()
                     && let Some(room) = available_cross.filter(|_| fills_container(item))
                 {
                     let inner = match item.style.box_sizing {
@@ -15591,7 +15595,13 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     let height = room - item.cross_margins(row) - item.cross_inner(row);
                     let most = limit(item.style.max_height).unwrap_or(f32::INFINITY);
                     let least = limit(item.style.min_height).unwrap_or(0.0);
-                    return height.min(most).max(least) * ratio;
+                    return item
+                        .style
+                        .ratio_width(
+                            height.min(most).max(least),
+                            (item.main_inner(row), item.cross_inner(row)),
+                        )
+                        .unwrap_or(0.0);
                 }
                 let cross_height = if row
                     && !vertical
@@ -29097,7 +29107,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     let aspect_ratio_width = style
         .aspect_ratio
         .filter(|ratio| *ratio > 0.0)
-        .and_then(|ratio| {
+        .and_then(|_| {
             let resolved_height = if let Some(ch) = containing_height {
                 if style.height.has_percent() {
                     PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
@@ -29117,7 +29127,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             } else {
                 resolved_height.max(0.0)
             };
-            Some((height_content * ratio).max(0.0))
+            style.ratio_width(height_content, (inner, vertical_inner))
         });
     if node.replaced(&style)
         && let Some(width) = aspect_ratio_width
@@ -29132,18 +29142,17 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             if length.has_percent() {
                 PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
             }
-            let inner = match style.box_sizing {
-                crate::css::BoxSizing::BorderBox => {
-                    padding.top
-                        + padding.bottom
-                        + style.border[0].used_width()
-                        + style.border[2].used_width()
-                }
+            let inner_height = padding.top
+                + padding.bottom
+                + style.border[0].used_width()
+                + style.border[2].used_width();
+            let vertical_inner = match style.box_sizing {
+                crate::css::BoxSizing::BorderBox => inner_height,
                 _ => 0.0,
             };
-            resolve_height(length, containing_height, font_size)
-                .zip(style.aspect_ratio)
-                .map(|(height, ratio)| (height - inner).max(0.0) * ratio)
+            resolve_height(length, containing_height, font_size).and_then(|height| {
+                style.ratio_width((height - vertical_inner).max(0.0), (inner, inner_height))
+            })
         };
         let most = limit(style.max_height).unwrap_or(f32::INFINITY);
         let least = limit(style.min_height).unwrap_or(0.0);
@@ -41683,6 +41692,28 @@ mod tests {
         let mut sizes = Vec::new();
         collect(&result.root, &mut sizes);
         sizes
+    }
+
+    #[test]
+    fn a_ratio_is_that_of_the_box_its_box_sizing_names() {
+        let size = |style: &str| {
+            sizes_of_items(&format!(
+                "<section style='display: block'><i style='padding: 10px 20px; {style}'></i></section>"
+            ))[0]
+        };
+        assert_eq!(size("aspect-ratio: 1"), (100.0, 80.0));
+        assert_eq!(
+            size("aspect-ratio: 1; box-sizing: border-box"),
+            (100.0, 100.0)
+        );
+        assert_eq!(
+            size("aspect-ratio: auto 1; box-sizing: border-box"),
+            (100.0, 80.0)
+        );
+        assert_eq!(
+            size("aspect-ratio: 2; box-sizing: border-box; height: 40px; width: auto; float: left"),
+            (80.0, 40.0)
+        );
     }
 
     #[test]

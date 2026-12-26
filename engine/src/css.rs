@@ -8118,6 +8118,30 @@ pub(crate) struct Style {
 }
 
 impl Style {
+    // what a ratio leaves out of the box it is the ratio of, in width and height: nothing, or
+    // the padding and border of a border-box, where the ratio is not one with auto in it
+    fn ratio_inner(&self, inner: (f32, f32)) -> (f32, f32) {
+        if self.box_sizing == BoxSizing::BorderBox && !self.aspect_ratio_auto {
+            inner
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    // the content height aspect-ratio gives a content width, and the width it gives a height.
+    // inner is the padding and border across and down
+    pub(crate) fn ratio_height(&self, width: f32, inner: (f32, f32)) -> Option<f32> {
+        let (across, down) = self.ratio_inner(inner);
+        self.aspect_ratio
+            .map(|ratio| ((width + across) / ratio - down).max(0.0))
+    }
+
+    pub(crate) fn ratio_width(&self, height: f32, inner: (f32, f32)) -> Option<f32> {
+        let (across, down) = self.ratio_inner(inner);
+        self.aspect_ratio
+            .map(|ratio| ((height + down) * ratio - across).max(0.0))
+    }
+
     // whether lines start at the right, and with them what a box holds
     pub(crate) const fn runs_from_right(&self) -> bool {
         self.rtl && self.writing_mode.is_horizontal()
