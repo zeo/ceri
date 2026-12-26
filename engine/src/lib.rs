@@ -25,7 +25,7 @@ mod allocator {
     const PAGE_RECLAIM_ON_FREE: libmimalloc_sys::mi_option_t = 35;
     const PAGE_FULL_RETAIN: libmimalloc_sys::mi_option_t = 36;
     const PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
-    const ACTIVE_PURGE_DELAY_MS: std::ffi::c_long = 25;
+    const ACTIVE_PURGE_DELAY_MS: std::ffi::c_long = 100;
     // 64 MiB arenas keep unreclaimable slice metadata at 128 KiB instead of 2 MiB per 1 GiB arena
     const ARENA_RESERVE_KIB: std::ffi::c_long = 65_536;
 
