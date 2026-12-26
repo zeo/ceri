@@ -6244,19 +6244,38 @@ impl Browser {
                 && Rc::ptr_eq(&last.fonts, &self.fonts)
                 && last.font_changes == self.fonts.web_face_changes()
         };
+        // the last frame's layout with its scrollers where they are now: pixels move from the one
+        // to the other, and what else changed since is painted over them
         let scrolled = painted
             .as_ref()
-            .filter(|last| {
-                reusable(last)
-                    && last.generation == generation
-                    && last.canvases.len() == canvases.len()
+            .filter(|last| reusable(last))
+            .and_then(|last| {
+                let same_layers = last.canvases.len() == canvases.len()
                     && last.canvases.iter().zip(&canvases).all(|(before, after)| {
                         before.node == after.node
                             && before.background == after.background
                             && Arc::ptr_eq(&before.image, &after.image)
-                    })
-            })
-            .and_then(|last| crate::paint::scroll_repaint(&last.canvas, &last.layout, &layout));
+                    });
+                if last.generation == generation && same_layers {
+                    let plan = crate::paint::scroll_repaint(&last.canvas, &last.layout, &layout)?;
+                    return Some((plan, Vec::new()));
+                }
+                let offsets = {
+                    let cached = self.layout_cache.borrow();
+                    cached.as_ref()?.key.state.scroll_offsets.clone()
+                };
+                let moved = crate::layout::rescroll(&last.layout, &offsets)?;
+                let plan = crate::paint::scroll_repaint(&last.canvas, &last.layout, &moved)?;
+                match crate::paint::damage(
+                    (&moved, &last.canvases),
+                    (&layout, &canvases),
+                    last.canvas.planes(),
+                ) {
+                    crate::paint::Damage::Nothing => Some((plan, Vec::new())),
+                    crate::paint::Damage::Areas(areas) => Some((plan, areas)),
+                    crate::paint::Damage::Everything => None,
+                }
+            });
         let damage = match painted.as_ref() {
             _ if scrolled.is_some() => crate::paint::Damage::Nothing,
             Some(last) if reusable(last) => crate::paint::damage(
@@ -6268,8 +6287,9 @@ impl Browser {
         };
         let (mut canvas, mut spare, behind) = match (damage, painted.take()) {
             (crate::paint::Damage::Nothing, Some(mut last)) => match scrolled {
-                Some(plan) => {
-                    crate::paint::scroll(Arc::make_mut(&mut last.canvas), plan, &layout, &canvases);
+                Some((plan, areas)) => {
+                    let canvas = Arc::make_mut(&mut last.canvas);
+                    crate::paint::scroll(canvas, plan, &layout, &canvases, areas);
                     (last.canvas, None, Vec::new())
                 }
                 None => (last.canvas, last.spare, last.behind),
@@ -23962,6 +23982,110 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn a_page_that_changes_as_it_scrolls_matches_a_whole_paint() {
+        let page = |root: &str| {
+            format!(
+                r##"<style>
+                body {{ margin: 0; font-size: 14px; {root} }}
+                #head {{ position: sticky; top: 0; height: 24px; background: #fff8;
+                    backdrop-filter: blur(3px); z-index: 3 }}
+                #side {{ position: sticky; top: 40px; float: right; width: 50px; height: 60px;
+                    background: #8cf }}
+                #fixed {{ position: fixed; right: 20px; bottom: 9px; width: 40px; height: 30px;
+                    background: #c338; border-radius: 9px }}
+                .card {{ margin: 8px; padding: 6px; height: 50px; border-radius: 6px;
+                    box-shadow: 0 3px 8px #0006; background: linear-gradient(#eef, #cdf) }}
+                .still {{ background: linear-gradient(45deg, #f00, #0f0, #00f) fixed }}
+                .mix {{ mix-blend-mode: multiply; background: #fd8 }}
+                .glass {{ position: relative; top: -20px; backdrop-filter: blur(2px) invert(1);
+                    background: none }}
+                #list {{ height: 70px; overflow: auto; background: #fff }}
+                #list b {{ position: sticky; top: 0; display: block; background: #ddd }}
+                #list p {{ margin: 4px }}
+                </style>
+                <div id="head">head</div><div id="side"></div><div class="card">one</div>
+                <div class="card still">two</div><div class="card mix">three</div>
+                <div class="card glass">four</div>
+                <div id="list"><b>held</b><p>a</p><p>b</p><p>c</p><p>d</p><p>e</p><p>f</p></div>
+                <div class="card">five</div><div class="card mix">six</div>
+                <div class="card glass">seven</div><div class="card">eight</div>
+                <div id="fixed"></div>"##
+            )
+        };
+        let viewport = Size {
+            width: 300.0,
+            height: 220.0,
+        };
+        for root in [
+            "",
+            "background: #f4f0e8",
+            "background: linear-gradient(#fef, #cff)",
+            "background: linear-gradient(#fef, #cff) fixed",
+        ] {
+            let mut browser = Browser::new(bundle(&page(root)));
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            let document = browser.document().unwrap();
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut pick = |below: usize| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) as usize % below
+            };
+            let mut held = browser.paint(viewport).unwrap();
+            for step in 0..60 {
+                let (x, y) = (60.0, 20.0 + pick(190) as f32);
+                browser
+                    .scroll_at(viewport, x, y, 0.0, pick(90) as f32 - 40.0)
+                    .expect("scroll should dispatch");
+                // as a page's scroll handler would, before the frame
+                if step % 3 > 0 {
+                    let cards = document
+                        .borrow()
+                        .find_elements_by_selector(".card")
+                        .unwrap();
+                    let (property, value) = [
+                        ("color", "#c0c"),
+                        ("height", "61px"),
+                        ("height", "50px"),
+                        ("opacity", "0.7"),
+                        ("background-color", "#3a6"),
+                    ][pick(5)];
+                    document.borrow_mut().set_style_property(
+                        cards[pick(cards.len())],
+                        property,
+                        value.to_string(),
+                    );
+                }
+                let frame = browser.paint(viewport).unwrap();
+                let layout = browser.layout(viewport).unwrap();
+                let whole = crate::paint::paint_with_canvases(&layout, &[], 1.0, false);
+                let off = (frame
+                    .rgba_pixels()
+                    .chunks(4)
+                    .zip(whole.rgba_pixels().chunks(4)))
+                .enumerate()
+                .filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
+                .map(|(at, _)| (at % 300, at / 300))
+                .collect::<Vec<_>>();
+                assert!(
+                    off.is_empty(),
+                    "step {step} with {root:?}: {} pixels from {:?} to {:?} differ",
+                    off.len(),
+                    off.first(),
+                    off.last()
+                );
+                // what a scroll rounds differently does not add up
+                *browser.painted.borrow_mut() = None;
+                held = browser.paint(viewport).unwrap();
+            }
+            drop(held);
+        }
+    }
+
+    #[test]
     fn a_local_background_scrolls_with_its_scrollers_content() {
         let mut browser = Browser::new(bundle(
             r##"<style>body{margin:0}.s{position:absolute;top:0;width:50px;height:100px;overflow:auto;scrollbar-width:none}.s>div{height:400px}#local{left:0;background:linear-gradient(#f00,#00f) local}#still{left:60px;background:linear-gradient(#f00,#00f)}</style><div class="s" id="local"><div></div></div><div class="s" id="still"><div></div></div>"##,
@@ -24015,12 +24139,6 @@ rustup</i></span></p>
             height: 100.0,
         };
         let before = browser.paint(viewport).expect("the page should paint");
-        let layout = browser
-            .painted
-            .borrow()
-            .as_ref()
-            .map(|last| (last.layout.clone(), last.canvas.clone()))
-            .expect("a frame was painted");
         assert!(
             browser
                 .scroll_at(viewport, 60.0, 60.0, 0.0, 30.0)
@@ -24029,8 +24147,9 @@ rustup</i></span></p>
         let after = browser
             .paint(viewport)
             .expect("the scrolled page should paint");
-        let scrolled = browser.painted.take().expect("the frame was kept");
-        assert!(crate::paint::scroll_repaint(&layout.1, &layout.0, &scrolled.layout).is_none());
+        browser.painted.take().expect("the frame was kept");
+        let whole = (browser.paint(viewport)).expect("the page should paint whole");
+        assert_eq!(after.rgba_pixels(), whole.rgba_pixels());
         // the gradient spans the 100px viewport, so a row the box covers keeps its colour
         assert_eq!(pixel_at(&before, 60, 80), pixel_at(&after, 60, 80));
         let [red, _, blue, _] = pixel_at(&after, 60, 20);

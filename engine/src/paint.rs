@@ -9010,12 +9010,8 @@ fn restore_region_margin(
     }
 }
 
-pub(crate) fn repaint(
-    canvas: &mut Canvas,
-    document: &LayoutDocument,
-    canvases: &[ImageLayer],
-    area: Rect,
-) {
+#[cfg(test)]
+fn repaint(canvas: &mut Canvas, document: &LayoutDocument, canvases: &[ImageLayer], area: Rect) {
     let layers = canvases
         .iter()
         .chain(&document.images)
@@ -9179,7 +9175,8 @@ pub(crate) struct ScrollRepaint {
 }
 
 // none when moving pixels could show anything a full paint would not: a backdrop that is not
-// one flat colour, or transforms, filters, masks and planes on the way
+// one flat colour, or transforms, filters, masks and planes on the way. the layouts must be
+// one and the same but for where a scroller is
 pub(crate) fn scroll_repaint(
     canvas: &Canvas,
     before: &LayoutDocument,
@@ -9195,6 +9192,9 @@ pub(crate) fn scroll_repaint(
             found.push(path.clone());
         }
         for (index, (before, after)) in before.children.iter().zip(&after.children).enumerate() {
+            if Rc::ptr_eq(before, after) {
+                continue;
+            }
             path.push(index);
             scrolled(before, after, path, found);
             path.pop();
@@ -9202,30 +9202,42 @@ pub(crate) fn scroll_repaint(
     }
     // a positioned box may stay put or escape the scroller's clip; unless it moved with the
     // content and stays inside the clip, it paints again where it was, where it is, and where
-    // the moving pixels carried its old copy
+    // the moving pixels carried its old copy. so does a box that shows something else once it
+    // moves: a fixed background, or what it reads from the pixels beneath it
     fn settle(
         (old, new): (&LayoutBox, &LayoutBox),
         offsets: ((f32, f32), (f32, f32)),
-        (clip, delta): (Rect, (f32, f32)),
+        (clip, viewport, delta): (Rect, Rect, (f32, f32)),
         repairs: &mut Vec<Rect>,
     ) -> bool {
-        if matches!(
-            new.position,
-            Position::Sticky | Position::Absolute | Position::Fixed
-        ) {
+        let shows_another = !new.filters.backdrop().is_empty()
+            || new.mix_blend_mode != BlendMode::Normal
+            || has_fixed(new);
+        if shows_another
+            || matches!(
+                new.position,
+                Position::Sticky | Position::Absolute | Position::Fixed
+            )
+        {
             let (Some(was), Some(now)) = (ink(old, offsets.0), ink(new, offsets.1)) else {
                 return false;
             };
             let carried = translate_rect(was, (-delta.0, -delta.1));
             let near = |a: f32, b: f32| (a - b).abs() < 1.0e-3;
-            let kept = near(now.x, carried.x)
+            let kept = !shows_another
+                && near(now.x, carried.x)
                 && near(now.y, carried.y)
                 && near(now.width, carried.width)
                 && near(now.height, carried.height)
                 && contains_rect(clip, was)
                 && contains_rect(clip, now);
             if !kept {
-                repairs.extend([was, now]);
+                repairs.extend(
+                    [was, now]
+                        .map(|rect| intersect_clip(Some(viewport), rect))
+                        .into_iter()
+                        .flatten(),
+                );
                 repairs.extend(intersect_clip(Some(clip), carried));
                 return true;
             }
@@ -9237,21 +9249,13 @@ pub(crate) fn scroll_repaint(
         old.children
             .iter()
             .zip(&new.children)
-            .all(|(old, new)| settle((old, new), inner, (clip, delta), repairs))
+            .all(|(old, new)| settle((old, new), inner, (clip, viewport, delta), repairs))
     }
-    // a fixed background shows a different part of itself once its box moves
     fn has_fixed(layout_box: &LayoutBox) -> bool {
-        layout_box
-            .backgrounds
-            .iter()
+        (layout_box.backgrounds.iter())
             .any(|layer| layer.attachment == crate::css::Attachment::Fixed)
-            || layout_box.children.iter().any(|child| has_fixed(child))
     }
-    if !canvas.planes().is_empty()
-        || after.root.has_backdrop_filter
-        || after.root.has_blend_subtree
-        || has_fixed(&after.root)
-    {
+    if !canvas.planes().is_empty() {
         return None;
     }
     let mut found = Vec::new();
@@ -9343,7 +9347,12 @@ pub(crate) fn scroll_repaint(
             break;
         }
     }
-    if !flat && canvas_background(&after.root).is_some_and(|root| !root.backgrounds.is_empty()) {
+    // the page's own backdrop moves with the page
+    if !flat
+        && canvas_background(&after.root).is_some_and(|root| {
+            !root.backgrounds.is_empty() && (!scroller.is_document() || has_fixed(root))
+        })
+    {
         return None;
     }
     // a transparent frame only lacks a solid base when ancestors or root paint partial alpha
@@ -9401,7 +9410,7 @@ pub(crate) fn scroll_repaint(
         .children
         .iter()
         .zip(&scroller.children)
-        .all(|(old, new)| settle((old, new), inner, (clip, delta), &mut repairs))
+        .all(|(old, new)| settle((old, new), inner, (clip, viewport, delta), &mut repairs))
     {
         return None;
     }
@@ -9503,11 +9512,13 @@ pub(crate) fn scroll_repaint(
     })
 }
 
+// moves the pixels and paints what they do not show, along with other areas that changed
 pub(crate) fn scroll(
     canvas: &mut Canvas,
     plan: ScrollRepaint,
     document: &LayoutDocument,
     canvases: &[ImageLayer],
+    changed: Vec<Rect>,
 ) {
     let ScrollRepaint {
         moved,
@@ -9542,27 +9553,79 @@ pub(crate) fn scroll(
     } else {
         rows.rev().for_each(&mut copy);
     }
-    let mut changed = [moved.left, moved.top, moved.right, moved.bottom];
-    for rect in repairs {
-        if let Some(bounds) = DeviceBounds::of(canvas, rect, None) {
-            changed = [
-                changed[0].min(bounds.left.saturating_sub(3)),
-                changed[1].min(bounds.top.saturating_sub(3)),
-                changed[2].max((bounds.right + 3).min(canvas.width)),
-                changed[3].max((bounds.bottom + 3).min(canvas.height)),
-            ];
-        }
-        let last = canvas.revision.id;
-        repaint(canvas, document, canvases, rect);
-        if canvas.revision.id != last && canvas.revision.changed.is_none() {
+    let areas = merge_rects(repairs.into_iter().chain(changed).collect());
+    let areas = with_readers(areas, document);
+    let last = canvas.revision.id;
+    repaint_areas(canvas, document, canvases, &areas);
+    let mut boxes = Boxes::from([moved.left, moved.top, moved.right, moved.bottom]);
+    if canvas.revision.id != last {
+        match canvas.revision.changed {
+            Some((_, repainted)) => repainted.iter().for_each(|next| boxes.push(next)),
             // the repaint fell back to painting everything
-            return;
+            None => return,
         }
     }
     canvas.revision = Revision {
         id: next_revision(),
-        changed: Some((shown, changed.into())),
+        changed: Some((shown, boxes)),
     };
+}
+
+// the areas, and whole every box near them that reads the pixels beneath it, once those are
+// painted; boxes that overlap read each other and paint as one
+fn with_readers(areas: Vec<Rect>, document: &LayoutDocument) -> Vec<Rect> {
+    let viewport = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: document.viewport.width,
+        height: document.viewport.height,
+    };
+    let mut found = Vec::new();
+    if !readers(&document.root, (0.0, 0.0), viewport, &mut found) {
+        return vec![viewport];
+    }
+    let mut last = Vec::<Rect>::new();
+    while let Some(index) = found
+        .iter()
+        .position(|reader| (areas.iter().chain(&last)).any(|rect| Region::near(rect, reader)))
+    {
+        let mut reader = found.swap_remove(index);
+        while let Some(at) = last.iter().position(|other| Region::near(other, &reader)) {
+            reader = union_rect(reader, last.swap_remove(at));
+        }
+        last.push(reader);
+    }
+    // what a reader covers is painted with it, and not twice
+    let mut parts = areas;
+    for reader in &last {
+        parts = (parts.into_iter())
+            .flat_map(|part| outside(part, *reader))
+            .flatten()
+            .collect();
+    }
+    parts.extend(last);
+    parts
+}
+
+// what of a rect lies above, below, left and right of another
+fn outside(rect: Rect, other: Rect) -> [Option<Rect>; 4] {
+    let Some(shared) = intersect_clip(Some(rect), other) else {
+        return [Some(rect), None, None, None];
+    };
+    let part = |x: f32, y: f32, right: f32, bottom: f32| {
+        (right > x && bottom > y).then_some(Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    };
+    [
+        part(rect.x, rect.y, rect.right(), shared.y),
+        part(rect.x, shared.bottom(), rect.right(), rect.bottom()),
+        part(rect.x, shared.y, shared.x, shared.bottom()),
+        part(shared.right(), shared.y, rect.right(), shared.bottom()),
+    ]
 }
 
 fn contains_rect(outer: Rect, inner: Rect) -> bool {
@@ -17970,7 +18033,7 @@ mod tests {
                 let plan = scroll_repaint(&canvas, &old, &new).unwrap_or_else(|| {
                     panic!("{list},{root} to {next_list},{next_root} should move pixels")
                 });
-                scroll(&mut canvas, plan, &new, &[]);
+                scroll(&mut canvas, plan, &new, &[], Vec::new());
                 // positions moved in f32 can round a gradient channel the other way, a level at most
                 let whole = paint_with_canvases(&new, &[], scale, false);
                 let width = whole.width() as usize;
