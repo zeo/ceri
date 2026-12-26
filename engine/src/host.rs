@@ -9765,36 +9765,41 @@ b
         worker.shutdown();
     }
 
-    // a page with a video that takes a while to come and turns out to be missing
-    #[derive(Clone, Copy)]
-    struct VideoSite;
+    // a page with a video that comes once it is let through and turns out to be missing
+    #[derive(Clone, Default)]
+    struct VideoSite(Arc<AtomicBool>);
 
     impl ResourceProvider for VideoSite {
         fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
             if url.path() != "/" {
-                thread::sleep(Duration::from_millis(600));
+                let asked = Instant::now();
+                while !self.0.load(Ordering::Acquire) && asked.elapsed() < Duration::from_secs(10) {
+                    thread::sleep(Duration::from_millis(5));
+                }
                 return Ok(None);
             }
             let body = "<video id=clip src='/clip.mp4'></video><script>
                 let turns = 0;
                 let failed = '';
                 setInterval(() => turns++, 20);
-                clip.onerror = () => failed = turns + ' ' + clip.error.code;
+                clip.onerror = () => failed = 'error ' + clip.error.code;
                 </script>";
             let body = body.as_bytes().to_vec();
             Ok(Some(Resource::new("text/html", body)))
         }
 
         fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
-            Some(Arc::new(*self))
+            Some(Arc::new(self.clone()))
         }
     }
 
     #[test]
     fn a_page_goes_on_while_its_video_is_on_its_way() {
-        let page = || {
+        let site = VideoSite::default();
+        let arrives = site.0.clone();
+        let page = move || {
             let resources = ResourceBundle::default();
-            Ok(Browser::with_resource_provider(resources, Rc::new(VideoSite)).with_web_mode(true))
+            Ok(Browser::with_resource_provider(resources, Rc::new(site)).with_web_mode(true))
         };
         let view = Size {
             width: 100.0,
@@ -9803,22 +9808,22 @@ b
         let mut worker = EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker");
         let started = Instant::now();
         worker.navigate("https://video.test/").expect("navigate");
-        let failed = loop {
-            worker.evaluate("failed").expect("evaluate");
-            let failed = wait_for(&mut worker, |event| match event {
+        let mut wait_until = |script: &str| loop {
+            worker.evaluate(script).expect("evaluate");
+            let answer = wait_for(&mut worker, |event| match event {
                 EngineWorkerEvent::Evaluated { result, .. } => Some(result),
                 _ => None,
             });
-            let failed = failed.expect("an answer");
-            if !failed.is_empty() {
-                break failed;
+            let answer = answer.expect("an answer");
+            if !answer.is_empty() {
+                break answer;
             }
-            assert!(started.elapsed() < Duration::from_secs(20));
+            assert!(started.elapsed() < Duration::from_secs(20), "{script}");
             thread::sleep(Duration::from_millis(20));
         };
-        let (turns, code) = failed.split_once(' ').expect("both");
-        assert_eq!(code, "4");
-        assert!(turns.parse::<u32>().expect("a count") >= 5, "{turns}");
+        assert_eq!(wait_until("failed || (turns < 5 ? '' : 'runs')"), "runs");
+        arrives.store(true, Ordering::Release);
+        assert_eq!(wait_until("failed"), "error 4");
         worker.shutdown();
     }
 
