@@ -1771,6 +1771,7 @@ fn should_skip_contents(
     match style.content_visibility {
         ContentVisibility::Visible => false,
         ContentVisibility::Hidden => true,
+        ContentVisibility::Auto if style.position == Position::Sticky => false,
         ContentVisibility::Auto => {
             if let Some(own) = node.own() {
                 if style_state.focused.is_some_and(|focused| {
@@ -1838,7 +1839,7 @@ fn child_viewport_window(
     let (mode, viewport, rect) = bounds;
     let (explicit_height, max_height, vertical_inner) = height_limits;
     let (overflow, _) = effective_overflow(style);
-    if mode != LayoutMode::Fixed && !overflow.clips() {
+    if mode != LayoutMode::Fixed && !overflow.clips() && style.position != Position::Sticky {
         return None;
     }
     let parent = if mode == LayoutMode::Fixed {
@@ -1853,6 +1854,21 @@ fn child_viewport_window(
         }
     } else {
         VIEWPORT_WINDOW.with(|cell| cell.get())?
+    };
+    // a sticky box is moved into view once everything is laid out, so only a scroller in it can
+    // tell what stays out of sight
+    let parent = if style.position == Position::Sticky {
+        ViewportWindow {
+            clip: Rect {
+                x: -1_000_000.0,
+                y: -1_000_000.0,
+                width: 2_000_000.0,
+                height: 2_000_000.0,
+            },
+            ..parent
+        }
+    } else {
+        parent
     };
     if !overflow.clips() {
         return Some(parent);
@@ -44308,6 +44324,31 @@ mod tests {
         let s5_focused = find_box_by_node(&focused.root, section_ids[5]).expect("s5");
         assert!(!s5_focused.children.is_empty());
         assert_eq!(s5_focused.rect.height, 160.0);
+    }
+
+    #[test]
+    fn content_visibility_auto_shows_what_a_sticky_box_keeps_in_view() {
+        let markup = "<style>* { margin: 0; } main { display: flex; height: 3000px; } nav { position: sticky; top: 0; width: 90px; height: 200px; } div { height: 100px; overflow: auto; } p, b { content-visibility: auto; height: 40px; } p i { display: block; height: 40px; }</style><main><nav><div><p id=near><i></i></p><p><i></i></p><p><i></i></p><p id=far><i></i></p></div><p id=below><i></i></p></nav></main>";
+        let document = Document::parse_markup(markup).expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let mut state = StyleState::default();
+        state
+            .scroll_offsets
+            .make_mut()
+            .insert(document.root(), (0.0, 1500.0));
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let result = layout_with_state(&document, &stylesheet, viewport, &state);
+        let shows = |id: &str| {
+            let node = document.find_element_by_id(id).expect(id);
+            let found = find_box_by_node(&result.root, node).expect(id);
+            !found.children.is_empty()
+        };
+        assert!(shows("near"));
+        assert!(shows("below"));
+        assert!(!shows("far"), "out of sight in the scroller");
     }
 
     #[test]
