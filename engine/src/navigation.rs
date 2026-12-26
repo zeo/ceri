@@ -1122,8 +1122,23 @@ pub trait ClipboardProvider {
 // where a page's links and window.open go when they leave the app origin: the host decides what
 // it opens, typically web, mail and phone links in the system's own handler; without one such a
 // navigation fails, as it always did
+// what a link asks to keep as a file
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveRequest {
+    pub url: String,
+    // the name the link gives it
+    pub name: Option<String>,
+    // the type and content of what the page made itself
+    pub data: Option<(String, Vec<u8>)>,
+}
+
 pub trait LinkOpener {
     fn open(&self, url: &str);
+
+    // whether the file is being saved; a page of the site is opened otherwise
+    fn save(&self, _request: &SaveRequest) -> bool {
+        false
+    }
 
     fn open_in_background(&self, url: &str) {
         self.open(url);
@@ -3320,6 +3335,10 @@ impl Browser {
             Err(error) => return Err(error),
         };
 
+        // the server has nothing to show, so the page stays as it is
+        if matches!(response.status, 204 | 205) {
+            return Ok(NavigationStatus::Loaded);
+        }
         // a redirect may not land a document on the files origin either
         if url.is_files() {
             return Err(NavigationError::WrongOrigin);
@@ -6847,6 +6866,17 @@ impl Browser {
                     }
                     _ => Ok(NavigationStatus::Loaded),
                 }
+            }
+            NavigationRequest::Save(request) => {
+                let saved = (self.link_opener.as_ref()).is_some_and(|opener| opener.save(&request));
+                if saved || request.data.is_some() {
+                    return Ok(NavigationStatus::Loaded);
+                }
+                let url = AppUrl::parse_web(&request.url)?;
+                let commit = HistoryCommit::Push {
+                    state: HistoryState::default(),
+                };
+                self.navigate_url(url, commit, redirect_depth + 1)
             }
             // window.open: a page outside the app opens in the host's handler; the app has one
             // window per page, so an app page opens nowhere new
@@ -27754,6 +27784,79 @@ c</pre>
         assert_eq!(
             browser.current_url_string().as_deref(),
             Some("https://site.example/stay")
+        );
+    }
+
+    #[test]
+    fn a_download_link_saves_its_file_and_an_empty_answer_keeps_the_page() {
+        struct Saver(RefCell<Vec<SaveRequest>>);
+        impl LinkOpener for Saver {
+            fn open(&self, _url: &str) {}
+
+            fn save(&self, request: &SaveRequest) -> bool {
+                self.0.borrow_mut().push(request.clone());
+                true
+            }
+        }
+        struct Site;
+        impl ResourceProvider for Site {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let status = if request.url().path() == "/nothing" {
+                    204
+                } else {
+                    200
+                };
+                let page = br#"<title>page</title>
+                    <a id="own" href="/report.csv" download="mine.csv">own</a>
+                    <a id="other" href="https://other.example/x" download>other</a>
+                    <a id="empty" href="/nothing">empty</a>
+                    <button id="made" onclick="
+                        const link = document.createElement('a');
+                        link.href = URL.createObjectURL(new Blob(['a,b'], { type: 'text/csv' }));
+                        link.download = 'made.csv';
+                        link.click();
+                        URL.revokeObjectURL(link.href);
+                    ">made</button>"#;
+                ResourceResponse::new(status, "text/html", BTreeMap::new(), page.to_vec()).map(Some)
+            }
+        }
+
+        let saver = Rc::new(Saver(RefCell::new(Vec::new())));
+        let mut browser = Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Site))
+            .with_web_mode(true)
+            .with_link_opener(saver.clone());
+        browser.navigate("https://site.example/home").unwrap();
+        for id in ["own", "made", "empty"] {
+            browser.click_id(id).unwrap();
+            let url = browser.current_url_string();
+            assert_eq!(url.as_deref(), Some("https://site.example/home"), "{id}");
+        }
+        assert!(!browser.can_go_back());
+        let saved = saver.0.borrow();
+        assert_eq!(saved[0].url, "https://site.example/report.csv");
+        assert_eq!(
+            (saved[0].name.as_deref(), &saved[0].data),
+            (Some("mine.csv"), &None)
+        );
+        assert_eq!(saved[1].name.as_deref(), Some("made.csv"));
+        assert_eq!(
+            saved[1].data,
+            Some(("text/csv".to_string(), b"a,b".to_vec()))
+        );
+        assert_eq!(saved.len(), 2);
+
+        // another site's address opens, whatever the link says
+        browser.click_id("other").unwrap();
+        assert_eq!(
+            browser.current_url_string().as_deref(),
+            Some("https://other.example/x")
         );
     }
 

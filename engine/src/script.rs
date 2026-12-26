@@ -57,6 +57,7 @@ mod internals;
 mod intl;
 mod iterator_helpers;
 mod json;
+pub use leaving::LEAVE_QUESTION;
 mod leaving;
 mod markup;
 mod matrices;
@@ -2791,6 +2792,7 @@ pub(crate) enum NavigationRequest {
         reference: String,
         background: bool,
     },
+    Save(crate::navigation::SaveRequest),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -6730,6 +6732,7 @@ impl ScriptRuntime {
             | NavigationRequest::UpdateEntry { .. }
             | NavigationRequest::TraverseTo { .. }
             | NavigationRequest::Open { .. }
+            | NavigationRequest::Save(_)
             | NavigationRequest::Traverse { delta: ..=-1 | 1.. } => {
                 self.pending_history.push(request)
             }
@@ -14233,6 +14236,34 @@ impl ScriptRuntime {
                 response_type: if cross_origin { "cors" } else { "basic" }.to_string(),
             },
         ))))
+    }
+
+    // what a link with a download attribute saves, none when its address is another site's,
+    // where the attribute has no say
+    pub(super) fn saved_by_link(
+        &self,
+        node: NodeId,
+        reference: &str,
+        name: &str,
+    ) -> Option<crate::navigation::SaveRequest> {
+        let url = self.resolve_node_url(node, reference)?.to_string();
+        // read now, as pages take a blob's address back right after the click
+        let data = if let Some(held) = self.object_url(&url) {
+            Some(held)
+        } else if url.starts_with("data:") {
+            let (_, bytes) = crate::image::decode_data_url(&url)?;
+            Some((data_url_type(&url), bytes))
+        } else {
+            let target = AppUrl::parse_web(&url).ok()?;
+            if target.origin() != self.location.borrow().origin() {
+                return None;
+            }
+            None
+        };
+        let name = Some(name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        Some(crate::navigation::SaveRequest { url, name, data })
     }
 
     // answers a blob: or data: address from what the page already holds

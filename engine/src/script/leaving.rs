@@ -1,7 +1,7 @@
 use super::events::HostEventFields;
 use super::*;
 
-const LEAVE_QUESTION: &str = "Leave this page? Changes you made may not be saved.";
+pub const LEAVE_QUESTION: &str = "Leave this page? Changes you made may not be saved.";
 
 impl ScriptRuntime {
     // asks the page and its iframes whether they may be left; the reader decides when one of

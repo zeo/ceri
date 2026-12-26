@@ -330,7 +330,12 @@ impl ScriptRuntime {
             {
                 reference = url.to_string();
             }
-            if let Some(link) = self.target_link(node, &target) {
+            let saved = (download.as_deref())
+                .filter(|_| self.web_mode)
+                .and_then(|name| self.saved_by_link(node, &reference, name));
+            if let Some(save) = saved {
+                self.queue_navigation(NavigationRequest::Save(save));
+            } else if let Some(link) = self.target_link(node, &target) {
                 let url = (self.resolve_node_url(node, &reference))
                     .map_or(reference, |url| url.to_string());
                 self.navigate_link(&link, &url)?;
