@@ -152,6 +152,7 @@ impl ScriptRuntime {
         let base_url = self.base_url.replace(page);
         let document_base = self.document_base.take();
         let measured = self.measured.replace(view.measured.take());
+        let revealed = self.revealed.take();
         let computed = std::mem::replace(&mut self.computed_styles, view.computed.take());
         let controls = self.controls.replace(view.controls.take());
         let disabled = self.disabled_controls.take();
@@ -177,6 +178,7 @@ impl ScriptRuntime {
         view.controls = self.controls.replace(controls);
         view.computed = std::mem::replace(&mut self.computed_styles, computed);
         view.measured = self.measured.replace(measured);
+        self.revealed.replace(revealed);
         self.document_base.replace(document_base);
         self.base_url = base_url;
         self.viewport = viewport;

@@ -12558,6 +12558,20 @@ fn layout_element_with_clamp(
             )
         }
     };
+    // a script that measures what is skipped has it laid out, in a box of the size it was skipped at
+    let revealed = skip_contents
+        && has_auto_visibility
+        && node
+            .own()
+            .is_some_and(|own| style_state.revealed.contains(&own));
+    let skip_contents = skip_contents && !revealed;
+    let explicit_height = if revealed && size_override.1.is_none() {
+        let height = explicit_height
+            .or_else(|| resolve_contain_intrinsic(style, 1, node.document, node.own(), font_size));
+        Some(height.unwrap_or(0.0).min(max_height).max(min_height))
+    } else {
+        explicit_height
+    };
     // a limit on the height of a picture reaches its auto width through its ratio
     let carried = |width: f32| {
         let inner = (horizontal_inner, vertical_inner);

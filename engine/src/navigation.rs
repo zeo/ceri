@@ -13612,6 +13612,46 @@ r.join('|')"#
     }
 
     #[test]
+    fn scripts_find_what_a_page_skips_for_being_out_of_view() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } section { content-visibility: auto; contain-intrinsic-size: auto 100px } section div { height: 20px } .none { display: none }</style>
+            <div style="height: 5000px"></div>
+            <section><div></div><div></div><div id="third"></div><div class="none"><div id="gone"></div></div></section><section id="next"></section><div style="height: 5000px"></div>
+            <p id="status">idle</p><script>
+                const box = (id) => { const rect = document.getElementById(id).getBoundingClientRect(); return [rect.top, rect.width, rect.height].join("/"); };
+                globalThis.report = () => {
+                    const log = [box("third"), document.getElementById("third").offsetTop, box("next"), box("gone")];
+                    document.getElementById("third").scrollIntoView();
+                    log.push(scrollY, box("third"));
+                    document.getElementById("status").textContent = log.join(" ");
+                };
+            </script>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(16).expect("rendering step");
+        let page = browser.page.as_mut().expect("page should be loaded");
+        page.runtime
+            .execute("report();")
+            .expect("report should run");
+        let document = browser.document().expect("document should exist");
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").expect("status");
+        assert_eq!(
+            document.element_text_content(status).as_deref(),
+            Some("5040/785/20 40 5100/785/100 0/0/0 5040 0/785/20")
+        );
+    }
+
+    #[test]
     fn intersection_observers_all_read_one_layout_before_their_callbacks() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } div { height: 10px }</style><div id="one"></div><div id="two"></div><div id="three"></div><p id="status">idle</p><script>

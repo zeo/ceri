@@ -1739,6 +1739,8 @@ pub struct ScriptRuntime {
     // set while a pass that runs no script reads many boxes, so each read takes the last
     // measurement as it is instead of building the style state again to check it
     measure_pinned: Cell<bool>,
+    // elements that skip their contents for being out of view, but were measured by a script
+    revealed: RefCell<crate::css::Shared<std::collections::BTreeSet<NodeId>>>,
     // set while a frame's own document stands in for the page's
     in_frame_view: bool,
     // and that frame has no box, so nothing in it has one either
@@ -3279,6 +3281,7 @@ impl ScriptRuntime {
             layout_inputs: None,
             measured: RefCell::new(None),
             measure_pinned: Cell::new(false),
+            revealed: RefCell::default(),
             in_frame_view: false,
             frame_unrendered: false,
             controls: RefCell::new(None),
@@ -19348,6 +19351,7 @@ impl ScriptRuntime {
             layout_inputs: _,
             measured: _,
             measure_pinned: _,
+            revealed: _,
             in_frame_view: _,
             frame_unrendered: _,
             controls: _,

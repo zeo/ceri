@@ -5355,6 +5355,8 @@ pub(crate) struct StyleState {
     pub(crate) forced: Shared<BTreeMap<NodeId, BTreeSet<&'static str>>>,
     // form controls the user has interacted with, for :user-valid and :user-invalid
     pub(crate) user_interacted: Shared<BTreeSet<NodeId>>,
+    // elements whose contents content-visibility: auto skips but a script measured
+    pub(crate) revealed: Shared<BTreeSet<NodeId>>,
 }
 
 // the pseudo-classes devtools can hold on, by their names
@@ -5479,6 +5481,7 @@ impl StyleState {
             && self.top_layer == other.top_layer
             && self.forced == other.forced
             && self.user_interacted == other.user_interacted
+            && self.revealed == other.revealed
     }
 
     // matches everything a layout reads besides clock, custom properties and root
@@ -5518,6 +5521,8 @@ impl StyleState {
             && self.top_layer == other.top_layer
             && self.forced == other.forced
             && self.user_interacted == other.user_interacted
+            // what was revealed for an earlier measurement moves nothing
+            && other.revealed.is_subset(&self.revealed)
     }
 }
 

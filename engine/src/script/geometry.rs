@@ -1914,6 +1914,7 @@ impl ScriptRuntime {
         state.image_sizes = extras.image_sizes.clone();
         state.marker_images = extras.marker_images.clone();
         state.pictures = extras.pictures.clone();
+        state.revealed = self.revealed.borrow().clone();
         // a canvas and a video know their own sizes before the page has first laid out
         let lists = self.element_lists();
         if !lists[2].is_empty() || !lists[3].is_empty() {
@@ -2196,6 +2197,7 @@ impl ScriptRuntime {
             return;
         }
         let holds_until = wake_at.filter(|_| state.transitions.is_empty());
+        *self.revealed.borrow_mut() = Default::default();
         *self.measured.borrow_mut() = Some(MeasuredLayout {
             version,
             stamp: self.document.borrow().change_stamp(),
@@ -2231,6 +2233,40 @@ impl ScriptRuntime {
             },
             state,
         )
+    }
+
+    // lays out the contents that content-visibility: auto skipped around an element a script
+    // asks about, which stands where it would once scrolled to
+    fn reveal(&self, node: NodeId) {
+        while let Some(skipping) = self.skipping_ancestor(node) {
+            if !self.revealed.borrow_mut().make_mut().insert(skipping) {
+                return;
+            }
+        }
+    }
+
+    // the innermost box around an element without one, when it is one that skips its contents
+    fn skipping_ancestor(&self, node: NodeId) -> Option<NodeId> {
+        let holder = {
+            let measured = self.measure()?;
+            if !measured.layout.root.has_auto_visibility {
+                return None;
+            }
+            let document = self.document.borrow();
+            if !measured.lookup_boxes(&document, node).is_empty() {
+                return None;
+            }
+            std::iter::successors(document.event_parent(node), |&node| {
+                document.event_parent(node)
+            })
+            .find(|&holder| !measured.lookup_boxes(&document, holder).is_empty())
+            .filter(|&holder| measured.boxes_inside(&document, holder).is_empty())?
+        };
+        self.with_style(holder, |style, _| {
+            style.content_visibility == crate::css::ContentVisibility::Auto
+        })
+        .filter(|&skips| skips)
+        .map(|_| holder)
     }
 
     pub(super) fn node_boxes(&self, node: NodeId) -> Vec<BoxGeometry> {
@@ -2531,6 +2567,7 @@ impl ScriptRuntime {
         smooth: Option<bool>,
     ) -> Result<(), ScriptError> {
         let place = |runtime: &mut Self, node| {
+            runtime.reveal(node);
             let rect = runtime.bounding_box(node)?;
             Some((rect, runtime.measure()?.layout.scroll_margin(node)))
         };
@@ -3097,6 +3134,21 @@ impl ScriptRuntime {
                 "getClientRects" => Self::new_array(Vec::new()),
                 _ => Value::Number(0.0),
             }));
+        }
+        if matches!(
+            name,
+            "getBoundingClientRect"
+                | "getClientRects"
+                | "offsetWidth"
+                | "offsetHeight"
+                | "offsetTop"
+                | "offsetLeft"
+                | "clientWidth"
+                | "clientHeight"
+                | "scrollWidth"
+                | "scrollHeight"
+        ) {
+            self.reveal(node);
         }
         let boxes = || self.node_boxes(node);
         let number = |value: f32| Value::Number(f64::from(value.round()));
