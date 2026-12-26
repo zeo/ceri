@@ -13,6 +13,8 @@ use super::jit::{
 
 const MAX_LOOP_REGS: usize = 4;
 const LOOP_GPR_POOL: [u8; MAX_LOOP_REGS] = [RSI, RDI, R8, R11];
+// hold the parts of an expression still to be used; RCX is left out, since shifts need it
+const SCRATCH: [u8; 2] = [RAX, RDX];
 
 #[derive(Clone, Copy)]
 enum ValSrc {
@@ -99,6 +101,29 @@ fn is_supported_bin(op: BinaryOperator) -> bool {
             | BinaryOperator::ShiftLeft
             | BinaryOperator::ShiftRight
     )
+}
+
+// whether the results an expression holds at once fit the scratch registers
+fn fits_scratch(ops: &[ExprOp]) -> bool {
+    let mut computed = Vec::new();
+    let mut held = 0;
+    for op in ops {
+        let is_computed = match op {
+            ExprOp::PushReg(_) | ExprOp::PushImm(_) => false,
+            ExprOp::Binary(_) => {
+                let right = computed.pop() == Some(true);
+                let left = computed.pop() == Some(true);
+                held += usize::from(!left);
+                if held > SCRATCH.len() {
+                    return false;
+                }
+                held -= usize::from(right);
+                true
+            }
+        };
+        computed.push(is_computed);
+    }
+    true
 }
 
 pub(super) fn match_numeric_for_loop(
@@ -292,6 +317,12 @@ pub(super) fn match_numeric_for_loop(
     {
         return None;
     }
+    if let [Stmt::Assign { reg, ops }, rest @ ..] = stmts.as_slice()
+        && (!fits_scratch(ops)
+            || matches!(rest, [Stmt::Update { reg: updated, .. }] if updated == reg))
+    {
+        return None;
+    }
     let body_ops = i32::try_from((backedge_pc + 1).saturating_sub(head_pc).max(1)).ok()?;
     Some(LoopPlan {
         backedge_pc,
@@ -382,39 +413,37 @@ pub(super) fn emit_numeric_for_loop(
     }
     asm.jcc(plan.cmp.invert_exit_cc(), exit_box);
 
+    // an update that would overflow leaves before anything else in the iteration is written
+    for stmt in &plan.stmts {
+        if let Stmt::Update { reg, increment } = stmt {
+            let gpr = reg_gpr(*reg);
+            let proven_safe = match (plan.cmp, plan.lhs, plan.rhs) {
+                (LoopCmp::Less, ValSrc::Reg(l), ValSrc::Imm(_)) => *increment && l == *reg,
+                (LoopCmp::Greater, ValSrc::Reg(l), ValSrc::Imm(_)) => !*increment && l == *reg,
+                _ => false,
+            };
+            if !proven_safe {
+                asm.cmp_r32_imm(gpr, if *increment { i32::MAX } else { i32::MIN });
+                asm.jcc(CC_E, deopt_box);
+            }
+        }
+    }
+
     // evaluate each statement atomically: deopt_box sees exact pre-iteration loop registers
     for stmt in &plan.stmts {
         match stmt {
             Stmt::Update { reg, increment } => {
                 let gpr = reg_gpr(*reg);
-                let proven_safe = match (increment, plan.cmp, plan.lhs, plan.rhs) {
-                    (true, LoopCmp::Less, ValSrc::Reg(l), ValSrc::Imm(_)) if l == *reg => true,
-                    (false, LoopCmp::Greater, ValSrc::Reg(l), ValSrc::Imm(_)) if l == *reg => true,
-                    _ => false,
-                };
-                if proven_safe {
-                    if *increment {
-                        asm.add_r32_imm(gpr, 1);
-                    } else {
-                        asm.sub_r32_imm(gpr, 1);
-                    }
+                if *increment {
+                    asm.add_r32_imm(gpr, 1);
                 } else {
-                    asm.mov_r32_r32(RAX, gpr);
-                    if *increment {
-                        asm.add_r32_imm(RAX, 1);
-                    } else {
-                        asm.sub_r32_imm(RAX, 1);
-                    }
-                    asm.jcc(CC_O, deopt_box);
-                    asm.mov_r32_r32(gpr, RAX);
+                    asm.sub_r32_imm(gpr, 1);
                 }
             }
             Stmt::Assign { reg, ops } => {
                 let dst = reg_gpr(*reg);
                 let mut stack: Vec<EvalVal> = Vec::new();
-                // track expression depth using RAX/RCX/RDX only so loop GPRs never spill
-                let scratch = [RAX, RCX, RDX];
-                let mut used_scratch = 0usize;
+                let mut free = SCRATCH.to_vec();
                 for op in ops {
                     match *op {
                         ExprOp::PushReg(r) => stack.push(EvalVal::Gpr(reg_gpr(r))),
@@ -423,12 +452,9 @@ pub(super) fn emit_numeric_for_loop(
                             let right = stack.pop().expect("rhs");
                             let left = stack.pop().expect("lhs");
                             let target = match left {
-                                EvalVal::Gpr(g) if scratch.contains(&g) => g,
+                                EvalVal::Gpr(g) if SCRATCH.contains(&g) => g,
                                 _ => {
-                                    let t = scratch[used_scratch.min(scratch.len() - 1)];
-                                    if used_scratch + 1 < scratch.len() {
-                                        used_scratch += 1;
-                                    }
+                                    let t = free.pop().expect("checked by fits_scratch");
                                     match left {
                                         EvalVal::Gpr(g) => asm.mov_r32_r32(t, g),
                                         EvalVal::Imm(i) => asm.mov_ri32(t, i as u32),
@@ -456,7 +482,7 @@ pub(super) fn emit_numeric_for_loop(
                                 (BinaryOperator::Multiply, EvalVal::Imm(i)) => {
                                     asm.imul_r32_rri(target, target, i);
                                     asm.jcc(CC_O, deopt_box);
-                                    if i < 0 {
+                                    if i <= 0 {
                                         asm.test_r32(target, target);
                                         asm.jcc(CC_E, deopt_box);
                                     }
@@ -502,10 +528,9 @@ pub(super) fn emit_numeric_for_loop(
                                 _ => unreachable!(),
                             }
                             if let EvalVal::Gpr(g) = right
-                                && g == scratch[used_scratch.saturating_sub(1)]
-                                && used_scratch > 0
+                                && SCRATCH.contains(&g)
                             {
-                                used_scratch -= 1;
+                                free.push(g);
                             }
                             stack.push(EvalVal::Gpr(target));
                         }
@@ -611,5 +636,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "102291680|2147493000|45|28800");
+    }
+
+    #[test]
+    fn nested_expressions_and_limits_match_the_interpreter() {
+        let out = run_js(
+            r#"
+            const loops = [
+                (k) => { let s = 0; for (let i = 0; i < 50; i++) { s = (i * 3) + (i << k) } return s },
+                () => { let s = 0; for (let i = 0; i < 50; i++) { s = (i * 2) + ((i * 3) + ((i * 5) + (i * 7))) } return s },
+                () => { let s = 0; for (let i = 0; i < 50; i++) { s = (i * 2) - ((i * 3) - ((i * 5) - (i * 7))) } return s },
+                () => { let s = 0, i = -2147483640; for (; i >= -2147483648; i--) { s += 1 } return s + ":" + i },
+                () => { let s = 0, n = 2147483647, i = 2147483640; for (; i <= n; i++) { s += 1 } return s + ":" + i },
+                () => { let s = 5; for (let i = -3; i < 0; i++) { s = i * 0 } return 1 / s },
+            ];
+            const run = (loop) => { let last; for (let i = 0; i < 30; i++) last = loop(2); return last };
+            document.getElementById("out").textContent = loops.map(run).join("|");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "343|833|-147|9:-2147483649|8:2147483648|-Infinity");
     }
 }
