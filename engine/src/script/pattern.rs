@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 const MAX_STEPS: u64 = 20_000_000;
 const MAX_PROGRAM: usize = 200_000;
+const MAX_LED_PROGRAM: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Flags {
@@ -151,6 +152,32 @@ enum Atom {
     Class(usize),
 }
 
+// the characters a match of the program from some step on can begin with
+#[derive(Clone, Copy, Debug, Default)]
+struct Lead {
+    ascii: u128,
+    // whether one outside ascii may
+    other: bool,
+    // whether it can match without reading one there
+    empty: bool,
+}
+
+impl Lead {
+    const ANY: Self = Self {
+        ascii: u128::MAX,
+        other: true,
+        empty: true,
+    };
+
+    fn allows(&self, unit: Option<&u16>) -> bool {
+        self.empty
+            || unit.is_some_and(|&unit| match unit {
+                0..128 => self.ascii & (1 << unit) != 0,
+                _ => self.other,
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum AsciiSplit {
     One(u8),
@@ -273,6 +300,8 @@ pub(super) struct Regex {
     pub(super) names: Vec<(String, Vec<usize>)>,
     marks: usize,
     pub(super) flags: Flags,
+    // what each way of a split begins with, and what follows a run, by step
+    leads: std::cell::OnceCell<Vec<[Lead; 2]>>,
     // which ascii units a one-character pattern matches, worked out on the first split by it
     ascii_units: std::cell::OnceCell<Option<u128>>,
     // pre-classified ascii fast split pattern (single unit or greedy `+` repeat)
@@ -2082,6 +2111,7 @@ impl Regex {
             names,
             marks,
             flags,
+            leads: std::cell::OnceCell::new(),
             ascii_units: std::cell::OnceCell::new(),
             ascii_split: std::cell::OnceCell::new(),
             ascii_fast: std::cell::OnceCell::new(),
@@ -2265,6 +2295,82 @@ impl Regex {
             .as_ref()
     }
 
+    fn leads(&self) -> &[[Lead; 2]] {
+        self.leads.get_or_init(|| {
+            // a program this long is one of counted copies, whose leads would take more room
+            // than they save time
+            if self.program.len() > MAX_LED_PROGRAM {
+                return Vec::new();
+            }
+            let of = |(pc, inst): (usize, &Inst)| match *inst {
+                Inst::Split(first, second) => [self.lead(first), self.lead(second)],
+                Inst::Star { .. } => [self.lead(pc + 1), Lead::ANY],
+                _ if pc == 0 => [self.lead(0), Lead::ANY],
+                _ => [Lead::ANY; 2],
+            };
+            self.program.iter().enumerate().map(of).collect()
+        })
+    }
+
+    // follows every way through the program from a step to the next character it reads
+    fn lead(&self, from: usize) -> Lead {
+        let mut lead = Lead::default();
+        let mut seen = Vec::new();
+        let mut waiting = vec![from];
+        while let Some(pc) = waiting.pop() {
+            if seen.contains(&pc) {
+                continue;
+            }
+            if seen.len() == 64 {
+                return Lead::ANY;
+            }
+            seen.push(pc);
+            let atom = match self.program[pc] {
+                Inst::Char(value, ic) => Atom::Char(value, ic),
+                Inst::Any(dot_all) => Atom::Any(dot_all),
+                Inst::Class(index) => Atom::Class(index),
+                Inst::Star { atom, min, .. } => {
+                    if min == 0 {
+                        waiting.push(pc + 1);
+                    }
+                    atom
+                }
+                Inst::Split(first, second) => {
+                    waiting.extend([first, second]);
+                    continue;
+                }
+                Inst::Jump(target) => {
+                    waiting.push(target);
+                    continue;
+                }
+                // an assertion reads without moving, so what comes after it still begins here
+                Inst::Look { end, .. } => {
+                    waiting.push(end);
+                    continue;
+                }
+                Inst::Save(_)
+                | Inst::Clear(..)
+                | Inst::Mark(_)
+                | Inst::Progress(_)
+                | Inst::Start(_)
+                | Inst::End(_)
+                | Inst::Boundary(..) => {
+                    waiting.push(pc + 1);
+                    continue;
+                }
+                Inst::RgiEmoji | Inst::Backref(..) | Inst::NamedBackref(..) | Inst::Match => {
+                    return Lead::ANY;
+                }
+            };
+            lead.ascii |= match atom {
+                Atom::Char(value @ 0..128, false) => 1 << value,
+                atom => self.atom_ascii(atom),
+            };
+            lead.other |= !matches!(atom, Atom::Char(0..128, false));
+        }
+        lead
+    }
+
     // the first match at or after start (only at start when sticky)
     pub(super) fn find(
         &self,
@@ -2275,9 +2381,11 @@ impl Regex {
         let mut steps = 0u64;
         let mut position = start;
         let mut state = take_scratch_state(self.groups * 2, self.marks);
+        let lead = self.leads().first().map_or(Lead::ANY, |[lead, _]| *lead);
         let result = (|| {
             while position <= subject.len() {
-                if self.may_start_at(subject, position)
+                if lead.allows(subject.get(position))
+                    && self.may_start_at(subject, position)
                     && let Some(captures) = self.run(subject, position, &mut state, &mut steps)?
                 {
                     return Ok(Some(Match { captures }));
@@ -2404,7 +2512,14 @@ impl Regex {
         backward: bool,
     ) -> Option<usize> {
         let Inst::Char(expected, ic) = self.program[next] else {
-            return Some(from);
+            let lead = (self.leads().get(next - 1)).map_or(Lead::ANY, |[lead, _]| *lead);
+            return if backward || lead.empty {
+                Some(from)
+            } else {
+                (least..=from)
+                    .rev()
+                    .find(|&end| lead.allows(subject.get(end)))
+            };
         };
         let fits = |end: usize| {
             let unit = if backward {
@@ -2613,6 +2728,7 @@ impl Regex {
     ) -> Result<Option<usize>, String> {
         let stack_base = state.stack.len();
         let undo_base = state.undo.len();
+        let leads = self.leads();
         let (mut pc, mut position) = (pc, position);
         loop {
             *steps += 1;
@@ -2696,12 +2812,25 @@ impl Regex {
                     }
                 }
                 Inst::Split(first, second) => {
-                    state.stack.push(Entry::Branch {
-                        pc: second,
-                        position,
-                        undo: state.undo.len(),
-                    });
-                    pc = first;
+                    let [lead_first, lead_second] = match leads.get(pc) {
+                        Some(leads) if !backward => {
+                            leads.map(|lead| lead.allows(subject.get(position)))
+                        }
+                        _ => [true; 2],
+                    };
+                    if !lead_first {
+                        fail = !lead_second;
+                        pc = second;
+                    } else {
+                        if lead_second {
+                            state.stack.push(Entry::Branch {
+                                pc: second,
+                                position,
+                                undo: state.undo.len(),
+                            });
+                        }
+                        pc = first;
+                    }
                 }
                 Inst::Jump(target) => pc = target,
                 Inst::Save(slot) => {
@@ -3502,5 +3631,78 @@ mod tests {
         );
         assert!(Regex::new(r"\p{Emoji_Component}", Flags::parse("u").unwrap()).is_ok());
         assert!(Regex::new(r"\p{Emoji_Modifier_Base}", Flags::parse("u").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn looking_at_the_next_character_changes_no_match() {
+        const PIECES: [&str; 24] = [
+            "a",
+            "b",
+            "[ab]",
+            "[^a]",
+            ".",
+            "\\w",
+            "\\s*",
+            "(a|bc)",
+            "(?:|b)",
+            "(ab?)+",
+            "(?:a|b|c)*?",
+            "a{2,3}",
+            "\\b",
+            "^",
+            "$",
+            "(?=b)",
+            "(?!a)",
+            "(?<=a|bc)",
+            "(?<!b)c",
+            "\\1",
+            "K",
+            "\u{e9}?",
+            "(?:b*|c)+",
+            "[\u{100}-\u{200}a]*",
+        ];
+        let subjects = [
+            "",
+            "abcab",
+            "aab bca",
+            "bcbc\nab",
+            "\u{e9}ab\u{150}c",
+            "\u{212a}kKab",
+            "ccc aaa bbb",
+        ];
+        let mut seed = 7u32;
+        let mut pick = |count: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize % count
+        };
+        for _ in 0..3000 {
+            let mut source = String::new();
+            for _ in 0..1 + pick(4) {
+                source.push_str(PIECES[pick(PIECES.len())]);
+                if pick(4) == 0 {
+                    source.push('|');
+                }
+            }
+            let flags = Flags::parse(["", "i", "m", "u", "iu", "s"][pick(6)]).expect("flags");
+            let Ok(regex) = Regex::new(&source, flags) else {
+                continue;
+            };
+            let plain = Regex::new(&source, flags).expect("the same pattern");
+            assert!(plain.leads.set(Vec::new()).is_ok());
+            for subject in subjects {
+                let units: Vec<u16> = subject.encode_utf16().collect();
+                for start in 0..=units.len() {
+                    let found = |regex: &Regex| {
+                        let found = regex.find(&units, start, false).expect("few steps");
+                        found.map(|found| found.captures)
+                    };
+                    assert_eq!(
+                        found(&regex),
+                        found(&plain),
+                        "{source} in {subject:?} from {start}"
+                    );
+                }
+            }
+        }
     }
 }
