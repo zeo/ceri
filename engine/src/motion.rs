@@ -428,6 +428,7 @@ impl Motion {
         let may_move = |node: &NodeId| {
             document.element(*node).is_some_and(|element| {
                 stylesheet.may_animate_element(document, *node, element, &state)
+                    || stylesheet.may_animate_in_shadow(document, *node, element, &state)
             })
         };
         let (mut candidates, still) = match &dirty {
@@ -1033,6 +1034,7 @@ fn dirty_elements(
     if stylesheet.selector_reach() == SelectorReach::Anywhere {
         roots.extend(stylesheet.has_reach_since(document, &elements, since, has_answers, state)?);
     }
+    roots.extend(stylesheet.restyled_by_shadow_sheets(document, &written, since)?);
     roots.extend(subjects);
     roots.extend(marked);
     roots.extend(written.nodes);
@@ -1048,20 +1050,13 @@ fn dirty_elements(
             if document.element(node).is_some() {
                 elements.push(node);
             }
-            for &child in document.children(node).iter().rev() {
+            let inside = document.shadow_root(node);
+            for child in document.children(node).iter().rev().copied().chain(inside) {
                 if dirty.insert(child) {
                     stack.push(child);
                 }
             }
         }
-    }
-    // a shadow tree's own sheets reach its host and what is slotted into it
-    if document.has_shadow_roots()
-        && dirty
-            .iter()
-            .any(|&node| document.outermost_host(node).is_some())
-    {
-        return None;
     }
     Some(elements)
 }

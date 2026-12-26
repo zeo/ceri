@@ -3484,9 +3484,8 @@ struct Cascades {
     // the style pass the matching was last checked in
     pass: u64,
     entries: HashMap<(NodeId, u32), KeptCascade>,
-    // the cascades of elements in and around shadow trees, whose sheets and slots no selector
-    // version follows, so they stand while the document stays at this version
-    shadows: (u64, HashMap<(NodeId, u32), Rc<Cascade>>),
+    // the cascades of elements in and around shadow trees, which the trees' own sheets style too
+    shadows: ShadowCascades,
     // what asked a container query, among those kept and maybe others
     sized_by_containers: crate::hashing::HashSet<(NodeId, u32)>,
     // pseudo-elements present in entries, so localized invalidation removes them without scanning
@@ -3499,6 +3498,16 @@ struct Cascades {
     // what each :has() answered for an element when a write last reached it, so a write that
     // leaves the answer alone restyles nothing through it
     has_answers: HasAnswers,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ShadowCascades {
+    // the document's version and selector version when they were last checked
+    version: u64,
+    selector_version: u64,
+    // what the media queries of the trees' sheets answered then
+    media: Vec<bool>,
+    entries: HashMap<(NodeId, u32), KeptCascade>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3519,6 +3528,24 @@ struct HasAnswer {
     found: Option<NodeId>,
     // the document's change stamp when it was asked
     asked: u64,
+}
+
+impl ShadowCascades {
+    fn forget(&mut self, document: &Document, seen_pseudos: &[u32], roots: &[NodeId]) {
+        let mut visited = crate::hashing::HashSet::default();
+        for &root in roots {
+            document.walk_subtree(root, |node| {
+                if !visited.insert(node) {
+                    return false;
+                }
+                self.entries.remove(&(node, 0));
+                for &pseudo_key in seen_pseudos {
+                    self.entries.remove(&(node, pseudo_key));
+                }
+                true
+            });
+        }
+    }
 }
 
 impl HasAnswers {
@@ -8946,8 +8973,18 @@ struct StylesheetIndexes {
     starting_index: Option<RuleIndex>,
 }
 
-// the document and version the sheets were read at, and each shadow root's own sheet
-type ShadowSheets = ((u64, u64), HashMap<NodeId, Option<Rc<Stylesheet>>>);
+// the document and rules version the sheets were read at, and each shadow root's own sheet
+type ShadowSheets = ((u64, u64), HashMap<NodeId, ShadowSheet>);
+
+#[derive(Clone, Debug)]
+struct ShadowSheet {
+    sheet: Option<Rc<Stylesheet>>,
+    // the document's version and change stamp when the sheet was last known to be this one
+    version: u64,
+    read: u64,
+    // the change stamp when it was first found to be
+    since: u64,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Stylesheet {
@@ -8960,6 +8997,8 @@ pub struct Stylesheet {
     part_selectors: Vec<(u32, u16)>,
     has_custom_properties: bool,
     has_animations: bool,
+    // whether a rule may move what it styles
+    moves: bool,
     has_custom_animations: bool,
     has_container_queries: bool,
     // whether a rule sizes something by its query container, which script reads back
@@ -8988,7 +9027,7 @@ pub struct Stylesheet {
     media: Vec<Rc<crate::media::MediaQueryList>>,
     // shadow root style elements, by their text
     shadow_sheets: RefCell<HashMap<String, Rc<Stylesheet>>>,
-    // the sheet of each shadow root asked about, for the document and version it leads with
+    // the sheet of each shadow root asked about, for the document and rules it leads with
     shadow_sheets_by_root: RefCell<ShadowSheets>,
     // set by parsing a shadow sheet, which the cascade of every element it styles does first
     shadow_replaces_content: std::cell::Cell<bool>,
@@ -8997,6 +9036,8 @@ pub struct Stylesheet {
     // whether a selector reads text nodes or the style attribute, which change without the
     // document's selector version moving
     reads_unversioned: bool,
+    // what more than its own name and attributes one asks a host or what is slotted for
+    asks_around_host: Around,
     // whether one reads them of an element beside or above the one it styles
     // whether what a selector reads of text nodes or the style attribute reaches below the
     // element written, or the parent of the text
@@ -9390,8 +9431,29 @@ fn unversioned_descendants(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>
     })
 }
 
+// the changes a selector can see, each with its element
+type SelectorChange<'a> = (NodeId, &'a [String]);
+
 fn reads_unversioned(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> bool {
     all_rule_selectors(rules, scope_chains).any(Selector::reads_unversioned)
+}
+
+// what of an element's surroundings a compound reads
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Around {
+    #[default]
+    Nothing,
+    // its place among its siblings
+    Place,
+    // what its siblings are, what it holds or what holds it
+    Anything,
+}
+
+fn asks_around_host(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Around {
+    all_rule_selectors(rules, scope_chains)
+        .map(Selector::asks_around_host)
+        .max()
+        .unwrap_or_default()
 }
 
 fn reads_marks(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> [bool; MARK_KEYS.len()] {
@@ -11626,6 +11688,7 @@ impl Stylesheet {
         } = parsed;
         let (slotted_selectors, part_selectors) = collect_shadow_selectors(&rules);
         let motion_rules = motion_rules(&rules);
+        let moves = !motion_rules.is_empty();
         let custom_rules = custom_property_rules(&rules);
         let has_custom_properties = !custom_rules.is_empty();
         let custom_props_read_unversioned = custom_rules.iter().any(|&index| {
@@ -11775,6 +11838,7 @@ impl Stylesheet {
             media: media_lists(&rules),
             reads_unversioned: reads_unversioned(&rules, &scope_chains),
             unversioned_descendants: unversioned_descendants(&rules, &scope_chains),
+            asks_around_host: asks_around_host(&rules, &scope_chains),
             reads_marks: reads_marks(&rules, &scope_chains),
             custom_props_read_unversioned,
             custom_props_reach,
@@ -11788,6 +11852,7 @@ impl Stylesheet {
             part_selectors,
             has_custom_properties,
             has_animations,
+            moves,
             has_custom_animations,
             has_container_queries,
             has_container_units,
@@ -12862,17 +12927,11 @@ impl Stylesheet {
         roots.extend(written.nodes);
         let shadows = document.has_shadow_roots();
         if shadows {
-            // a shadow tree's sheets and slots are not in the document's index, and what they
-            // style reaches no further than the host around them all
-            for root in &mut roots {
-                let mut above = Some(*root);
-                while let Some(node) = above {
-                    if document.shadow_root(node).is_some() {
-                        *root = node;
-                    }
-                    above = document.composed_parent(node);
-                }
-            }
+            let written = document.written_since(since);
+            let Some(reached) = self.restyled_by_shadow_sheets(document, &written, since) else {
+                return ReachedCustomProperties::Everything;
+            };
+            roots.extend(reached);
         }
         let mut dirty = crate::hashing::HashSet::default();
         let mut stack = Vec::new();
@@ -12899,15 +12958,21 @@ impl Stylesheet {
         }
         let saved_root = state.root;
         state.root = cached_root;
+        let _styles = (shadows && !self.has_style_container_queries).then(memoize_styles);
         let changed = cached
             .keys()
             .any(|&node| !document.is_connected(node) || dirty.contains(&node))
             || dirty.iter().any(|&node| {
                 document.element(node).is_some_and(|element| {
                     let asked = container_queries_asked();
-                    is_shadow_participant(document, node)
-                        || self.may_declare_custom_property(document, node, element, state)
+                    let declares = match is_shadow_participant(document, node) {
+                        true => (self.cascaded_values(document, node, None, state).keys())
+                            .any(|property| property.starts_with("--")),
+                        false => self.may_declare_custom_property(document, node, element, state),
+                    };
+                    declares
                         || container_queries_asked() != asked
+                        || self.kept_cascade_asked_container(node)
                 })
             });
         state.root = saved_root;
@@ -15981,7 +16046,7 @@ impl Stylesheet {
 
     pub(crate) fn set_tree_links(&mut self, links: Vec<(NodeId, String)>) {
         self.tree_links = links;
-        self.cascades.borrow_mut().shadows.1.clear();
+        self.cascades.borrow_mut().shadows.entries.clear();
         self.shadow_sheets_by_root.take();
     }
 
@@ -15989,19 +16054,179 @@ impl Stylesheet {
     // per distinct text
     fn shadow_sheet(&self, document: &Document, root: NodeId) -> Option<Rc<Stylesheet>> {
         // every style in the tree asks, and joining the text costs more than the rest
-        let at = (document.identity(), document.version());
+        let at = (document.identity(), document.rules_version());
+        let version = document.version();
         let mut known = self.shadow_sheets_by_root.borrow_mut();
         if known.0 != at {
             known.0 = at;
             known.1.clear();
         }
-        known
-            .1
-            .entry(root)
-            .or_insert_with(|| self.shadow_sheet_by_text(document, root))
-            .clone()
+        let last = known.1.get_mut(&root);
+        if let Some(last) = last {
+            if last.version == version {
+                return last.sheet.clone();
+            }
+            if !document.shadow_styles_written_since(root, last.read) {
+                last.version = version;
+                last.read = document.change_stamp();
+                return last.sheet.clone();
+            }
+        }
+        let sheet = self.shadow_sheet_by_text(document, root);
+        let read = document.change_stamp();
+        if known.1.len() > document.node_count() {
+            known.1.retain(|&root, _| document.contains(root));
+        }
+        let same = |last: &&ShadowSheet| match (&last.sheet, &sheet) {
+            (Some(last), Some(sheet)) => Rc::ptr_eq(last, sheet),
+            (last, sheet) => last.is_none() && sheet.is_none(),
+        };
+        let since = (known.1.get(&root).filter(same)).map_or(read, |last| last.since);
+        let found = ShadowSheet {
+            sheet: sheet.clone(),
+            version,
+            read,
+            since,
+        };
+        known.1.insert(root, found);
+        sheet
     }
 
+    // whether a shadow root was given another sheet after the stamp
+    fn shadow_sheet_moved_since(&self, document: &Document, root: NodeId, stamp: u64) -> bool {
+        self.shadow_sheet(document, root);
+        let known = self.shadow_sheets_by_root.borrow();
+        known.1.get(&root).is_none_or(|sheet| sheet.since > stamp)
+    }
+
+    fn shadow_media(&self, state: &StyleState) -> Vec<bool> {
+        let sheets = self.shadow_sheets.borrow();
+        let lists = sheets.values().flat_map(|sheet| &sheet.media);
+        lists.map(|list| list.matches(state)).collect()
+    }
+
+    // what writes since the stamp restyle through the sheets of the shadow trees, each with
+    // everything below it, or none where that is not worked out
+    pub(crate) fn restyled_by_shadow_sheets(
+        &self,
+        document: &Document,
+        written: &crate::dom::Written,
+        since: u64,
+    ) -> Option<Vec<NodeId>> {
+        let mut roots = Vec::new();
+        if !document.has_shadow_roots() || written.is_empty() {
+            return Some(roots);
+        }
+        if (self.shadow_sheets.borrow().values()).any(|sheet| {
+            sheet.asks_around_host == Around::Anything || sheet.has_style_container_queries
+        }) {
+            return None;
+        }
+        let mut trees: HashMap<NodeId, crate::dom::Written> = HashMap::default();
+        for (nodes, part) in [
+            (&written.nodes, 0),
+            (&written.relisted, 1),
+            (&written.attributed, 2),
+        ] {
+            for &node in nodes {
+                let root = document.tree_root(node);
+                if document.shadow_host(root).is_some() {
+                    let tree = trees.entry(root).or_default();
+                    match part {
+                        0 => tree.nodes.push(node),
+                        1 => tree.relisted.push(node),
+                        _ => tree.attributed.push(node),
+                    }
+                }
+            }
+        }
+        let mut changes: HashMap<NodeId, Vec<SelectorChange<'_>>> = HashMap::default();
+        for change in document.selector_changes_since(since)? {
+            let root = document.tree_root(change.0);
+            changes.entry(root).or_default().push(change);
+        }
+        for (root, written) in trees {
+            let Some((host, _)) = document.shadow_host(root) else {
+                continue;
+            };
+            if self.shadow_sheet_moved_since(document, root, since) {
+                roots.push(host);
+                continue;
+            }
+            let Some(sheet) = self.shadow_sheet(document, root) else {
+                roots.extend(written.nodes);
+                continue;
+            };
+            let changes = changes.get(&root).map_or(&[][..], Vec::as_slice);
+            match sheet.restyled_in_tree(document, &written, changes, since) {
+                Some(reached) => roots.extend(reached),
+                None => roots.push(host),
+            }
+            if !sheet.slotted_selectors.is_empty() {
+                roots.extend(shown_in_slots(document, host));
+            }
+        }
+        // the hosts beside a child that came or went, whose sheets may ask for their places
+        for host in (written.relisted.iter()).flat_map(|&parent| document.element_children(parent))
+        {
+            let sheet = document
+                .shadow_root(host)
+                .and_then(|root| self.shadow_sheet(document, root));
+            if sheet.is_some_and(|sheet| sheet.asks_around_host >= Around::Place) {
+                roots.push(host);
+            }
+        }
+        // a tree's sheet also styles its host and what its slots show, by their own attributes
+        let reads = |root: NodeId, slotted: bool, keys: &[String]| {
+            self.shadow_sheet(document, root).is_some_and(|sheet| {
+                (!slotted || !sheet.slotted_selectors.is_empty())
+                    && keys.iter().any(|key| sheet.key_uses().contains_key(key))
+            })
+        };
+        for &(node, keys) in changes.values().flatten() {
+            let mut slots =
+                std::iter::successors(document.assigned_slot(node), |&s| document.assigned_slot(s));
+            if (document.shadow_root(node)).is_some_and(|root| reads(root, false, keys))
+                || slots.any(|slot| reads(document.tree_root(slot), true, keys))
+            {
+                roots.push(node);
+            }
+        }
+        Some(roots)
+    }
+
+    // the same through this sheet, for writes in the one tree it styles
+    fn restyled_in_tree(
+        &self,
+        document: &Document,
+        written: &crate::dom::Written,
+        changes: &[SelectorChange<'_>],
+        since: u64,
+    ) -> Option<Vec<NodeId>> {
+        let subjects = self.unversioned_subjects(document, &written.nodes, since);
+        let siblings = changes.iter().copied();
+        let mut roots = self.restyled_siblings_of(document, siblings, &subjects, &written.relisted);
+        self.restyled_by_validity(document, written, &mut roots);
+        let attributed: crate::hashing::HashSet<NodeId> =
+            written.attributed.iter().copied().collect();
+        let mut changed = ChangedKeys::default();
+        for &(node, keys) in changes {
+            if attributed.contains(&node) {
+                changed.entry(node).or_default().extend(keys);
+            }
+        }
+        self.restyled_by_keys(document, changed, &mut roots);
+        if self.selector_reach() == SelectorReach::Anywhere {
+            let reached = subjects.iter().copied().chain(written.all());
+            let reached = reached.collect::<Vec<_>>();
+            roots.extend(self.has_reach_internal(document, &reached, Some(since), None)?);
+        }
+        roots.extend(subjects);
+        roots.extend(&written.nodes);
+        Some(roots)
+    }
+
+    // the parsed sheet of a shadow root's own text
     fn shadow_sheet_by_text(&self, document: &Document, root: NodeId) -> Option<Rc<Stylesheet>> {
         let text = self
             .tree_links
@@ -16036,7 +16261,7 @@ impl Stylesheet {
     ) -> Vec<NodeId> {
         let sheet = self
             .shadow_sheet(document, root)
-            .filter(|sheet| !motion_rules(&sheet.rules).is_empty());
+            .filter(|sheet| sheet.moves);
         let mut found: Vec<NodeId> = document
             .descendants(root)
             .filter(|&node| {
@@ -16053,6 +16278,32 @@ impl Stylesheet {
             found.extend(reached.filter(|&node| document.element(node).is_some()));
         }
         found
+    }
+
+    // whether the sheets of shadow trees may move an element, as the walk above finds them
+    pub(crate) fn may_animate_in_shadow(
+        &self,
+        document: &Document,
+        node: NodeId,
+        element: &Element,
+        state: &StyleState,
+    ) -> bool {
+        if !document.has_shadow_roots() {
+            return false;
+        }
+        let moving = |root: NodeId| {
+            self.shadow_sheet(document, root)
+                .filter(|sheet| sheet.moves)
+        };
+        let around = [Some(node), document.parent(node)];
+        let mut hosted = around
+            .into_iter()
+            .filter_map(|host| document.shadow_root(host?));
+        hosted.any(|root| moving(root).is_some())
+            || Some(document.tree_root(node))
+                .filter(|&root| document.shadow_host(root).is_some())
+                .and_then(moving)
+                .is_some_and(|sheet| sheet.may_animate_element(document, node, element, state))
     }
 
     // every element asks this of each of its ancestors, so a style pass keeps the answers
@@ -16519,6 +16770,7 @@ impl Stylesheet {
     // drops the kept cascades a write since the stamp can reach: the written element, what lies
     // below it and what it inherits into, its siblings where a sibling selector can see the
     // change, and everything where :has() can
+    // returns what it dropped them for, each with everything below it, or none for them all
     fn drop_reached_cascades(
         &self,
         entries: &mut HashMap<(NodeId, u32), KeptCascade>,
@@ -16527,11 +16779,11 @@ impl Stylesheet {
         document: &Document,
         state: &StyleState,
         since: u64,
-    ) {
+    ) -> Option<Vec<NodeId>> {
         crate::profile::count("kept: cascades dropped where written");
         let written = document.written_since(since);
         if written.is_empty() {
-            return;
+            return Some(Vec::new());
         }
         answers.forget_removed(document);
         let mut extra_roots = crate::hashing::HashSet::default();
@@ -16545,7 +16797,7 @@ impl Stylesheet {
         else {
             entries.clear();
             answers.clear();
-            return;
+            return None;
         };
         extra_roots.extend(siblings);
         let paint_only_set: crate::hashing::HashSet<NodeId> = paint_only.into_iter().collect();
@@ -16556,10 +16808,17 @@ impl Stylesheet {
             else {
                 entries.clear();
                 answers.clear();
-                return;
+                return None;
             };
             extra_roots.extend(roots);
         }
+        let reached = (written
+            .nodes
+            .iter()
+            .chain(&extra_roots)
+            .chain(&paint_only_set))
+        .copied()
+        .collect();
         // for localized writes walk only the dirty subtrees instead of scanning every kept entry
         if (written.nodes.len() + extra_roots.len() + paint_only_set.len()).saturating_mul(16)
             < entries.len()
@@ -16580,7 +16839,7 @@ impl Stylesheet {
             for node in paint_only_set {
                 entries.remove(&(node, 0));
             }
-            return;
+            return Some(reached);
         }
         if extra_roots.is_empty() && paint_only_set.is_empty() {
             entries.retain(|(node, _), _| document.unwritten_chain_since(*node, since));
@@ -16595,6 +16854,37 @@ impl Stylesheet {
                         .ancestors(*node)
                         .any(|above| extra_roots.contains(&above))
             });
+        }
+        Some(reached)
+    }
+
+    // the same for those in and around shadow trees, by what the trees' own sheets read
+    fn drop_reached_shadow_cascades(
+        &self,
+        cascades: &mut Cascades,
+        document: &Document,
+        state: &StyleState,
+    ) {
+        let since = cascades.since;
+        let Cascades {
+            shadows,
+            seen_pseudos,
+            ..
+        } = cascades;
+        let versions = (document.version(), document.selector_version());
+        let last = (shadows.version, shadows.selector_version);
+        (shadows.version, shadows.selector_version) = versions;
+        let media = self.shadow_media(state);
+        if std::mem::replace(&mut shadows.media, media) != shadows.media {
+            shadows.entries.clear();
+        }
+        if shadows.entries.is_empty() || last == versions {
+            return;
+        }
+        let written = document.written_since(since);
+        match self.restyled_by_shadow_sheets(document, &written, since) {
+            Some(roots) => shadows.forget(document, seen_pseudos, &roots),
+            None => shadows.entries.clear(),
         }
     }
 
@@ -17015,14 +17305,7 @@ impl Stylesheet {
     ) -> Option<(Vec<NodeId>, Vec<NodeId>)> {
         let mut roots = self.restyled_siblings(document, subjects, &written.relisted, since)?;
         let mut paint_only = Vec::new();
-        if self.reads_marks()[2] {
-            let key = [VALID_KEY.to_string()];
-            let valid = revalidated_by_writes(document, written);
-            let changes = valid.iter().map(|&node| (node, &key[..]));
-            roots.extend(self.restyled_siblings_of(document, changes, &[], &[]));
-            let changed = valid.into_iter().map(|node| (node, vec![&key[0]]));
-            self.restyled_by_keys(document, changed.collect(), &mut roots);
-        }
+        self.restyled_by_validity(document, written, &mut roots);
         if written.attributed.is_empty() {
             return Some((roots, paint_only));
         }
@@ -17036,6 +17319,22 @@ impl Stylesheet {
         }
         self.restyled_by_keys_with_paint(document, changed, &mut roots, &mut paint_only);
         Some((roots, paint_only))
+    }
+
+    fn restyled_by_validity(
+        &self,
+        document: &Document,
+        written: &crate::dom::Written,
+        roots: &mut Vec<NodeId>,
+    ) {
+        if self.reads_marks()[2] {
+            let key = [VALID_KEY.to_string()];
+            let valid = revalidated_by_writes(document, written);
+            let changes = valid.iter().map(|&node| (node, &key[..]));
+            roots.extend(self.restyled_siblings_of(document, changes, &[], &[]));
+            let changed = valid.into_iter().map(|node| (node, vec![&key[0]]));
+            self.restyled_by_keys(document, changed.collect(), roots);
+        }
     }
 
     // what custom elements being set up and controls being ticked restyles, or none where that
@@ -17478,14 +17777,14 @@ impl Stylesheet {
                         .entries
                         .retain(|(node, _), _| !dropped.contains(node));
                 }
-                cascades.shadows.1.clear();
+                cascades.shadows.entries.clear();
                 kept.marks = next.marks.clone();
             }
         }
         if kept.container_sizes != next.container_sizes {
             for key in std::mem::take(&mut cascades.sized_by_containers) {
                 cascades.entries.remove(&key);
-                cascades.shadows.1.remove(&key);
+                cascades.shadows.entries.remove(&key);
             }
             kept.container_sizes = next.container_sizes.clone();
         }
@@ -17534,11 +17833,12 @@ impl Stylesheet {
                     let since = cascades.since;
                     let Cascades {
                         entries,
+                        shadows,
                         seen_pseudos,
                         has_answers,
                         ..
                     } = &mut *cascades;
-                    self.drop_reached_cascades(
+                    let reached = self.drop_reached_cascades(
                         entries,
                         seen_pseudos,
                         has_answers,
@@ -17546,6 +17846,10 @@ impl Stylesheet {
                         state,
                         since,
                     );
+                    match reached {
+                        Some(roots) => shadows.forget(document, seen_pseudos, &roots),
+                        None => shadows.entries.clear(),
+                    }
                     cascades.matching = Some(matching);
                 } else if cascades.matching.as_ref() != Some(&matching) {
                     crate::profile::count("kept: all cascades dropped");
@@ -17553,7 +17857,7 @@ impl Stylesheet {
                         kept.count_differences(&matching);
                     }
                     cascades.entries.clear();
-                    cascades.shadows.1.clear();
+                    cascades.shadows.entries.clear();
                     cascades.sized_by_containers.clear();
                     cascades.seen_pseudos.clear();
                     cascades.has_answers.clear();
@@ -17562,7 +17866,7 @@ impl Stylesheet {
                 let hovered = state.hovered_chain(document);
                 if cascades.hovered != hovered {
                     cascades.has_answers.clear();
-                    cascades.shadows.1.clear();
+                    cascades.shadows.entries.clear();
                     match self.hover_reach(document, &cascades.hovered, &hovered) {
                         Some(roots) => {
                             let restyled = roots
@@ -17580,23 +17884,24 @@ impl Stylesheet {
                     }
                 }
                 self.seed_has_answers(&mut cascades.has_answers, document, state);
+                self.drop_reached_shadow_cascades(&mut cascades, document, state);
                 cascades.hovered = hovered;
                 cascades.pass = pass;
                 cascades.since = document.change_stamp();
             }
-            if in_shadows {
-                let version = document.version();
-                if cascades.shadows.0 != version {
-                    cascades.shadows = (version, HashMap::default());
-                }
-                cascades.shadows.1.get(&key).cloned()
-            } else {
-                cascades
-                    .entries
-                    .get(&key)
-                    .filter(|(kept, _)| kept.as_deref() == inline)
-                    .map(|(_, values)| values.clone())
+            if in_shadows && cascades.shadows.version != document.version() {
+                // written within the pass that checked them
+                cascades.shadows.version = document.version();
+                cascades.shadows.entries.clear();
             }
+            let entries = match in_shadows {
+                true => &cascades.shadows.entries,
+                false => &cascades.entries,
+            };
+            entries
+                .get(&key)
+                .filter(|(kept, _)| kept.as_deref() == inline)
+                .map(|(_, values)| values.clone())
         };
         if let Some(values) = cached {
             if cfg!(feature = "recheck") {
@@ -17610,16 +17915,14 @@ impl Stylesheet {
         if container_queries_asked() != asked {
             cascades.sized_by_containers.insert(key);
         }
-        if in_shadows {
-            cascades.shadows.1.insert(key, values.clone());
-            return values;
-        }
         if pseudo_key != 0 && !cascades.seen_pseudos.contains(&pseudo_key) {
             cascades.seen_pseudos.push(pseudo_key);
         }
-        cascades
-            .entries
-            .insert(key, (inline.map(str::to_string), values.clone()));
+        let entries = match in_shadows {
+            true => &mut cascades.shadows.entries,
+            false => &mut cascades.entries,
+        };
+        entries.insert(key, (inline.map(str::to_string), values.clone()));
         values
     }
 
@@ -18199,6 +18502,26 @@ pub(crate) fn is_shadow_participant(document: &Document, node: NodeId) -> bool {
         && (document.shadow_root(node).is_some()
             || document.assigned_slot(node).is_some()
             || document.shadow_host(document.tree_root(node)).is_some())
+}
+
+// the children of a host, with those of the hosts whose slots they are, which slots show
+fn shown_in_slots(document: &Document, host: NodeId) -> Vec<NodeId> {
+    let mut shown = Vec::new();
+    let mut hosts = vec![host];
+    while let Some(host) = hosts.pop() {
+        for child in document.element_children(host) {
+            shown.push(child);
+            // a slot among them shows the children of its own tree's host in turn
+            if document
+                .element(child)
+                .is_some_and(|element| element.name == "slot")
+                && let Some((outer, _)) = document.shadow_host(document.tree_root(child))
+            {
+                hosts.push(outer);
+            }
+        }
+    }
+    shown
 }
 
 fn shadow_declaration_wins(
@@ -20387,6 +20710,9 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
             .map(|class| format!("class:{class}")),
     );
     keys.extend(compound.id.iter().map(|id| format!("#{id}")));
+    if let Some(ShadowPseudo::Slotted(inner)) = &compound.shadow_pseudo {
+        compound_keys(inner, keys);
+    }
     for attribute in &compound.attributes {
         let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) = attribute;
         keys.insert(format!("[{}]", name.to_ascii_lowercase()));
@@ -20405,7 +20731,8 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
             | PseudoClass::NthLastChild(_, of)
             | PseudoClass::Not(of)
             | PseudoClass::Is(of)
-            | PseudoClass::Where(of) => {
+            | PseudoClass::Where(of)
+            | PseudoClass::Host(of) => {
                 for part in of.iter().flat_map(|selector| &selector.parts) {
                     compound_keys(&part.compound, keys);
                 }
@@ -20429,6 +20756,47 @@ impl CompoundSelector {
                     .all(|inner| matches!(&inner.parts[..], [one] if one.compound.reads_only_itself())),
                 _ => false,
             })
+    }
+
+    fn asks_around(&self) -> Around {
+        if self.reads_unversioned() {
+            return Around::Anything;
+        }
+        let asks = |class: &PseudoClass| match class {
+            PseudoClass::FirstChild
+            | PseudoClass::LastChild
+            | PseudoClass::OnlyChild
+            | PseudoClass::FirstOfType
+            | PseudoClass::LastOfType
+            | PseudoClass::OnlyOfType
+            | PseudoClass::NthOfType(_)
+            | PseudoClass::NthLastOfType(_) => Around::Place,
+            PseudoClass::NthChild(_, of) | PseudoClass::NthLastChild(_, of) if of.is_empty() => {
+                Around::Place
+            }
+            PseudoClass::NthChild(..) | PseudoClass::NthLastChild(..) | PseudoClass::Has(_) => {
+                Around::Anything
+            }
+            class => (class.inner().into_iter())
+                .map(|selector| match &selector.parts[..] {
+                    [part] => part.compound.asks_around(),
+                    _ => Around::Anything,
+                })
+                .max()
+                .unwrap_or_default(),
+        };
+        (self.pseudo_classes.iter().map(asks))
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn mentions_host(&self) -> bool {
+        self.pseudo_classes.iter().any(|class| {
+            matches!(class, PseudoClass::Host(_))
+                || (class.inner().into_iter())
+                    .flat_map(|selector| &selector.parts)
+                    .any(|part| part.compound.mentions_host())
+        })
     }
 
     fn reads_unversioned(&self) -> bool {
@@ -20627,6 +20995,15 @@ impl Selector {
                             .any(Selector::reads_unversioned_above)
                 })
         })
+    }
+
+    fn asks_around_host(&self) -> Around {
+        let asks = |part: &SelectorPart| match &part.compound.shadow_pseudo {
+            Some(ShadowPseudo::Slotted(inner)) => inner.asks_around(),
+            _ if part.compound.mentions_host() => part.compound.asks_around(),
+            _ => Around::Nothing,
+        };
+        self.parts.iter().map(asks).max().unwrap_or_default()
     }
 
     fn mentions_has(&self) -> bool {

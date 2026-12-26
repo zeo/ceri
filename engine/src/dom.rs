@@ -573,6 +573,8 @@ pub struct NodeData {
     attributed: u64,
     // whether it hosts a shadow tree
     hosts: bool,
+    // for a host, when a child outside its shadow tree or anything beneath one last was
+    slotted: u64,
 }
 
 #[derive(Default)]
@@ -1290,6 +1292,7 @@ impl Document {
             relisted: 0,
             attributed: 0,
             hosts: false,
+            slotted: 0,
         };
         self.version += 1;
         let id = if let Some(index) = self.free.pop() {
@@ -1340,8 +1343,8 @@ impl Document {
     }
 
     // whether a child that comes or goes changes no other child but through sibling selectors.
-    // beside a shadow tree the slots may be dealt out anew, and a table, a list of options or
-    // a <details> makes something of which children it has
+    // a host deals its children out to slots, and a table, a list of options or a <details>
+    // makes something of which children it has
     fn children_stand_apart(&self, id: NodeId) -> bool {
         self.element(id).is_some_and(|element| {
             element.namespace == Namespace::Html
@@ -1364,7 +1367,28 @@ impl Document {
                             | "ul"
                     ))
                 && element.attr("dir").is_none()
-        }) && self.outermost_host(id).is_none()
+        }) && !self.hosts_shadow(id)
+    }
+
+    // marks the host of the tree a node is in where slots in it come, go or change their
+    // names, as its children are then dealt out anew
+    fn deal_out_anew(&mut self, within: NodeId, nodes: &[NodeId]) {
+        if self.shadow_hosts.is_empty() {
+            return;
+        }
+        let Some((host, _)) = self.shadow_host(self.tree_root(within)) else {
+            return;
+        };
+        let is_slot = |node: NodeId| {
+            self.element(node)
+                .is_some_and(|element| element.name == "slot")
+        };
+        let slots = nodes
+            .iter()
+            .any(|&node| is_slot(node) || self.descendants(node).any(is_slot));
+        if slots {
+            self.mark(host, Part::Whole);
+        }
     }
 
     fn mark_written(&mut self, id: NodeId) -> Option<()> {
@@ -1377,10 +1401,12 @@ impl Document {
             false => Part::Whole,
         };
         self.mark(id, part);
+        if attribute == "name" {
+            self.deal_out_anew(id, &[id]);
+        }
     }
 
-    // whether the attribute styles by the selectors that name it and does nothing else. beside a
-    // shadow tree its sheets may read it too
+    // whether the attribute styles by the selectors that name it and does nothing else
     fn matters_to_selectors_alone(&self, id: NodeId, attribute: &str) -> bool {
         self.element(id).is_some_and(|element| {
             element.namespace == Namespace::Html
@@ -1406,7 +1432,7 @@ impl Document {
                                 | "style"
                                 | "tabindex"
                         ))
-        }) && self.outermost_host(id).is_none()
+        })
     }
 
     fn mark(&mut self, id: NodeId, part: Part) -> Option<()> {
@@ -1416,7 +1442,9 @@ impl Document {
         let over = |parent: Option<NodeId>, node: NodeId| {
             parent.or_else(|| hosts.get(&node).map(|&(host, _)| host))
         };
-        let mut above = over(self.data(id)?.parent, id);
+        let parent = self.data(id)?.parent;
+        let mut above = over(parent, id);
+        let mut in_light = parent.is_some();
         let data = self.slots[id.index()].node.as_mut()?;
         match part {
             Part::Whole => data.written = stamp,
@@ -1432,9 +1460,13 @@ impl Document {
                     .filter(|slot| slot.generation == node.generation())
                     .and_then(|slot| slot.node.as_mut())
             {
+                if in_light && data.hosts {
+                    data.slotted = stamp;
+                }
                 if std::mem::replace(&mut data.written_within, stamp) == stamp {
                     break;
                 }
+                in_light = data.parent.is_some();
                 above = over(data.parent, node);
             }
         }
@@ -1471,15 +1503,54 @@ impl Document {
 
     // whether nothing in the node's subtree, nor any ancestor itself, was written after the
     // stamp: what an element lays out as hangs on its subtree and on what it inherits. slots
-    // tie a host's shadow tree and its children together, so a write to either reaches both
+    // tie a host's shadow tree and its children together, so a write to either reaches the other
     pub(crate) fn unwritten_since(&self, id: NodeId, stamp: u64) -> bool {
         self.data(id)
             .is_some_and(|data| data.written_within <= stamp)
-            && self.composed_ancestors(id).all(|above| {
-                self.data(above).is_some_and(|data| {
-                    data.written <= stamp && !(data.hosts && data.written_within > stamp)
+            && self
+                .composed_ancestors(id)
+                .all(|above| self.data(above).is_some_and(|data| data.written <= stamp))
+            && self.unslotted_since(id, stamp)
+    }
+
+    // whether nothing was written after the stamp that slots may tie to the node: the children
+    // of each host whose shadow tree it is in, and the shadow tree of each host it is under
+    pub(crate) fn unslotted_since(&self, id: NodeId, stamp: u64) -> bool {
+        if self.shadow_roots.is_empty() {
+            return true;
+        }
+        let mut from = id;
+        while let Some(data) = self.data(from) {
+            let Some(above) = self.composed_parent(from) else {
+                return true;
+            };
+            if let Some(host) = self.data(above).filter(|host| host.hosts) {
+                let other = match data.parent {
+                    Some(_) => (self.shadow_root(above))
+                        .and_then(|root| self.data(root))
+                        .map_or(0, |root| root.written_within),
+                    None => host.slotted,
+                };
+                if other > stamp {
+                    return false;
+                }
+            }
+            from = above;
+        }
+        false
+    }
+
+    // whether a shadow tree's own style elements or the list of them were written after the stamp
+    pub(crate) fn shadow_styles_written_since(&self, root: NodeId, stamp: u64) -> bool {
+        self.data(root).is_none_or(|data| {
+            data.written.max(data.relisted) > stamp
+                || data.children.iter().any(|&child| {
+                    self.data(child).is_some_and(|data| {
+                        data.written_within > stamp
+                            && matches!(&data.kind, NodeKind::Element(element) if element.name == "style")
+                    })
                 })
-            })
+        })
     }
 
     // how many nodes there are, in the tree or out of it
@@ -1575,6 +1646,7 @@ impl Document {
                 boundary.offset -= 1;
             }
         });
+        self.deal_out_anew(parent, &[id]);
         let siblings = &mut self.listing_mut(parent)?.children;
         siblings.remove(index);
         self.data_mut(id)?.parent = None;
@@ -2859,20 +2931,32 @@ impl Document {
     pub(crate) fn set_cssom_rules(&mut self, node: NodeId, rules: Vec<String>) {
         let text = self.text_content(node);
         self.sheet_rules.insert(node, (text, rules));
+        self.note_sheets_changed(node);
+    }
+
+    // a shadow tree's own sheets reach no further than its host and are read again once the
+    // tree is written, while the page's reach everything
+    fn note_sheets_changed(&mut self, node: NodeId) {
         self.version += 1;
         self.selector_version = next_stamp();
-        self.rules_version += 1;
+        if self.shadow_host(self.tree_root(node)).is_some() {
+            self.mark_written(node);
+        } else {
+            self.rules_version += 1;
+        }
     }
 
     pub(crate) fn set_adopted_sheets(&mut self, root: NodeId, sheets: Vec<String>) {
+        let last = self.adopted_sheets.get(&root);
+        if last.map_or(&[][..], Vec::as_slice) == sheets {
+            return;
+        }
         if sheets.is_empty() {
             self.adopted_sheets.remove(&root);
         } else {
             self.adopted_sheets.insert(root, sheets);
         }
-        self.version += 1;
-        self.selector_version = next_stamp();
-        self.rules_version += 1;
+        self.note_sheets_changed(root);
     }
 
     pub(crate) fn set_sheet_disabled(&mut self, node: NodeId, disabled: bool) {
@@ -3195,6 +3279,7 @@ impl Document {
         if let Some(data) = self.listing_mut(parent) {
             data.children.splice(index..index, inserted.iter().copied());
         }
+        self.deal_out_anew(parent, &inserted);
         let count = inserted.len();
         if !inserted.is_empty() && (self.mutations.is_some() || self.element_changes.is_some()) {
             let siblings = self.children(parent);

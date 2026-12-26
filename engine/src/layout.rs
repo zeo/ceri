@@ -5458,7 +5458,7 @@ fn resolve_scroll_driven_animations(
         } else {
             needs_full_relayout = true;
             for target in &scratch.targets {
-                add_restyled(document, target.node, &mut stale);
+                add_restyled(document, [target.node], &mut stale);
             }
         }
     });
@@ -11342,12 +11342,10 @@ impl Writes {
                     .nodes
                     .get(&node)
                     .is_none_or(|writes| writes.within <= stamp)
-                && document.composed_ancestors(node).all(|above| {
-                    self.nodes.get(&above).is_none_or(|writes| {
-                        writes.own <= stamp
-                            && (writes.within <= stamp || !document.hosts_shadow(above))
-                    })
-                })
+                && document
+                    .composed_ancestors(node)
+                    .all(|above| (self.nodes.get(&above)).is_none_or(|writes| writes.own <= stamp))
+                && document.unslotted_since(node, stamp)
     }
 }
 
@@ -11623,9 +11621,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                     roots.extend(moved.filter(|&node| document.contains(node)));
                     if !roots.is_empty() {
                         let mut stale = crate::hashing::HashSet::default();
-                        for &root in &roots {
-                            add_restyled(document, root, &mut stale);
-                        }
+                        add_restyled(document, roots, &mut stale);
                         kept.forget_nodes(&stale);
                         kept.forget_referring();
                     }
@@ -11641,7 +11637,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         for node in changed_keys(&kept.scroll_offsets, &state.scroll_offsets) {
             if node != document.root() && document.contains(node) {
                 match document.outermost_host(node) {
-                    Some(_) => add_restyled(document, node, &mut scrolled),
+                    Some(_) => add_restyled(document, [node], &mut scrolled),
                     None => {
                         scrolled.insert(node);
                         scrolled.extend(document.composed_ancestors(node));
@@ -11712,6 +11708,12 @@ fn drop_reached_answers(
         kept.clear();
         return;
     };
+    let Some(shadowed) = stylesheet.restyled_by_shadow_sheets(document, &written, kept.since)
+    else {
+        kept.clear();
+        return;
+    };
+    roots.extend(shadowed);
     let restyles = !subjects.is_empty() || written.all().any(|node| document.is_element(node));
     let mut paint_only = paint_only;
     if restyles && stylesheet.selector_reach() == SelectorReach::Anywhere {
@@ -11735,35 +11737,60 @@ fn drop_reached_answers(
     if roots.is_empty() && paint_only.is_empty() {
         return;
     }
-    let mut stale = crate::hashing::HashSet::default();
     // one deep in the subtree of an element whose attribute changed has unwritten ones above it
+    let mut stale = crate::hashing::HashSet::default();
+    add_restyled(document, roots, &mut stale);
+    for node in paint_only {
+        stale.insert(node);
+        stale.extend(document.composed_ancestors(node));
+        stale.extend(document.event_ancestors(node));
+    }
+    kept.forget_nodes(&stale);
+}
+
+// adds the boxes the new styles of elements show in: those of their subtrees and of what holds
+// them. a slot in one shows children of its tree's host, which take after it, and a child of a
+// host is held by the slot it shows in too
+fn add_restyled(
+    document: &Document,
+    roots: impl IntoIterator<Item = NodeId>,
+    stale: &mut crate::hashing::HashSet<NodeId>,
+) {
+    let shadows = document.has_shadow_roots();
+    let mut below = crate::hashing::HashSet::default();
     let mut above = crate::hashing::HashSet::default();
-    for root in roots {
-        document.walk_subtree(root, |node| stale.insert(node));
+    let mut roots = Vec::from_iter(roots);
+    while let Some(root) = roots.pop() {
+        let mut slotted: Vec<NodeId> = Vec::new();
+        document.walk_subtree(root, |node| {
+            let is_slot = |node| {
+                document
+                    .element(node)
+                    .is_some_and(|element| element.name == "slot")
+            };
+            let new = below.insert(node);
+            if new
+                && shadows
+                && is_slot(node)
+                && let Some((host, _)) = document.shadow_host(document.tree_root(node))
+                && !below.contains(&host)
+            {
+                slotted.extend(document.children(host));
+            }
+            new
+        });
+        roots.extend(slotted);
         for node in document.composed_ancestors(root) {
             if !above.insert(node) {
                 break;
             }
         }
-    }
-    for node in paint_only {
-        stale.insert(node);
-        for node in document.composed_ancestors(node) {
-            if !above.insert(node) {
-                break;
-            }
+        if shadows {
+            stale.extend(document.event_ancestors(root));
         }
     }
+    stale.extend(below);
     stale.extend(above);
-    kept.forget_nodes(&stale);
-}
-
-// adds the boxes an element's new style shows in: those of its subtree and of what holds it.
-// slots mix a host's children into its shadow tree, so there the whole host counts
-fn add_restyled(document: &Document, node: NodeId, stale: &mut crate::hashing::HashSet<NodeId>) {
-    let node = document.outermost_host(node).unwrap_or(node);
-    stale.extend(document.subtree(node));
-    stale.extend(document.composed_ancestors(node));
 }
 
 // drops the answers kept for the next layout
@@ -12376,7 +12403,7 @@ fn remeasure_scrollers(document: &Document, viewport: Size) -> bool {
                         viewport,
                     };
                     match document.outermost_host(node) {
-                        Some(host) => add_restyled(document, host, &mut stale),
+                        Some(host) => add_restyled(document, [host], &mut stale),
                         None => {
                             stale.insert(node);
                             stale.extend(document.ancestors(node));
@@ -20585,7 +20612,7 @@ impl CounterSnapshotGuard {
             let mut stale = crate::hashing::HashSet::default();
             for node in changed {
                 match document.outermost_host(node) {
-                    Some(host) => add_restyled(document, host, &mut stale),
+                    Some(host) => add_restyled(document, [host], &mut stale),
                     None => {
                         let chain = std::iter::once(node).chain(document.ancestors(node));
                         for above in chain {
@@ -38500,6 +38527,38 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_inside_shadow_trees() {
+        const RULES: [&str; 8] = [
+            ".hot + p { padding-left: 5px } .row > .tall { margin-top: 3px } .wide p { font-size: 11px }",
+            ":host(.hot) { --gap: 9px } :host(.wide) p { width: 60px } :host([data-k]) .tall { height: 9px } :host { padding: 1px }",
+            "::slotted([data-k]) { padding: 3px } ::slotted(.hot) { --gap: 7px; font-size: 20px } .side ::slotted(*) { width: 50px } .hot::slotted(p) { height: 8px }",
+            "p:nth-child(2) { margin-top: 4px } li:last-child { height: 12px } .hot ~ li p { --gap: 1px } p:empty { height: 6px }",
+            ".row:has(.hot) { padding: 5px } li:has(+ .tall) { width: 90px } p::before { content: attr(data-k) \"b\" }",
+            ":host(:first-child) p { width: 44px } ::slotted(:last-child) { margin-top: 5px } :host(:nth-child(2)) { padding: 6px }",
+            ":host(:has(.hot)) { padding: 6px } ::slotted(:empty) { height: 5px } p::part(2) { --gap: 2px } p { transition: width 1s }",
+            "@media (min-width: 100px) { li { padding: 1px } } p[data-k] { width: var(--gap) } .hot > * { --gap: 13px }",
+        ];
+        for (index, rules) in RULES.into_iter().enumerate() {
+            let others = RULES[(index + 2) % RULES.len()];
+            check_kept_layouts_after_writes(
+                &format!(
+                    r#"<!-- ::slotted([data-k]) --><style>
+                    #root {{ width: 300px; --gap: 4px; font-size: 14px }} .row {{ display: flex; gap: var(--gap) }}
+                    .wide {{ width: 80% }} .tall {{ height: 40px }} .hot {{ font-size: 18px }}
+                    .hot::part(1) {{ padding-left: 9px }} .wide div::part(2) {{ --gap: 3px }} .hot + div {{ padding-left: 5px }}
+                    </style>
+                    <div id="root"><p>before</p><section><div id="a"><template shadowrootmode="open"><style>{rules} p {{ margin-left: var(--gap) }}</style>
+                    <ul><li><p>one</p><p part="1">two</p></li><li class="tall"><p>three</p></li><li><div class="row"><span>four</span><i>five</i></div></li></ul>
+                    <div class="side"><slot name="1"></slot><slot>fallback <b>words</b></slot></div>
+                    <div id="in"><template shadowrootmode="open"><style>{others} p {{ padding-top: var(--gap) }}</style><div class="row"><p part="2">deep</p><slot></slot></div><p>end</p></template><slot name="2"></slot><p>within</p></div>
+                    </template><p slot="1">light</p><p>text</p><div class="wide" slot="2"><p>far</p></div></div></section><div id="b"><template shadowrootmode="open"><style>{others}</style><p>plain</p><p>tree</p></template></div><p>tail</p></div>"#
+                ),
+                400,
+            );
+        }
+    }
+
+    #[test]
     fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_query_containers() {
         check_kept_layouts_after_writes(
             r#"<style>
@@ -39075,7 +39134,11 @@ mod tests {
                     document.set_style_property(element, property, values[pick(4)].to_string());
                 }
                 2 if pick(3) == 0 => {
-                    let name = ["data-k", "aria-label"][pick(2)];
+                    let names: &[&str] = match markup.contains("::slotted([data-k])") {
+                        true => &["data-k", "aria-label", "slot", "name", "part"],
+                        false => &["data-k", "aria-label"],
+                    };
+                    let name = names[pick(names.len())];
                     document.set_attribute(element, name, ["1", "2", "9px"][pick(3)].to_string());
                 }
                 2 => {
