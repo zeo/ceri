@@ -8275,21 +8275,18 @@ impl FramedPicture {
             self.image = std::sync::Arc::new(canvas_image(&self.canvas));
             return self;
         };
-        let mut pixels = self.image.pixels.clone();
+        let image = std::sync::Arc::make_mut(&mut self.image);
+        image.levels = Default::default();
         let width = self.canvas.width() as usize;
         let shown = self.canvas.rgba_pixels().as_chunks::<4>().0;
         for [left, top, right, bottom] in boxes.iter() {
             for row in top as usize..bottom as usize {
                 let row = row * width + left as usize..row * width + right as usize;
-                for (pixel, &shown) in pixels[row.clone()].iter_mut().zip(&shown[row]) {
+                for (pixel, &shown) in image.pixels[row.clone()].iter_mut().zip(&shown[row]) {
                     *pixel = straight_color(shown);
                 }
             }
         }
-        self.image = std::sync::Arc::new(Image {
-            pixels,
-            ..blank_image(&self.canvas)
-        });
         if cfg!(feature = "recheck") {
             let whole = Self::paint(after.0, after.1, self.canvas.scale);
             assert!(

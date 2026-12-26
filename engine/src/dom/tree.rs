@@ -1322,14 +1322,9 @@ impl<'d> TreeBuilder<'d> {
     }
 
     fn text(&mut self, text: &str) {
-        let space = text
-            .bytes()
-            .position(|byte| !is_space(byte))
-            .unwrap_or(text.len());
-        let (space, rest) = text.split_at(space);
         match self.mode {
             Mode::InBody | Mode::InCaption | Mode::InCell | Mode::InTemplate => {
-                self.body_text(text);
+                return self.body_text(text);
             }
             Mode::InTable | Mode::InTableBody | Mode::InRow => {
                 if matches!(
@@ -1342,7 +1337,19 @@ impl<'d> TreeBuilder<'d> {
                     self.body_text(text);
                     self.foster = false;
                 }
+                return;
             }
+            Mode::InFrameset | Mode::AfterFrameset | Mode::AfterAfterFrameset => {
+                return self.insert_spaces(text);
+            }
+            _ => {}
+        }
+        let space = text
+            .bytes()
+            .position(|byte| !is_space(byte))
+            .unwrap_or(text.len());
+        let (space, rest) = text.split_at(space);
+        match self.mode {
             Mode::Initial | Mode::BeforeHtml | Mode::BeforeHead => {
                 // white space before the head is dropped
                 if !rest.is_empty() {
@@ -1377,9 +1384,7 @@ impl<'d> TreeBuilder<'d> {
                     self.text(rest);
                 }
             }
-            Mode::InFrameset | Mode::AfterFrameset | Mode::AfterAfterFrameset => {
-                self.insert_spaces(text);
-            }
+            _ => unreachable!(),
         }
     }
 

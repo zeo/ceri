@@ -4018,7 +4018,7 @@ unsafe fn rgba_to_bgra_ssse3(src: &[u8], dst: &mut [u8]) {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn rgba_to_bgra_span(src: &[u8], dst: &mut [u8]) {
+pub(crate) fn rgba_to_bgra_span(src: &[u8], dst: &mut [u8]) {
     let bytes = (src.len().min(dst.len()) / 4) * 4;
     let src = &src[..bytes];
     let dst = &mut dst[..bytes];

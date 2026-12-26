@@ -62,6 +62,7 @@ pub(super) const XMM0: u8 = 0;
 pub(super) const XMM1: u8 = 1;
 pub(super) const XMM2: u8 = 2;
 pub(super) const XMM3: u8 = 3;
+pub(super) const XMM4: u8 = 4;
 
 // condition codes for 0F 8x rel32
 pub(super) const CC_O: u8 = 0x0;
@@ -1370,7 +1371,7 @@ impl Asm {
         self.sse_sd(0x58, dst, src);
     }
 
-    fn subsd(&mut self, dst: u8, src: u8) {
+    pub(super) fn subsd(&mut self, dst: u8, src: u8) {
         self.sse_sd(0x5C, dst, src);
     }
 
@@ -3004,6 +3005,289 @@ extern "sysv64-unwind" fn helper_get_global_leaf(
     }
 }
 
+extern "sysv64-unwind" fn helper_set_global_or_step(
+    run: *mut JitRun,
+    code: *const Code,
+    name: u32,
+    op_pc: usize,
+) -> u32 {
+    unsafe {
+        let ctx = &(*run).ctx;
+        let val_ptr = ctx.sp.sub(1);
+        if helper_set_global_leaf(ctx.rt, code, name, val_ptr) != 0 {
+            return 0;
+        }
+        helper_step_op(run, op_pc, 0)
+    }
+}
+
+extern "sysv64-unwind" fn helper_init_global_or_step(
+    run: *mut JitRun,
+    code: *const Code,
+    name: u32,
+    op_pc: usize,
+) -> u32 {
+    unsafe {
+        let ctx = &(*run).ctx;
+        let val_ptr = ctx.sp.sub(1);
+        if helper_init_global_leaf(ctx.rt, ctx, code, name, val_ptr) != 0 {
+            return 0;
+        }
+        helper_step_op(run, op_pc, 0)
+    }
+}
+
+unsafe fn helper_set_global_leaf(
+    rt: *const ScriptRuntime,
+    code: *const Code,
+    name: u32,
+    val_ptr: *const Value,
+) -> u32 {
+    unsafe {
+        let rt = &*rt;
+        let key: &str = (&*code).names.get_unchecked(name as usize);
+        if rt.active_realm != 0
+            || key == "location"
+            || if rt.worker_sender.is_some() {
+                super::workers::is_worker_handler(key)
+            } else {
+                super::interfaces::is_window_handler(key)
+            }
+        {
+            return 0;
+        }
+        let global = rt.global.borrow();
+        if !global.lexicals.is_empty() && global.lexicals.contains(key) {
+            let lex_key = super::operations::global_lexical_key(key);
+            return match global.values.get(&lex_key) {
+                Some(Value::Uninitialized) | None | Some(Value::ConstBinding(_)) => 0,
+                Some(Value::Binding(cell)) => {
+                    let cell = cell.clone();
+                    drop(global);
+                    *cell.borrow_mut() = (*val_ptr).clone();
+                    1
+                }
+                Some(_) => {
+                    drop(global);
+                    let mut global = rt.global.borrow_mut();
+                    if let Some(slot) = global.values.get_mut(&lex_key) {
+                        *slot = (*val_ptr).clone();
+                        1
+                    } else {
+                        0
+                    }
+                }
+            };
+        }
+        if let Some(prop) = global.accessors.get(key) {
+            if matches!(prop.slot, Slot::Data(_)) && prop.writable {
+                drop(global);
+                let mut global = rt.global.borrow_mut();
+                if let Some(prop) = global.accessors.get_mut(key) {
+                    prop.slot = Slot::Data((*val_ptr).clone());
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        match global.values.get(key) {
+            Some(Value::Uninitialized) | None | Some(Value::ConstBinding(_)) => 0,
+            Some(Value::Binding(cell)) => {
+                let cell = cell.clone();
+                drop(global);
+                *cell.borrow_mut() = (*val_ptr).clone();
+                1
+            }
+            Some(_) => {
+                drop(global);
+                let mut global = rt.global.borrow_mut();
+                if let Some(slot) = global.values.get_mut(key) {
+                    *slot = (*val_ptr).clone();
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
+unsafe fn helper_init_global_leaf(
+    rt: *const ScriptRuntime,
+    ctx: *const JitCtx,
+    code: *const Code,
+    name: u32,
+    val_ptr: *const Value,
+) -> u32 {
+    unsafe {
+        let rt = &*rt;
+        if rt.active_realm != 0 {
+            return 0;
+        }
+        let key: &str = (&*code).names.get_unchecked(name as usize);
+        let is_lex = {
+            let global = rt.global.borrow();
+            !global.lexicals.is_empty() && global.lexicals.contains(key)
+        };
+        if is_lex {
+            let lex_key = super::operations::global_lexical_key(key);
+            rt.global
+                .borrow_mut()
+                .values
+                .insert(lex_key, (*val_ptr).clone());
+            return 1;
+        }
+        let is_eval = if (*ctx).fast_depth == 0 {
+            rt.frames.get((*ctx).top).is_some_and(Frame::is_eval)
+        } else {
+            false
+        };
+        let mut global = rt.global.borrow_mut();
+        let non_configurable = global
+            .accessors
+            .get(key)
+            .is_some_and(|property| !property.configurable);
+        if non_configurable {
+            if let Some(property) = global.accessors.get_mut(key) {
+                property.slot = Slot::Data((*val_ptr).clone());
+            }
+        } else {
+            global.values.remove(key);
+            global.accessors.remove(key);
+            global.hidden.remove(key);
+            if is_eval {
+                global.values.insert(key.to_string(), (*val_ptr).clone());
+            } else {
+                global.accessors.insert(
+                    key.to_string(),
+                    super::object::Property {
+                        slot: Slot::Data((*val_ptr).clone()),
+                        enumerable: true,
+                        writable: true,
+                        configurable: false,
+                    },
+                );
+            }
+        }
+        1
+    }
+}
+
+#[inline(always)]
+unsafe fn deep_scope_slot_mut(
+    ctx: *const JitCtx,
+    heap: &Heap,
+    depth: u16,
+    index: u16,
+) -> Option<*mut Value> {
+    unsafe {
+        let head_raw = if (*ctx).cached_scope_raw != 0 {
+            (*ctx).cached_scope_raw
+        } else if (*ctx).fast_depth == 0 {
+            let rt = &*(*ctx).rt;
+            scope_raw(&rt.frames.get((*ctx).top)?.scope)
+        } else {
+            return None;
+        };
+        if head_raw == 0 {
+            return None;
+        }
+        let head = super::heap::ScopeRef::from_raw(head_raw);
+        let scope = heap.scope_at_mut(&head, depth)?;
+        scope
+            .slots
+            .get_mut(index as usize)
+            .map(|slot| slot as *mut Value)
+    }
+}
+
+extern "sysv64-unwind" fn helper_get_local_deep(
+    ctx: *const JitCtx,
+    depth: u32,
+    index: u32,
+    out: *mut Value,
+) -> u32 {
+    unsafe {
+        let heap = &*(*ctx).heap;
+        let Some(slot) = deep_scope_slot_mut(ctx, heap, depth as u16, index as u16) else {
+            return 0;
+        };
+        match &*slot {
+            Value::Uninitialized => 0,
+            Value::Binding(cell) | Value::ConstBinding(cell) => {
+                let inner = cell.borrow();
+                if matches!(*inner, Value::Uninitialized) {
+                    return 0;
+                }
+                std::ptr::write(out, inner.clone());
+                1
+            }
+            val => {
+                std::ptr::write(out, val.clone());
+                1
+            }
+        }
+    }
+}
+
+extern "sysv64-unwind" fn helper_set_local_deep(
+    ctx: *const JitCtx,
+    depth: u32,
+    index: u32,
+    val_ptr: *const Value,
+    pop: u32,
+) -> u32 {
+    unsafe {
+        let heap = &*(*ctx).heap;
+        let Some(slot) = deep_scope_slot_mut(ctx, heap, depth as u16, index as u16) else {
+            return 0;
+        };
+        let tag = (*slot).tag();
+        if tag == VALUE_TAG_UNINITIALIZED || tag >= VALUE_TAG_BINDING {
+            return 0;
+        }
+        let val = if pop != 0 {
+            std::ptr::read(val_ptr)
+        } else {
+            (*val_ptr).clone()
+        };
+        let old = std::ptr::replace(slot, val);
+        if !old.is_copy() {
+            drop_value_slow(old);
+        }
+        1
+    }
+}
+
+extern "sysv64-unwind" fn helper_get_local_prop_deep(
+    ctx: *const JitCtx,
+    depth_index: u32,
+    ic: *const PropIc,
+    out: *mut Value,
+    key_ptr: *const JsStr,
+) -> u32 {
+    unsafe {
+        let heap = &*(*ctx).heap;
+        let depth = (depth_index & 0xFFFF) as u16;
+        let index = (depth_index >> 16) as u16;
+        let Some(slot) = deep_scope_slot_mut(ctx, heap, depth, index) else {
+            return 0;
+        };
+        let tag = (*slot).tag();
+        if tag == VALUE_TAG_UNINITIALIZED || tag >= VALUE_TAG_BINDING {
+            return 0;
+        }
+        let recv = (*slot).clone();
+        let val = ic_get_leaf_value(&mut *(*ctx).rt, heap, &*ic, &recv, key_ptr);
+        recv.fast_drop();
+        let Some(val) = val else {
+            return 0;
+        };
+        std::ptr::write(out, val);
+        1
+    }
+}
+
 extern "sysv64-unwind" fn helper_init_this_slot(
     _rt: *const ScriptRuntime,
     ctx: *const JitCtx,
@@ -3929,7 +4213,8 @@ extern "sysv64-unwind" fn helper_safepoint_osr(run: *mut JitRun, target_pc: u32)
         {
             let code = Rc::clone(&frame.code);
             let is_target = compute_is_target(&code);
-            if super::jit_opt::match_prop_sum_loop(&code, target, &is_target).is_some()
+            if (super::jit_opt::match_prop_sum_loop(&code, target, &is_target).is_some()
+                || super::jit_opt::match_array_sum_loop(&code, target, &is_target).is_some())
                 && let Some(tier2) = compile(&*super::heap::heap_ptr(rt.heap_id), &code)
             {
                 code.jit_code.upgrade(tier2);
@@ -12211,6 +12496,24 @@ impl<'a> Compiler<'a> {
                     self.block_start = op_pc;
                     active_loop_end = Some(plan.backedge_pc);
                 } else if let Some(plan) =
+                    super::jit_opt::match_array_sum_loop(self.code, op_pc, &is_target)
+                {
+                    let baseline_head = self.asm.label();
+                    let entry_label = self.pc_labels[op_pc];
+                    let exit_label = self.pc_labels[plan.exit_pc];
+                    let epilogue = self.epilogue;
+                    super::jit_opt::emit_array_sum_loop(
+                        &mut self.asm,
+                        &plan,
+                        entry_label,
+                        baseline_head,
+                        exit_label,
+                        epilogue,
+                    );
+                    self.asm.bind(baseline_head);
+                    self.block_start = op_pc;
+                    active_loop_end = Some(plan.backedge_pc);
+                } else if let Some(plan) =
                     super::jit_loop::match_numeric_for_loop(self.code, op_pc, &is_target)
                 {
                     let baseline_head = self.asm.label();
@@ -12575,6 +12878,69 @@ impl<'a> Compiler<'a> {
                 self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM1);
                 self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM0);
             }
+            Op::Dup3 => {
+                self.asm.movdqu_load(XMM0, R_SP, -3 * VAL_SIZE);
+                self.asm.movdqu_load(XMM1, R_SP, -2 * VAL_SIZE);
+                self.asm.movdqu_load(XMM2, R_SP, -VAL_SIZE);
+                self.asm.movdqu_store(R_SP, 0, XMM0);
+                self.asm.movdqu_store(R_SP, VAL_SIZE, XMM1);
+                self.asm.movdqu_store(R_SP, 2 * VAL_SIZE, XMM2);
+                self.asm.add_ri(R_SP, 3 * VAL_SIZE);
+                self.asm.movzx_r_m8(RAX, R_SP, -3 * VAL_SIZE);
+                self.emit_clone_value(R_SP, -3 * VAL_SIZE);
+                self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
+                self.emit_clone_value(R_SP, -2 * VAL_SIZE);
+                self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
+                self.emit_clone_value(R_SP, -VAL_SIZE);
+            }
+            Op::RotateDown3 => {
+                self.asm.movdqu_load(XMM0, R_SP, -3 * VAL_SIZE);
+                self.asm.movdqu_load(XMM1, R_SP, -2 * VAL_SIZE);
+                self.asm.movdqu_load(XMM2, R_SP, -VAL_SIZE);
+                self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM2);
+                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM0);
+                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM1);
+            }
+            Op::RotateDown4 => {
+                self.asm.movdqu_load(XMM0, R_SP, -4 * VAL_SIZE);
+                self.asm.movdqu_load(XMM1, R_SP, -3 * VAL_SIZE);
+                self.asm.movdqu_load(XMM2, R_SP, -2 * VAL_SIZE);
+                self.asm.movdqu_load(XMM3, R_SP, -VAL_SIZE);
+                self.asm.movdqu_store(R_SP, -4 * VAL_SIZE, XMM3);
+                self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM0);
+                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM1);
+                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM2);
+            }
+            Op::RotateDown5 => {
+                self.asm.movdqu_load(XMM0, R_SP, -5 * VAL_SIZE);
+                self.asm.movdqu_load(XMM1, R_SP, -4 * VAL_SIZE);
+                self.asm.movdqu_load(XMM2, R_SP, -3 * VAL_SIZE);
+                self.asm.movdqu_load(XMM3, R_SP, -2 * VAL_SIZE);
+                self.asm.movdqu_load(XMM4, R_SP, -VAL_SIZE);
+                self.asm.movdqu_store(R_SP, -5 * VAL_SIZE, XMM4);
+                self.asm.movdqu_store(R_SP, -4 * VAL_SIZE, XMM0);
+                self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM1);
+                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM2);
+                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM3);
+            }
+            Op::RotateUp3 => {
+                self.asm.movdqu_load(XMM0, R_SP, -3 * VAL_SIZE);
+                self.asm.movdqu_load(XMM1, R_SP, -2 * VAL_SIZE);
+                self.asm.movdqu_load(XMM2, R_SP, -VAL_SIZE);
+                self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM1);
+                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM2);
+                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM0);
+            }
+            Op::RotateUp4 => {
+                self.asm.movdqu_load(XMM0, R_SP, -4 * VAL_SIZE);
+                self.asm.movdqu_load(XMM1, R_SP, -3 * VAL_SIZE);
+                self.asm.movdqu_load(XMM2, R_SP, -2 * VAL_SIZE);
+                self.asm.movdqu_load(XMM3, R_SP, -VAL_SIZE);
+                self.asm.movdqu_store(R_SP, -4 * VAL_SIZE, XMM1);
+                self.asm.movdqu_store(R_SP, -3 * VAL_SIZE, XMM2);
+                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM3);
+                self.asm.movdqu_store(R_SP, -VAL_SIZE, XMM0);
+            }
             Op::GetReg { reg, name } => {
                 let off = reg as i32 * VAL_SIZE;
                 let tdz = self.asm.label();
@@ -12702,6 +13068,18 @@ impl<'a> Compiler<'a> {
                 self.asm.add_ri(R_SP, VAL_SIZE);
                 self.asm.bind(done);
             }
+            Op::GetLocal { depth, index, .. } => {
+                let slow = self.defer_step_op(op_pc, false, next_label);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.mov_ri32(RSI, depth as u32);
+                self.asm.mov_ri32(RDX, index as u32);
+                self.asm.mov_rr(RCX, R_SP);
+                self.asm
+                    .call_abs(helper_get_local_deep as *const () as usize);
+                self.asm.test_r32(RAX, RAX);
+                self.asm.jcc(CC_E, slow);
+                self.asm.add_ri(R_SP, VAL_SIZE);
+            }
             Op::SetLocal { depth, index, .. } if (depth as usize) < SCOPE_CACHE_DEPTH => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 let off = index as i32 * VAL_SIZE;
@@ -12712,6 +13090,18 @@ impl<'a> Compiler<'a> {
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
                 self.asm.jcc(CC_AE, slow);
                 self.emit_overwrite_slot(R10, off, R_SP, -VAL_SIZE, true);
+            }
+            Op::SetLocal { depth, index, .. } => {
+                let slow = self.defer_step_op(op_pc, false, next_label);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.mov_ri32(RSI, depth as u32);
+                self.asm.mov_ri32(RDX, index as u32);
+                self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
+                self.asm.mov_ri32(R8, 0);
+                self.asm
+                    .call_abs(helper_set_local_deep as *const () as usize);
+                self.asm.test_r32(RAX, RAX);
+                self.asm.jcc(CC_E, slow);
             }
             Op::SetLocalPop { depth, index } if (depth as usize) < SCOPE_CACHE_DEPTH => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -12724,6 +13114,20 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_AE, slow);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
                 self.emit_overwrite_slot(R10, off, R_SP, 0, false);
+            }
+            Op::SetLocalPop { depth, index } => {
+                let slow = self.defer_step_op(op_pc, false, next_label);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.mov_ri32(RSI, depth as u32);
+                self.asm.mov_ri32(RDX, index as u32);
+                self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
+                self.asm.mov_ri32(R8, 1);
+                self.asm
+                    .call_abs(helper_set_local_deep as *const () as usize);
+                self.asm.test_r32(RAX, RAX);
+                self.asm.jcc(CC_E, slow);
+                // helper already moved the top stack value into the scope slot
+                self.asm.sub_ri(R_SP, VAL_SIZE);
             }
             Op::InitLocal { depth, index } if (depth as usize) < SCOPE_CACHE_DEPTH => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -12810,6 +13214,27 @@ impl<'a> Compiler<'a> {
                 self.asm.movdqu_load(XMM0, R9, OFF_GLOBAL_IC_VAL);
                 self.asm.movdqu_store(R_SP, 0, XMM0);
                 self.asm.add_ri(R_SP, VAL_SIZE);
+            }
+            Op::SetGlobal(name) => {
+                // fold fallback into the helper to avoid duplicating a StepOp stub per global write
+                self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.mov_ri64(RSI, code_ptr);
+                self.asm.mov_ri32(RDX, name);
+                self.asm.mov_ri32(RCX, op_pc as u32);
+                self.asm
+                    .call_abs(helper_set_global_or_step as *const () as usize);
+                self.emit_check_helper_status();
+            }
+            Op::InitGlobal(name) => {
+                self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.mov_ri64(RSI, code_ptr);
+                self.asm.mov_ri32(RDX, name);
+                self.asm.mov_ri32(RCX, op_pc as u32);
+                self.asm
+                    .call_abs(helper_init_global_or_step as *const () as usize);
+                self.emit_check_helper_status();
             }
             Op::This => {
                 let slow = self.defer_step_op(op_pc, false, next_label);
@@ -14148,6 +14573,27 @@ impl<'a> Compiler<'a> {
                 let off = index as i32 * VAL_SIZE;
                 self.emit_load_scope_ptr(depth, index, R11, miss);
                 self.emit_mono_ic_get(ic_ptr, R11, off, R_SP, 0, miss, getter_slow);
+                self.asm.add_ri(R_SP, VAL_SIZE);
+            }
+            Op::GetLocalProp {
+                depth,
+                index,
+                name,
+                ic,
+            } => {
+                let slow = self.defer_step_op(op_pc, false, next_label);
+                let ic_ptr = &self.code.ics[ic as usize] as *const PropIc;
+                let key_ptr = &self.code.names[name as usize] as *const JsStr as u64;
+                let depth_index = (depth as u32) | ((index as u32) << 16);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.mov_ri32(RSI, depth_index);
+                self.asm.mov_ri64(RDX, ic_ptr as u64);
+                self.asm.mov_rr(RCX, R_SP);
+                self.asm.mov_ri64(R8, key_ptr);
+                self.asm
+                    .call_abs(helper_get_local_prop_deep as *const () as usize);
+                self.asm.test_r32(RAX, RAX);
+                self.asm.jcc(CC_E, slow);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::GetLocalMethod {
@@ -18336,5 +18782,209 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "40,40,40,40,40,40,40,40");
+    }
+
+    #[test]
+    fn jit_dup3_and_rotates_numbers_and_heap_values() {
+        let out = run_js(
+            r#"
+            class Base {}
+            Base.prototype.n = 5;
+            class Sub extends Base {
+                step(i, arr, obj, key, sKey, tag) {
+                    const prevProp = obj.p++;
+                    const prevIdx = arr[i]++;
+                    const prevSuper = super[sKey]++;
+                    super[sKey] &&= i + 1;
+                    obj[key] &&= tag + i;
+                    [obj[key]] = [tag + ":" + i];
+                    [super[sKey]] = [tag + "s:" + i];
+                    return prevProp + prevIdx + prevSuper;
+                }
+            }
+            const sub = new Sub();
+            let sum = 0;
+            let lastObj = "";
+            let lastSup = "";
+            for (let i = 0; i < 40; i++) {
+                const arr = [i, i + 1];
+                const obj = { p: i, k: "v" };
+                sum += sub.step(0, arr, obj, "k", "n", "t");
+                lastObj = obj.k;
+                lastSup = sub.n;
+            }
+            document.getElementById("out").textContent = [sum, lastObj, lastSup].join("|");
+            "#,
+        )
+        .unwrap();
+        let expected_sum: i64 = (0..40).map(|i| i + i + 5).sum();
+        assert_eq!(out, format!("{expected_sum}|t:0|ts:0"));
+    }
+
+    #[test]
+    fn jit_set_global_and_init_global_semantics() {
+        let out = run_js(
+            r#"
+            var gVar = 1;
+            let gLet = 2;
+            const gConst = 3;
+            function updateGlobals(n) {
+                gVar = n;
+                gLet = n + 10;
+                return gVar + gLet;
+            }
+            let total = 0;
+            for (let i = 0; i < 40; i++) {
+                total += updateGlobals(i);
+            }
+            let refErr = "";
+            function setUndeclaredStrict() {
+                "use strict";
+                noSuchGlobalVar = 1;
+            }
+            try {
+                for (let i = 0; i < 20; i++) setUndeclaredStrict();
+            } catch (e) {
+                refErr = e.name;
+            }
+            let typeErr = "";
+            function setConstGlobal() {
+                gConst = 9;
+            }
+            try {
+                for (let i = 0; i < 20; i++) setConstGlobal();
+            } catch (e) {
+                typeErr = e.name;
+            }
+            const topNonConfig = !Object.getOwnPropertyDescriptor(globalThis, "gVar").configurable;
+            eval("var evalVar = 77;");
+            const evalConfig = delete evalVar;
+            const handlerFn = function () {};
+            for (let i = 0; i < 20; i++) {
+                onclick = handlerFn;
+                onclick = 123;
+            }
+            const handlerAfterPrim = onclick === null;
+            document.getElementById("out").textContent = [
+                total, gVar, gLet, refErr, typeErr, topNonConfig, evalConfig, handlerAfterPrim
+            ].join("|");
+            "#,
+        )
+        .unwrap();
+        let expected_total: i64 = (0..40).map(|i| i + (i + 10)).sum();
+        assert_eq!(
+            out,
+            format!("{expected_total}|39|49|ReferenceError|TypeError|true|true|true")
+        );
+    }
+
+    #[test]
+    fn jit_deep_scope_closures_tdz_const_and_bindings() {
+        let out = run_js(
+            r#"
+            function makeDeep() {
+                let d7 = 10;
+                const d7Obj = { v: 3 };
+                const d7Const = 5;
+                return (() => {
+                    let s1 = 1;
+                    return (() => {
+                        let s2 = 2;
+                        return (() => {
+                            let s3 = 3;
+                            return (() => {
+                                let s4 = 4;
+                                return (() => {
+                                    let s5 = 5;
+                                    return (() => {
+                                        let s6 = 6;
+                                        return (() => {
+                                            let s7 = 7;
+                                            return (i) => {
+                                                const before = d7;
+                                                d7 = before + 1;
+                                                const p = d7Obj.v;
+                                                return before + p + d7Const + s1 + s2 + s3 + s4 + s5 + s6 + s7;
+                                            };
+                                        })();
+                                    })();
+                                })();
+                            })();
+                        })();
+                    })();
+                })();
+            }
+            const fn = makeDeep();
+            let sum = 0;
+            for (let i = 0; i < 40; i++) sum += fn(i);
+
+            function makeConstDeep() {
+                const c = 1;
+                return (() => { let a = 1; return (() => { let b = 1; return (() => { let d = 1;
+                return (() => { let e = 1; return (() => { let f = 1; return (() => { let g = 1;
+                return (() => { let h = 1; return () => { c = 2; return a+b+d+e+f+g+h; }; })(); })(); })(); })(); })(); })(); })();
+            }
+            let constErr = "";
+            try {
+                const cf = makeConstDeep();
+                for (let i = 0; i < 20; i++) cf();
+            } catch (e) {
+                constErr = e.name;
+            }
+
+            function makeTdzDeep() {
+                const read = (() => { let a = 1; return (() => { let b = 1; return (() => { let d = 1;
+                return (() => { let e = 1; return (() => { let f = 1; return (() => { let g = 1;
+                return (() => { let h = 1; return () => late + a+b+d+e+f+g+h; })(); })(); })(); })(); })(); })(); })();
+                let late = 9;
+                return read;
+            }
+            let tdzName = "";
+            try {
+                const tf = (() => {
+                    const r = (() => { let a = 1; return (() => { let b = 1; return (() => { let d = 1;
+                    return (() => { let e = 1; return (() => { let f = 1; return (() => { let g = 1;
+                    return (() => { let h = 1; return () => late + a+b+d+e+f+g+h; })(); })(); })(); })(); })(); })(); })();
+                    r();
+                    let late = 9;
+                    return r;
+                })();
+            } catch (e) {
+                tdzName = e.name;
+            }
+            const okLate = makeTdzDeep()();
+
+            document.getElementById("out").textContent = [sum, constErr, tdzName, okLate].join("|");
+            "#,
+        )
+        .unwrap();
+        let expected_sum: i64 = (0..40).map(|i| (10 + i) + 3 + 5 + 28).sum();
+        assert_eq!(out, format!("{expected_sum}|TypeError|ReferenceError|16"));
+
+        let document = crate::dom::Document::parse("<p id='out'></p>").expect("doc");
+        let document = Rc::new(RefCell::new(document));
+        let mut rt = ScriptRuntime::new(document.clone());
+        let url = crate::AppUrl::parse("https://app.ceri.invalid/deep_bindings.js").expect("url");
+        rt.execute_module_source(
+            r#"
+            export let exportedLet = 2;
+            export const exportedConst = 5;
+            const reader = (() => { let s1 = 1; return (() => { let s2 = 1; return (() => { let s3 = 1;
+            return (() => { let s4 = 1; return (() => { let s5 = 1; return (() => { let s6 = 1;
+            return (() => { let s7 = 1; return () => exportedLet + exportedConst + s1+s2+s3+s4+s5+s6+s7; })(); })(); })(); })(); })(); })(); })();
+            let total = 0;
+            for (let i = 0; i < 40; i++) {
+                exportedLet = i;
+                total += reader();
+            }
+            document.getElementById("out").textContent = String(total);
+            "#,
+            url,
+        )
+        .expect("module bindings");
+        let out_id = document.borrow().find_element_by_id("out").unwrap();
+        let mod_out = document.borrow().element_text_content(out_id).unwrap();
+        let expected_mod: i64 = (0..40).map(|i| i + 5 + 7).sum();
+        assert_eq!(mod_out, expected_mod.to_string());
     }
 }

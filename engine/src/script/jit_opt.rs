@@ -70,11 +70,21 @@ fn match_set_reg_pop(
     }
 }
 
-pub(super) fn match_prop_sum_loop(
+pub(super) struct ArraySumLoopPlan {
+    pub(super) backedge_pc: usize,
+    pub(super) exit_pc: usize,
+    arr_reg: u16,
+    idx_reg: u16,
+    acc_reg: u16,
+    is_sub: bool,
+    body_ops: i32,
+}
+
+fn match_array_for_head(
     code: &Code,
     head_pc: usize,
     is_target: &[bool],
-) -> Option<PropSumLoopPlan> {
+) -> Option<(u16, u16, usize)> {
     if !code.uses_regs || head_pc + 2 >= code.ops.len() || !is_target[head_pc] {
         return None;
     }
@@ -98,13 +108,177 @@ pub(super) fn match_prop_sum_loop(
             ) => (idx_reg, arr_reg, len_ic, target as usize),
             _ => return None,
         };
-
     if arr_reg == idx_reg || exit_pc <= head_pc + 2 || exit_pc > ops.len() {
         return None;
     }
     if !code.ics[len_ic as usize].is_array_length() {
         return None;
     }
+    Some((idx_reg, arr_reg, exit_pc))
+}
+
+fn match_inc_backedge(
+    ops: &[Op],
+    is_target: &[bool],
+    pc: usize,
+    head_pc: usize,
+    exit_pc: usize,
+    idx_reg: u16,
+) -> Option<usize> {
+    let pc = skip_nops(ops, is_target, pc, exit_pc)?;
+    if is_target[pc] {
+        return None;
+    }
+    let pc = match ops[pc] {
+        Op::UpdateRegPop {
+            reg,
+            increment: true,
+        } if reg == idx_reg => pc + 1,
+        Op::UpdateReg {
+            reg,
+            increment: true,
+            ..
+        } if reg == idx_reg
+            && pc + 1 < exit_pc
+            && !is_target[pc + 1]
+            && matches!(ops[pc + 1], Op::Pop) =>
+        {
+            pc + 2
+        }
+        _ => return None,
+    };
+    let backedge_pc = skip_nops(ops, is_target, pc, exit_pc)?;
+    if is_target[backedge_pc] || backedge_pc + 1 != exit_pc {
+        return None;
+    }
+    let Op::Jump(target) = ops[backedge_pc] else {
+        return None;
+    };
+    (target as usize == head_pc).then_some(backedge_pc)
+}
+
+fn emit_array_loop_entry_guards(
+    asm: &mut Asm,
+    arr_off: i32,
+    idx_off: i32,
+    acc_off: i32,
+    baseline_head: usize,
+) {
+    // entry guard: dense array with extra == null and len <= i32::MAX
+    asm.cmp_m8_imm(R_REGS, arr_off, VALUE_TAG_ARRAY);
+    asm.jcc(CC_NE, baseline_head);
+    asm.mov_r_mem(RCX, R_REGS, arr_off + 8);
+    asm.mov_rr(RAX, RCX);
+    asm.shr_ri(RAX, 48);
+    asm.cmp_r16_mem(RAX, R_HEAP, OFF_HEAP_ID);
+    asm.jcc(CC_NE, baseline_head);
+    asm.mov_rr(RAX, RCX);
+    asm.and_r32_imm(RAX, 0x00FF_FFFF);
+    asm.mov_rr(RDX, RAX);
+    asm.shr_r32_ri(RDX, 10);
+    asm.and_r32_imm(RAX, 0x3FF);
+    asm.mov_r_mem(R11, R_HEAP, OFF_HEAP_ARR_CHUNKS);
+    asm.mov_r_sib(RDX, R11, RDX, 3, 0);
+    const { assert!(ENTRY_ARR_SIZE == 40) };
+    asm.lea_sib(RAX, RAX, RAX, 2, 0);
+    asm.shl_ri(RAX, 3);
+    asm.add_rr(RDX, RAX);
+    asm.cmp_m32_imm(RDX, OFF_ARR_ENTRY_BORROW, 0);
+    asm.jcc(CC_L, baseline_head);
+    asm.cmp_m64_imm(RDX, OFF_ARR_EXTRA, 0);
+    asm.jcc(CC_NE, baseline_head);
+    asm.mov_r_mem(RSI, RDX, OFF_ARR_PTR);
+    asm.mov_r32_mem(RDI, RDX, OFF_ARR_LEN);
+    asm.cmp_r32_imm(RDI, i32::MAX);
+    asm.jcc(CC_A, baseline_head);
+
+    // entry guard: j is an exact non-negative, non-negative-zero i32
+    asm.cmp_m8_imm(R_REGS, idx_off, VALUE_TAG_NUMBER);
+    asm.jcc(CC_NE, baseline_head);
+    asm.mov_r_mem(RAX, R_REGS, idx_off + 8);
+    asm.mov_ri64(RDX, 0x8000_0000_0000_0000);
+    asm.cmp_r_r(RAX, RDX);
+    asm.jcc(CC_E, baseline_head);
+    asm.movsd_load(XMM0, R_REGS, idx_off + 8);
+    asm.cvttsd2si_r32(R8, XMM0);
+    asm.test_r32(R8, R8);
+    asm.jcc(CC_S, baseline_head);
+    asm.cvtsi2sd_r32(XMM1, R8);
+    asm.ucomisd(XMM0, XMM1);
+    asm.jcc(CC_P, baseline_head);
+    asm.jcc(CC_NE, baseline_head);
+
+    // entry guard: acc is a number (negative, float, -0.0, NaN, and Inf all stay in f64)
+    asm.cmp_m8_imm(R_REGS, acc_off, VALUE_TAG_NUMBER);
+    asm.jcc(CC_NE, baseline_head);
+    asm.movsd_load(XMM0, R_REGS, acc_off + 8);
+}
+
+pub(super) fn match_array_sum_loop(
+    code: &Code,
+    head_pc: usize,
+    is_target: &[bool],
+) -> Option<ArraySumLoopPlan> {
+    let (idx_reg, arr_reg, exit_pc) = match_array_for_head(code, head_pc, is_target)?;
+    let ops = &code.ops;
+
+    let pc = skip_nops(ops, is_target, head_pc + 3, exit_pc)?;
+    if is_target[pc] {
+        return None;
+    }
+    let Op::GetReg { reg: acc_reg, .. } = ops[pc] else {
+        return None;
+    };
+    if acc_reg == arr_reg || acc_reg == idx_reg {
+        return None;
+    }
+
+    let pc = skip_nops(ops, is_target, pc + 1, exit_pc)?;
+    if is_target[pc] {
+        return None;
+    }
+    let Op::GetRegIndex { array, index } = ops[pc] else {
+        return None;
+    };
+    if array != arr_reg || index != idx_reg {
+        return None;
+    }
+
+    let pc = skip_nops(ops, is_target, pc + 1, exit_pc)?;
+    if is_target[pc] {
+        return None;
+    }
+    let is_sub = match ops[pc] {
+        Op::Binary(BinaryOperator::Add) => false,
+        Op::Binary(BinaryOperator::Subtract) => true,
+        _ => return None,
+    };
+
+    let (stored_reg, pc) = match_set_reg_pop(ops, is_target, pc + 1, exit_pc)?;
+    if stored_reg != acc_reg {
+        return None;
+    }
+
+    let backedge_pc = match_inc_backedge(ops, is_target, pc, head_pc, exit_pc, idx_reg)?;
+    let body_ops = i32::try_from((backedge_pc + 1).saturating_sub(head_pc).max(1)).ok()?;
+    Some(ArraySumLoopPlan {
+        backedge_pc,
+        exit_pc,
+        arr_reg,
+        idx_reg,
+        acc_reg,
+        is_sub,
+        body_ops,
+    })
+}
+
+pub(super) fn match_prop_sum_loop(
+    code: &Code,
+    head_pc: usize,
+    is_target: &[bool],
+) -> Option<PropSumLoopPlan> {
+    let (idx_reg, arr_reg, exit_pc) = match_array_for_head(code, head_pc, is_target)?;
+    let ops = &code.ops;
 
     let pc = skip_nops(ops, is_target, head_pc + 3, exit_pc)?;
     if is_target[pc] {
@@ -191,39 +365,7 @@ pub(super) fn match_prop_sum_loop(
         return None;
     }
 
-    let pc = skip_nops(ops, is_target, pc, exit_pc)?;
-    if is_target[pc] {
-        return None;
-    }
-    let pc = match ops[pc] {
-        Op::UpdateRegPop {
-            reg,
-            increment: true,
-        } if reg == idx_reg => pc + 1,
-        Op::UpdateReg {
-            reg,
-            increment: true,
-            ..
-        } if reg == idx_reg
-            && pc + 1 < exit_pc
-            && !is_target[pc + 1]
-            && matches!(ops[pc + 1], Op::Pop) =>
-        {
-            pc + 2
-        }
-        _ => return None,
-    };
-
-    let backedge_pc = skip_nops(ops, is_target, pc, exit_pc)?;
-    if is_target[backedge_pc] || backedge_pc + 1 != exit_pc {
-        return None;
-    }
-    let Op::Jump(target) = ops[backedge_pc] else {
-        return None;
-    };
-    if target as usize != head_pc {
-        return None;
-    }
+    let backedge_pc = match_inc_backedge(ops, is_target, pc, head_pc, exit_pc, idx_reg)?;
 
     let body_ops = i32::try_from((backedge_pc + 1).saturating_sub(head_pc).max(1)).ok()?;
     Some(PropSumLoopPlan {
@@ -290,55 +432,8 @@ pub(super) fn emit_prop_sum_loop(
         asm.bind(done);
     };
 
-    // entry guard: dense array with extra == null and len <= i32::MAX
     asm.bind(entry_label);
-    asm.cmp_m8_imm(R_REGS, arr_off, VALUE_TAG_ARRAY);
-    asm.jcc(CC_NE, baseline_head);
-    asm.mov_r_mem(RCX, R_REGS, arr_off + 8);
-    asm.mov_rr(RAX, RCX);
-    asm.shr_ri(RAX, 48);
-    asm.cmp_r16_mem(RAX, R_HEAP, OFF_HEAP_ID);
-    asm.jcc(CC_NE, baseline_head);
-    asm.mov_rr(RAX, RCX);
-    asm.and_r32_imm(RAX, 0x00FF_FFFF);
-    asm.mov_rr(RDX, RAX);
-    asm.shr_r32_ri(RDX, 10);
-    asm.and_r32_imm(RAX, 0x3FF);
-    asm.mov_r_mem(R11, R_HEAP, OFF_HEAP_ARR_CHUNKS);
-    asm.mov_r_sib(RDX, R11, RDX, 3, 0);
-    const { assert!(ENTRY_ARR_SIZE == 40) };
-    asm.lea_sib(RAX, RAX, RAX, 2, 0);
-    asm.shl_ri(RAX, 3);
-    asm.add_rr(RDX, RAX);
-    asm.cmp_m32_imm(RDX, OFF_ARR_ENTRY_BORROW, 0);
-    asm.jcc(CC_L, baseline_head);
-    asm.cmp_m64_imm(RDX, OFF_ARR_EXTRA, 0);
-    asm.jcc(CC_NE, baseline_head);
-    asm.mov_r_mem(RSI, RDX, OFF_ARR_PTR);
-    asm.mov_r32_mem(RDI, RDX, OFF_ARR_LEN);
-    asm.cmp_r32_imm(RDI, i32::MAX);
-    asm.jcc(CC_A, baseline_head);
-
-    // entry guard: j is an exact non-negative, non-negative-zero i32
-    asm.cmp_m8_imm(R_REGS, idx_off, VALUE_TAG_NUMBER);
-    asm.jcc(CC_NE, baseline_head);
-    asm.mov_r_mem(RAX, R_REGS, idx_off + 8);
-    asm.mov_ri64(RDX, 0x8000_0000_0000_0000);
-    asm.cmp_r_r(RAX, RDX);
-    asm.jcc(CC_E, baseline_head);
-    asm.movsd_load(XMM0, R_REGS, idx_off + 8);
-    asm.cvttsd2si_r32(R8, XMM0);
-    asm.test_r32(R8, R8);
-    asm.jcc(CC_S, baseline_head);
-    asm.cvtsi2sd_r32(XMM1, R8);
-    asm.ucomisd(XMM0, XMM1);
-    asm.jcc(CC_P, baseline_head);
-    asm.jcc(CC_NE, baseline_head);
-
-    // entry guard: acc is a number (negative, float, -0.0, NaN, and Inf all stay in f64)
-    asm.cmp_m8_imm(R_REGS, acc_off, VALUE_TAG_NUMBER);
-    asm.jcc(CC_NE, baseline_head);
-    asm.movsd_load(XMM0, R_REGS, acc_off + 8);
+    emit_array_loop_entry_guards(asm, arr_off, idx_off, acc_off, baseline_head);
 
     asm.mov_r_mem(R9, R_CTX, OFF_CTX_STEPS);
     asm.mov_r_mem(R10, R_CTX, OFF_CTX_SAFEPOINT);
@@ -417,6 +512,82 @@ pub(super) fn emit_prop_sum_loop(
 
     asm.bind(safepoint_stub);
     emit_box_and_last_obj(asm);
+    asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+    asm.mov_rr(RDI, R_CTX);
+    asm.call_abs(helper_safepoint as *const () as usize);
+    asm.test_r32(RAX, RAX);
+    asm.jcc(CC_NE, epilogue);
+    asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
+    asm.mov_r_mem(R_REGS, R_CTX, OFF_CTX_REGS);
+    asm.jmp(entry_label);
+}
+
+pub(super) fn emit_array_sum_loop(
+    asm: &mut Asm,
+    plan: &ArraySumLoopPlan,
+    entry_label: usize,
+    baseline_head: usize,
+    exit_label: usize,
+    epilogue: usize,
+) {
+    let arr_off = plan.arr_reg as i32 * VAL_SIZE;
+    let idx_off = plan.idx_reg as i32 * VAL_SIZE;
+    let acc_off = plan.acc_reg as i32 * VAL_SIZE;
+
+    let loop_head = asm.label();
+    let exit_box = asm.label();
+    let deopt_box = asm.label();
+    let safepoint_stub = asm.label();
+
+    let emit_box = |asm: &mut Asm| {
+        asm.cvtsi2sd_r32(XMM1, R8);
+        asm.mov_m8_imm(R_REGS, idx_off, VALUE_TAG_NUMBER);
+        asm.movsd_store(R_REGS, idx_off + 8, XMM1);
+        asm.mov_m8_imm(R_REGS, acc_off, VALUE_TAG_NUMBER);
+        asm.movsd_store(R_REGS, acc_off + 8, XMM0);
+        asm.mov_mem_r(R_CTX, OFF_CTX_STEPS, R9);
+    };
+
+    asm.bind(entry_label);
+    emit_array_loop_entry_guards(asm, arr_off, idx_off, acc_off, baseline_head);
+
+    asm.mov_r_mem(R9, R_CTX, OFF_CTX_STEPS);
+    asm.mov_r_mem(R10, R_CTX, OFF_CTX_SAFEPOINT);
+
+    asm.align16();
+    asm.bind(loop_head);
+    asm.cmp_r32_r32(R8, RDI);
+    asm.jcc(CC_GE, exit_box);
+
+    // check element tag before modifying XMM0 so deopt preserves exact acc
+    asm.mov_rr(RAX, R8);
+    asm.shl_ri(RAX, 4);
+    asm.add_rr(RAX, RSI);
+    asm.cmp_m8_imm(RAX, 0, VALUE_TAG_NUMBER);
+    asm.jcc(CC_NE, deopt_box);
+    asm.movsd_load(XMM1, RAX, 8);
+    if plan.is_sub {
+        asm.subsd(XMM0, XMM1);
+    } else {
+        asm.addsd(XMM0, XMM1);
+    }
+
+    asm.add_r32_imm(R8, 1);
+    asm.add_ri(R9, plan.body_ops);
+    asm.cmp_r_r(R9, R10);
+    asm.jcc(CC_AE, safepoint_stub);
+    asm.jmp(loop_head);
+
+    asm.bind(exit_box);
+    emit_box(asm);
+    asm.jmp(exit_label);
+
+    asm.bind(deopt_box);
+    emit_box(asm);
+    asm.jmp(baseline_head);
+
+    asm.bind(safepoint_stub);
+    emit_box(asm);
     asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
     asm.mov_rr(RDI, R_CTX);
     asm.call_abs(helper_safepoint as *const () as usize);
@@ -635,6 +806,132 @@ mod tests {
         .unwrap();
         let expected: i64 = 10 * (0..2000i64).map(|i| i + (i & 255)).sum::<i64>()
             + (10.0 * (0..2000).map(|i| i as f64 * 1.5).sum::<f64>()).round() as i64;
+        assert_eq!(out, expected.to_string());
+    }
+
+    #[test]
+    fn array_sum_loop_happy_path_and_float_edge_cases() {
+        let out = run_js(
+            r#"
+            function sumAdd(arr, acc) {
+                for (var j = 0; j < arr.length; j++) {
+                    acc += arr[j];
+                }
+                return acc;
+            }
+            function sumSub(arr, acc) {
+                for (var j = 0; j < arr.length; j++) {
+                    acc -= arr[j];
+                }
+                return acc;
+            }
+            const ints = [];
+            const floats = [];
+            for (let i = 0; i < 64; i++) {
+                ints.push(i);
+                floats.push(i * 0.5);
+            }
+            const negZero = [-0, -0, -0];
+            const withNan = [1, NaN, 3];
+            let rAdd, rSub, rFloat, rNegZero, rNan, rEmpty;
+            for (let k = 0; k < 40; k++) {
+                rAdd = sumAdd(ints, 0);
+                rSub = sumSub(ints, 100);
+                rFloat = sumAdd(floats, 0.5);
+                rNegZero = sumAdd(negZero, -0);
+                rNan = sumAdd(withNan, 0);
+                rEmpty = sumAdd([], 42);
+            }
+            document.getElementById("out").textContent = [
+                rAdd, rSub, rFloat, 1 / rNegZero, Number.isNaN(rNan), rEmpty
+            ].join("|");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "2016|-1916|1008.5|-Infinity|true|42");
+    }
+
+    #[test]
+    fn array_sum_loop_deopts_and_rejects_guards_cleanly() {
+        let out = run_js(
+            r#"
+            function sum(arr, j, acc) {
+                for (; j < arr.length; j++) {
+                    acc += arr[j];
+                }
+                return String(acc);
+            }
+            const base = [];
+            for (let i = 0; i < 40; i++) base.push(2);
+            for (let k = 0; k < 40; k++) sum(base, 0, 0);
+
+            const hole = [1, , 3];
+            const withStr = [1, 2, "Z", 4];
+            const withExtra = base.slice();
+            withExtra.extra = 1;
+            const arrayLike = { 0: 5, 1: 6, length: 2 };
+
+            const rHole = sum(hole, 0, 0);
+            const rStr = sum(withStr, 0, 0);
+            const rExtra = sum(withExtra, 0, 0);
+            const rLike = sum(arrayLike, 0, 0);
+            const rNegJ = sum(base, -1, 0);
+            const rFloatJ = sum(base, 38.5, 0);
+            const rStrAcc = sum([1, 2], 0, "p:");
+
+            document.getElementById("out").textContent = [
+                rHole, rStr, rExtra, rLike, rNegJ, rFloatJ, rStrAcc
+            ].join("|");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "NaN|3Z4|80|11|NaN|NaN|p:12");
+    }
+
+    #[test]
+    fn array_sum_loop_fires_safepoint_in_long_loop() {
+        let out = run_js(
+            r#"
+            function sumLong(arr) {
+                var acc = 0;
+                for (var j = 0; j < arr.length; j++) {
+                    acc += arr[j];
+                }
+                return acc;
+            }
+            const arr = [];
+            for (let i = 0; i < 40000; i++) arr.push(3);
+            let r;
+            for (let k = 0; k < 20; k++) r = sumLong(arr);
+            document.getElementById("out").textContent = String(r);
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "120000");
+    }
+
+    #[test]
+    fn array_sum_loop_upgrades_via_tier2_osr_after_earlier_loop() {
+        let out = run_js(
+            r#"
+            function benchLike() {
+                var acc = 0;
+                var items = new Array(2000);
+                for (var i = 0; i < 2000; i++) {
+                    items[i] = i * 1.5;
+                }
+                for (var pass = 0; pass < 10; pass++) {
+                    for (var j = 0; j < items.length; j++) {
+                        acc += items[j];
+                    }
+                }
+                return Math.round(acc);
+            }
+            document.getElementById("out").textContent = String(benchLike());
+            "#,
+        )
+        .unwrap();
+        let expected = (10.0 * (0..2000).map(|i| i as f64 * 1.5).sum::<f64>()).round() as i64;
         assert_eq!(out, expected.to_string());
     }
 }

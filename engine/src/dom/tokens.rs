@@ -434,32 +434,42 @@ impl<'a> Tokenizer<'a> {
 
     fn attribute(&self, cursor: &mut usize, attrs: &mut Attributes) {
         let start = *cursor;
+        let bytes = self.source.as_bytes();
+        let len = bytes.len();
         // an = that a name starts with is part of it
-        *cursor += 1;
-        while self
-            .byte(*cursor)
-            .is_some_and(|byte| !is_space(byte) && !matches!(byte, b'/' | b'>' | b'='))
-        {
-            *cursor += 1;
+        let mut pos = start + 1;
+        let mut needs_lower = bytes[start].is_ascii_uppercase() || bytes[start] == 0;
+        while pos < len {
+            let byte = bytes[pos];
+            if is_space(byte) || matches!(byte, b'/' | b'>' | b'=') {
+                break;
+            }
+            needs_lower |= byte.is_ascii_uppercase() || byte == 0;
+            pos += 1;
         }
-        let name = lowercase(&self.source[start..*cursor]);
-        let mut after = *cursor;
+        let raw_name = &self.source[start..pos];
+        let name = if needs_lower {
+            Cow::Owned(raw_name.to_ascii_lowercase().replace('\0', "\u{fffd}"))
+        } else {
+            Cow::Borrowed(raw_name)
+        };
+        let mut after = pos;
         self.skip_space(&mut after);
         let mut value = "";
-        if self.byte(after) == Some(b'=') {
+        if bytes.get(after) == Some(&b'=') {
             after += 1;
             self.skip_space(&mut after);
-            match self.byte(after) {
-                Some(quote @ (b'"' | b'\'')) => {
+            match bytes.get(after) {
+                Some(&quote @ (b'"' | b'\'')) => {
                     let close = self.find(after + 1, quote);
                     value = &self.source[after + 1..close];
                     after = close + 1;
                 }
                 _ => {
                     let start = after;
-                    while self
-                        .byte(after)
-                        .is_some_and(|byte| !is_space(byte) && byte != b'>')
+                    while bytes
+                        .get(after)
+                        .is_some_and(|&byte| !is_space(byte) && byte != b'>')
                     {
                         after += 1;
                     }
@@ -468,7 +478,9 @@ impl<'a> Tokenizer<'a> {
             }
         }
         *cursor = after;
-        attrs.insert_missing(name.into_owned(), decode_attribute(value));
+        if !attrs.contains_key(&name) {
+            attrs.insert_new(name.into_owned(), decode_attribute(value));
+        }
     }
 
     // all that is left, as the text of an element that holds nothing else
@@ -635,6 +647,9 @@ fn without_nul(text: &str) -> Cow<'_, str> {
 
 // text of the page: its references decoded, and any nul dropped or replaced
 pub(super) fn decode_text(text: &str, nul: Nul) -> Cow<'_, str> {
+    if !text.bytes().any(|b| b == b'&' || b == 0) {
+        return Cow::Borrowed(text);
+    }
     let text = match nul {
         Nul::Dropped if text.contains('\0') => Cow::Owned(text.replace('\0', "")),
         Nul::Dropped => Cow::Borrowed(text),
@@ -647,6 +662,9 @@ pub(super) fn decode_text(text: &str, nul: Nul) -> Cow<'_, str> {
 }
 
 fn decode_attribute(value: &str) -> String {
+    if !value.bytes().any(|b| b == b'&' || b == 0) {
+        return value.to_string();
+    }
     let value = without_nul(value);
     decode_references(&value, true).unwrap_or_else(|| value.into_owned())
 }

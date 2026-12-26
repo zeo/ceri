@@ -734,18 +734,7 @@ impl Presenter {
                 for (row, target) in (top..bottom).zip(self.staging.chunks_exact_mut(row_bytes)) {
                     let source = &rgba[row as usize * source_stride + start_col
                         ..row as usize * source_stride + end_col];
-                    for (from, to) in source
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(target.as_chunks_mut::<4>().0.iter_mut())
-                    {
-                        let px = u32::from_ne_bytes(*from);
-                        *to = ((px & 0xFF00_FF00)
-                            | ((px & 0x00FF_0000) >> 16)
-                            | ((px & 0x0000_00FF) << 16))
-                            .to_ne_bytes();
-                    }
+                    crate::window::rgba_to_bgra_span(source, target);
                 }
             } else {
                 // a canvas a pixel short of the surface after rounding repeats its edge, since

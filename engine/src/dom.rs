@@ -122,6 +122,8 @@ pub(crate) const fn attr_bloom_mask(name: &str) -> u64 {
 
 const CLASS_ATTR_BLOOM: u64 = attr_bloom_mask("class");
 const ID_ATTR_BLOOM: u64 = attr_bloom_mask("id");
+const STYLE_ATTR_BLOOM: u64 = attr_bloom_mask("style");
+const DIR_ATTR_BLOOM: u64 = attr_bloom_mask("dir");
 
 // cached byte ranges of whitespace-separated tokens inside the "class" attribute value
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -383,23 +385,28 @@ impl Attributes {
     // keeps a value already set, as a repeated attribute in markup is dropped
     pub fn insert_missing(&mut self, name: String, value: String) {
         if !self.contains_key(&name) {
-            let is_class = name == "class";
-            let is_id = !is_class && name == "id";
-            let mask = if is_class {
-                CLASS_ATTR_BLOOM
-            } else if is_id {
-                ID_ATTR_BLOOM
-            } else {
-                attr_bloom_mask(&name)
-            };
-            self.attr_bloom |= mask;
-            let index = self.entries.len();
-            self.entries.push((name, value));
-            if is_class {
-                self.rebuild_class_cache(index);
-            } else if is_id {
-                self.id_index = std::num::NonZeroU32::new((index + 1) as u32);
-            }
+            self.insert_new(name, value);
+        }
+    }
+
+    pub(crate) fn insert_new(&mut self, name: String, value: String) {
+        debug_assert!(!self.contains_key(&name));
+        let is_class = name == "class";
+        let is_id = !is_class && name == "id";
+        let mask = if is_class {
+            CLASS_ATTR_BLOOM
+        } else if is_id {
+            ID_ATTR_BLOOM
+        } else {
+            attr_bloom_mask(&name)
+        };
+        self.attr_bloom |= mask;
+        let index = self.entries.len();
+        self.entries.push((name, value));
+        if is_class {
+            self.rebuild_class_cache(index);
+        } else if is_id {
+            self.id_index = std::num::NonZeroU32::new((index + 1) as u32);
         }
     }
 
@@ -1245,59 +1252,57 @@ impl Document {
     }
 
     fn allocate_inner(&mut self, kind: NodeKind, orphan: bool) -> NodeId {
-        if !self.has_iframes
-            && matches!(&kind, NodeKind::Element(el) if el.name == "iframe" && el.namespace == Namespace::Html)
-        {
-            self.has_iframes = true;
-        }
-        if !matches!(kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
-            self.selector_version = next_stamp();
-        }
-        if !self.has_inline_content_visibility
-            && let NodeKind::Element(element) = &kind
-            && element
-                .attr("style")
-                .is_some_and(style_mentions_content_visibility)
-        {
-            self.has_inline_content_visibility = true;
-        }
-        if !self.has_inline_scroll_timeline
-            && let NodeKind::Element(element) = &kind
-            && element
-                .attr("style")
-                .is_some_and(style_mentions_scroll_timeline)
-        {
-            self.has_inline_scroll_timeline = true;
-        }
-        if !self.has_quote_element
-            && matches!(&kind, NodeKind::Element(element) if element.name == "q")
-        {
-            self.has_quote_element = true;
-        }
-        if !self.has_base_element
-            && matches!(&kind, NodeKind::Element(element) if element.name == "base")
-        {
-            self.has_base_element = true;
-        }
-        if !self.has_bidi_content {
-            match &kind {
-                NodeKind::Text(text) if text_has_bidi_trigger(text) => {
+        let mut is_sheet_candidate = false;
+        match &kind {
+            NodeKind::Text(text) => {
+                if !self.has_bidi_content && text_has_bidi_trigger(text) {
                     self.has_bidi_content = true;
                 }
-                NodeKind::Element(element)
-                    if matches!(element.name.as_str(), "bdo" | "bdi")
-                        || element.attr("dir").is_some()
-                        || element.attr("style").is_some_and(style_mentions_bidi) =>
-                {
-                    self.has_bidi_content = true;
+            }
+            NodeKind::Comment(_) => {}
+            NodeKind::Document | NodeKind::Fragment => {
+                self.selector_version = next_stamp();
+            }
+            NodeKind::Element(element) => {
+                self.selector_version = next_stamp();
+                match element.name.as_str() {
+                    "iframe" if !self.has_iframes && element.namespace == Namespace::Html => {
+                        self.has_iframes = true;
+                    }
+                    "q" => self.has_quote_element = true,
+                    "base" => self.has_base_element = true,
+                    "bdo" | "bdi" => self.has_bidi_content = true,
+                    "style" | "link" => is_sheet_candidate = true,
+                    _ => {}
                 }
-                _ => {}
+                if !element.attrs.entries.is_empty() {
+                    let bloom = element.attrs.attr_bloom;
+                    let need_cv = !self.has_inline_content_visibility;
+                    let need_timeline = !self.has_inline_scroll_timeline;
+                    let need_bidi = !self.has_bidi_content;
+                    if (need_cv || need_timeline || need_bidi)
+                        && (bloom & STYLE_ATTR_BLOOM) == STYLE_ATTR_BLOOM
+                        && let Some(style) = element.attr("style")
+                    {
+                        if need_cv && style_mentions_content_visibility(style) {
+                            self.has_inline_content_visibility = true;
+                        }
+                        if need_timeline && style_mentions_scroll_timeline(style) {
+                            self.has_inline_scroll_timeline = true;
+                        }
+                        if need_bidi && style_mentions_bidi(style) {
+                            self.has_bidi_content = true;
+                        }
+                    }
+                    if !self.has_bidi_content
+                        && (bloom & DIR_ATTR_BLOOM) == DIR_ATTR_BLOOM
+                        && element.attr("dir").is_some()
+                    {
+                        self.has_bidi_content = true;
+                    }
+                }
             }
         }
-        let is_sheet_candidate = matches!(
-            &kind,
-            NodeKind::Element(element) if matches!(element.name.as_str(), "style" | "link")
-        );
         let stamp = self.writing_stamp();
         let node = NodeData {
             kind,
@@ -1636,7 +1641,17 @@ impl Document {
     }
 
     fn append_raw(&mut self, parent: NodeId, child: NodeId) {
-        if let Some(data) = self.data_mut(child) {
+        let stamp = self.writing_stamp();
+        if self.shadow_hosts.is_empty()
+            && let Some(slot) = self.slots.get_mut(child.index())
+            && slot.generation == child.generation()
+            && let Some(data) = slot.node.as_mut()
+            && data.parent.is_none()
+        {
+            data.written = stamp;
+            data.written_within = stamp;
+            data.parent = Some(parent);
+        } else if let Some(data) = self.data_mut(child) {
             data.parent = Some(parent);
         }
         if let Some(data) = self.listing_mut(parent) {
@@ -3343,13 +3358,39 @@ impl Document {
                 .ok_or(DomError::NotFound)?,
             None => self.children(parent).len(),
         };
-        for &child in &inserted {
-            if let Some(data) = self.data_mut(child) {
-                data.parent = Some(parent);
+        if !inserted.is_empty() {
+            let stamp = self.writing_stamp();
+            // fragment was already stamped by listing_mut above and cannot host a shadow tree
+            let frag_stamped = from_fragment
+                && self
+                    .data(node)
+                    .is_some_and(|d| d.written_within == stamp && !d.hosts);
+            if frag_stamped {
+                for &child in &inserted {
+                    if let Some(slot) = self.slots.get_mut(child.index())
+                        && slot.generation == child.generation()
+                        && let Some(data) = slot.node.as_mut()
+                    {
+                        debug_assert_eq!(data.parent, Some(node));
+                        data.written = stamp;
+                        data.written_within = stamp;
+                        data.parent = Some(parent);
+                    }
+                }
+            } else {
+                for &child in &inserted {
+                    if let Some(data) = self.data_mut(child) {
+                        data.parent = Some(parent);
+                    }
+                }
             }
         }
         if let Some(data) = self.listing_mut(parent) {
-            data.children.splice(index..index, inserted.iter().copied());
+            if index == data.children.len() {
+                data.children.extend_from_slice(&inserted);
+            } else {
+                data.children.splice(index..index, inserted.iter().copied());
+            }
         }
         self.deal_out_anew(parent, &inserted);
         let count = inserted.len();

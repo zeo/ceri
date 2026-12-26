@@ -276,26 +276,64 @@ impl<'a> JsonParser<'a> {
         let mut vals = Init4::new();
         let mut first = true;
         loop {
-            if !first {
+            if !first && self.bytes.get(self.position) != Some(&b'"') {
                 self.skip_whitespace();
             }
             first = false;
             if self.bytes.get(self.position) != Some(&b'"') {
                 return Err(self.unexpected());
             }
-            let key = self.scan_str()?;
-            self.skip_whitespace();
-            self.expect(b':')?;
-            self.skip_whitespace();
-            let value = self.value(depth + 1)?;
-            if vals.len < expected && target.keys[vals.len].as_ref() == key.as_ref() {
-                vals.push(value);
+            // raw prefix match is equivalent to scan_str only when the key has no quote,
+            // backslash, or control byte that json would escape or reject
+            let unmatched_key = if vals.len < expected {
+                let expected_key = target.keys[vals.len].as_bytes();
+                let rest = &self.bytes[self.position + 1..];
+                if rest.starts_with(expected_key)
+                    && rest.get(expected_key.len()) == Some(&b'"')
+                    && !expected_key
+                        .iter()
+                        .any(|&b| b == b'"' || b == b'\\' || b < 0x20)
+                {
+                    self.position += 1 + expected_key.len() + 1;
+                    None
+                } else {
+                    Some(self.scan_str()?)
+                }
             } else {
-                let (shape, slots) = self.replay_prefix(&target, vals, expected + 1);
-                return self.object_general(depth, shape, slots, Some((key, value)));
+                Some(self.scan_str()?)
+            };
+            if self.bytes.get(self.position) == Some(&b':') {
+                self.position += 1;
+            } else {
+                self.skip_whitespace();
+                self.expect(b':')?;
             }
-            self.skip_whitespace();
-            match self.bytes.get(self.position) {
+            if self
+                .bytes
+                .get(self.position)
+                .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                self.skip_whitespace();
+            }
+            let value = self.value(depth + 1)?;
+            if let Some(key) = unmatched_key {
+                if vals.len < expected && target.keys[vals.len].as_ref() == key.as_ref() {
+                    vals.push(value);
+                } else {
+                    let (shape, slots) = self.replay_prefix(&target, vals, expected + 1);
+                    return self.object_general(depth, shape, slots, Some((key, value)));
+                }
+            } else {
+                vals.push(value);
+            }
+            let next = match self.bytes.get(self.position) {
+                Some(b @ (b',' | b'}')) => Some(*b),
+                _ => {
+                    self.skip_whitespace();
+                    self.bytes.get(self.position).copied()
+                }
+            };
+            match next {
                 Some(b',') => self.position += 1,
                 Some(b'}') => {
                     self.position += 1;
@@ -446,6 +484,10 @@ impl<'a> JsonParser<'a> {
             first = false;
             let value = self.value(depth + 1)?;
             if let Some(vec) = large.as_mut() {
+                // 4x power-of-two jumps in the mid range halve reallocs without bloating small arrays
+                if vec.len() == vec.capacity() && (64..=65536).contains(&vec.capacity()) {
+                    vec.reserve_exact(vec.capacity() * 3);
+                }
                 vec.push(value);
             } else if small.len < 4 {
                 small.push(value);
@@ -1539,5 +1581,51 @@ mod tests {
                 "#,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn predicted_keys_handle_escapes_duplicates_controls_and_large_arrays() {
+        // escaped key matching predicted shape stays valid and preserves values
+        let Value::Array(arr) =
+            parse(r#"[{"a":1,"é":2},{"\u0061":3,"é":4},{"é":5,"a":6},{"a":7,"a":8}]"#)
+                .expect("predicted escape/order/dup")
+        else {
+            panic!("expected array");
+        };
+        let items = arr.borrow();
+        assert_eq!(items.len(), 4);
+        let obj = |i: usize| match &items[i] {
+            Value::Object(o) => o.clone(),
+            _ => panic!("expected object at {i}"),
+        };
+        assert!(matches!(obj(1).borrow().get("a"), Some(Value::Number(n)) if *n == 3.0));
+        assert!(matches!(obj(1).borrow().get("é"), Some(Value::Number(n)) if *n == 4.0));
+        assert!(matches!(obj(2).borrow().get("a"), Some(Value::Number(n)) if *n == 6.0));
+        assert!(matches!(obj(2).borrow().get("é"), Some(Value::Number(n)) if *n == 5.0));
+        assert!(matches!(obj(3).borrow().get("a"), Some(Value::Number(n)) if *n == 8.0));
+
+        // keys containing quotes, backslashes, or control bytes must not match raw unescaped input
+        assert!(parse(r#"[{"a\"b":1},{"a"b":2}]"#).is_err());
+        assert!(parse("[{\"a\\nb\":1},{\"a\nb\":2}]").is_err());
+        assert!(parse(r#"[{"a\"b":1},{"a\"b":2}]"#).is_ok());
+        let Value::Array(bs) = parse(r#"[{"a\\b":1},{"a\b":2}]"#).expect("escaped backslash key")
+        else {
+            panic!("expected array");
+        };
+        let bs_items = bs.borrow();
+        let Value::Object(bs1) = &bs_items[1] else {
+            panic!("expected object");
+        };
+        assert!(matches!(bs1.borrow().get("a\u{8}"), Some(Value::Number(n)) if *n == 2.0));
+        assert!(bs1.borrow().get(r"a\b").is_none());
+
+        // large array spans the 4x reserve growth path above 64 elements
+        let nums: Vec<String> = (0..300).map(|i| i.to_string()).collect();
+        let Value::Array(big) = parse(&format!("[{}]", nums.join(","))).expect("large array")
+        else {
+            panic!("expected array");
+        };
+        assert_eq!(big.borrow().len(), 300);
+        assert!(matches!(big.borrow()[299], Value::Number(n) if n == 299.0));
     }
 }
