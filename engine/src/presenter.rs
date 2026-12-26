@@ -4535,7 +4535,9 @@ pub struct WindowD3d11Presenter(Presenter);
 
 impl WindowD3d11Presenter {
     pub fn new(hwnd: isize, width: u32, height: u32) -> Result<Self, String> {
-        Presenter::new(hwnd, width, height).map(Self)
+        Presenter::on_device(hwnd, width, height, false)
+            .or_else(|_| Presenter::on_device(hwnd, width, height, true))
+            .map(Self)
     }
 
     pub fn set_edge(&mut self, rgb: [u8; 3]) {

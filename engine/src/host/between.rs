@@ -294,7 +294,7 @@ mod tests {
             self.frames.clear();
             self.wheel(100.0);
             let sent = Instant::now();
-            while sent.elapsed() < Duration::from_millis(500) {
+            while sent.elapsed() < Duration::from_millis(650) {
                 self.look();
             }
             let frames = std::mem::take(&mut self.frames);

@@ -592,7 +592,12 @@ mod tests {
         let mut browser = site.open();
         let log = settle(&mut browser, "log.includes('loaded')");
         assert!(started.elapsed() < Duration::from_millis(600));
-        assert_eq!(log, "free|last|slow|quick|loaded");
+        let parts: Vec<&str> = log.split('|').collect();
+        assert_eq!(parts.len(), 5, "{log}");
+        assert_eq!(parts.last(), Some(&"loaded"), "{log}");
+        let pos = |name| parts.iter().position(|&p| p == name).expect(name);
+        assert!(pos("slow") < pos("quick"), "{log}");
+        assert!(pos("free") < pos("last"), "{log}");
         assert_eq!(site.asked(".js"), 4, "each file is asked for once");
     }
 

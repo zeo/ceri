@@ -201,7 +201,7 @@ pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
 pub(crate) use frame_views::FramePaint;
 pub(crate) use frames::ForeignLoad;
 pub(crate) use geometry::LayoutInputs;
-pub(crate) use images::{image_key, image_reference, is_drawn_image};
+pub(crate) use images::{cache_image, image_key, image_reference, is_drawn_image};
 pub(crate) use inspector::{Answer, NodeArgument, NodeCall, encoded_body, frame_id, set_frame_id};
 pub(crate) use interfaces::content_editable_state;
 pub(crate) use websocket::accept_key;
@@ -6190,6 +6190,7 @@ impl ScriptRuntime {
     pub(crate) fn rest(&mut self) {
         self.clear_measured();
         let _ = self.collect_garbage();
+        self.trim_images();
         if self.nested_runs == 0 {
             heap::trim_caches(self.heap_id);
         }

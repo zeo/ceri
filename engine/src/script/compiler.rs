@@ -7077,6 +7077,17 @@ thread_local! {
     static CODE_CACHE: std::cell::RefCell<CodeCache> = std::cell::RefCell::new(CodeCache::new());
 }
 
+pub(super) fn clear_code_cache() {
+    CODE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.entries.clear();
+        cache.entries.shrink_to_fit();
+        cache.order.clear();
+        cache.order.shrink_to_fit();
+        cache.bytes = 0;
+    });
+}
+
 pub(super) fn compile_script_cached(source: &str) -> Result<Rc<Code>, ScriptError> {
     if source.len() < CODE_CACHE_MIN_BYTES || source.len() > CODE_CACHE_MAX_BYTES {
         let script = super::parser::parse_script(source)?;

@@ -6772,10 +6772,7 @@ impl Browser {
         {
             page.animated.borrow_mut().push(animation);
         }
-        page.runtime
-            .image_cache()
-            .borrow_mut()
-            .insert(key, decoded.clone());
+        crate::script::cache_image(page.runtime.image_cache(), key, decoded.clone());
         Some(decoded)
     }
 

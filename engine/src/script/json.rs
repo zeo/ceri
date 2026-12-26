@@ -6,6 +6,64 @@ use super::object::{JsObject, ObjectClass, SHARED_KEYS, Shape, Slot, is_symbol_k
 use super::operations::{is_callable, is_primitive};
 use super::*;
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
+
+// exception-safe stack buffer for up to 4 parsed values without zero/undefined initialization
+struct Init4 {
+    vals: [MaybeUninit<Value>; 4],
+    len: usize,
+}
+
+impl Init4 {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            vals: [const { MaybeUninit::uninit() }; 4],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, value: Value) {
+        debug_assert!(self.len < 4);
+        unsafe {
+            self.vals.get_unchecked_mut(self.len).write(value);
+        }
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn as_ptr(&self) -> *const Value {
+        self.vals.as_ptr().cast::<Value>()
+    }
+
+    #[inline(always)]
+    fn into_vec(mut self, cap: usize) -> Vec<Value> {
+        let mut out = Vec::with_capacity(cap.max(self.len));
+        for i in 0..self.len {
+            out.push(unsafe { self.vals.get_unchecked(i).assume_init_read() });
+        }
+        self.len = 0;
+        out
+    }
+
+    #[inline(always)]
+    fn take_count(mut self) -> usize {
+        let len = self.len;
+        self.len = 0;
+        len
+    }
+}
+
+impl Drop for Init4 {
+    fn drop(&mut self) {
+        for i in 0..self.len {
+            unsafe {
+                self.vals.get_unchecked_mut(i).assume_init_drop();
+            }
+        }
+    }
+}
 
 const MAX_DEPTH: usize = 512;
 
@@ -127,21 +185,20 @@ impl<'a> JsonParser<'a> {
     }
 
     #[inline]
-    fn build_object_inline4(&self, shape: Rc<Shape>, values: [Value; 4], len: usize) -> JsObject {
+    fn build_object_inline4(&self, shape: Rc<Shape>, values: Init4) -> JsObject {
         if let (Some(heap), Some(proto)) = (self.heap, self.object_proto) {
-            // from_shape_raw_values moves values[0..len] out via ptr::read
-            let values = std::mem::ManuallyDrop::new(values);
+            let ptr = values.as_ptr();
+            let len = values.take_count();
+            debug_assert_eq!(len, shape.len());
             return unsafe {
-                JsObject::from_shape_raw_values(
-                    heap,
-                    shape,
-                    values.as_ptr(),
-                    len,
-                    Some(proto.clone()),
-                )
+                JsObject::from_shape_raw_up_to4(heap, shape, ptr, Some(proto.clone()))
             };
         }
-        let slots = values.into_iter().take(len).map(Slot::Data).collect();
+        let slots = values
+            .into_vec(shape.len())
+            .into_iter()
+            .map(Slot::Data)
+            .collect();
         self.build_object(shape, slots)
     }
 
@@ -159,6 +216,17 @@ impl<'a> JsonParser<'a> {
             Some(heap) => Value::Array(heap.alloc_array_fast(values.into())),
             None => Value::Array(super::heap::alloc_array(values.into())),
         }
+    }
+
+    #[inline]
+    fn alloc_array_inline4(&self, values: Init4) -> Value {
+        if let Some(heap) = self.heap {
+            let ptr = values.as_ptr();
+            let len = values.take_count();
+            let data = unsafe { ArrayVec::from_raw_up_to4(heap, ptr, len) };
+            return Value::Array(heap.alloc_array_fast(ArrayData::from(data)));
+        }
+        self.alloc_array(values.into_vec(4))
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, String> {
@@ -192,32 +260,20 @@ impl<'a> JsonParser<'a> {
             let object = self.build_object(self.root_shape.clone(), Vec::new());
             return Ok(self.alloc_object(object));
         }
-        enum ObjBuilder {
-            Predict {
-                target: Rc<Shape>,
-                vals: [Value; 4],
-                len: usize,
-            },
-            Shared(Rc<Shape>, Vec<Slot>),
-            Own(JsObject),
-        }
-        let mut builder = if let Some(prev) = self.prev_shape.as_ref()
-            && prev.len() <= 4
-            && prev.len() > 0
+        if let Some(target) = self
+            .prev_shape
+            .as_ref()
+            .filter(|s| (1..=4).contains(&s.len()))
+            .cloned()
         {
-            ObjBuilder::Predict {
-                target: prev.clone(),
-                vals: [
-                    Value::Undefined,
-                    Value::Undefined,
-                    Value::Undefined,
-                    Value::Undefined,
-                ],
-                len: 0,
-            }
-        } else {
-            ObjBuilder::Shared(self.root_shape.clone(), Vec::new())
-        };
+            return self.object_predicted(depth, target);
+        }
+        self.object_general(depth, self.root_shape.clone(), Vec::new(), None)
+    }
+
+    fn object_predicted(&mut self, depth: usize, target: Rc<Shape>) -> Result<Value, String> {
+        let expected = target.len();
+        let mut vals = Init4::new();
         let mut first = true;
         loop {
             if !first {
@@ -232,16 +288,63 @@ impl<'a> JsonParser<'a> {
             self.expect(b':')?;
             self.skip_whitespace();
             let value = self.value(depth + 1)?;
-            let mut demote: Option<(Cow<'a, str>, Value)> = None;
-            match &mut builder {
-                ObjBuilder::Predict { target, vals, len } => {
-                    if *len < target.len() && target.keys[*len].as_ref() == key.as_ref() {
-                        vals[*len] = value;
-                        *len += 1;
-                    } else {
-                        demote = Some((key, value));
+            if vals.len < expected && target.keys[vals.len].as_ref() == key.as_ref() {
+                vals.push(value);
+            } else {
+                let (shape, slots) = self.replay_prefix(&target, vals, expected + 1);
+                return self.object_general(depth, shape, slots, Some((key, value)));
+            }
+            self.skip_whitespace();
+            match self.bytes.get(self.position) {
+                Some(b',') => self.position += 1,
+                Some(b'}') => {
+                    self.position += 1;
+                    if vals.len == expected {
+                        let object = self.build_object_inline4(target, vals);
+                        return Ok(self.alloc_object(object));
                     }
+                    let count = vals.len;
+                    let (shape, slots) = self.replay_prefix(&target, vals, count);
+                    if shape.len() <= 4 {
+                        self.prev_shape = Some(shape.clone());
+                    }
+                    let object = self.build_object(shape, slots);
+                    return Ok(self.alloc_object(object));
                 }
+                _ => return Err(self.unexpected()),
+            }
+        }
+    }
+
+    #[cold]
+    fn replay_prefix(&self, target: &Shape, vals: Init4, cap: usize) -> (Rc<Shape>, Vec<Slot>) {
+        let mut shape = self.root_shape.clone();
+        let values = vals.into_vec(cap);
+        let mut slots = Vec::with_capacity(cap.max(values.len()));
+        for (i, v) in values.into_iter().enumerate() {
+            let k = target.keys[i].as_ref();
+            shape = shape
+                .transition_data_existing(k)
+                .unwrap_or_else(|| shape.transition_data(k));
+            slots.push(Slot::Data(v));
+        }
+        (shape, slots)
+    }
+
+    fn object_general(
+        &mut self,
+        depth: usize,
+        shape: Rc<Shape>,
+        slots: Vec<Slot>,
+        pending: Option<(Cow<'a, str>, Value)>,
+    ) -> Result<Value, String> {
+        enum ObjBuilder {
+            Shared(Rc<Shape>, Vec<Slot>),
+            Own(JsObject),
+        }
+        let mut builder = ObjBuilder::Shared(shape, slots);
+        let insert_kv = |this: &Self, builder: &mut ObjBuilder, key: Cow<'a, str>, value: Value| {
+            match builder {
                 ObjBuilder::Shared(shape, slots) => {
                     if shape.len() < SHARED_KEYS
                         && let Some(next) = shape.transition_data_existing(&key)
@@ -258,83 +361,59 @@ impl<'a> JsonParser<'a> {
                     } else {
                         let owned_shape = shape.clone();
                         let owned_slots = std::mem::take(slots);
-                        let mut object = self.build_object(owned_shape, owned_slots);
+                        let mut object = this.build_object(owned_shape, owned_slots);
                         object.insert(key.into_owned(), value);
-                        builder = ObjBuilder::Own(object);
+                        *builder = ObjBuilder::Own(object);
                     }
                 }
                 ObjBuilder::Own(object) => {
                     object.insert(key.into_owned(), value);
                 }
             }
-            if let Some((key, value)) = demote {
-                let ObjBuilder::Predict {
-                    target,
-                    mut vals,
-                    len,
-                } = builder
-                else {
-                    unreachable!();
-                };
-                let mut shape = self.root_shape.clone();
-                let mut slots = Vec::with_capacity(target.len().max(len + 1));
-                for (i, slot_val) in vals.iter_mut().take(len).enumerate() {
-                    let existing_key = target.keys[i].as_ref();
-                    shape = shape
-                        .transition_data_existing(existing_key)
-                        .unwrap_or_else(|| shape.transition_data(existing_key));
-                    slots.push(Slot::Data(std::mem::replace(slot_val, Value::Undefined)));
-                }
-                if shape.len() < SHARED_KEYS
-                    && let Some(next) = shape.transition_data_existing(&key)
-                {
-                    shape = next;
-                    slots.push(Slot::Data(value));
-                    builder = ObjBuilder::Shared(shape, slots);
-                } else if let Some(pos) = shape.key_position(&key) {
-                    slots[pos] = Slot::Data(value);
-                    builder = ObjBuilder::Shared(shape, slots);
-                } else if shape.len() < SHARED_KEYS {
-                    shape = shape.transition_data(&key);
-                    slots.push(Slot::Data(value));
-                    builder = ObjBuilder::Shared(shape, slots);
-                } else {
-                    let mut object = self.build_object(shape, slots);
-                    object.insert(key.into_owned(), value);
-                    builder = ObjBuilder::Own(object);
-                }
-            }
+        };
+        let mut first = true;
+        if let Some((key, value)) = pending {
+            insert_kv(self, &mut builder, key, value);
+            first = false;
             self.skip_whitespace();
             match self.bytes.get(self.position) {
                 Some(b',') => self.position += 1,
                 Some(b'}') => {
                     self.position += 1;
                     let object = match builder {
-                        ObjBuilder::Predict { target, vals, len } if len == target.len() => {
-                            self.build_object_inline4(target, vals, len)
-                        }
-                        ObjBuilder::Predict {
-                            target,
-                            mut vals,
-                            len,
-                        } => {
-                            let mut shape = self.root_shape.clone();
-                            let mut slots = Vec::with_capacity(len);
-                            for (i, slot_val) in vals.iter_mut().take(len).enumerate() {
-                                let k = target.keys[i].as_ref();
-                                shape = shape
-                                    .transition_data_existing(k)
-                                    .unwrap_or_else(|| shape.transition_data(k));
-                                slots.push(Slot::Data(std::mem::replace(
-                                    slot_val,
-                                    Value::Undefined,
-                                )));
-                            }
+                        ObjBuilder::Shared(shape, slots) => {
                             if shape.len() <= 4 {
                                 self.prev_shape = Some(shape.clone());
                             }
                             self.build_object(shape, slots)
                         }
+                        ObjBuilder::Own(object) => object,
+                    };
+                    return Ok(self.alloc_object(object));
+                }
+                _ => return Err(self.unexpected()),
+            }
+        }
+        loop {
+            if !first {
+                self.skip_whitespace();
+            }
+            first = false;
+            if self.bytes.get(self.position) != Some(&b'"') {
+                return Err(self.unexpected());
+            }
+            let key = self.scan_str()?;
+            self.skip_whitespace();
+            self.expect(b':')?;
+            self.skip_whitespace();
+            let value = self.value(depth + 1)?;
+            insert_kv(self, &mut builder, key, value);
+            self.skip_whitespace();
+            match self.bytes.get(self.position) {
+                Some(b',') => self.position += 1,
+                Some(b'}') => {
+                    self.position += 1;
+                    let object = match builder {
                         ObjBuilder::Shared(shape, slots) => {
                             if shape.len() <= 4 {
                                 self.prev_shape = Some(shape.clone());
@@ -352,25 +431,38 @@ impl<'a> JsonParser<'a> {
 
     fn array(&mut self, depth: usize) -> Result<Value, String> {
         self.position += 1;
-        let mut values = Vec::new();
         self.skip_whitespace();
         if self.bytes.get(self.position) == Some(&b']') {
             self.position += 1;
-            return Ok(self.alloc_array(values));
+            return Ok(self.alloc_array(Vec::new()));
         }
+        let mut small = Init4::new();
+        let mut large: Option<Vec<Value>> = None;
         let mut first = true;
         loop {
             if !first {
                 self.skip_whitespace();
             }
             first = false;
-            values.push(self.value(depth + 1)?);
+            let value = self.value(depth + 1)?;
+            if let Some(vec) = large.as_mut() {
+                vec.push(value);
+            } else if small.len < 4 {
+                small.push(value);
+            } else {
+                let mut vec = std::mem::replace(&mut small, Init4::new()).into_vec(8);
+                vec.push(value);
+                large = Some(vec);
+            }
             self.skip_whitespace();
             match self.bytes.get(self.position) {
                 Some(b',') => self.position += 1,
                 Some(b']') => {
                     self.position += 1;
-                    return Ok(self.alloc_array(values));
+                    return Ok(match large {
+                        Some(vec) => self.alloc_array(vec),
+                        None => self.alloc_array_inline4(small),
+                    });
                 }
                 _ => return Err(self.unexpected()),
             }
@@ -396,7 +488,29 @@ impl<'a> JsonParser<'a> {
 
     #[inline]
     fn scan_str(&mut self) -> Result<Cow<'a, str>, String> {
-        self.scan_str_ascii().map(|(text, _)| text)
+        self.position += 1;
+        let start = self.position;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = start;
+        while pos < len {
+            let byte = bytes[pos];
+            if byte == b'"' {
+                let slice = &self.source[start..pos];
+                self.position = pos + 1;
+                return Ok(Cow::Borrowed(slice));
+            }
+            if byte == b'\\' || byte < 0x20 {
+                self.position = pos;
+                if byte < 0x20 {
+                    return Err("Bad control character in string literal in JSON".to_string());
+                }
+                return self.scan_str_escaped(start);
+            }
+            pos += 1;
+        }
+        self.position = pos;
+        Err("Unterminated string in JSON".to_string())
     }
 
     #[inline]
@@ -406,13 +520,13 @@ impl<'a> JsonParser<'a> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = start;
-        let mut ascii = true;
+        let mut non_ascii = 0u8;
         while pos < len {
             let byte = bytes[pos];
             if byte == b'"' {
                 let slice = &self.source[start..pos];
                 self.position = pos + 1;
-                return Ok((Cow::Borrowed(slice), ascii));
+                return Ok((Cow::Borrowed(slice), non_ascii < 0x80));
             }
             if byte == b'\\' || byte < 0x20 {
                 self.position = pos;
@@ -421,7 +535,7 @@ impl<'a> JsonParser<'a> {
                 }
                 return self.scan_str_escaped(start).map(|text| (text, false));
             }
-            ascii &= byte < 0x80;
+            non_ascii |= byte;
             pos += 1;
         }
         self.position = pos;

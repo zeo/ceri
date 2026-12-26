@@ -3823,6 +3823,7 @@ pub(crate) fn forget_custom_property_passes() {
     KEPT_CASCADE_STYLES.with(|kept| *kept.borrow_mut() = KeptCascadeStyles::default());
     CASCADE_STYLES_ASIDE.with(|aside| aside.borrow_mut().clear());
     CUSTOM_MAPS_ASIDE.with(|aside| aside.borrow_mut().clear());
+    KEPT_CUSTOM_MAPS.with(|kept| *kept.borrow_mut() = KeptCustomMaps::default());
     INHERITED_MOTION.with(|kept| *kept.borrow_mut() = InheritedMotion::default());
     TRANSITION_NODES_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();

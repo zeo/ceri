@@ -9,6 +9,64 @@ use crate::image::{Image, Natural, Picture};
 
 pub(crate) type ImageCache = RefCell<HashMap<String, Option<Arc<Image>>>>;
 
+const MAX_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+fn cached_image_bytes(entry: &Option<Arc<Image>>) -> usize {
+    entry.as_ref().map_or(0, |image| {
+        image
+            .pixels
+            .len()
+            .saturating_mul(std::mem::size_of::<crate::css::Color>())
+    })
+}
+
+pub(crate) fn cache_image(cache: &ImageCache, key: String, image: Option<Arc<Image>>) {
+    let has_image = image.is_some();
+    let mut map = cache.borrow_mut();
+    let keep = key.clone();
+    map.insert(key, image);
+    if !has_image {
+        return;
+    }
+    let mut total: usize = map.values().map(cached_image_bytes).sum();
+    if total <= MAX_IMAGE_CACHE_BYTES {
+        return;
+    }
+    let unused: Vec<String> = map
+        .iter()
+        .filter(|(k, v)| {
+            k.as_str() != keep.as_str() && v.as_ref().is_some_and(|img| Arc::strong_count(img) == 1)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in unused {
+        if total <= MAX_IMAGE_CACHE_BYTES {
+            break;
+        }
+        if let Some(removed) = map.remove(&k) {
+            total = total.saturating_sub(cached_image_bytes(&removed));
+        }
+    }
+    if total > MAX_IMAGE_CACHE_BYTES {
+        let rest: Vec<String> = map
+            .iter()
+            .filter(|(k, v)| k.as_str() != keep.as_str() && v.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in rest {
+            if total <= MAX_IMAGE_CACHE_BYTES {
+                break;
+            }
+            if let Some(removed) = map.remove(&k) {
+                total = total.saturating_sub(cached_image_bytes(&removed));
+            }
+        }
+    }
+    if map.capacity() > map.len().saturating_mul(4).max(64) {
+        map.shrink_to_fit();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ImageLoad {
     generation: u64,
@@ -66,6 +124,25 @@ fn decode_failure() -> Value {
 impl ScriptRuntime {
     pub(crate) fn image_cache(&self) -> &ImageCache {
         &self.images
+    }
+
+    pub(super) fn trim_images(&mut self) {
+        let live: crate::hashing::HashSet<&str> = self
+            .image_loads
+            .values()
+            .filter_map(|load| load.url.as_deref())
+            .collect();
+        let mut cache = self.images.borrow_mut();
+        let before = cache.len();
+        cache.retain(|url, entry| {
+            live.contains(url.as_str())
+                || entry
+                    .as_ref()
+                    .is_some_and(|image| Arc::strong_count(image) > 1)
+        });
+        if cache.len() < before {
+            cache.shrink_to_fit();
+        }
     }
 
     // the type and bytes behind a url createObjectURL made, until it is revoked

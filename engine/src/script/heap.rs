@@ -844,12 +844,9 @@ impl Heap {
 
     #[inline(always)]
     pub(super) fn recycle_prop_slot4(&self, ptr: *mut super::object::Slot) -> bool {
-        const PROP_SLOT4_POOL_CAP: usize = 65536;
+        const PROP_SLOT4_POOL_CAP: usize = 4_096;
         let pool = unsafe { &mut *self.prop_slot4_pool.get() };
         if pool.len() < PROP_SLOT4_POOL_CAP {
-            if pool.capacity() == 0 {
-                pool.reserve_exact(PROP_SLOT4_POOL_CAP);
-            }
             pool.push(ptr);
             true
         } else {
@@ -870,12 +867,9 @@ impl Heap {
 
     #[inline(always)]
     pub(super) fn recycle_array4(&self, ptr: *mut Value) -> bool {
-        const ARRAY4_POOL_CAP: usize = 32768;
+        const ARRAY4_POOL_CAP: usize = 4_096;
         let pool = unsafe { &mut *self.array4_pool.get() };
         if pool.len() < ARRAY4_POOL_CAP {
-            if pool.capacity() == 0 {
-                pool.reserve_exact(ARRAY4_POOL_CAP);
-            }
             pool.push(ptr);
             true
         } else {
@@ -1015,7 +1009,7 @@ impl Heap {
     fn raise_held_ceiling(&self) {
         let held = held_bytes();
         self.held_ceiling
-            .set(held.saturating_add((held / 2).max(HELD_HEADROOM)));
+            .set(held.saturating_add((held / 4).clamp(32 * 1024 * 1024, 128 * 1024 * 1024)));
     }
 
     #[inline]
@@ -1542,6 +1536,7 @@ pub(super) fn trim_caches(id: u16) {
         }
         apool.shrink_to_fit();
     }
+    super::compiler::clear_code_cache();
 
     fn reset_code_tree(code: &super::compiler::Code, seen: &mut crate::hashing::HashSet<usize>) {
         let code_ptr = code as *const super::compiler::Code as usize;
