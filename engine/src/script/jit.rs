@@ -17222,4 +17222,34 @@ mod tests {
             .collect();
         assert_eq!(out, expected.join(" "));
     }
+
+    #[test]
+    fn arguments_objects_of_one_length_stay_apart() {
+        let out = run_js(
+            r#"
+            function mapped(a, b) { arguments[0] = 9; b = 7; return [a, arguments[1], arguments.length]; }
+            function strict(a) {
+                "use strict";
+                a = 4;
+                const { get, set, enumerable } = Object.getOwnPropertyDescriptor(arguments, "callee");
+                return [arguments[0], typeof get, get === set, enumerable];
+            }
+            function changed() { arguments.x = 1; delete arguments[0]; return Object.keys(arguments); }
+            function plain() { return [Object.getOwnPropertyNames(arguments), typeof arguments.x]; }
+            let last;
+            for (let i = 0; i < 40; i++) {
+                last = [mapped(1, 2), mapped(1), strict(1, 2), changed(1, 2), plain(1, 2), plain(...Array(11))];
+            }
+            document.getElementById("out").textContent = last.join("|");
+            "#,
+        )
+        .unwrap();
+        let names = "length,callee";
+        assert_eq!(
+            out,
+            format!(
+                "9,7,2|9,,1|1,function,true,false|1,x|0,1,{names},undefined|0,1,2,3,4,5,6,7,8,9,10,{names},undefined"
+            )
+        );
+    }
 }

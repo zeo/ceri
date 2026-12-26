@@ -2040,6 +2040,8 @@ pub struct ScriptRuntime {
     symbol_counter: u64,
     // arrays being joined, so a cycle prints as empty instead of recursing
     joining: Vec<ArrayHandle>,
+    // by twice the number of arguments, plus one where they name their function
+    arguments_shapes: Vec<Option<Rc<object::Shape>>>,
     template_cache: HashMap<(usize, usize), (Rc<compiler::Code>, Value)>,
     // the FinalizationRegistry objects whose targets are watched after each turn
     registries: Vec<std::rc::Weak<RefCell<collections::Registry>>>,
@@ -3492,6 +3494,7 @@ impl ScriptRuntime {
             private_names: 0,
             symbol_counter: 0,
             joining: Vec::new(),
+            arguments_shapes: Vec::new(),
             template_cache: HashMap::default(),
             registries: Vec::new(),
             fetches: RefCell::new(Vec::new()),
@@ -19596,6 +19599,7 @@ impl ScriptRuntime {
             private_names: _,
             symbol_counter: _,
             joining: _,
+            arguments_shapes: _,
             template_cache: _,
             registries: _,
             fetches: _,

@@ -3,7 +3,8 @@
 
 use super::ast::BinaryOperator;
 use super::object::{
-    JsObject, ObjectClass, ObjectHandle, PRIVATE_PREFIX, Property, Slot, array_index, new_object,
+    ATTR_ACCESSOR, ATTR_DATA, JsObject, ObjectClass, ObjectHandle, PRIVATE_PREFIX, Property, Shape,
+    Slot, array_index, new_object,
 };
 use super::vm::{DelegateResult, ResumeMode};
 use super::*;
@@ -3866,40 +3867,53 @@ impl ScriptRuntime {
         callee: Option<Value>,
         mapped: Option<super::object::MappedArguments>,
     ) -> Value {
+        const CACHED_LENGTHS: usize = 9;
+        let length = arguments.len();
+        let has_callee = callee.is_some();
+        let callee = callee.map_or_else(
+            || {
+                Slot::accessor(
+                    Some(self.intrinsics.throw_type_error.clone()),
+                    Some(self.intrinsics.throw_type_error.clone()),
+                )
+            },
+            Slot::Data,
+        );
+        // every arguments object of a length has the same keys, so their shape is made once
+        let cached = length * 2 + usize::from(has_callee);
+        let shape = match self.arguments_shapes.get(cached) {
+            Some(Some(shape)) => shape.clone(),
+            _ => {
+                let mut shape = Shape::root();
+                for index in 0..length {
+                    shape = shape.with_key_attrs(&index.to_string(), ATTR_DATA);
+                }
+                let hidden = Property::hidden(Value::Undefined).attrs();
+                shape = shape.with_key_attrs("length", hidden);
+                shape = shape.with_key_attrs("@@iterator", hidden);
+                shape =
+                    shape.with_key_attrs("callee", if has_callee { hidden } else { ATTR_ACCESSOR });
+                if length < CACHED_LENGTHS {
+                    self.arguments_shapes.resize(CACHED_LENGTHS * 2, None);
+                    self.arguments_shapes[cached] = Some(shape.clone());
+                }
+                shape
+            }
+        };
+        let mut slots = Vec::with_capacity(length + 3);
+        slots.extend(arguments.into_iter().map(Slot::Data));
+        slots.push(Slot::Data(Value::Number(length as f64)));
+        slots.push(Slot::Data(self.intrinsics.array_values.clone()));
+        slots.push(callee);
         let has_mapping = mapped.is_some();
-        let mut object = JsObject::with_prototype(
+        let mut object = JsObject::from_shape_with_class(
+            shape,
+            slots,
             Some(self.intrinsics.object_prototype.clone()),
             ObjectClass::Arguments(mapped.map(Box::new)),
         );
         if has_mapping {
             object.disable_ic();
-        }
-        let length = arguments.len();
-        for (index, value) in arguments.into_iter().enumerate() {
-            object.define(index.to_string(), Property::data(value));
-        }
-        object.define(
-            "length".to_string(),
-            Property::hidden(Value::Number(length as f64)),
-        );
-        object.define(
-            "@@iterator".to_string(),
-            Property::hidden(self.intrinsics.array_values.clone()),
-        );
-        match callee {
-            Some(callee) => object.define("callee".to_string(), Property::hidden(callee)),
-            None => object.define(
-                "callee".to_string(),
-                Property {
-                    slot: Slot::accessor(
-                        Some(self.intrinsics.throw_type_error.clone()),
-                        Some(self.intrinsics.throw_type_error.clone()),
-                    ),
-                    enumerable: false,
-                    writable: false,
-                    configurable: false,
-                },
-            ),
         }
         Value::Object(new_object(object))
     }

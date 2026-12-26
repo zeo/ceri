@@ -798,7 +798,7 @@ impl Shape {
     }
 
     // the shared shape with one key more, made once and found again by every object after
-    fn with_key_attrs(self: &Rc<Self>, key: &str, attrs: u8) -> Rc<Self> {
+    pub(super) fn with_key_attrs(self: &Rc<Self>, key: &str, attrs: u8) -> Rc<Self> {
         let key_bytes = key.as_bytes();
         let key_len = key_bytes.len();
         let key_ptr = key_bytes.as_ptr();
@@ -1831,6 +1831,19 @@ impl JsObject {
             extensible: true,
             realm: 0,
             class: ObjectClass::Ordinary,
+        }
+    }
+
+    pub(super) fn from_shape_with_class(
+        shape: Rc<Shape>,
+        slots: Vec<Slot>,
+        prototype: Option<ObjectHandle>,
+        class: ObjectClass,
+    ) -> Self {
+        Self {
+            jit_flags: class_jit_flags(&class),
+            class,
+            ..Self::from_shape(shape, slots, prototype)
         }
     }
 
