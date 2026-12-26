@@ -11469,6 +11469,9 @@ struct KeptPass {
     outer: Option<KeptAnswers>,
 }
 
+// how many passes that work something out an answer outlives without being asked for
+const KEPT_WORKS: u64 = 8;
+
 impl Drop for KeptPass {
     fn drop(&mut self) {
         KEPT.with(|kept| {
@@ -11492,14 +11495,13 @@ impl Drop for KeptPass {
             // lays out, so they age nothing, and an answer goes once some passes that did
             // work something out have not asked for it: after a large change, small ones come
             // before the next that looks inside the same boxes
-            const PASSES: u64 = 8;
             if std::mem::take(&mut kept.worked) {
                 kept.works += 1;
             }
             let works = kept.works;
             fn prune<Key, Inputs, Answer>(map: &mut KeptMap<Key, Inputs, Answer>, works: u64) {
                 map.retain(|_, answers| {
-                    answers.retain(|kept| kept.used + PASSES >= works && !kept.momentary);
+                    answers.retain(|kept| kept.used + KEPT_WORKS >= works && !kept.momentary);
                     !answers.is_empty()
                 });
             }
@@ -39909,12 +39911,13 @@ mod tests {
             lay_out(&document);
         }
         assert!(kept());
-        // two layouts that work something else out take the row whole again, and with that
-        // the box inside it has gone unasked for long enough
+        // layouts that work something else out take the row whole again, and after enough of
+        // them the box inside it has gone unasked for long enough
         let other = document.find_element_by_id("other").expect("other");
         let other = document.children(other)[0];
-        for words in ["y", "z"] {
-            document.set_character_data(other, words.to_string());
+        for change in 0..KEPT_WORKS {
+            assert!(kept());
+            document.set_character_data(other, format!("y{change}"));
             lay_out(&document);
         }
         // unless every answer taken is worked out again, which asks for the box too
