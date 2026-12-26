@@ -59,7 +59,7 @@ impl ScriptRuntime {
 
     // the type and bytes behind a url createObjectURL made, until it is revoked
     pub(crate) fn object_url(&self, url: &str) -> Option<(String, Vec<u8>)> {
-        self.object_urls.get(url).cloned()
+        self.object_urls.get(url)
     }
 
     pub(crate) fn load_document_images(&mut self) {

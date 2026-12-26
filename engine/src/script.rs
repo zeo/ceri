@@ -1846,7 +1846,7 @@ pub struct ScriptRuntime {
     // decoded images by URL, shared with layout so a picture is decoded once per document
     images: images::ImageCache,
     // what URL.createObjectURL has handed out and not taken back: the type and bytes by url
-    object_urls: HashMap<String, (String, Vec<u8>)>,
+    object_urls: Arc<urls::ObjectUrls>,
     // the event each running listener was called with, and the realm whose window shows it
     current_events: Vec<(u16, Rc<events::EventRecord>)>,
     image_loads: HashMap<NodeId, images::ImageLoad>,
@@ -3335,7 +3335,7 @@ impl ScriptRuntime {
             animations: animations::Animations::default(),
             audio: audio::AudioState::default(),
             images: RefCell::default(),
-            object_urls: HashMap::default(),
+            object_urls: Arc::default(),
             current_events: Vec::new(),
             image_loads: HashMap::default(),
             link_loads: HashMap::default(),

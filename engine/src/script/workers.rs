@@ -359,6 +359,7 @@ struct WorkerStart {
     provider: Option<WorkerResourceProvider>,
     files: filesystem::FileAccess,
     caches: Arc<caches::CacheStore>,
+    object_urls: Arc<urls::ObjectUrls>,
     parent: ParentLink,
     stop: Arc<AtomicBool>,
     waker: Waker,
@@ -421,6 +422,7 @@ impl WorkerStart {
         runtime.set_web_mode(self.web_mode);
         runtime.enter_worker_files(self.files);
         runtime.expose_caches(self.caches);
+        runtime.object_urls = self.object_urls;
         runtime.set_audio(None, Some(self.waker.clone()));
         runtime.set_media_decoder(None, Some(self.waker.clone()));
         runtime.set_socket_waker(Some(self.waker));
@@ -450,6 +452,7 @@ impl WorkerStart {
             runtime.report_exception(error);
         }
         runtime.run_worker_loop(commands, &self.stop, last);
+        runtime.object_urls.forget_thread();
         Ok(())
     }
 }
@@ -481,14 +484,7 @@ impl ScriptRuntime {
             .script_base()
             .unwrap_or_else(|| self.location.borrow().clone());
         // a blob or data URL holds the script itself, and the worker's address is the page's
-        let scheme = reference.split(':').next().unwrap_or_default();
-        let body = if scheme.eq_ignore_ascii_case("blob") {
-            Some(self.object_url(&reference).map(|(_, body)| body))
-        } else if scheme.eq_ignore_ascii_case("data") {
-            Some(crate::image::decode_data_url(reference.trim()).map(|(_, body)| body))
-        } else {
-            None
-        };
+        let body = self.held_script(&reference);
         let url = match body {
             Some(_) => base_url,
             None => match base_url.resolve(&reference) {
@@ -577,6 +573,7 @@ impl ScriptRuntime {
                     provider,
                     files: self.files.clone(),
                     caches: self.caches.clone(),
+                    object_urls: self.object_urls.clone(),
                     parent: parent.clone(),
                     stop: stop.clone(),
                     waker,
@@ -721,8 +718,21 @@ impl ScriptRuntime {
             .clone()
             .unwrap_or_else(|| self.location.borrow().clone());
         for argument in arguments {
+            let reference = argument.string_value();
+            if let Some(body) = self.held_script(&reference) {
+                let body = body.ok_or_else(|| {
+                    self.throw_value(dom_exception(
+                        "NetworkError",
+                        &format!(
+                            "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '{reference}' failed to load."
+                        ),
+                    ))
+                })?;
+                self.run_imported(body, &reference, &reference)?;
+                continue;
+            }
             let url = base_url
-                .resolve(&argument.string_value())
+                .resolve(&reference)
                 .map_err(|error| runtime_error(error.to_string()))?;
             let resources = self.resources.clone().unwrap_or_default();
             let provider = self.resource_provider.clone();
@@ -743,13 +753,34 @@ impl ScriptRuntime {
                     resource.mime_type()
                 )));
             }
-            let source = worker_source(resource.body().to_vec(), url.path())?;
-            self.set_script_origin(url.to_string(), 0, 0);
-            let outcome = self.execute(&source);
-            self.clear_script_origin();
-            outcome?;
+            self.run_imported(resource.body().to_vec(), url.path(), &url.to_string())?;
         }
         Ok(Value::Undefined)
+    }
+
+    fn run_imported(
+        &mut self,
+        body: Vec<u8>,
+        shown: &str,
+        address: &str,
+    ) -> Result<(), ScriptError> {
+        let source = worker_source(body, shown)?;
+        self.set_script_origin(address.to_string(), 0, 0);
+        let outcome = self.execute(&source);
+        self.clear_script_origin();
+        outcome.map(drop)
+    }
+
+    // the script a blob or data URL holds, or none where the URL holds nothing
+    fn held_script(&self, reference: &str) -> Option<Option<Vec<u8>>> {
+        let scheme = reference.split(':').next().unwrap_or_default();
+        if scheme.eq_ignore_ascii_case("blob") {
+            Some(self.object_url(reference).map(|(_, body)| body))
+        } else if scheme.eq_ignore_ascii_case("data") {
+            Some(crate::image::decode_data_url(reference.trim()).map(|(_, body)| body))
+        } else {
+            None
+        }
     }
 
     fn enter_worker_globals(&mut self, name: String) {
@@ -1369,5 +1400,34 @@ mod tests {
                 "TypeError Illegal invocation",
             ]
         );
+    }
+
+    #[test]
+    fn a_worker_and_its_page_read_each_others_blob_addresses() {
+        let page = r#"
+            const held = (source) => URL.createObjectURL(new Blob([source]));
+            const inner = held("postMessage('nested')");
+            const part = held("self.part = 'imported'");
+            const source = `
+                const attempt = (url) => { try { importScripts(url); return self.part; } catch (e) { return e.name; } };
+                const seen = [attempt("${part}"), attempt("data:text/javascript,self.part='data'"), attempt("blob:null/none")];
+                new Worker("${inner}").onmessage = ({ data }) =>
+                    postMessage([...seen, data, URL.createObjectURL(new Blob(["made"]))]);
+            `;
+            const worker = new Worker(held(source));
+            worker.onmessage = async ({ data }) => {
+                const made = data.pop();
+                console.log(data.join(), await (await fetch(made)).text());
+                worker.terminate();
+            };
+        "#;
+        let (runtime, logs) = run(page, &[], 1);
+        assert_eq!(logs, ["imported,data,NetworkError,nested made"]);
+        // the worker's own address goes when its thread does, the page's three stay
+        let start = Instant::now();
+        while runtime.object_urls.len() > 3 && start.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(runtime.object_urls.len(), 3);
     }
 }

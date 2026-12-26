@@ -6,6 +6,55 @@ use super::object::{
 use super::realm::{Builder, Native};
 use super::*;
 use crate::weburl::{Url, percent_decode};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
+
+struct ObjectUrl {
+    mime_type: String,
+    bytes: Vec<u8>,
+    maker: ThreadId,
+}
+
+// the blobs a page and its workers have made addresses for, which any of them may read
+#[derive(Default)]
+pub(super) struct ObjectUrls(Mutex<HashMap<String, ObjectUrl>>);
+
+impl ObjectUrls {
+    fn held(&self) -> MutexGuard<'_, HashMap<String, ObjectUrl>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn get(&self, url: &str) -> Option<(String, Vec<u8>)> {
+        (self.held().get(url)).map(|held| (held.mime_type.clone(), held.bytes.clone()))
+    }
+
+    fn insert(&self, url: String, mime_type: String, bytes: Vec<u8>) {
+        let maker = thread::current().id();
+        self.held().insert(
+            url,
+            ObjectUrl {
+                mime_type,
+                bytes,
+                maker,
+            },
+        );
+    }
+
+    fn remove(&self, url: &str) {
+        self.held().remove(url);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.held().len()
+    }
+
+    // a worker's addresses end with it
+    pub(super) fn forget_thread(&self) {
+        let ended = thread::current().id();
+        self.held().retain(|_, held| held.maker != ended);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UrlMember {
@@ -410,13 +459,13 @@ impl ScriptRuntime {
                         ));
                     }
                 };
-                self.object_urls.insert(url.clone(), (mime_type, bytes));
+                self.object_urls.insert(url.clone(), mime_type, bytes);
                 return Ok(Value::String(url.into()));
             }
             M::RevokeObjectUrl => {
                 if let Some(url) = arguments.first() {
                     let url = self.coerce_string(url.clone())?;
-                    self.object_urls.remove(&*url);
+                    self.object_urls.remove(&url);
                     #[cfg(feature = "media")]
                     self.revoke_media_url(&url);
                 }
