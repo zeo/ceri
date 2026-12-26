@@ -37613,28 +37613,35 @@ impl TextWidthCache {
         }
     }
 
-    fn slot(&mut self, hash: u64) -> &mut TextWidthSlot {
+    // the two places a width can be at, the newer first
+    fn places(&self, hash: u64) -> [usize; 2] {
         let index = hash as usize & (self.slots.len() - 1);
-        &mut self.slots[index]
+        [index, index ^ 1]
     }
 
     // a page with more texts than slots would shape them all again on every layout
-    fn make_room(&mut self, hash: u64) {
-        if !self.slot(hash).filled {
-            return;
-        }
-        self.evicted += 1;
-        if self.evicted < self.slots.len() / 4 || self.slots.len() >= MAX_TEXT_WIDTH_SLOTS {
-            return;
-        }
-        let slots = text_width_slots(self.slots.len() * 4);
-        for kept in std::mem::replace(&mut self.slots, slots) {
-            if kept.filled {
-                let hash = kept.hash;
-                *self.slot(hash) = kept;
+    fn room_for(&mut self, hash: u64) -> &mut TextWidthSlot {
+        let [newer, older] = self.places(hash);
+        self.evicted += usize::from(self.slots[newer].filled && self.slots[older].filled);
+        if self.evicted >= self.slots.len() / 4 && self.slots.len() < MAX_TEXT_WIDTH_SLOTS {
+            let slots = text_width_slots(self.slots.len() * 4);
+            for kept in std::mem::replace(&mut self.slots, slots) {
+                if kept.filled {
+                    let hash = kept.hash;
+                    *self.newest(hash) = kept;
+                }
             }
+            self.evicted = 0;
         }
-        self.evicted = 0;
+        self.newest(hash)
+    }
+
+    fn newest(&mut self, hash: u64) -> &mut TextWidthSlot {
+        let [newer, older] = self.places(hash);
+        if self.slots[newer].filled {
+            self.slots.swap(newer, older);
+        }
+        &mut self.slots[newer]
     }
 }
 
@@ -37713,15 +37720,18 @@ fn measure_text(
     font.hash(&mut hasher);
     let hash = hasher.finish();
     let cached = with_text_widths(&fonts, |cache| {
-        let slot = cache.slot(hash);
-        (slot.filled
-            && slot.hash == hash
-            && slot.stack == stack
-            && slot.size_bits == size_bits
-            && slot.spacing_bits == spacing_bits
-            && slot.font == font
-            && slot.text == text)
-            .then_some(slot.width)
+        let places = cache.places(hash);
+        (places.into_iter().map(|place| &cache.slots[place]))
+            .find(|slot| {
+                slot.filled
+                    && slot.hash == hash
+                    && slot.stack == stack
+                    && slot.size_bits == size_bits
+                    && slot.spacing_bits == spacing_bits
+                    && slot.font == font
+                    && slot.text == text
+            })
+            .map(|slot| slot.width)
     });
     if let Some(width) = cached {
         return width;
@@ -37731,8 +37741,7 @@ fn measure_text(
     let width = shaped.width + letter_spacing * shaped.glyphs.len() as f32;
     TEXT_WIDTH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        cache.make_room(hash);
-        let slot = cache.slot(hash);
+        let slot = cache.room_for(hash);
         slot.hash = hash;
         slot.stack = stack;
         slot.size_bits = size_bits;
