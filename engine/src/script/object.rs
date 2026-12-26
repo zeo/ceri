@@ -607,6 +607,10 @@ thread_local! {
     static CHAIN_EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+pub(super) fn chain_epoch() -> u32 {
+    CHAIN_EPOCH.get()
+}
+
 // an id for a shape only one object has, which can take one after every change and so must
 // leave half of them to shared shapes
 fn spare_shape_id() -> Option<u32> {
@@ -2109,29 +2113,49 @@ impl JsObject {
             }
             return hit;
         }
-        if !matches!(found, Found::Own(_)) {
-            Self::watch_chain(heap, prototype, &found);
+        let watched = match &found {
+            Found::Own(_) => Some(epoch),
+            Found::Held(holder, _) => Self::watch_chain(heap, prototype, Some(holder)),
+            Found::Missing => Self::watch_chain(heap, prototype, None),
+        };
+        if watched.is_none() {
+            return hit;
         }
         lookups.remember(object.shape_id, inner.key, prototype, epoch, found);
         hit
     }
 
-    // marks the prototypes a lookup went through, whose change makes it stale
-    fn watch_chain(heap: &super::heap::Heap, first: Option<&ObjectHandle>, found: &Found) {
+    // marks the objects a lookup went through, whose change makes it stale. none when one is
+    // borrowed and cannot be marked
+    fn watch_chain(
+        heap: &super::heap::Heap,
+        first: Option<&ObjectHandle>,
+        last: Option<&ObjectHandle>,
+    ) -> Option<u32> {
         let mut next = first.cloned();
         while let Some(handle) = next {
             // safety: single-threaded VM, no other reference to the object is held here
-            let Some(object) = (unsafe { heap.object_mut(&handle) }) else {
-                // borrowed, so it cannot be marked, and no lookup may rest on it
-                CHAIN_EPOCH.set(CHAIN_EPOCH.get().wrapping_add(1));
-                return;
-            };
+            let object = unsafe { heap.object_mut(&handle) }?;
             object.jit_flags |= JIT_FLAG_WATCHED;
-            next = match found {
-                Found::Held(holder, _) if *holder == handle => None,
-                _ => object.prototype.clone(),
-            };
+            next = object.prototype.clone().filter(|_| last != Some(&handle));
         }
+        Some(CHAIN_EPOCH.get())
+    }
+
+    pub(super) fn watch_way(
+        heap: &super::heap::Heap,
+        first: &ObjectHandle,
+        last: &ObjectHandle,
+    ) -> Option<u32> {
+        Self::watch_chain(heap, Some(first), Some(last))
+    }
+
+    pub(super) fn plain_slot(&self, index: usize) -> Option<Value> {
+        self.properties
+            .get(index)?
+            .value()
+            .filter(|value| !matches!(value, Value::Uninitialized))
+            .map(Value::resolve)
     }
 
     #[inline(always)]

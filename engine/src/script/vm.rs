@@ -127,6 +127,19 @@ pub(super) struct ClosureMeta {
     pub(super) lexical_this: Option<Value>,
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+pub(super) struct HeldGlobal {
+    // of the frame's own let, const and class bindings, which come before its global object
+    version: u64,
+    epoch: u32,
+    global: ObjectHandle,
+    holder: ObjectHandle,
+    index: usize,
+}
+
 pub(super) struct Closure {
     pub(super) code: Rc<Code>,
     pub(super) scope: Option<ScopeRef>,
@@ -6932,29 +6945,26 @@ impl ScriptRuntime {
             return self.frame_global_fast(key).map(|value| (value, false));
         }
         let global = self.global.borrow();
-        if global.lexicals.is_empty() || !global.lexicals.contains(key) {
-            if let Some(value) = global.values.get(key) {
-                if matches!(value, Value::Uninitialized) {
-                    None
-                } else {
-                    let cacheable = !matches!(value, Value::Binding(_) | Value::ConstBinding(_));
-                    Some((value.resolve(), cacheable))
-                }
-            } else if let Some(prop) = global.accessors.get(key) {
-                match &prop.slot {
-                    Slot::Data(value) => {
-                        let cacheable =
-                            !matches!(value, Value::Binding(_) | Value::ConstBinding(_));
-                        Some((value.resolve(), cacheable))
-                    }
-                    Slot::Accessor(_) => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
+        if !global.lexicals.is_empty() && global.lexicals.contains(key) {
+            let held = global
+                .values
+                .get(&super::operations::global_lexical_key(key))?;
+            let value = held.resolve();
+            return (!matches!(value, Value::Uninitialized))
+                .then_some((value, matches!(held, Value::ConstBinding(_))));
         }
+        let value = match global.values.get(key) {
+            Some(value) => value,
+            None => match &global.accessors.get(key)?.slot {
+                Slot::Data(value) => value,
+                Slot::Accessor(_) => return None,
+            },
+        };
+        if matches!(value, Value::Uninitialized) {
+            return None;
+        }
+        let cacheable = !matches!(value, Value::Binding(_) | Value::ConstBinding(_));
+        Some((value.resolve(), cacheable))
     }
 
     // a plain global of the frame whose code runs, found on its global object or what that
@@ -6969,6 +6979,16 @@ impl ScriptRuntime {
             .map(Value::resolve);
         }
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        let (holder, index) = self.frame_global_holder(heap, key)?;
+        // safety: nothing here writes to the heap
+        unsafe { heap.object_ref(&holder) }?.plain_slot(index)
+    }
+
+    fn frame_global_holder(
+        &self,
+        heap: &super::heap::Heap,
+        key: &str,
+    ) -> Option<(ObjectHandle, usize)> {
         let mut holder = &self.active_extra_realm()?.global_object;
         loop {
             // safety: nothing here writes to the heap
@@ -6976,16 +6996,57 @@ impl ScriptRuntime {
             if (object.jit_flags & super::object::JIT_FLAG_PROXY) != 0 {
                 return None;
             }
-            if let Some(property) = object.property(key) {
-                return match property.slot {
-                    Slot::Data(value) if !matches!(value, Value::Uninitialized) => {
-                        Some(value.resolve())
-                    }
-                    _ => None,
-                };
+            if let Some(index) = object.slot_position(key) {
+                return Some((holder.clone(), index));
             }
             holder = object.own_prototype()?;
         }
+    }
+
+    // where a plain global of the running frame is held, for as long as nothing on the way
+    // there changes
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    pub(super) fn jit_frame_global(
+        &self,
+        heap: &super::heap::Heap,
+        key: &str,
+    ) -> Option<HeldGlobal> {
+        if self.global.borrow().lexicals.contains(key) {
+            return None;
+        }
+        let (holder, index) = self.frame_global_holder(heap, key)?;
+        let global = self.active_extra_realm()?.global_object.clone();
+        let epoch = JsObject::watch_way(heap, &global, &holder)?;
+        Some(HeldGlobal {
+            version: self.global.version(),
+            epoch,
+            global,
+            holder,
+            index,
+        })
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[inline]
+    pub(super) fn jit_read_held(
+        &self,
+        heap: &super::heap::Heap,
+        held: &HeldGlobal,
+    ) -> Option<Value> {
+        if held.epoch != super::object::chain_epoch()
+            || held.version != self.global.version()
+            || held.global != self.active_extra_realm()?.global_object
+        {
+            return None;
+        }
+        // safety: nothing here writes to the heap
+        unsafe { heap.object_ref(&held.holder) }?.plain_slot(held.index)
     }
 
     #[cfg(all(

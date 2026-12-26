@@ -13,8 +13,8 @@ use super::object::{
 };
 use super::vm::{
     Closure, FLAG_CALLBACK_REUSE, FLAG_CALLEE_ON_STACK, FLAG_CONSTRUCT, FLAG_OWNS_SCOPE,
-    FLAG_USES_REGS, FastNativeCall, Frame, Grown, Handler, MAX_FRAMES, Pending, RunResult, Scope,
-    VmIter,
+    FLAG_USES_REGS, FastNativeCall, Frame, Grown, Handler, HeldGlobal, MAX_FRAMES, Pending,
+    RunResult, Scope, VmIter,
 };
 use super::*;
 use std::cell::Cell;
@@ -269,16 +269,18 @@ impl CallIcPair {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
 struct GlobalIc {
     version: u64,
     value_bits: [u64; 2],
+    // in a frame, whose global object changes without telling
+    held: Option<HeldGlobal>,
 }
 
 impl GlobalIc {
     const EMPTY: Self = Self {
         version: u64::MAX,
         value_bits: [0; 2],
+        held: None,
     };
 }
 
@@ -3154,6 +3156,25 @@ extern "sysv64-unwind" fn helper_get_global_leaf(
     unsafe {
         let rt = &*rt;
         let key: &str = (&*code).names.get_unchecked(name as usize);
+        if rt.active_realm != 0 && !global_ic.is_null() {
+            let heap = &*super::heap::heap_ptr(rt.heap_id);
+            let ic = &mut *global_ic;
+            let mut found = ic
+                .held
+                .as_ref()
+                .and_then(|held| rt.jit_read_held(heap, held));
+            if found.is_none() {
+                ic.held = rt.jit_frame_global(heap, key);
+                found = ic
+                    .held
+                    .as_ref()
+                    .and_then(|held| rt.jit_read_held(heap, held));
+            }
+            if let Some(val) = found {
+                std::ptr::write(out, val);
+                return 1;
+            }
+        }
         let Some((val, cacheable)) = rt.jit_get_global_fast(key) else {
             return 0;
         };
@@ -17304,6 +17325,74 @@ mod tests {
             out,
             "own,base,,|own,written,,|own,nearer,,|own,written,,|own,got,,|own,got,,added|\
              own,got,,root|own,,,|own,moved,,|own,moved,back,|own,trap,back,|changed,trap,back,"
+        );
+    }
+
+    #[test]
+    fn compiled_reads_of_script_bindings_follow_them() {
+        let out = run_js(
+            r#"
+            const read = () => { try { return late; } catch (e) { return e.name; } };
+            const fixed = { n: 1 };
+            let moving = 0;
+            let sum = 0;
+            const both = () => fixed.n + moving;
+            const out = [];
+            for (let i = 0; i < 100; i++) read();
+            out.push(read());
+            const late = "set";
+            for (let i = 0; i < 100; i++) { read(); moving = i; sum += both(); }
+            out.push(read(), sum, both());
+            moving = "x";
+            out.push(both());
+            globalThis.plain = 1;
+            const plainly = () => plain;
+            for (let i = 0; i < 100; i++) plainly();
+            globalThis.plain = 2;
+            out.push(plainly());
+            document.getElementById("out").textContent = out.join();
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "ReferenceError,set,5050,100,1x,2");
+    }
+
+    #[test]
+    fn compiled_reads_of_frame_globals_follow_changes() {
+        let out = run_js(
+            r#"
+            const make = () => document.body.appendChild(document.createElement("iframe")).contentWindow;
+            const w = make(), other = make();
+            const read = w.Function("try { return typeof g === 'undefined' ? 'none' : g; } catch (e) { return e.name; }");
+            const mixed = w.Function("f", "const a = g; f(); return a + '/' + g;");
+            const seen = () => { let last; for (let i = 0; i < 100; i++) last = read(); return String(last); };
+            const out = [seen()];
+            const then = (change) => { change(); out.push(seen()); };
+            then(() => { w.g = 1; });
+            then(() => { w.g = 2; });
+            then(() => { other.g = "elsewhere"; globalThis.g = "outside"; });
+            then(() => { delete w.g; });
+            then(() => { w.Object.prototype.g = "root"; });
+            then(() => { w.g = "own"; });
+            then(() => { delete w.g; delete w.Object.prototype.g; });
+            then(() => { Object.defineProperty(w, "g", { get: () => "got", configurable: true }); });
+            then(() => { Object.defineProperty(w, "g", { value: "plain", writable: true, configurable: true }); });
+            for (let i = 0; i < 100; i++) mixed(() => { w.g = i; });
+            out.push(mixed(() => { w.g = "after"; }));
+            const same = other.Function("return g");
+            for (let i = 0; i < 100; i++) same();
+            out.push(same(), seen());
+            const script = w.document.createElement("script");
+            script.textContent = "let g = 'let'; function set(v) { g = v; }";
+            then(() => { w.document.body.append(script); });
+            then(() => { w.set("written"); });
+            document.getElementById("out").textContent = out.join();
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "none,1,2,2,none,root,own,none,got,plain,99/after,elsewhere,after,let,written"
         );
     }
 }
