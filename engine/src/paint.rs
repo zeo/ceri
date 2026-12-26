@@ -12139,7 +12139,10 @@ fn paint_view_transition_snapshot(
     };
     let placed = fitted_size_placement(
         area,
-        (snapshot.width as f32, snapshot.height as f32),
+        (
+            snapshot.width as f32 / snapshot.scale,
+            snapshot.height as f32 / snapshot.scale,
+        ),
         fit,
         position,
         font_size,
@@ -12221,31 +12224,34 @@ fn paint_view_transition_snapshot(
 pub(crate) fn paint_isolated_box(
     document: &LayoutDocument,
     layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    scale: f32,
     ancestor_offset: (f32, f32),
 ) -> crate::dom::ViewTransitionSnapshot {
     let _environment = crate::css::use_layout_environment(document.environment);
     let rect = visual_rect_for(layout_box, ancestor_offset);
+    // bound offscreen snapshot allocation to avoid oom on giant elements
+    let most = 4096.0 / scale.max(1.0);
     let bounds = Rect {
         x: if rect.x.is_finite() { rect.x } else { 0.0 },
         y: if rect.y.is_finite() { rect.y } else { 0.0 },
-        // bound offscreen snapshot allocation to avoid oom on giant elements
         width: if rect.width.is_finite() {
-            rect.width.clamp(1.0, 4096.0)
+            rect.width.clamp(1.0, most)
         } else {
             1.0
         },
         height: if rect.height.is_finite() {
-            rect.height.clamp(1.0, 4096.0)
+            rect.height.clamp(1.0, most)
         } else {
             1.0
         },
     };
-    let mut canvas = Canvas::transparent(bounds, 1.0);
+    let mut canvas = Canvas::transparent(bounds, scale);
     let mut skip = None;
     paint_context(
         &mut canvas,
         layout_box,
-        &document.images,
+        images,
         &document.prose_selections,
         Some(bounds),
         ancestor_offset,
@@ -12254,6 +12260,7 @@ pub(crate) fn paint_isolated_box(
     crate::dom::ViewTransitionSnapshot {
         width: canvas.width,
         height: canvas.height,
+        scale,
         pixels: Rc::new(canvas.pixels),
     }
 }

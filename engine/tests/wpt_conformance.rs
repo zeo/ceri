@@ -15683,7 +15683,7 @@ mod css_view_transitions_dynamic_api_and_animation {
                 background: #ff0000; view-transition-name: hero;
             }
             ::view-transition-group(hero) { animation-duration: 200ms; animation-timing-function: linear; }
-            ::view-transition-old(hero) { object-fit: contain; animation-name: none; opacity: 1; }
+            ::view-transition-old(hero) { height: 100%; object-fit: contain; animation-name: none; opacity: 1; }
             ::view-transition-new(hero) { display: none; }
         "#;
         let sheet = Stylesheet::parse(css).expect("sheet");

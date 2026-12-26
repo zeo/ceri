@@ -4,6 +4,10 @@ use super::object::{JsObject, ObjectClass, Property, new_object};
 use super::operations::is_callable;
 use super::realm::Native;
 use super::*;
+use crate::dom::ViewTransitionCapture;
+use crate::image::image_source_url;
+use crate::layout::{ImageLayer, LayoutDocument};
+use crate::navigation::collect_image_sources;
 use std::cell::Cell;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,7 +77,7 @@ impl ScriptRuntime {
         self.document.borrow_mut().start_view_transition(self.clock);
         let old_layout = self.measure_layout();
         if let Some(layout) = old_layout {
-            match layout.capture_view_transition_snapshots() {
+            match self.capture_view_transition(&layout) {
                 Ok(old_captures) => {
                     transition
                         .had_named_old
@@ -132,6 +136,59 @@ impl ScriptRuntime {
         let value = Value::Object(object);
         self.view_transition = Some((value.clone(), transition));
         Ok(value)
+    }
+
+    // the parts of the page that take part, painted as the page shows them now
+    fn capture_view_transition(
+        &self,
+        layout: &LayoutDocument,
+    ) -> Result<Vec<ViewTransitionCapture>, &'static str> {
+        let scale = self.viewport.device_pixel_ratio;
+        let _fonts = (self.layout_inputs.as_ref())
+            .map(|inputs| crate::font::use_fonts(inputs.borrow().fonts.clone(), scale));
+        let mut layers = self.canvas_layers();
+        layers.extend(self.video_layers().into_iter().map(|mut layer| {
+            // a video shown straight from its surface is read only when asked for
+            let size = layer.image.width as usize * layer.image.height as usize;
+            if layer.image.pixels.len() < size
+                && let Some(image) = self.video_content(layer.node)
+            {
+                layer.image = image;
+            }
+            layer
+        }));
+        layers.extend(self.shown_images(layout));
+        layout.capture_view_transition(&layers, scale)
+    }
+
+    // the pictures a layout shows, of those that are there
+    fn shown_images(&self, layout: &LayoutDocument) -> Vec<ImageLayer> {
+        let Some(base) = self.document_base() else {
+            return Vec::new();
+        };
+        let document = self.document.borrow();
+        let images = self.image_cache().borrow();
+        let mut sources = Vec::new();
+        collect_image_sources(&layout.root, &mut sources);
+        (sources.into_iter())
+            .filter_map(|(element, background)| {
+                let node = element.node;
+                let reference = match background {
+                    Some(source) => image_source_url(source)?.to_string(),
+                    None => (self.chosen_image_source(node))
+                        .map(|(reference, _)| reference)
+                        .or_else(|| document.attribute(node, "src"))?
+                        .to_string(),
+                };
+                let image = images.get(&image_key(&base, reference.trim())?)?.clone()?;
+                Some(ImageLayer {
+                    node,
+                    image,
+                    background,
+                    captions: None,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn active_view_transition(&self) -> Value {
@@ -270,7 +327,7 @@ impl ScriptRuntime {
                     self.end_view_transition(transition);
                     return Ok(Value::Undefined);
                 };
-                let new_captures = match layout.capture_view_transition_snapshots() {
+                let new_captures = match self.capture_view_transition(&layout) {
                     Ok(captures) => captures,
                     Err(msg) => {
                         self.skip_view_transition_with(transition, "InvalidStateError", msg);

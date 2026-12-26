@@ -8317,7 +8317,7 @@ pub(crate) fn size_markers(
 }
 
 // image elements and boxes with background or mask images, in tree order
-fn collect_image_sources<'a>(
+pub(crate) fn collect_image_sources<'a>(
     layout: &'a crate::layout::LayoutBox,
     sources: &mut Vec<(
         &'a crate::layout::LayoutBox,
@@ -9379,6 +9379,108 @@ mod tests {
             document.borrow().element_text_content(status).as_deref(),
             Some("true|true|1|window:500|visual:500x320")
         );
+    }
+
+    #[test]
+    fn a_view_transition_shows_what_the_page_did_and_keeps_its_shape() {
+        let font = std::fs::read(format!(
+            "{}/tests/fixtures/fonts/ceri-test.ttf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture font should exist");
+        let face = Rc::new(crate::font::FontFace::parse(font).expect("font should parse"));
+        let square = |color: &str| {
+            format!(
+                "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Crect width='20' height='20' fill='{color}'/%3E%3C/svg%3E"
+            )
+        };
+        let mut browser = Browser::new(bundle(&format!(
+            r#"<style>body {{ margin: 0 }} p {{ margin: 0 }}
+               #card {{ position: absolute; left: 10px; top: 20px; width: 80px; height: 60px;
+                 view-transition-name: card; background: url("{}") no-repeat 50px 5px, #ffe }}
+             </style><p>AAA</p><div id="card">AAA<img src="{}"></div>"#,
+            square("red"),
+            square("blue"),
+        )))
+        .with_fonts(Rc::new(FontSet::new(face, None)));
+        let viewport = Size {
+            width: 200.0,
+            height: 120.0,
+        };
+        browser.set_viewport(viewport, 2.0);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(16).expect("pictures should load");
+        let page = browser.paint_scaled(viewport, 2.0).expect("a frame");
+        browser
+            .evaluate_script("document.startViewTransition(() => { card.style.height = '30px' })")
+            .expect("a transition should start");
+        let document = browser.document().expect("a document");
+        let captures = |old: bool| {
+            let document = document.borrow();
+            let transition = document.view_transition().expect("a transition");
+            let captures = match old {
+                true => &transition.old_captures,
+                false => &transition.new_captures,
+            };
+            ["root", "card"].map(|name| captures[name].snapshot.clone().expect("a snapshot"))
+        };
+        let shown = |x: u32, y: u32| {
+            let at = ((y * page.width() + x) * 4) as usize;
+            page.rgba_pixels()[at..at + 4].to_vec()
+        };
+        let [root, card] = captures(true);
+        assert_eq!((card.width, card.height), (160, 120));
+        assert_eq!((root.width, root.height), (400, 240));
+        let mut colors = std::collections::BTreeSet::new();
+        for y in 0..card.height {
+            for x in 0..card.width {
+                let at = ((y * card.width + x) * 4) as usize;
+                let pixel = &card.pixels[at..at + 4];
+                assert_eq!(pixel, shown(x + 20, y + 40), "at {x},{y}");
+                colors.insert(pixel.to_vec());
+            }
+        }
+        for color in [[255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 0, 255]] {
+            assert!(colors.contains(color.as_slice()), "{color:?} is missing");
+        }
+        // the page around the card is there, and the card is not in it a second time
+        for (at, pixel) in root.pixels.chunks(4).enumerate() {
+            let (x, y) = (at as u32 % root.width, at as u32 / root.width);
+            if (20..180).contains(&x) && (40..160).contains(&y) {
+                assert_eq!(pixel, [255; 4], "at {x},{y}");
+            } else {
+                assert_eq!(pixel, shown(x, y), "at {x},{y}");
+            }
+        }
+
+        while document.borrow().view_transition_phase()
+            != crate::dom::ViewTransitionPhase::Animating
+        {
+            browser.advance_time(16).expect("a frame");
+        }
+        assert_eq!(captures(false)[1].height, 60);
+        browser.advance_time(100).expect("a frame");
+        let layout = browser.layout(viewport).expect("a layout");
+        fn boxes(layout: &crate::layout::LayoutBox, found: &mut Vec<(String, f32, f32)>) {
+            if layout.tag.starts_with("::view-transition-") && layout.tag.contains("card") {
+                let rect = layout.rect;
+                found.push((layout.tag.clone(), rect.width, rect.height));
+            }
+            layout.children.iter().for_each(|child| boxes(child, found));
+        }
+        let mut found = Vec::new();
+        boxes(&layout.root, &mut found);
+        let size = |tag: &str| {
+            let (_, width, height) = (found.iter())
+                .find(|(name, ..)| name.starts_with(tag))
+                .expect(tag);
+            (*width, *height)
+        };
+        assert!((31.0..59.0).contains(&size("::view-transition-group").1));
+        assert_eq!(size("::view-transition-old"), (80.0, 60.0));
+        assert_eq!(size("::view-transition-new"), (80.0, 30.0));
     }
 
     #[test]

@@ -29258,7 +29258,7 @@ button, select, meter, progress, input[type="button" i], input[type="submit" i],
 ::view-transition { display: block; position: fixed; inset: 0; pointer-events: none }
 ::view-transition-group(*) { display: block; position: absolute; top: 0; left: 0; animation-duration: 0.25s; animation-fill-mode: both }
 ::view-transition-image-pair(*) { display: block; position: absolute; inset: 0; isolation: isolate; animation-duration: inherit; animation-fill-mode: inherit }
-::view-transition-old(*), ::view-transition-new(*) { display: block; position: absolute; inset: 0; width: 100%; height: 100%; animation-duration: inherit; animation-fill-mode: inherit; mix-blend-mode: plus-lighter }
+::view-transition-old(*), ::view-transition-new(*) { display: block; position: absolute; top: 0; left: 0; width: 100%; height: auto; animation-duration: inherit; animation-fill-mode: inherit; mix-blend-mode: plus-lighter }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background-color: Canvas }
 input[type="checkbox" i], input[type="radio" i] { box-sizing: border-box; margin: 3px 3px 3px 4px; padding: 0 }
 input[type="radio" i] { margin: 3px 3px 0 5px }

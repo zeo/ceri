@@ -845,6 +845,8 @@ pub enum ViewTransitionPhase {
 pub struct ViewTransitionSnapshot {
     pub width: u32,
     pub height: u32,
+    // device pixels to a css one
+    pub scale: f32,
     pub pixels: Rc<Vec<u8>>,
 }
 

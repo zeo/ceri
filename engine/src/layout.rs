@@ -5830,7 +5830,13 @@ fn lerp_vt_radii(old: CornerRadii, new: CornerRadii, t: f32) -> CornerRadii {
     })
 }
 
-fn vt_leaf_rect(group_rect: Rect, style: &Style, font_size: f32) -> Rect {
+// as wide as its group unless told otherwise, and as high as its picture is then
+fn vt_leaf_rect(
+    group_rect: Rect,
+    captured: (f32, f32, f32, f32),
+    style: &Style,
+    font_size: f32,
+) -> Rect {
     let width = style
         .width
         .resolve(group_rect.width, font_size)
@@ -5839,7 +5845,11 @@ fn vt_leaf_rect(group_rect: Rect, style: &Style, font_size: f32) -> Rect {
     let height = style
         .height
         .resolve(group_rect.height, font_size)
-        .unwrap_or(group_rect.height)
+        .unwrap_or(if captured.2 > 0.0 {
+            width * captured.3 / captured.2
+        } else {
+            group_rect.height
+        })
         .max(0.0);
     Rect {
         x: group_rect.x,
@@ -5994,7 +6004,8 @@ fn append_view_transition_overlay(
                 } else {
                     (old_ps.style.opacity * (1.0 - ot)).clamp(0.0, 1.0)
                 };
-                let leaf_rect = vt_leaf_rect(group_rect, &old_ps.style, root_parent.font_size);
+                let leaf_rect =
+                    vt_leaf_rect(group_rect, old.rect, &old_ps.style, root_parent.font_size);
                 pair_children.push(Rc::new(make_vt_box(
                     root_el,
                     format!("::view-transition-old({name})"),
@@ -6034,7 +6045,8 @@ fn append_view_transition_overlay(
                 } else {
                     (new_ps.style.opacity * nt).clamp(0.0, 1.0)
                 };
-                let leaf_rect = vt_leaf_rect(group_rect, &new_ps.style, root_parent.font_size);
+                let leaf_rect =
+                    vt_leaf_rect(group_rect, new.rect, &new_ps.style, root_parent.font_size);
                 pair_children.push(Rc::new(make_vt_box(
                     root_el,
                     format!("::view-transition-new({name})"),
@@ -7535,9 +7547,17 @@ impl LayoutDocument {
     }
 
     // captures rgba snapshots for every rendered element carrying view-transition-name
-    #[cfg_attr(debug_assertions, inline(never))]
     pub fn capture_view_transition_snapshots(
         &self,
+    ) -> Result<Vec<crate::dom::ViewTransitionCapture>, &'static str> {
+        self.capture_view_transition(&self.images, crate::font::device_scale())
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn capture_view_transition(
+        &self,
+        images: &[ImageLayer],
+        scale: f32,
     ) -> Result<Vec<crate::dom::ViewTransitionCapture>, &'static str> {
         fn collect<'a>(
             layout: &'a LayoutBox,
@@ -7571,7 +7591,16 @@ impl LayoutDocument {
             }
             seen.insert(name.as_str(), layout.node);
         }
-        let mut full_canvas = None;
+        let names = found
+            .iter()
+            .filter_map(|(_, layout, ..)| layout.view_transition_name)
+            .collect::<Vec<_>>();
+        // what is captured by a name of its own is left out of the capture around it
+        let alone = |children: &[Rc<LayoutBox>]| {
+            let mut children = children.to_vec();
+            hide_view_transition_participants(&mut children, &names);
+            children
+        };
         let mut captures = Vec::with_capacity(found.len());
         let mut emitted = crate::hashing::HashSet::default();
         for (name, layout, rect, ancestor_offset) in found {
@@ -7579,19 +7608,40 @@ impl LayoutDocument {
                 continue;
             }
             let (capture_rect, snapshot) = if name == "root" {
-                let canvas = full_canvas.get_or_insert_with(|| self.paint());
+                let mut page = self.clone();
+                // the root element carries the name and is not left out itself
+                page.root.children = (page.root.children.iter())
+                    .map(|child| {
+                        let mut child = child.clone();
+                        let inner = alone(&child.children);
+                        Rc::make_mut(&mut child).children = inner;
+                        child
+                    })
+                    .collect();
+                let canvas =
+                    crate::paint::paint_frame(&page, images, scale, false, self.canvas_base);
                 (
                     (0.0, 0.0, self.viewport.width, self.viewport.height),
                     crate::dom::ViewTransitionSnapshot {
                         width: canvas.width(),
                         height: canvas.height(),
+                        scale,
                         pixels: Rc::new(canvas.rgba_pixels().to_vec()),
                     },
                 )
             } else {
                 (
                     (rect.x, rect.y, rect.width, rect.height),
-                    crate::paint::paint_isolated_box(self, layout, ancestor_offset),
+                    crate::paint::paint_isolated_box(
+                        self,
+                        &LayoutBox {
+                            children: alone(&layout.children),
+                            ..layout.clone()
+                        },
+                        images,
+                        scale,
+                        ancestor_offset,
+                    ),
                 )
             };
             captures.push(crate::dom::ViewTransitionCapture {
