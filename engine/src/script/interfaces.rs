@@ -4022,14 +4022,10 @@ impl ScriptRuntime {
                     document
                         .descendants(node)
                         .filter(|&candidate| {
-                            // the parser keeps svg names such as linearGradient in lowercase
                             document.element(candidate).is_some_and(|element| {
                                 (namespace == "*"
                                     || view.namespace(candidate).unwrap_or_default() == namespace)
-                                    && (local == "*"
-                                        || element.name == local
-                                        || (element.namespace == Namespace::Svg
-                                            && element.name.eq_ignore_ascii_case(&local)))
+                                    && (local == "*" || element.name == local)
                             })
                         })
                         .collect()
@@ -4996,7 +4992,7 @@ impl ScriptRuntime {
                     Value::String(self.document.borrow().inner_html(node).into())
                 } else {
                     let source = self.coerce_string(first.clone())?;
-                    let fragment = self.parse_fragment(&source)?;
+                    let fragment = self.parse_fragment_in(node, &source)?;
                     self.replace_children_quietly(node, Some(fragment))?;
                     Value::Undefined
                 }
@@ -5004,7 +5000,7 @@ impl ScriptRuntime {
             // innerHTML that also turns <template shadowrootmode> into shadow roots
             ("setHTMLUnsafe", Access::Call) => {
                 let source = self.coerce_string(first.clone())?;
-                let fragment = self.parse_fragment(&source)?;
+                let fragment = self.parse_fragment_in(node, &source)?;
                 self.attach_declared_shadows(fragment);
                 let target = self
                     .document

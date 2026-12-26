@@ -640,17 +640,10 @@ impl ScriptRuntime {
         let document = if source.opaque {
             None
         } else {
-            let root = self
-                .document
-                .borrow_mut()
-                .parse_document(
-                    match &page {
-                        Some(page) => &page.html,
-                        None => source.srcdoc.as_deref().unwrap_or_default(),
-                    },
-                    true,
-                )
-                .map_err(|error| runtime_error(error.to_string()))?;
+            let root = self.document.borrow_mut().parse_document(match &page {
+                Some(page) => &page.html,
+                None => source.srcdoc.as_deref().unwrap_or_default(),
+            });
             Some(self.node_handle(root))
         };
         let inner = self.new_event_target(self.intrinsics.dom.prototype("Window"));
@@ -1475,11 +1468,10 @@ impl ScriptRuntime {
         if script.written.is_empty() || script.depth == WRITE_DEPTH {
             return Ok(());
         }
-        let fragment = self
+        let (fragment, _) = self
             .document
             .borrow_mut()
-            .parse_fragment(&script.written)
-            .map_err(|error| runtime_error(error.to_string()))?;
+            .parse_fragment_in(Some(script.parent), &script.written);
         self.insert_written(&script, fragment)
     }
 
@@ -1616,7 +1608,7 @@ impl ScriptRuntime {
         let whole = if script.written.is_empty() || script.depth == WRITE_DEPTH {
             None
         } else {
-            self.parse_whole(&script.written)
+            self.parse_whole(script.parent, &script.written)
         };
         let mut outcome = Ok(());
         if let Some(fragment) = whole {
@@ -1627,25 +1619,19 @@ impl ScriptRuntime {
         outcome.map(|()| true)
     }
 
-    fn parse_whole(&self, markup: &str) -> Option<NodeId> {
+    fn parse_whole(&self, parent: NodeId, markup: &str) -> Option<NodeId> {
         let mut document = self.document.borrow_mut();
-        // a comment after the markup ends up beside it only where nothing is left open
-        let fragment = document.parse_fragment(&format!("{markup}<!---->")).ok()?;
-        let end = document.children(fragment).last().copied();
-        let closed = end.filter(
-            |&end| matches!(document.kind(end), Some(NodeKind::Comment(text)) if text.is_empty()),
-        );
+        let (fragment, unfinished) = document.parse_fragment_in(Some(parent), markup);
         let loads = document.subtree(fragment).into_iter().any(|node| {
             matches!(
                 document.script_source(node),
                 Some(crate::dom::ScriptSource::External(_))
             )
         });
-        let Some(end) = closed.filter(|_| !loads) else {
+        if unfinished || loads {
             document.free_tree(fragment);
             return None;
-        };
-        document.remove(end);
+        }
         Some(fragment)
     }
 

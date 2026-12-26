@@ -1387,11 +1387,7 @@ impl ScriptRuntime {
                         None => document.parent(start).unwrap_or(start),
                     }
                 };
-                let fragment = if self.is_xml(context) {
-                    self.parse_xml_fragment(context, &source)?
-                } else {
-                    self.parse_fragment(&source)?
-                };
+                let fragment = self.parse_fragment_in(context, &source)?;
                 self.document.borrow_mut().unmark_started_scripts(fragment);
                 self.node_value(fragment)
             }

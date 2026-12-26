@@ -786,7 +786,11 @@ impl LiveQuery {
                                 || if view.nodes.contains_key(&candidate) {
                                     view.matches_name(candidate, name)
                                 } else {
-                                    element.name == lower
+                                    element.name
+                                        == match element.namespace {
+                                            crate::dom::Namespace::Html => lower.as_str(),
+                                            _ => name,
+                                        }
                                 }
                         })
                     })
@@ -10264,33 +10268,16 @@ impl ScriptRuntime {
         Ok(fragment)
     }
 
-    // parses markup as the children of context would hold it: inside svg, path and the like
-    // are svg elements, so the markup is read within an svg and then taken out of it
+    // parses markup as the children of context would hold it: cells in a row, svg elements in
+    // an svg
     fn parse_fragment_in(&mut self, context: NodeId, source: &str) -> Result<NodeId, ScriptError> {
         if self.is_xml(context) {
             return self.parse_xml_fragment(context, source);
         }
-        let in_svg = self.is_svg(context)
-            && self
-                .document
-                .borrow()
-                .element(context)
-                .is_some_and(|element| {
-                    !matches!(element.name.as_str(), "foreignObject" | "desc" | "title")
-                });
-        if !in_svg {
-            return self.parse_fragment(source);
-        }
-        let fragment = self.parse_fragment(&format!("<svg>{source}</svg>"))?;
-        let wrapper = self.document.borrow().children(fragment).first().copied();
-        if let Some(wrapper) = wrapper {
-            let children = self.document.borrow().children(wrapper).to_vec();
-            for child in children {
-                let moved = self.document.borrow_mut().append_child(fragment, child);
-                moved.map_err(|error| self.dom_error(error))?;
-            }
-            self.document.borrow_mut().remove(wrapper);
-        }
+        let mut document = self.document.borrow_mut();
+        let (fragment, _) = document.parse_fragment_in(Some(context), source);
+        drop(document);
+        self.load_images_in(fragment);
         Ok(fragment)
     }
 
@@ -10308,8 +10295,7 @@ impl ScriptRuntime {
         else {
             return Ok(false);
         };
-        // these hold text alone: nothing in the string is a tag, and only a textarea and a
-        // title read character references
+        // nothing in the string is a tag
         let fragment = match &*name {
             _ if self.is_xml(node) => self.parse_xml_fragment(node, &source)?,
             "script" | "style" => {
@@ -10318,7 +10304,6 @@ impl ScriptRuntime {
                 self.replace_children_quietly(node, text)?;
                 return Ok(true);
             }
-            "textarea" | "title" => self.parse_fragment(&source.replace('<', "&lt;"))?,
             _ => self.parse_fragment_in(node, &source)?,
         };
         let target = self

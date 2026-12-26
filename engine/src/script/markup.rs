@@ -97,8 +97,7 @@ impl ScriptRuntime {
                     }
                 };
                 let root = if html {
-                    let parsed = self.document.borrow_mut().parse_document(&source, true);
-                    parsed.map_err(|error| self.type_error(error.message))?
+                    self.document.borrow_mut().parse_inert_document(&source)
                 } else {
                     let parsed = self.parse_xml(&source, &kind)?;
                     self.hold_xml(parsed, None)
@@ -129,8 +128,7 @@ impl ScriptRuntime {
                 } else {
                     "<!doctype html><html><head></head><body></body></html>"
                 };
-                let parsed = self.document.borrow_mut().parse_document(source, true);
-                let root = parsed.map_err(|error| self.type_error(error.message))?;
+                let root = self.document.borrow_mut().parse_inert_document(source);
                 if let Some(title) = title {
                     let mut doc = self.document.borrow_mut();
                     let title_id = doc.descendants(root).find(|&id| {
@@ -178,8 +176,7 @@ impl ScriptRuntime {
                     "http://www.w3.org/2000/svg" => "image/svg+xml",
                     _ => "application/xml",
                 };
-                let made = self.document.borrow_mut().parse_document("", false);
-                let root = made.map_err(|error| self.type_error(error.message))?;
+                let root = self.document.borrow_mut().create_document();
                 let facts = super::xml::XmlDocument {
                     mime: mime.to_string(),
                     doctype,
@@ -280,22 +277,19 @@ impl ScriptRuntime {
         }
         let mut source = written.filter(|_| name != "open").unwrap_or_default();
         source.push_str(&text);
-        let parsed = {
+        {
             let mut document = self.document.borrow_mut();
             for child in document.children(root).to_vec() {
                 document.remove(child);
             }
-            match name {
-                "open" => Ok(()),
-                _ => document.parse_document(&source, true).map(|parsed| {
-                    for child in document.children(parsed).to_vec() {
-                        document.remove(child);
-                        let _ = document.append_child(root, child);
-                    }
-                }),
+            if name != "open" {
+                let parsed = document.parse_document(&source);
+                for child in document.children(parsed).to_vec() {
+                    document.remove(child);
+                    let _ = document.append_child(root, child);
+                }
             }
-        };
-        parsed.map_err(|error| self.type_error(error.message))?;
+        }
         let ended = source
             .to_ascii_lowercase()
             .rsplit_once("<script")

@@ -456,7 +456,7 @@ impl ScriptRuntime {
         let url = response.url.clone();
         let root = text.and_then(|text| {
             if html {
-                return self.document.borrow_mut().parse_document(&text, true).ok();
+                return Some(self.document.borrow_mut().parse_inert_document(&text));
             }
             let mime = if kind.is_empty() { "text/xml" } else { &kind };
             let parsed = self.parse_xml(&text, mime).ok()?;

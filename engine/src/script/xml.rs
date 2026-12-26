@@ -958,7 +958,7 @@ impl<'a> Parser<'a> {
 
 pub(super) fn parse(document: &mut Document, source: &str, mime: &str) -> Option<Parsed> {
     let source = normalized(source);
-    let root = document.parse_document("", false).ok()?;
+    let root = document.create_document();
     let mut parser = Parser::new(document, &source, root, Vec::new());
     let mut reader = Reader {
         text: &source,

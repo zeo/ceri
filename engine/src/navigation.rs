@@ -12050,6 +12050,27 @@ r.join('|')"#
     }
 
     #[test]
+    fn svg_names_match_selectors_as_they_are_written() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>linearGradient { color: rgb(1, 2, 3) } [viewBox] { color: rgb(4, 5, 6) }</style>
+            <svg id="s" viewbox="0 0 1 1"><lineargradient id="g"></lineargradient></svg>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const s = document.getElementById('s'), g = document.getElementById('g');
+                    [g.tagName, s.getAttribute('viewBox'), s.getAttributeNames().join(), document.querySelector('svg > linearGradient') === g,
+                    g.matches('lineargradient'), getComputedStyle(g).color, getComputedStyle(s).color].join('|')"#
+                )
+                .expect("names should read"),
+            "linearGradient|0 0 1 1|id,viewBox|true|false|rgb(1, 2, 3)|rgb(4, 5, 6)"
+        );
+    }
+
+    #[test]
     fn tag_name_lookups_by_namespace_and_slots_of_text() {
         let mut browser = Browser::new(bundle(
             r#"<div id="d"><svg><linearGradient id="g"></linearGradient><foreignObject><span></span></foreignObject></svg><DIV></DIV><math><mi></mi></math></div>"#,

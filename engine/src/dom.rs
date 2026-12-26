@@ -4,6 +4,12 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::rc::{Rc, Weak};
 
+mod tokens;
+mod tree;
+
+pub(crate) use tree::is_mixed_case_name;
+use tree::{Parsed, Source, TreeBuilder};
+
 // a node in one document arena, packed as (index << 32) | generation so equality, hashing and
 // ordering match (index, generation) in one u64
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -788,6 +794,10 @@ pub struct Document {
     // script a parse makes counts, as the page's own run once by the navigation
     started_scripts: std::collections::HashSet<NodeId>,
     template_contents: HashMap<NodeId, NodeId>,
+    // the forms of controls that a parse put outside the form they were written in
+    parsed_forms: HashMap<NodeId, NodeId>,
+    // document nodes whose markup asks for the ways of old browsers
+    quirks_documents: HashSet<NodeId>,
     // shadow roots by host, and each root's host and whether script may reach it from the host
     shadow_roots: HashMap<NodeId, NodeId>,
     pub(crate) frame_hosts: HashSet<NodeId>,
@@ -1040,6 +1050,8 @@ impl Document {
             orphans: Vec::new(),
             started_scripts: std::collections::HashSet::default(),
             template_contents: HashMap::default(),
+            parsed_forms: HashMap::default(),
+            quirks_documents: HashSet::default(),
             shadow_roots: HashMap::default(),
             frame_hosts: HashSet::default(),
             has_iframes: false,
@@ -1073,7 +1085,11 @@ impl Document {
     pub fn parse(source: &str) -> Result<Self, ParseError> {
         let mut document = Self::new();
         let root = document.root;
-        if document.parse_into(root, source, true)? {
+        let page = Source::Document { scripting: true };
+        if document
+            .parse_into(root, without_mark(source), page)
+            .saw_shadow_template
+        {
             document.attach_declarative_shadows(root);
         }
         document.orphans.clear();
@@ -1127,20 +1143,32 @@ impl Document {
     pub(crate) fn parse_markup(source: &str) -> Result<Self, ParseError> {
         let mut document = Self::new();
         let root = document.root;
-        document.parse_into(root, source, false)?;
+        document.parse_into(root, source, Source::Bare);
         document.orphans.clear();
         Ok(document)
     }
 
-    // parses a whole document under a new document node beside this one, as DOMParser
-    // does; markup that is not html is built as written, with no implied html, head or body
-    pub fn parse_document(&mut self, source: &str, html: bool) -> Result<NodeId, ParseError> {
+    // parses a whole document under a new document node beside this one, as a frame's page
+    pub fn parse_document(&mut self, source: &str) -> NodeId {
         let root = self.allocate(NodeKind::Document);
-        if let Err(error) = self.parse_into(root, source, html) {
-            self.free_tree(root);
-            return Err(error);
-        }
-        Ok(root)
+        self.parse_into(
+            root,
+            without_mark(source),
+            Source::Document { scripting: true },
+        );
+        root
+    }
+
+    // the same for a document that never runs scripts, as DOMParser makes, in which a
+    // noscript holds elements
+    pub fn parse_inert_document(&mut self, source: &str) -> NodeId {
+        let root = self.allocate(NodeKind::Document);
+        self.parse_into(root, source, Source::Document { scripting: false });
+        root
+    }
+
+    pub(crate) fn create_document(&mut self) -> NodeId {
+        self.allocate(NodeKind::Document)
     }
 
     // layout needs an independent root, without serializing script edits back to markup
@@ -1180,23 +1208,28 @@ impl Document {
         document
     }
 
-    // parses markup into a new fragment of this document
+    // parses markup into a new fragment of this document, as a body would hold it
     pub fn parse_fragment(&mut self, source: &str) -> Result<NodeId, ParseError> {
-        let fragment = self.create_fragment();
-        if let Err(error) = self.parse_into(fragment, source, false) {
-            self.free_tree(fragment);
-            return Err(error);
-        }
-        Ok(fragment)
+        Ok(self.parse_fragment_in(None, source).0)
     }
 
-    // whether a possible declarative shadow template needs a second pass after the parse
-    fn parse_into(
-        &mut self,
-        parent: NodeId,
-        source: &str,
-        whole_document: bool,
-    ) -> Result<bool, ParseError> {
+    // parses markup into a new fragment as the context element would hold it, and says whether
+    // it ended in the middle of something. a shadow tree reads as its host would
+    pub fn parse_fragment_in(&mut self, context: Option<NodeId>, source: &str) -> (NodeId, bool) {
+        let context = context.and_then(|node| match self.kind(node)? {
+            NodeKind::Element(_) => Some(node),
+            NodeKind::Fragment => self
+                .shadow_host(node)
+                .map(|(host, _)| host)
+                .or_else(|| self.template_of(node)),
+            _ => None,
+        });
+        let fragment = self.create_fragment();
+        let parsed = self.parse_into(fragment, source, Source::Fragment(context));
+        (fragment, parsed.unfinished)
+    }
+
+    fn parse_into(&mut self, parent: NodeId, source: &str, kind: Source) -> Parsed {
         // the input stream's newline normalization: CR LF and lone CR become LF
         let normalized;
         let source = if source.contains('\r') {
@@ -1205,22 +1238,7 @@ impl Document {
         } else {
             source
         };
-        let tokens = tokenize(source)?;
-        let mut builder = TreeBuilder {
-            parent,
-            whole_document,
-            stack: Vec::new(),
-            last_created: None,
-            saw_shadow_template: false,
-            html: None,
-            head: None,
-            body: None,
-        };
-        for token in tokens {
-            builder.token(self, token);
-        }
-        builder.finish(self);
-        Ok(builder.saw_shadow_template)
+        TreeBuilder::new(self, parent, &kind).read(source)
     }
 
     fn allocate(&mut self, kind: NodeKind) -> NodeId {
@@ -2990,6 +3008,15 @@ impl Document {
         self.template_contents.get(&id).copied()
     }
 
+    fn template_of(&self, content: NodeId) -> Option<NodeId> {
+        if !matches!(self.kind(content), Some(NodeKind::Fragment)) {
+            return None;
+        }
+        self.template_contents
+            .iter()
+            .find_map(|(&template, &held)| (held == content).then_some(template))
+    }
+
     // the template content of a template element, created on first use for scripted templates
     pub fn ensure_template_content(&mut self, id: NodeId) -> Option<NodeId> {
         if let Some(content) = self.template_content(id) {
@@ -3218,6 +3245,8 @@ impl Document {
                 self.enabled_sheets.remove(&node);
             }
             self.template_contents.remove(&node);
+            self.parsed_forms.remove(&node);
+            self.quirks_documents.remove(&node);
             if let Some(root) = self.shadow_roots.remove(&node) {
                 self.shadow_hosts.remove(&root);
             }
@@ -3882,7 +3911,10 @@ impl Document {
     }
 
     pub fn form_ancestor(&self, id: NodeId) -> Option<NodeId> {
-        self.closest_named(id, "form")
+        self.closest_named(id, "form").or_else(|| {
+            let form = *self.parsed_forms.get(&id)?;
+            (self.contains(form) && self.tree_root(form) == self.tree_root(id)).then_some(form)
+        })
     }
 
     pub fn select_ancestor(&self, id: NodeId) -> Option<NodeId> {
@@ -4447,6 +4479,11 @@ pub(crate) fn split_utf16(value: &str, offset: usize) -> (String, String) {
     )
 }
 
+// a page's text without the byte order mark a file may start with
+fn without_mark(source: &str) -> &str {
+    source.strip_prefix('\u{feff}').unwrap_or(source)
+}
+
 fn is_raw_text_element(name: &str) -> bool {
     matches!(
         name,
@@ -4479,796 +4516,6 @@ fn escape_html_attribute(text: &str, output: &mut String) {
     }
 }
 
-// elements whose start tag closes an open p, as the html tree construction rules list them
-const CLOSES_PARAGRAPH: &[&str] = &[
-    "address",
-    "article",
-    "aside",
-    "blockquote",
-    "center",
-    "details",
-    "dialog",
-    "dir",
-    "div",
-    "dl",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "hgroup",
-    "hr",
-    "li",
-    "dd",
-    "dt",
-    "listing",
-    "main",
-    "menu",
-    "nav",
-    "ol",
-    "p",
-    "plaintext",
-    "pre",
-    "search",
-    "section",
-    "summary",
-    "table",
-    "ul",
-    "xmp",
-];
-// elements that only belong in head before the body starts
-const HEAD_CONTENT: &[&str] = &[
-    "base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template",
-    "title",
-];
-// the default scope's boundaries, past which a search for an open element stops
-const SCOPE_BOUNDARIES: &[&str] = &[
-    "applet",
-    "caption",
-    "html",
-    "table",
-    "td",
-    "th",
-    "marquee",
-    "object",
-    "template",
-    "foreignObject",
-    "desc",
-];
-
-fn is_heading(name: &str) -> bool {
-    matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-}
-
-// an unclosed tag repeated through a page nests everything after it one deeper each time
-const MAX_PARSED_DEPTH: usize = 512;
-
-// the html tree construction rules a document and its fragments are built by: implied html,
-// head and body in a whole document, implied end tags, implied table sections, and end tags
-// with nothing open to close ignored
-struct TreeBuilder {
-    parent: NodeId,
-    whole_document: bool,
-    // open elements, with the node their children go into
-    stack: Vec<(NodeId, NodeId)>,
-    last_created: Option<NodeId>,
-    saw_shadow_template: bool,
-    html: Option<NodeId>,
-    head: Option<NodeId>,
-    body: Option<NodeId>,
-}
-
-impl TreeBuilder {
-    fn target(&self) -> NodeId {
-        self.stack.last().map_or(self.parent, |&(_, target)| target)
-    }
-
-    fn name(document: &Document, id: NodeId) -> &str {
-        document
-            .element(id)
-            .map_or("", |element| element.name.as_str())
-    }
-
-    fn current(&self, document: &Document) -> Option<String> {
-        self.stack
-            .last()
-            .map(|&(open, _)| Self::name(document, open).to_string())
-    }
-
-    // declarative shadow roots start as templates too, but their content belongs to the page
-    fn in_plain_template(&self, document: &Document) -> bool {
-        self.stack.iter().any(|&(open, target)| {
-            open != target
-                && document
-                    .element(open)
-                    .is_some_and(|element| element.attr("shadowrootmode").is_none())
-        })
-    }
-
-    // where an open element sits on the stack, when no boundary of the default scope or the
-    // extra ones hides it
-    fn in_scope(&self, document: &Document, names: &[&str], extra: &[&str]) -> Option<usize> {
-        self.in_bounds(document, names, |name| {
-            SCOPE_BOUNDARIES.contains(&name) || extra.contains(&name)
-        })
-    }
-
-    // the table scope stops only at html, table and template
-    fn in_table_scope(&self, document: &Document, names: &[&str]) -> Option<usize> {
-        self.in_bounds(document, names, |name| {
-            matches!(name, "html" | "table" | "template")
-        })
-    }
-
-    fn in_bounds(
-        &self,
-        document: &Document,
-        names: &[&str],
-        boundary: impl Fn(&str) -> bool,
-    ) -> Option<usize> {
-        for (index, &(open, _)) in self.stack.iter().enumerate().rev() {
-            let name = Self::name(document, open);
-            if names.contains(&name) {
-                return Some(index);
-            }
-            if boundary(name) {
-                return None;
-            }
-        }
-        None
-    }
-
-    fn close_paragraph(&mut self, document: &Document) {
-        if let Some(index) = self.in_scope(document, &["p"], &["button"]) {
-            self.stack.truncate(index);
-        }
-    }
-
-    fn in_svg_context(&self, document: &Document) -> bool {
-        for &(open, _) in self.stack.iter().rev() {
-            let Some(element) = document.element(open) else {
-                continue;
-            };
-            if element.namespace == Namespace::Html {
-                return false;
-            }
-            if element.namespace == Namespace::Svg {
-                // foreignObject, desc, and title are html integration points per html5
-                if matches!(element.name.as_str(), "foreignObject" | "desc" | "title") {
-                    return false;
-                }
-                return true;
-            }
-        }
-        false
-    }
-
-    fn inside_html_integration_point(&self, document: &Document) -> bool {
-        self.stack.iter().any(|&(open, _)| {
-            document.element(open).is_some_and(|element| {
-                element.namespace == Namespace::Svg
-                    && matches!(element.name.as_str(), "foreignObject" | "desc" | "title")
-            })
-        })
-    }
-
-    fn insert(
-        &mut self,
-        document: &mut Document,
-        target: NodeId,
-        mut name: String,
-        attrs: Attributes,
-        self_closing: bool,
-    ) -> NodeId {
-        let in_svg = self.in_svg_context(document);
-        let namespace = if name == "svg" || in_svg {
-            Namespace::Svg
-        } else if name == "math" {
-            Namespace::MathMl
-        } else {
-            Namespace::Html
-        };
-        if namespace == Namespace::Svg && name.eq_ignore_ascii_case("foreignobject") {
-            name = "foreignObject".to_string();
-        }
-        let void = is_void_element(&name);
-        let template = name == "template";
-        let script = name == "script";
-        if template && namespace == Namespace::Html && attrs.get("shadowrootmode").is_some() {
-            self.saw_shadow_template = true;
-        }
-        // Parser-created children attach immediately; only detached roots belong in orphans.
-        let id = document.allocate_inner(
-            NodeKind::Element(Element {
-                name,
-                namespace,
-                attrs,
-            }),
-            false,
-        );
-        // a script in a template of the page itself is a master copy, which each clone runs
-        if script && !(self.parent == document.root && self.in_plain_template(document)) {
-            document.started_scripts.insert(id);
-        }
-        self.last_created = Some(id);
-        // elements past the depth other browsers stop at go beside each other, in the parent
-        // of the one that is open
-        let target = match document.parent(target) {
-            Some(parent) if self.stack.len() >= MAX_PARSED_DEPTH => parent,
-            _ => target,
-        };
-        document.append_raw(target, id);
-        if !(self_closing || void) {
-            let content = if template {
-                let content = document.allocate(NodeKind::Fragment);
-                document.template_contents.insert(id, content);
-                content
-            } else {
-                id
-            };
-            self.stack.push((id, content));
-        }
-        id
-    }
-
-    fn implied(&mut self, document: &mut Document, name: &str) -> NodeId {
-        let target = self.target();
-        self.insert(document, target, name.to_string(), Attributes::new(), false)
-    }
-
-    fn ensure_html(&mut self, document: &mut Document) -> NodeId {
-        if let Some(html) = self.html {
-            return html;
-        }
-        let html = self.implied(document, "html");
-        self.html = Some(html);
-        html
-    }
-
-    fn ensure_head(&mut self, document: &mut Document) -> NodeId {
-        if let Some(head) = self.head {
-            return head;
-        }
-        self.ensure_html(document);
-        let head = self.implied(document, "head");
-        self.head = Some(head);
-        head
-    }
-
-    fn ensure_body(&mut self, document: &mut Document) {
-        if self.body.is_some() {
-            return;
-        }
-        self.ensure_head(document);
-        self.leave_head(document);
-        let body = self.implied(document, "body");
-        self.body = Some(body);
-    }
-
-    fn leave_head(&mut self, document: &Document) {
-        if let Some(index) = self
-            .stack
-            .iter()
-            .position(|&(open, _)| Self::name(document, open) == "head")
-        {
-            self.stack.truncate(index);
-        }
-    }
-
-    fn merge_attributes(document: &mut Document, id: NodeId, attrs: Attributes) {
-        let mut mentions_cv = false;
-        let mut mentions_bidi = false;
-        let mut mentions_timeline = false;
-        if let Some(NodeKind::Element(element)) = document.data_mut(id).map(|data| &mut data.kind) {
-            for (name, value) in attrs {
-                if !mentions_cv && name == "style" && style_mentions_content_visibility(&value) {
-                    mentions_cv = true;
-                }
-                if !mentions_timeline && name == "style" && style_mentions_scroll_timeline(&value) {
-                    mentions_timeline = true;
-                }
-                if !mentions_bidi
-                    && (name == "dir" || (name == "style" && style_mentions_bidi(&value)))
-                {
-                    mentions_bidi = true;
-                }
-                element.attrs.insert_missing(name, value);
-            }
-        }
-        if mentions_cv {
-            document.has_inline_content_visibility = true;
-        }
-        if mentions_timeline {
-            document.has_inline_scroll_timeline = true;
-        }
-        if mentions_bidi {
-            document.has_bidi_content = true;
-        }
-    }
-
-    fn token(&mut self, document: &mut Document, token: Token) {
-        match token {
-            Token::Start {
-                name,
-                attrs,
-                self_closing,
-            } => self.start(document, name, attrs, self_closing),
-            Token::End { name } => self.end(document, &name),
-            Token::Text(text) => {
-                if text.is_empty() {
-                    return;
-                }
-                if self.whole_document && self.body.is_none() {
-                    let in_head_element = self
-                        .current(document)
-                        .is_some_and(|current| current != "head" && current != "html");
-                    if !in_head_element {
-                        if text
-                            .chars()
-                            .all(|character| character.is_ascii_whitespace())
-                        {
-                            // before html and before head, whitespace is dropped
-                            if self.html.is_none() || self.head.is_none() {
-                                return;
-                            }
-                        } else {
-                            self.ensure_body(document);
-                        }
-                    }
-                }
-                let target = self.target();
-                // characters inserted after a text node join it, as when an ignored tag
-                // stood between them
-                let last = document.children(target).last().copied();
-                if let Some(last) = last
-                    && self.last_created == Some(last)
-                    && matches!(document.kind(last), Some(NodeKind::Text(_)))
-                    && let Some(NodeKind::Text(existing)) =
-                        document.data_mut(last).map(|data| &mut data.kind)
-                {
-                    existing.push_str(&text);
-                    if !document.has_bidi_content && text_has_bidi_trigger(&text) {
-                        document.has_bidi_content = true;
-                    }
-                    return;
-                }
-                let id = document.allocate_inner(NodeKind::Text(text), false);
-                self.last_created = Some(id);
-                document.append_raw(target, id);
-            }
-            Token::Comment(text) => {
-                let id = document.allocate_inner(NodeKind::Comment(text), false);
-                self.last_created = Some(id);
-                let target = self.target();
-                document.append_raw(target, id);
-            }
-        }
-    }
-
-    fn start(
-        &mut self,
-        document: &mut Document,
-        name: String,
-        attrs: Attributes,
-        self_closing: bool,
-    ) {
-        let foreign = self.in_svg_context(document)
-            || self.stack.last().is_some_and(|&(open, _)| {
-                document
-                    .element(open)
-                    .is_some_and(|element| element.namespace == Namespace::MathMl)
-            });
-        // Once the body exists, ordinary tags cannot change the document structure.
-        // Leave the ancestor walk to the few tokens that still need that decision.
-        if self.whole_document
-            && !foreign
-            && (self.body.is_none() || matches!(name.as_str(), "html" | "head" | "body"))
-            && !self.inside_html_integration_point(document)
-        {
-            match name.as_str() {
-                "html" => {
-                    match self.html {
-                        Some(html) => Self::merge_attributes(document, html, attrs),
-                        None => {
-                            let target = self.target();
-                            let html = self.insert(document, target, name, attrs, false);
-                            self.html = Some(html);
-                        }
-                    }
-                    return;
-                }
-                "head" => {
-                    if self.head.is_none() && self.body.is_none() {
-                        self.ensure_html(document);
-                        let target = self.target();
-                        let head = self.insert(document, target, name, attrs, false);
-                        self.head = Some(head);
-                    }
-                    return;
-                }
-                "body" => {
-                    match self.body {
-                        Some(body) => Self::merge_attributes(document, body, attrs),
-                        None => {
-                            self.ensure_head(document);
-                            self.leave_head(document);
-                            let target = self.target();
-                            let body = self.insert(document, target, name, attrs, false);
-                            self.body = Some(body);
-                        }
-                    }
-                    return;
-                }
-                _ if self.body.is_none() && HEAD_CONTENT.contains(&name.as_str()) => {
-                    let head = self.ensure_head(document);
-                    let inside = self.stack.iter().any(|&(open, _)| open == head);
-                    let target = if inside { self.target() } else { head };
-                    self.insert(document, target, name, attrs, self_closing);
-                    return;
-                }
-                _ => self.ensure_body(document),
-            }
-        }
-        if !foreign {
-            self.imply_end_tags(document, &name);
-        }
-        let target = self.target();
-        self.insert(document, target, name, attrs, self_closing);
-    }
-
-    // closes what a start tag implies is finished, and opens the table sections it needs
-    fn imply_end_tags(&mut self, document: &mut Document, name: &str) {
-        match name {
-            "li" => {
-                if let Some(index) = self.in_scope(document, &["li"], &["ol", "ul"]) {
-                    self.stack.truncate(index);
-                }
-            }
-            "dd" | "dt" => {
-                if let Some(index) = self.in_scope(document, &["dd", "dt"], &["dl"]) {
-                    self.stack.truncate(index);
-                }
-            }
-            "rb" | "rtc" => {
-                if let Some(index) = self.in_scope(document, &["rb", "rt", "rtc", "rp"], &["ruby"])
-                {
-                    self.stack.truncate(index);
-                }
-            }
-            "rp" | "rt" => {
-                if let Some(index) = self.in_scope(document, &["rb", "rt", "rp"], &["ruby"]) {
-                    self.stack.truncate(index);
-                }
-            }
-            "option" => {
-                if self.current(document).as_deref() == Some("option") {
-                    self.stack.pop();
-                }
-                return;
-            }
-            "optgroup" => {
-                if self.current(document).as_deref() == Some("option") {
-                    self.stack.pop();
-                }
-                if self.current(document).as_deref() == Some("optgroup") {
-                    self.stack.pop();
-                }
-                return;
-            }
-            "tbody" | "thead" | "tfoot" | "caption" | "colgroup" => {
-                if let Some(index) = self.in_table_scope(
-                    document,
-                    &["tbody", "thead", "tfoot", "caption", "colgroup"],
-                ) {
-                    self.stack.truncate(index);
-                }
-                return;
-            }
-            "tr" => {
-                if let Some(index) = self.in_table_scope(document, &["tr", "colgroup", "caption"]) {
-                    self.stack.truncate(index);
-                }
-                if self.current(document).as_deref() == Some("table") {
-                    self.implied(document, "tbody");
-                }
-                return;
-            }
-            "td" | "th" => {
-                if let Some(index) =
-                    self.in_table_scope(document, &["td", "th", "colgroup", "caption"])
-                {
-                    self.stack.truncate(index);
-                }
-                if self.current(document).as_deref() == Some("table") {
-                    self.implied(document, "tbody");
-                }
-                if matches!(
-                    self.current(document).as_deref(),
-                    Some("tbody" | "thead" | "tfoot")
-                ) {
-                    self.implied(document, "tr");
-                }
-                return;
-            }
-            "col" => {
-                if self.current(document).as_deref() == Some("table") {
-                    self.implied(document, "colgroup");
-                }
-                return;
-            }
-            _ => {}
-        }
-        if CLOSES_PARAGRAPH.contains(&name) {
-            self.close_paragraph(document);
-        }
-        if is_heading(name)
-            && self
-                .current(document)
-                .is_some_and(|current| is_heading(&current))
-        {
-            self.stack.pop();
-        }
-    }
-
-    fn end(&mut self, document: &mut Document, name: &str) {
-        if self.whole_document
-            && matches!(name, "html" | "head" | "body")
-            && !self.inside_html_integration_point(document)
-        {
-            if name == "head" {
-                self.leave_head(document);
-            }
-            return;
-        }
-        if name == "p" && self.in_scope(document, &["p"], &["button"]).is_none() {
-            // a closing p with no paragraph open stands for an empty one
-            self.implied(document, "p");
-        }
-        let target_name = if name.eq_ignore_ascii_case("foreignobject") {
-            "foreignObject"
-        } else {
-            name
-        };
-        let found = if is_heading(target_name) {
-            self.in_scope(document, &["h1", "h2", "h3", "h4", "h5", "h6"], &[])
-        } else {
-            self.stack
-                .iter()
-                .rposition(|&(open, _)| Self::name(document, open) == target_name)
-        };
-        if let Some(index) = found {
-            self.stack.truncate(index);
-        }
-    }
-
-    // a whole document always has its html, head and body
-    fn finish(&mut self, document: &mut Document) {
-        if self.whole_document {
-            self.ensure_body(document);
-        }
-    }
-}
-
-fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
-    let mut tokens = Vec::new();
-    let mut cursor = 0;
-    while cursor < source.len() {
-        let Some(relative_start) = source[cursor..].find('<') else {
-            let text = decode_entities(&source[cursor..]);
-            if !text.is_empty() {
-                tokens.push(Token::Text(text));
-            }
-            break;
-        };
-        let start = cursor + relative_start;
-        if start > cursor {
-            let text = decode_entities(&source[cursor..start]);
-            if !text.is_empty() {
-                tokens.push(Token::Text(text));
-            }
-        }
-        if source[start..].starts_with("<!--") {
-            let Some(end) = source[start + 4..].find("-->") else {
-                return Err(ParseError {
-                    offset: start,
-                    message: "unterminated comment".to_string(),
-                });
-            };
-            tokens.push(Token::Comment(
-                source[start + 4..start + 4 + end].to_string(),
-            ));
-            cursor = start + 4 + end + 3;
-            continue;
-        }
-        if source[start + 1..].starts_with(['!', '?']) {
-            // any other declaration and a processing instruction end at the first > as a
-            // comment of what they hold, so solid's <!> markers stay in its templates
-            let close = source[start..]
-                .find('>')
-                .map_or(source.len(), |at| start + at);
-            let body = &source[start + 1..close];
-            if !body
-                .get(..8)
-                .is_some_and(|head| head.eq_ignore_ascii_case("!doctype"))
-            {
-                tokens.push(Token::Comment(
-                    body.strip_prefix('!').unwrap_or(body).to_string(),
-                ));
-            }
-            cursor = (close + 1).min(source.len());
-            continue;
-        }
-        let Some(end) = find_tag_end(source, start + 1) else {
-            return Err(ParseError {
-                offset: start,
-                message: "unterminated tag".to_string(),
-            });
-        };
-        let raw = source[start + 1..end].trim();
-        if raw.starts_with('!') || raw.starts_with('?') {
-            cursor = end + 1;
-            continue;
-        }
-        if let Some(raw) = raw.strip_prefix('/') {
-            let name = parse_name(raw).ok_or_else(|| ParseError {
-                offset: start,
-                message: "closing tag has no name".to_string(),
-            })?;
-            tokens.push(Token::End {
-                name: name.to_ascii_lowercase(),
-            });
-        } else {
-            let (name, attrs, self_closing) = parse_start_tag(raw, start)?;
-            tokens.push(Token::Start {
-                name: name.clone(),
-                attrs,
-                self_closing,
-            });
-            if !self_closing && matches!(name.as_str(), "script" | "style" | "noscript") {
-                let rest = &source[end + 1..];
-                let marker = format!("</{name}");
-                let lower = rest.to_ascii_lowercase();
-                if let Some(close_start) = lower.find(&marker) {
-                    let raw_text = &rest[..close_start];
-                    if !raw_text.is_empty() {
-                        tokens.push(Token::Text(raw_text.to_string()));
-                    }
-                    cursor = end + 1 + close_start;
-                    continue;
-                }
-            }
-        }
-        cursor = end + 1;
-    }
-    Ok(tokens)
-}
-
-fn parse_start_tag(raw: &str, offset: usize) -> Result<(String, Attributes, bool), ParseError> {
-    let mut cursor = 0;
-    let name = parse_name_at(raw, &mut cursor).ok_or_else(|| ParseError {
-        offset,
-        message: "start tag has no name".to_string(),
-    })?;
-    let mut attrs = Attributes::new();
-    let mut self_closing = false;
-    while cursor < raw.len() {
-        skip_ascii_whitespace(raw, &mut cursor);
-        if cursor >= raw.len() {
-            break;
-        }
-        if raw[cursor..].starts_with('/') {
-            self_closing = true;
-            cursor += 1;
-            continue;
-        }
-        let Some(attr_name) = parse_attribute_name_at(raw, &mut cursor) else {
-            return Err(ParseError {
-                offset: offset + cursor,
-                message: "invalid attribute name".to_string(),
-            });
-        };
-        skip_ascii_whitespace(raw, &mut cursor);
-        let mut value = String::new();
-        if raw[cursor..].starts_with('=') {
-            cursor += 1;
-            skip_ascii_whitespace(raw, &mut cursor);
-            if cursor >= raw.len() {
-                return Err(ParseError {
-                    offset: offset + cursor,
-                    message: "attribute has no value".to_string(),
-                });
-            }
-            let quote = raw.as_bytes()[cursor];
-            if quote == b'\'' || quote == b'"' {
-                cursor += 1;
-                let value_start = cursor;
-                while cursor < raw.len() && raw.as_bytes()[cursor] != quote {
-                    cursor += 1;
-                }
-                if cursor >= raw.len() {
-                    return Err(ParseError {
-                        offset: offset + value_start,
-                        message: "unterminated attribute value".to_string(),
-                    });
-                }
-                value = decode_entities(&raw[value_start..cursor]);
-                cursor += 1;
-            } else {
-                let value_start = cursor;
-                while cursor < raw.len() && !raw.as_bytes()[cursor].is_ascii_whitespace() {
-                    cursor += 1;
-                }
-                value = decode_entities(&raw[value_start..cursor]);
-            }
-        }
-        attrs.insert_missing(attr_name, value);
-    }
-    Ok((name, attrs, self_closing))
-}
-
-fn parse_name(raw: &str) -> Option<&str> {
-    let end = raw
-        .char_indices()
-        .find_map(|(index, character)| character.is_ascii_whitespace().then_some(index))
-        .unwrap_or(raw.len());
-    let name = raw[..end].trim_end_matches('/');
-    (!name.is_empty() && name.chars().all(is_name_character)).then_some(name)
-}
-
-fn parse_name_at(raw: &str, cursor: &mut usize) -> Option<String> {
-    let start = *cursor;
-    while *cursor < raw.len() && is_name_character(raw.as_bytes()[*cursor] as char) {
-        *cursor += 1;
-    }
-    (*cursor > start).then(|| raw[start..*cursor].to_ascii_lowercase())
-}
-
-// an attribute name runs to whitespace, '/', '>' or '=', so names such as Vue's @click
-// and :key parse as HTML does
-fn parse_attribute_name_at(raw: &str, cursor: &mut usize) -> Option<String> {
-    let start = *cursor;
-    while let Some(&byte) = raw.as_bytes().get(*cursor) {
-        if byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>' | b'=') {
-            break;
-        }
-        *cursor += 1;
-    }
-    (*cursor > start).then(|| raw[start..*cursor].to_ascii_lowercase())
-}
-
-fn is_name_character(character: char) -> bool {
-    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ':' | '.')
-}
-
-fn skip_ascii_whitespace(raw: &str, cursor: &mut usize) {
-    while *cursor < raw.len() && raw.as_bytes()[*cursor].is_ascii_whitespace() {
-        *cursor += 1;
-    }
-}
-
-fn find_tag_end(source: &str, mut cursor: usize) -> Option<usize> {
-    let mut quote = None;
-    while cursor < source.len() {
-        let byte = source.as_bytes()[cursor];
-        if quote == Some(byte) {
-            quote = None;
-        } else if quote.is_none() && (byte == b'\'' || byte == b'"') {
-            quote = Some(byte);
-        } else if quote.is_none() && byte == b'>' {
-            return Some(cursor);
-        }
-        cursor += 1;
-    }
-    None
-}
-
 pub(crate) fn is_void_element(name: &str) -> bool {
     matches!(
         name,
@@ -5287,64 +4534,6 @@ pub(crate) fn is_void_element(name: &str) -> bool {
             | "track"
             | "wbr"
     )
-}
-
-#[derive(Debug)]
-enum Token {
-    Start {
-        name: String,
-        attrs: Attributes,
-        self_closing: bool,
-    },
-    End {
-        name: String,
-    },
-    Text(String),
-    Comment(String),
-}
-
-fn decode_entities(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut cursor = 0;
-    while cursor < input.len() {
-        let Some(relative_ampersand) = input[cursor..].find('&') else {
-            output.push_str(&input[cursor..]);
-            break;
-        };
-        let ampersand = cursor + relative_ampersand;
-        output.push_str(&input[cursor..ampersand]);
-        let Some(relative_semicolon) = input[ampersand + 1..].find(';') else {
-            output.push('&');
-            cursor = ampersand + 1;
-            continue;
-        };
-        let semicolon = ampersand + 1 + relative_semicolon;
-        let entity = &input[ampersand + 1..semicolon];
-        if let Some(decoded) = decode_entity(entity) {
-            output.push_str(&decoded);
-            cursor = semicolon + 1;
-        } else if let Some(next_amp) = entity.find('&') {
-            output.push_str(&input[ampersand..ampersand + 1 + next_amp]);
-            cursor = ampersand + 1 + next_amp;
-        } else {
-            output.push_str(&input[ampersand..=semicolon]);
-            cursor = semicolon + 1;
-        }
-    }
-    output
-}
-
-fn decode_entity(entity: &str) -> Option<std::borrow::Cow<'static, str>> {
-    if let Some(named) = crate::entities::decode_named_entity(entity) {
-        return Some(std::borrow::Cow::Borrowed(named));
-    }
-    let number = entity
-        .strip_prefix("#x")
-        .or_else(|| entity.strip_prefix("#X"));
-    let number = number
-        .map(|number| u32::from_str_radix(number, 16).ok())
-        .or_else(|| entity.strip_prefix('#').map(|number| number.parse().ok()))??;
-    char::from_u32(number).map(|ch| std::borrow::Cow::Owned(ch.to_string()))
 }
 
 #[cfg(test)]
@@ -5410,7 +4599,7 @@ mod tests {
         let svg = Document::parse("<svg><p>kept</p></svg>").expect("document should parse");
         assert_eq!(
             outline(&svg),
-            "<html><head></head><body><svg><p>kept</p></svg></body></html>"
+            "<html><head></head><body><svg></svg><p>kept</p></body></html>"
         );
     }
 
@@ -5518,9 +4707,122 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unterminated_tags() {
-        let error = Document::parse("<main").expect_err("unterminated tag should fail");
-        assert!(error.message.contains("unterminated tag"));
+    fn builds_broken_markup_as_other_browsers_do() {
+        let body = |source: &str| {
+            let document = Document::parse(&format!("<!doctype html><body>{source}"))
+                .expect("document should parse");
+            let body = document.body().expect("body exists");
+            document.inner_html(body)
+        };
+        for (source, built) in [
+            // what a table can't hold goes in front of it, its hidden inputs aside
+            (
+                "<table>a<tr><tool-tip>b</tool-tip><td>c</td><input type=hidden></tr> </table>",
+                "a<tool-tip>b</tool-tip><table><tbody><tr><td>c</td><input type=\"hidden\"></tr> </tbody></table>",
+            ),
+            (
+                "<table><tr><td>a<table><td>b</table>c<td>d</table>",
+                "<table><tbody><tr><td>a<table><tbody><tr><td>b</td></tr></tbody></table>c</td><td>d</td></tr></tbody></table>",
+            ),
+            ("<b><p>a</b>b</p>", "<b></b><p><b>a</b>b</p>"),
+            (
+                "<p><b class=x>a<p>b",
+                "<p><b class=\"x\">a</b></p><p><b class=\"x\">b</b></p>",
+            ),
+            (
+                "<a href=1>a<div><a href=2>b",
+                "<a href=\"1\">a</a><div><a href=\"1\"></a><a href=\"2\">b</a></div>",
+            ),
+            ("<div/>a<br/>b", "<div>a<br>b</div>"),
+            ("<div>a</span></p>b", "<div>a<p></p>b</div>"),
+            (
+                "<svg><path/><g/></svg><svg viewbox=1><lineargradient/><div>",
+                "<svg><path></path><g></g></svg><svg viewBox=\"1\"><linearGradient></linearGradient></svg><div></div>",
+            ),
+            (
+                "<svg><title><b>a</b></title><![CDATA[<b>]]>",
+                "<svg><title><b>a</b></title>&lt;b&gt;</svg>",
+            ),
+            (
+                "a < b <3 &amp &notit; &#x80;<a title='&copy=1&copy;'>",
+                "a &lt; b &lt;3 &amp; \u{ac}it; \u{20ac}<a title=\"&amp;copy=1\u{a9}\"></a>",
+            ),
+            (
+                "<textarea>\n<b>a</textarea><title>&lt;</title>",
+                "<textarea>&lt;b&gt;a</textarea><title>&lt;</title>",
+            ),
+            (
+                "<script><!--<script></script>a</script>b",
+                "<script><!--<script></script>a</script>b",
+            ),
+            ("a<!--b--!>c<!--d", "a<!--b-->c<!--d-->"),
+            ("a<div class='b", "a"),
+        ] {
+            assert_eq!(body(source), built, "{source}");
+        }
+    }
+
+    #[test]
+    fn reads_fragments_as_their_context_holds_them() {
+        let mut document = Document::new();
+        for (context, source, built) in [
+            ("tr", "<td>a<td>b", "<td>a</td><td>b</td>"),
+            ("div", "<td>a<td>b", "ab"),
+            ("table", "<tr><td>a", "<tbody><tr><td>a</td></tr></tbody>"),
+            ("template", "<tr><td>a", "<tr><td>a</td></tr>"),
+            ("title", "<b>&amp;</title>", "&lt;b&gt;&amp;&lt;/title&gt;"),
+        ] {
+            let context = document.create_element(context);
+            let (fragment, _) = document.parse_fragment_in(Some(context), source);
+            assert_eq!(document.inner_html(fragment), built, "{source}");
+        }
+        let svg = document.create_element_ns(Namespace::Svg, "svg");
+        let (fragment, _) = document.parse_fragment_in(Some(svg), "<circle/><clippath>");
+        let namespaces: Vec<_> = (document.children(fragment).iter())
+            .filter_map(|&child| document.element(child))
+            .map(|element| (element.name.as_str(), element.namespace))
+            .collect();
+        assert_eq!(
+            namespaces,
+            [("circle", Namespace::Svg), ("clipPath", Namespace::Svg)]
+        );
+        for (source, unfinished) in [
+            ("<p>a</p>", false),
+            ("<p>a", true),
+            ("<p>a</p", true),
+            ("a<!--", true),
+            ("<script>a", true),
+            ("a<", true),
+        ] {
+            assert_eq!(
+                document.parse_fragment_in(None, source).1,
+                unfinished,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn controls_keep_the_form_a_table_took_them_out_of() {
+        let mut document = Document::parse(
+            "<table><form id=f><tr><td><input id=a></td></tr></form></table><input id=b>",
+        )
+        .expect("document should parse");
+        let find = |document: &Document, id| document.find_element_by_id(id).expect("exists");
+        let (form, input) = (find(&document, "f"), find(&document, "a"));
+        assert!(!document.is_inclusive_ancestor(form, input));
+        assert_eq!(document.form_owner(input), Some(form));
+        assert_eq!(document.form_owner(find(&document, "b")), None);
+        assert_eq!(document.form_controls(form), Some(vec![input]));
+        document.remove(form);
+        assert_eq!(document.form_owner(input), None);
+    }
+
+    #[test]
+    fn recovers_from_unterminated_tags() {
+        let document = Document::parse("<main").expect("document should parse");
+        let body = document.body().expect("body exists");
+        assert!(document.children(body).is_empty());
     }
 
     #[test]
@@ -5834,11 +5136,14 @@ mod tests {
     #[test]
     fn decode_entities_handles_html5_named_references_and_bare_ampersand() {
         assert_eq!(
-            decode_entities("Rust&rsquo;s crate&mdash;registry &copy; 2026 &hellip;"),
+            tokens::decode_text(
+                "Rust&rsquo;s crate&mdash;registry &copy; 2026 &hellip;",
+                tokens::Nul::Dropped
+            ),
             "Rust\u{2019}s crate\u{2014}registry \u{00a9} 2026 \u{2026}"
         );
         assert_eq!(
-            decode_entities("a & b &rsquo;c&unknown; &nbsp;d"),
+            tokens::decode_text("a & b &rsquo;c&unknown; &nbsp;d", tokens::Nul::Dropped),
             "a & b \u{2019}c&unknown; \u{00a0}d"
         );
     }
@@ -5853,7 +5158,7 @@ mod tests {
             deepest = child;
             depth += 1;
         }
-        assert!(depth <= MAX_PARSED_DEPTH + 2, "{depth} deep");
+        assert!(depth <= tree::MAX_DEPTH + 2, "{depth} deep");
         assert_eq!(document.text_content(document.root()), "end");
     }
 }

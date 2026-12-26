@@ -154,7 +154,7 @@ cargo test --release -p ceri-engine --test test262 -- --ignored
 
 ## What is missing
 
-- The HTML parser does not do foster parenting or the adoption agency algorithm, so content misplaced in a table and misnested formatting tags give a different tree than in other browsers. Markup inside `<title>` and `<textarea>` is parsed as tags. An unterminated tag or comment is an error.
+- A page is read as a whole once it has arrived. What `document.write` writes goes in after the script that wrote it and can't leave an element open around the markup that follows.
 - Customized built-in elements (`is=`) and CSS masonry are not supported.
 - COLR version 1 colour fonts are not drawn. Only the first face of a font collection is used, and WOFF2 collections are refused.
 - Thai and other scripts that need a dictionary do not break inside words.

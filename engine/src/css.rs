@@ -9801,9 +9801,8 @@ impl RuleIndex {
                 } else if let Some(attribute) = subject.attributes.first() {
                     let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) =
                         attribute;
-                    let lower = name.to_ascii_lowercase();
-                    target.attr_bloom |= crate::dom::attr_bloom_mask(&lower);
-                    target.by_attr.entry(lower).or_default().push(entry);
+                    target.attr_bloom |= crate::dom::attr_bloom_mask(name);
+                    target.by_attr.entry(name.clone()).or_default().push(entry);
                 } else if subject.pseudo_classes.iter().any(|class| {
                     matches!(
                         class,
@@ -22590,8 +22589,9 @@ pub(crate) fn with_exact_names<R>(exact: bool, work: impl FnOnce() -> R) -> R {
     result
 }
 
+// html names match in any case, but svg ones such as linearGradient only as they are written
 fn selector_case(name: String) -> String {
-    if EXACT_NAMES.get() {
+    if EXACT_NAMES.get() || crate::dom::is_mixed_case_name(&name) {
         name
     } else {
         name.to_ascii_lowercase()
