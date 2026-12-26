@@ -29181,8 +29181,8 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
 }
 
 thread_local! {
-    // how many measurements so far read the width they were measured within, through a
-    // percentage margin, padding or width
+    // how many measurements so far read the room they were measured within, through a
+    // percentage margin, padding, width or height
     static PERCENT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -29307,10 +29307,11 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         .aspect_ratio
         .filter(|ratio| *ratio > 0.0)
         .and_then(|_| {
+            // against no height at all, too, as the same box may come to have one around it
+            if style.height.has_percent() {
+                PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
+            }
             let resolved_height = if let Some(ch) = containing_height {
-                if style.height.has_percent() {
-                    PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
-                }
                 style.height.resolve(ch, font_size)
             } else {
                 (!style.height.has_percent())
@@ -29369,9 +29370,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             ));
     }
     if style.writing_mode.is_vertical() {
-        if containing_height.is_some() {
-            PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
-        }
+        PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
         let height_limit = containing_height.unwrap_or(600.0);
         let block = ContainingBlock {
             x: 0.0,
@@ -38300,6 +38299,30 @@ mod tests {
                 800,
             );
         }
+    }
+
+    #[test]
+    fn a_picture_is_measured_again_once_its_percentage_height_has_one_to_go_by() {
+        let mut document = Document::parse_markup(
+            r#"<style>.row { display: flex }</style><div id="row" class="row"><img id="image" style="height: 50%"></div>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let [row, image] = ["row", "image"].map(|id| document.find_element_by_id(id).expect(id));
+        let mut state = StyleState::default();
+        let natural = crate::image::Natural::of((10, 10));
+        state.image_sizes.make_mut().insert(image, natural);
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let width = |document: &Document| {
+            let layout = layout_with_state(document, &stylesheet, viewport, &state);
+            layout.box_index()[&image][0].rect.width
+        };
+        assert_eq!(width(&document), 10.0);
+        document.set_style_property(row, "height", "12px".to_string());
+        assert_eq!(width(&document), 6.0);
     }
 
     #[test]
