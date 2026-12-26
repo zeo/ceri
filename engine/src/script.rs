@@ -31303,6 +31303,18 @@ mod tests {
             .expect("the script should run");
         assert_eq!(runtime.logs(), ["RangeError"]);
     }
+
+    #[test]
+    fn a_caret_in_a_removed_node_ends_its_walk_at_the_host() {
+        let mut runtime = ScriptRuntime::new(document(r#"<div id="host" contenteditable>a</div>"#));
+        let (host, removed) = {
+            let mut document = runtime.document.borrow_mut();
+            let host = document.find_element_by_id("host").expect("host");
+            (host, document.create_text("b"))
+        };
+        assert_eq!(runtime.block_of(host, removed), host);
+        assert_eq!(runtime.enclosure(host, removed), host);
+    }
 }
 
 #[cfg(test)]

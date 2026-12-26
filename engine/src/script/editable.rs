@@ -314,6 +314,11 @@ impl ScriptRuntime {
         self.document.borrow().parent(node).unwrap_or(node)
     }
 
+    // one step up towards the host, which a node a script took out of it ends at too
+    fn towards(&self, host: NodeId, node: NodeId) -> NodeId {
+        self.document.borrow().parent(node).unwrap_or(host)
+    }
+
     fn child_at(&self, parent: NodeId, index: usize) -> Option<NodeId> {
         self.document.borrow().children(parent).get(index).copied()
     }
@@ -577,19 +582,19 @@ impl ScriptRuntime {
         }
     }
 
-    fn block_of(&mut self, host: NodeId, node: NodeId) -> NodeId {
+    pub(super) fn block_of(&mut self, host: NodeId, node: NodeId) -> NodeId {
         let mut node = node;
         while node != host && (self.is_text(node) || self.flow(node) != Flow::Block) {
-            node = self.parent_of(node);
+            node = self.towards(host, node);
         }
         node
     }
 
     // the table cell or the host, whichever a block cannot be split or merged out of
-    fn enclosure(&self, host: NodeId, node: NodeId) -> NodeId {
+    pub(super) fn enclosure(&self, host: NodeId, node: NodeId) -> NodeId {
         let mut node = node;
         while node != host && !self.has_tag(node, &["td", "th", "caption"]) {
-            node = self.parent_of(node);
+            node = self.towards(host, node);
         }
         node
     }
@@ -748,7 +753,7 @@ impl ScriptRuntime {
         };
         while node != host && self.flow(node) == Flow::Inline {
             found.push(node);
-            node = self.parent_of(node);
+            node = self.towards(host, node);
         }
         found.reverse();
         found
