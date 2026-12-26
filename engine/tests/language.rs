@@ -1219,6 +1219,11 @@ fn regular_expressions_work() {
             "a|1|b|2|c",
         ),
         (
+            "split at longer patterns",
+            "console.log(JSON.stringify(['a\\r\\nb\\nc\\rd\\n'.split(/\\r\\n?|\\n/), 'xxabxxcxx'.split(/x*/), 'aXbxc'.split(/(x)|(X)/), 'foobar'.split(/(?<=o)/), 'foobar'.split(/$/), 'a1b22c'.split(/\\d+|$/, 2), 'ab'.split(/ab/)]))",
+            r#"[["a","b","c","d",""],["","a","b","c",""],["a",null,"X","b","x",null,"c"],["fo","o","bar"],["foobar"],["a","b"],["",""]]"#,
+        ),
+        (
             "empty matches",
             "console.log('abc'.replace(/x*/g, '-'), 'abc'.split(/(?:)/u).join())",
             "-a-b-c- a,b,c",

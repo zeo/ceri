@@ -1507,22 +1507,21 @@ impl ScriptRuntime {
         while position < subject.len() {
             let found = data
                 .regex
-                .find(&subject, position, true)
+                .find(&subject, position, false)
                 .map_err(|message| self.range_error(message))?;
-            let Some(found) = found else {
-                position = advance(&subject, position, unicode);
-                continue;
+            let Some((found, (start, end))) =
+                found.and_then(|found| found.captures[0].map(|whole| (found, whole)))
+            else {
+                break;
             };
-            let end = found.captures[0]
-                .map_or(position, |(_, end)| end)
-                .min(subject.len());
+            if start >= subject.len() {
+                break;
+            }
             if end == previous {
-                position = advance(&subject, position, unicode);
+                position = advance(&subject, start, unicode);
                 continue;
             }
-            parts.push(Value::String(JsStr::from_utf16(
-                &subject[previous..position],
-            )));
+            parts.push(Value::String(JsStr::from_utf16(&subject[previous..start])));
             if parts.len() == limit {
                 return Ok(Self::new_array(parts));
             }
