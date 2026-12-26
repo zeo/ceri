@@ -3439,6 +3439,9 @@ impl Document {
             other => other,
         };
         let copy = self.allocate_inner(kind, orphan);
+        if self.script_started(id) {
+            self.mark_script_started(copy);
+        }
         if deep {
             let count = self.children(id).len();
             for index in 0..count {
@@ -3700,6 +3703,16 @@ impl Document {
 
     pub(crate) fn script_started(&self, node: NodeId) -> bool {
         self.started_scripts.contains(&node)
+    }
+
+    // lets the scripts of a parsed fragment run once they are inserted
+    pub(crate) fn unmark_started_scripts(&mut self, fragment: NodeId) {
+        let mut pending = vec![fragment];
+        while let Some(node) = pending.pop() {
+            self.started_scripts.remove(&node);
+            pending.extend(self.children(node));
+            pending.extend(self.template_content(node));
+        }
     }
 
     pub(crate) fn mark_script_started(&mut self, node: NodeId) {
@@ -4552,6 +4565,16 @@ impl TreeBuilder {
             .map(|&(open, _)| Self::name(document, open).to_string())
     }
 
+    // declarative shadow roots start as templates too, but their content belongs to the page
+    fn in_plain_template(&self, document: &Document) -> bool {
+        self.stack.iter().any(|&(open, target)| {
+            open != target
+                && document
+                    .element(open)
+                    .is_some_and(|element| element.attr("shadowrootmode").is_none())
+        })
+    }
+
     // where an open element sits on the stack, when no boundary of the default scope or the
     // extra ones hides it
     fn in_scope(&self, document: &Document, names: &[&str], extra: &[&str]) -> Option<usize> {
@@ -4653,7 +4676,8 @@ impl TreeBuilder {
             }),
             false,
         );
-        if script {
+        // a script in a template of the page itself is a master copy, which each clone runs
+        if script && !(self.parent == document.root && self.in_plain_template(document)) {
             document.started_scripts.insert(id);
         }
         self.last_created = Some(id);

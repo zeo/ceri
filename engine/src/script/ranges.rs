@@ -1392,6 +1392,7 @@ impl ScriptRuntime {
                 } else {
                     self.parse_fragment(&source)?
                 };
+                self.document.borrow_mut().unmark_started_scripts(fragment);
                 self.node_value(fragment)
             }
             _ => Value::String(self.range_text(live).into()),

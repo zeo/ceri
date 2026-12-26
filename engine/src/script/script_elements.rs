@@ -689,6 +689,48 @@ mod tests {
     }
 
     #[test]
+    fn a_copied_script_runs_only_when_the_original_never_did() {
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(
+            Document::parse(
+                "<div id=box><script>runs.push('page')</script></div>\
+             <template id=mold><script>runs.push('template')</script></template>",
+            )
+            .expect("the page should parse"),
+        )));
+        runtime
+            .evaluate_script(
+                r#"globalThis.runs = [];
+                const box = document.getElementById("box");
+                const add = (node) => document.body.append(node);
+                add(box.cloneNode(true));
+                add(document.importNode(box, true));
+                const range = document.createRange();
+                range.selectNode(box);
+                add(range.cloneContents());
+                add(document.getElementById("mold").content.cloneNode(true));
+                add(document.importNode(document.getElementById("mold").content, true));
+                const fresh = document.createElement("script");
+                fresh.text = "runs.push('fresh')";
+                const copy = fresh.cloneNode(true);
+                add(fresh);
+                add(copy);
+                add(fresh.cloneNode(true));
+                const written = document.createElement("div");
+                written.innerHTML = "<script>runs.push('written')<\/script>";
+                add(written);
+                add(written.cloneNode(true));
+                const parsed = range.createContextualFragment("<script>runs.push('parsed')<\/script>");
+                add(parsed.cloneNode(true));
+                add(parsed);"#,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.evaluate_script("runs.join()").unwrap(),
+            "template,template,fresh,fresh,parsed,parsed"
+        );
+    }
+
+    #[test]
     fn inserted_scripts_load_written_urls_and_answer_for_their_digests() {
         let document = Rc::new(RefCell::new(
             crate::dom::Document::parse("<!DOCTYPE html><body></body>").unwrap(),
