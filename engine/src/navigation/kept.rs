@@ -375,11 +375,11 @@ mod tests {
             ("", None, true),
             ("", Some("private, no-store"), false),
             (
-                "<script>addEventListener('unload', () => {});</script>",
+                "<script>addEventListener('unload', () => localStorage.kept = 'unload');</script>",
                 None,
-                false,
+                true,
             ),
-            ("<body onunload='1'>", None, false),
+            ("<body onunload='localStorage.kept = 1'>", None, true),
             (
                 "<script>new Worker('data:text/javascript,1');</script>",
                 None,

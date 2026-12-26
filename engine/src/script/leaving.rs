@@ -1,5 +1,4 @@
 use super::events::HostEventFields;
-use super::operations::is_primitive;
 use super::*;
 
 const LEAVE_QUESTION: &str = "Leave this page? Changes you made may not be saved.";
@@ -43,15 +42,10 @@ impl ScriptRuntime {
     }
 
     // whether the page can stand still while another is shown and go on from there: nothing of
-    // it plays, listens or works elsewhere, and it does not ask to hear that it ends
+    // it plays, listens or works elsewhere. unload is no reason against it and is not sent then,
+    // as in safari, since scripts that measure visits listen for it on many sites
     pub(crate) fn can_rest(&mut self) -> bool {
         let _heap = heap::enter(self.heap_id);
-        let mut windows = vec![ListenerTarget::Window];
-        windows.extend(
-            self.open_frames()
-                .into_iter()
-                .map(|(_, window, _)| ListenerTarget::Object(window)),
-        );
         self.has_loaded()
             && !self.left
             && self.workers.is_empty()
@@ -66,10 +60,6 @@ impl ScriptRuntime {
             && self.media_recorder.is_idle()
             && self.fullscreen_element.is_none()
             && !self.is_playing()
-            && !windows.into_iter().any(|window| {
-                self.listens_for(window, "unload")
-                    || !is_primitive(&self.event_handler(window, "unload"))
-            })
     }
 
     // the page is shown again as it was left
