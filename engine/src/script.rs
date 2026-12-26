@@ -31080,6 +31080,21 @@ mod tests {
     }
 
     #[test]
+    fn what_earlier_callbacks_returned_outlives_a_collection_in_a_later_one() {
+        let mut runtime = ScriptRuntime::new(document("<p></p>"));
+        let rows = runtime
+            .evaluate_script(
+                r#"[1, 2, 3, 4, 5].map((n) => {
+                    const row = { n, cells: [n] };
+                    for (let k = 0; k < 1000000; k++) { const o = { k }; }
+                    return row;
+                }).map((row) => row.n + ":" + row.cells[0]).join()"#,
+            )
+            .unwrap();
+        assert_eq!(rows, "1:1,2:2,3:3,4:4,5:5");
+    }
+
+    #[test]
     fn code_that_made_closures_goes_with_its_page() {
         let source = "function f() { return 1 } const g = [() => f(), () => f()]; g[0]() + g[1]()";
         let script = parser::parse_script(source).unwrap();

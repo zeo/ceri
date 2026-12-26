@@ -1282,6 +1282,15 @@ impl ScriptRuntime {
         target_arch = "x86_64",
         any(target_os = "windows", target_os = "linux")
     ))]
+    #[inline(always)]
+    pub(super) fn raise_young_floor(&mut self, floor: [u64; 3]) {
+        self.young_floors[self.nested_runs - 1] = floor;
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     pub(super) fn jit_callback_exit(&mut self, mirror_base: usize) {
         self.debugger.mirror.truncate(mirror_base);
         self.nested_runs -= 1;

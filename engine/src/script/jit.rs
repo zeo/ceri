@@ -14319,6 +14319,9 @@ impl<'a> JitCallbackSession<'a> {
 
     #[inline(always)]
     fn ensure_ready(&mut self) -> Result<(), ScriptError> {
+        // the native loop holds what earlier calls returned, out of sight of the tracer
+        self.rt
+            .raise_young_floor(unsafe { &*self.run.ctx.heap }.birth_floor());
         if !self.warm || self.run.ctx.steps >= self.run.ctx.safepoint_at {
             self.prepare_cold()?;
         }

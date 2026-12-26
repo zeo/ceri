@@ -547,6 +547,15 @@ impl Drop for Heap {
 }
 
 impl Heap {
+    #[inline]
+    pub(super) fn birth_floor(&self) -> [u64; 3] {
+        [
+            self.objects.next_birth.get(),
+            self.arrays.next_birth.get(),
+            self.scopes.next_birth.get(),
+        ]
+    }
+
     fn new(id: u16) -> Box<Self> {
         Box::new(Self {
             id,
@@ -1153,14 +1162,7 @@ pub(super) fn gc_due(id: u16) -> bool {
 // from here
 #[inline]
 pub(super) fn birth_floor(id: u16) -> [u64; 3] {
-    heap_for(id).map_or([0; 3], |ptr| {
-        let heap = unsafe { &*ptr };
-        [
-            heap.objects.next_birth.get(),
-            heap.arrays.next_birth.get(),
-            heap.scopes.next_birth.get(),
-        ]
-    })
+    heap_for(id).map_or([0; 3], |ptr| unsafe { (*ptr).birth_floor() })
 }
 
 #[inline]
