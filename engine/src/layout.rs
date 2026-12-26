@@ -36751,6 +36751,8 @@ struct TextWidthCache {
     // weak handle pins the FontSet allocation so pointer equality cannot suffer ABA reuse
     font: std::rc::Weak<crate::font::FontSet>,
     changes: u64,
+    // FontSet::shape cuts size to device pixels before choosing glyph positions.
+    scale_bits: u32,
     slots: Box<[TextWidthSlot]>,
     // widths pushed out by others since the pass began
     evicted: usize,
@@ -36794,6 +36796,7 @@ thread_local! {
         std::cell::RefCell::new(TextWidthCache {
             font: std::rc::Weak::new(),
             changes: 0,
+            scale_bits: 0,
             slots: text_width_slots(TEXT_WIDTH_SLOTS),
             evicted: 0,
         });
@@ -36835,14 +36838,17 @@ fn measure_text(
     let hash = hasher.finish();
     let fonts_ptr = Rc::as_ptr(&fonts);
     let changes = fonts.web_face_changes();
+    let scale_bits = crate::font::device_scale().to_bits();
     let cached = TEXT_WIDTH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.font.strong_count() == 0
             || !std::ptr::eq(cache.font.as_ptr(), fonts_ptr)
             || cache.changes != changes
+            || cache.scale_bits != scale_bits
         {
             cache.font = Rc::downgrade(&fonts);
             cache.changes = changes;
+            cache.scale_bits = scale_bits;
             for slot in &mut cache.slots {
                 slot.filled = false;
             }
