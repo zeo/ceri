@@ -2120,6 +2120,10 @@ impl LastFrame {
         let Some(last) = painted.as_mut() else {
             return Scrolled::NotAlone;
         };
+        // its lines were broken for other letters than there are now
+        if last.font_changes != self.fonts.web_face_changes() {
+            return Scrolled::NotAlone;
+        }
         let Some((target, _)) = last.layout.scroll_box(node) else {
             return Scrolled::NotAlone;
         };
@@ -9379,6 +9383,40 @@ mod tests {
             document.borrow().element_text_content(status).as_deref(),
             Some("true|true|1|window:500|visual:500x320")
         );
+    }
+
+    #[test]
+    fn a_frame_is_not_scrolled_on_in_a_font_that_came_after_it() {
+        let mut resources = bundle(r#"<p style="height: 900px">AAA</p>"#);
+        let font = std::fs::read(format!(
+            "{}/tests/fixtures/fonts/ceri-test.woff2",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture font should exist");
+        resources
+            .insert("/late.woff2", "font/woff2", font)
+            .expect("font should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+        browser.paint(viewport).expect("a frame");
+        let root = browser.document().expect("a document").borrow().root();
+        let mut scrolled = |script: &str| {
+            browser.evaluate_script(script).expect("a script");
+            let frame = browser.last_frame().expect("a frame");
+            matches!(frame.scroll(root, (0.0, 20.0)), Scrolled::By(..))
+        };
+        assert!(scrolled("document.body.offsetWidth"));
+        assert!(!scrolled(
+            "const sheet = document.createElement('style');
+             sheet.textContent = '@font-face { font-family: Late; src: url(/late.woff2) } p { font-family: Late }';
+             document.head.append(sheet); document.body.offsetWidth"
+        ));
     }
 
     #[test]
