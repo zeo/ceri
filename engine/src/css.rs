@@ -3138,15 +3138,33 @@ pub(crate) struct Marks {
     checked: Shared<BTreeSet<NodeId>>,
     unchecked: Shared<BTreeSet<NodeId>>,
     indeterminate: Shared<BTreeSet<NodeId>>,
+    disabled: Shared<BTreeSet<NodeId>>,
+    interacted: Shared<BTreeSet<NodeId>>,
+    values: Shared<BTreeMap<NodeId, String>>,
+    // the focused and the pressed element, each with all that holds it, innermost first
+    focused: Vec<NodeId>,
+    focus_visible: bool,
+    active: Vec<NodeId>,
+    target: Option<NodeId>,
 }
 
 impl Marks {
-    pub(crate) fn of(state: &StyleState) -> Self {
+    pub(crate) fn of(document: &Document, state: &StyleState) -> Self {
+        let around = |node: Option<NodeId>| {
+            std::iter::successors(node, |&inner| document.event_parent(inner)).collect()
+        };
         Self {
             defined: state.custom_elements.clone(),
             checked: state.checked.clone(),
             unchecked: state.unchecked.clone(),
             indeterminate: state.indeterminate.clone(),
+            disabled: state.disabled.clone(),
+            interacted: state.user_interacted.clone(),
+            values: state.control_values.clone(),
+            focused: around(state.focused),
+            focus_visible: state.focus_visible,
+            active: around(state.active),
+            target: state.target,
         }
     }
 
@@ -3157,12 +3175,19 @@ impl Marks {
             checked: self.checked,
             unchecked: self.unchecked,
             indeterminate: self.indeterminate,
+            disabled: self.disabled,
+            user_interacted: self.interacted,
+            control_values: self.values,
+            focused: self.focused.first().copied(),
+            focus_visible: self.focus_visible,
+            active: self.active.first().copied(),
+            target: self.target,
             ..state
         }
     }
 
     // the controls ticked, unticked or chosen since, and the selects their options are in
-    pub(crate) fn rechecked(&self, last: &Self, document: &Document) -> BTreeSet<NodeId> {
+    fn rechecked(&self, last: &Self, document: &Document) -> BTreeSet<NodeId> {
         let pairs = [
             (&last.checked, &self.checked),
             (&last.unchecked, &self.unchecked),
@@ -3185,6 +3210,73 @@ impl Marks {
             }
         }
         found
+    }
+
+    fn revalued<'a>(&'a self, last: &'a Self) -> impl Iterator<Item = NodeId> + 'a {
+        crate::layout::changed_keys(&last.values, &self.values)
+    }
+
+    // the controls switched on or off since, with what is in them, as a fieldset has it
+    fn reabled(&self, last: &Self, document: &Document) -> Vec<NodeId> {
+        last.disabled
+            .symmetric_difference(&self.disabled)
+            .flat_map(|&node| std::iter::once(node).chain(document.descendants(node)))
+            .collect()
+    }
+
+    // the elements the focus came to or left, and those whose ring came or went
+    fn refocused(&self, last: &Self) -> Vec<NodeId> {
+        let ends = [last.focused.first(), self.focused.first()];
+        if ends[0] == ends[1] && self.focus_visible == last.focus_visible {
+            return Vec::new();
+        }
+        ends.into_iter().flatten().copied().collect()
+    }
+
+    // the controls that are drawn otherwise since, whatever the sheets say
+    pub(crate) fn redrawn(&self, last: &Self, document: &Document) -> BTreeSet<NodeId> {
+        let mut found = self.rechecked(last, document);
+        found.extend(self.revalued(last));
+        found.extend(self.reabled(last, document));
+        found.extend(self.refocused(last));
+        found.retain(|&node| document.is_element(node));
+        found
+    }
+
+    // the elements that differ since by each of the marks in MARK_KEYS
+    fn moved(&self, last: &Self, document: &Document) -> [Vec<NodeId>; MARK_KEYS.len()] {
+        let defined = last.defined.symmetric_difference(&self.defined).copied();
+        let checked = self.rechecked(last, document);
+        let mut values: Vec<NodeId> = self.revalued(last).collect();
+        let disabled = self.reabled(last, document);
+        // a control's range counts only while it is on
+        values.extend(&disabled);
+        let mut valid = checked.clone();
+        valid.extend(&values);
+        valid.extend(last.interacted.symmetric_difference(&self.interacted));
+        valid.retain(|&node| document.is_element(node));
+        let differing = |last: &[NodeId], now: &[NodeId]| -> Vec<NodeId> {
+            let left = last.iter().filter(|node| !now.contains(node));
+            let entered = now.iter().filter(|node| !last.contains(node));
+            left.chain(entered).copied().collect()
+        };
+        let within = differing(&last.focused, &self.focused);
+        let mut focus = self.refocused(last);
+        // a host stands for what has the focus in its shadow tree
+        focus.extend(within.iter().filter(|&&node| document.hosts_shadow(node)));
+        let target = [last.target, self.target];
+        let target = target.into_iter().flatten();
+        [
+            defined.collect(),
+            checked.into_iter().collect(),
+            revalidated(&valid, document).into_iter().collect(),
+            values,
+            disabled,
+            focus,
+            within,
+            differing(&last.active, &self.active),
+            target.filter(|_| last.target != self.target).collect(),
+        ]
     }
 }
 
@@ -3233,16 +3325,10 @@ struct Matching {
     selector_version: u64,
     rules_version: u64,
     hovered_part: Option<(NodeId, PseudoElement)>,
-    focused: Option<NodeId>,
-    focus_visible: bool,
     fullscreen: Option<NodeId>,
-    target: Option<NodeId>,
-    active: Option<NodeId>,
     marks: Marks,
-    disabled: Shared<BTreeSet<NodeId>>,
     custom_states: Shared<BTreeMap<NodeId, Vec<String>>>,
     custom_validity: Shared<BTreeMap<NodeId, bool>>,
-    control_values: Shared<BTreeMap<NodeId, String>>,
     // what each of the sheets' media query lists answers, which is all of the viewport a
     // cascade reads
     media: Vec<bool>,
@@ -3255,7 +3341,6 @@ struct Matching {
     style_container_props: Shared<HashMap<NodeId, CustomMap>>,
     top_layer: Shared<Vec<NodeId>>,
     forced: Shared<BTreeMap<NodeId, BTreeSet<&'static str>>>,
-    user_interacted: Shared<BTreeSet<NodeId>>,
 }
 
 impl StyleState {
@@ -3286,41 +3371,17 @@ impl Matching {
                 "kept: cascades dropped by hovered part",
             ),
             (
-                self.focused != other.focused,
-                "kept: cascades dropped by focus",
-            ),
-            (
-                self.focus_visible != other.focus_visible,
-                "kept: cascades dropped by focus visible",
-            ),
-            (
                 self.fullscreen != other.fullscreen,
                 "kept: cascades dropped by fullscreen",
             ),
             (
-                self.target != other.target,
-                "kept: cascades dropped by target",
-            ),
-            (
-                self.active != other.active,
-                "kept: cascades dropped by active",
-            ),
-            (
                 self.marks != other.marks,
-                "kept: cascades dropped by checked or set up elements",
-            ),
-            (
-                self.disabled != other.disabled,
-                "kept: cascades dropped by disabled",
+                "kept: cascades dropped by what was done to controls",
             ),
             (
                 self.custom_states != other.custom_states
                     || self.custom_validity != other.custom_validity,
                 "kept: cascades dropped by custom states",
-            ),
-            (
-                self.control_values != other.control_values,
-                "kept: cascades dropped by control values",
             ),
             (
                 self.media != other.media,
@@ -3361,16 +3422,10 @@ impl Matching {
             },
             rules_version: document.rules_version(),
             hovered_part: state.hovered_part,
-            focused: state.focused,
-            focus_visible: state.focus_visible,
             fullscreen: state.fullscreen,
-            target: state.target,
-            active: state.active,
-            marks: sheet.known_marks(state),
-            disabled: state.disabled.clone(),
+            marks: sheet.known_marks(document, state),
             custom_states: state.custom_states.clone(),
             custom_validity: state.custom_validity.clone(),
-            control_values: state.control_values.clone(),
             media: with_user_agent_sheet(|ua| {
                 sheet
                     .media
@@ -3392,7 +3447,6 @@ impl Matching {
             },
             top_layer: state.top_layer.clone(),
             forced: state.forced.clone(),
-            user_interacted: state.user_interacted.clone(),
         }
     }
 }
@@ -3780,7 +3834,9 @@ struct CustomPropertyPass {
     rules_version: u64,
     version: (u64, u64),
     since: u64,
+    // without the marks, which stand beside it
     state: StyleState,
+    marks: Marks,
     properties: Shared<HashMap<NodeId, CustomMap>>,
     root: Option<NodeId>,
     // the elements that asked a container query on the way to their own properties
@@ -3792,8 +3848,8 @@ struct CustomPropertyPass {
 
 impl CustomPropertyPass {
     // the part of the state the declared custom properties can differ by
-    fn key(state: &StyleState, sheet: &Stylesheet) -> StyleState {
-        sheet.known_marks(state).put(StyleState {
+    fn key(state: &StyleState) -> StyleState {
+        Marks::default().put(StyleState {
             clock: 0,
             transitions: Shared::default(),
             animation_clocks: Shared::default(),
@@ -3801,6 +3857,8 @@ impl CustomPropertyPass {
             image_sizes: Shared::default(),
             marker_images: Shared::default(),
             pictures: Shared::default(),
+            text_selections: Shared::default(),
+            scroll_offsets: Shared::default(),
             root: None,
             ..state.clone()
         })
@@ -3810,10 +3868,10 @@ impl CustomPropertyPass {
     // out
     fn is_near(&self, key: &StyleState) -> bool {
         self.state
-            == Marks::of(&self.state).put(StyleState {
+            == StyleState {
                 container_sizes: self.state.container_sizes.clone(),
                 ..key.clone()
-            })
+            }
     }
 }
 
@@ -8943,7 +9001,7 @@ pub struct Stylesheet {
     unversioned_descendants: bool,
     // whether a selector reads :defined, which a custom element's upgrade changes
     // which marks its selectors ask for, by MARK_KEYS
-    reads_marks: [bool; 3],
+    reads_marks: [bool; MARK_KEYS.len()],
     // whether any rule declaring a custom property reads text nodes or the style attribute
     custom_props_read_unversioned: bool,
     // how far a write can move which elements the rules declaring custom properties match
@@ -9334,7 +9392,7 @@ fn reads_unversioned(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> 
     all_rule_selectors(rules, scope_chains).any(Selector::reads_unversioned)
 }
 
-fn reads_marks(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> [bool; 3] {
+fn reads_marks(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> [bool; MARK_KEYS.len()] {
     MARK_KEYS.map(|key| {
         all_rule_selectors(rules, scope_chains).any(|selector| selector.mentions_mark(key))
     })
@@ -12556,7 +12614,8 @@ impl Stylesheet {
         let document_key = self.custom_property_key(document);
         let doc_id = document.identity();
         let rules_version = document.rules_version();
-        let state_key = CustomPropertyPass::key(state, self);
+        let state_key = CustomPropertyPass::key(state);
+        let marks = self.known_marks(document, state);
         let known = CUSTOM_PROPERTY_PASSES.with(|passes| {
             passes
                 .borrow()
@@ -12567,6 +12626,7 @@ impl Stylesheet {
                         && pass.rules_version == rules_version
                         && pass.version == document_key
                         && pass.state == state_key
+                        && pass.marks == marks
                 })
                 .map(|pass| (pass.properties.clone(), pass.root))
         });
@@ -12590,7 +12650,7 @@ impl Stylesheet {
                             && fits(pass)
                     })
                 };
-                let index = find(&|pass| pass.state == state_key)
+                let index = find(&|pass| pass.state == state_key && pass.marks == marks)
                     .or_else(|| find(&|pass| pass.is_near(&state_key)))?;
                 let pass = &passes[index];
                 Some((index, pass.since, pass.properties.clone(), pass.root))
@@ -12600,14 +12660,14 @@ impl Stylesheet {
                     let pass = &mut passes.borrow_mut()[index];
                     (
                         std::mem::take(&mut pass.has_answers),
-                        (pass.state.container_sizes.clone(), Marks::of(&pass.state)),
+                        (pass.state.container_sizes.clone(), pass.marks.clone()),
                         pass.sized_by_containers.clone(),
                     )
                 });
                 let resized = last.0 != state_key.container_sizes;
                 let moved = (
                     if resized { Some(&*sized) } else { None },
-                    (&last.1, &Marks::of(&state_key)),
+                    (&last.1, &marks),
                 );
                 let reached = self.custom_properties_reached_since(
                     document,
@@ -12648,6 +12708,7 @@ impl Stylesheet {
                             pass.version = document_key;
                             pass.since = stamp;
                             pass.state = state_key.clone();
+                            pass.marks = marks.clone();
                             pass.properties = properties.clone();
                             pass.sized_by_containers = sized.clone();
                             pass.has_answers = has_answers.take().unwrap_or_default();
@@ -12687,6 +12748,7 @@ impl Stylesheet {
                     version: document_key,
                     since: stamp,
                     state: state_key,
+                    marks,
                     properties: state.custom_properties.clone(),
                     root: state.root,
                     sized_by_containers: Rc::new(sized),
@@ -12934,7 +12996,8 @@ impl Stylesheet {
         let document_key = self.custom_property_key(document);
         let doc_id = document.identity();
         let rules_version = document.rules_version();
-        let state_key = CustomPropertyPass::key(state, self);
+        let state_key = CustomPropertyPass::key(state);
+        let marks = self.known_marks(document, state);
         let cached = CUSTOM_PROPERTY_PASSES.with(|passes| {
             passes
                 .borrow()
@@ -12945,6 +13008,7 @@ impl Stylesheet {
                         && pass.rules_version == rules_version
                         && pass.version == document_key
                         && pass.state == state_key
+                        && pass.marks == marks
                 })
                 .map(|pass| pass.properties.clone())
         });
@@ -16390,7 +16454,7 @@ impl Stylesheet {
     }
 
     // which marks selectors ask for, by MARK_KEYS
-    fn reads_marks(&self) -> [bool; 3] {
+    fn reads_marks(&self) -> [bool; MARK_KEYS.len()] {
         let shadows = self.shadow_sheets.borrow();
         with_user_agent_sheet(|ua| {
             std::array::from_fn(|kind| {
@@ -16402,18 +16466,46 @@ impl Stylesheet {
     }
 
     // the marks of the state that a selector asks for
-    pub(crate) fn known_marks(&self, state: &StyleState) -> Marks {
-        let mut marks = Marks::of(state);
-        let [defined, checked, valid] = self.reads_marks();
+    pub(crate) fn known_marks(&self, document: &Document, state: &StyleState) -> Marks {
+        let mut marks = Marks::of(document, state);
+        let [
+            defined,
+            checked,
+            valid,
+            value,
+            disabled,
+            focus,
+            within,
+            active,
+            target,
+        ] = self.reads_marks();
         if !defined {
             marks.defined = Shared::default();
         }
         if !checked && !valid {
-            marks = Marks {
-                defined: marks.defined,
-                ..Marks::default()
-            };
+            marks.checked = Shared::default();
+            marks.unchecked = Shared::default();
+            marks.indeterminate = Shared::default();
         }
+        if !valid {
+            marks.interacted = Shared::default();
+        }
+        if !valid && !value {
+            marks.values = Shared::default();
+        }
+        if !valid && !value && !disabled {
+            marks.disabled = Shared::default();
+        }
+        if !focus {
+            marks.focus_visible = false;
+        }
+        if !focus && !within {
+            marks.focused = Vec::new();
+        }
+        if !active {
+            marks.active = Vec::new();
+        }
+        marks.target = marks.target.filter(|_| target);
         marks
     }
 
@@ -16953,22 +17045,31 @@ impl Stylesheet {
         answers: &mut HasAnswers,
         state: &StyleState,
     ) -> Option<Vec<NodeId>> {
-        let defined = last.defined.symmetric_difference(&next.defined).copied();
-        let checked = next.rechecked(last, document);
-        let valid = revalidated(&checked, document);
-        let marked = [defined.collect(), checked, valid];
+        let marked = next.moved(last, document);
         let asked = self.reads_marks();
         let mut keyed = Vec::new();
-        for (kind, (key, nodes)) in MARK_KEYS.into_iter().zip(marked).enumerate() {
+        let mut hosts = Vec::new();
+        for (kind, (key, mut nodes)) in MARK_KEYS.into_iter().zip(marked).enumerate() {
+            nodes.retain(|&node| document.is_element(node));
             if nodes.is_empty() || !asked[kind] {
                 continue;
             }
-            // a shadow tree's sheets are not among those the uses are read from
+            // a shadow tree's sheets are not among those the uses are read from, and they ask
+            // of the elements in it, of its host and of what is slotted in it
             if (self.shadow_sheets.borrow().values()).any(|sheet| sheet.reads_marks[kind]) {
-                return None;
+                for &node in &nodes {
+                    let tree = document.tree_root(node);
+                    let holder = document.shadow_host(tree).map(|(host, _)| host);
+                    let around = [Some(node), document.parent(node), holder];
+                    hosts.extend(
+                        around
+                            .into_iter()
+                            .flatten()
+                            .filter(|&node| document.hosts_shadow(node)),
+                    );
+                }
             }
-            let nodes = nodes.into_iter().filter(|&node| document.is_element(node));
-            keyed.push(([key.to_string()], nodes.collect::<Vec<_>>()));
+            keyed.push(([key.to_string()], nodes));
         }
         let changes = || {
             keyed
@@ -16977,6 +17078,7 @@ impl Stylesheet {
         };
         let siblings = changes().map(|(node, key)| (node, &key[..]));
         let mut roots = self.restyled_siblings_of(document, siblings, &[], &[]);
+        roots.extend(hosts);
         let mut changed = ChangedKeys::default();
         for (node, key) in changes() {
             changed.entry(node).or_default().push(&key[0]);
@@ -20224,12 +20326,29 @@ fn attr_names(value: &str) -> Vec<String> {
 const DEFINED_KEY: &str = ":defined";
 const CHECKED_KEY: &str = ":checked";
 const VALID_KEY: &str = ":valid";
+const VALUE_KEY: &str = ":placeholder-shown";
+const DISABLED_KEY: &str = ":disabled";
+const FOCUS_KEY: &str = ":focus";
+const FOCUS_WITHIN_KEY: &str = ":focus-within";
+const ACTIVE_KEY: &str = ":active";
+const TARGET_KEY: &str = ":target";
 // stands for what no write to an element changes, as where the focus is
 const STATE_KEY: &str = ":state";
 
 // what selectors ask of the marks: whether a custom element was set up, whether a control is
-// ticked, and whether it or what holds it is valid, as a required one is once ticked
-const MARK_KEYS: [&str; 3] = [DEFINED_KEY, CHECKED_KEY, VALID_KEY];
+// ticked, whether it or what holds it is valid, as a required one is once ticked, what its value
+// is, whether it is on, and where the focus, the press and the address point
+const MARK_KEYS: [&str; 9] = [
+    DEFINED_KEY,
+    CHECKED_KEY,
+    VALID_KEY,
+    VALUE_KEY,
+    DISABLED_KEY,
+    FOCUS_KEY,
+    FOCUS_WITHIN_KEY,
+    ACTIVE_KEY,
+    TARGET_KEY,
+];
 
 fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTreeSet<String>) {
     keys.extend(
@@ -20618,12 +20737,10 @@ impl PseudoClass {
             Self::Open => &["[open]"],
             Self::Link => &["[href]"],
             Self::Required | Self::Optional => &["[required]"],
+            Self::Focus | Self::FocusVisible | Self::FocusWithin | Self::Active | Self::Target => {
+                &[]
+            }
             Self::Hover
-            | Self::Focus
-            | Self::FocusVisible
-            | Self::FocusWithin
-            | Self::Active
-            | Self::Target
             | Self::PopoverOpen
             | Self::Modal
             | Self::Fullscreen
@@ -20639,6 +20756,12 @@ impl PseudoClass {
             Self::Defined => Some(DEFINED_KEY),
             Self::Checked | Self::Indeterminate => Some(CHECKED_KEY),
             Self::Valid | Self::Invalid | Self::UserValid | Self::UserInvalid => Some(VALID_KEY),
+            Self::PlaceholderShown | Self::InRange(_) => Some(VALUE_KEY),
+            Self::Disabled | Self::Enabled | Self::ReadWrite | Self::ReadOnly => Some(DISABLED_KEY),
+            Self::Focus | Self::FocusVisible => Some(FOCUS_KEY),
+            Self::FocusWithin => Some(FOCUS_WITHIN_KEY),
+            Self::Active => Some(ACTIVE_KEY),
+            Self::Target => Some(TARGET_KEY),
             _ => None,
         }
     }

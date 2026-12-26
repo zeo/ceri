@@ -3,8 +3,8 @@
 // they call for wait for the next frame
 
 use crate::css::{
-    AnimatableProperty, Animation, CascadeIdentity, RunClocks, SelectorReach, Shared, StyleContext,
-    StyleState, Stylesheet, Timing, Transition, TransitionState,
+    AnimatableProperty, Animation, CascadeIdentity, Marks, RunClocks, SelectorReach, Shared,
+    StyleContext, StyleState, Stylesheet, Timing, Transition, TransitionState,
 };
 use crate::dom::{Document, NodeId};
 use crate::hashing::{HashMap, HashSet};
@@ -29,8 +29,9 @@ pub(crate) struct Motion {
     // script moved, stopped or changed one since the last frame
     steered: bool,
     // what the last look read: the document identity, its rules version, the sum of its
-    // selector and inline style versions, the sheet and the state without the clock
-    read: Option<(u64, u64, u64, SheetIdentity, StyleState)>,
+    // selector and inline style versions, the sheet, the state without the clock and the marks,
+    // and those
+    read: Option<(u64, u64, u64, SheetIdentity, StyleState, Marks)>,
     // the document's change and structure stamps at the last look
     since: u64,
     // what each :has() answered for an element when a write last reached it
@@ -384,7 +385,11 @@ impl Motion {
             // both only grow, so their sum moves when either does
             document.selector_version() + document.inline_style_version(),
             SheetIdentity::of(stylesheet),
-            stylesheet.known_marks(&state).put(state.clone()),
+            Marks::default().put(StyleState {
+                text_selections: Default::default(),
+                ..state.clone()
+            }),
+            stylesheet.known_marks(document, &state),
         );
         state.clock = clock;
         // the declared values can only differ when something they read did
@@ -395,12 +400,23 @@ impl Motion {
         let since = std::mem::replace(&mut self.since, document.change_stamp());
         let incremental = since != 0
             && earlier.as_ref().zip(self.read.as_ref()).is_some_and(
-                |((document, rules, _, sheet, state), now)| {
+                |((document, rules, _, sheet, state, _), now)| {
                     *document == now.0 && *rules == now.1 && *sheet == now.3 && *state == now.4
                 },
             );
         let dirty = incremental
-            .then(|| dirty_elements(document, stylesheet, &state, since, &mut self.has_answers))
+            .then(|| {
+                let marks = (earlier.as_ref().map(|read| &read.5))
+                    .zip(self.read.as_ref().map(|read| &read.5));
+                dirty_elements(
+                    document,
+                    stylesheet,
+                    &state,
+                    since,
+                    marks,
+                    &mut self.has_answers,
+                )
+            })
             .flatten();
         if dirty.is_none() {
             self.has_answers.clear();
@@ -994,10 +1010,17 @@ fn dirty_elements(
     stylesheet: &Stylesheet,
     state: &StyleState,
     since: u64,
+    marks: Option<(&Marks, &Marks)>,
     has_answers: &mut crate::css::HasAnswers,
 ) -> Option<Vec<NodeId>> {
     let written = document.written_since(since);
-    if written.is_empty() {
+    let marked = match marks {
+        Some((last, now)) if last != now => {
+            stylesheet.restyled_by_marks(document, last, now, has_answers, state)?
+        }
+        _ => Vec::new(),
+    };
+    if written.is_empty() && marked.is_empty() {
         return Some(Vec::new());
     }
     let subjects = stylesheet.unversioned_subjects(document, &written.nodes, since);
@@ -1011,6 +1034,7 @@ fn dirty_elements(
         roots.extend(stylesheet.has_reach_since(document, &elements, since, has_answers, state)?);
     }
     roots.extend(subjects);
+    roots.extend(marked);
     roots.extend(written.nodes);
     let mut dirty = HashSet::default();
     let mut elements = Vec::new();

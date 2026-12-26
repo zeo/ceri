@@ -11192,6 +11192,7 @@ struct KeptAnswers {
     animation_clocks: Shared<BTreeMap<NodeId, crate::css::RunClocks>>,
     container_sizes: Shared<BTreeMap<NodeId, ContainerSize>>,
     image_sizes: Shared<BTreeMap<NodeId, crate::image::Natural>>,
+    text_selections: Shared<BTreeMap<NodeId, (usize, usize, bool)>>,
     pictures: Shared<BTreeMap<NodeId, crate::image::Picture>>,
     script_animations: Shared<BTreeMap<NodeId, Vec<crate::keyframes::Effect>>>,
     scroll_offsets: Shared<BTreeMap<NodeId, (f32, f32)>>,
@@ -11525,7 +11526,7 @@ impl Drop for KeptPass {
 }
 
 // the keys one map holds and the other lacks or holds another value for
-fn changed_keys<'a, K: Ord + Copy, V: PartialEq>(
+pub(crate) fn changed_keys<'a, K: Ord + Copy, V: PartialEq>(
     last: &'a Shared<BTreeMap<K, V>>,
     next: &'a Shared<BTreeMap<K, V>>,
 ) -> impl Iterator<Item = K> + 'a {
@@ -11574,6 +11575,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 pictures: Shared::default(),
                 script_animations: Shared::default(),
                 scroll_offsets: Shared::default(),
+                text_selections: Shared::default(),
                 ..crate::css::Marks::default().put(state.clone())
             },
         });
@@ -11599,7 +11601,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                     .hover_reach(document, &kept.hovered, &hovered_chain)
                     .map(|roots| roots.into_iter().chain(hosts).collect())
             };
-            let (marks, now) = (kept.marks.clone(), crate::css::Marks::of(state));
+            let (marks, now) = (kept.marks.clone(), crate::css::Marks::of(document, state));
             let answers = &mut kept.has_answers;
             let marked = if marks == now {
                 Some(Vec::new())
@@ -11607,8 +11609,8 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 stylesheet
                     .restyled_by_marks(document, &marks, &now, answers, state)
                     .map(|mut roots| {
-                        // a ticked control is drawn otherwise whatever the sheets say
-                        roots.extend(now.rechecked(&marks, document));
+                        // a ticked or written control is drawn otherwise whatever the sheets say
+                        roots.extend(now.redrawn(&marks, document));
                         roots
                     })
             };
@@ -11622,6 +11624,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                             &state.animation_clocks,
                         ))
                         .chain(changed_keys(&kept.container_sizes, &state.container_sizes))
+                        .chain(changed_keys(&kept.text_selections, &state.text_selections))
                         .chain(changed_keys(&kept.image_sizes, &state.image_sizes))
                         .chain(changed_keys(&kept.pictures, &state.pictures))
                         .chain(changed_keys(
@@ -11672,10 +11675,11 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         kept.animation_clocks = state.animation_clocks.clone();
         kept.container_sizes = state.container_sizes.clone();
         kept.image_sizes = state.image_sizes.clone();
+        kept.text_selections = state.text_selections.clone();
         kept.pictures = state.pictures.clone();
         kept.script_animations = state.script_animations.clone();
         kept.scroll_offsets = state.scroll_offsets.clone();
-        kept.marks = crate::css::Marks::of(state);
+        kept.marks = crate::css::Marks::of(document, state);
         kept.passes += 1;
         let stamp = document.change_stamp();
         kept.since = stamp;
@@ -38792,6 +38796,48 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_as_controls_are_typed_in() {
+        let property =
+            r#"@property --gap { syntax: "<length>"; inherits: true; initial-value: 3px }"#;
+        let host = r#"<div id="host"><template shadowrootmode="open"><style>:host(:focus-within) { --edge: 3px } input:focus + i, ::slotted(:disabled) { --gap: 8px; padding: var(--gap) } :host(:target) i { width: 30px } div:has(:placeholder-shown) p { height: 12px }</style><div><input placeholder="p"><i>x</i><p>y</p></div><slot></slot></template><input><b>five</b></div>"#;
+        for (rules, host) in [
+            (
+                "input:focus + p { --gap: 9px } :focus-visible { padding: 2px } .row:focus-within p { width: 50px } p:active, div:target { margin: 3px }",
+                "",
+            ),
+            (
+                "input:placeholder-shown ~ p { --edge: 7px } input:in-range { height: 40px } input:out-of-range + p { width: 60px } :disabled { width: 90px } input:read-only ~ p { margin: 4px } fieldset:disabled b { padding: 1px }",
+                "",
+            ),
+            (
+                "form:invalid { padding: 5px } form:has(input:user-invalid) p { --gap: 7px } div:not(:has(:focus)) > p { padding: 3px } :is(.tall:active ~ div) b { font-size: 19px } p:nth-child(even of :disabled ~ p) { height: 9px }",
+                "",
+            ),
+            (
+                "@scope (:focus-within) { p { --gap: 7px; margin-top: 2px } } input:enabled { width: 44px } div:has(:disabled) + div { padding: 2px }",
+                host,
+            ),
+            (property, host),
+            ("", ""),
+        ] {
+            check_kept_layouts_after_writes(
+                &format!(
+                    r#"<style>{rules} /* typed */
+                    #root {{ width: 300px; font-size: 14px; --gap: 4px }}
+                    .row {{ display: flex; gap: var(--gap) }} .wide {{ width: 80%; content-visibility: auto }} .tall {{ height: 40px; padding: var(--edge, 4px) }}
+                    p {{ margin-left: var(--gap) }} .hot {{ font-size: 18px }}
+                    </style>
+                    <div id="root"><form><fieldset><input required placeholder="one"><p>one</p><input type="number" min="3" max="9" value="4"><p>two</p></fieldset>
+                    <div class="row"><textarea required maxlength="3">text</textarea><p>a</p><div class="hot"><b>b</b></div></div>
+                    <div class="tall"><input type="range" max="8000"><p>three</p></div></form>
+                    {host}<div class="wide"><input pattern="[a-z]+" value="abc"><p>four</p><div><b>five</b></div></div><p>tail</p></div>"#
+                ),
+                500,
+            );
+        }
+    }
+
+    #[test]
     fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_sibling_selectors() {
         const RULES: [&str; 6] = [
             "p:first-child { margin-top: 5px } div:last-child { padding: 3px } span:only-child { font-size: 20px } .hot + div { width: 60% }",
@@ -39139,6 +39185,47 @@ mod tests {
                         2 => state.unchecked.make_mut().insert(node),
                         _ => state.indeterminate.make_mut().insert(node),
                     };
+                }
+            }
+            if markup.contains("/* typed */") && pick(2) == 0 {
+                let node = elements[pick(elements.len())];
+                match pick(8) {
+                    0 => state.active = (pick(3) > 0).then_some(node),
+                    1 => state.target = (pick(3) > 0).then_some(node),
+                    2 | 3 => {
+                        state.focused = (pick(4) > 0).then_some(node);
+                        state.focus_visible = pick(2) == 0;
+                    }
+                    kind => {
+                        let fields = elements.iter().copied().filter(|&node| {
+                            document.element(node).is_some_and(|element| {
+                                matches!(element.name.as_str(), "input" | "textarea" | "fieldset")
+                            })
+                        });
+                        let fields = fields.collect::<Vec<_>>();
+                        let node = *fields.get(pick(fields.len().max(1))).unwrap_or(&root);
+                        match kind {
+                            4 if !state.disabled.make_mut().remove(&node) => {
+                                state.disabled.make_mut().insert(node);
+                            }
+                            4 => {}
+                            5 => {
+                                let at = pick(3);
+                                state
+                                    .text_selections
+                                    .make_mut()
+                                    .insert(node, (at, at + pick(3), true));
+                            }
+                            _ => {
+                                let value = ["", "7", "typed text", "5000"][pick(4)];
+                                state
+                                    .control_values
+                                    .make_mut()
+                                    .insert(node, value.to_string());
+                                state.user_interacted.make_mut().insert(node);
+                            }
+                        }
+                    }
                 }
             }
             state.clock += 130;
