@@ -1980,6 +1980,8 @@ pub struct ScriptRuntime {
     next_task_id: u64,
     tasks: Vec<ScheduledTask>,
     microtasks: VecDeque<Microtask>,
+    // how many of them run before the mutation observers hear of what changed, once it did
+    observers_turn: Option<usize>,
     // how many microtasks one drain runs before it gives up on the queue ever emptying
     microtask_limit: usize,
     // promises rejected with nothing waiting on them, reported once the microtasks have run
@@ -3439,6 +3441,7 @@ impl ScriptRuntime {
             next_task_id: 1,
             tasks: Vec::new(),
             microtasks: VecDeque::new(),
+            observers_turn: None,
             microtask_limit: MAX_MICROTASKS_PER_DRAIN,
             rejections: RefCell::default(),
             pending_navigation: None,
@@ -13763,7 +13766,7 @@ impl ScriptRuntime {
                 if is_callable(&then) {
                     let (resolve, reject) = self.resolving_functions(promise);
                     let rejecting = reject.clone();
-                    self.microtasks.push_back(Microtask {
+                    self.queue_microtask(Microtask {
                         callback: then,
                         this: value.clone(),
                         arguments: vec![resolve, reject],
@@ -13825,7 +13828,7 @@ impl ScriptRuntime {
             PromiseOutcome::Rejected(reason) => (reaction.rejected, reason),
         };
         if let Some(callback) = callback {
-            self.microtasks.push_back(Microtask {
+            self.queue_microtask(Microtask {
                 callback,
                 this: Value::Undefined,
                 arguments: vec![argument],
@@ -13833,7 +13836,7 @@ impl ScriptRuntime {
                 posting: reaction.posting,
             });
         } else {
-            self.microtasks.push_back(Microtask {
+            self.queue_microtask(Microtask {
                 callback: Value::Undefined,
                 this: Value::Undefined,
                 arguments: Vec::new(),
@@ -13843,8 +13846,18 @@ impl ScriptRuntime {
         }
     }
 
+    fn queue_microtask(&mut self, task: Microtask) {
+        // changes made so far are told to the mutation observers ahead of this task
+        if self.observers_turn.is_none()
+            && (self.document.try_borrow()).is_ok_and(|document| document.has_mutations())
+        {
+            self.observers_turn = Some(self.microtasks.len());
+        }
+        self.microtasks.push_back(task);
+    }
+
     fn queue_internal_microtask(&mut self, callback: Value) {
-        self.microtasks.push_back(Microtask {
+        self.queue_microtask(Microtask {
             callback,
             this: Value::Undefined,
             arguments: vec![Value::Undefined],
@@ -13930,20 +13943,30 @@ impl ScriptRuntime {
             if self.picture_in_picture_ended() {
                 self.leave_picture_in_picture()?;
             }
-            // mutation observers are notified from the microtask queue, ahead of what follows
-            if self.document.borrow().has_mutations() || self.mutation_records_waiting() {
+            // mutation observers take their turn in the queue: tasks queued before the first
+            // change run before them, so observers that keep changing the page hold up nothing
+            let changed = self.document.borrow().has_mutations();
+            if self.observers_turn.is_none() && (changed || self.mutation_records_waiting()) {
+                self.observers_turn = Some(self.microtasks.len());
+            }
+            if self.observers_turn == Some(0) {
+                self.observers_turn = None;
                 self.notify_mutation_observers()?;
                 continue;
             }
-            self.relieve_memory();
+            if !changed {
+                self.relieve_memory();
+            }
             let Some(task) = self.microtasks.pop_front() else {
                 break;
             };
+            self.observers_turn = self.observers_turn.map(|ahead| ahead - 1);
             if executed == self.microtask_limit {
                 // what is left goes too: a chain that never ends would pick up again at the
                 // next drain, and several of them hold the page for as long as it lives
                 let dropped = self.microtasks.len() + 1;
                 self.microtasks.clear();
+                self.observers_turn = None;
                 let line = format!(
                     "Dropped {dropped} queued microtasks: {} ran without the queue emptying{}",
                     self.microtask_limit,
@@ -19487,6 +19510,7 @@ impl ScriptRuntime {
             next_task_id: _,
             tasks: _,
             microtasks: _,
+            observers_turn: _,
             microtask_limit: _,
             rejections: _,
             pending_navigation: _,
@@ -24872,6 +24896,36 @@ mod tests {
         assert_eq!(
             status_text(&document).as_deref(),
             Some("ell|heXllo:1:5:eXll|hllo:1:3:ll|hYYo:1:1:|hYYo!:1:1:|😀")
+        );
+    }
+
+    #[test]
+    fn mutation_observers_and_promises_take_turns_in_the_order_they_were_queued() {
+        let mut runtime = ScriptRuntime::new(document("<main id='root'></main>"));
+        runtime
+            .execute(
+                r#"
+                const root = document.getElementById("root");
+                const seen = [];
+                let rounds = 0, ready = false;
+                new MutationObserver(() => {
+                    seen.push("observer");
+                    // waits for the promise by changing the page again and again
+                    if (!ready && ++rounds < 1000) root.dataset.round = rounds;
+                }).observe(root, { attributes: true });
+                Promise.resolve().then(() => seen.push("before"));
+                root.dataset.round = 0;
+                Promise.resolve().then(() => seen.push("after")).then(() => { ready = true; });
+                root.dataset.round = 0.5;
+                queueMicrotask(() => seen.push("last"));
+                "#,
+            )
+            .expect("the page should settle");
+        assert_eq!(
+            runtime
+                .evaluate_script("seen.join() + ' ' + rounds")
+                .as_deref(),
+            Ok("before,observer,after,last,observer,observer 2")
         );
     }
 

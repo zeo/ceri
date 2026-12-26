@@ -4785,7 +4785,7 @@ impl ScriptRuntime {
                 });
                 let callback =
                     self.native_function(gpu_native(M::CompleteMapAsync(pending)), "", 0);
-                self.microtasks.push_back(Microtask {
+                self.queue_microtask(Microtask {
                     callback,
                     this: Value::Undefined,
                     arguments: Vec::new(),
