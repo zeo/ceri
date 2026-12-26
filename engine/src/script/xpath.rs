@@ -34,6 +34,16 @@ pub(super) enum XPathObject {
     Evaluator,
 }
 
+impl XPathObject {
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        if let XPathObject::Result(result) = self
+            && let ResultValue::Nodes(nodes) = &result.borrow().value
+        {
+            nodes.iter().for_each(|node| tracer.trace_value(node));
+        }
+    }
+}
+
 pub(super) struct XPathResult {
     kind: u16,
     value: ResultValue,

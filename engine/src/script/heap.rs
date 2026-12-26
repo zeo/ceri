@@ -2265,8 +2265,6 @@ impl Tracer {
             | ObjectClass::DisplayNames(_)
             | ObjectClass::DurationFormat(_)
             | ObjectClass::UrlPattern(_)
-            | ObjectClass::XPath(_)
-            | ObjectClass::StyleOm(_)
             | ObjectClass::Temporal(_)
             | ObjectClass::Boolean(_)
             | ObjectClass::Number(_)
@@ -2291,6 +2289,8 @@ impl Tracer {
             | ObjectClass::ImageBitmap(_)
             | ObjectClass::FileSystem(_) => {}
             ObjectClass::EventTarget(id) => self.trace_target(*id),
+            ObjectClass::XPath(object) => object.trace(self),
+            ObjectClass::StyleOm(object) => object.trace(self),
             ObjectClass::Url(state) => self.mark_object(state.borrow().search_params.clone()),
             ObjectClass::Walk(state) => self.trace_value(&state.borrow().filter),
             ObjectClass::Arguments(Some(mapped)) => self.mark_scope(mapped.scope.clone()),

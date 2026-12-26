@@ -111,6 +111,53 @@ pub(super) enum StyleOm {
     Map(NodeId, bool),
 }
 
+impl StyleOm {
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        match self {
+            StyleOm::Value(value) => value.trace(tracer),
+            StyleOm::Reference(reference) => reference.trace(tracer),
+            StyleOm::Array(values) => values.iter().for_each(|value| value.trace(tracer)),
+            StyleOm::Map(..) => {}
+        }
+    }
+}
+
+impl StyleValue {
+    fn trace(self: &Rc<Self>, tracer: &mut super::heap::Tracer) {
+        if !tracer.visit_rc(self) {
+            return;
+        }
+        match &**self {
+            StyleValue::Matrix(matrix, _) => tracer.trace_value(&matrix.borrow()),
+            StyleValue::Math(_, parts) | StyleValue::Transform(parts) => {
+                parts.iter().for_each(|part| part.trace(tracer));
+            }
+            StyleValue::Component(_, parts, _) => {
+                parts.borrow().iter().for_each(|part| part.trace(tracer));
+            }
+            StyleValue::Unparsed(segments) => {
+                for segment in segments {
+                    if let Segment::Reference(reference) = segment {
+                        reference.trace(tracer);
+                    }
+                }
+            }
+            StyleValue::Unit(..)
+            | StyleValue::Keyword(_)
+            | StyleValue::Generic(_)
+            | StyleValue::Image(_) => {}
+        }
+    }
+}
+
+impl Reference {
+    fn trace(&self, tracer: &mut super::heap::Tracer) {
+        if let Some(fallback) = &*self.fallback.borrow() {
+            fallback.trace(tracer);
+        }
+    }
+}
+
 pub(super) struct StyleOmInterfaces {
     prototypes: HashMap<&'static str, ObjectHandle>,
 }

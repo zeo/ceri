@@ -31373,6 +31373,27 @@ mod tests {
             .expect("the script should run");
         assert_eq!(result, "made|TypeError|TypeError|RangeError|RangeError");
     }
+
+    #[test]
+    fn what_typed_om_and_xpath_results_hold_outlives_a_collection() {
+        let mut runtime = ScriptRuntime::new(document("<p id=\"p\" title=\"t\"></p>"));
+        runtime
+            .execute(
+                r#"
+                globalThis.part = new CSSTransformValue([new CSSMatrixComponent(new DOMMatrix([2, 0, 0, 2, 0, 0]))]);
+                globalThis.found = document.evaluate("//p/@title", document, null, 7, null);
+                "#,
+            )
+            .expect("the script should run");
+        runtime.collect_garbage();
+        let result = runtime
+            .evaluate_script(
+                "for (let i = 0; i < 2000; i++) ({ i }); \
+                 [part.toMatrix().a, found.snapshotItem(0).value].join()",
+            )
+            .expect("the script should run");
+        assert_eq!(result, "2,t");
+    }
 }
 
 #[cfg(test)]
