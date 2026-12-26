@@ -13482,10 +13482,12 @@ fn layout_element_with_clamp(
                             style_state,
                         );
                     }
-                    *flow_host.at_top_edge = false;
-                    *flow_host.has_in_flow_content = true;
-                    if let Some(pending) = flow_host.pending_margin.take() {
-                        line.y += pending.total();
+                    if !is_empty_inline(child, &child_style, (stylesheet, style_state)) {
+                        *flow_host.at_top_edge = false;
+                        *flow_host.has_in_flow_content = true;
+                        if let Some(pending) = flow_host.pending_margin.take() {
+                            line.y += pending.total();
+                        }
                     }
                     let mut split = BlockInlineTarget::Flow(&mut flow_host);
                     append_inline_element(
@@ -36396,6 +36398,47 @@ fn margin_scan_parent(style: &Style, font_size: f32) -> ParentStyle {
     }
 }
 
+// an inline element that leaves its line empty, which holds no margins apart
+fn is_empty_inline(node: Subject<'_>, style: &Style, styles: (&Stylesheet, &StyleState)) -> bool {
+    let (stylesheet, style_state) = styles;
+    let zero = |length: Length| length.resolve(1.0, 1.0).unwrap_or(0.0) == 0.0;
+    let border = used_border(style);
+    let (padding, margin) = (style.used_padding(), style.margin);
+    style.display == Display::Inline
+        && matches!(node.name(), "a" | "b" | "em" | "i" | "span" | "strong")
+        && border.left == 0.0
+        && border.right == 0.0
+        && [padding.left, padding.right, margin.left, margin.right]
+            .into_iter()
+            .all(zero)
+        && node.document.shadow_root(node.node).is_none()
+        && node
+            .document
+            .children(node.node)
+            .iter()
+            .all(|&child| match node.document.kind(child) {
+                Some(crate::dom::NodeKind::Text(text)) => {
+                    text.is_empty()
+                        || style.space_collapse == SpaceCollapse::Collapse
+                            && text.trim_ascii().is_empty()
+                }
+                Some(crate::dom::NodeKind::Element(_)) => {
+                    let font_size = style.font_size.resolve(16.0, 16.0).unwrap_or(16.0);
+                    let child = Subject::new(node.document, child);
+                    let child_style = stylesheet.style_for_rc(
+                        child.style_context(&margin_scan_parent(style, font_size), style_state),
+                    );
+                    child_style.display == Display::None
+                        || is_empty_inline(child, &child_style, styles)
+                }
+                _ => true,
+            })
+        && node
+            .generated_content(stylesheet, style_state)
+            .iter()
+            .all(Option::is_none)
+}
+
 // walks leading in-flow block children whose top margins reach this block's top edge,
 // continuing past self-collapsing empty blocks
 fn scan_leading_children(
@@ -36473,6 +36516,9 @@ fn scan_leading_children(
                 all_self_collapsing = false;
                 break;
             }
+            continue;
+        }
+        if is_empty_inline(child, &child_style, styles) {
             continue;
         }
         // text on a line of its own, or a child moved clear of floats, keeps the margins apart
@@ -41982,6 +42028,18 @@ mod tests {
                 .0,
             20.0
         );
+    }
+
+    #[test]
+    fn margins_collapse_past_an_inline_element_with_nothing_in_it() {
+        let boxes = measured_in_squares(
+            "<i style='display: block'><span> <b></b></span><p style='margin: 10px 0'>A</p><a></a><p style='margin: 10px 0'>A</p></i><i style='display: block'></i>",
+        );
+        assert_eq!(boxes, [[0.0, 10.0, 800.0, 30.0], [0.0, 50.0, 800.0, 0.0]]);
+        let boxes = measured_in_squares(
+            "<i style='display: block'><span>A</span><p style='margin: 10px 0'>A</p></i>",
+        );
+        assert_eq!(boxes, [[0.0, 0.0, 800.0, 30.0]]);
     }
 
     #[test]
