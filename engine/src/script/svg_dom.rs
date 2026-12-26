@@ -1234,11 +1234,13 @@ impl ScriptRuntime {
         index: usize,
     ) -> Value {
         if let Value::Object(object) = object {
-            object.borrow_mut().class = ObjectClass::Svg(Rc::new(SvgValue {
-                attr,
-                place: RefCell::new(Place::Attribute(owner, Some(index))),
-                ..item.clone()
-            }));
+            object
+                .borrow_mut()
+                .set_class(ObjectClass::Svg(Rc::new(SvgValue {
+                    attr,
+                    place: RefCell::new(Place::Attribute(owner, Some(index))),
+                    ..item.clone()
+                })));
         }
         object.clone()
     }

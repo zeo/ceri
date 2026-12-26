@@ -638,7 +638,10 @@ impl ScriptRuntime {
             cursor: RefCell::default(),
             outcome: RefCell::default(),
         });
-        request.object.borrow_mut().class = Item::Request(request.clone()).class();
+        request
+            .object
+            .borrow_mut()
+            .set_class(Item::Request(request.clone()).class());
         request
     }
 
@@ -1048,7 +1051,10 @@ impl ScriptRuntime {
             queue: RefCell::default(),
             stores: RefCell::default(),
         });
-        transaction.object.borrow_mut().class = Item::Transaction(transaction.clone()).class();
+        transaction
+            .object
+            .borrow_mut()
+            .set_class(Item::Transaction(transaction.clone()).class());
         connection.live.set(connection.live.get() + 1);
         self.indexed_db.transactions.push(transaction.clone());
         transaction
@@ -1152,7 +1158,9 @@ impl ScriptRuntime {
             path: path_value(store.borrow().path.as_ref()),
             indexes: RefCell::default(),
         });
-        object.borrow_mut().class = Item::View(View::Store(view)).class();
+        object
+            .borrow_mut()
+            .set_class(Item::View(View::Store(view)).class());
         transaction
             .stores
             .borrow_mut()
@@ -1177,7 +1185,9 @@ impl ScriptRuntime {
             store: view.clone(),
             path: path_value(Some(&index.borrow().path)),
         });
-        object.borrow_mut().class = Item::View(View::Index(item)).class();
+        object
+            .borrow_mut()
+            .set_class(Item::View(View::Index(item)).class());
         view.indexes
             .borrow_mut()
             .push((index.clone(), object.clone()));
@@ -1370,7 +1380,9 @@ impl ScriptRuntime {
                     shown: RefCell::new([Value::Undefined, Value::Undefined, Value::Undefined]),
                     ready: Cell::new(false),
                 });
-                cursor.borrow_mut().class = Item::Cursor(state.clone()).class();
+                cursor
+                    .borrow_mut()
+                    .set_class(Item::Cursor(state.clone()).class());
                 *request.cursor.borrow_mut() = Some(cursor);
                 let object = request.object.clone();
                 self.idb_move_cursor(state, 1, None);
@@ -2243,7 +2255,10 @@ impl ScriptRuntime {
             upgrade: RefCell::default(),
             notices: RefCell::default(),
         });
-        connection.object.borrow_mut().class = Item::Database(connection.clone()).class();
+        connection
+            .object
+            .borrow_mut()
+            .set_class(Item::Database(connection.clone()).class());
         database
             .borrow_mut()
             .connections
@@ -2312,6 +2327,28 @@ mod tests {
 
     fn run(source: &str) -> Vec<String> {
         run_in(&mut runtime(), source)
+    }
+
+    #[test]
+    fn a_result_outlives_a_collection_before_the_page_reads_it() {
+        let mut runtime = runtime();
+        let logs = run_in(
+            &mut runtime,
+            r#"
+            const db = await opened("kept", 1, db => db.createObjectStore("s").put({ deep: [7] }, 1));
+            globalThis.request = db.transaction("s").objectStore("s").get(1);
+            await done(request);
+            console.log("read");
+            "#,
+        );
+        assert_eq!(logs, ["read"]);
+        runtime.collect_garbage();
+        runtime
+            .evaluate_script(
+                "for (let i = 0; i < 100; i++) [{}]; console.log(request.result.deep[0], request.source.name)",
+            )
+            .unwrap();
+        assert_eq!(runtime.logs().last().map(String::as_str), Some("7 s"));
     }
 
     #[test]
