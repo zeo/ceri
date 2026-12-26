@@ -536,7 +536,7 @@ impl Frame {
     }
 
     #[inline(always)]
-    fn callee_on_stack(&self) -> bool {
+    pub(super) fn callee_on_stack(&self) -> bool {
         self.flags & FLAG_CALLEE_ON_STACK != 0
     }
 
@@ -1930,6 +1930,22 @@ impl ScriptRuntime {
 
     fn new_scope(&mut self, layout: Rc<Layout>, parent: Option<ScopeRef>) -> ScopeRef {
         Scope::new(layout, parent)
+    }
+
+    // the function object a frame runs, which is not the one called when that was bound
+    pub(super) fn running_function(&self, top: usize) -> Value {
+        Self::unbound(self.frames[top].function_value(&self.vm_stack))
+    }
+
+    pub(super) fn unbound(mut function: Value) -> Value {
+        while let Value::Object(object) = &function {
+            let target = match &object.borrow().class {
+                ObjectClass::Bound(bound) => bound.target.clone(),
+                _ => break,
+            };
+            function = target;
+        }
+        function
     }
 
     fn function_frame(
@@ -8826,6 +8842,8 @@ impl ScriptRuntime {
             | Op::InitThisSlot(_)
             | Op::InitNewTargetSlot(_)
             | Op::InitHomeSlot(_)
+            | Op::InitSelfSlot(_)
+            | Op::InitSelfReg(_)
             | Op::InitArgumentsSlot(_) => self.step_scope_env_op(top, op)?,
 
             Op::NewObject
@@ -9478,6 +9496,15 @@ impl ScriptRuntime {
             Op::InitNewTargetSlot(slot) => {
                 let value = self.frames[top].new_target_value();
                 Self::scope_at(&self.frames[top], 0).borrow_mut().slots[slot as usize] = value;
+            }
+            Op::InitSelfSlot(slot) => {
+                let function = self.running_function(top);
+                Self::scope_at(&self.frames[top], 0).borrow_mut().slots[slot as usize] = function;
+            }
+            Op::InitSelfReg(reg) => {
+                let function = self.running_function(top);
+                let slot = self.frames[top].reg_base + reg as usize;
+                self.vm_stack[slot] = function;
             }
             Op::InitHomeSlot(slot) => {
                 let home = self.frames[top]

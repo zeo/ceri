@@ -3311,6 +3311,25 @@ extern "sysv64-unwind" fn helper_init_this_slot(
     }
 }
 
+// writes the function the current frame runs, for a named function expression's own name
+extern "sysv64-unwind" fn helper_running_function(
+    run: *const JitRun,
+    out: *mut Value,
+    regs: *const Value,
+) {
+    unsafe {
+        let ctx = &(*run).ctx;
+        let rt = &*ctx.rt;
+        let frame = rt.frames.get_unchecked(ctx.top);
+        let callee = if ctx.fast_depth != 0 || frame.callee_on_stack() {
+            (*regs.sub(1)).clone()
+        } else {
+            frame.function_value(&[])
+        };
+        std::ptr::replace(out, ScriptRuntime::unbound(callee)).fast_drop();
+    }
+}
+
 extern "sysv64-unwind" fn helper_global_this_leaf(rt: *const ScriptRuntime, out: *mut Value) {
     unsafe { std::ptr::write(out, (*rt).global_this_value()) };
 }
@@ -13249,6 +13268,22 @@ impl<'a> Compiler<'a> {
                     .call_abs(helper_init_this_slot as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
                 self.asm.jcc(CC_E, slow);
+            }
+            Op::InitSelfSlot(slot) => {
+                let slow = self.defer_step_op(op_pc, false, next_label);
+                self.emit_load_scope_ptr(0, slot, R10, slow);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.lea_mem(RSI, R10, slot as i32 * VAL_SIZE);
+                self.asm.mov_rr(RDX, R_REGS);
+                self.asm
+                    .call_abs(helper_running_function as *const () as usize);
+            }
+            Op::InitSelfReg(reg) => {
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.lea_mem(RSI, R_REGS, reg as i32 * VAL_SIZE);
+                self.asm.mov_rr(RDX, R_REGS);
+                self.asm
+                    .call_abs(helper_running_function as *const () as usize);
             }
             Op::UpdateLocal {
                 depth,

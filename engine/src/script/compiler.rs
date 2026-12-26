@@ -144,6 +144,9 @@ pub(super) enum Op {
     InitArgumentsSlot(u16),
     InitNewTargetSlot(u16),
     InitHomeSlot(u16),
+    // binds a named function expression's own name, in the function scope or in a register
+    InitSelfSlot(u16),
+    InitSelfReg(u16),
     NewObject,
     // builds a plain object from a pre-compiled static key shape, popping N values
     MakeObject(u32),
@@ -855,6 +858,9 @@ struct FunctionState {
     new_target_slot: Option<u16>,
     home_slot: Option<u16>,
     ctor_slot: Option<u16>,
+    // where a named function expression's own name lives, and whether anything reads it
+    self_slot: Option<u16>,
+    self_used: bool,
     temps: u16,
     // the slot console and eval scripts keep their statements' completion value in
     completion: Option<Name>,
@@ -1002,6 +1008,8 @@ impl FunctionState {
             new_target_slot: None,
             home_slot: None,
             ctor_slot: None,
+            self_slot: None,
+            self_used: false,
             temps: 0,
             completion: None,
             var_target: None,
@@ -2026,6 +2034,11 @@ impl Compiler {
             if let Some(slot) = state.home_slot {
                 ops[3] = Op::InitHomeSlot(slot);
             }
+            if let Some(slot) = state.self_slot
+                && (state.self_used || state.children.iter().any(|child| !child.captures_nothing))
+            {
+                ops[4] = Op::InitSelfSlot(slot);
+            }
         }
         let object_shapes = state
             .object_shapes
@@ -2232,6 +2245,7 @@ impl Compiler {
                     Op::Uninitialize { index, count } => {
                         *op = Op::UninitRegs { index, count };
                     }
+                    Op::InitSelfSlot(slot) => *op = Op::InitSelfReg(slot),
                     _ => {}
                 }
             }
@@ -2419,7 +2433,10 @@ impl Compiler {
         for function_index in (0..self.functions.len()).rev() {
             let state = &self.functions[function_index];
             for scope in state.scopes.iter().rev() {
-                if let Some(binding) = scope.bindings.get(name) {
+                if let Some(binding) = scope.bindings.get(name).copied() {
+                    if binding.kind == BindingKind::SelfName {
+                        self.functions[function_index].self_used = true;
+                    }
                     return Some((depth, binding.index, binding.kind));
                 }
                 if scope.materialized {
@@ -4179,7 +4196,11 @@ impl Compiler {
         state.async_generator = function.is_async && function.is_generator;
         state.is_derived_constructor = function.kind == FunctionKind::DerivedConstructor;
         let mut self_scope = None;
-        if named_expression && let Some(name) = &function.name {
+        let self_name = function.name.as_ref().filter(|_| named_expression);
+        let self_in_function = self_name.is_some_and(|name| self_name_unshadowed(name, function));
+        if let Some(name) = self_name
+            && !self_in_function
+        {
             // the self-name lives in a one-slot scope between the closure and its parent
             let mut outer = ScopeInfo::new(ScopeKind::Outer, true);
             outer.declare(name.clone(), BindingKind::SelfName);
@@ -4304,6 +4325,13 @@ impl Compiler {
             let index = self.state().function_scope_index();
             let slot = self.state().scopes[index].declare("arguments".into(), BindingKind::Var);
             self.state().arguments_slot = Some(slot);
+        }
+        if self_in_function && let Some(name) = self_name {
+            // one more prologue slot, patched when something reads the name
+            self.emit(Op::Nop);
+            let index = self.state().function_scope_index();
+            let slot = self.state().scopes[index].declare(name.clone(), BindingKind::SelfName);
+            self.state().self_slot = Some(slot);
         }
         if fast_default_params {
             for (pos, (param, slot)) in function.params.iter().zip(param_slots.iter()).enumerate() {
@@ -6178,6 +6206,24 @@ fn is_safe_fast_params(params: &[Pattern], rest: Option<&Pattern>, body: &[Stmt]
     true
 }
 
+// whether nothing a function declares can take the place of its own name, which may then
+// share the function scope instead of needing a scope around it
+fn self_name_unshadowed(name: &Name, function: &FunctionNode) -> bool {
+    if &**name == "arguments" || function.eval_context.is_some() {
+        return false;
+    }
+    let mut declared = Vec::new();
+    for param in function.params.iter().chain(function.rest.as_ref()) {
+        bound_names(param, &mut declared);
+    }
+    collect_var_names(&function.body, &mut declared);
+    collect_nested_function_names(&function.body, &mut declared);
+    !declared.contains(name)
+        && !lexical_declarations(&function.body)
+            .iter()
+            .any(|(declared, _)| declared == name)
+}
+
 fn params_bound_names_unique(params: &[Pattern], rest: Option<&Pattern>) -> bool {
     let mut names = Vec::new();
     for param in params {
@@ -6624,6 +6670,7 @@ fn compute_max_scope_depth(ops: &[Op]) -> u8 {
                 max_depth = max_depth.max(d);
             }
             Op::InitThisSlot(_)
+            | Op::InitSelfSlot(_)
             | Op::Uninitialize { .. }
             | Op::CloneScope
             | Op::PushScope(_)

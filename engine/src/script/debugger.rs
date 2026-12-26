@@ -1182,9 +1182,13 @@ impl ScriptRuntime {
             let entries: Vec<(String, Value)> = layout
                 .names
                 .iter()
-                .zip(slots)
-                .filter(|(name, _)| !name.is_empty() && !name.starts_with('%'))
-                .map(|(name, value)| (name.to_string(), value.resolve()))
+                .zip(layout.kinds.iter().zip(slots))
+                .filter(|(name, (kind, _))| {
+                    !name.is_empty()
+                        && !name.starts_with('%')
+                        && **kind != super::compiler::BindingKind::SelfName
+                })
+                .map(|(name, (_, value))| (name.to_string(), value.resolve()))
                 .collect();
             if (!entries.is_empty() && !own_name) || kind == "local" {
                 // a scope's variables are its only properties, as a frontend lists them

@@ -8436,3 +8436,64 @@ fn highlights_hold_ranges_and_check_what_they_are_given() {
         ]
     );
 }
+
+#[test]
+fn a_named_function_expression_knows_itself_however_it_is_called() {
+    check(&[
+        (
+            "recursion once compiled",
+            "let f = function g(n) { return n < 2 ? n : g(n - 1) + g(n - 2); }; for (let i = 0; i < 40; i++) f(8); console.log(f(15), typeof g)",
+            "610 undefined",
+        ),
+        (
+            "bound, called, applied, constructed and called back",
+            r#"
+            const f = function g(a) { return g === f ? a : "wrong " + a; };
+            const bound = f.bind(null, 1);
+            const Made = function M() { this.same = M === Made; };
+            let out = [];
+            for (let i = 0; i < 60; i++) out = [bound(), f.call(0, 2), f.apply(0, [3]), Reflect.apply(f, 0, [4]), new Made().same, [5, 6].map(f), [7].map(bound), new (Made.bind(null))().same];
+            console.log(out.join());
+            "#,
+            "1,2,3,4,true,5,6,1,true",
+        ),
+        (
+            "seen from a closure, a generator, an async function and an eval inside",
+            r#"
+            const a = function g() { return () => g; };
+            const b = function* g() { yield g; };
+            const c = async function g() { await 0; return g === c; };
+            const d = function g() { return (() => eval("g"))(); };
+            const e = function g() { return eval("g"); };
+            const k = function g() { return eval("var g = 1; g"); };
+            for (let i = 0; i < 40; i++) if (a()() !== a || b().next().value !== b || d() !== d || e() !== e || k() !== 1) throw i;
+            c().then(v => console.log(v));
+            "#,
+            "true",
+        ),
+        (
+            "given way to a parameter, a var, a let, a function and a block function",
+            r#"
+            const all = [
+                function g(g) { return g; }, function g() { var g; return g; }, function g() { let g = 2; return g; },
+                function g() { return typeof g; function g() {} }, function g() { { function g() { return 3; } } return g(); },
+                function g(a = g) { var g; return typeof a; }, function g({ g }) { return g; }, function g(...g) { return g.length; },
+                function g(a = typeof g) { return a; }, function arguments() { return typeof arguments; },
+            ];
+            console.log(all.map(f => f({ g: 4 })).map(v => typeof v == "object" ? "object" : String(v)).join());
+            console.log(all[5](), all[8]());
+            "#,
+            "object,undefined,2,function,3,object,4,1,object,object\nfunction function",
+        ),
+        (
+            "never written",
+            r#"
+            const loose = function g() { g = 1; g++; g += 2; return typeof g; };
+            const strict = function g() { "use strict"; try { g = 1; } catch (e) { return e.name; } };
+            for (let i = 0; i < 40; i++) loose(), strict();
+            console.log(loose(), strict());
+            "#,
+            "function TypeError",
+        ),
+    ]);
+}
