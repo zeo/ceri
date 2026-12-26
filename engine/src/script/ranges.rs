@@ -1625,12 +1625,28 @@ impl ScriptRuntime {
                     )) && not_before(self.compare(live.end, Boundary { node, offset: last })),
                 )
             }
-            _ => Value::String(
-                live.map(|live| self.selected_text(live))
-                    .unwrap_or_default()
-                    .into(),
-            ),
+            _ => {
+                let text = match self.selected_field_text(selection) {
+                    Some(text) => text,
+                    None => live
+                        .map(|live| self.selected_text(live))
+                        .unwrap_or_default(),
+                };
+                Value::String(text.into())
+            }
         })
+    }
+
+    // what is selected in the text field with the focus, which its page's selection tells too
+    fn selected_field_text(&self, selection: &SelectionHandle) -> Option<String> {
+        let field = self.focused_element.filter(|&node| {
+            self.is_text_control(node)
+                && self.input_type(node).as_deref() != Some("password")
+                && Rc::ptr_eq(&self.selection_of(node), selection)
+        })?;
+        let value = self.control_value(field)?;
+        let TextSelection { start, end, .. } = self.selection_for(field, &value);
+        (start != end).then(|| utf16_substring(&value, start, end))
     }
 
     // selects from an anchor to a focus with a new range, ordered and with its direction

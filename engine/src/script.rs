@@ -11937,6 +11937,9 @@ impl ScriptRuntime {
         match builtin {
             Builtin::ElementSelect(handle) => {
                 let node = handle.id;
+                if self.is_selection_control(node) {
+                    self.focus_node(node)?;
+                }
                 self.set_text_selection(node, 0, usize::MAX, SelectionDirection::None)?;
 
                 Ok(Value::Undefined)
@@ -24456,6 +24459,36 @@ mod tests {
             .find_element_by_id("skip")
             .expect("negative tabindex input should exist");
         assert_ne!(runtime.active_element(), Some(skipped_path));
+    }
+
+    #[test]
+    fn the_page_selection_tells_what_is_selected_in_the_focused_field() {
+        let document = document(
+            r#"<body><input id="name" value="hello"><textarea id="note">wide world</textarea>
+            <input id="secret" type="password" value="hush"></body>"#,
+        );
+        let mut runtime = ScriptRuntime::new(document);
+        let told = runtime
+            .evaluate_script(
+                r#"
+                const field = (id) => document.getElementById(id);
+                const seen = [];
+                const see = () => seen.push(document.activeElement?.id + ":" + getSelection());
+                field("name").setSelectionRange(1, 3);
+                see();
+                field("note").select();
+                see();
+                field("note").setSelectionRange(5, 7);
+                see();
+                field("name").focus();
+                see();
+                field("secret").select();
+                see();
+                seen.join()
+                "#,
+            )
+            .expect("selections should be told");
+        assert_eq!(told, "undefined:,note:wide world,note:wo,name:el,secret:");
     }
 
     #[test]

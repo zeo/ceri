@@ -7922,7 +7922,10 @@ b
         assert_eq!(said(&mut host, "out.push(i.selectionEnd)"), "i[] 2|");
         said(&mut host, "stop = false");
         chord(&mut host, "a", control);
-        assert_eq!(said(&mut host, "out.push(i.selectionEnd)"), "i[] 10|");
+        assert_eq!(
+            said(&mut host, "out.push(i.selectionEnd)"),
+            "i[] 10|field text"
+        );
     }
 
     #[test]
