@@ -126,7 +126,9 @@ impl ScriptRuntime {
         else {
             return false;
         };
-        let request = request.referred_by(referral);
+        let request = request
+            .referred_by(referral)
+            .accepting(crate::image::ACCEPTED);
         let asked = Asked {
             url: address,
             request: request.clone(),

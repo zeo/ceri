@@ -268,6 +268,9 @@ impl fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
+// what a request for a picture asks for, in an Accept header
+pub(crate) const ACCEPTED: &str = "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+
 // decodes any supported image by its leading bytes, falling back to the declared type for SVG
 pub(crate) fn decode_image(bytes: &[u8], mime_type: &str) -> Result<Image, ImageError> {
     // a file broken in a way no decoder foresaw costs its picture, not the page

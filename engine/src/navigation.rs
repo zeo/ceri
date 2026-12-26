@@ -578,6 +578,17 @@ impl ResourceRequest {
         &self.referral
     }
 
+    // names what a web server may answer with, unless the page did; a host asks for a page
+    // otherwise, and servers that go by it answer a picture's address with one
+    pub(crate) fn accepting(mut self, kinds: &str) -> Self {
+        if self.url.is_web() {
+            self.headers
+                .entry("accept".to_string())
+                .or_insert_with(|| kinds.to_string());
+        }
+        self
+    }
+
     // tells the server what document.referrer will read in the document it answers with
     pub(crate) fn led_from(mut self, referrer: &str) -> Self {
         let web = AppUrl::parse_web(referrer).is_ok_and(|from| from.is_web());
@@ -6737,7 +6748,9 @@ impl Browser {
                 .ok()
                 .filter(|url| permitted(&url.to_string()))
                 .and_then(|url| {
-                    let request = ResourceRequest::get(url).referred_by((None, referrer_policy));
+                    let request = ResourceRequest::get(url)
+                        .referred_by((None, referrer_policy))
+                        .accepting(crate::image::ACCEPTED);
                     self.load_picture(page, &request)
                 })
                 .map(|resource| (resource.mime_type.clone(), resource.body().to_vec()))
@@ -28810,6 +28823,48 @@ c</pre>
         assert!(!logs.iter().any(|(lvl, _)| lvl == "error"), "logs={logs:?}");
         let out = browser.evaluate_script("document.getElementById('out').textContent");
         assert_eq!(out.as_deref(), Ok("percent|base64"));
+    }
+
+    #[test]
+    fn requests_name_the_kinds_of_answer_they_can_use() {
+        #[derive(Clone, Default)]
+        struct Asked(Rc<RefCell<BTreeMap<String, String>>>);
+        impl ResourceProvider for Asked {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let path = request.url().path().to_string();
+                let accept = request.headers().get("accept").cloned().unwrap_or_default();
+                self.0.borrow_mut().insert(path.clone(), accept);
+                let page = "<img src=/shown.png><p style='background: url(/drawn.png)'>text</p><script>fetch('/any'); fetch('/own', {headers: {Accept: 'application/json'}});</script>";
+                let (kind, body) = match path.as_str() {
+                    "/" => ("text/html", page),
+                    _ => ("text/plain", "none"),
+                };
+                ResourceResponse::new(200, kind, BTreeMap::new(), body.as_bytes().to_vec())
+                    .map(Some)
+            }
+        }
+        let asked = Asked::default();
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(asked.clone()))
+                .with_web_mode(true);
+        browser.navigate("https://example.com/").expect("page");
+        let viewport = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+        browser.paint(viewport).expect("paint");
+        let asked = asked.0.borrow();
+        for picture in ["/shown.png", "/drawn.png"] {
+            assert!(asked[picture].starts_with("image/"), "{asked:?}");
+        }
+        assert_eq!(asked["/any"], "*/*");
+        assert_eq!(asked["/own"], "application/json");
     }
 
     #[cfg(feature = "native-http")]

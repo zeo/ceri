@@ -14142,7 +14142,11 @@ impl ScriptRuntime {
         {
             Ok(request) => request
                 .with_cache_mode(options.policy.cache.clone())
-                .referred_by(self.fetch_referral(&options.policy)),
+                .referred_by(self.fetch_referral(&options.policy))
+                .accepting(match destination {
+                    Directive::Img => crate::image::ACCEPTED,
+                    _ => "*/*",
+                }),
             Err(error) => return self.rejected_promise(error.to_string()),
         };
         if let Some(target) = external {
