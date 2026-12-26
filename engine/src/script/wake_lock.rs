@@ -84,7 +84,7 @@ impl ScriptRuntime {
     fn request_wake_lock(&mut self, this: &Value, kind: &Value) -> Result<Value, ScriptError> {
         const FAILED: &str = "Failed to execute 'request' on 'WakeLock': ";
         let genuine = matches!(this.resolve(), Value::Object(object)
-            if ObjectHandle::ptr_eq(&object, &self.intrinsics.navigator_apis.wake_lock));
+            if self.is_any_realms(&object, |realm| Some(&realm.navigator_apis.wake_lock)));
         if !genuine {
             let reason = format!("{FAILED}Illegal invocation");
             return Ok(Value::Promise(self.rejected_promise(reason)));

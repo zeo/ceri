@@ -167,7 +167,7 @@ impl ScriptRuntime {
             return Ok(Value::Undefined);
         }
         let genuine = matches!(this.resolve(), Value::Object(object)
-            if ObjectHandle::ptr_eq(&object, &self.intrinsics.navigator_apis.media_session));
+            if self.is_any_realms(&object, |realm| Some(&realm.navigator_apis.media_session)));
         if !genuine {
             return Err(self.type_error("Illegal invocation"));
         }

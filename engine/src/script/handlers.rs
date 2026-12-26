@@ -179,10 +179,9 @@ pub(super) fn handler_key(event: &str) -> String {
 
 impl ScriptRuntime {
     pub(super) fn implements(&self, value: &Value, interface: &str) -> bool {
-        let wanted = &self.intrinsics.handlers[interface];
         let mut prototype = self.prototype_of(value);
         while let Some(current) = prototype {
-            if ObjectHandle::ptr_eq(&current, wanted) {
+            if self.is_any_realms(&current, |realm| realm.handlers.get(interface)) {
                 return true;
             }
             prototype = current.borrow().prototype.clone();

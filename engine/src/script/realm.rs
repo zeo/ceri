@@ -4126,13 +4126,12 @@ impl ScriptRuntime {
             .map(|(_, object)| object.clone())
     }
 
-    fn belongs_to(&self, value: &Value, interface: &str) -> bool {
-        let wanted = &self.intrinsics.hosts[interface];
+    pub(super) fn belongs_to(&self, value: &Value, interface: &str) -> bool {
         // an element collection is the same kind of value as a node list
         let mut belongs = interface == "HTMLCollection" && matches!(value, Value::NodeList(_));
         let mut prototype = self.prototype_of(value);
         while let Some(current) = prototype.filter(|_| !belongs) {
-            belongs = ObjectHandle::ptr_eq(&current, wanted);
+            belongs = self.is_any_realms(&current, |realm| realm.hosts.get(interface));
             prototype = current.borrow().prototype.clone();
         }
         belongs

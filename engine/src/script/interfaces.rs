@@ -3548,7 +3548,7 @@ impl ScriptRuntime {
             ("contentWindow", Access::Get) | ("contentDocument", Access::Get) if !on_document => {
                 self.frame_content(node, member.name() == "contentDocument")?
             }
-            ("fonts", Access::Get) if on_document => self.font_set(),
+            ("fonts", Access::Get) if on_document => self.with_realm(0, Self::font_set),
             ("requestFullscreen", Access::Call) => self.request_fullscreen(node)?,
             ("requestPointerLock", Access::Call) => self.request_pointer_lock(node),
             ("exitPointerLock", Access::Call) if on_document => {

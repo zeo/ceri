@@ -21016,6 +21016,50 @@ b</code></pre>
     }
 
     #[test]
+    fn methods_of_a_frame_work_on_the_objects_of_the_page_and_the_other_way_round() {
+        let logs = logged(
+            r#"<iframe id=f srcdoc="<p>x</p>"></iframe>"#,
+            r#"
+            const frame = f.contentWindow;
+            const get = (from, name, key, object) => {
+                const { get, value } = Object.getOwnPropertyDescriptor(from[name].prototype, key);
+                try { return (get ?? value).call(object); } catch (error) { return error.message; }
+            };
+            const objects = {
+                Performance: performance, Screen: screen, VisualViewport: visualViewport,
+                MediaSession: navigator.mediaSession, FontFaceSet: document.fonts,
+            };
+            const keys = {
+                Performance: "onresourcetimingbufferfull", Screen: "onchange",
+                VisualViewport: "onresize", MediaSession: "metadata", FontFaceSet: "onloading",
+            };
+            for (const name in objects)
+                console.log(name, get(frame, name, keys[name], objects[name]), get(window, name, keys[name], objects[name]));
+            console.log(get(frame, "Document", "location", document) === location);
+            console.log(document.fonts instanceof FontFaceSet, frame.Performance.prototype instanceof frame.EventTarget);
+            console.log(typeof get(frame, "Performance", "now", performance), typeof get(window, "Performance", "now", frame.performance));
+            console.log(get(frame, "Crypto", "randomUUID", frame.crypto).length, get(window, "Crypto", "randomUUID", frame.crypto).length);
+            console.log(get(frame, "Performance", "now", {}), get(frame, "Screen", "onchange", performance), get(frame, "MediaSession", "metadata", {}));
+            "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "Performance null null",
+                "Screen null null",
+                "VisualViewport null null",
+                "MediaSession null null",
+                "FontFaceSet null null",
+                "true",
+                "true true",
+                "number number",
+                "36 36",
+                "Illegal invocation Illegal invocation Illegal invocation",
+            ]
+        );
+    }
+
+    #[test]
     fn a_frame_scrolls_its_own_document_and_what_its_iframe_is_in() {
         let page = r#"<style>body{margin:0;height:2000px}</style><iframe id=f style="position:absolute;left:0;top:1000px;width:200px;height:100px;border:5px solid" srcdoc="<style>body{margin:0;height:600px}</style><div id=s style='width:50px;height:40px;overflow:auto'><p id=t style='margin:200px 0;height:10px'></p></div><p id=q style='position:absolute;top:300px;height:10px;margin:0'></p>"></iframe>"#;
         let mut browser = Browser::new(bundle(page));

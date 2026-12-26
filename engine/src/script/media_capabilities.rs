@@ -1,4 +1,3 @@
-use super::object::ObjectHandle;
 use super::operations::is_primitive;
 use super::*;
 
@@ -110,7 +109,7 @@ impl ScriptRuntime {
         };
         let failed = format!("Failed to execute '{method}' on 'MediaCapabilities': ");
         let genuine = matches!(this.resolve(), Value::Object(object)
-            if ObjectHandle::ptr_eq(&object, &self.intrinsics.navigator_apis.media_capabilities));
+            if self.is_any_realms(&object, |realm| Some(&realm.navigator_apis.media_capabilities)));
         if !genuine {
             return Err(self.type_error(format!("{failed}Illegal invocation")));
         }

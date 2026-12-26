@@ -3576,24 +3576,14 @@ impl ScriptRuntime {
             }
         }
         self.initialize_select_state();
+        self.link_host_prototypes();
         self.performance = self.performance_object();
         // made now, as making it is what gives its prototype its methods
         self.dom_implementation_object();
-        self.intrinsics.hosts["Attr"]
-            .borrow_mut()
-            .set_prototype(Some(self.intrinsics.dom.prototype("Node")));
         let prototype = self.intrinsics.hosts["VisualViewport"].clone();
-        prototype
-            .borrow_mut()
-            .set_prototype(Some(self.intrinsics.dom.prototype("EventTarget")));
         self.visual_viewport = Some(self.new_event_target(prototype));
-        let [screen, orientation] = ["Screen", "ScreenOrientation"].map(|interface| {
-            let prototype = self.intrinsics.hosts[interface].clone();
-            prototype
-                .borrow_mut()
-                .set_prototype(Some(self.intrinsics.dom.prototype("EventTarget")));
-            self.new_event_target(prototype)
-        });
+        let [screen, orientation] = ["Screen", "ScreenOrientation"]
+            .map(|interface| self.new_event_target(self.intrinsics.hosts[interface].clone()));
         self.screen_objects = Some((screen, orientation));
         self.create_navigation();
         let prototype = self.intrinsics.navigator_apis.clipboard.clone();
@@ -4245,6 +4235,18 @@ impl ScriptRuntime {
         }
     }
 
+    // whether this window or any frame of it made the object that `of` picks out, as a method
+    // works on the objects of every window
+    fn is_any_realms(
+        &self,
+        object: &ObjectHandle,
+        of: impl Fn(&Intrinsics) -> Option<&ObjectHandle>,
+    ) -> bool {
+        std::iter::once(&*self.intrinsics)
+            .chain(self.realm_slots.iter().flatten().map(|slot| &*slot.0))
+            .any(|intrinsics| of(intrinsics).is_some_and(|own| ObjectHandle::ptr_eq(own, object)))
+    }
+
     #[cold]
     #[inline(never)]
     fn switch_realm_slow(&mut self, target: u16) -> u16 {
@@ -4368,6 +4370,23 @@ impl ScriptRuntime {
 
     // a set of intrinsics of its own whose globals go on `global_object`, next to what it
     // already has; none is made past what a realm id can name
+    // the parts of a window's prototypes that take more than the interface table to make
+    fn link_host_prototypes(&self) {
+        for (interface, parent) in [
+            ("Attr", "Node"),
+            ("Performance", "EventTarget"),
+            ("Screen", "EventTarget"),
+            ("ScreenOrientation", "EventTarget"),
+            ("VisualViewport", "EventTarget"),
+        ] {
+            let parent = self.intrinsics.dom.prototype(parent);
+            self.intrinsics.hosts[interface]
+                .borrow_mut()
+                .set_prototype(Some(parent));
+        }
+        self.fill_performance_prototype();
+    }
+
     fn create_realm(&mut self, global_object: &ObjectHandle, this_value: Value) -> Option<u16> {
         if self.realm_slots.is_empty() {
             self.realm_slots.push(None);
@@ -4430,6 +4449,7 @@ impl ScriptRuntime {
             self.realm_slots[index + 1] = slot;
             self.extra_realms[index] = realm;
         }
+        self.with_realm(realm_id, |realm| realm.link_host_prototypes());
         Some(realm_id)
     }
 
@@ -6921,7 +6941,7 @@ impl ScriptRuntime {
             "navigator" => Ok(Value::Navigator),
             "crypto" => Ok(Value::Crypto),
             "location" => self
-                .global
+                .page_global()
                 .borrow()
                 .get("location")
                 .ok_or_else(|| runtime_error("window location is unavailable")),

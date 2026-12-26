@@ -4504,6 +4504,50 @@ impl ScriptRuntime {
         }
     }
 
+    pub(super) fn fill_performance_prototype(&self) {
+        let methods = [
+            ("now", WindowMethod::PerformanceNow),
+            ("mark", WindowMethod::PerformanceMark),
+            ("measure", WindowMethod::PerformanceMeasure),
+            ("getEntries", WindowMethod::PerformanceEntries),
+            ("getEntriesByName", WindowMethod::PerformanceEntriesByName),
+            ("getEntriesByType", WindowMethod::PerformanceEntriesByType),
+            ("clearMarks", WindowMethod::PerformanceClearMarks),
+            ("clearMeasures", WindowMethod::PerformanceClearMeasures),
+            (
+                "clearResourceTimings",
+                WindowMethod::PerformanceClearResourceTimings,
+            ),
+            (
+                "setResourceTimingBufferSize",
+                WindowMethod::PerformanceSetResourceTimingBufferSize,
+            ),
+            ("toJSON", WindowMethod::PerformanceToJson),
+        ];
+        let methods: Vec<(String, Value)> = methods
+            .into_iter()
+            .map(|(name, method)| {
+                let length = u32::from(!matches!(
+                    method,
+                    WindowMethod::PerformanceNow
+                        | WindowMethod::PerformanceToJson
+                        | WindowMethod::PerformanceEntries
+                        | WindowMethod::PerformanceClearResourceTimings
+                ));
+                (
+                    name.to_string(),
+                    self.native_function(Native::Window(method), name, length),
+                )
+            })
+            .collect();
+        let prototype = &self.intrinsics.hosts["Performance"];
+        // the methods belong to the prototype, where a script that replaces one on the
+        // object still finds the original
+        for (name, method) in methods {
+            prototype.borrow_mut().define(name, Property::data(method));
+        }
+    }
+
     pub(super) fn performance_object(&mut self) -> Value {
         let t0 = self.time_origin.round();
         let timing = plain_object(
@@ -4551,50 +4595,7 @@ impl ScriptRuntime {
                 );
             }
         }
-        let methods = [
-            ("now", WindowMethod::PerformanceNow),
-            ("mark", WindowMethod::PerformanceMark),
-            ("measure", WindowMethod::PerformanceMeasure),
-            ("getEntries", WindowMethod::PerformanceEntries),
-            ("getEntriesByName", WindowMethod::PerformanceEntriesByName),
-            ("getEntriesByType", WindowMethod::PerformanceEntriesByType),
-            ("clearMarks", WindowMethod::PerformanceClearMarks),
-            ("clearMeasures", WindowMethod::PerformanceClearMeasures),
-            (
-                "clearResourceTimings",
-                WindowMethod::PerformanceClearResourceTimings,
-            ),
-            (
-                "setResourceTimingBufferSize",
-                WindowMethod::PerformanceSetResourceTimingBufferSize,
-            ),
-            ("toJSON", WindowMethod::PerformanceToJson),
-        ];
-        let methods: Vec<(String, Value)> = methods
-            .into_iter()
-            .map(|(name, method)| {
-                let length = u32::from(!matches!(
-                    method,
-                    WindowMethod::PerformanceNow
-                        | WindowMethod::PerformanceToJson
-                        | WindowMethod::PerformanceEntries
-                        | WindowMethod::PerformanceClearResourceTimings
-                ));
-                (
-                    name.to_string(),
-                    self.native_function(Native::Window(method), name, length),
-                )
-            })
-            .collect();
         let prototype = self.intrinsics.hosts["Performance"].clone();
-        prototype
-            .borrow_mut()
-            .set_prototype(Some(self.intrinsics.dom.prototype("EventTarget")));
-        // the methods belong to the prototype, where a script that replaces one on the
-        // object still finds the original
-        for (name, method) in methods {
-            prototype.borrow_mut().define(name, Property::data(method));
-        }
         let performance = self.new_event_target(prototype);
         for (name, value) in [
             ("timeOrigin", Value::Number(self.time_origin)),
@@ -4614,6 +4615,23 @@ impl ScriptRuntime {
         this: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
+        let of_performance = matches!(
+            method,
+            WindowMethod::PerformanceNow
+                | WindowMethod::PerformanceMark
+                | WindowMethod::PerformanceMeasure
+                | WindowMethod::PerformanceEntries
+                | WindowMethod::PerformanceEntriesByName
+                | WindowMethod::PerformanceEntriesByType
+                | WindowMethod::PerformanceClearMarks
+                | WindowMethod::PerformanceClearMeasures
+                | WindowMethod::PerformanceClearResourceTimings
+                | WindowMethod::PerformanceSetResourceTimingBufferSize
+                | WindowMethod::PerformanceToJson
+        );
+        if of_performance && !self.belongs_to(&this.resolve(), "Performance") {
+            return Err(self.type_error("Illegal invocation"));
+        }
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         Ok(match method {
             WindowMethod::GetComputedStyle => match first.resolve() {
