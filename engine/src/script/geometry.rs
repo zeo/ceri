@@ -166,6 +166,92 @@ fn outermost_boxes(
     found
 }
 
+type TextSpans = HashMap<NodeId, (usize, usize, usize)>;
+
+// what a range covers, each with its place among the rest: the elements it selects whose parent
+// it does not, and of each text the part from one offset to another
+fn range_parts(
+    document: &Document,
+    range: crate::dom::LiveRange,
+) -> (Vec<(usize, NodeId)>, TextSpans) {
+    let (start, end) = (range.start, range.end);
+    let mut elements = Vec::new();
+    let mut spans = TextSpans::default();
+    let mut place = 0;
+    let mut cover = |node: NodeId| {
+        if document.is_text(node) {
+            let from = if node == start.node { start.offset } else { 0 };
+            let to = if node == end.node {
+                end.offset
+            } else {
+                document.node_length(node)
+            };
+            spans.insert(node, (place, from, to));
+        }
+        place += 1;
+        place - 1
+    };
+    let path = |node: NodeId| std::iter::once(node).chain(document.ancestors(node));
+    let to_end: HashSet<NodeId> = path(end.node).collect();
+    // the nodes still to come, the nearest last: children, the next of them, and whether the
+    // range selects what they are in
+    let mut rest: Vec<(&[NodeId], usize, bool)> = Vec::new();
+    let mut inner = None;
+    let mut meets = false;
+    for node in path(start.node) {
+        let children = document.children(node);
+        let next = match inner {
+            None => start.offset,
+            Some(inner) => (children.iter())
+                .position(|&child| child == inner)
+                .map_or(children.len(), |at| at + 1),
+        };
+        let last = if node == end.node {
+            end.offset.min(children.len())
+        } else {
+            children.len()
+        };
+        rest.push((&children[..last], next, false));
+        inner = Some(node);
+        if to_end.contains(&node) {
+            meets = true;
+            break;
+        }
+    }
+    if !meets {
+        return (elements, spans);
+    }
+    rest.reverse();
+    cover(start.node);
+    while let Some((children, next, selected)) = rest.last_mut() {
+        let Some(&node) = children.get(*next) else {
+            rest.pop();
+            continue;
+        };
+        *next += 1;
+        let selected = *selected;
+        let place = cover(node);
+        let children = document.children(node);
+        if to_end.contains(&node) {
+            // nothing beside or after the way to the end is in the range
+            rest.clear();
+            let last = if node == end.node {
+                end.offset.min(children.len())
+            } else {
+                children.len()
+            };
+            rest.push((&children[..last], 0, false));
+            continue;
+        }
+        let element = document.element(node).is_some();
+        if element && !selected {
+            elements.push((place, node));
+        }
+        rest.push((children, 0, true));
+    }
+    (elements, spans)
+}
+
 // the least rectangle around two
 fn rect_around(a: Rect, b: Rect) -> Rect {
     let (left, top) = (a.x.min(b.x), a.y.min(b.y));
@@ -2680,53 +2766,17 @@ impl ScriptRuntime {
         let Some(measured) = self.measure() else {
             return Vec::new();
         };
-        let runs = measured.layout.text_runs();
-        let (order, elements, spans) = {
-            let document = self.document.borrow();
-            let root = document.tree_root(range.start.node);
-            let order = document
-                .descendants(root)
-                .enumerate()
-                .map(|(index, node)| (node, index))
-                .collect::<HashMap<_, _>>();
-            let elements = document
-                .descendants(root)
-                .filter(|&node| {
-                    document.element(node).is_some()
-                        && self.contained(node, range)
-                        && !document
-                            .parent(node)
-                            .is_some_and(|parent| self.contained(parent, range))
-                })
-                .collect::<Vec<_>>();
-            let span = |node: NodeId| -> Option<(usize, usize)> {
-                let length = document.node_length(node);
-                let from = if node == range.start.node {
-                    range.start.offset
-                } else {
-                    0
-                };
-                let to = if node == range.end.node {
-                    range.end.offset
-                } else {
-                    length
-                };
-                (node == range.start.node || node == range.end.node || self.contained(node, range))
-                    .then_some((from, to))
-            };
-            let spans = runs
-                .iter()
-                .map(|run| span(run.node).filter(|_| document.is_text(run.node)))
-                .collect::<Vec<_>>();
-            (order, elements, spans)
-        };
-        let place = |node: NodeId| order.get(&node).copied().unwrap_or(usize::MAX);
+        let (elements, spans) = range_parts(&self.document.borrow(), range);
+        let runs = measured
+            .layout
+            .text_runs_of(&self.document.borrow(), &spans);
+        drop(measured);
         let mut rects = Vec::new();
-        for element in elements {
+        for (place, element) in elements {
             rects.extend(
                 self.node_boxes(element)
                     .iter()
-                    .map(|geometry| (place(element), geometry.client)),
+                    .map(|geometry| (place, geometry.client)),
             );
         }
         // text measures with the page's fonts, which only layout and paint have active
@@ -2738,10 +2788,8 @@ impl ScriptRuntime {
         });
         let fonts = crate::font::active_fonts();
         let mut texts: Vec<(NodeId, Rect)> = Vec::new();
-        for (prose, span) in runs.iter().zip(spans) {
-            let Some((from, to)) = span else {
-                continue;
-            };
+        for prose in &runs {
+            let (_, from, to) = spans[&prose.node];
             let run = &prose.run;
             let length = run.text.encode_utf16().count();
             let prefix = run.prefix_units();
@@ -2801,7 +2849,7 @@ impl ScriptRuntime {
                 _ => texts.push((prose.node, rect)),
             }
         }
-        rects.extend(texts.into_iter().map(|(node, rect)| (place(node), rect)));
+        rects.extend(texts.into_iter().map(|(node, rect)| (spans[&node].0, rect)));
         // tree order, an element before the text inside it
         rects.sort_by_key(|(place, _)| *place);
         rects.into_iter().map(|(_, rect)| rect).collect()
@@ -5980,12 +6028,71 @@ fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElemen
 
 #[cfg(test)]
 mod tests {
-    use super::css_number;
+    use super::{css_number, range_parts};
     use crate::css::Stylesheet;
-    use crate::dom::Document;
+    use crate::dom::{Boundary, Document, LiveRange};
     use crate::script::{LayoutInputs, ScriptRuntime};
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn the_parts_of_a_range_are_those_its_boundary_points_give() {
+        let document = Document::parse(
+            "<div>ab<p>c<b></b><i>d<!--e--><u>f</u></i></p><br>g<s><q>h</q></s></div><p>i</p>",
+        )
+        .unwrap();
+        let root = document.descendants(document.root()).next().unwrap();
+        let nodes: Vec<_> = document.descendants(document.tree_root(root)).collect();
+        let points: Vec<_> = (nodes.iter())
+            .flat_map(|&node| {
+                (0..=document.node_length(node)).map(move |offset| Boundary { node, offset })
+            })
+            .collect();
+        let order = |a, b| document.compare_boundaries(a, b).unwrap();
+        let mut looked = 0;
+        for &start in &points {
+            for &end in &points {
+                if order(start, end).is_gt() {
+                    continue;
+                }
+                looked += 1;
+                let contained = |node| {
+                    let offset = document.node_length(node);
+                    order(Boundary { node, offset: 0 }, start).is_gt()
+                        && order(Boundary { node, offset }, end).is_lt()
+                };
+                let elements: Vec<_> = (nodes.iter().copied())
+                    .filter(|&node| document.element(node).is_some() && contained(node))
+                    .filter(|&node| !document.parent(node).is_some_and(contained))
+                    .collect();
+                let texts: Vec<_> = (nodes.iter().copied())
+                    .filter(|&node| document.is_text(node))
+                    .filter(|&node| node == start.node || node == end.node || contained(node))
+                    .map(|node| {
+                        let from = if node == start.node { start.offset } else { 0 };
+                        let length = document.node_length(node);
+                        let to = if node == end.node { end.offset } else { length };
+                        (node, from, to)
+                    })
+                    .collect();
+                let (found, spans) = range_parts(&document, LiveRange { start, end });
+                let mut spans: Vec<_> = spans.into_iter().collect();
+                spans.sort_by_key(|(_, (place, ..))| *place);
+                let place = |node| nodes.iter().position(|&other| other == node);
+                let mut together: Vec<_> = (found.iter().map(|&(place, node)| (place, node)))
+                    .chain(spans.iter().map(|&(node, (place, ..))| (place, node)))
+                    .collect();
+                together.sort_unstable_by_key(|(place, _)| *place);
+                assert!(together.is_sorted_by_key(|&(_, node)| place(node)));
+                let found: Vec<_> = found.into_iter().map(|(_, node)| node).collect();
+                let spans: Vec<_> = (spans.into_iter())
+                    .map(|(node, (_, from, to))| (node, from, to))
+                    .collect();
+                assert_eq!((found, spans), (elements, texts), "{start:?} to {end:?}");
+            }
+        }
+        assert!(looked > 500);
+    }
 
     #[test]
     fn css_numbers_print_as_percent_g_with_six_digits() {

@@ -6661,14 +6661,60 @@ impl LayoutDocument {
     // every painted prose run in tree order, translated to the viewport
     pub(crate) fn prose_runs(&self) -> Vec<ProseRun> {
         let mut runs = Vec::new();
-        collect_prose_runs(&self.root, (0.0, 0.0), true, &mut Vec::new(), &mut runs);
+        collect_prose_runs(
+            &self.root,
+            (0.0, 0.0),
+            true,
+            None,
+            &mut Vec::new(),
+            &mut runs,
+        );
         runs
     }
 
     // every text run in tree order, translated to the viewport, selectable or not
     pub(crate) fn text_runs(&self) -> Vec<ProseRun> {
         let mut runs = Vec::new();
-        collect_prose_runs(&self.root, (0.0, 0.0), false, &mut Vec::new(), &mut runs);
+        collect_prose_runs(
+            &self.root,
+            (0.0, 0.0),
+            false,
+            None,
+            &mut Vec::new(),
+            &mut runs,
+        );
+        runs
+    }
+
+    // the runs of some text nodes, without a look at the rest of the page
+    pub(crate) fn text_runs_of(
+        &self,
+        document: &Document,
+        texts: &HashMap<NodeId, (usize, usize, usize)>,
+    ) -> Vec<ProseRun> {
+        let mut above = crate::hashing::HashSet::default();
+        for &text in texts.keys() {
+            add_all_above(document, text, &mut above);
+        }
+        let mut runs = Vec::new();
+        collect_prose_runs(
+            &self.root,
+            (0.0, 0.0),
+            false,
+            Some(&TextsWanted { texts, above }),
+            &mut Vec::new(),
+            &mut runs,
+        );
+        if cfg!(feature = "recheck") {
+            let all = self.text_runs().into_iter();
+            let places = |run: ProseRun| (run.node, run.run.x, run.run.y);
+            assert!(
+                all.filter(|run| texts.contains_key(&run.node))
+                    .map(places)
+                    .eq(runs.iter().cloned().map(places)),
+                "text stands outside the boxes above it"
+            );
+        }
         runs
     }
 }
@@ -7287,10 +7333,28 @@ fn collect_control_at(
     }
 }
 
+// some text nodes, and all nodes their boxes can stand in
+struct TextsWanted<'a> {
+    texts: &'a HashMap<NodeId, (usize, usize, usize)>,
+    above: crate::hashing::HashSet<NodeId>,
+}
+
+// a node and every node whose box may hold its own
+fn add_all_above(document: &Document, node: NodeId, above: &mut crate::hashing::HashSet<NodeId>) {
+    let mut waiting = vec![node];
+    while let Some(node) = waiting.pop() {
+        if above.insert(node) {
+            waiting.extend(document.parent(node));
+            waiting.extend(flat_parent(document, node));
+        }
+    }
+}
+
 fn collect_prose_runs(
     layout_box: &LayoutBox,
     ancestor_offset: (f32, f32),
     selectable_only: bool,
+    within: Option<&TextsWanted<'_>>,
     transforms: &mut Vec<crate::transform::Matrix>,
     found: &mut Vec<ProseRun>,
 ) {
@@ -7307,6 +7371,9 @@ fn collect_prose_runs(
         let Some(node) = run.node else {
             continue;
         };
+        if within.is_some_and(|within| !within.texts.contains_key(&node)) {
+            continue;
+        }
         // a blank run stands for nothing in the source unless its spaces are kept ones
         if run.source_len == 0 && run.text.trim().is_empty() {
             continue;
@@ -7324,7 +7391,9 @@ fn collect_prose_runs(
         });
     }
     for child in &layout_box.children {
-        collect_prose_runs(child, offset, selectable_only, transforms, found);
+        if within.is_none_or(|within| within.above.contains(&child.node)) {
+            collect_prose_runs(child, offset, selectable_only, within, transforms, found);
+        }
     }
     if layout_box.transform.is_some() {
         transforms.pop();
@@ -7518,13 +7587,7 @@ impl LayoutDocument {
         inside: &crate::hashing::HashSet<NodeId>,
     ) -> HashMap<NodeId, Vec<BoxGeometry>> {
         let mut above = crate::hashing::HashSet::default();
-        let mut waiting = vec![target];
-        while let Some(node) = waiting.pop() {
-            if above.insert(node) {
-                waiting.extend(document.parent(node));
-                waiting.extend(flat_parent(document, node));
-            }
-        }
+        add_all_above(document, target, &mut above);
         let mut boxes: HashMap<NodeId, Vec<BoxGeometry>> = HashMap::default();
         walk_boxes(
             &self.root,
