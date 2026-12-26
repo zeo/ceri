@@ -31399,6 +31399,25 @@ mod tests {
     }
 
     #[test]
+    fn a_media_query_list_only_its_listener_knows_still_answers() {
+        let mut runtime = ScriptRuntime::new(document("<p></p>"));
+        runtime
+            .execute(
+                "matchMedia('(min-width: 5000px)').addEventListener('change', event => console.log(event.matches));
+                matchMedia('(min-width: 5000px)').onchange = event => console.log(event.matches);
+                matchMedia('(min-width: 5000px)');",
+            )
+            .expect("the script should run");
+        runtime.collect_garbage();
+        runtime.viewport.width = 6000.0;
+        runtime
+            .evaluate_media_queries()
+            .expect("the queries should be answered");
+        assert_eq!(runtime.logs(), ["true", "true"]);
+        assert_eq!(runtime.media_queries.len(), 2);
+    }
+
+    #[test]
     fn stored_records_outlive_collections_while_their_events_run() {
         let mut runtime = ScriptRuntime::new(document("<p></p>"));
         runtime
