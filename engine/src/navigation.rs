@@ -13612,6 +13612,64 @@ r.join('|')"#
     }
 
     #[test]
+    fn intersection_observers_see_only_what_is_rendered_and_not_cut_off() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>body { margin: 0 } div { height: 20px } .none { display: none } #scroller { height: 100px; overflow: auto } .empty { height: 0; overflow: hidden }</style>
+            <div class="none"><div id="hidden"></div></div>
+            <div id="scroller"><div id="inside"></div><div style="height: 200px"></div><div id="below"></div></div>
+            <div class="empty"><div id="cut"></div></div>
+            <div class="empty"><div id="escaped" style="position: absolute"></div></div>
+            <div style="height: auto"><div></div><span id="sentinel"></span></div>
+            <div style="height: 2000px"></div><div><span id="last"></span></div>
+            <p id="status">idle</p><script>
+                globalThis.log = [];
+                const watch = (name, ids, options) => {
+                    const observer = new IntersectionObserver((entries) => entries.forEach((entry) =>
+                        log.push(name + ":" + entry.target.id + ":" + entry.isIntersecting)), options);
+                    ids.forEach((id) => observer.observe(document.getElementById(id)));
+                };
+                watch("page", ["hidden", "inside", "below", "cut", "escaped", "sentinel", "last"]);
+                watch("some", ["cut", "inside"], { threshold: 0.01 });
+                watch("list", ["inside", "below", "escaped"], { root: document.getElementById("scroller") });
+                globalThis.report = () => document.getElementById("status").textContent = log.join(" ");
+            </script>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("observer page should load");
+        browser.advance_time(16).expect("rendering step");
+        let page = browser.page.as_mut().expect("page should be loaded");
+        page.runtime
+            .execute(r#"log.push("|"); document.getElementById("scroller").scrollTop = 200;"#)
+            .expect("the list should scroll");
+        browser.advance_time(16).expect("rendering step");
+        let page = browser.page.as_mut().expect("page should be loaded");
+        page.runtime
+            .execute("report();")
+            .expect("report should run");
+        let document = browser.document().expect("document should exist");
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").expect("status");
+        assert_eq!(
+            document.element_text_content(status).as_deref(),
+            Some(
+                "page:hidden:false page:inside:true page:below:false page:cut:true \
+                 page:escaped:true page:sentinel:true page:last:false some:cut:false \
+                 some:inside:true list:inside:true list:below:false list:escaped:false | \
+                 page:inside:false page:below:true some:inside:false list:inside:false \
+                 list:below:true"
+            )
+        );
+    }
+
+    #[test]
     fn scripts_find_what_a_page_skips_for_being_out_of_view() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } section { content-visibility: auto; contain-intrinsic-size: auto 100px } section div { height: 20px } .none { display: none }</style>

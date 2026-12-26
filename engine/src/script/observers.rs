@@ -4,8 +4,9 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_obj
 use super::operations::{is_callable, is_primitive, plain_object};
 use super::realm::{Builder, Native};
 use super::*;
+use crate::css::{ContentVisibility, Display, Position};
 use crate::dom::{Mutation, MutationEntry};
-use crate::layout::Rect;
+use crate::layout::{BoxGeometry, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObserverKind {
@@ -176,6 +177,40 @@ fn intersect(left: Rect, right: Rect) -> Option<Rect> {
         width: right_edge - x,
         height: bottom - y,
     })
+}
+
+// the part of a rectangle within the padding box of one that cuts what it holds
+fn clipped(rect: Rect, holder: &BoxGeometry) -> Option<Rect> {
+    let port = padding_box(holder);
+    let limits = Rect {
+        x: if holder.clips[0] { port.x } else { rect.x },
+        y: if holder.clips[1] { port.y } else { rect.y },
+        width: if holder.clips[0] {
+            port.width
+        } else {
+            rect.width
+        },
+        height: if holder.clips[1] {
+            port.height
+        } else {
+            rect.height
+        },
+    };
+    intersect(rect, limits)
+}
+
+// the room inside a box's borders and scrollbars, or all of a transformed box
+fn padding_box(geometry: &BoxGeometry) -> Rect {
+    if geometry.transform.is_some() {
+        return geometry.client;
+    }
+    let (port, border) = (geometry.scrollport, geometry.border);
+    Rect {
+        x: port.x + border.left,
+        y: port.y + border.top,
+        width: (port.width - border.left - border.right).max(0.0),
+        height: (port.height - border.top - border.bottom).max(0.0),
+    }
 }
 
 fn size_object(width: f32, height: f32) -> Value {
@@ -835,35 +870,141 @@ impl ScriptRuntime {
         entries
     }
 
+    // where the root of an observer and an element are, and the part of the element that shows
+    // in the root; none for an element that is not rendered or not in the root
+    fn sight(
+        &mut self,
+        node: NodeId,
+        root: Option<NodeId>,
+        margin: [(f32, bool); 4],
+    ) -> Option<(Rect, Rect, Option<Rect>)> {
+        if !self.document.borrow().is_connected(node) || self.displays_contents(node) {
+            return None;
+        }
+        let page = self.document.borrow().root();
+        let element_root = root.filter(|&root| root != page);
+        let root_box = match element_root {
+            Some(root) => {
+                let geometry = *self.node_boxes(root).first()?;
+                match geometry.clips {
+                    [false, false] => geometry.client,
+                    _ => padding_box(&geometry),
+                }
+            }
+            None => {
+                let (port, _) = self.measure_layout()?.page_sizes();
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: port.width,
+                    height: port.height,
+                }
+            }
+        };
+        let target = self.bounding_box(node).or_else(|| self.empty_place(node))?;
+        let holders: Vec<NodeId> = self.document.borrow().event_ancestors(node).collect();
+        let mut seen = Some(target);
+        let mut position = self
+            .node_boxes(node)
+            .first()
+            .map_or(Position::Static, |geometry| geometry.position);
+        let mut within = element_root.is_none();
+        for holder in holders {
+            if position == Position::Fixed {
+                break;
+            }
+            let boxes = self.node_boxes(holder);
+            let Some(geometry) = boxes.first() else {
+                continue;
+            };
+            let places = position != Position::Absolute || geometry.contains_absolute;
+            if element_root == Some(holder) {
+                within = places;
+                break;
+            }
+            if places {
+                if !geometry.inline {
+                    seen = seen.and_then(|seen| clipped(seen, geometry));
+                }
+                position = geometry.position;
+            }
+        }
+        if !within {
+            return None;
+        }
+        let side = |(value, percent): (f32, bool), extent: f32| {
+            if percent {
+                value / 100.0 * extent
+            } else {
+                value
+            }
+        };
+        let [top, right, bottom, left] = margin;
+        let (top, bottom) = (side(top, root_box.height), side(bottom, root_box.height));
+        let (left, right) = (side(left, root_box.width), side(right, root_box.width));
+        let root = Rect {
+            x: root_box.x - left,
+            y: root_box.y - top,
+            width: root_box.width + left + right,
+            height: root_box.height + top + bottom,
+        };
+        let overlap = seen.and_then(|seen| intersect(seen, root));
+        Some((root, target, overlap))
+    }
+
+    // where an inline element with nothing in it stands: it makes no box, but pages put one
+    // after a list to learn when its end comes into view
+    fn empty_place(&self, node: NodeId) -> Option<Rect> {
+        let shown = |node: NodeId| {
+            self.with_style(node, |style, _| {
+                (style.display != Display::None
+                    && style.content_visibility == ContentVisibility::Visible)
+                    .then_some(style.display)
+            })
+            .flatten()
+        };
+        if shown(node)? != Display::Inline {
+            return None;
+        }
+        let (before, holders) = {
+            let document = self.document.borrow();
+            let siblings = document
+                .parent(node)
+                .map(|parent| document.children(parent));
+            let siblings = siblings.into_iter().flatten().copied();
+            let mut before: Vec<_> = siblings.take_while(|&sibling| sibling != node).collect();
+            before.reverse();
+            let holders = document.event_ancestors(node);
+            (
+                before,
+                holders
+                    .take_while(|&holder| document.element(holder).is_some())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut start = None;
+        for holder in holders {
+            shown(holder)?;
+            if let Some(rect) = self.bounding_box(holder) {
+                start = Some((rect.x, rect.y));
+                break;
+            }
+        }
+        let (x, top) = start?;
+        let y = before
+            .into_iter()
+            .find_map(|sibling| self.bounding_box(sibling))
+            .map_or(top, |rect| rect.y + rect.height);
+        Some(Rect {
+            x,
+            y,
+            width: 0.0,
+            height: 0.0,
+        })
+    }
+
     fn intersection_entries(&mut self, id: u32) -> Vec<Value> {
         let config = self.observers[&id].intersection.clone();
-        let root = match config.root {
-            Some(root) => self.bounding_box(root),
-            None => Some(Rect {
-                x: 0.0,
-                y: 0.0,
-                width: self.viewport.width,
-                height: self.viewport.height,
-            }),
-        };
-        let root = root.map(|root| {
-            let side = |(value, percent): (f32, bool), extent: f32| {
-                if percent {
-                    value / 100.0 * extent
-                } else {
-                    value
-                }
-            };
-            let [top, right, bottom, left] = config.margin;
-            let (top, bottom) = (side(top, root.height), side(bottom, root.height));
-            let (left, right) = (side(left, root.width), side(right, root.width));
-            Rect {
-                x: root.x - left,
-                y: root.y - top,
-                width: root.width + left + right,
-                height: root.height + top + bottom,
-            }
-        });
         let nodes = self.observers[&id]
             .observations
             .iter()
@@ -871,27 +1012,29 @@ impl ScriptRuntime {
             .collect::<Vec<_>>();
         let mut entries = Vec::new();
         for (index, node) in nodes.into_iter().enumerate() {
-            // one that is not shown has no box, and is seen nowhere
-            let shown = self
-                .bounding_box(node)
-                .or_else(|| self.empty_inline_place(node));
-            let target = shown.unwrap_or_default();
-            let overlap = root
-                .zip(shown)
-                .and_then(|(root, target)| intersect(target, root))
-                .and_then(|part| self.left_by_clips(node, config.root, part));
-            let intersecting = overlap.is_some();
+            let sight = match self.read_frame(node, |runtime, nodes| {
+                let root = match config.root {
+                    Some(root) => Some(nodes.copy(root)?),
+                    None => None,
+                };
+                runtime.sight(nodes.copy(node)?, root, config.margin)
+            }) {
+                Some(sight) => sight,
+                None => self.sight(node, config.root, config.margin),
+            };
+            let (root, target, overlap) = sight.unwrap_or_default();
             let area = target.width * target.height;
             let ratio = match overlap {
                 Some(overlap) if area > 0.0 => f64::from(overlap.width * overlap.height / area),
                 Some(_) => 1.0,
                 None => 0.0,
             };
-            let threshold_index = config
+            let reached = config
                 .thresholds
                 .iter()
-                .position(|&threshold| threshold > ratio)
-                .unwrap_or(config.thresholds.len()) as i64;
+                .take_while(|&&threshold| threshold <= ratio);
+            let threshold_index = overlap.map_or(0, |_| reached.count()) as i64;
+            let intersecting = threshold_index > 0;
             let Some(Observation::Intersection {
                 previous_index,
                 previous_intersecting,
@@ -910,10 +1053,7 @@ impl ScriptRuntime {
             *previous_intersecting = intersecting;
             let entry = plain_object([
                 ("time".to_string(), Value::Number(self.clock as f64)),
-                (
-                    "rootBounds".to_string(),
-                    root.map_or(Value::Null, |rect| self.rect_object(rect)),
-                ),
+                ("rootBounds".to_string(), self.rect_object(root)),
                 ("boundingClientRect".to_string(), self.rect_object(target)),
                 (
                     "intersectionRect".to_string(),
