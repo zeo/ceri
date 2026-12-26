@@ -3776,6 +3776,17 @@ pub(crate) fn clock_reads() -> u64 {
     CLOCK_READS.with(std::cell::Cell::get)
 }
 
+// does work whose reports are about something other than what is being worked out around it
+fn without_reports<T>(work: impl FnOnce() -> T) -> T {
+    let (moments, clock) = (moment_reports(), clock_reads());
+    let wake = ANIMATION_WAKE.with(std::cell::Cell::get);
+    let done = work();
+    MOMENT_REPORTS.with(|reports| reports.set(moments));
+    CLOCK_READS.with(|reads| reads.set(clock));
+    ANIMATION_WAKE.with(|current| current.set(wake));
+    done
+}
+
 fn note_animation_wake(delay: u64) {
     report_clock_read();
     ANIMATION_WAKE
@@ -13709,8 +13720,9 @@ impl Stylesheet {
                         || !context.state.script_animations.contains_key(&node))
                     && !has_node_transition(context.state, node)
             });
+        // whether the style moves with the parent's is known once it has been worked out
         let inherited = (eligible && takes_from_parent(&cascaded))
-            .then(|| self.parent_style(&context))
+            .then(|| without_reports(|| self.parent_style(&context)))
             .flatten();
         let cascade_key = eligible.then(|| {
             let key = CascadeStyleKey {
@@ -42662,6 +42674,37 @@ mod tests {
         let moving = sheet.style_for(document_context(&document, find("b"), &state));
         assert_eq!(moving.padding.left.resolve(0.0, 16.0), Some(10.0));
         assert!(moment_reports() > reports);
+    }
+
+    #[test]
+    fn a_style_that_takes_nothing_moving_from_its_parent_does_not_move_with_it() {
+        let sheet = Stylesheet::parse(
+            "div { animation: grow 1s linear infinite; padding-left: 3px } \
+             @keyframes grow { from { width: 5px } to { width: 10px } } \
+             p { padding: inherit; padding: 9px; cursor: inherit } b { width: inherit }",
+        )
+        .unwrap();
+        let document = Document::parse_markup("<div><p></p><b></b></div>").unwrap();
+        let find = |name: &str| {
+            document
+                .connected_elements()
+                .find(|(_, element)| element.name == name)
+                .unwrap()
+                .0
+        };
+        let mut state = StyleState {
+            clock: 500,
+            ..StyleState::default()
+        };
+        sheet.populate_custom_properties(&document, &mut state);
+        let _memo = memoize_styles();
+        for _ in 0..2 {
+            let reports = moment_reports();
+            sheet.style_for_rc(document_context(&document, find("p"), &state));
+            assert_eq!(moment_reports(), reports);
+            sheet.style_for_rc(document_context(&document, find("b"), &state));
+            assert!(moment_reports() > reports);
+        }
     }
 
     #[test]
