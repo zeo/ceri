@@ -1325,6 +1325,11 @@ impl Document {
             NodeId::new(index, 0)
         };
         if is_sheet_candidate {
+            if self.sheet_candidates.len() == self.sheet_candidates.capacity() {
+                let mut candidates = std::mem::take(&mut self.sheet_candidates);
+                candidates.retain(|&node| self.contains(node));
+                self.sheet_candidates = candidates;
+            }
             self.sheet_candidates.push(id);
         }
         if orphan {
