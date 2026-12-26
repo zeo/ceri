@@ -26,6 +26,8 @@ use crate::web_audio::{
 };
 
 const MAX_CHANNELS: u32 = 32;
+// 1 GiB of samples, an hour and a half of stereo sound
+const MAX_BUFFER_SAMPLES: u64 = 1 << 28;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AudioClass {
@@ -2743,9 +2745,21 @@ impl ScriptRuntime {
             ));
         }
         self.check_rate(rate)?;
+        self.check_samples(channels, length)?;
         let channels = vec![vec![0.0; length as usize]; channels as usize];
         let state = AudioObject::Buffer(BufferState::new(rate as f32, channels));
         Ok(Value::Object(self.new_audio_object_with(prototype, state)))
+    }
+
+    // more than memory would hold ends as an error the page can catch
+    fn check_samples(&mut self, channels: u32, length: u32) -> Result<(), ScriptError> {
+        if u64::from(channels) * u64::from(length) <= MAX_BUFFER_SAMPLES {
+            return Ok(());
+        }
+        Err(self.audio_error(
+            "NotSupportedError",
+            &format!("A buffer of {channels} channels of {length} frames is too large."),
+        ))
     }
 
     fn check_rate(&mut self, rate: f64) -> Result<(), ScriptError> {
@@ -3560,6 +3574,7 @@ impl ScriptRuntime {
             ));
         }
         self.check_rate(rate)?;
+        self.check_samples(channels, length)?;
         let offline = Box::new(Offline {
             channels: channels as usize,
             length: length as usize,
@@ -6704,5 +6719,26 @@ mod tests {
             .expect("idle WorkletHost::drop must not deadlock");
         dropper.join().expect("idle dropper thread");
         drop(idle_tx);
+    }
+
+    #[test]
+    fn buffers_too_large_for_memory_are_refused() {
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(
+            Document::parse_markup("<p>audio</p>").expect("document should parse"),
+        )));
+        runtime
+            .execute(
+                r#"
+                const context = new OfflineAudioContext(1, 1, 48000);
+                for (const make of [
+                    () => context.createBuffer(32, 4294967295, 48000),
+                    () => new OfflineAudioContext(32, 4294967295, 48000),
+                ]) {
+                    try { make(); console.log("made"); } catch (error) { console.log(error.name); }
+                }
+                "#,
+            )
+            .expect("audio script should run");
+        assert_eq!(runtime.logs(), ["NotSupportedError", "NotSupportedError"]);
     }
 }
