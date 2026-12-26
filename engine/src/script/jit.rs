@@ -5123,6 +5123,25 @@ unsafe fn try_fast_leaf_array(
                     return true;
                 }
             }
+            super::arrays::ArrayMethod::Shift => {
+                if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
+                    && let Some(array) = heap.array_mut(arr_h)
+                    && array.is_plain_in((*ctx.rt).active_realm)
+                    && (&*ctx.rt).array_protos_clean(heap)
+                {
+                    let value = if array.values.is_empty() {
+                        Value::Undefined
+                    } else {
+                        array.values.remove(0).filled()
+                    };
+                    for i in arg_start..sp_len {
+                        drop_slot_fast(stack_ptr.add(i));
+                    }
+                    std::ptr::write(stack_ptr.add(return_base), value);
+                    ctx.sp = stack_ptr.add(return_base + 1);
+                    return true;
+                }
+            }
             super::arrays::ArrayMethod::Push => {
                 if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
                     && let Some(array) = heap.array_mut(arr_h)
@@ -5501,6 +5520,8 @@ unsafe fn try_fast_leaf_collection(
                     | CM::Clear(CK::Map)
                     | CM::Size(CK::Map),
                 )
+                | (ObjectClass::WeakMap(col), CM::Get(CK::WeakMap) | CM::Has(CK::WeakMap))
+                | (ObjectClass::WeakSet(col), CM::Has(CK::WeakSet))
                 | (
                     ObjectClass::Set(col),
                     CM::Has(CK::Set)
@@ -6360,6 +6381,132 @@ extern "sysv64-unwind" fn leaf_call_dom(
     }
 }
 
+// the answer of a built-in function over plain values, None when finding it could run script or throw
+fn plain_native_value(
+    rt: &mut ScriptRuntime,
+    heap: &Heap,
+    native: &Native,
+    this: &Value,
+    arguments: &[Value],
+) -> Option<Value> {
+    use super::dates::DateMethod as DM;
+    use super::numbers::MathFunction;
+    use super::reflect::ReflectMethod;
+    let first = arguments.first().unwrap_or(&Value::Undefined);
+    let object_ref = |value: &Value| match value {
+        // safety: nothing below runs script while the object is borrowed
+        Value::Object(handle) => unsafe { heap.object_ref(handle) },
+        _ => None,
+    };
+    Some(match native {
+        Native::ObjectIs => {
+            let second = arguments.get(1).unwrap_or(&Value::Undefined);
+            Value::Bool(super::operations::same_value(first, second))
+        }
+        Native::BooleanConstructor => Value::Bool(super::operations::is_truthy(first)),
+        Native::GlobalIsNaN | Native::GlobalIsFinite => {
+            let Value::Number(number) = first else {
+                return None;
+            };
+            Value::Bool(match native {
+                Native::GlobalIsNaN => number.is_nan(),
+                _ => number.is_finite(),
+            })
+        }
+        Native::NumberIsNaN => Value::Bool(matches!(first, Value::Number(n) if n.is_nan())),
+        Native::NumberIsFinite => Value::Bool(matches!(first, Value::Number(n) if n.is_finite())),
+        Native::NumberIsInteger => {
+            Value::Bool(matches!(first, Value::Number(n) if n.is_finite() && fast_trunc(*n) == *n))
+        }
+        Native::NumberToString => match (this, first) {
+            (Value::Number(number), Value::Undefined) => {
+                Value::String(super::operations::number_to_string(*number).into())
+            }
+            _ => return None,
+        },
+        Native::StringConstructor => match arguments.first()? {
+            Value::String(text) => Value::String(text.clone()),
+            Value::Number(number) => {
+                Value::String(super::operations::number_to_string(*number).into())
+            }
+            _ => return None,
+        },
+        Native::Math(function)
+            if !matches!(function, MathFunction::SumPrecise)
+                && arguments.iter().all(|a| matches!(a, Value::Number(_))) =>
+        {
+            return rt.call_math(*function, arguments.to_vec()).ok();
+        }
+        Native::Date(
+            method @ (DM::GetTime | DM::Get(..) | DM::GetDay(_) | DM::GetTimezoneOffset),
+        ) if matches!(object_ref(this)?.class, ObjectClass::Date(_)) => {
+            return rt.call_date(*method, this.clone(), Vec::new(), None).ok();
+        }
+        Native::ObjectIsExtensible => {
+            let object = object_ref(first)?;
+            if (object.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                return None;
+            }
+            Value::Bool(object.extensible)
+        }
+        Native::Reflect(ReflectMethod::Get) => {
+            let Some(Value::String(key)) = arguments.get(1) else {
+                return None;
+            };
+            match object_ref(first)?.own_data_or_getter_or_missing(heap, key)? {
+                IcGetHit::Value(value) => value,
+                IcGetHit::Missing => Value::Undefined,
+                IcGetHit::Getter(_) => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+unsafe fn try_fast_leaf_plain(
+    ctx: &mut JitCtx,
+    heap: &Heap,
+    native: &Native,
+    call: LeafCall,
+) -> bool {
+    unsafe {
+        let stack_ptr = ctx.stack_ptr;
+        let this = if call.is_method {
+            &*stack_ptr.add(call.return_base)
+        } else {
+            &Value::Undefined
+        };
+        let arguments = std::slice::from_raw_parts(stack_ptr.add(call.arg_start), call.count);
+        let Some(result) = plain_native_value(&mut *ctx.rt, heap, native, this, arguments) else {
+            return false;
+        };
+        for i in call.return_base..call.sp_len {
+            drop_slot_fast(stack_ptr.add(i));
+        }
+        std::ptr::write(stack_ptr.add(call.return_base), result);
+        ctx.sp = stack_ptr.add(call.return_base + 1);
+        true
+    }
+}
+
+#[inline(never)]
+extern "sysv64-unwind" fn leaf_call_plain(
+    ctx: *mut JitCtx,
+    count: u32,
+    method: u32,
+    native_ptr: *const Native,
+) -> u32 {
+    unsafe {
+        let ctx = &mut *ctx;
+        let Some(call) = prep_leaf_call(ctx, count, method != 0) else {
+            return 0;
+        };
+        let heap = &*ctx.heap;
+        u32::from(try_fast_leaf_plain(ctx, heap, &*native_ptr, call))
+    }
+}
+
 extern "sysv64-unwind" fn helper_rem_f64(a: f64, b: f64) -> f64 {
     a % b
 }
@@ -6368,6 +6515,7 @@ extern "sysv64-unwind" fn helper_rem_f64(a: f64, b: f64) -> f64 {
 fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8> {
     use super::arrays::ArrayMethod as AM;
     use super::collections::CollectionMethod as CM;
+    use super::dates::DateMethod as DM;
     use super::strings::StringMethod as SM;
     match native {
         Native::ArrayIsArray
@@ -6383,15 +6531,14 @@ fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8
         | Native::Math(_)
         | Native::FunctionBind
         | Native::ObjectHasOwnProperty
-        | Native::Date(super::dates::DateMethod::Now) => {
-            Some(leaf_call_object_math as *const () as *const u8)
-        }
+        | Native::Date(DM::Now) => Some(leaf_call_object_math as *const () as *const u8),
         Native::ObjectAssign if is_method => {
             Some(leaf_call_object_assign as *const () as *const u8)
         }
         Native::Array(
             AM::Pop
             | AM::Push
+            | AM::Shift
             | AM::IndexOf
             | AM::Includes
             | AM::Join
@@ -6435,6 +6582,20 @@ fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8
         }
         Native::Dom(member) if is_method && member.is_hot() => {
             Some(leaf_call_dom as *const () as *const u8)
+        }
+        Native::ObjectIs
+        | Native::ObjectIsExtensible
+        | Native::BooleanConstructor
+        | Native::GlobalIsNaN
+        | Native::GlobalIsFinite
+        | Native::NumberIsNaN
+        | Native::NumberIsFinite
+        | Native::NumberIsInteger
+        | Native::NumberToString
+        | Native::StringConstructor
+        | Native::Date(DM::GetTime | DM::Get(..) | DM::GetDay(_) | DM::GetTimezoneOffset)
+        | Native::Reflect(super::reflect::ReflectMethod::Get) => {
+            Some(leaf_call_plain as *const () as *const u8)
         }
         _ => None,
     }
@@ -6490,6 +6651,8 @@ unsafe fn try_fast_leaf_native(
             | Native::ObjectHasOwnProperty
             | Native::Date(super::dates::DateMethod::Now) => {
                 try_fast_leaf_object_math(ctx, heap, native_ref, call)
+                    || matches!(native_ref, Native::Math(_))
+                        && try_fast_leaf_plain(ctx, heap, native_ref, call)
             }
             Native::ObjectAssign if is_method => try_fast_leaf_object_assign(ctx, heap, call),
             Native::Array(method) if is_method => try_fast_leaf_array(ctx, heap, *method, call),
@@ -6512,7 +6675,7 @@ unsafe fn try_fast_leaf_native(
             ),
             Native::String(method) if is_method => try_fast_leaf_string(ctx, *method, call),
             Native::Dom(member) if is_method => try_fast_leaf_dom(ctx, *member, call),
-            _ => false,
+            _ => try_fast_leaf_plain(ctx, heap, native_ref, call),
         }
     }
 }
@@ -16884,5 +17047,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "item_7|item_7|item_64|item_-1|0123456789abcdefg1|é_3");
+    }
+
+    #[test]
+    fn plain_builtins_answer_the_same_in_compiled_code() {
+        let out = run_js(
+            r#"
+            const weak = new WeakMap(), key = {}, day = new Date(2020, 1, 3, 4, 5, 6);
+            weak.set(key, 'held');
+            function hot(i) {
+                const queue = [i, , i + 2], own = { get g() { return this.v; }, v: i };
+                return [
+                    Object.is(NaN, NaN), Object.is(0, -0), Object.is('a' + i, 'a' + i), Object.is(),
+                    isNaN(i), isNaN('x'), isNaN(undefined), isFinite('12'), Number.isInteger(i + 0.5),
+                    (i).toString(), (255).toString(16), String(i), String(), String(null), Boolean(''),
+                    Math.max(1, i, 3), Math.max(), Math.pow(2, 5), Math.hypot(3, 4),
+                    queue.shift() === i, queue.shift(), queue.length, [].shift(),
+                    weak.get(key), weak.get(own), weak.has(key),
+                    day.getHours(), day.getDay(), day.valueOf() === +day,
+                    Reflect.get(own, 'v') === i, Reflect.get(own, 'g', { v: 'r' }), Reflect.get(own, 'no'),
+                    Object.isExtensible(own), Object.isExtensible(Object.freeze({})), Object.isExtensible(1),
+                ].map(String).join().replaceAll(String(i), '#');
+            }
+            const seen = new Set();
+            for (let i = 1000; i < 1400; i++) seen.add(hot(i));
+            document.getElementById("out").textContent = [...seen].join(" / ");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "true,false,true,true,false,true,true,true,false,#,ff,#,,null,false,#,-Infinity,32,5,\
+             true,undefined,1,undefined,held,undefined,true,4,1,true,true,r,undefined,true,false,false"
+        );
+    }
+
+    #[test]
+    fn compiled_for_in_follows_changes_and_proxies() {
+        let out = run_js(
+            r#"
+            const proxy = new Proxy({ p: 1, q: 2 }, { ownKeys: () => ['q', 'p'] });
+            function names(o, step) {
+                let out = '';
+                for (const k in o) { out += k; if (step) step(o, k); }
+                return out;
+            }
+            const drop = (o, k) => { if (k === 'a') { delete o.b; o.d = 1; } };
+            const seen = new Set();
+            for (let i = 0; i < 400; i++) {
+                seen.add([
+                    names({ b: 1, a: 2, 1: 3 }), names({ a: 1, b: 2, c: 3 }, drop), names(proxy),
+                    names(Object.create({ up: 1 }, { own: { value: 1 } })),
+                    names(new String('xy')), names([7, 8]), names(null),
+                ].join());
+            }
+            document.getElementById("out").textContent = [...seen].join(" / ");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "1ba,ac,qp,up,01,01,");
     }
 }
