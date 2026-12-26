@@ -75,7 +75,7 @@ impl Drop for Scope {
 impl Scope {
     #[allow(clippy::new_ret_no_self)]
     pub(super) fn new(layout: Rc<Layout>, parent: Option<ScopeRef>) -> ScopeRef {
-        let slots = vec![Value::Undefined; layout.names.len()];
+        let slots = super::heap::scope_slots(layout.names.len());
         Self::new_with_slots(layout, parent, slots)
     }
 

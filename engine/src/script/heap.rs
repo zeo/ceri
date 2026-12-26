@@ -33,6 +33,8 @@ const NURSERY_THRESHOLD: usize = 524_288;
 const MINIMUM_THRESHOLD: usize = 524_288;
 // how many entries ahead of itself a sweep asks for memory
 const SWEEP_AHEAD: usize = 16;
+// how many values ahead of a new one memory is asked for
+const MAKE_AHEAD: usize = 6;
 
 #[derive(Debug)]
 pub(super) struct BorrowError;
@@ -158,10 +160,17 @@ impl<T> Drop for Slab<T> {
 impl<T> Slab<T> {
     #[inline(always)]
     fn alloc(&self, value: T) -> (u32, u32) {
-        let index = match unsafe { (&mut *self.free_list.get()).pop() } {
+        let free_list = unsafe { &mut *self.free_list.get() };
+        let index = match free_list.pop() {
             Some(index) => index,
             None => self.grow(),
         };
+        // collections are rare enough for the memory of what they freed to have left the caches
+        if let Some(&soon) = free_list.iter().nth_back(MAKE_AHEAD) {
+            let base =
+                unsafe { *(&*self.chunks.get()).get_unchecked(soon as usize >> CHUNK_SHIFT) };
+            fetch_ahead(base.wrapping_add(soon as usize & CHUNK_MASK));
+        }
         let chunk = (index as usize) >> CHUNK_SHIFT;
         let offset = (index as usize) & CHUNK_MASK;
         let entry = unsafe {
@@ -822,6 +831,9 @@ impl Heap {
     #[inline(always)]
     pub(super) fn pop_prop_slot4(&self) -> std::ptr::NonNull<super::object::Slot> {
         let pool = unsafe { &mut *self.prop_slot4_pool.get() };
+        if let Some(&soon) = pool.iter().nth_back(MAKE_AHEAD) {
+            fetch_ahead(soon);
+        }
         if let Some(ptr) = pool.pop() {
             // safety: pooled pointers are non-null allocations of capacity 4
             return unsafe { std::ptr::NonNull::new_unchecked(ptr) };
@@ -874,8 +886,11 @@ impl Heap {
     #[inline(always)]
     fn pop_slot_vec(&self, len: usize) -> Vec<Value> {
         if let Some((bucket, cap)) = slot_bucket(len) {
-            let pools = unsafe { &mut *self.slot_pool.get() };
-            if let Some(reused) = pools[bucket].pop() {
+            let pool = unsafe { &mut (*self.slot_pool.get())[bucket] };
+            if let Some(soon) = pool.iter().nth_back(MAKE_AHEAD) {
+                fetch_ahead(soon.as_ptr());
+            }
+            if let Some(reused) = pool.pop() {
                 debug_assert!(reused.capacity() >= len);
                 return reused;
             }
@@ -990,7 +1005,8 @@ impl Heap {
             && cap >= expected
         {
             let pool = unsafe { &mut (*self.slot_pool.get())[bucket] };
-            if pool.len() < 4096 {
+            // about two megabytes of each size
+            if pool.len() < (131_072 / expected) {
                 pool.push(slots);
             }
         }
@@ -1618,6 +1634,10 @@ pub(super) fn alloc_scope(scope: Scope) -> ScopeRef {
     let (index, epoch) = heap.scopes.alloc(scope);
     heap.allocs_since_gc.set(heap.allocs_since_gc.get() + 1);
     ScopeRef(pack_handle(heap.id, epoch, index))
+}
+
+pub(super) fn scope_slots(len: usize) -> Vec<Value> {
+    unsafe { &*active_heap() }.alloc_scope_slots(len, false)
 }
 
 #[inline]
