@@ -460,73 +460,94 @@ impl<'a> JsonParser<'a> {
 // JSON.stringify's string quoting
 pub(crate) fn quote(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
-    quoted.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            '\u{8}' => quoted.push_str("\\b"),
-            '\u{c}' => quoted.push_str("\\f"),
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\t' => quoted.push_str("\\t"),
-            character if (character as u32) < 0x20 => {
-                quoted.push_str(&format!("\\u{:04x}", character as u32));
-            }
-            character => quoted.push(character),
-        }
-    }
-    quoted.push('"');
+    quote_to(&mut quoted, text);
     quoted
 }
 
-fn quote_js(text: &JsStr) -> String {
-    let Some(units) = text.surrogate_units() else {
-        return quote(text);
-    };
-    let mut quoted = String::with_capacity(units.len() + 2);
-    quoted.push('"');
-    let mut i = 0;
-    while i < units.len() {
-        let u = units[i];
-        if (0xd800..0xdc00).contains(&u)
-            && let Some(&low) = units.get(i + 1)
-            && (0xdc00..0xe000).contains(&low)
-        {
-            let cp = 0x10000 + ((u32::from(u) - 0xd800) << 10) + (u32::from(low) - 0xdc00);
-            if let Some(ch) = char::from_u32(cp) {
-                quoted.push(ch);
-            }
-            i += 2;
+fn quote_to(out: &mut String, text: &str) {
+    out.push('"');
+    let mut copied = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' {
             continue;
         }
-        if (0xd800..0xe000).contains(&u) {
-            quoted.push_str(&format!("\\u{u:04x}"));
-        } else if let Some(ch) = char::from_u32(u32::from(u)) {
-            match ch {
-                '"' => quoted.push_str("\\\""),
-                '\\' => quoted.push_str("\\\\"),
-                '\u{8}' => quoted.push_str("\\b"),
-                '\u{c}' => quoted.push_str("\\f"),
-                '\n' => quoted.push_str("\\n"),
-                '\r' => quoted.push_str("\\r"),
-                '\t' => quoted.push_str("\\t"),
-                c if (c as u32) < 0x20 => quoted.push_str(&format!("\\u{:04x}", c as u32)),
-                c => quoted.push(c),
-            }
-        }
-        i += 1;
+        out.push_str(&text[copied..at]);
+        push_escaped(out, char::from(byte));
+        copied = at + 1;
     }
-    quoted.push('"');
-    quoted
+    out.push_str(&text[copied..]);
+    out.push('"');
+}
+
+fn push_escaped(out: &mut String, character: char) {
+    match character {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\u{8}' => out.push_str("\\b"),
+        '\u{c}' => out.push_str("\\f"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        character if (character as u32) < 0x20 => {
+            out.push_str(&format!("\\u{:04x}", character as u32));
+        }
+        character => out.push(character),
+    }
+}
+
+fn quote_js_to(out: &mut String, text: &JsStr) {
+    let Some(units) = text.surrogate_units() else {
+        return quote_to(out, text);
+    };
+    out.push('"');
+    for unit in char::decode_utf16(units.iter().copied()) {
+        match unit {
+            Ok(character) => push_escaped(out, character),
+            Err(alone) => out.push_str(&format!("\\u{:04x}", alone.unpaired_surrogate())),
+        }
+    }
+    out.push('"');
+}
+
+// what a value is held by, spelled out only for the code that asks for its name
+#[derive(Clone, Copy)]
+enum Key<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+
+impl Key<'_> {
+    fn value(self) -> Value {
+        match self {
+            Self::Name(name) => Value::String(name.into()),
+            Self::Index(index) => Value::String(index.to_string().into()),
+        }
+    }
 }
 
 struct Stringifier {
+    out: String,
     replacer: Option<Value>,
     allowed: Option<Vec<String>>,
     gap: String,
     indent: String,
     stack: Vec<usize>,
+}
+
+impl Stringifier {
+    fn separate(&mut self, follows: bool) {
+        if follows {
+            self.out.push(',');
+        }
+        self.break_line();
+    }
+
+    fn break_line(&mut self) {
+        if !self.gap.is_empty() {
+            self.out.push('\n');
+            self.out.push_str(&self.indent);
+        }
+    }
 }
 
 fn identity(value: &Value) -> Option<usize> {
@@ -809,6 +830,7 @@ impl ScriptRuntime {
         space: Value,
     ) -> Result<Option<String>, ScriptError> {
         let mut stringifier = Stringifier {
+            out: String::new(),
             replacer: None,
             allowed: None,
             gap: String::new(),
@@ -858,7 +880,9 @@ impl ScriptRuntime {
         };
         let wrapper = self.new_plain_object();
         wrapper.borrow_mut().insert(String::new(), value);
-        self.serialize_property(&mut stringifier, String::new(), &Value::Object(wrapper))
+        let written =
+            self.serialize_property(&mut stringifier, Key::Name(""), &Value::Object(wrapper))?;
+        Ok(written.then_some(stringifier.out))
     }
 
     // a frozen, prototype-less object holding JSON text for a primitive, as JSON.rawJSON gives
@@ -881,26 +905,25 @@ impl ScriptRuntime {
         Ok(Value::Object(new_object(object)))
     }
 
+    // writes the text of a property, or nothing for one JSON has no text for
     fn serialize_property(
         &mut self,
         state: &mut Stringifier,
-        key: String,
+        key: Key<'_>,
         holder: &Value,
-    ) -> Result<Option<String>, ScriptError> {
-        let mut value = self.get_property(holder, &key)?;
+    ) -> Result<bool, ScriptError> {
+        let mut value = match key {
+            Key::Name(name) => self.get_property(holder, name)?,
+            Key::Index(index) => self.get_index(holder, Value::Number(index as f64))?,
+        };
         if !is_primitive(&value) || matches!(value, Value::BigInt(_)) {
             let to_json = self.get_property(&value, "toJSON")?;
             if is_callable(&to_json) {
-                value =
-                    self.call_function(to_json, value, vec![Value::String(key.as_str().into())])?;
+                value = self.call_function(to_json, value, vec![key.value()])?;
             }
         }
         if let Some(replacer) = state.replacer.clone() {
-            value = self.call_function(
-                replacer,
-                holder.clone(),
-                vec![Value::String(key.as_str().into()), value],
-            )?;
+            value = self.call_function(replacer, holder.clone(), vec![key.value(), value])?;
         }
         let unwrapped = match &value {
             Value::Object(object) => match &object.borrow().class {
@@ -935,22 +958,26 @@ impl ScriptRuntime {
             && matches!(object.borrow().class, ObjectClass::RawJson)
         {
             let text = self.get_property(&value, "rawJSON")?;
-            return Ok(Some(self.coerce_string(text)?));
+            state.out.push_str(&self.coerce_string(text)?);
+            return Ok(true);
         }
-        Ok(match value {
-            Value::Null => Some("null".to_string()),
-            Value::Bool(flag) => Some(flag.to_string()),
-            Value::String(text) => Some(quote_js(&text)),
-            Value::Number(number) if number.is_finite() => Some(number_to_string(number)),
-            Value::Number(_) => Some("null".to_string()),
-            Value::Undefined | Value::Symbol(_) | Value::Uninitialized => None,
+        match value {
+            Value::Null => state.out.push_str("null"),
+            Value::Bool(flag) => state.out.push_str(if flag { "true" } else { "false" }),
+            Value::String(text) => quote_js_to(&mut state.out, &text),
+            Value::Number(number) if number.is_finite() => {
+                state.out.push_str(&number_to_string(number));
+            }
+            Value::Number(_) => state.out.push_str("null"),
+            Value::Undefined | Value::Symbol(_) | Value::Uninitialized => return Ok(false),
             Value::BigInt(_) => {
                 return Err(self.type_error("Do not know how to serialize a BigInt"));
             }
-            ref callable if is_callable(callable) => None,
-            ref array if self.is_array(array)? => Some(self.serialize_array(state, &value)?),
-            _ => Some(self.serialize_object(state, &value)?),
-        })
+            ref callable if is_callable(callable) => return Ok(false),
+            ref array if self.is_array(array)? => self.serialize_array(state, array)?,
+            ref object => self.serialize_object(state, object)?,
+        }
+        Ok(true)
     }
 
     fn enter(&mut self, state: &mut Stringifier, value: &Value) -> Result<(), ScriptError> {
@@ -970,48 +997,48 @@ impl ScriptRuntime {
         &mut self,
         state: &mut Stringifier,
         value: &Value,
-    ) -> Result<String, ScriptError> {
+    ) -> Result<(), ScriptError> {
         self.enter(state, value)?;
-        let stepback = state.indent.clone();
-        state.indent = format!("{}{}", state.indent, state.gap);
+        let outer = state.indent.len();
+        state.indent.push_str(&state.gap);
         let keys: Vec<String> = match &state.allowed {
             Some(allowed) => allowed.clone(),
             None => self.own_enumerable_keys(value)?,
         };
-        let mut parts = Vec::new();
-        for key in keys {
-            if let Some(text) = self.serialize_property(state, key.clone(), value)? {
-                let separator = if state.gap.is_empty() { ":" } else { ": " };
-                parts.push(format!("{}{separator}{text}", quote(&key)));
+        state.out.push('{');
+        let mut any = false;
+        for key in &keys {
+            let before = state.out.len();
+            state.separate(any);
+            quote_to(&mut state.out, key);
+            state
+                .out
+                .push_str(if state.gap.is_empty() { ":" } else { ": " });
+            if self.serialize_property(state, Key::Name(key), value)? {
+                any = true;
+            } else {
+                state.out.truncate(before);
             }
         }
-        let text = if parts.is_empty() {
-            "{}".to_string()
-        } else if state.gap.is_empty() {
-            format!("{{{}}}", parts.join(","))
-        } else {
-            let separator = format!(",\n{}", state.indent);
-            format!(
-                "{{\n{}{}\n{stepback}}}",
-                state.indent,
-                parts.join(&separator)
-            )
-        };
+        state.indent.truncate(outer);
+        if any {
+            state.break_line();
+        }
+        state.out.push('}');
         if identity(value).is_some() {
             state.stack.pop();
         }
-        state.indent = stepback;
-        Ok(text)
+        Ok(())
     }
 
     fn serialize_array(
         &mut self,
         state: &mut Stringifier,
         value: &Value,
-    ) -> Result<String, ScriptError> {
+    ) -> Result<(), ScriptError> {
         self.enter(state, value)?;
-        let stepback = state.indent.clone();
-        state.indent = format!("{}{}", state.indent, state.gap);
+        let outer = state.indent.len();
+        state.indent.push_str(&state.gap);
         let length = match value {
             Value::Array(array) => array.borrow().len(),
             proxy => {
@@ -1024,22 +1051,20 @@ impl ScriptRuntime {
                 }
             }
         };
-        let mut parts = Vec::with_capacity(length);
+        state.out.push('[');
         for index in 0..length {
-            let text = self.serialize_property(state, index.to_string(), value)?;
-            parts.push(text.unwrap_or_else(|| "null".to_string()));
+            state.separate(index > 0);
+            if !self.serialize_property(state, Key::Index(index), value)? {
+                state.out.push_str("null");
+            }
         }
-        let text = if parts.is_empty() {
-            "[]".to_string()
-        } else if state.gap.is_empty() {
-            format!("[{}]", parts.join(","))
-        } else {
-            let separator = format!(",\n{}", state.indent);
-            format!("[\n{}{}\n{stepback}]", state.indent, parts.join(&separator))
-        };
+        state.indent.truncate(outer);
+        if length > 0 {
+            state.break_line();
+        }
+        state.out.push(']');
         state.stack.pop();
-        state.indent = stepback;
-        Ok(text)
+        Ok(())
     }
 
     // JSON text for host APIs such as Response.json() and history state snapshots
@@ -1188,6 +1213,59 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some("90")
+        );
+    }
+
+    #[test]
+    fn stringify_writes_what_the_spec_does() {
+        let document = crate::dom::Document::parse("<p id='out'></p>").expect("doc");
+        let document = Rc::new(RefCell::new(document));
+        let mut rt = ScriptRuntime::new(document.clone());
+        rt.execute(
+            r#"
+            const bad = [];
+            const same = (value, wanted, ...rest) => {
+                const got = JSON.stringify(value, ...rest);
+                if (got !== wanted) bad.push(String(got) + " is not " + wanted);
+            };
+            const none = { a: undefined, b() {}, c: Symbol("c") };
+            same({ a: 1, u: undefined, f() {}, b: [undefined, () => 1, null, , true], c: {}, d: [] },
+                '{"a":1,"b":[null,null,null,null,true],"c":{},"d":[]}');
+            same({ a: 1, u: undefined, b: [1, [], {}, { x: "y" }], n: none },
+                '{\n  "a": 1,\n  "b": [\n    1,\n    [],\n    {},\n    {\n      "x": "y"\n    }\n  ],\n  "n": {}\n}', null, 2);
+            same([none, { ...none, z: 1 }], '[\n-{},\n-{\n--"z": 1\n-}\n]', null, "-");
+            same(undefined, undefined);
+            same(none.b, undefined);
+            same('a"\\\b\f\n\r\t\u0001\u001f\u007f\u00e9\u{1f600}/',
+                '"a\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u001f\u007f\u00e9\u{1f600}/"');
+            same('\ud800"\u{1f600}\n\udc00', '"\\ud800\\"\u{1f600}\\n\\udc00"');
+            same({ 'k"\n\u00e9': -0, big: 1e21, nan: NaN, half: 0.5 },
+                '{"k\\"\\n\u00e9":0,"big":1e+21,"nan":null,"half":0.5}');
+            const names = [];
+            const named = { toJSON(key) { names.push(typeof key + key); return key; } };
+            same({ a: named, l: [named, named] }, '{"a":"a","l":["0","1"]}');
+            same([5, { b: 6, c: 7 }], '[6,{"b":7}]', function (key, value) {
+                names.push(typeof key + key);
+                return key === "c" ? undefined : typeof value === "number" ? value + 1 : value;
+            });
+            if (names.join() !== "stringa,string0,string1,string,string0,string1,stringb,stringc") bad.push(names.join());
+            same({ a: { b: 1, c: 2 }, c: 3 }, '{"c":3,"a":{"c":2}}', ["c", "a"]);
+            same(new Proxy([1, undefined, { a: 1 }], {}), '[1,null,{"a":1}]');
+            same(new Proxy({ a: 1, b: undefined }, {}), '{"a":1}');
+            Array.prototype[1] = "from the prototype";
+            same([1, , 3], '[1,"from the prototype",3]');
+            delete Array.prototype[1];
+            const round = { a: [] };
+            round.a.push(round);
+            try { JSON.stringify(round); bad.push("no error"); } catch (error) { if (!(error instanceof TypeError)) bad.push(String(error)); }
+            document.getElementById("out").textContent = bad.join("; ");
+            "#,
+        )
+        .expect("runtime json stringify");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("")
         );
     }
 }
