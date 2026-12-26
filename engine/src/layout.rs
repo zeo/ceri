@@ -33798,7 +33798,7 @@ fn append_inline_text(
         if line.rtl || levels.iter().any(|level| *level > 0) {
             placer.levels = Some(levels);
         }
-    } else if line.rtl || value.chars().any(|character| u32::from(character) >= 0x590) {
+    } else if line.rtl || value.chars().any(crate::bidi::may_reorder) {
         let (_, levels) = resolve_levels(value, Some(u8::from(line.rtl)));
         if levels.iter().any(|level| *level > 0) {
             placer.levels = Some(levels_by_utf16(value, &levels));
@@ -33823,9 +33823,10 @@ struct TextPlacer {
     font: FontStyle,
     // each UTF-16 unit's bidi level, when some text is right to left
     levels: Option<Vec<u8>>,
-    // measured once for the node: a space, and half the leading
+    // measured once for the node: a space, half the leading and how far the baseline is down
     space: f32,
     leading: f32,
+    baseline: f32,
 }
 
 // whether the line breaking algorithm could find a break inside a word: ASCII letters, digits
@@ -33879,6 +33880,7 @@ impl TextPlacer {
             levels: None,
             space: 0.0,
             leading: half_leading(context.line_height, context.text.family, context.font_size),
+            baseline: line_extent(context.line_height, context.text.family, context.font_size).0,
         };
         placer.space = placer.measure(" ");
         placer
@@ -33907,12 +33909,31 @@ impl TextPlacer {
         if !self.shares_font(previous) || last.is_whitespace() {
             return (0.0, 0.0);
         }
+        let key = KernKey {
+            around: (last, first),
+            stack: self.context.text.family,
+            size_bits: self.context.font_size.to_bits(),
+            spacing_bits: (self.letter_spacing.to_bits(), self.word_spacing.to_bits()),
+            font: self.font,
+        };
+        let fonts = crate::font::active_fonts();
+        if let Some(kerns) = with_text_widths(&fonts, |cache| cache.kerns.get(&key).copied()) {
+            return kerns;
+        }
         let around = format!("{last} {first}");
         let space = last.len_utf8();
         let before = self.measure(&around[..=space]) - self.measure(&around[..space]) - self.space;
         let after =
             self.measure(&around[space..]) - self.space - self.measure(&around[space + 1..]);
-        (before, before + after)
+        let kerns = (before, before + after);
+        TEXT_WIDTH_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.kerns.len() >= MAX_TEXT_WIDTH_SLOTS {
+                cache.kerns.clear();
+            }
+            cache.kerns.insert(key, kerns);
+        });
+        kerns
     }
 
     // the same for the letters on either side of a place inside a word where the line may break
@@ -34196,12 +34217,7 @@ impl TextPlacer {
             edge: None,
             level,
             leading: self.leading,
-            baseline: line_extent(
-                self.context.line_height,
-                self.context.text.family,
-                self.context.font_size,
-            )
-            .0,
+            baseline: self.baseline,
             shift: LineShift::Raise(self.context.raise),
             carried: (0.0, 0.0),
         }
@@ -35110,12 +35126,7 @@ impl TextPlacer {
             edge: None,
             level,
             leading: self.leading,
-            baseline: line_extent(
-                self.context.line_height,
-                self.context.text.family,
-                self.context.font_size,
-            )
-            .0,
+            baseline: self.baseline,
             shift: LineShift::Raise(self.context.raise),
             carried: (0.0, 0.0),
         });
@@ -37624,6 +37635,16 @@ struct TextWidthSlot {
     filled: bool,
 }
 
+// the letters on either side of a space and all that decides how it is kerned against them
+#[derive(PartialEq, Eq, Hash)]
+struct KernKey {
+    around: (char, char),
+    stack: FontStack,
+    size_bits: u32,
+    spacing_bits: (u32, u32),
+    font: FontStyle,
+}
+
 struct TextWidthCache {
     // weak handle pins the FontSet allocation so pointer equality cannot suffer ABA reuse
     font: std::rc::Weak<crate::font::FontSet>,
@@ -37631,6 +37652,7 @@ struct TextWidthCache {
     // FontSet::shape cuts size to device pixels before choosing glyph positions.
     scale_bits: u32,
     slots: Box<[TextWidthSlot]>,
+    kerns: crate::hashing::HashMap<KernKey, (f32, f32)>,
     // widths pushed out by others since the pass began
     evicted: usize,
 }
@@ -37645,6 +37667,7 @@ impl TextWidthCache {
             changes: 0,
             scale_bits: 0,
             slots: text_width_slots(TEXT_WIDTH_SLOTS),
+            kerns: crate::hashing::HashMap::default(),
             evicted: 0,
         }
     }
@@ -37685,6 +37708,38 @@ thread_local! {
         const { std::cell::RefCell::new(crate::css::Aside::new()) };
 }
 
+// what is kept of the widths of text in these fonts, emptied once they change
+fn with_text_widths<R>(
+    fonts: &Rc<crate::font::FontSet>,
+    read: impl FnOnce(&mut TextWidthCache) -> R,
+) -> R {
+    let changes = fonts.web_face_changes();
+    let scale_bits = crate::font::device_scale().to_bits();
+    let kept = |cache: &TextWidthCache| {
+        std::ptr::eq(cache.font.as_ptr(), Rc::as_ptr(fonts))
+            && cache.changes == changes
+            && cache.scale_bits == scale_bits
+    };
+    TEXT_WIDTH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !kept(&cache) {
+            TEXT_WIDTHS_ASIDE.with(|aside| {
+                (aside.borrow_mut()).bring(&mut cache, kept, TextWidthCache::new);
+            });
+        }
+        if !kept(&cache) {
+            cache.font = Rc::downgrade(fonts);
+            cache.changes = changes;
+            cache.scale_bits = scale_bits;
+            for slot in &mut cache.slots {
+                slot.filled = false;
+            }
+            cache.kerns.clear();
+        }
+        read(&mut cache)
+    })
+}
+
 // the room word-spacing adds to the spaces of some text
 fn word_spacing_in(text: &str, word_spacing: f32) -> f32 {
     if word_spacing == 0.0 {
@@ -37719,35 +37774,7 @@ fn measure_text(
     spacing_bits.hash(&mut hasher);
     font.hash(&mut hasher);
     let hash = hasher.finish();
-    let fonts_ptr = Rc::as_ptr(&fonts);
-    let changes = fonts.web_face_changes();
-    let scale_bits = crate::font::device_scale().to_bits();
-    let cached = TEXT_WIDTH_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.font.strong_count() == 0
-            || !std::ptr::eq(cache.font.as_ptr(), fonts_ptr)
-            || cache.changes != changes
-            || cache.scale_bits != scale_bits
-        {
-            let kept = |cache: &TextWidthCache| {
-                std::ptr::eq(cache.font.as_ptr(), fonts_ptr)
-                    && cache.changes == changes
-                    && cache.scale_bits == scale_bits
-            };
-            TEXT_WIDTHS_ASIDE.with(|aside| {
-                (aside.borrow_mut()).bring(&mut cache, kept, TextWidthCache::new);
-            });
-            if kept(&cache) {
-                return None;
-            }
-            cache.font = Rc::downgrade(&fonts);
-            cache.changes = changes;
-            cache.scale_bits = scale_bits;
-            for slot in &mut cache.slots {
-                slot.filled = false;
-            }
-            return None;
-        }
+    let cached = with_text_widths(&fonts, |cache| {
         let slot = cache.slot(hash);
         (slot.filled
             && slot.hash == hash

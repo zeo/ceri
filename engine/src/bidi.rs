@@ -46,6 +46,22 @@ pub(crate) fn bidi_class(character: char) -> BidiClass {
         .map_or(L, |index| BIDI_CLASS[index].2)
 }
 
+// whether a character can put text at another level than that of a left to right paragraph; a
+// quick look at the blocks right to left scripts and direction marks are in
+pub(crate) fn may_reorder(character: char) -> bool {
+    matches!(
+        u32::from(character),
+        0x590..=0x8ff
+            | 0x200e..=0x200f
+            | 0x202a..=0x202e
+            | 0x2066..=0x2069
+            | 0xfb1d..=0xfdff
+            | 0xfe70..=0xfeff
+            | 0x10800..=0x10fff
+            | 0x1e800..=0x1efff
+    )
+}
+
 // the bracket a bracket pairs with, and whether it opens
 fn bracket(character: char) -> Option<(char, bool)> {
     let point = u32::from(character);
@@ -578,6 +594,20 @@ pub(crate) fn visual_order(levels: &[u8]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn characters_said_to_keep_the_order_leave_text_at_the_level_of_its_paragraph() {
+        for character in ('\0'..=char::MAX).filter(|&character| !may_reorder(character)) {
+            let class = bidi_class(character);
+            assert!(
+                !matches!(class, R | AL | AN | Rle | Rlo | Rli | Lre | Lro | Lri | Fsi),
+                "{character:?}"
+            );
+        }
+        for character in ['\u{5D0}', '\u{200F}', '\u{202E}', '\u{2067}', '\u{661}'] {
+            assert!(may_reorder(character));
+        }
+    }
 
     #[test]
     fn resolves_levels_for_mixed_text_numbers_and_brackets() {
