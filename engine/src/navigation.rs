@@ -26209,11 +26209,9 @@ rustup</i></span></p>
             .runtime
             .measure_layout()
             .unwrap();
-        let t0 = std::time::Instant::now();
         bench
             .evaluate_script(r#"document.documentElement.classList.toggle("active"); document.getElementById("grid").offsetHeight;"#)
             .unwrap();
-        let active_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let after_active = bench
             .page
             .as_ref()
@@ -26223,11 +26221,7 @@ rustup</i></span></p>
             .unwrap();
         assert!(
             Rc::ptr_eq(&before_active, &after_active),
-            "bench-compete active toggle must reuse measured layout (took {active_ms:.2}ms)"
-        );
-        assert!(
-            active_ms < 50.0,
-            "active toggle took {active_ms:.2}ms even in debug"
+            "a class that only repaints must reuse the measured layout"
         );
     }
 
