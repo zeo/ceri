@@ -20176,6 +20176,60 @@ b</code></pre>
     }
 
     #[test]
+    fn ticking_a_control_restyles_only_what_asks_for_it() {
+        let filler = "<section><b></b></section>".repeat(40);
+        let mut browser = Browser::new(bundle(&format!(
+            r##"<style>
+                b {{ display: block; height: 4px; width: 50px }}
+                input:checked + b {{ width: 21px }}
+                form:invalid b {{ height: 7px }}
+            </style>
+            <div><input type="checkbox" id="box"><b id="b"></b></div>
+            <form><input type="radio" name="r" required><input type="radio" name="r" id="radio"><b id="c"></b></form>
+            <select id="select"><option>one</option><option>two</option></select>{filler}"##
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut seen = |script: &str| {
+            browser
+                .evaluate_script(&format!(
+                    r#"{script}; document.getElementById("b").offsetWidth + "," + document.getElementById("c").offsetHeight"#
+                ))
+                .expect("the script should run")
+        };
+        assert_eq!(seen("0"), "50,7");
+        crate::profile::enable(true);
+        let ticked = r#"document.getElementById("box").checked = "#;
+        assert_eq!(seen(&format!("{ticked}true")), "21,7");
+        assert_eq!(seen(&format!("{ticked}false")), "50,7");
+        assert_eq!(
+            seen(r#"document.getElementById("radio").checked = true"#),
+            "50,4"
+        );
+        assert_eq!(
+            seen(r#"document.getElementById("select").selectedIndex = 1"#),
+            "50,4"
+        );
+        let phases = crate::profile::phases();
+        crate::profile::enable(false);
+        let calls = |name: &str| {
+            phases
+                .iter()
+                .find(|phase| phase.0 == name)
+                .map_or(0, |phase| phase.3)
+        };
+        assert_eq!(calls("kept: all cascades dropped"), 0);
+        assert_eq!(calls("kept: all answers dropped"), 0);
+        // a recheck build works every kept cascade out again to compare
+        assert!(
+            cfg!(feature = "recheck") || calls("style: cascade") < 60,
+            "worked out {}",
+            calls("style: cascade")
+        );
+    }
+
+    #[test]
     fn custom_properties_are_kept_beside_a_shadow_root_and_a_registered_property() {
         let mut browser = Browser::new(bundle(
             r##"<style>

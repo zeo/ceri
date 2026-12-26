@@ -11195,7 +11195,7 @@ struct KeptAnswers {
     pictures: Shared<BTreeMap<NodeId, crate::image::Picture>>,
     script_animations: Shared<BTreeMap<NodeId, Vec<crate::keyframes::Effect>>>,
     scroll_offsets: Shared<BTreeMap<NodeId, (f32, f32)>>,
-    custom_elements: Shared<std::collections::BTreeSet<NodeId>>,
+    marks: crate::css::Marks,
     // what each :has() answered for an element when a write last reached it
     has_answers: crate::css::HasAnswers,
     passes: u64,
@@ -11574,8 +11574,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 pictures: Shared::default(),
                 script_animations: Shared::default(),
                 scroll_offsets: Shared::default(),
-                custom_elements: Shared::default(),
-                ..state.clone()
+                ..crate::css::Marks::default().put(state.clone())
             },
         });
         if under.is_none() || kept.under.as_ref().map(|(under, _)| under) != under.as_ref() {
@@ -11600,16 +11599,22 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                     .hover_reach(document, &kept.hovered, &hovered_chain)
                     .map(|roots| roots.into_iter().chain(hosts).collect())
             };
-            let (defined, now) = (kept.custom_elements.clone(), &state.custom_elements);
+            let (marks, now) = (kept.marks.clone(), crate::css::Marks::of(state));
             let answers = &mut kept.has_answers;
-            let set_up = if defined == *now {
+            let marked = if marks == now {
                 Some(Vec::new())
             } else {
-                stylesheet.restyled_by_defining(document, &defined, now, answers, state)
+                stylesheet
+                    .restyled_by_marks(document, &marks, &now, answers, state)
+                    .map(|mut roots| {
+                        // a ticked control is drawn otherwise whatever the sheets say
+                        roots.extend(now.rechecked(&marks, document));
+                        roots
+                    })
             };
-            match hovered.zip(set_up) {
-                Some((mut roots, set_up)) => {
-                    roots.extend(set_up);
+            match hovered.zip(marked) {
+                Some((mut roots, marked)) => {
+                    roots.extend(marked);
                     let moved = changed_keys(&kept.transitions, &state.transitions)
                         .map(|(node, _)| node)
                         .chain(changed_keys(
@@ -11670,7 +11675,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         kept.pictures = state.pictures.clone();
         kept.script_animations = state.script_animations.clone();
         kept.scroll_offsets = state.scroll_offsets.clone();
-        kept.custom_elements = state.custom_elements.clone();
+        kept.marks = crate::css::Marks::of(state);
         kept.passes += 1;
         let stamp = document.change_stamp();
         kept.since = stamp;
@@ -38745,12 +38750,55 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_as_controls_are_ticked() {
+        let property =
+            r#"@property --gap { syntax: "<length>"; inherits: true; initial-value: 3px }"#;
+        let host = r#"<div id="host"><template shadowrootmode="open"><style>:host { --edge: 3px } input:checked + i { --gap: 8px; padding: var(--gap) }</style><input type="checkbox"><i>x</i><slot></slot></template><input type="checkbox"><b>five</b></div>"#;
+        for (rules, host) in [
+            (
+                "input:checked + p { --gap: 9px } input:indeterminate ~ div { height: 9px } .tall:has(option:checked) p { width: 50px }",
+                "",
+            ),
+            (
+                "form:invalid { padding: 5px } fieldset:valid > p { --edge: 7px } input:invalid ~ p { width: 60px } select:invalid { width: 90px } input:valid { margin: 4px }",
+                "",
+            ),
+            (
+                "form:has(input:checked) .row { --gap: 7px } div:not(:has(:checked)) > p { padding: 3px } :is(input:checked ~ div) b { font-size: 19px } p:nth-child(even of :checked + p) { height: 9px }",
+                "",
+            ),
+            (
+                "@scope (form:invalid) { p { --gap: 7px; margin-top: 2px } } select:valid::after { content: \"d\" }",
+                host,
+            ),
+            (property, host),
+            ("", ""),
+        ] {
+            check_kept_layouts_after_writes(
+                &format!(
+                    r#"<style>{rules} /* :checked */
+                    #root {{ width: 300px; font-size: 14px; --gap: 4px }}
+                    .row {{ display: flex; gap: var(--gap) }} .wide {{ width: 80% }} .tall {{ height: 40px; padding: var(--edge, 4px) }}
+                    p {{ margin-left: var(--gap) }} .hot {{ font-size: 18px }}
+                    </style>
+                    <div id="root"><form><fieldset><input type="radio" name="r" required><p>one</p><input type="radio" name="r"><p>two</p></fieldset>
+                    <div class="row"><input type="checkbox" required><p>a</p><div class="hot"><b>b</b></div></div>
+                    <div class="tall"><select required><option value="">pick</option><option>first one</option><option selected>2</option></select><p>three</p></div></form>
+                    {host}<div class="wide"><input type="checkbox" checked><p>four</p><div><b>five</b></div></div><p>tail</p></div>"#
+                ),
+                500,
+            );
+        }
+    }
+
+    #[test]
     fn a_layout_that_keeps_answers_matches_one_from_nothing_beside_sibling_selectors() {
-        const RULES: [&str; 5] = [
+        const RULES: [&str; 6] = [
             "p:first-child { margin-top: 5px } div:last-child { padding: 3px } span:only-child { font-size: 20px } .hot + div { width: 60% }",
             "div:nth-child(odd) { padding: 1px 4px } p:nth-last-of-type(2) { width: 50px } :nth-child(2 of .hot) { font-size: 22px } .row > :not(:first-child) { margin-left: 6px }",
             ".hot ~ p { font-size: 9px } .tall + .row ~ div b { padding: 4px } :not(.hot ~ div) > span { font-size: 17px } :is(.side + div) p { width: 40% }",
             "p:empty + div { width: 70px } [style] ~ span { font-size: 11px } p:not(:empty) ~ p { padding: 2px } div:empty { height: 9px } :not(:empty) > b { padding: 1px }",
+            "p:focus + div, div:not(:active) ~ p { padding: 2px } a:link + p, .hot:not(:focus-within) + b { width: 44px } div:has(> :focus, > .hot) { padding-left: 6px } p:not(:disabled, .hot):not(:target) ~ div { font-size: 12px }",
             "div:has(> p:first-child) { padding-left: 8px } .hot:has(+ div) ~ p { font-size: 8px } div:has(p:empty) + div { width: 90px } li:first-of-type { counter-reset: list-item 4 } p:nth-child(even) { --edge: 3px } p { padding-top: var(--edge, 0) }",
         ];
         for rules in RULES {
@@ -38770,12 +38818,13 @@ mod tests {
     #[test]
     fn a_layout_that_keeps_answers_matches_one_from_nothing_where_selectors_look_up_or_read_attributes()
      {
-        const RULES: [&str; 6] = [
+        const RULES: [&str; 7] = [
             ".hot b { padding: 3px } .wide > .row p { width: 40px } [data-k] .tall { margin: 5px } .side [data-k='1'] div { font-size: 19px }",
             "p:not(.hot .side p) { padding: 2px } :is(.wide .hot, .tall) > p { width: 60px } div:not([data-k] div) b { font-size: 18px } [class*='i'] span { padding: 1px }",
             ".hot + .side b { padding: 4px } .tall ~ [data-k] p { width: 33px } .hot p::before { content: 'x' } [data-k]::before { content: attr(data-k) }",
             "div { --edge: attr(data-k, 1px); font-size: attr(data-k type(<length>), 14px) } p { padding-left: var(--edge, 2px) } b { width: attr(aria-label type(<length>), 10px) }",
             "@scope (.hot) to (.side) { p { padding: 6px } :scope > b { font-size: 17px } } .wide:has(.hot) p { width: 70px } [data-k]:has(> p) b { padding: 2px } .side.hot { --edge: 4px } p { margin-top: var(--edge, 0) }",
+            ".side [class*='o'] { padding: 3px } .wide > [class^='h'] p { width: 40px } #root [class$='ll'] b { font-size: 17px } .row + [class|='tall'] p { margin: 4px } .hot :is(.row [class], b) { --edge: 5px } .tall [class='row'] ~ p { height: 20px }",
             "#root:has(.hot .tall) p { width: 44px } .wide:has(> .side > p) { padding: 2px } div:has([data-k='1'] b:not(.hot)) { --edge: 3px } .side:has(.hot + p) b { padding: 1px } .hot:has(> b, .row span) { font-size: 17px } p { padding-left: var(--edge, 0) }",
         ];
         for rules in RULES {
@@ -39073,10 +39122,33 @@ mod tests {
                     }
                 }
             }
+            if markup.contains(":checked") && pick(2) == 0 {
+                let controls = elements.iter().copied().filter(|&node| {
+                    document
+                        .element(node)
+                        .is_some_and(|element| matches!(element.name.as_str(), "input" | "option"))
+                });
+                let controls = controls.collect::<Vec<_>>();
+                if !controls.is_empty() {
+                    let node = controls[pick(controls.len())];
+                    state.checked.make_mut().remove(&node);
+                    state.unchecked.make_mut().remove(&node);
+                    state.indeterminate.make_mut().remove(&node);
+                    match pick(4) {
+                        0 | 1 => state.checked.make_mut().insert(node),
+                        2 => state.unchecked.make_mut().insert(node),
+                        _ => state.indeterminate.make_mut().insert(node),
+                    };
+                }
+            }
             state.clock += 130;
             if let Some((_, frames)) = markup.split_once("@keyframes ") {
                 let name = frames.split_whitespace().next().expect("a name");
                 start_animations(&document, name, &mut state);
+            }
+            // a script writes more than once between two layouts
+            if step % 5 > 2 {
+                continue;
             }
             // a page lays out again where its containers came out at other sizes
             for _ in 0..2 {

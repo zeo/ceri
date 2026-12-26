@@ -384,10 +384,7 @@ impl Motion {
             // both only grow, so their sum moves when either does
             document.selector_version() + document.inline_style_version(),
             SheetIdentity::of(stylesheet),
-            StyleState {
-                custom_elements: stylesheet.known_custom_elements(&state),
-                ..state.clone()
-            },
+            stylesheet.known_marks(&state).put(state.clone()),
         );
         state.clock = clock;
         // the declared values can only differ when something they read did
