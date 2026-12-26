@@ -37,8 +37,8 @@ pub(crate) fn record(identifier: &str, version: Option<&str>) {
 
 // a panic on any thread is written down before the hook that was there runs; one the engine
 // recovers from is still a report, and a fault that is not a panic, such as an access
-// violation, leaves none
-fn record_in(folder: PathBuf, version: String) {
+// violation, leaves none. an app with several processes calls it in each, with one folder
+pub fn record_in(folder: PathBuf, version: String) {
     let earlier = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
         let milliseconds = SystemTime::now()

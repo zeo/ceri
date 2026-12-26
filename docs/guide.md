@@ -201,7 +201,7 @@ if let Some(update) = updater.check()? {
 
 ### Crash reports
 
-An app that panics, on any thread, leaves a text file under its per-user data folder in `crashes`: the version given to `App::version`, the operating system and architecture, the thread, the panic message with its source location, and a backtrace. A panic on the engine thread that the window recovers from is reported the same way. `ceri::crash::reports(identifier)` lists the files earlier runs left, oldest first, and the app reads, sends and deletes them as it sees fit; nothing is uploaded on its own. The newest 20 are kept. A report holds no page address or page content beyond what a panic message itself says. A fault that is not a Rust panic, such as an access violation in native code, leaves no report.
+An app that panics, on any thread, leaves a text file under its per-user data folder in `crashes`: the version given to `App::version`, the operating system and architecture, the thread, the panic message with its source location, and a backtrace. A panic on the engine thread that the window recovers from is reported the same way. A process the app starts itself calls `ceri::crash::record_in(folder, version)` to do the same in a folder of its choice. `ceri::crash::reports(identifier)` lists the files earlier runs left, oldest first, and the app reads, sends and deletes them as it sees fit; nothing is uploaded on its own. The newest 20 are kept. A report holds no page address or page content beyond what a panic message itself says. A fault that is not a Rust panic, such as an access violation in native code, leaves no report.
 
 ### Menus
 
