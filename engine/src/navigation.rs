@@ -6299,7 +6299,6 @@ impl Browser {
     }
 
     pub(crate) fn trim_runtime(&mut self) {
-        self.drop_kept_pages();
         self.rest();
         self.fonts.trim_caches();
         if let Some(page) = self.page.as_mut() {

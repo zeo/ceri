@@ -522,22 +522,16 @@ impl IndexedDb {
         }
     }
 
-    // another page that wants a newer version of a database waits for these to close
-    pub(super) fn has_connections(&self) -> bool {
-        self.is_waiting()
-            || (self.connections.iter())
-                .filter_map(Weak::upgrade)
-                .any(|connection| connection.is_open())
+    // whether requests or transactions are under way
+    pub(super) fn is_busy(&self) -> bool {
+        !self.transactions.is_empty() || !self.opens.is_empty() || self.is_asked_to_close()
     }
 
-    fn is_waiting(&self) -> bool {
-        !self.transactions.is_empty()
-            || !self.opens.is_empty()
-            || self
-                .connections
-                .iter()
-                .filter_map(Weak::upgrade)
-                .any(|connection| !connection.notices.borrow().is_empty())
+    // whether another page wants a newer version of a database this one has open
+    pub(super) fn is_asked_to_close(&self) -> bool {
+        (self.connections.iter())
+            .filter_map(Weak::upgrade)
+            .any(|connection| !connection.notices.borrow().is_empty())
     }
 }
 
@@ -1902,7 +1896,7 @@ impl ScriptRuntime {
 
     // what this page waits for can also be settled by another page of its origin
     pub(super) fn wake_indexed_db(&mut self) {
-        if self.indexed_db.is_waiting() {
+        if self.indexed_db.is_busy() {
             self.schedule_indexed_db();
         }
     }

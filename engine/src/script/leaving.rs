@@ -54,7 +54,7 @@ impl ScriptRuntime {
                 .event_sources
                 .values()
                 .any(eventsource::SourceState::is_open)
-            && !self.indexed_db.has_connections()
+            && !self.indexed_db.is_busy()
             && self.lock_queue.borrow().is_empty()
             && self.wake_locks.is_idle()
             && self.media_recorder.is_idle()
@@ -105,6 +105,11 @@ impl ScriptRuntime {
         if rests {
             self.hold_media();
         }
+    }
+
+    // whether another page waits for this one to close a database
+    pub(crate) fn is_waited_for(&self) -> bool {
+        self.indexed_db.is_asked_to_close()
     }
 
     // whether the page was told that it may be shown again

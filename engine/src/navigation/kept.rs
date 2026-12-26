@@ -107,7 +107,8 @@ impl Browser {
         }
     }
 
-    // lets go of the pages that history no longer leads to or that were left long ago
+    // lets go of the pages that history no longer leads to, that were left long ago or that
+    // the page shown waits for
     pub(super) fn sort_out_kept_pages(&mut self) {
         if self.kept.is_empty() {
             return;
@@ -116,7 +117,9 @@ impl Browser {
         let (kept, gone) = std::mem::take(&mut self.kept)
             .into_iter()
             .partition(|kept| {
-                kept.left_at.elapsed() < KEPT_FOR && ids.get(kept.index) == Some(&kept.document_id)
+                kept.left_at.elapsed() < KEPT_FOR
+                    && ids.get(kept.index) == Some(&kept.document_id)
+                    && !kept.page.is_waited_for()
             });
         self.kept = kept;
         gone.into_iter().for_each(Kept::drop);
@@ -221,6 +224,15 @@ impl Browser {
             host.browser_mut().return_to_page();
             Ok(1)
         });
+    }
+}
+
+impl Page {
+    fn is_waited_for(&self) -> bool {
+        self.runtime.is_waited_for()
+            || (self.embedded.borrow().values())
+                .filter_map(|frame| frame.browser().page.as_ref())
+                .any(Page::is_waited_for)
     }
 }
 
@@ -550,5 +562,52 @@ mod tests {
                 assert_ne!(browser.evaluate_script("v.currentTime"), time);
             }
         }
+    }
+
+    #[test]
+    fn a_page_with_a_database_open_is_kept_until_another_wants_a_newer_version() {
+        const HOME: &str = "<script>const asked = indexedDB.open('d', 1);
+            asked.onupgradeneeded = () => asked.result.createObjectStore('s');</script>";
+        let run = |browser: &mut Browser, script: &str| {
+            browser.evaluate_script(script).expect("script runs");
+            for _ in 0..20 {
+                browser.advance_time(10).expect("the page runs");
+            }
+        };
+        let (mut browser, site) = site(HOME, None);
+        run(&mut browser, "0");
+        browser.navigate("https://a.test/next").expect("next loads");
+        browser.back().expect("back");
+        assert_eq!(site.asked.borrow().len(), 2);
+        run(
+            &mut browser,
+            "const put = asked.result.transaction('s', 'readwrite').objectStore('s').put(1, 1);
+            put.onsuccess = () => document.title = 'written'",
+        );
+        assert_eq!(
+            browser.evaluate_script("document.title").as_deref(),
+            Ok("written")
+        );
+
+        browser.navigate("https://a.test/next").expect("next loads");
+        assert_eq!(browser.kept.len(), 1);
+        run(
+            &mut browser,
+            "const newer = indexedDB.open('d', 2); newer.onsuccess = () => document.title = 'open'",
+        );
+        assert_eq!(
+            browser.evaluate_script("document.title").as_deref(),
+            Ok("open")
+        );
+        assert!(browser.kept.is_empty());
+    }
+
+    #[test]
+    fn freeing_what_a_load_left_behind_leaves_kept_pages_alone() {
+        let (mut browser, site) = site(HOME, None);
+        browser.navigate("https://a.test/next").expect("next loads");
+        browser.trim_runtime();
+        browser.back().expect("back");
+        assert_eq!(site.asked.borrow().len(), 2);
     }
 }
