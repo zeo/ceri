@@ -38864,7 +38864,8 @@ mod tests {
     #[test]
     fn a_layout_that_keeps_answers_matches_one_from_nothing_where_selectors_look_up_or_read_attributes()
      {
-        const RULES: [&str; 7] = [
+        const RULES: [&str; 8] = [
+            ".hot p { background: rgb(9, 9, 9) } .hot p::before { background: blue } p::before { content: 'x' } .side b { background-color: red } .wide .tall p { background: inherit } .row span { background: rgb(1, 2, 3) }",
             ".hot b { padding: 3px } .wide > .row p { width: 40px } [data-k] .tall { margin: 5px } .side [data-k='1'] div { font-size: 19px }",
             "p:not(.hot .side p) { padding: 2px } :is(.wide .hot, .tall) > p { width: 60px } div:not([data-k] div) b { font-size: 18px } [class*='i'] span { padding: 1px }",
             ".hot + .side b { padding: 4px } .tall ~ [data-k] p { width: 33px } .hot p::before { content: 'x' } [data-k]::before { content: attr(data-k) }",
