@@ -878,6 +878,7 @@ pub(crate) enum EngineWorkerCommand {
         muted: bool,
     },
     TrimMemory,
+    DropKeptPages,
     QueryMetrics {
         request_id: u64,
     },
@@ -1190,6 +1191,13 @@ impl EngineWorker {
     pub fn trim_memory(&mut self) -> Result<u64, String> {
         let request_id = self.next_request();
         self.queue(EngineWorkerCommand::TrimMemory)?;
+        Ok(request_id)
+    }
+
+    // lets go of the pages held for going back and forward, which load again then
+    pub fn drop_kept_pages(&mut self) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::DropKeptPages)?;
         Ok(request_id)
     }
 
@@ -2211,6 +2219,10 @@ fn answer(
         }
         EngineWorkerCommand::TrimMemory => {
             host.trim_memory();
+            return None;
+        }
+        EngineWorkerCommand::DropKeptPages => {
+            host.browser.drop_kept_pages();
             return None;
         }
         EngineWorkerCommand::QueryMetrics { request_id } => EngineWorkerEvent::Metrics {

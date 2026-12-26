@@ -125,7 +125,7 @@ impl Browser {
         gone.into_iter().for_each(Kept::drop);
     }
 
-    pub(super) fn drop_kept_pages(&mut self) {
+    pub(crate) fn drop_kept_pages(&mut self) {
         std::mem::take(&mut self.kept)
             .into_iter()
             .for_each(Kept::drop);
@@ -609,5 +609,8 @@ mod tests {
         browser.trim_runtime();
         browser.back().expect("back");
         assert_eq!(site.asked.borrow().len(), 2);
+        browser.drop_kept_pages();
+        browser.forward().expect("forward");
+        assert_eq!(site.asked.borrow().len(), 3);
     }
 }
