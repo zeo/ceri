@@ -28437,7 +28437,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "table-layout" => (1, "auto fixed"),
         "text-align" => (
             1,
-            "-webkit-auto -webkit-center -webkit-left -webkit-match-parent -webkit-right center end justify left right start",
+            "-internal-center -webkit-auto -webkit-center -webkit-left -webkit-match-parent -webkit-right center end justify left right start",
         ),
         "text-align-last" => (1, "auto center end justify left match-parent right start"),
         "text-transform" => (1, "capitalize lowercase none uppercase"),
@@ -29263,7 +29263,7 @@ center { text-align: -webkit-center }
 summary { display: block }
 details > summary:first-of-type { display: list-item; counter-increment: list-item 0; list-style: disclosure-closed inside }
 details[open] > summary:first-of-type { list-style-type: disclosure-open }
-th { text-align: center }
+th { text-align: -internal-center }
 caption { text-align: -webkit-center }
 marquee { display: inline-block; overflow: hidden; width: -webkit-fill-available }
 slot { display: contents }
@@ -31005,6 +31005,8 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "text-align" => {
             style.text_align = match ascii_lower(value).as_ref() {
                 "center" => TextAlign::Center,
+                // header cells center their text unless the table around them says otherwise
+                "-internal-center" if style.text_align == TextAlign::Start => TextAlign::Center,
                 "right" => TextAlign::Right,
                 "left" => TextAlign::Left,
                 "-webkit-center" => TextAlign::WebkitCenter,
