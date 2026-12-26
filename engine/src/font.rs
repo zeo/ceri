@@ -315,9 +315,8 @@ impl FontFace {
             for b in 0_u8..128 {
                 let glyph = self.glyph_for(b as char);
                 glyphs[usize::from(b)] = glyph;
-                if glyph != 0 {
-                    advances[usize::from(b)] = self.advance_units(glyph);
-                }
+                // a missing character takes the room of the font's stand-in, glyph 0
+                advances[usize::from(b)] = self.advance_units(glyph);
             }
             let plain = crate::shaping::ascii_plain(self, &glyphs);
             Box::new(AsciiMetrics {
