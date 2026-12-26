@@ -461,6 +461,22 @@ impl JsStr {
     }
 
     #[inline]
+    pub(crate) fn concat_str_i64(a: &JsStr, n: i64) -> Self {
+        let mut buf = [0u8; 24];
+        let digits = format_i64_bytes(n, &mut buf);
+        let flags = if a.is_ascii_fast() { ASCII_YES } else { ASCII_NO };
+        Self::concat_with_flags(a.as_str(), digits, flags)
+    }
+
+    #[inline]
+    pub(crate) fn concat_i64_str(n: i64, b: &JsStr) -> Self {
+        let mut buf = [0u8; 24];
+        let digits = format_i64_bytes(n, &mut buf);
+        let flags = if b.is_ascii_fast() { ASCII_YES } else { ASCII_NO };
+        Self::concat_with_flags(digits, b.as_str(), flags)
+    }
+
+    #[inline]
     fn concat_with_flags(a: &str, b: &str, flags: u32) -> Self {
         let len = a.len() + b.len();
         if len == 0 {
@@ -803,6 +819,25 @@ impl From<char> for JsStr {
     fn from(character: char) -> Self {
         Self::new(character.encode_utf8(&mut [0; 4]))
     }
+}
+
+fn format_i64_bytes(n: i64, buf: &mut [u8; 24]) -> &str {
+    let mut v = n.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // safety: buf[pos..] contains only ascii digits and optional '-'
+    unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }
 }
 
 impl From<JsStr> for String {

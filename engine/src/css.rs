@@ -8962,6 +8962,7 @@ struct StylesheetIndexes {
     inherits_paint: std::cell::OnceCell<bool>,
     // indexed rules that declare a transition or an animation, checked before a full cascade
     motion_index: RuleIndex,
+    has_motion: bool,
     // indexed rules that declare a custom property, so unchanged elements skip full cascades
     custom_prop_index: RuleIndex,
     // indexed pseudo-element rules that declare content, so most elements skip ::before/::after cascades
@@ -11663,6 +11664,7 @@ impl Stylesheet {
             inherits_paint: std::cell::OnceCell::new(),
             class_keys: std::cell::OnceCell::new(),
             motion_index: RuleIndex::build_subset(rules, motion_rules),
+            has_motion: !motion_rules.is_empty(),
             custom_prop_index: RuleIndex::build_subset(rules, custom_rules),
             generated_content_index: RuleIndex::build_subset(rules, content_rules),
             writing_mode_index: RuleIndex::build_subset(rules, writing_rules),
@@ -17261,6 +17263,101 @@ impl Stylesheet {
                 keys.exact.insert("[class]".to_string());
             }
             keys
+        })
+    }
+
+    // true when every class change since `since` only repaints non-canvas elements (no layout,
+    // no shadow trees, no :has(), no sibling rules, no motion rules, no inherited paint)
+    pub(crate) fn plain_bg_class_changes_only(
+        &self,
+        document: &Document,
+        since: u64,
+        version: u64,
+    ) -> bool {
+        if document.has_shadow_roots()
+            || self.selector_reach() == SelectorReach::Anywhere
+            || self.indexes.has_motion
+        {
+            return false;
+        }
+        let Some(changes) = document.selector_changes_since(since) else {
+            return false;
+        };
+        let doc_el = document.document_element();
+        let body_el = document.body();
+        with_user_agent_sheet(|ua| {
+            if ua.indexes.has_motion
+                || self.inherits_paint()
+                || ua.inherits_paint()
+            {
+                return false;
+            }
+            let mut accounted = version;
+            for (node, changed) in changes {
+                if changed[0] != "[class]"
+                    || document
+                        .attribute(node, "style")
+                        .is_some_and(|s| contains_ascii_ci(s, b"attr("))
+                {
+                    return false;
+                }
+                if self.sibling_uses.iter().any(|u| u.reads(changed))
+                    || ua.sibling_uses.iter().any(|u| u.reads(changed))
+                {
+                    return false;
+                }
+                let mut saw_paint = false;
+                for sheet in [self, ua] {
+                    let uses = sheet.key_uses();
+                    for key in changed {
+                        let Some(used) = uses.get(key.as_str()) else {
+                            continue;
+                        };
+                        if used.whole || used.beyond_paint {
+                            return false;
+                        }
+                        if !used.own.is_empty() || !used.painted.is_empty() {
+                            if let Some(el) = document.element(node) {
+                                let is_canvas = Some(node) == doc_el || Some(node) == body_el;
+                                let refs: Vec<&String> = changed.iter().collect();
+                                let hits = |set: &crate::hashing::HashSet<Asker>| {
+                                    set.iter().any(|asker| asker.fit.could_fit(el, Some(&refs)))
+                                };
+                                if hits(&used.own) {
+                                    return false;
+                                }
+                                if hits(&used.painted) {
+                                    if is_canvas {
+                                        return false;
+                                    }
+                                    saw_paint = true;
+                                }
+                            } else {
+                                return false;
+                            }
+                        }
+                        if !used.below.is_empty() {
+                            for canvas in [doc_el, body_el].into_iter().flatten() {
+                                if let Some(el) = document.element(canvas)
+                                    && used.below.keys().any(|fit| fit.could_fit(el, None))
+                                {
+                                    return false;
+                                }
+                            }
+                            saw_paint = true;
+                        }
+                    }
+                }
+                if !saw_paint
+                    && changed
+                        .iter()
+                        .any(|key| self.class_keys().reads(key) || ua.class_keys().reads(key))
+                {
+                    return false;
+                }
+                accounted += 1;
+            }
+            accounted == document.version()
         })
     }
 

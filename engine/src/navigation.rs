@@ -26128,6 +26128,39 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn plain_bg_class_changes_keep_measure_but_dirty_paint() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+              body { margin: 0 }
+              .row { height: 20px; background: rgb(255, 255, 255); }
+              .active .row { background: rgb(1, 2, 3); }
+            </style>
+            <div id="grid"><div class="row">a</div></div>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let viewport = Size {
+            width: 600.0,
+            height: 400.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        let first = browser.layout(viewport).unwrap();
+        let read = browser
+            .evaluate_script(
+                r#"const root = document.documentElement;
+                root.classList.add('active');
+                const h = document.getElementById('grid').offsetHeight;
+                const bg = getComputedStyle(document.querySelector('.row')).backgroundColor;
+                h + '|' + bg"#,
+            )
+            .unwrap();
+        assert_eq!(read, "20|rgb(1, 2, 3)");
+        let after = browser.layout(viewport).unwrap();
+        assert!(!Rc::ptr_eq(&first, &after), "paint must rebuild after plain bg class change");
+        let canvas = browser.paint(viewport).unwrap();
+        assert_eq!(pixel_at(&canvas, 100, 10), [1, 2, 3, 255]);
+    }
+
+    #[test]
     fn a_frame_takes_the_layout_a_script_read_just_made() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } .inner { width: 50px }</style>

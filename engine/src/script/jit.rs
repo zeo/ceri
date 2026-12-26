@@ -2506,7 +2506,8 @@ extern "sysv64-unwind" fn helper_set_index_leaf(
                     && let Some(data) = (*heap).array_mut(array)
                     && data.extra.is_none()
                     && idx < data.values.len()
-                    && !matches!(data.values[idx], Value::Uninitialized)
+                    && (!matches!(data.values[idx], Value::Uninitialized)
+                        || (data.realm == (*rt).active_realm && (*rt).array_protos_clean(&*heap)))
                 {
                     let val = if pop_all != 0 {
                         std::ptr::read(val_ptr)
@@ -3358,35 +3359,58 @@ extern "sysv64-unwind" fn helper_str_eq_raw(a: *const u8, b: *const u8) -> u32 {
     unsafe { u32::from(JsStr::eq_raw_headers(a, b)) }
 }
 
-// 0 with both operands left alone when the sum is too long
-extern "sysv64-unwind" fn helper_str_concat(
+extern "sysv64-unwind" fn helper_add_str_or_num(
     l: *const Value,
     r: *const Value,
     out: *mut Value,
     drop_inputs: u32,
+    append_slot: *mut Value,
 ) -> u32 {
     unsafe {
-        let (Value::String(sl), Value::String(sr)) = (&*l, &*r) else {
-            unreachable!();
-        };
-        if sl.len() + sr.len() > MAX_JOINED_STRING_BYTES {
-            return 0;
-        }
-        if drop_inputs != 0 && !sl.is_empty() {
-            let Value::String(owned) = std::ptr::read(l) else {
-                unreachable!();
-            };
-            let res = JsStr::concat_owned(owned, sr);
-            std::ptr::read(r).fast_drop();
-            std::ptr::write(out, Value::String(res));
-            return 1;
-        }
-        let res = if sl.is_empty() {
-            sr.clone()
-        } else if sr.is_empty() {
-            sl.clone()
-        } else {
-            JsStr::concat_js(sl, sr)
+        let res = match (&*l, &*r) {
+            (Value::String(sl), Value::String(sr)) => {
+                if !append_slot.is_null() {
+                    super::vm::release_append_target(&*l, &mut *append_slot);
+                }
+                if sl.len() + sr.len() > MAX_JOINED_STRING_BYTES {
+                    return 0;
+                }
+                if drop_inputs != 0 && !sl.is_empty() {
+                    let Value::String(owned) = std::ptr::read(l) else {
+                        unreachable!();
+                    };
+                    let res = JsStr::concat_owned(owned, sr);
+                    std::ptr::read(r).fast_drop();
+                    std::ptr::write(out, Value::String(res));
+                    return 1;
+                }
+                if sl.is_empty() {
+                    sr.clone()
+                } else if sr.is_empty() {
+                    sl.clone()
+                } else {
+                    JsStr::concat_js(sl, sr)
+                }
+            }
+            (Value::String(s), Value::Number(n)) => {
+                let Some(i) = exact_i64(*n) else {
+                    return 0;
+                };
+                if s.len() + 24 > MAX_JOINED_STRING_BYTES {
+                    return 0;
+                }
+                JsStr::concat_str_i64(s, i)
+            }
+            (Value::Number(n), Value::String(s)) => {
+                let Some(i) = exact_i64(*n) else {
+                    return 0;
+                };
+                if s.len() + 24 > MAX_JOINED_STRING_BYTES {
+                    return 0;
+                }
+                JsStr::concat_i64_str(i, s)
+            }
+            _ => return 0,
         };
         if drop_inputs != 0 {
             std::ptr::read(r).fast_drop();
@@ -3397,8 +3421,19 @@ extern "sysv64-unwind" fn helper_str_concat(
     }
 }
 
-extern "sysv64-unwind" fn helper_release_append_target(left: *const Value, slot: *mut Value) {
-    unsafe { super::vm::release_append_target(&*left, &mut *slot) }
+#[inline(always)]
+fn exact_i64(n: f64) -> Option<i64> {
+    if n == 0.0 {
+        return Some(0);
+    }
+    if n.is_finite()
+        && n.fract() == 0.0
+        && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&n)
+    {
+        Some(n as i64)
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
@@ -10821,14 +10856,14 @@ impl<'a> Compiler<'a> {
         self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
         self.asm.jcc(CC_NE, check_string);
         self.asm.mov_ri64(R9, ic_ptr as u64);
-        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_ARRAY_METHOD);
-        self.asm.jcc(CC_E, array_matched);
         self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_ARRAY_LENGTH);
         self.asm.jcc(CC_E, array_len);
-        self.asm.add_ri(R9, MONO_ENTRY_SIZE);
         self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_ARRAY_METHOD);
         self.asm.jcc(CC_E, array_matched);
+        self.asm.add_ri(R9, MONO_ENTRY_SIZE);
         self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_ARRAY_LENGTH);
+        self.asm.jcc(CC_E, array_len);
+        self.asm.cmp_m8_imm(R9, OFF_MONO_KIND, MONO_ARRAY_METHOD);
         self.asm.jcc(CC_NE, miss);
 
         self.asm.bind(array_len);
@@ -12993,23 +13028,19 @@ impl<'a> Compiler<'a> {
                     self.asm.sub_ri(R_SP, VAL_SIZE);
                     self.asm.jmp(next_label);
                     self.asm.bind(check_str);
-                    self.asm.cmp_m8_imm(R_SP, -2 * VAL_SIZE, VALUE_TAG_STRING);
-                    self.asm.jcc(CC_NE, slow);
-                    self.asm.cmp_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_STRING);
-                    self.asm.jcc(CC_NE, slow);
-                    if let Some(Op::SetReg { reg, .. } | Op::SetRegPop { reg }) =
-                        self.code.ops.get(next_pc).copied()
-                    {
-                        self.asm.lea_mem(RDI, R_SP, -2 * VAL_SIZE);
-                        self.asm.lea_mem(RSI, R_REGS, reg as i32 * VAL_SIZE);
-                        self.asm
-                            .call_abs(helper_release_append_target as *const () as usize);
-                    }
                     self.asm.lea_mem(RDI, R_SP, -2 * VAL_SIZE);
                     self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
                     self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);
                     self.asm.mov_ri32(RCX, 1);
-                    self.asm.call_abs(helper_str_concat as *const () as usize);
+                    if let Some(Op::SetReg { reg, .. } | Op::SetRegPop { reg }) =
+                        self.code.ops.get(next_pc).copied()
+                    {
+                        self.asm.lea_mem(R8, R_REGS, reg as i32 * VAL_SIZE);
+                    } else {
+                        self.asm.xor_r32_rr(R8, R8);
+                    }
+                    self.asm
+                        .call_abs(helper_add_str_or_num as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     self.asm.sub_ri(R_SP, VAL_SIZE);
@@ -13077,15 +13108,13 @@ impl<'a> Compiler<'a> {
                     self.asm.add_ri(R_SP, VAL_SIZE);
                     self.asm.jmp(next_label);
                     self.asm.bind(check_str);
-                    self.asm.cmp_m8_imm(R_REGS, loff, VALUE_TAG_STRING);
-                    self.asm.jcc(CC_NE, slow);
-                    self.asm.cmp_m8_imm(R_REGS, roff, VALUE_TAG_STRING);
-                    self.asm.jcc(CC_NE, slow);
                     self.asm.lea_mem(RDI, R_REGS, loff);
                     self.asm.lea_mem(RSI, R_REGS, roff);
                     self.asm.mov_rr(RDX, R_SP);
                     self.asm.mov_ri32(RCX, 0);
-                    self.asm.call_abs(helper_str_concat as *const () as usize);
+                    self.asm.xor_r32_rr(R8, R8);
+                    self.asm
+                        .call_abs(helper_add_str_or_num as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     self.asm.add_ri(R_SP, VAL_SIZE);
@@ -17112,5 +17141,23 @@ mod tests {
             out,
             "v63#60,v61,62,v63#1,9,3|34|11:7|99|42|5#20,30#30,40#10,20,30,40,50;40,50;10,20#;#true#1,2,3,4,x#3:true:2-3:null#4:true:a:b#true#3:true:true:4"
         );
+    }
+
+    #[test]
+    fn jit_str_add_num_and_hole_array_store_match_spec() {
+        let out = run_js(
+            r#"
+            function build(n) {
+                const arr = new Array(n);
+                for (let i = 0; i < n; i++) {
+                    arr[i] = { id: i, tag: "item_" + (i & 7), rev: (-i) + "_" };
+                }
+                return arr[0].tag + "|" + arr[7].tag + "|" + arr[5].rev + "|" + (-0 + "z") + "|" + (0.5 + "f");
+            }
+            document.getElementById("out").textContent = build(64);
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "item_0|item_7|-5_|0z|0.5f");
     }
 }

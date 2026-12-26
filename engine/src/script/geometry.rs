@@ -95,6 +95,8 @@ pub(super) struct MeasuredLayout {
     wake_at: Option<u64>,
     // elements whose motion only repaints them, so frame layout keeps repaint_motion active
     motion: Option<std::collections::BTreeSet<NodeId>>,
+    // true when only plain background colors changed since this layout was built
+    paint_dirty: bool,
     boxes: RefCell<BoxCache>,
     // the lines of the inline elements asked for, which have no box to look up
     lines: RefCell<HashMap<NodeId, Vec<BoxGeometry>>>,
@@ -2089,14 +2091,26 @@ impl ScriptRuntime {
             && let Some(last) = measured.as_mut()
             && last.version != version
             && last.stylesheet == *stylesheet
-            && (last.rules_version == document.rules_version()
-                && document.unwritten_since(document.root(), last.stamp)
+        {
+            if (last.rules_version == document.rules_version()
+                && document.unwritten_since(document.root(), last.stamp))
                 || stylesheet
                     .sheet()
-                    .ignores_class_changes(&document, last.stamp, last.version))
-        {
-            last.version = version;
-            last.stamp = document.change_stamp();
+                    .ignores_class_changes(&document, last.stamp, last.version)
+            {
+                last.version = version;
+                last.stamp = document.change_stamp();
+            } else if last.rules_version == document.rules_version()
+                && last.state.transitions.is_empty()
+                && last.state.script_animations.is_empty()
+                && stylesheet
+                    .sheet()
+                    .plain_bg_class_changes_only(&document, last.stamp, last.version)
+            {
+                last.version = version;
+                last.stamp = document.change_stamp();
+                last.paint_dirty = true;
+            }
         }
         version
     }
@@ -2200,6 +2214,7 @@ impl ScriptRuntime {
                 holds_until: wake_at.filter(|_| state.transitions.is_empty()),
                 wake_at,
                 motion,
+                paint_dirty: false,
                 state,
                 boxes: RefCell::new(BoxCache::default()),
                 lines: RefCell::default(),
@@ -2292,7 +2307,11 @@ impl ScriptRuntime {
             .holds_until
             .is_some_and(|until| (measured.state.clock..until).contains(&state.clock));
         let same_moment = measured.timeless || measured.state.clock == state.clock || held;
-        (measured.version == version && measured.stylesheet == stylesheet && same && same_moment)
+        (!measured.paint_dirty
+            && measured.version == version
+            && measured.stylesheet == stylesheet
+            && same
+            && same_moment)
             .then(|| {
                 (
                     measured.layout.clone(),
@@ -2330,6 +2349,7 @@ impl ScriptRuntime {
             holds_until,
             wake_at,
             motion,
+            paint_dirty: false,
             state,
             boxes: RefCell::new(BoxCache::default()),
             lines: RefCell::default(),
