@@ -23717,6 +23717,9 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
             ascent: share("ascent-override"),
             descent: share("descent-override"),
             line_gap: share("line-gap-override"),
+            features: value("font-feature-settings")
+                .and_then(crate::font::parse_feature_settings)
+                .unwrap_or_default(),
         },
         descriptors,
     })

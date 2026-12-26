@@ -193,7 +193,7 @@ fn weights(descriptor: &str) -> Option<(u16, u16)> {
     }
 }
 
-// what the metric descriptors make of a face
+// what the metric and feature descriptors make of a face
 fn adjustment(descriptors: &Descriptors) -> crate::font::FaceAdjust {
     let share = |index: usize| crate::css::font_face_share(&descriptors[index]);
     crate::font::FaceAdjust {
@@ -201,6 +201,7 @@ fn adjustment(descriptors: &Descriptors) -> crate::font::FaceAdjust {
         descent: share(9),
         line_gap: share(10),
         size: share(11),
+        features: crate::font::parse_feature_settings(&descriptors[6]).unwrap_or_default(),
     }
 }
 

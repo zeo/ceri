@@ -17,6 +17,8 @@ pub struct FontFace {
     // the @font-face size-adjust the em above was shrunk by, for the system rasterizer and the
     // hinter, which take the font's own em and a size in pixels
     pub(crate) size_adjust: f32,
+    // the font-feature-settings of its @font-face rule
+    features: FontFeatureSettings,
     ascent: f32,
     descent: f32,
     line_gap: f32,
@@ -57,14 +59,15 @@ pub struct FontFace {
     instances: RefCell<HashMap<Vec<i16>, Rc<FontFace>>>,
 }
 
-// the descriptors of an @font-face rule that change its face's size and line metrics, as
-// shares of the font size
+// the descriptors of an @font-face rule that change how its face draws: its size and line
+// metrics, as shares of the font size, and the features it starts from
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FaceAdjust {
     pub(crate) size: Option<f32>,
     pub(crate) ascent: Option<f32>,
     pub(crate) descent: Option<f32>,
     pub(crate) line_gap: Option<f32>,
+    pub(crate) features: FontFeatureSettings,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -181,6 +184,7 @@ impl FontFace {
             data: data.into(),
             units_per_em,
             size_adjust: 1.0,
+            features: FontFeatureSettings::default(),
             ascent,
             descent: -descent,
             line_gap,
@@ -337,6 +341,7 @@ impl FontFace {
             self.units_per_em /= size;
             self.size_adjust = size;
         }
+        self.features = adjust.features;
         self
     }
 
@@ -1616,6 +1621,15 @@ pub(crate) fn parse_feature_settings(value: &str) -> Option<FontFeatureSettings>
     .map(FontFeatureSettings)
 }
 
+impl FontFeatureSettings {
+    fn tags(self) -> Vec<([u8; 4], u32)> {
+        tag_list(self.0)
+            .iter()
+            .map(|&(tag, value)| (tag, value as u32))
+            .collect()
+    }
+}
+
 impl FontFeatures {
     // the features to set over a font's defaults, zero for off, later ones winning: the variant
     // properties and font-kerning, then letter spacing's ban on ligatures, then
@@ -1642,11 +1656,7 @@ impl FontFeatures {
             overrides
                 .extend([*b"liga", *b"clig", *b"calt", *b"dlig", *b"hlig"].map(|tag| (tag, 0)));
         }
-        overrides.extend(
-            tag_list(self.settings.0)
-                .iter()
-                .map(|&(tag, value)| (tag, value as u32)),
-        );
+        overrides.extend(self.settings.tags());
         overrides
     }
 }
@@ -2295,9 +2305,10 @@ impl FontSet {
                         .copied()
                         .filter(|&character| !crate::color_glyph::is_variation_selector(character))
                         .collect::<Vec<_>>();
-                    for shaped in
-                        crate::shaping::Shaper::new(&chosen.face).shape(&visible, &features)
-                    {
+                    // what an @font-face rule asks for gives way to all the text asks for
+                    let mut set = chosen.face.features.tags();
+                    set.extend_from_slice(&features);
+                    for shaped in crate::shaping::Shaper::new(&chosen.face).shape(&visible, &set) {
                         let advance = shaped.advance * scale;
                         glyphs.push(RunGlyph {
                             face: Some(chosen.clone()),
@@ -3609,6 +3620,26 @@ pub(crate) mod tests {
             let row = bitmap.height / 2;
             assert!(bitmap.coverage[row * bitmap.width + 1] > 200);
         }
+    }
+
+    #[test]
+    fn a_font_face_rules_features_give_way_to_the_texts_own() {
+        let width = |face: &str, text: &str| {
+            let parsed = |value| parse_feature_settings(value).expect("settings");
+            let adjust = FaceAdjust {
+                features: parsed(face),
+                ..FaceAdjust::default()
+            };
+            let font = FontFace::parse(space_kerning_font())
+                .expect("font")
+                .adjusted(adjust);
+            let mut style = FontStyle::NORMAL;
+            style.features.settings = parsed(text);
+            FontSet::new(Rc::new(font), None).measure("AA", FontStack::default(), 10.0, style)
+        };
+        assert_eq!(width("normal", "normal"), 11.0);
+        assert_eq!(width("'kern' 0", "normal"), 12.0);
+        assert_eq!(width("'kern' 0", "'kern' 1"), 11.0);
     }
 
     #[test]
