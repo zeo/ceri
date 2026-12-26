@@ -130,8 +130,8 @@ unsafe fn create_dxgi_factory(api: &GraphicsApi) -> windows::core::Result<IDXGIF
 }
 
 const BUFFER_COUNT: u32 = 2;
-// the most bytes of upload buffer kept from one present to the next
-const STAGING_KEPT: usize = 4 << 20;
+// keep enough staging capacity for a 1080p frame without reallocating every present
+const STAGING_KEPT: usize = 16 << 20;
 // collapse to a full-frame present once dirty rects exceed this count or 70% of surface area
 const MAX_DIRTY_RECTS: usize = 16;
 const FULL_PRESENT_NUM: u64 = 7;
@@ -740,7 +740,9 @@ impl Presenter {
                         .iter()
                         .zip(target.as_chunks_mut::<4>().0.iter_mut())
                     {
-                        *to = [from[2], from[1], from[0], from[3]];
+                        let px = u32::from_ne_bytes(*from);
+                        *to = ((px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16))
+                            .to_ne_bytes();
                     }
                 }
             } else {

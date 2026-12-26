@@ -17286,10 +17286,8 @@ impl Stylesheet {
         let doc_el = document.document_element();
         let body_el = document.body();
         with_user_agent_sheet(|ua| {
-            if ua.indexes.has_motion
-                || self.inherits_paint()
-                || ua.inherits_paint()
-            {
+            // ua stylesheet only defines animations on ::view-transition-* pseudos
+            if self.inherits_paint() || ua.inherits_paint() {
                 return false;
             }
             let mut accounted = version;

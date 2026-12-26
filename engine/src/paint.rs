@@ -2589,6 +2589,60 @@ impl Canvas {
             return;
         };
         let factor = opacity.clamp(0.0, 1.0);
+        let m = transform.0;
+        let is_pure_translate = m[0] == 1.0
+            && m[1] == 0.0
+            && m[2] == 0.0
+            && m[3] == 0.0
+            && m[4] == 0.0
+            && m[5] == 1.0
+            && m[6] == 0.0
+            && m[7] == 0.0
+            && m[11] == 0.0
+            && m[15] == 1.0
+            && (layer.scale - self.scale).abs() < 0.001;
+        if is_pure_translate && self.masks.is_empty() {
+            let sx = (m[12] + layer.shift.0 - self.shift.0) * self.scale;
+            let sy = (m[13] + layer.shift.1 - self.shift.1) * self.scale;
+            let ix = sx.round();
+            let iy = sy.round();
+            if (sx - ix).abs() < 0.005 && (sy - iy).abs() < 0.005 {
+                let ix = ix as i32;
+                let iy = iy as i32;
+                let f = (factor * 255.0).round() as u32;
+                for pixel_y in bounds.top..bounds.bottom {
+                    let ly = pixel_y as i32 - iy;
+                    if ly < 0 || ly >= layer.height as i32 {
+                        continue;
+                    }
+                    let src_row = ly as usize * layer.width as usize * 4;
+                    let dst_row = pixel_y as usize * self.width as usize * 4;
+                    for pixel_x in bounds.left..bounds.right {
+                        let lx = pixel_x as i32 - ix;
+                        if lx < 0 || lx >= layer.width as i32 {
+                            continue;
+                        }
+                        let si = src_row + lx as usize * 4;
+                        let sa = layer.pixels[si + 3] as u32;
+                        if sa == 0 {
+                            continue;
+                        }
+                        let di = dst_row + pixel_x as usize * 4;
+                        let a = (sa * f + 127) / 255;
+                        let inv = 255 - a;
+                        for c in 0..3 {
+                            let s = (layer.pixels[si + c] as u32 * f + 127) / 255;
+                            let d = self.pixels[di + c] as u32;
+                            self.pixels[di + c] = (s + (d * inv + 127) / 255).min(255) as u8;
+                        }
+                        let da = self.pixels[di + 3] as u32;
+                        self.pixels[di + 3] = (a + (da * inv + 127) / 255).min(255) as u8;
+                    }
+                }
+                recycle_layer(layer.pixels);
+                return;
+            }
+        }
         for pixel_y in bounds.top..bounds.bottom {
             for pixel_x in bounds.left..bounds.right {
                 let x = (pixel_x as f32 + 0.5) / self.scale + self.shift.0;
@@ -4063,9 +4117,9 @@ pub(crate) fn blend_premultiplied_over(
 }
 
 const MAX_POOLED_LAYERS: usize = 4;
-// cap individual and aggregate pooled layer buffers so idle views do not pin multi-megabyte scratch
-const MAX_POOLED_LAYER_BYTES: usize = 4 * 1024 * 1024;
-const MAX_POOLED_LAYER_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+// cap pooled layer buffers above a single 1080p frame to avoid reallocating full-screen layers
+const MAX_POOLED_LAYER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_POOLED_LAYER_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 fn take_layer_buffer(len: usize) -> Vec<u8> {
     let mut pixels = LAYER_BUFFERS.with(|pool| {
@@ -20006,9 +20060,9 @@ mod tests {
     #[test]
     fn layer_pool_caps_total_bytes_and_clears_on_forget() {
         forget_layers();
-        recycle_layer(Vec::with_capacity(2 * 1024 * 1024));
-        recycle_layer(Vec::with_capacity(2 * 1024 * 1024));
-        recycle_layer(Vec::with_capacity(2 * 1024 * 1024));
+        recycle_layer(Vec::with_capacity(16 * 1024 * 1024));
+        recycle_layer(Vec::with_capacity(16 * 1024 * 1024));
+        recycle_layer(Vec::with_capacity(16 * 1024 * 1024));
         LAYER_BUFFERS.with(|pool| {
             let pool = pool.borrow();
             let total: usize = pool.iter().map(Vec::capacity).sum();

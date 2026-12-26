@@ -21,6 +21,7 @@ struct JsonParser<'a> {
     heap: Option<&'a Heap>,
     object_proto: Option<&'a ObjectHandle>,
     root_shape: Rc<Shape>,
+    prev_shape: Option<Rc<Shape>>,
 }
 
 pub(super) fn parse(source: &str) -> Result<Value, String> {
@@ -39,6 +40,7 @@ fn parse_with(
         heap,
         object_proto,
         root_shape: Shape::root(),
+        prev_shape: None,
     };
     parser.skip_whitespace();
     let value = parser.value(0)?;
@@ -125,6 +127,23 @@ impl<'a> JsonParser<'a> {
     }
 
     #[inline]
+    fn build_object_inline4(&self, shape: Rc<Shape>, values: [Value; 4], len: usize) -> JsObject {
+        if let (Some(heap), Some(proto)) = (self.heap, self.object_proto) {
+            return unsafe {
+                JsObject::from_shape_raw_values(
+                    heap,
+                    shape,
+                    values.as_ptr(),
+                    len,
+                    Some(proto.clone()),
+                )
+            };
+        }
+        let slots = values.into_iter().take(len).map(Slot::Data).collect();
+        self.build_object(shape, slots)
+    }
+
+    #[inline]
     fn alloc_object(&self, object: JsObject) -> Value {
         match self.heap {
             Some(heap) => Value::Object(heap.alloc_object_fast(object)),
@@ -147,10 +166,14 @@ impl<'a> JsonParser<'a> {
         match self.bytes.get(self.position) {
             Some(b'{') => self.object(depth),
             Some(b'[') => self.array(depth),
-            Some(b'"') => self.scan_str().map(|text| match text {
-                Cow::Borrowed(slice) => Value::String(JsStr::new(slice)),
-                Cow::Owned(owned) => Value::String(JsStr::from(owned)),
-            }),
+            Some(b'"') => {
+                let (text, ascii) = self.scan_str_ascii()?;
+                Ok(match text {
+                    Cow::Borrowed(slice) if ascii => Value::String(JsStr::new_ascii(slice)),
+                    Cow::Borrowed(slice) => Value::String(JsStr::new(slice)),
+                    Cow::Owned(owned) => Value::String(JsStr::from(owned)),
+                })
+            }
             Some(b't') => self.literal(b"true", Value::Bool(true)),
             Some(b'f') => self.literal(b"false", Value::Bool(false)),
             Some(b'n') => self.literal(b"null", Value::Null),
@@ -168,12 +191,37 @@ impl<'a> JsonParser<'a> {
             return Ok(self.alloc_object(object));
         }
         enum ObjBuilder {
+            Predict {
+                target: Rc<Shape>,
+                vals: [Value; 4],
+                len: usize,
+            },
             Shared(Rc<Shape>, Vec<Slot>),
             Own(JsObject),
         }
-        let mut builder = ObjBuilder::Shared(self.root_shape.clone(), Vec::new());
+        let mut builder = if let Some(prev) = self.prev_shape.as_ref()
+            && prev.len() <= 4
+            && prev.len() > 0
+        {
+            ObjBuilder::Predict {
+                target: prev.clone(),
+                vals: [
+                    Value::Undefined,
+                    Value::Undefined,
+                    Value::Undefined,
+                    Value::Undefined,
+                ],
+                len: 0,
+            }
+        } else {
+            ObjBuilder::Shared(self.root_shape.clone(), Vec::new())
+        };
+        let mut first = true;
         loop {
-            self.skip_whitespace();
+            if !first {
+                self.skip_whitespace();
+            }
+            first = false;
             if self.bytes.get(self.position) != Some(&b'"') {
                 return Err(self.unexpected());
             }
@@ -182,7 +230,16 @@ impl<'a> JsonParser<'a> {
             self.expect(b':')?;
             self.skip_whitespace();
             let value = self.value(depth + 1)?;
+            let mut demote: Option<(Cow<'a, str>, Value)> = None;
             match &mut builder {
+                ObjBuilder::Predict { target, vals, len } => {
+                    if *len < target.len() && target.keys[*len].as_ref() == key.as_ref() {
+                        vals[*len] = value;
+                        *len += 1;
+                    } else {
+                        demote = Some((key, value));
+                    }
+                }
                 ObjBuilder::Shared(shape, slots) => {
                     if shape.len() < SHARED_KEYS
                         && let Some(next) = shape.transition_data_existing(&key)
@@ -208,13 +265,68 @@ impl<'a> JsonParser<'a> {
                     object.insert(key.into_owned(), value);
                 }
             }
+            if let Some((key, value)) = demote {
+                let ObjBuilder::Predict { target, mut vals, len } = builder else {
+                    unreachable!();
+                };
+                let mut shape = self.root_shape.clone();
+                let mut slots = Vec::with_capacity(target.len().max(len + 1));
+                for (i, slot_val) in vals.iter_mut().take(len).enumerate() {
+                    let existing_key = target.keys[i].as_ref();
+                    shape = shape
+                        .transition_data_existing(existing_key)
+                        .unwrap_or_else(|| shape.transition_data(existing_key));
+                    slots.push(Slot::Data(std::mem::replace(slot_val, Value::Undefined)));
+                }
+                if shape.len() < SHARED_KEYS
+                    && let Some(next) = shape.transition_data_existing(&key)
+                {
+                    shape = next;
+                    slots.push(Slot::Data(value));
+                    builder = ObjBuilder::Shared(shape, slots);
+                } else if let Some(pos) = shape.key_position(&key) {
+                    slots[pos] = Slot::Data(value);
+                    builder = ObjBuilder::Shared(shape, slots);
+                } else if shape.len() < SHARED_KEYS {
+                    shape = shape.transition_data(&key);
+                    slots.push(Slot::Data(value));
+                    builder = ObjBuilder::Shared(shape, slots);
+                } else {
+                    let mut object = self.build_object(shape, slots);
+                    object.insert(key.into_owned(), value);
+                    builder = ObjBuilder::Own(object);
+                }
+            }
             self.skip_whitespace();
             match self.bytes.get(self.position) {
                 Some(b',') => self.position += 1,
                 Some(b'}') => {
                     self.position += 1;
                     let object = match builder {
-                        ObjBuilder::Shared(shape, slots) => self.build_object(shape, slots),
+                        ObjBuilder::Predict { target, vals, len } if len == target.len() => {
+                            self.build_object_inline4(target, vals, len)
+                        }
+                        ObjBuilder::Predict { target, mut vals, len } => {
+                            let mut shape = self.root_shape.clone();
+                            let mut slots = Vec::with_capacity(len);
+                            for (i, slot_val) in vals.iter_mut().take(len).enumerate() {
+                                let k = target.keys[i].as_ref();
+                                shape = shape
+                                    .transition_data_existing(k)
+                                    .unwrap_or_else(|| shape.transition_data(k));
+                                slots.push(Slot::Data(std::mem::replace(slot_val, Value::Undefined)));
+                            }
+                            if shape.len() <= 4 {
+                                self.prev_shape = Some(shape.clone());
+                            }
+                            self.build_object(shape, slots)
+                        }
+                        ObjBuilder::Shared(shape, slots) => {
+                            if shape.len() <= 4 {
+                                self.prev_shape = Some(shape.clone());
+                            }
+                            self.build_object(shape, slots)
+                        }
                         ObjBuilder::Own(object) => object,
                     };
                     return Ok(self.alloc_object(object));
@@ -232,8 +344,12 @@ impl<'a> JsonParser<'a> {
             self.position += 1;
             return Ok(self.alloc_array(values));
         }
+        let mut first = true;
         loop {
-            self.skip_whitespace();
+            if !first {
+                self.skip_whitespace();
+            }
+            first = false;
             values.push(self.value(depth + 1)?);
             self.skip_whitespace();
             match self.bytes.get(self.position) {
@@ -266,25 +382,32 @@ impl<'a> JsonParser<'a> {
 
     #[inline]
     fn scan_str(&mut self) -> Result<Cow<'a, str>, String> {
+        self.scan_str_ascii().map(|(text, _)| text)
+    }
+
+    #[inline]
+    fn scan_str_ascii(&mut self) -> Result<(Cow<'a, str>, bool), String> {
         self.position += 1;
         let start = self.position;
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = start;
+        let mut ascii = true;
         while pos < len {
             let byte = bytes[pos];
             if byte == b'"' {
                 let slice = &self.source[start..pos];
                 self.position = pos + 1;
-                return Ok(Cow::Borrowed(slice));
+                return Ok((Cow::Borrowed(slice), ascii));
             }
             if byte == b'\\' || byte < 0x20 {
                 self.position = pos;
                 if byte < 0x20 {
                     return Err("Bad control character in string literal in JSON".to_string());
                 }
-                return self.scan_str_escaped(start);
+                return self.scan_str_escaped(start).map(|text| (text, false));
             }
+            ascii &= byte < 0x80;
             pos += 1;
         }
         self.position = pos;
@@ -584,6 +707,7 @@ fn parse_with_records(
         heap,
         object_proto,
         root_shape: Shape::root(),
+        prev_shape: None,
     };
     parser.skip_whitespace();
     let (value, record) = parser.value_with_record(0)?;

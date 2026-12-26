@@ -3242,7 +3242,9 @@ impl Document {
         self.validate_insertion(parent, node, reference)?;
         let from_fragment = matches!(self.kind(node), Some(NodeKind::Fragment));
         let inserted = if from_fragment {
-            self.children(node).to_vec()
+            self.listing_mut(node)
+                .map(|data| std::mem::take(&mut data.children))
+                .unwrap_or_default()
         } else {
             vec![node]
         };
@@ -3259,9 +3261,44 @@ impl Document {
             }
             other => other,
         };
-        // a fragment gives up its children without a removal record of its own
-        for &child in &inserted {
-            self.detach_recorded(child, !from_fragment);
+        // detach fragment children in one batch to avoid O(n^2) remove(0) shifts
+        if from_fragment {
+            if !inserted.is_empty() {
+                if !self.live_ranges.0.is_empty() {
+                    let removed: crate::hashing::HashSet<NodeId> =
+                        inserted.iter().copied().collect();
+                    self.update_ranges(|document, boundary| {
+                        let mut cur = Some(boundary.node);
+                        while let Some(id) = cur {
+                            if removed.contains(&id) {
+                                *boundary = Boundary { node, offset: 0 };
+                                return;
+                            }
+                            cur = document.data(id).and_then(|d| d.parent);
+                        }
+                        if boundary.node == node {
+                            boundary.offset = 0;
+                        }
+                    });
+                }
+                self.deal_out_anew(node, &inserted);
+                if !self.frame_hosts.is_empty() {
+                    let removed: crate::hashing::HashSet<NodeId> = inserted
+                        .iter()
+                        .copied()
+                        .filter(|&id| !self.is_character_data(id))
+                        .collect();
+                    if !removed.is_empty() {
+                        let mut hosts = std::mem::take(&mut self.frame_hosts);
+                        hosts.retain(|&host| !removed.contains(&self.shadow_including_root(host)));
+                        self.frame_hosts = hosts;
+                    }
+                }
+            }
+        } else {
+            for &child in &inserted {
+                self.detach_recorded(child, true);
+            }
         }
         let index = match reference {
             Some(reference) => self

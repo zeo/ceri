@@ -26154,6 +26154,15 @@ rustup</i></span></p>
             )
             .unwrap();
         assert_eq!(read, "20|rgb(1, 2, 3)");
+        let cached = browser
+            .page
+            .as_ref()
+            .unwrap()
+            .runtime
+            .measure_layout()
+            .unwrap();
+        assert!(Rc::ptr_eq(&first, &cached), "plain bg class toggle must reuse measured layout for offsetHeight");
+        drop(cached);
         let after = browser.layout(viewport).unwrap();
         assert!(!Rc::ptr_eq(&first, &after), "paint must rebuild after plain bg class change");
         let canvas = browser.paint(viewport).unwrap();

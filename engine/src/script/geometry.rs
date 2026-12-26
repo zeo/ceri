@@ -2228,7 +2228,7 @@ impl ScriptRuntime {
         std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok()
     }
 
-    pub(super) fn measure_layout(&self) -> Option<Rc<LayoutDocument>> {
+    pub(crate) fn measure_layout(&self) -> Option<Rc<LayoutDocument>> {
         self.measure().map(|m| m.layout.clone())
     }
 
