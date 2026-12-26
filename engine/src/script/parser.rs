@@ -8,60 +8,63 @@ use super::lexer::{Lexer, Token, TokenKind};
 use crate::hashing::{HashMap, HashSet};
 use std::rc::Rc;
 
-const RESERVED: [&str; 37] = [
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "debugger",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "enum",
-    "export",
-    "extends",
-    "false",
-    "finally",
-    "for",
-    "function",
-    "if",
-    "import",
-    "in",
-    "instanceof",
-    "new",
-    "null",
-    "return",
-    "super",
-    "switch",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typeof",
-    "var",
-    "void",
-    "while",
-    "with",
-    "yield",
-];
-
-const STRICT_RESERVED: [&str; 8] = [
-    "implements",
-    "interface",
-    "let",
-    "package",
-    "private",
-    "protected",
-    "public",
-    "static",
-];
-
+#[inline]
 fn is_keyword(name: &str) -> bool {
-    // no keyword is one letter, and most names in minified scripts are
-    name.len() > 1 && RESERVED.contains(&name)
+    matches!(
+        name.as_bytes(),
+        b"do"
+            | b"if"
+            | b"in"
+            | b"for"
+            | b"new"
+            | b"try"
+            | b"var"
+            | b"case"
+            | b"else"
+            | b"enum"
+            | b"null"
+            | b"this"
+            | b"true"
+            | b"void"
+            | b"with"
+            | b"break"
+            | b"catch"
+            | b"class"
+            | b"const"
+            | b"false"
+            | b"super"
+            | b"throw"
+            | b"while"
+            | b"yield"
+            | b"delete"
+            | b"export"
+            | b"import"
+            | b"return"
+            | b"switch"
+            | b"typeof"
+            | b"default"
+            | b"extends"
+            | b"finally"
+            | b"continue"
+            | b"debugger"
+            | b"function"
+            | b"instanceof"
+    )
+}
+
+#[inline]
+fn is_strict_reserved(name: &str) -> bool {
+    matches!(
+        name.as_bytes(),
+        b"let"
+            | b"public"
+            | b"static"
+            | b"package"
+            | b"private"
+            | b"interface"
+            | b"protected"
+            | b"implements"
+    )
 }
 
 #[derive(Clone, Copy, Default)]
@@ -100,6 +103,8 @@ pub(super) struct Parser<'a> {
     rescan_count: usize,
     // memoized byte offsets where try_arrow already failed under the same async/generator state
     failed_arrows: HashSet<(usize, bool, bool, bool)>,
+    // set when an object literal holds CoverInit or a duplicate __proto__ needing final check
+    needs_object_validation: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -300,6 +305,7 @@ impl<'a> Parser<'a> {
             held: 0,
             rescan_count: 0,
             failed_arrows: HashSet::default(),
+            needs_object_validation: false,
         }
     }
 
@@ -316,6 +322,7 @@ impl<'a> Parser<'a> {
             held: 0,
             rescan_count: 0,
             failed_arrows: HashSet::default(),
+            needs_object_validation: false,
         }
     }
 
@@ -323,7 +330,9 @@ impl<'a> Parser<'a> {
         let (body, strict, _) = self.parse_body_with_directives(true)?;
         self.expect_eof()?;
         self.check_declarations(&[body.as_slice()], None, true, false)?;
-        validate_statements(&body)?;
+        if self.needs_object_validation {
+            validate_statements(&body)?;
+        }
         if using_kind(&body).is_some() {
             return Err(self.error_here("using declarations belong in a block, function or module"));
         }
@@ -349,7 +358,7 @@ impl<'a> Parser<'a> {
                 items.push(ModuleItem::Statement(statement));
             }
         }
-        validate_module(&items)?;
+        validate_module(&items, self.needs_object_validation)?;
         Ok(Module { items })
     }
 
@@ -357,7 +366,9 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_standalone_expression(mut self) -> Result<Expr, ScriptError> {
         let expression = self.parse_expression(true)?;
         self.expect_eof()?;
-        validate_expression(&expression)?;
+        if self.needs_object_validation {
+            validate_expression(&expression)?;
+        }
         Ok(expression)
     }
 
@@ -541,7 +552,7 @@ impl<'a> Parser<'a> {
 
     fn is_reserved(&self, name: &str) -> bool {
         is_keyword(name) && !(name == "yield" && !self.context.in_generator && !self.context.strict)
-            || self.context.strict && STRICT_RESERVED.contains(&name)
+            || self.context.strict && is_strict_reserved(name)
             || name == "await"
                 && (self.context.in_async || self.context.module || self.context.in_static_block)
     }
@@ -2014,6 +2025,7 @@ impl<'a> Parser<'a> {
         let saved_previous_end = self.previous_end;
         let saved_context = self.context;
         let saved_rescans = self.rescan_count;
+        let saved_needs_object_validation = self.needs_object_validation;
         // an eval called in the parameters belongs to the arrow they turn out to open
         let outer_eval = self.eval_context.take();
         let outer_arguments = self.names_arguments;
@@ -2042,6 +2054,7 @@ impl<'a> Parser<'a> {
             self.previous_end = saved_previous_end;
             self.eval_context = outer_eval;
             self.names_arguments = outer_arguments;
+            self.needs_object_validation = saved_needs_object_validation;
             return Ok(None);
         }
         let (params, rest) = attempt.expect("checked above");
@@ -2930,6 +2943,7 @@ impl<'a> Parser<'a> {
     fn parse_object_literal(&mut self) -> Result<Expr, ScriptError> {
         self.advance()?;
         let mut properties = Vec::new();
+        let mut saw_proto = false;
         while !self.eat_punct("}")? {
             if self.eat_punct("...")? {
                 properties.push(ObjectProperty::Spread(self.parse_assignment(true)?));
@@ -2954,6 +2968,7 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     if self.eat_punct("=")? {
                         let default = self.parse_assignment(true)?;
+                        self.needs_object_validation = true;
                         properties.push(ObjectProperty::CoverInit(name, default));
                     } else {
                         properties.push(ObjectProperty::Value(
@@ -2980,6 +2995,10 @@ impl<'a> Parser<'a> {
                         self.expect_punct(":")?;
                         let value = self.parse_assignment(true)?;
                         if matches!(&key, PropertyKey::Static(name) if &**name == "__proto__") {
+                            if saw_proto {
+                                self.needs_object_validation = true;
+                            }
+                            saw_proto = true;
                             properties.push(ObjectProperty::Prototype(value));
                         } else {
                             properties.push(ObjectProperty::Value(key, value));
@@ -3012,10 +3031,7 @@ impl<'a> Parser<'a> {
             ));
         }
         let invalid_strict = |ident: &str| {
-            ident == "eval"
-                || ident == "arguments"
-                || ident == "yield"
-                || STRICT_RESERVED.contains(&ident)
+            ident == "eval" || ident == "arguments" || ident == "yield" || is_strict_reserved(ident)
         };
         if let Some(name) = name
             && invalid_strict(name)
@@ -3899,7 +3915,7 @@ fn has_unpaired_surrogate_escape(raw: &str) -> bool {
     false
 }
 
-fn validate_module(items: &[ModuleItem]) -> Result<(), ScriptError> {
+fn validate_module(items: &[ModuleItem], validate_objects: bool) -> Result<(), ScriptError> {
     let mut lex_names: Vec<Name> = Vec::new();
     let mut var_names: Vec<Name> = Vec::new();
     let mut exported_names: Vec<Name> = Vec::new();
@@ -3935,7 +3951,9 @@ fn validate_module(items: &[ModuleItem]) -> Result<(), ScriptError> {
                 }
             }
             ModuleItem::Statement(stmt) => {
-                validate_statement(stmt)?;
+                if validate_objects {
+                    validate_statement(stmt)?;
+                }
                 match stmt {
                     Stmt::Declaration {
                         kind: DeclarationKind::Let | DeclarationKind::Const,
@@ -3964,7 +3982,9 @@ fn validate_module(items: &[ModuleItem]) -> Result<(), ScriptError> {
             }
             ModuleItem::Export(export) => match export {
                 ExportDeclaration::Declaration(stmt) => {
-                    validate_statement(stmt)?;
+                    if validate_objects {
+                        validate_statement(stmt)?;
+                    }
                     let mut names = Vec::new();
                     match stmt {
                         Stmt::Declaration { kind, declarators } => {
@@ -3998,7 +4018,9 @@ fn validate_module(items: &[ModuleItem]) -> Result<(), ScriptError> {
                     }
                 }
                 ExportDeclaration::Default { local, statement } => {
-                    validate_statement(statement)?;
+                    if validate_objects {
+                        validate_statement(statement)?;
+                    }
                     push_export(&mut exported_names, "default".into())?;
                     if &**local != "*default*" && &**local != "default" {
                         push_lex(&mut lex_names, local.clone())?;

@@ -9,7 +9,7 @@ use super::object::{
     IcGetHit, JIT_FLAG_NO_PROTO_IC, JIT_FLAG_ORDINARY, JIT_FLAG_PROXY, JsObject, MONO_ARRAY_LENGTH,
     MONO_ARRAY_METHOD, MONO_COUNT, MONO_MISSING, MONO_OWN_DATA, MONO_OWN_GETTER, MONO_PROTO_DATA,
     MONO_PROTO_GETTER, MONO_STRING_LENGTH, MONO_STRING_METHOD, MonoEntry, PropIc, Properties,
-    SHARED_PRIMITIVE_CAP,
+    SHARED_PRIMITIVE_CAP, Slot,
 };
 use super::vm::{
     Closure, FLAG_CALLBACK_REUSE, FLAG_CALLEE_ON_STACK, FLAG_OWNS_SCOPE, FLAG_USES_REGS,
@@ -3326,6 +3326,111 @@ extern "sysv64-unwind" fn helper_for_in_next_leaf(
         let key = keys.get_unchecked(*index).clone();
         *index += 1;
         std::ptr::write(out, Value::String(key));
+        1
+    }
+}
+
+extern "sysv64-unwind" fn helper_instanceof_leaf(
+    heap: *const Heap,
+    left: *const Value,
+    right: *const Value,
+) -> u32 {
+    // 0 = slow path, 1 = false, 2 = true
+    unsafe {
+        let Value::Object(ctor_handle) = &*right else {
+            return 0;
+        };
+        let heap = &*heap;
+        let Some(ctor) = heap.object_ref(ctor_handle) else {
+            return 0;
+        };
+        if (ctor.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0
+            || !matches!(
+                ctor.class,
+                super::object::ObjectClass::Function(_) | super::object::ObjectClass::Native(_)
+            )
+        {
+            return 0;
+        }
+        // check @@hasInstance along the constructor's prototype chain before ordinary walk
+        let mut target_proto: Option<ObjectHandle> = None;
+        let mut cur = Some(ctor_handle.clone());
+        let mut checked_has_instance = false;
+        while let Some(handle) = cur {
+            let Some(borrowed) = heap.object_ref(&handle) else {
+                return 0;
+            };
+            if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                return 0;
+            }
+            if !checked_has_instance && let Some(prop) = borrowed.property("@@hasInstance") {
+                match prop.slot {
+                    Slot::Data(Value::Undefined | Value::Null) => {}
+                    Slot::Data(Value::Object(checker)) => {
+                        let Some(checker_obj) = heap.object_ref(checker) else {
+                            return 0;
+                        };
+                        if !matches!(
+                            checker_obj.class,
+                            super::object::ObjectClass::Native(ref native)
+                                if matches!(**native, super::realm::Native::FunctionHasInstance)
+                        ) {
+                            return 0;
+                        }
+                    }
+                    _ => return 0,
+                }
+                checked_has_instance = true;
+            }
+            if target_proto.is_none()
+                && let Some(prop) = borrowed.property("prototype")
+            {
+                match prop.slot {
+                    Slot::Data(Value::Object(proto)) => {
+                        target_proto = Some(proto.clone());
+                    }
+                    _ => return 0,
+                }
+            }
+            if checked_has_instance && target_proto.is_some() {
+                break;
+            }
+            cur = borrowed.prototype.clone();
+        }
+        let Some(target_proto) = target_proto else {
+            return 0;
+        };
+        let mut cur = match &*left {
+            Value::Object(obj) => {
+                let Some(borrowed) = heap.object_ref(obj) else {
+                    return 0;
+                };
+                if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                    return 0;
+                }
+                borrowed.prototype.clone()
+            }
+            Value::Undefined
+            | Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Symbol(_)
+            | Value::BigInt(_) => return 1,
+            _ => return 0,
+        };
+        while let Some(handle) = cur {
+            if ObjectHandle::ptr_eq(&handle, &target_proto) {
+                return 2;
+            }
+            let Some(borrowed) = heap.object_ref(&handle) else {
+                return 0;
+            };
+            if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                return 0;
+            }
+            cur = borrowed.prototype.clone();
+        }
         1
     }
 }
@@ -9708,6 +9813,13 @@ enum Stub {
         global_ic_ptr: *mut GlobalIc,
         cont: usize,
     },
+    TypeofGlobalSlow {
+        label: usize,
+        op_pc: usize,
+        name: u32,
+        global_ic_ptr: *mut GlobalIc,
+        cont: usize,
+    },
     ThisGetPropSlow {
         label: usize,
         getter_slow: usize,
@@ -9776,7 +9888,7 @@ impl<'a> Compiler<'a> {
                     call_ic_count += 1;
                     has_tail_calls = true;
                 }
-                Op::GetGlobal(_) => global_ic_count += 1,
+                Op::GetGlobal(_) | Op::TypeofGlobal(_) => global_ic_count += 1,
                 Op::PushHandler { .. } => {
                     has_handlers = true;
                     code_has_cleanup = true;
@@ -12496,6 +12608,60 @@ impl<'a> Compiler<'a> {
                 self.asm.add_m32_imm(RCX, 0, 1);
                 self.asm.mov_mem_r(R_SP, -8, RCX);
             }
+            Op::TypeofGlobal(name) => {
+                let global_ic_ptr = self.global_ics[self.global_ic_next].get();
+                self.global_ic_next += 1;
+                let miss = self.asm.label();
+                let not_undef = self.asm.label();
+                let not_num = self.asm.label();
+                let not_bool = self.asm.label();
+                let is_obj = self.asm.label();
+                let write_hdr = self.asm.label();
+                self.stubs.push(Stub::TypeofGlobalSlow {
+                    label: miss,
+                    op_pc,
+                    name,
+                    global_ic_ptr,
+                    cont: next_label,
+                });
+                self.asm.mov_ri64(R9, global_ic_ptr as u64);
+                self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_GLOBAL_VER_PTR);
+                self.asm.mov_r_mem(RAX, RAX, 0);
+                self.asm.cmp_r_mem(RAX, R9, OFF_GLOBAL_IC_VER);
+                self.asm.jcc(CC_NE, miss);
+                self.asm.movzx_r_m8(RAX, R9, OFF_GLOBAL_IC_VAL);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNDEFINED);
+                self.asm.jcc(CC_NE, not_undef);
+                self.asm.mov_r_mem(RCX, R_CTX, OFF_CTX_TYPEOF_HEADERS);
+                self.asm.jmp(write_hdr);
+
+                self.asm.bind(not_undef);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_NUMBER);
+                self.asm.jcc(CC_NE, not_num);
+                self.asm.mov_r_mem(RCX, R_CTX, OFF_CTX_TYPEOF_HEADERS + 24);
+                self.asm.jmp(write_hdr);
+
+                self.asm.bind(not_num);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_BOOL);
+                self.asm.jcc(CC_NE, not_bool);
+                self.asm.mov_r_mem(RCX, R_CTX, OFF_CTX_TYPEOF_HEADERS + 16);
+                self.asm.jmp(write_hdr);
+
+                self.asm.bind(not_bool);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_NULL);
+                self.asm.jcc(CC_E, is_obj);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_ARRAY);
+                self.asm.jcc(CC_NE, miss);
+
+                self.asm.bind(is_obj);
+                self.asm.mov_r_mem(RCX, R_CTX, OFF_CTX_TYPEOF_HEADERS + 8);
+
+                self.asm.bind(write_hdr);
+                self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_STRING);
+                self.asm.add_m32_imm(RCX, 0, 1);
+                self.asm.mov_mem_r(R_SP, 8, RCX);
+                self.asm.add_ri(R_SP, VAL_SIZE);
+            }
             Op::NewObject => {
                 self.asm.mov_rr(RDI, R_RT);
                 self.asm.mov_rr(RSI, R_HEAP);
@@ -13274,6 +13440,24 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
                     self.asm.movzx_r_m8(RAX, RSP, SCRATCH_TMP);
                     self.asm.mov_m8_r(R_SP, -VAL_SIZE + 8, RAX);
+                } else if matches!(operator, BinaryOperator::InstanceOf) {
+                    self.asm.mov_rr(RDI, R_HEAP);
+                    self.asm.lea_mem(RSI, R_SP, -2 * VAL_SIZE);
+                    self.asm.lea_mem(RDX, R_SP, -VAL_SIZE);
+                    self.asm
+                        .call_abs(helper_instanceof_leaf as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_E, slow);
+                    self.asm.sub_ri(RAX, 1);
+                    self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
+                    self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
+                    self.emit_drop_value(R_SP, -VAL_SIZE);
+                    self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
+                    self.emit_drop_value(R_SP, -2 * VAL_SIZE);
+                    self.asm.sub_ri(R_SP, VAL_SIZE);
+                    self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
+                    self.asm.movzx_r_m8(RAX, RSP, SCRATCH_TMP);
+                    self.asm.mov_m8_r(R_SP, -VAL_SIZE + 8, RAX);
                 } else if self.emit_numeric_binary(
                     operator,
                     R_SP,
@@ -13336,6 +13520,18 @@ impl<'a> Compiler<'a> {
                     self.asm.lea_mem(RDX, R_REGS, loff);
                     self.asm.lea_mem(RCX, R_REGS, roff);
                     self.asm.call_abs(helper_in_leaf as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_E, slow);
+                    self.asm.sub_ri(RAX, 1);
+                    self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_BOOL);
+                    self.asm.mov_m8_r(R_SP, 8, RAX);
+                    self.asm.add_ri(R_SP, VAL_SIZE);
+                } else if matches!(operator, BinaryOperator::InstanceOf) {
+                    self.asm.mov_rr(RDI, R_HEAP);
+                    self.asm.lea_mem(RSI, R_REGS, loff);
+                    self.asm.lea_mem(RDX, R_REGS, roff);
+                    self.asm
+                        .call_abs(helper_instanceof_leaf as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     self.asm.sub_ri(RAX, 1);
@@ -14274,6 +14470,33 @@ impl<'a> Compiler<'a> {
                         .call_abs(helper_get_global_leaf as *const () as usize);
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, full_slow);
+                    self.asm.add_ri(R_SP, VAL_SIZE);
+                    self.asm.jmp(cont);
+                    self.asm.bind(full_slow);
+                    self.emit_step_op_call(op_pc, false);
+                    self.asm.jmp(cont);
+                }
+                Stub::TypeofGlobalSlow {
+                    label,
+                    op_pc,
+                    name,
+                    global_ic_ptr,
+                    cont,
+                } => {
+                    self.asm.bind(label);
+                    let full_slow = self.asm.label();
+                    self.asm.mov_rr(RDI, R_RT);
+                    self.asm.mov_ri64(RSI, self.code as *const Code as u64);
+                    self.asm.mov_ri32(RDX, name);
+                    self.asm.mov_rr(RCX, R_SP);
+                    self.asm.mov_ri64(R8, global_ic_ptr as u64);
+                    self.asm
+                        .call_abs(helper_get_global_leaf as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_E, full_slow);
+                    self.asm.mov_rr(RDI, R_RT);
+                    self.asm.mov_rr(RSI, R_SP);
+                    self.asm.call_abs(helper_typeof_leaf as *const () as usize);
                     self.asm.add_ri(R_SP, VAL_SIZE);
                     self.asm.jmp(cont);
                     self.asm.bind(full_slow);
@@ -17471,5 +17694,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "55357,56832");
+    }
+
+    #[test]
+    fn jit_instanceof_and_typeof_global_fast_paths() {
+        let out = run_js(
+            r#"
+            class Base {}
+            class Sub extends Base {}
+            class Other {}
+            const custom = { [Symbol.hasInstance](x) { return x === 99; } };
+            const proxyObj = new Proxy(new Base(), {});
+            const proxyCtor = new Proxy(Base, {});
+            function checkInst(v, c) { return v instanceof c; }
+            function checkAll() {
+                let s = 0;
+                const b = new Base();
+                const u = new Sub();
+                for (let i = 0; i < 40; i++) {
+                    if (checkInst(b, Base)) s += 1;
+                    if (!checkInst(b, Sub)) s += 1;
+                    if (!checkInst(b, Other)) s += 1;
+                    if (checkInst(u, Base)) s += 1;
+                    if (!checkInst(null, Base)) s += 1;
+                    if (!checkInst(42, Base)) s += 1;
+                    if (!checkInst("x", Base)) s += 1;
+                    if (checkInst(99, custom)) s += 1;
+                    if (!checkInst(1, custom)) s += 1;
+                    if (checkInst(proxyObj, Base)) s += 1;
+                    if (checkInst(b, proxyCtor)) s += 1;
+                }
+                let threw = false;
+                try { checkInst(b, 123); } catch (e) { threw = e instanceof TypeError; }
+                return s + ":" + threw;
+            }
+
+            var gNum = 42;
+            var gStr = "hi";
+            var gBool = true;
+            var gUndef = undefined;
+            var gNull = null;
+            var gArr = [1];
+            var gObj = {};
+            function gFn() {}
+            function checkTypes() {
+                let out = "";
+                for (let i = 0; i < 40; i++) {
+                    out = [
+                        typeof gNum,
+                        typeof gStr,
+                        typeof gBool,
+                        typeof gUndef,
+                        typeof gMissingName,
+                        typeof gNull,
+                        typeof gArr,
+                        typeof gFn,
+                        typeof gObj,
+                    ].join(",");
+                }
+                return out;
+            }
+            function readTdz() { return typeof gTdz; }
+            let tdzThrew = false;
+            for (let i = 0; i < 40; i++) {
+                try { readTdz(); } catch (e) { tdzThrew = e instanceof ReferenceError; }
+            }
+            let gTdz = 1;
+            const afterTdz = readTdz();
+            document.getElementById("out").textContent =
+                checkAll() + "|" + checkTypes() + "|" + tdzThrew + "|" + afterTdz;
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "440:true|number,string,boolean,undefined,undefined,object,object,function,object|true|number"
+        );
     }
 }

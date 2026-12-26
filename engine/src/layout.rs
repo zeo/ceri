@@ -16093,89 +16093,98 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             && !item.auto_margins[3]
     };
     // the content width an item takes at its narrowest or widest, measured only when asked
-    let intrinsic_width_of = |item: &FlexItem<'_>, minimum: bool| -> f32 {
-        match &item.source {
-            FlexSource::Text(pieces) => text_intrinsic_width(pieces, text_context, minimum),
-            _ => {
-                let child = item.source.subject().expect("element source");
-                let extras = item.padding.left
-                    + item.padding.right
-                    + item.border.left
-                    + item.border.right
-                    + item.margin.left
-                    + item.margin.right;
-                // a line that is as tall as its container gives a picture its width through the
-                // height it is stretched to
-                if row
-                    && !vertical
-                    && (!minimum || child.replaced(&item.style))
-                    && item.style.aspect_ratio.is_some()
-                    && let Some(room) = available_cross.filter(|_| fills_container(item))
-                {
-                    let inner = match item.style.box_sizing {
-                        crate::css::BoxSizing::BorderBox => item.cross_inner(row),
-                        _ => 0.0,
-                    };
-                    let limit = |length: Length| {
-                        resolve_height(length, available_cross, item.font_size)
-                            .map(|height| (height - inner).max(0.0))
-                    };
-                    let height = room - item.cross_margins(row) - item.cross_inner(row);
-                    let most = limit(item.style.max_height).unwrap_or(f32::INFINITY);
-                    let least = limit(item.style.min_height).unwrap_or(0.0);
-                    return item
-                        .style
-                        .ratio_width(
-                            height.min(most).max(least),
-                            (item.main_inner(row), item.cross_inner(row)),
-                        )
-                        .unwrap_or(0.0);
-                }
-                let cross_height = if row
-                    && !vertical
-                    && (item.style.writing_mode.is_vertical()
-                        || (item.style.aspect_ratio.is_some() && item.style.height != Length::Auto))
-                {
-                    available_cross
-                } else {
-                    None
-                };
-                (intrinsic_width(
-                    MaxContentInput {
-                        node: child,
-                        stylesheet,
-                        style_state,
-                        parent: child_parent.clone(),
-                        containing_width: content_width,
-                        containing_height: cross_height,
-                        own_width: false,
-                        definite: true,
-                        pre_style: Some((item.style.clone(), item.style_momentary)),
-                    },
-                    minimum,
-                ) - extras)
-                    .max(0.0)
+    let mut cached_intrinsic: Vec<(Option<f32>, Option<f32>)> = vec![(None, None); items.len()];
+    let intrinsic_width_of =
+        |item: &FlexItem<'_>, minimum: bool, slot: &mut (Option<f32>, Option<f32>)| -> f32 {
+            let cached = if minimum { &mut slot.0 } else { &mut slot.1 };
+            if let Some(value) = *cached {
+                return value;
             }
-        }
-    };
+            let value = match &item.source {
+                FlexSource::Text(pieces) => text_intrinsic_width(pieces, text_context, minimum),
+                _ => {
+                    let child = item.source.subject().expect("element source");
+                    let extras = item.padding.left
+                        + item.padding.right
+                        + item.border.left
+                        + item.border.right
+                        + item.margin.left
+                        + item.margin.right;
+                    // a line that is as tall as its container gives a picture its width through the
+                    // height it is stretched to
+                    if row
+                        && !vertical
+                        && (!minimum || child.replaced(&item.style))
+                        && item.style.aspect_ratio.is_some()
+                        && let Some(room) = available_cross.filter(|_| fills_container(item))
+                    {
+                        let inner = match item.style.box_sizing {
+                            crate::css::BoxSizing::BorderBox => item.cross_inner(row),
+                            _ => 0.0,
+                        };
+                        let limit = |length: Length| {
+                            resolve_height(length, available_cross, item.font_size)
+                                .map(|height| (height - inner).max(0.0))
+                        };
+                        let height = room - item.cross_margins(row) - item.cross_inner(row);
+                        let most = limit(item.style.max_height).unwrap_or(f32::INFINITY);
+                        let least = limit(item.style.min_height).unwrap_or(0.0);
+                        item.style
+                            .ratio_width(
+                                height.min(most).max(least),
+                                (item.main_inner(row), item.cross_inner(row)),
+                            )
+                            .unwrap_or(0.0)
+                    } else {
+                        let cross_height = if row
+                            && !vertical
+                            && (item.style.writing_mode.is_vertical()
+                                || (item.style.aspect_ratio.is_some()
+                                    && item.style.height != Length::Auto))
+                        {
+                            available_cross
+                        } else {
+                            None
+                        };
+                        (intrinsic_width(
+                            MaxContentInput {
+                                node: child,
+                                stylesheet,
+                                style_state,
+                                parent: child_parent.clone(),
+                                containing_width: content_width,
+                                containing_height: cross_height,
+                                own_width: false,
+                                definite: true,
+                                pre_style: Some((item.style.clone(), item.style_momentary)),
+                            },
+                            minimum,
+                        ) - extras)
+                            .max(0.0)
+                    }
+                }
+            };
+            *cached = Some(value);
+            value
+        };
 
     // the width of a column's item in the room its column has
-    let cross_width = |item: &FlexItem<'_>, room: f32| {
+    let cross_width = |item: &FlexItem<'_>, room: f32, slot: &mut (Option<f32>, Option<f32>)| {
         if fills_container(item) {
             return room;
         }
         if item.style.content_size[0] == ContentSize::Min {
-            return intrinsic_width_of(item, true);
+            return intrinsic_width_of(item, true, slot);
         }
-        let widest = intrinsic_width_of(item, false);
+        let widest = intrinsic_width_of(item, false, slot);
         if widest <= room || item.style.content_size[0] == ContentSize::Max {
             widest
         } else {
-            intrinsic_width_of(item, true).max(room)
+            intrinsic_width_of(item, true, slot).max(room)
         }
     };
     // flex base and hypothetical main sizes
-    for item in &mut items {
+    for (item, cache) in items.iter_mut().zip(&mut cached_intrinsic) {
         let inner = item.main_inner(row);
         let border_box = item.style.box_sizing == crate::css::BoxSizing::BorderBox;
         let to_content = |size: f32| {
@@ -16200,11 +16209,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         } else {
             item.style.height
         };
-        let mut min_content = None;
-        let mut get_min = |item: &FlexItem<'_>| -> f32 {
-            *min_content.get_or_insert_with(|| intrinsic_width_of(item, true))
-        };
-        let col_cross = |item: &FlexItem<'_>| {
+        let col_cross = |item: &FlexItem<'_>, cache: &mut (Option<f32>, Option<f32>)| {
             if item.style.width != Length::Auto {
                 None
             } else if vertical && available_cross.is_none() {
@@ -16213,7 +16218,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 } else {
                     let avail =
                         (content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0);
-                    Some(intrinsic_width_of(item, false).min(avail))
+                    Some(intrinsic_width_of(item, false, cache).min(avail))
                 }
             } else if !vertical
                 && item.style.writing_mode.is_vertical()
@@ -16225,24 +16230,25 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     - item.cross_margins(row)
                     - item.cross_inner(row))
                 .max(0.0);
-                Some(cross_width(item, available))
+                Some(cross_width(item, available, cache))
             }
         };
         // how tall an item's content is, whatever height the item asks for
         let mut measured = None;
-        let mut content_height = |item: &FlexItem<'_>| -> f32 {
-            let layout = measured.get_or_insert_with(|| {
-                let cross = col_cross(item);
-                if item.style.height == Length::Auto {
-                    lay_out(item, None, cross)
-                } else {
-                    lay_out_element(item, (cross, None), false)
-                }
-            });
-            layout
-                .as_ref()
-                .map_or(0.0, |layout| (layout.rect.height - inner).max(0.0))
-        };
+        let mut content_height =
+            |item: &FlexItem<'_>, cache: &mut (Option<f32>, Option<f32>)| -> f32 {
+                let layout = measured.get_or_insert_with(|| {
+                    let cross = col_cross(item, cache);
+                    if item.style.height == Length::Auto {
+                        lay_out(item, None, cross)
+                    } else {
+                        lay_out_element(item, (cross, None), false)
+                    }
+                });
+                layout
+                    .as_ref()
+                    .map_or(0.0, |layout| (layout.rect.height - inner).max(0.0))
+            };
         // a percentage of a height still to be found is as good as no basis, and the item
         // starts from its content
         let basis_is_open =
@@ -16260,7 +16266,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let mut min_bounded_by_base = false;
         item.base = match basis {
             Some(size) => to_content(size),
-            None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
+            None if row && item.style.content_size[0] == ContentSize::Min => {
+                intrinsic_width_of(item, true, cache)
+            }
             // a picture with a ratio alone starts from all the room there is
             None if row
                 && item.style.natural.is_none()
@@ -16284,9 +16292,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             }
             None if row => {
                 min_bounded_by_base = true;
-                intrinsic_width_of(item, false)
+                intrinsic_width_of(item, false, cache)
             }
-            None => content_height(item),
+            None => content_height(item, cache),
         };
         let min_property = if row {
             item.style.min_width
@@ -16305,15 +16313,17 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         item.min_main = match resolve_main(min_property) {
             Some(size) => to_content(size),
             None if row && min_keyword != ContentSize::None => {
-                let narrowest = get_min(item);
+                let narrowest = intrinsic_width_of(item, true, cache);
                 match min_keyword {
                     ContentSize::Min => narrowest,
-                    ContentSize::Max => intrinsic_width_of(item, false),
+                    ContentSize::Max => intrinsic_width_of(item, false, cache),
                     _ => {
                         let room = available_main.map_or(f32::INFINITY, |main| {
                             main - item.main_margins(row) - item.main_inner(row)
                         });
-                        intrinsic_width_of(item, false).min(room).max(narrowest)
+                        intrinsic_width_of(item, false, cache)
+                            .min(room)
+                            .max(narrowest)
                     }
                 }
             }
@@ -16333,7 +16343,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         item.deferred_min = true;
                         specified.unwrap_or(f32::INFINITY)
                     } else {
-                        let min_width = get_min(item);
+                        let min_width = intrinsic_width_of(item, true, cache);
                         specified.map_or(min_width, |specified| specified.min(min_width))
                     }
                 } else if item.base >= specified.unwrap_or(f32::INFINITY)
@@ -16343,7 +16353,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     // nothing takes it below its base
                     0.0
                 } else {
-                    let content = content_height(item);
+                    let content = content_height(item, cache);
                     specified.map_or(content, |specified| specified.min(content))
                 }
             }
@@ -16432,11 +16442,14 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         for line in lines {
             let used = line_main_size(&items, line);
             if used >= container_main {
-                for item in &mut items[line.clone()] {
+                for (item, cache) in items[line.clone()]
+                    .iter_mut()
+                    .zip(&mut cached_intrinsic[line.clone()])
+                {
                     if item.deferred_min {
                         item.deferred_min = false;
                         item.min_main = if item.style.flex_shrink > 0.0 {
-                            item.min_main.min(intrinsic_width_of(item, true))
+                            item.min_main.min(intrinsic_width_of(item, true, cache))
                         } else {
                             0.0
                         };
@@ -16457,7 +16470,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
 
     // hypothetical cross sizes: lay out at the resolved main size
     let single_line = lines.len() == 1 && !wrap;
-    for item in &mut items {
+    for (item, cache) in items.iter_mut().zip(&mut cached_intrinsic) {
         // an item as tall as its line, which is as tall as its container, is laid out below at
         // the height it ends with
         if row && !vertical && available_cross.is_some() && fills_container(item) {
@@ -16478,12 +16491,12 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     - item.cross_margins(row)
                     - item.cross_inner(row))
                 .max(0.0);
-                Some(cross_width(item, available))
+                Some(cross_width(item, available, cache))
             }
             None if !row && vertical && !item.style.writing_mode.is_vertical() => {
                 let available =
                     (content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0);
-                Some(intrinsic_width_of(item, false).min(available))
+                Some(intrinsic_width_of(item, false, cache).min(available))
             }
             None => None,
         };
@@ -17594,6 +17607,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     } else {
         Vec::new()
     };
+    let mut row_y_cursor = GridRowYCursor::new();
     for (index, item) in items.iter_mut().enumerate() {
         let cell_width = span_size(&column_offsets, &column_sizes, item.area[0]);
         if has_subgrid && let Some(sub) = subgrids[index].as_deref_mut() {
@@ -17666,27 +17680,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             .get(row_idx)
             .copied()
             .flatten()
-            .unwrap_or_else(|| {
-                if row_idx == 0 || est_row_h.is_empty() {
-                    return 0.0;
-                }
-                let mut y = 0.0_f32;
-                let mut seen_open = false;
-                for (r, &height) in est_row_h.iter().enumerate().take(row_idx) {
-                    if row_collapsed.get(r).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    if seen_open {
-                        y += row_gap;
-                    }
-                    y += height;
-                    seen_open = true;
-                }
-                if seen_open && !row_collapsed.get(row_idx).copied().unwrap_or(false) {
-                    y += row_gap;
-                }
-                y
-            });
+            .unwrap_or_else(|| row_y_cursor.y_for(row_idx, &est_row_h, &row_collapsed, row_gap));
         let origin = (
             content_x + column_offsets[item.area[0].0],
             content_y + approx_y,
@@ -17698,7 +17692,10 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             && let Some(laid) = item.layout.as_ref()
         {
             let h = laid.rect.height + item.margin.top + item.margin.bottom;
-            est_row_h[row_idx] = est_row_h[row_idx].max(h);
+            if h > est_row_h[row_idx] {
+                est_row_h[row_idx] = h;
+                row_y_cursor.invalidate_if_changed(row_idx);
+            }
         }
     }
 
@@ -30726,6 +30723,59 @@ fn resolve_grid_placement(
     }
 }
 
+struct GridRowYCursor {
+    row: usize,
+    y: f32,
+    seen_open: bool,
+}
+
+impl GridRowYCursor {
+    fn new() -> Self {
+        Self {
+            row: 0,
+            y: 0.0,
+            seen_open: false,
+        }
+    }
+
+    fn y_for(
+        &mut self,
+        row_idx: usize,
+        est_row_h: &[f32],
+        row_collapsed: &[bool],
+        row_gap: f32,
+    ) -> f32 {
+        if row_idx == 0 || est_row_h.is_empty() {
+            return 0.0;
+        }
+        if row_idx < self.row {
+            *self = Self::new();
+        }
+        for (r, &height) in est_row_h.iter().enumerate().take(row_idx).skip(self.row) {
+            if row_collapsed.get(r).copied().unwrap_or(false) {
+                continue;
+            }
+            if self.seen_open {
+                self.y += row_gap;
+            }
+            self.y += height;
+            self.seen_open = true;
+        }
+        self.row = row_idx.min(est_row_h.len());
+        if self.seen_open && !row_collapsed.get(row_idx).copied().unwrap_or(false) {
+            self.y + row_gap
+        } else {
+            self.y
+        }
+    }
+
+    fn invalidate_if_changed(&mut self, row_idx: usize) {
+        if row_idx < self.row {
+            *self = Self::new();
+        }
+    }
+}
+
 fn grid_cells_free(
     occupied: &[Vec<bool>],
     (major, major_span): (usize, usize),
@@ -30850,13 +30900,28 @@ fn place_grid_items(
         line_cursors.insert(major_start, minor_start + minor_span);
         place(index, major_start, minor_start, &mut occupied);
     }
+    let mut first_nonfull_row = 0_usize;
+    let advance_first_nonfull = |first: &mut usize, occupied: &[Vec<bool>]| {
+        if minor_count == 0 {
+            return;
+        }
+        while let Some(cells) = occupied.get(*first)
+            && cells.len() >= minor_count
+            && cells[..minor_count].iter().all(|&taken| taken)
+        {
+            *first += 1;
+        }
+    };
+    if dense {
+        advance_first_nonfull(&mut first_nonfull_row, &occupied);
+    }
     let mut cursor = (0, 0);
     for (index, placement) in placements.iter().enumerate() {
         if at(placement, major).is_some() {
             continue;
         }
         if dense {
-            cursor = (0, 0);
+            cursor = (first_nonfull_row, 0);
         }
         let (major_span, minor_span) = (placement[major].1, placement[minor].1);
         match at(placement, minor) {
@@ -30902,6 +30967,9 @@ fn place_grid_items(
             },
         }
         place(index, cursor.0, cursor.1, &mut occupied);
+        if dense && cursor.0 <= first_nonfull_row {
+            advance_first_nonfull(&mut first_nonfull_row, &occupied);
+        }
         cursor.1 += minor_span;
     }
     let major_count = if let Some(limit) = major_limit {
@@ -46214,6 +46282,74 @@ mod tests {
             let track = scroller.vertical_track.unwrap();
             assert_eq!(track.x, 0.0);
             assert_eq!((content.x, content.right()), (track.width, 100.0));
+        }
+    }
+
+    #[test]
+    fn dense_grid_auto_placement_skips_full_rows_and_fills_gaps() {
+        let placements = [
+            [(Some(0), 1), (Some(0), 1)],
+            [(Some(1), 1), (Some(0), 1)],
+            [(Some(2), 1), (Some(0), 1)],
+            [(None, 2), (None, 1)],
+            [(None, 1), (None, 1)],
+            [(None, 1), (None, 1)],
+            [(Some(0), 1), (None, 1)],
+            [(None, 2), (None, 1)],
+        ];
+        let (areas, counts, _) = place_grid_items(&placements, [3, 0], false, true, [false, false]);
+        assert_eq!(areas[0], [(0, 1), (0, 1)]);
+        assert_eq!(areas[1], [(1, 1), (0, 1)]);
+        assert_eq!(areas[2], [(2, 1), (0, 1)]);
+        assert_eq!(areas[3], [(0, 2), (1, 1)]);
+        assert_eq!(areas[4], [(2, 1), (1, 1)]);
+        assert_eq!(areas[5], [(0, 1), (2, 1)]);
+        assert_eq!(areas[6], [(0, 1), (3, 1)]);
+        assert_eq!(areas[7], [(1, 2), (2, 1)]);
+        assert_eq!(counts, [3, 4]);
+    }
+
+    #[test]
+    fn grid_row_y_cursor_matches_prefix_sum_with_collapsed_rows_and_backtracking() {
+        let mut est_row_h = [20.0_f32, 0.0, 30.0, 40.0, 10.0];
+        let collapsed = [false, true, false, false, false];
+        let gap = 5.0;
+        let mut cursor = GridRowYCursor::new();
+        let expected = |row_idx: usize, heights: &[f32]| -> f32 {
+            if row_idx == 0 {
+                return 0.0;
+            }
+            let mut y = 0.0_f32;
+            let mut seen_open = false;
+            for (r, &h) in heights.iter().enumerate().take(row_idx) {
+                if collapsed[r] {
+                    continue;
+                }
+                if seen_open {
+                    y += gap;
+                }
+                y += h;
+                seen_open = true;
+            }
+            if seen_open && !collapsed[row_idx] {
+                y + gap
+            } else {
+                y
+            }
+        };
+        for row in [0, 1, 2, 3, 4, 2, 4] {
+            assert_eq!(
+                cursor.y_for(row, &est_row_h, &collapsed, gap),
+                expected(row, &est_row_h)
+            );
+        }
+        est_row_h[2] = 55.0;
+        cursor.invalidate_if_changed(2);
+        for row in [3, 4, 0, 4] {
+            assert_eq!(
+                cursor.y_for(row, &est_row_h, &collapsed, gap),
+                expected(row, &est_row_h)
+            );
         }
     }
 }

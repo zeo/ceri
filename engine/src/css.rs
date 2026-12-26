@@ -3590,44 +3590,103 @@ type ShadowCascade<'a> = HashMap<Cow<'a, str>, (u32, Specificity, usize, Cow<'a,
 
 type BorrowedCascade<'a> = HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>;
 
+fn cascade_hash<'a>(entries: impl Iterator<Item = (&'a str, usize, &'a str)>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // the declarations in any order give the same hash
+    entries.fold(0u64, |sum, (property, order, value)| {
+        let mut hasher = crate::hashing::Fast::default();
+        (property, order, value).hash(&mut hasher);
+        sum.wrapping_add(hasher.finish())
+    })
+}
+
+fn find_shared_cascade<K, V>(
+    shared: &HashMap<u64, Vec<std::rc::Weak<Cascade>>>,
+    cascade: &HashMap<K, V>,
+    read: impl Fn(&V) -> (Specificity, usize, &str),
+) -> (u64, Option<Rc<Cascade>>)
+where
+    K: std::borrow::Borrow<str>,
+{
+    let hash = cascade_hash(cascade.iter().map(|(property, entry)| {
+        let (_, order, value) = read(entry);
+        (property.borrow(), order, value)
+    }));
+    let hit = shared.get(&hash).and_then(|alike| {
+        alike.iter().find_map(|kept| {
+            let upgraded = kept.upgrade()?;
+            (upgraded.len() == cascade.len()
+                && cascade.iter().all(|(property, entry)| {
+                    let (rank, order, value) = read(entry);
+                    upgraded.get(property.borrow()).is_some_and(|(kr, ko, kv)| {
+                        *kr == rank && *ko == order && kv.as_str() == value
+                    })
+                }))
+            .then_some(upgraded)
+        })
+    });
+    (hash, hit)
+}
+
+fn store_shared_cascade(
+    shared: &mut HashMap<u64, Vec<std::rc::Weak<Cascade>>>,
+    hash: u64,
+    owned: Cascade,
+) -> Rc<Cascade> {
+    let alike = shared.entry(hash).or_default();
+    alike.retain(|kept| kept.strong_count() > 0);
+    let cascade = Rc::new(owned);
+    alike.push(Rc::downgrade(&cascade));
+    cascade
+}
+
 // one cascade for every element whose declarations come out the same, hashing borrowed
 // declarations first so cache hits allocate no owned strings or maps
 fn share_borrowed_cascade(
     shared: &mut HashMap<u64, Vec<std::rc::Weak<Cascade>>>,
     cascade: BorrowedCascade<'_>,
 ) -> Rc<Cascade> {
-    use std::hash::{Hash, Hasher};
-    // the declarations in any order give the same hash
-    let hash = cascade
-        .iter()
-        .fold(0u64, |sum, (property, (_, order, value))| {
-            let mut hasher = crate::hashing::Fast::default();
-            (property.as_ref(), order, value.as_ref()).hash(&mut hasher);
-            sum.wrapping_add(hasher.finish())
-        });
-    if let Some(alike) = shared.get(&hash) {
-        for kept in alike {
-            if let Some(upgraded) = kept.upgrade()
-                && upgraded.len() == cascade.len()
-                && cascade.iter().all(|(property, (rank, order, value))| {
-                    upgraded.get(property.as_ref()).is_some_and(|(kr, ko, kv)| {
-                        kr == rank && ko == order && kv.as_str() == value.as_ref()
-                    })
-                })
-            {
-                return upgraded;
-            }
-        }
+    let (hash, hit) = find_shared_cascade(shared, &cascade, |(rank, order, value)| {
+        (*rank, *order, value.as_ref())
+    });
+    if let Some(upgraded) = hit {
+        return upgraded;
     }
-    let alike = shared.entry(hash).or_default();
-    alike.retain(|kept| kept.strong_count() > 0);
     let mut owned: Cascade = HashMap::with_capacity_and_hasher(cascade.len(), Default::default());
     for (property, (rank, order, value)) in cascade {
         owned.insert(property.into_owned(), (rank, order, value.into_owned()));
     }
-    let cascade = Rc::new(owned);
-    alike.push(Rc::downgrade(&cascade));
-    cascade
+    store_shared_cascade(shared, hash, owned)
+}
+
+fn share_shadow_cascade(
+    shared: &mut HashMap<u64, Vec<std::rc::Weak<Cascade>>>,
+    cascade: ShadowCascade<'_>,
+) -> Rc<Cascade> {
+    let (hash, hit) = find_shared_cascade(shared, &cascade, |(_, rank, order, value)| {
+        (*rank, *order, value.as_ref())
+    });
+    if let Some(upgraded) = hit {
+        return upgraded;
+    }
+    let mut owned: Cascade = HashMap::with_capacity_and_hasher(cascade.len(), Default::default());
+    for (property, (_, rank, order, value)) in cascade {
+        owned.insert(property.into_owned(), (rank, order, value.into_owned()));
+    }
+    store_shared_cascade(shared, hash, owned)
+}
+
+fn share_cascade(
+    shared: &mut HashMap<u64, Vec<std::rc::Weak<Cascade>>>,
+    cascade: Cascade,
+) -> Rc<Cascade> {
+    let (hash, hit) = find_shared_cascade(shared, &cascade, |(rank, order, value)| {
+        (*rank, *order, value.as_str())
+    });
+    if let Some(upgraded) = hit {
+        return upgraded;
+    }
+    store_shared_cascade(shared, hash, cascade)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -9884,6 +9943,28 @@ struct BucketSet {
 }
 
 impl BucketSet {
+    #[inline]
+    fn attr_bucket(&self, name: &str) -> Option<&Vec<SelectorEntry>> {
+        if let Some(bucket) = self.by_attr.get(name) {
+            return Some(bucket);
+        }
+        if !name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return None;
+        }
+        if name.len() <= 64 {
+            let mut buf = [0u8; 64];
+            let bytes = &mut buf[..name.len()];
+            bytes.copy_from_slice(name.as_bytes());
+            bytes.make_ascii_lowercase();
+            // lowercasing ascii bytes preserves utf-8 validity
+            std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|lower| self.by_attr.get(lower))
+        } else {
+            self.by_attr.get(&name.to_ascii_lowercase())
+        }
+    }
+
     fn has_candidates(&self, subject: &Element, is_root: bool) -> bool {
         if !self.universal.is_empty()
             || (is_root && !self.root_only.is_empty())
@@ -9903,11 +9984,10 @@ impl BucketSet {
             if self.by_attr.len() <= subject.attrs.len() {
                 return self.by_attr.keys().any(|name| subject.attr(name).is_some());
             }
-            return subject.attrs.keys().any(|name| {
-                self.by_attr.contains_key(name.as_str())
-                    || (name.bytes().any(|byte| byte.is_ascii_uppercase())
-                        && self.by_attr.contains_key(&name.to_ascii_lowercase()))
-            });
+            return subject
+                .attrs
+                .keys()
+                .any(|name| self.attr_bucket(name.as_str()).is_some());
         }
         false
     }
@@ -9955,13 +10035,7 @@ impl BucketSet {
                 }
             } else {
                 for name in subject.attrs.keys() {
-                    let bucket = self.by_attr.get(name.as_str()).or_else(|| {
-                        name.bytes()
-                            .any(|byte| byte.is_ascii_uppercase())
-                            .then(|| self.by_attr.get(&name.to_ascii_lowercase()))
-                            .flatten()
-                    });
-                    if let Some(bucket) = bucket
+                    if let Some(bucket) = self.attr_bucket(name.as_str())
                         && bucket.iter().any(|&entry| check(entry))
                     {
                         return true;
@@ -10022,13 +10096,7 @@ impl BucketSet {
                 }
             } else {
                 for name in subject.attrs.keys() {
-                    let bucket = self.by_attr.get(name.as_str()).or_else(|| {
-                        name.bytes()
-                            .any(|byte| byte.is_ascii_uppercase())
-                            .then(|| self.by_attr.get(&name.to_ascii_lowercase()))
-                            .flatten()
-                    });
-                    if let Some(bucket) = bucket {
+                    if let Some(bucket) = self.attr_bucket(name.as_str()) {
                         for &entry in bucket {
                             visit(entry);
                         }
@@ -14054,20 +14122,7 @@ impl Stylesheet {
             }
             return style;
         }
-        let inputs = StyleInputs {
-            stylesheet: self,
-            document: context.document,
-            state: context.state,
-            parent: (
-                context.parent_font_size,
-                context.parent_color,
-                context.parent_weight,
-                context.parent_text.clone(),
-            ),
-            environment,
-            zero_font,
-            container: container_environment_id(),
-        };
+        let input_container = container_environment_id();
         let own = context.pseudo.is_none().then_some(context.node);
         let element = own.and_then(|node| context.document.element(node));
         let name = match context.pseudo {
@@ -14139,26 +14194,9 @@ impl Stylesheet {
             let hash = key.hash_key();
             (hash, key)
         });
-        let mut inputs = Some(inputs);
         if let Some((hash, ref ckey)) = cascade_key {
             let known = KEPT_CASCADE_STYLES.with(|kept| kept.borrow_mut().find(hash, ckey));
-            let hit = known.and_then(|shared| {
-                STYLE_MEMO.with(|memo| {
-                    let mut memo = memo.borrow_mut();
-                    let memo = memo.as_mut()?;
-                    let item = (inputs.take().unwrap(), shared.clone(), None, false);
-                    match memo.entries.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(mut entry) => {
-                            entry.get_mut().push(item);
-                        }
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(MemoSlot::One(item));
-                        }
-                    }
-                    Some(shared)
-                })
-            });
-            if let Some(style) = hit {
+            if let Some(shared) = known {
                 if cfg!(feature = "recheck") {
                     let mut ignored = true;
                     let fresh = self.compute_style_with(
@@ -14169,12 +14207,38 @@ impl Stylesheet {
                         own_custom_properties.as_deref().or(custom_properties),
                         &mut ignored,
                     );
-                    assert_eq!(*style, fresh, "cascade-keyed style cache went stale");
+                    assert_eq!(*shared, fresh, "cascade-keyed style cache went stale");
                 }
-                return style;
+                let inputs = StyleInputs {
+                    stylesheet: self,
+                    document: context.document,
+                    state: context.state,
+                    parent: (
+                        context.parent_font_size,
+                        context.parent_color,
+                        context.parent_weight,
+                        context.parent_text,
+                    ),
+                    environment,
+                    zero_font,
+                    container: input_container,
+                };
+                STYLE_MEMO.with(|memo| {
+                    if let Some(memo) = memo.borrow_mut().as_mut() {
+                        let item = (inputs, shared.clone(), None, false);
+                        match memo.entries.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                entry.get_mut().push(item);
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(MemoSlot::One(item));
+                            }
+                        }
+                    }
+                });
+                return shared;
             }
         }
-        let inputs = inputs.unwrap();
         let outer = ANIMATION_WAKE.with(std::cell::Cell::take);
         let reported = moment_reports();
         let mut shareable = cascade_key.is_some();
@@ -14186,6 +14250,20 @@ impl Stylesheet {
             own_custom_properties.as_deref().or(custom_properties),
             &mut shareable,
         );
+        let inputs = StyleInputs {
+            stylesheet: self,
+            document: context.document,
+            state: context.state,
+            parent: (
+                context.parent_font_size,
+                context.parent_color,
+                context.parent_weight,
+                context.parent_text,
+            ),
+            environment,
+            zero_font,
+            container: input_container,
+        };
         let moving = moment_reports() != reported;
         let wake = ANIMATION_WAKE.with(|current| current.replace(outer));
         if let Some(delay) = wake {
@@ -18039,7 +18117,7 @@ impl Stylesheet {
                             let restyled = roots
                                 .iter()
                                 .flat_map(|&root| document.subtree(root))
-                                .collect::<std::collections::HashSet<_>>();
+                                .collect::<crate::hashing::HashSet<_>>();
                             cascades
                                 .entries
                                 .retain(|(node, _), _| !restyled.contains(node));
@@ -18140,11 +18218,22 @@ impl Stylesheet {
                 let hit = {
                     let mut cascades = self.cascades.borrow_mut();
                     cascades.rule_sets.get_mut(&hash).and_then(|bucket| {
-                        bucket.retain(|(_, weak)| weak.strong_count() > 0);
-                        bucket
-                            .iter()
-                            .find(|(keys, _)| keys.as_ref() == matched.as_slice())
-                            .and_then(|(_, weak)| weak.upgrade())
+                        let mut saw_dead = false;
+                        let mut found = None;
+                        for (keys, weak) in bucket.iter() {
+                            if let Some(cascade) = weak.upgrade() {
+                                if keys.as_ref() == matched.as_slice() {
+                                    found = Some(cascade);
+                                    break;
+                                }
+                            } else {
+                                saw_dead = true;
+                            }
+                        }
+                        if saw_dead {
+                            bucket.retain(|(_, weak)| weak.strong_count() > 0);
+                        }
+                        found
                     })
                 };
                 let base_cascade = match hit {
@@ -18194,12 +18283,7 @@ impl Stylesheet {
                 let Some(inline_text) = inline else {
                     return base_cascade;
                 };
-                let mut inline_dropped = Vec::new();
-                let Ok(declarations) =
-                    parse_declarations(&without_comments(inline_text), Some(&mut inline_dropped))
-                else {
-                    return base_cascade;
-                };
+                let declarations = parse_declarations_lossy(&without_comments(inline_text));
                 let mut merged: Option<Cascade> = None;
                 for (position, declaration) in declarations.into_iter().enumerate() {
                     let specificity = if declaration.important {
@@ -18222,22 +18306,33 @@ impl Stylesheet {
                 }
                 match merged {
                     Some(values) => {
-                        let borrowed: BorrowedCascade<'_> = values
-                            .into_iter()
-                            .map(|(k, (s, o, v))| (Cow::Owned(k), (s, o, Cow::Owned(v))))
-                            .collect();
                         let mut cascades = self.cascades.borrow_mut();
-                        share_borrowed_cascade(&mut cascades.shared, borrowed)
+                        share_cascade(&mut cascades.shared, values)
                     }
                     None => base_cascade,
                 }
             });
         }
         with_user_agent_sheet(|ua| {
-            self.with_borrowed_cascade(ua, element, document, node, pseudo, state, |values| {
-                let mut cascades = self.cascades.borrow_mut();
-                share_borrowed_cascade(&mut cascades.shared, values)
-            })
+            if is_shadow_participant(document, node) {
+                self.with_borrowed_shadow_cascade(
+                    ua,
+                    element,
+                    document,
+                    node,
+                    pseudo,
+                    state,
+                    |values| {
+                        let mut cascades = self.cascades.borrow_mut();
+                        share_shadow_cascade(&mut cascades.shared, values)
+                    },
+                )
+            } else {
+                self.with_borrowed_cascade(ua, element, document, node, pseudo, state, |values| {
+                    let mut cascades = self.cascades.borrow_mut();
+                    share_borrowed_cascade(&mut cascades.shared, values)
+                })
+            }
         })
     }
 
@@ -18254,14 +18349,33 @@ impl Stylesheet {
             return HashMap::default();
         };
         with_user_agent_sheet(|ua| {
-            self.with_borrowed_cascade(ua, element, document, node, pseudo, state, |values| {
-                values
-                    .into_iter()
-                    .map(|(property, (rank, order, value))| {
-                        (property.into_owned(), (rank, order, value.into_owned()))
-                    })
-                    .collect()
-            })
+            if is_shadow_participant(document, node) {
+                self.with_borrowed_shadow_cascade(
+                    ua,
+                    element,
+                    document,
+                    node,
+                    pseudo,
+                    state,
+                    |values| {
+                        values
+                            .into_iter()
+                            .map(|(property, (_, rank, order, value))| {
+                                (property.into_owned(), (rank, order, value.into_owned()))
+                            })
+                            .collect()
+                    },
+                )
+            } else {
+                self.with_borrowed_cascade(ua, element, document, node, pseudo, state, |values| {
+                    values
+                        .into_iter()
+                        .map(|(property, (rank, order, value))| {
+                            (property.into_owned(), (rank, order, value.into_owned()))
+                        })
+                        .collect()
+                })
+            }
         })
     }
 
@@ -18391,7 +18505,7 @@ impl Stylesheet {
         node: NodeId,
         pseudo: Option<PseudoElement>,
         state: &StyleState,
-        read: impl FnOnce(BorrowedCascade<'_>) -> R,
+        read: impl FnOnce(ShadowCascade<'_>) -> R,
     ) -> R {
         let root = document.tree_root(node);
         let node_depth = document.shadow_depth(node);
@@ -18484,14 +18598,14 @@ impl Stylesheet {
                 }
             }
         }
-        let mut inline_dropped = Vec::new();
         if let Some(inline) = element
             .attr("style")
             .filter(|_| pseudo.is_none() && !document.style_blocked(node))
-            && let Ok(declarations) =
-                parse_declarations(&without_comments(inline), Some(&mut inline_dropped))
         {
-            for (position, declaration) in declarations.into_iter().enumerate() {
+            for (position, declaration) in parse_declarations_lossy(&without_comments(inline))
+                .into_iter()
+                .enumerate()
+            {
                 let specificity = if declaration.important {
                     Specificity::INLINE_IMPORTANT
                 } else {
@@ -18507,12 +18621,7 @@ impl Stylesheet {
                 );
             }
         }
-        read(
-            scoped
-                .into_iter()
-                .map(|(property, (_, spec, order, value))| (property, (spec, order, value)))
-                .collect(),
-        )
+        read(scoped)
     }
 
     // the slots an element is assigned to whose shadow trees have ::slotted() rules
@@ -18586,10 +18695,6 @@ impl Stylesheet {
         state: &StyleState,
         read: impl FnOnce(BorrowedCascade<'_>) -> R,
     ) -> R {
-        if is_shadow_participant(document, node) {
-            return self
-                .with_borrowed_shadow_cascade(ua, element, document, node, pseudo, state, read);
-        }
         let mut values = BorrowedCascade::default();
         // the user agent's rules go in first and lose to any author rule for a property
         let target = CascadeTarget {
@@ -18615,14 +18720,14 @@ impl Stylesheet {
                 }
             }
         }
-        let mut inline_dropped = Vec::new();
         if let Some(inline) = element
             .attr("style")
             .filter(|_| pseudo.is_none() && !document.style_blocked(node))
-            && let Ok(declarations) =
-                parse_declarations(&without_comments(inline), Some(&mut inline_dropped))
         {
-            for (position, declaration) in declarations.into_iter().enumerate() {
+            for (position, declaration) in parse_declarations_lossy(&without_comments(inline))
+                .into_iter()
+                .enumerate()
+            {
                 let specificity = if declaration.important {
                     Specificity::INLINE_IMPORTANT
                 } else {
@@ -30456,6 +30561,20 @@ fn parse_declarations(
     dropped: Option<&mut Vec<String>>,
 ) -> Result<Vec<Declaration>, String> {
     parse_block(source, dropped, parse_declaration)
+}
+
+// skip invalid declarations without building error strings callers discard
+fn parse_declarations_lossy(source: &str) -> Vec<Declaration> {
+    let mut declarations = Vec::new();
+    let mut cursor = 0;
+    while let Some(item) = next_css_item(source, &mut cursor) {
+        if let Ok(CssItem::Statement(text)) = item
+            && let Ok(declaration) = parse_declaration(text)
+        {
+            declarations.push(declaration);
+        }
+    }
+    declarations
 }
 
 fn parse_block(
@@ -44449,5 +44568,47 @@ mod tests {
             );
             assert_eq!(scoped["color"].3, winner);
         }
+    }
+
+    #[test]
+    fn bucket_set_matches_uppercase_svg_attrs_without_heap_case_fold() {
+        let doc = Document::parse_markup(
+            "<svg id='s' viewBox='0 0 10 10' preserveAspectRatio='none' strokeWidth='2'></svg>",
+        )
+        .unwrap();
+        let svg = doc.find_element_by_id("s").unwrap();
+        let element = doc.element(svg).unwrap();
+        let mut buckets = BucketSet::default();
+        let entry = SelectorEntry {
+            rule: 0,
+            selector_and_flags: 0,
+            subject_class_bloom: 0,
+            ancestor_bloom: 0,
+        };
+        for attr in [
+            "viewbox",
+            "preserveaspectratio",
+            "strokewidth",
+            "data-a",
+            "data-b",
+        ] {
+            buckets.by_attr.insert(attr.to_string(), vec![entry]);
+            buckets.attr_bloom |= crate::dom::attr_bloom_mask(attr);
+        }
+        assert!(buckets.by_attr.len() > element.attrs.len());
+        assert!(buckets.has_candidates(element, false));
+        let mut visited = 0usize;
+        buckets.for_each_candidate(element, false, |_| visited += 1);
+        assert_eq!(visited, 3);
+        assert!(buckets.any_candidate(element, false, |_| true));
+        assert!(buckets.attr_bucket("viewBox").is_some());
+        assert!(buckets.attr_bucket("preserveAspectRatio").is_some());
+        assert!(buckets.attr_bucket("strokeWidth").is_some());
+        let long_name = format!("data-{}", "A".repeat(70));
+        buckets
+            .by_attr
+            .insert(long_name.to_ascii_lowercase(), vec![entry]);
+        assert!(buckets.attr_bucket(&long_name).is_some());
+        assert!(buckets.attr_bucket("missingAttr").is_none());
     }
 }
