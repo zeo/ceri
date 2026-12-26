@@ -1466,7 +1466,6 @@ const INHERITED: &[(&str, &str)] = &[
     ("text-underline-position", "auto"),
     ("scrollbar-color", "auto"),
     ("text-box-edge", "auto"),
-    ("visibility", "visible"),
     ("cursor", "auto"),
     ("pointer-events", "auto"),
     ("white-space", "normal"),
@@ -1511,6 +1510,7 @@ const INHERITED: &[(&str, &str)] = &[
 ];
 
 const COMPUTED: &[&str] = &[
+    "visibility",
     "-webkit-text-stroke-width",
     "contain",
     "display",
@@ -5102,6 +5102,12 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             .map_or_else(|| "auto".to_string(), px)
     };
     match property {
+        "visibility" => match style.visibility {
+            crate::css::Visibility::Visible => "visible",
+            crate::css::Visibility::Hidden => "hidden",
+            crate::css::Visibility::Collapse => "collapse",
+        }
+        .to_string(),
         "display" => match style.alt_box.unwrap_or(style.display) {
             crate::Display::Inline | crate::Display::InlineBlock if blockified => {
                 crate::Display::Block
