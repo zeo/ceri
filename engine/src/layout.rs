@@ -511,6 +511,16 @@ impl Anchoring {
     const POSITIONED_INLINE: u8 = 8;
     // a table row or row group, whose background shows only under its cells
     const UNDER_CELLS: u8 = 16;
+    // layout containment, under which the box has no baseline for others to stand on
+    const NO_BASELINE: u8 = 32;
+
+    fn without_baseline(self) -> Self {
+        Self(self.0 | Self::NO_BASELINE)
+    }
+
+    fn hides_baseline(self) -> bool {
+        self.0 & Self::NO_BASELINE != 0
+    }
 
     fn under_cells_box() -> Self {
         Self(Self::UNDER_CELLS)
@@ -12736,6 +12746,9 @@ fn layout_element_with_clamp(
             layout.overflow_axes = overflow_axes;
             layout.has_auto_visibility |= has_auto_visibility;
         }
+        if style.contain.hides_baseline() {
+            layout.anchoring = layout.anchoring.without_baseline();
+        }
         if let Some(own) = node.own() {
             record_remembered_size(
                 node.document,
@@ -15046,6 +15059,9 @@ fn last_baseline(layout: &LayoutBox) -> Option<f32> {
 }
 
 fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
+    if layout.anchoring.hides_baseline() {
+        return None;
+    }
     if let Some(offset) = layout.row_baseline() {
         return Some(layout.rect.y + shift_y + offset);
     }
@@ -15068,7 +15084,9 @@ fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
 }
 
 fn last_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
-    if matches!(layout.flow_meta, BoxFlowMeta::TableBaseline(_)) {
+    if matches!(layout.flow_meta, BoxFlowMeta::TableBaseline(_))
+        || layout.anchoring.hides_baseline()
+    {
         return None;
     }
     if let Some(offset) = layout.row_baseline() {
@@ -41401,6 +41419,17 @@ mod tests {
         assert_eq!(height("text-box: trim-end text alphabetic"), 48.0);
         assert_eq!(height("text-box-edge: cap alphabetic"), 60.0);
         assert_eq!(height("text-box: cap trim-both"), 60.0);
+    }
+
+    #[test]
+    fn a_box_with_layout_containment_stands_on_its_bottom_edge() {
+        let top = |contain: &str| {
+            measured_in_squares(&format!(
+                "<div style='display: flex; align-items: baseline'><i style='height: 50px; contain: {contain}'>A</i><i>A</i></div>"
+            ))[1][1]
+        };
+        assert_eq!(top("none"), 0.0);
+        assert_eq!(top("layout"), 42.0);
     }
 
     #[test]

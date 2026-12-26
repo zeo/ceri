@@ -1673,6 +1673,11 @@ impl Containment {
     pub(crate) fn clips(self) -> bool {
         self.0 & Self::PAINT != 0
     }
+
+    // the box shows no baseline to what is around it
+    pub(crate) fn hides_baseline(self) -> bool {
+        self.0 & Self::LAYOUT != 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
