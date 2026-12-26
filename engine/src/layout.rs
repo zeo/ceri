@@ -3431,7 +3431,21 @@ fn find_anchor_index(
         if !anchor.names.iter().any(|n| n == name) {
             continue;
         }
-        if anchor.node == target.node || is_ancestor_of(ctx.document, target.node, anchor.node) {
+        // what is inside an element's own box is no anchor for it, but is for its ::before
+        if target.generated.is_none()
+            && (anchor.node == target.node
+                || is_ancestor_of(ctx.document, target.node, anchor.node))
+        {
+            continue;
+        }
+        // an anchor stands inside the target's containing block
+        if anchor.cb_node != target.cb_node
+            && target.cb_node != ctx.document.root()
+            && !ctx
+                .document
+                .event_ancestors(anchor.cb_node)
+                .any(|above| above == target.cb_node)
+        {
             continue;
         }
         if anchor.is_out_of_flow
@@ -4317,7 +4331,7 @@ fn hide_layout_subtree(layout: &mut LayoutBox) {
     }
 }
 
-fn replace_at_path(root: &mut LayoutBox, path: &[usize], replacement: Box<LayoutBox>) {
+fn replace_at_path(root: &mut LayoutBox, path: &[usize], mut replacement: Box<LayoutBox>) {
     let Some((&first, rest)) = path.split_first() else {
         *root = *replacement;
         return;
@@ -4325,6 +4339,11 @@ fn replace_at_path(root: &mut LayoutBox, path: &[usize], replacement: Box<Layout
     if let Some(slot) = root.children.get_mut(first) {
         root.cached_extent.clear();
         if rest.is_empty() {
+            // it still paints before what follows it in the document
+            let paints_before = slot.paints_before();
+            if replacement.paints_before() != paints_before {
+                replacement.placement.get_or_insert_default().paints_before = paints_before;
+            }
             *slot = Rc::from(replacement);
         } else {
             replace_at_path(Rc::make_mut(slot), rest, replacement);
@@ -41910,6 +41929,36 @@ mod tests {
         let mut sizes = Vec::new();
         collect(&result.root, &mut sizes);
         sizes
+    }
+
+    #[test]
+    fn a_box_before_the_content_is_placed_by_an_anchor_in_its_own_containing_block() {
+        let markup = "<style>* { margin: 0; } div { position: relative; height: 40px; } div::before { content: ''; position: absolute; position-anchor: --at; inset: anchor(top) anchor(right) anchor(bottom) anchor(left); } b { display: block; position: relative; anchor-name: --at; margin-left: 40px; width: 50px; height: 20px; }</style><div id='one'><b></b></div><div id='two'><b></b></div>";
+        let document = Document::parse_markup(markup).expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        for (id, top) in [("one", 0.0), ("two", 40.0)] {
+            let node = document.find_element_by_id(id).expect("element");
+            let holder = find_box_by_node(&result.root, node).expect("box");
+            let knob = holder
+                .children
+                .iter()
+                .find(|child| child.tag == "::before")
+                .expect("knob");
+            let rect = knob.rect;
+            assert_eq!(
+                (rect.x, rect.y, rect.width, rect.height),
+                (40.0, top, 50.0, 20.0)
+            );
+            assert!(knob.paints_before().is_some(), "the content is over it");
+        }
     }
 
     #[test]
