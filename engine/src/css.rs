@@ -30647,6 +30647,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "flex-flow" => {
+            // the longhand left out takes its initial value
+            style.flex_direction = FlexDirection::Row;
+            style.flex_wrap = FlexWrap::NoWrap;
             for word in value.split_ascii_whitespace() {
                 if let Some(direction) = parse_flex_direction(word) {
                     style.flex_direction = direction;

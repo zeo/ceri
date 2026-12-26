@@ -41731,6 +41731,14 @@ mod tests {
     }
 
     #[test]
+    fn flex_flow_resets_the_longhand_it_leaves_out() {
+        assert_eq!(
+            sizes_of_items("<section style='flex-flow: wrap'><i><b></b></i></section>"),
+            [(20.0, 10.0)]
+        );
+    }
+
+    #[test]
     fn a_percentage_basis_in_a_column_without_a_height_is_the_content() {
         // the room a min-height adds is shared on top of what the items hold
         assert_eq!(
