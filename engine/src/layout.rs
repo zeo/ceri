@@ -15724,7 +15724,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         } else {
             resolve_main(item.style.flex_basis).or_else(|| resolve_main(main_property))
         };
-        item.open_main = !row && (available_main.is_none() || open_height) && basis.is_none();
+        // a height that follows from the width through a ratio is definite
+        item.open_main = !row
+            && (available_main.is_none() || open_height)
+            && basis.is_none()
+            && item.style.aspect_ratio.is_none();
         item.base = match basis {
             Some(size) => to_content(size),
             None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
@@ -41713,6 +41717,16 @@ mod tests {
         assert_eq!(
             size("aspect-ratio: 2; box-sizing: border-box; height: 40px; width: auto; float: left"),
             (80.0, 40.0)
+        );
+    }
+
+    #[test]
+    fn a_height_from_a_ratio_is_a_base_for_percentages_in_a_column() {
+        assert_eq!(
+            sizes_of_items(
+                "<section><i style='aspect-ratio: 2'><i style='height: 100%'></i></i></section>"
+            ),
+            [(100.0, 50.0), (100.0, 50.0)]
         );
     }
 
