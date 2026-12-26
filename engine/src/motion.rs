@@ -466,9 +466,19 @@ impl Motion {
         }
         let last_custom = std::mem::replace(&mut self.custom, state.custom_properties.clone());
         let custom_unchanged = last_custom == state.custom_properties;
-        let incremental = dirty.is_some() && custom_unchanged;
+        // a rule that asks for a custom property's value can come to move any element
+        let incremental =
+            dirty.is_some() && (custom_unchanged || !stylesheet.has_style_container_queries());
         if dirty.is_some() && !incremental {
             candidates = collect_candidates(stylesheet, &state, document);
+        } else if incremental && !custom_unchanged {
+            let inheriting = under_changed(document, &last_custom, &state.custom_properties);
+            let looked_at: HashSet<NodeId> = candidates.iter().chain(&still).copied().collect();
+            candidates.extend(
+                inheriting
+                    .into_iter()
+                    .filter(|node| self.nodes.contains_key(node) && !looked_at.contains(node)),
+            );
         }
 
         let mut pass = Pass {
@@ -976,6 +986,35 @@ fn collect_candidates(
         }
         found.sort_unstable();
         found.dedup();
+    }
+    found
+}
+
+// the elements that inherit custom properties from one whose own differ between two looks
+fn under_changed(
+    document: &Document,
+    last: &HashMap<NodeId, crate::css::CustomMap>,
+    now: &HashMap<NodeId, crate::css::CustomMap>,
+) -> HashSet<NodeId> {
+    let differs = |(node, map): &(&NodeId, &crate::css::CustomMap)| {
+        last.get(node)
+            .is_none_or(|last| !Rc::ptr_eq(last, map) && last != *map)
+    };
+    let gone = last.keys().filter(|node| !now.contains_key(node));
+    let mut waiting: Vec<NodeId> = now
+        .iter()
+        .filter(differs)
+        .map(|(node, _)| node)
+        .chain(gone)
+        .copied()
+        .collect();
+    waiting.retain(|&node| document.is_connected(node));
+    let mut found = HashSet::default();
+    while let Some(node) = waiting.pop() {
+        if found.insert(node) {
+            waiting.extend(document.children(node));
+            waiting.extend(document.shadow_root(node));
+        }
     }
     found
 }
