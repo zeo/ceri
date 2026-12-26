@@ -3968,7 +3968,11 @@ unsafe fn try_fast_leaf_object_math(
                         {
                             continue;
                         }
-                        match target_obj.properties.get(idx).and_then(super::object::Slot::value) {
+                        match target_obj
+                            .properties
+                            .get(idx)
+                            .and_then(super::object::Slot::value)
+                        {
                             Some(val)
                                 if !matches!(val, Value::Binding(_) | Value::ConstBinding(_)) =>
                             {
@@ -9378,10 +9382,7 @@ impl Drop for Unwound {
 }
 
 pub(super) fn can_compile(code: &Code) -> bool {
-    !code.is_generator
-        && !code.is_async
-        && !code.ops.is_empty()
-        && code.ops.len() <= MAX_JIT_OPS
+    !code.is_generator && !code.is_async && !code.ops.is_empty() && code.ops.len() <= MAX_JIT_OPS
 }
 
 pub(super) fn compile(heap: &Heap, code: &Code) -> Option<JitCode> {
@@ -11567,7 +11568,8 @@ impl<'a> Compiler<'a> {
         while op_pc < ops_len {
             if active_loop_end.is_none()
                 && is_target[op_pc]
-                && let Some(plan) = super::jit_loop::match_numeric_for_loop(self.code, op_pc, &is_target)
+                && let Some(plan) =
+                    super::jit_loop::match_numeric_for_loop(self.code, op_pc, &is_target)
             {
                 let baseline_head = self.asm.label();
                 let entry_label = self.pc_labels[op_pc];

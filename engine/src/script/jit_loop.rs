@@ -2,6 +2,7 @@
 // guards entry types once, keeps loop-carried locals in x86-64 GPRs with zero memory traffic,
 // and re-boxes back to R_REGS on loop exit, safepoint, or signed i32 overflow
 
+use super::VALUE_TAG_NUMBER;
 use super::ast::BinaryOperator;
 use super::compiler::{Code, Op};
 use super::jit::{
@@ -9,7 +10,6 @@ use super::jit::{
     OFF_CTX_SP, OFF_CTX_STEPS, R_CTX, R_REGS, R_SP, R8, R9, R10, R11, RAX, RCX, RDI, RDX, RSI,
     VAL_SIZE, XMM0, XMM1, helper_safepoint,
 };
-use super::VALUE_TAG_NUMBER;
 
 const MAX_LOOP_REGS: usize = 4;
 const LOOP_GPR_POOL: [u8; MAX_LOOP_REGS] = [RSI, RDI, R8, R11];
@@ -118,20 +118,31 @@ pub(super) fn match_numeric_for_loop(
             target,
         } => {
             let cmp = LoopCmp::from_bin(op)?;
-            (ValSrc::Reg(left), ValSrc::Reg(right), cmp, target as usize, head_pc + 1)
+            (
+                ValSrc::Reg(left),
+                ValSrc::Reg(right),
+                cmp,
+                target as usize,
+                head_pc + 1,
+            )
         }
         Op::GetReg { reg, .. } => {
             if head_pc + 2 >= code.ops.len() {
                 return None;
             }
             match (code.ops[head_pc + 1], code.ops[head_pc + 2]) {
-                (
-                    Op::Number(n),
-                    Op::JumpIfNotCompare { op, target },
-                ) if !is_target[head_pc + 1] && !is_target[head_pc + 2] => {
+                (Op::Number(n), Op::JumpIfNotCompare { op, target })
+                    if !is_target[head_pc + 1] && !is_target[head_pc + 2] =>
+                {
                     let imm = exact_i32(n)?;
                     let cmp = LoopCmp::from_bin(op)?;
-                    (ValSrc::Reg(reg), ValSrc::Imm(imm), cmp, target as usize, head_pc + 3)
+                    (
+                        ValSrc::Reg(reg),
+                        ValSrc::Imm(imm),
+                        cmp,
+                        target as usize,
+                        head_pc + 3,
+                    )
                 }
                 _ => return None,
             }
@@ -155,10 +166,14 @@ pub(super) fn match_numeric_for_loop(
         }
         true
     };
-    if let ValSrc::Reg(r) = lhs && !track_reg(r) {
+    if let ValSrc::Reg(r) = lhs
+        && !track_reg(r)
+    {
         return None;
     }
-    if let ValSrc::Reg(r) = rhs && !track_reg(r) {
+    if let ValSrc::Reg(r) = rhs
+        && !track_reg(r)
+    {
         return None;
     }
 
@@ -206,7 +221,12 @@ pub(super) fn match_numeric_for_loop(
                 });
                 stack_depth = 0;
             }
-            Op::SetReg { reg, .. } if stack_depth == 1 && pc + 1 < exit_pc && !is_target[pc + 1] && matches!(code.ops[pc + 1], Op::Pop) => {
+            Op::SetReg { reg, .. }
+                if stack_depth == 1
+                    && pc + 1 < exit_pc
+                    && !is_target[pc + 1]
+                    && matches!(code.ops[pc + 1], Op::Pop) =>
+            {
                 if !track_reg(reg) {
                     return None;
                 }
@@ -235,7 +255,9 @@ pub(super) fn match_numeric_for_loop(
                 stmts.push(Stmt::Update { reg, increment });
                 pc += 1;
             }
-            Op::Jump(target) if target as usize == head_pc && stack_depth == 0 && !stmts.is_empty() => {
+            Op::Jump(target)
+                if target as usize == head_pc && stack_depth == 0 && !stmts.is_empty() =>
+            {
                 if pc + 1 != exit_pc {
                     return None;
                 }
@@ -262,7 +284,12 @@ pub(super) fn match_numeric_for_loop(
             Stmt::Assign { .. } => {}
         }
     }
-    if stmts.iter().filter(|s| matches!(s, Stmt::Assign { .. })).count() > 1 {
+    if stmts
+        .iter()
+        .filter(|s| matches!(s, Stmt::Assign { .. }))
+        .count()
+        > 1
+    {
         return None;
     }
     let body_ops = i32::try_from((backedge_pc + 1).saturating_sub(head_pc).max(1)).ok()?;
@@ -295,7 +322,11 @@ pub(super) fn emit_numeric_for_loop(
     epilogue: usize,
 ) {
     let reg_gpr = |reg: u16| -> u8 {
-        let idx = plan.regs.iter().position(|&r| r == reg).expect("tracked reg");
+        let idx = plan
+            .regs
+            .iter()
+            .position(|&r| r == reg)
+            .expect("tracked reg");
         LOOP_GPR_POOL[idx]
     };
     let box_all = |asm: &mut Asm| {

@@ -7098,7 +7098,11 @@ pub(super) fn compile_script_cached(source: &str) -> Result<Rc<Code>, ScriptErro
     // never hand the cached template itself to callers so mutations stay isolated
     let text: Rc<str> = Rc::from(source);
     let copy = template.fresh_copy(&text);
-    CODE_CACHE.with(|cache| cache.borrow_mut().insert(key, CachedTemplate::Script(template)));
+    CODE_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .insert(key, CachedTemplate::Script(template))
+    });
     Ok(copy)
 }
 
@@ -7122,7 +7126,11 @@ pub(super) fn compile_module_cached(source: &str) -> Result<ModuleCode, ScriptEr
     let template = Compiler::new(source).compile_module(&module)?;
     let text: Rc<str> = Rc::from(source);
     let copy = template.fresh_copy(&text);
-    CODE_CACHE.with(|cache| cache.borrow_mut().insert(key, CachedTemplate::Module(template)));
+    CODE_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .insert(key, CachedTemplate::Module(template))
+    });
     Ok(copy)
 }
 
@@ -7143,7 +7151,10 @@ mod tests {
 
         assert!(!first.children.is_empty());
         assert!(!Rc::ptr_eq(&first.children[0], &second.children[0]));
-        assert!(!Rc::ptr_eq(&first.children[0].text, &second.children[0].text));
+        assert!(!Rc::ptr_eq(
+            &first.children[0].text,
+            &second.children[0].text
+        ));
         assert!(Rc::ptr_eq(
             &first.children[0].source.as_ref().unwrap().0,
             &first.text
@@ -7182,20 +7193,28 @@ mod tests {
             any(target_os = "windows", target_os = "linux")
         ))]
         first.jit_hits.set(17);
-        let closure = super::super::vm::Closure::from_parts(
-            first.children[0].clone(),
-            None,
-            None,
-            None,
+        let closure =
+            super::super::vm::Closure::from_parts(first.children[0].clone(), None, None, None);
+        assert!(
+            first.children[0]
+                .shared_closure
+                .borrow()
+                .upgrade()
+                .is_some()
         );
-        assert!(first.children[0].shared_closure.borrow().upgrade().is_some());
 
         let second = compile_script_cached(source).unwrap();
         assert!(second.url.get().is_none());
         assert!(second.children[0].url.get().is_none());
         assert_eq!(second.breakpoints.get(), 0);
         assert!(!second.children[0].ics[0].is_array_length());
-        assert!(second.children[0].shared_closure.borrow().upgrade().is_none());
+        assert!(
+            second.children[0]
+                .shared_closure
+                .borrow()
+                .upgrade()
+                .is_none()
+        );
         assert!(second.function_template.get().is_none());
         #[cfg(all(
             target_arch = "x86_64",
