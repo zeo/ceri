@@ -384,14 +384,20 @@ impl ScriptRuntime {
         // sandbox flags are fixed for the lifetime of the loaded document
         let mut source = self.frame_source(owner);
         let request = source.request.take();
-        let blank = self
-            .document
-            .borrow()
-            .attribute(owner, "src")
-            .is_none_or(|src| {
-                let src = src.trim();
-                src.is_empty() || src.eq_ignore_ascii_case("about:blank")
-            });
+        let (blank, fragment) = {
+            let document = self.document.borrow();
+            let src = document.attribute(owner, "src").unwrap_or_default().trim();
+            (
+                src.is_empty() || src.eq_ignore_ascii_case("about:blank"),
+                src.contains('#'),
+            )
+        };
+        if fragment
+            && let Some(request) = &request
+            && self.navigate_frame_fragment(owner, request.url())?
+        {
+            return Ok(());
+        }
         let loads = source.srcdoc.is_some() || blank;
         let referrer = source.referrer.text.clone();
         self.install_frame(owner, source, None, loads)?;
@@ -939,6 +945,61 @@ impl ScriptRuntime {
         Ok(true)
     }
 
+    // a fragment in the loaded document keeps the window, the form values and the running scripts
+    fn navigate_frame_fragment(
+        &mut self,
+        owner: NodeId,
+        url: &AppUrl,
+    ) -> Result<bool, ScriptError> {
+        if !self.document.borrow().frame_hosts.contains(&owner) {
+            return Ok(false);
+        }
+        let Some(frame) = self.frame_windows.get(&owner) else {
+            return Ok(false);
+        };
+        let Some(page) = frame.page_location().cloned() else {
+            return Ok(false);
+        };
+        let old = page.borrow().clone();
+        if old.origin() != url.origin() || old.path() != url.path() || old.query() != url.query() {
+            return Ok(false);
+        }
+        let id = frame.target;
+        frame.link.show(url);
+        page.replace(url.clone());
+        if let Some(Value::History(history)) = frame.inner.borrow().get("history") {
+            history.borrow_mut().state = Value::Null;
+        }
+        self.fire(
+            ListenerTarget::Object(id),
+            "popstate",
+            HostEventFields {
+                state: Some(Value::Null),
+                ..HostEventFields::default()
+            },
+        )?;
+        if !self.live_frame_target(owner, id) {
+            return Ok(true);
+        }
+        if url.fragment() != old.fragment() {
+            self.schedule_callback(
+                Value::builtin(Builtin::native(Native::Frame(FrameMethod::HashChange(
+                    owner, id,
+                )))),
+                vec![
+                    Value::String(old.to_string().into()),
+                    Value::String(url.to_string().into()),
+                ],
+            );
+        }
+        if *page.borrow() == *url
+            && let Some(root) = self.frame_paint_root(owner)
+        {
+            self.scroll_to_named(root, url.fragment())?;
+        }
+        Ok(true)
+    }
+
     // sends a frame to an address relative to the code that asks
     pub(super) fn navigate_frame_address(
         &mut self,
@@ -950,10 +1011,8 @@ impl ScriptRuntime {
         let Some(frame) = self.frame_windows.get(&owner) else {
             return Ok(());
         };
-        let id = frame.target;
-        let current = frame.page_location().cloned();
         let fragment = reference.starts_with('#');
-        let base = match &current {
+        let base = match frame.page_location() {
             Some(page) if fragment => Some(page.borrow().clone()),
             // a srcdoc or blank document keeps its address
             None if fragment => return Ok(()),
@@ -978,29 +1037,8 @@ impl ScriptRuntime {
                 return Ok(());
             }
         };
-        if let Some(page) = current {
-            let old = page.borrow().clone();
-            let whole = |url: &AppUrl| url.with_query_fragment(url.query(), "").to_string();
-            if reference.contains('#') && whole(&url) == whole(&old) {
-                if url.fragment() != old.fragment() {
-                    page.replace(url.clone());
-                }
-                if let Some(root) = self.frame_paint_root(owner) {
-                    self.scroll_to_named(root, url.fragment())?;
-                }
-                if url.fragment() != old.fragment() {
-                    self.schedule_callback(
-                        Value::builtin(Builtin::native(Native::Frame(FrameMethod::HashChange(
-                            owner, id,
-                        )))),
-                        vec![
-                            Value::String(old.to_string().into()),
-                            Value::String(url.to_string().into()),
-                        ],
-                    );
-                }
-                return Ok(());
-            }
+        if reference.contains('#') && self.navigate_frame_fragment(owner, &url)? {
+            return Ok(());
         }
         let referrer = self.referrer_to(link, Some(&url));
         self.request_frame(

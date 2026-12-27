@@ -1486,6 +1486,103 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_frame_keeps_its_document_when_src_moves_to_a_fragment() {
+        let (mut host, web) = open(&[
+            (
+                "https://page.test/",
+                html(
+                    "<script>const heard=[]; onmessage=e=>heard.push(e.data)</script>\
+                      <iframe src='https://other.test/reader/index'></iframe>",
+                ),
+            ),
+            (
+                "https://other.test/reader/index",
+                html(
+                    r#"<iframe id=f src="part?view=1#one"></iframe><script>
+                    const seen = [];
+                    let loads = 0;
+                    f.onload = () => {
+                        if (++loads !== 1) return;
+                        const doc = f.contentDocument, w = f.contentWindow;
+                        w.field.value = 'edited';
+                        w.history.replaceState(42, '');
+                        w.onpopstate = e => seen.push('pop:' + e.state + ':' + (w.scrollY < 300));
+                        w.onhashchange = e => seen.push(e.oldURL.slice(-4) + e.newURL.slice(-4));
+                        f.src = 'part?view=1#two';
+                        seen.push('now:' + w.location.hash);
+                        setTimeout(() => {
+                            top.postMessage([loads,doc===f.contentDocument,w.field.value,
+                                w.history.state===null,w.scrollY>300,seen.join('/')].join(), '*');
+                        }, 20);
+                    };
+                    </script>"#,
+                ),
+            ),
+            (
+                "https://other.test/reader/part?view=1",
+                html(
+                    "<input id=field value=orig><div id=one style='height:700px'>A</div><div id=two>B</div>",
+                ),
+            ),
+        ]);
+        settle(&mut host);
+        assert_eq!(
+            read(&mut host, "heard.join()"),
+            "1,true,edited,true,true,pop:null:true/now:#two/#one#two"
+        );
+        assert_eq!(
+            web.asked
+                .borrow()
+                .iter()
+                .filter(|(url, ..)| url.ends_with("/part?view=1"))
+                .count(),
+            1
+        );
+        assert_eq!(read(&mut host, "frames[0].length"), "1");
+    }
+
+    #[test]
+    fn a_frame_keeps_only_fragment_changes_in_place() {
+        let (mut host, web) = open(&[
+            (
+                "https://page.test/",
+                html("<iframe id=f src='/part?v=1#one'></iframe>"),
+            ),
+            ("https://page.test/part?v=1", html("<p>first</p>")),
+            ("https://page.test/part?v=2", html("<p>second</p>")),
+        ]);
+        read(
+            &mut host,
+            "const first=f.contentDocument; f.src='/part?v=1#'; 0",
+        );
+        settle(&mut host);
+        assert_eq!(read(&mut host, "first===f.contentDocument"), "true");
+        read(&mut host, "f.src='/part?v=2#one'; 0");
+        settle(&mut host);
+        assert_eq!(
+            read(&mut host, "f.contentDocument.body.textContent"),
+            "second"
+        );
+        assert_eq!(web.asked.borrow().len(), 3);
+        read(
+            &mut host,
+            "const old=f.contentWindow, node=f; node.remove(); document.body.append(node); 0",
+        );
+        settle(&mut host);
+        assert_eq!(read(&mut host, "old===f.contentWindow"), "false");
+        assert_eq!(web.asked.borrow().len(), 4);
+        read(
+            &mut host,
+            "f.sandbox='allow-scripts'; f.src='/part?v=1#two'; 0",
+        );
+        settle(&mut host);
+        assert_eq!(read(&mut host, "f.contentDocument===null"), "true");
+        read(&mut host, "f.src='/part?v=1#three'; 0");
+        settle(&mut host);
+        assert_eq!(read(&mut host, "f.contentDocument===null"), "true");
+    }
+
+    #[test]
     fn frames_nest_and_know_the_windows_around_them() {
         let (mut host, web) = open(&[
             (
