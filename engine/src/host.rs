@@ -1523,21 +1523,16 @@ fn run_live_engine_worker(
                 .map_or(Duration::ZERO, |at| frame.saturating_sub(at.elapsed()))
                 .max(retry)
         });
-        // hold timer wakes briefly right after navigation so callers get frame 1 before heavy hydration ticks
-        let hold_for_first_frame =
-            fresh && host.is_dirty() && nav_at.elapsed() < FIRST_FRAME_WITHIN;
-        let wake_ms = if hold_for_first_frame {
-            let remaining = FIRST_FRAME_WITHIN
-                .saturating_sub(nav_at.elapsed())
-                .as_millis() as u64;
-            Some(
-                host.next_wake()
-                    .map_or(remaining.max(1), |w| w.max(remaining.max(1))),
-            )
+        // after the first frame, give the window two frame intervals to show the scripts' changes
+        let frame_wait = if last_frame.is_some() {
+            (frame * 2).min(FIRST_FRAME_WITHIN)
         } else {
-            host.next_wake()
+            FIRST_FRAME_WITHIN
         };
-        let wait = next_worker_wait(wake_ms, last_tick.elapsed(), slot);
+        let frame_hold = (fresh && host.is_dirty())
+            .then(|| frame_wait.saturating_sub(nav_at.elapsed()))
+            .filter(|delay| !delay.is_zero());
+        let wait = next_worker_wait(host.next_wake(), last_tick.elapsed(), slot, frame_hold);
         hold_fine_timer(&mut fine_timer, wait.is_some_and(|wait| wait < frame * 2));
         // what a frame leaves behind to make the next one cheaper is let go once no frame
         // has come for a while: frames driven by the pointer or the keyboard come apart
@@ -1552,7 +1547,7 @@ fn run_live_engine_worker(
         let wait = wait
             .into_iter()
             .chain(quiet.filter(|quiet| !quiet.is_zero()))
-            .chain((woken && !hold_for_first_frame).then_some(Duration::ZERO))
+            .chain((woken && frame_hold.is_none()).then_some(Duration::ZERO))
             .chain((unfinished && !waiting_for_script).then(|| {
                 undrawn.map_or(Duration::ZERO, |since| {
                     SCRIPTS_WITHIN.saturating_sub(since.elapsed())
@@ -1683,9 +1678,7 @@ fn run_live_engine_worker(
         }
         let skip_pre_tick = is_explicit_advance
             || (fresh
-                && ((host.is_dirty()
-                    && nav_at.elapsed() < FIRST_FRAME_WITHIN
-                    && command.is_none())
+                && ((host.is_dirty() && nav_at.elapsed() < frame_wait && command.is_none())
                     || command
                         .as_ref()
                         .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }))));
@@ -1957,8 +1950,12 @@ fn next_worker_wait(
     wake_ms: Option<u64>,
     since_tick: Duration,
     slot: Option<Duration>,
+    frame_hold: Option<Duration>,
 ) -> Option<Duration> {
-    let wake = wake_ms.map(|delay| Duration::from_millis(delay.max(1)).saturating_sub(since_tick));
+    // a download may already have woken the page while timers were on hold
+    let wake = frame_hold.or_else(|| {
+        wake_ms.map(|delay| Duration::from_millis(delay.max(1)).saturating_sub(since_tick))
+    });
     wake.into_iter().chain(slot).min()
 }
 
@@ -9071,23 +9068,34 @@ b
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         // unit checks on next_worker_wait accounting
-        assert_eq!(next_worker_wait(None, Duration::from_millis(5), None), None);
         assert_eq!(
-            next_worker_wait(Some(16), Duration::from_millis(6), None),
+            next_worker_wait(None, Duration::from_millis(5), None, None),
+            None
+        );
+        assert_eq!(
+            next_worker_wait(Some(16), Duration::from_millis(6), None, None),
             Some(Duration::from_millis(10))
         );
         assert_eq!(
-            next_worker_wait(Some(16), Duration::from_millis(20), None),
+            next_worker_wait(Some(16), Duration::from_millis(20), None, None),
             Some(Duration::ZERO)
         );
         assert_eq!(
             next_worker_wait(
                 Some(16),
                 Duration::from_millis(2),
-                Some(Duration::from_millis(5))
+                Some(Duration::from_millis(5)),
+                None,
             ),
             Some(Duration::from_millis(5))
         );
+        for timer in [None, Some(1), Some(4000)] {
+            let hold = Some(Duration::from_millis(24));
+            assert_eq!(
+                next_worker_wait(timer, Duration::from_millis(35), None, hold),
+                hold
+            );
+        }
 
         // live worker runs raf promptly after an immediate dom update, then sleeps with zero wakes
         let wakes = Arc::new(AtomicUsize::new(0));
