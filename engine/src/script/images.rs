@@ -140,6 +140,9 @@ impl ScriptRuntime {
     pub(super) fn load_images_in(&mut self, root: NodeId) {
         let (image_nodes, media_nodes, track_nodes) = {
             let document = self.document.borrow();
+            if !document.has_images_or_media {
+                return;
+            }
             let mut image_nodes = Vec::new();
             let mut media_nodes = Vec::new();
             let mut track_nodes = Vec::new();

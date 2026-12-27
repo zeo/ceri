@@ -3702,6 +3702,9 @@ impl ScriptRuntime {
 
     fn selects_within(&self, node: NodeId) -> Vec<NodeId> {
         let document = self.document.borrow();
+        if !document.has_select {
+            return Vec::new();
+        }
         std::iter::once(node)
             .chain(document.descendants(node))
             .filter(|&candidate| {
@@ -31683,6 +31686,23 @@ mod tests {
             }
         }
         assert_eq!(runtime.logs(), ["one"]);
+    }
+
+    #[test]
+    fn inner_html_discovers_the_first_image_and_select_in_a_later_fragment() {
+        let mut runtime = ScriptRuntime::new(document("<div id=mount></div>"));
+        runtime
+            .execute(
+                r#"
+                const mount = document.getElementById("mount");
+                mount.innerHTML = "<p>before</p><p>after</p>";
+                mount.innerHTML = "<svg><image/></svg><select><option selected>a</option><option selected>b</option></select>";
+                console.log(mount.lastChild.value);
+                "#,
+            )
+            .expect("the script should run");
+        assert_eq!(runtime.logs(), ["b"]);
+        assert_eq!(runtime.image_loads.len(), 1);
     }
 
     #[test]

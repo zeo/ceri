@@ -824,6 +824,8 @@ pub struct Document {
     shadow_roots: HashMap<NodeId, NodeId>,
     pub(crate) frame_hosts: HashSet<NodeId>,
     pub(crate) has_iframes: bool,
+    pub(crate) has_images_or_media: bool,
+    pub(crate) has_select: bool,
     shadow_hosts: HashMap<NodeId, (NodeId, bool)>,
     live_ranges: LiveRanges,
     // mutations since the observers last looked, recorded only while something observes
@@ -1082,6 +1084,8 @@ impl Document {
             shadow_roots: HashMap::default(),
             frame_hosts: HashSet::default(),
             has_iframes: false,
+            has_images_or_media: false,
+            has_select: false,
             shadow_hosts: HashMap::default(),
             live_ranges: LiveRanges::default(),
             mutations: None,
@@ -1273,12 +1277,14 @@ impl Document {
             }
             NodeKind::Element(element) => {
                 self.selector_version = next_stamp();
+                self.has_images_or_media = self.has_images_or_media || element.is_image_or_media();
                 match element.name.as_str() {
                     "iframe" if !self.has_iframes && element.namespace == Namespace::Html => {
                         self.has_iframes = true;
                     }
                     "q" => self.has_quote_element = true,
                     "base" => self.has_base_element = true,
+                    "select" => self.has_select = true,
                     "bdo" | "bdi" => self.has_bidi_content = true,
                     "style" | "link" => is_sheet_candidate = true,
                     _ => {}
@@ -1675,10 +1681,12 @@ impl Document {
 
     fn detach_recorded(&mut self, id: NodeId, record: bool) -> Option<(NodeId, usize)> {
         let parent = self.data(id)?.parent?;
-        let index = self
-            .children(parent)
-            .iter()
-            .position(|&child| child == id)?;
+        let (last, rest) = self.children(parent).split_last()?;
+        let index = if *last == id {
+            rest.len()
+        } else {
+            rest.iter().position(|&child| child == id)?
+        };
         if record && (self.mutations.is_some() || self.element_changes.is_some()) {
             let previous = index
                 .checked_sub(1)
@@ -2225,6 +2233,9 @@ impl Document {
         self.mark_written(id)?;
         self.structural_stamp = self.stamp;
         self.note_selector_change(id, Box::new(["*".to_string()]));
+        // the caller can change the name through the returned reference
+        self.has_images_or_media = true;
+        self.has_select = true;
         match &mut self.data_mut(id)?.kind {
             NodeKind::Element(element) => Some(element),
             _ => None,
@@ -2432,6 +2443,8 @@ impl Document {
             element.attrs.remove("style");
         }
         let result = edit(element);
+        self.has_images_or_media = self.has_images_or_media || element.is_image_or_media();
+        self.has_select |= element.name == "select";
         // an edit that leaves the attribute as it was is one for observers to see and for
         // nothing else: frameworks set a class or a flag again on every update, and that
         // must not cost the styles and boxes kept for the page
@@ -4418,6 +4431,13 @@ impl Element {
         }
     }
 
+    fn is_image_or_media(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "img" | "image" | "audio" | "video" | "track"
+        )
+    }
+
     // tagName: upper case for HTML elements, as written otherwise
     pub fn tag_name(&self) -> String {
         if self.namespace == Namespace::Html {
@@ -5217,6 +5237,9 @@ mod tests {
         assert!(document.find_element_by_id("move").is_none());
         assert_eq!(document.append_child(stay, moved), Ok(vec![moved]));
         assert!(document.is_connected(moved));
+        assert_eq!(document.append_child(target, moved), Ok(vec![moved]));
+        assert_eq!(document.remove(moved), Some((target, 1)));
+        assert_eq!(document.children(target), &[reference]);
     }
 
     #[test]

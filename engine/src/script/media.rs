@@ -1590,14 +1590,15 @@ impl ScriptRuntime {
     pub(super) fn media_children_inserted(&mut self, node: NodeId, inserted: &[NodeId]) {
         let tracks = {
             let doc = self.document.borrow();
+            if !is_media(&doc, node) {
+                return;
+            }
             inserted
                 .iter()
                 .copied()
                 .filter(|&id| {
-                    is_media(&doc, node)
-                        && doc
-                            .element(id)
-                            .is_some_and(|el| el.name == "track" && el.namespace == Namespace::Html)
+                    doc.element(id)
+                        .is_some_and(|el| el.name == "track" && el.namespace == Namespace::Html)
                 })
                 .collect::<Vec<_>>()
         };
@@ -1605,7 +1606,7 @@ impl ScriptRuntime {
             self.start_track_load(track);
         }
         let doc = self.document.borrow();
-        if !is_media(&doc, node) || doc.attribute(node, "src").is_some() {
+        if doc.attribute(node, "src").is_some() {
             return;
         }
         let Some(&child) = inserted.iter().find(|&&id| is_source(&doc, id)) else {
