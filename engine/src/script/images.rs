@@ -23,6 +23,7 @@ fn cached_image_bytes(entry: &Option<Arc<Image>>) -> usize {
 #[derive(Default)]
 pub(super) struct ImageLoad {
     generation: u64,
+    ticket: Option<u64>,
     // the resolved source, None when src is missing or names nothing usable
     url: Option<String>,
     // the reference srcset or src chose and the density its pixels are drawn at
@@ -210,6 +211,12 @@ impl ScriptRuntime {
             .and_then(|url| self.images.borrow().get(url).cloned().flatten());
         let lazy = is_lazy(&self.document.borrow(), node);
         let load = self.image_loads.entry(node).or_default();
+        let previous = load.ticket.take();
+        if let Some(ticket) = previous
+            && let Some(url) = load.url.as_deref()
+        {
+            self.pictures.forget(url, ticket);
+        }
         load.generation += 1;
         let generation = load.generation;
         let abandoned = std::mem::take(&mut load.waiters);
@@ -230,9 +237,11 @@ impl ScriptRuntime {
             self.settle_promise(&waiter, PromiseOutcome::Rejected(decode_failure()));
         }
         // a missing src reports nothing, an empty or unusable one reports an error
-        self.pictures.forget(node);
         if source.is_some() && !self.image_sent(node) {
             self.schedule_native_task(Native::ImageDeliver(node, generation));
+        }
+        if previous.is_some() {
+            self.release_picture_waiters();
         }
     }
 
@@ -245,14 +254,22 @@ impl ScriptRuntime {
             return false;
         };
         let holds_page = !is_lazy(&self.document.borrow(), node);
-        (load.url.as_ref())
-            .is_some_and(|url| self.send_for_image(node, load.generation, url, holds_page))
+        let Some(url) = load.url.as_deref() else {
+            return false;
+        };
+        let ticket = self.send_for_image(node, load.generation, url, holds_page, load.ticket);
+        self.image_loads
+            .get_mut(&node)
+            .expect("checked above")
+            .ticket = ticket;
+        ticket.is_some()
     }
 
     pub(super) fn image_answered(&mut self, node: NodeId, generation: u64) {
         if let Some(load) = (self.image_loads.get_mut(&node))
             .filter(|load| load.generation == generation && load.pending)
         {
+            load.ticket = None;
             load.answered = true;
             self.schedule_native_task(Native::ImageDeliver(node, generation));
         }

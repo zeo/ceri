@@ -51,7 +51,7 @@ struct Coming {
     stage: Stage,
     cors: bool,
     // the elements it loads for, as they were then, and whether the page's load waits for them
-    elements: Vec<(NodeId, u64, bool)>,
+    elements: BTreeMap<u64, (NodeId, u64, bool)>,
     // layout draws it as a background or a marker
     drawn: bool,
 }
@@ -69,29 +69,36 @@ pub(super) struct Pictures {
 }
 
 impl Pictures {
+    fn next_order(&self) -> u64 {
+        self.sent.replace(self.sent.get() + 1)
+    }
+
     pub(super) fn is_coming(&self, url: &str) -> bool {
         self.coming.borrow().contains_key(url)
     }
 
     pub(super) fn hold_page(&self) -> bool {
         (self.coming.borrow().values())
-            .any(|coming| coming.elements.iter().any(|&(.., holds)| holds))
+            .any(|coming| coming.elements.values().any(|&(.., holds)| holds))
     }
 
     pub(super) fn nodes(&self) -> Vec<NodeId> {
         let coming = self.coming.borrow();
         (coming.values())
-            .flat_map(|coming| coming.elements.iter().map(|&(node, ..)| node))
+            .flat_map(|coming| coming.elements.values().map(|&(node, ..)| node))
             .collect()
     }
 
     // an element that loads something else now; what nobody waits for is not sent any more
-    pub(super) fn forget(&self, node: NodeId) {
-        self.coming.borrow_mut().retain(|_, coming| {
-            let before = coming.elements.len();
-            coming.elements.retain(|&(waiting, ..)| waiting != node);
-            coming.elements.len() == before || coming.drawn || !coming.elements.is_empty()
-        });
+    pub(super) fn forget(&self, url: &str, ticket: u64) {
+        let mut requests = self.coming.borrow_mut();
+        if let Some(coming) = requests.get_mut(url)
+            && coming.elements.remove(&ticket).is_some()
+            && !coming.drawn
+            && coming.elements.is_empty()
+        {
+            requests.remove(url);
+        }
     }
 }
 
@@ -150,25 +157,26 @@ impl ScriptRuntime {
         coming.insert(
             url.to_string(),
             Coming {
-                order: self.pictures.sent.replace(self.pictures.sent.get() + 1),
+                order: self.pictures.next_order(),
                 asked,
                 stage: Stage::Fetching(incoming),
                 cors,
                 drawn: replaced.as_ref().is_some_and(|coming| coming.drawn),
-                elements: replaced.map_or_else(Vec::new, |coming| coming.elements),
+                elements: replaced.map_or_else(BTreeMap::new, |coming| coming.elements),
             },
         );
         true
     }
 
-    // whether an element's picture is on its way, sent for now if need be
+    // a ticket keeps delivery in registration order even when an element changes sources
     pub(super) fn send_for_image(
         &self,
         node: NodeId,
         generation: u64,
         url: &str,
         holds_page: bool,
-    ) -> bool {
+        previous: Option<u64>,
+    ) -> Option<u64> {
         let (cors, policy) = {
             let document = self.document.borrow();
             let cors = document.attribute(node, "crossorigin").is_some();
@@ -177,13 +185,16 @@ impl ScriptRuntime {
         let (client, own) = self.client(self.frame_around(node));
         let policy = if policy.is_empty() { own } else { policy };
         if !self.send_for_picture(url, cors, (Some(Box::new(client)), policy)) {
-            return false;
+            return None;
         }
         let mut coming = self.pictures.coming.borrow_mut();
         let elements = &mut coming.get_mut(url).expect("sent for above").elements;
-        elements.retain(|&(waiting, ..)| waiting != node);
-        elements.push((node, generation, holds_page));
-        true
+        if let Some(previous) = previous {
+            elements.remove(&previous);
+        }
+        let ticket = self.pictures.next_order();
+        elements.insert(ticket, (node, generation, holds_page));
+        Some(ticket)
     }
 
     // whether a picture layout draws is on its way, sent for now if need be
@@ -255,7 +266,7 @@ impl ScriptRuntime {
             came += 1;
             drawn |= coming.drawn;
             self.keep_picture(&url, decoded);
-            for (node, generation, _) in coming.elements {
+            for (node, generation, _) in coming.elements.into_values() {
                 self.image_answered(node, generation);
             }
         }
@@ -267,11 +278,15 @@ impl ScriptRuntime {
             // a measure made without its size
             self.invalidate_sizes();
         }
+        self.release_picture_waiters();
+        came
+    }
+
+    pub(super) fn release_picture_waiters(&mut self) {
         for (owner, id) in std::mem::take(&mut self.pictures.frames) {
             self.schedule_native_task(Native::Frame(frames::FrameMethod::Loaded(owner, id)));
         }
         self.release_page_load();
-        came
     }
 
     // the picture an answer holds, or what will bring it from the thread that decodes it
@@ -464,6 +479,80 @@ mod tests {
         // each is asked for once, whoever shows it
         let asked = site.asked.lock().unwrap().clone();
         assert_eq!(asked.len(), 3, "{asked:?}");
+    }
+
+    #[test]
+    fn a_shared_picture_reports_each_element_once_in_request_order() {
+        let site = Site::new(
+            "<script>
+             const photos = [];
+             for (let i = 0; i < 64; i++) {
+               const photo = new Image();
+               photo.onload = () => log.push(i);
+               photo.src = '/red.png';
+               photos.push(photo);
+             }
+             onload = () => log.push('page');
+             </script>",
+        );
+        let mut browser = site.open();
+        settle(&mut browser, "log.includes('page')");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "log.length === 65 && log[64] === 'page' &&
+                     photos.every((photo, i) => log[i] === i && photo.naturalWidth === 30)"
+                )
+                .unwrap(),
+            "true"
+        );
+        assert_eq!(site.asked.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn changing_one_source_keeps_the_other_elements_waiting_on_both_pictures() {
+        let site = Site::new(
+            "<script>
+             const a = new Image(), b = new Image(), c = new Image();
+             a.onload = () => log.push('a');
+             b.onload = () => log.push('b');
+             c.onload = () => log.push('c');
+             a.src = '/red.png';
+             b.src = '/red.png';
+             c.src = '/drawn.svg';
+             a.src = '/drawn.svg';
+             onload = () => log.push('page');
+             </script>",
+        );
+        let mut browser = site.open();
+        settle(&mut browser, "log.includes('page')");
+        assert_eq!(
+            browser
+                .evaluate_script("[a.naturalWidth, b.naturalWidth, c.naturalWidth].join()")
+                .unwrap(),
+            "7,30,7"
+        );
+        let log = browser.evaluate_script("log.join()").unwrap();
+        assert!(matches!(log.as_str(), "b,c,a,page" | "c,a,b,page"), "{log}");
+        assert_eq!(site.asked.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn dropping_the_last_image_source_releases_the_page() {
+        let site = Site::new(
+            "<img id=pic src='/red.png?ms=500'><script>
+              pic.onload = () => log.push('image');
+              onload = () => log.push('page');
+              setTimeout(() => { pic.removeAttribute('src'); log.push('removed'); }, 5);
+             </script>",
+        );
+        let mut browser = site.open();
+        browser.advance_time(10).unwrap();
+        turn(&mut browser);
+        assert_eq!(
+            browser.evaluate_script("log.join()").unwrap(),
+            "removed,page"
+        );
     }
 
     #[test]
