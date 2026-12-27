@@ -10322,6 +10322,10 @@ impl ScriptRuntime {
         }
         if changed {
             self.image_attribute_changed(node, name);
+            #[cfg(feature = "media")]
+            if name.eq_ignore_ascii_case("preload") || name.eq_ignore_ascii_case("autoplay") {
+                self.resume_preload(node);
+            }
         }
         changed
     }
@@ -10659,6 +10663,10 @@ impl ScriptRuntime {
         }
         if changed {
             self.image_attribute_changed(node, name);
+            #[cfg(feature = "media")]
+            if name.eq_ignore_ascii_case("preload") {
+                self.resume_preload(node);
+            }
         }
         if changed && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height")) {
             self.reset_canvas(node);

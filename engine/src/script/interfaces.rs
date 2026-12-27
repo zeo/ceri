@@ -1605,7 +1605,7 @@ static INTERFACES: &[Interface] = &[
             ("srcObject", ReadWrite),
             ("crossOrigin", ReadWrite),
             ("networkState", ReadOnly),
-            ("preload", Attr("preload")),
+            ("preload", ReadWrite),
             ("load", Method(0)),
             ("canPlayType", Method(1)),
             ("buffered", ReadOnly),

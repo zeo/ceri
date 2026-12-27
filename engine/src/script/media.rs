@@ -375,6 +375,8 @@ struct MediaElement {
     generation: u64,
     url: Option<String>,
     candidate: Option<(usize, NodeId)>,
+    // a selected url waiting for playback or a change to the preload hint
+    preload_suspended: bool,
     source: Option<MediaSource>,
     stream: Option<Box<mse::Playback>>,
     hls: Option<Box<hls::Player>>,
@@ -436,6 +438,7 @@ impl MediaElement {
             generation: 0,
             url: None,
             candidate: None,
+            preload_suspended: false,
             source: None,
             stream: None,
             hls: None,
@@ -604,6 +607,12 @@ impl MediaElement {
         }
         self.settle_clock(now);
         vec![Cue::Event("seeking")]
+    }
+
+    fn waits_for_play(&self, document: &Document, node: NodeId) -> bool {
+        self.paused
+            && (!self.can_autoplay || document.attribute(node, "autoplay").is_none())
+            && preload(document, node) == "none"
     }
 
     // what the decoder thread brought since the last look, and where the clock now stands
@@ -899,6 +908,14 @@ fn is_media(document: &Document, node: NodeId) -> bool {
     document.element(node).is_some_and(|element| {
         matches!(element.name.as_str(), "video" | "audio") && element.namespace == Namespace::Html
     })
+}
+
+fn preload(document: &Document, node: NodeId) -> &'static str {
+    match document.attribute(node, "preload") {
+        Some(hint) if hint.eq_ignore_ascii_case("none") => "none",
+        Some(hint) if hint.is_empty() || hint.eq_ignore_ascii_case("auto") => "auto",
+        _ => "metadata",
+    }
 }
 
 fn is_source(document: &Document, node: NodeId) -> bool {
@@ -1723,6 +1740,20 @@ impl ScriptRuntime {
         self.schedule_native_task(Native::MediaLoad(node, generation));
     }
 
+    pub(super) fn resume_preload(&mut self, node: NodeId) {
+        let Some(element) = self.media.elements.get_mut(&node) else {
+            return;
+        };
+        if element.preload_suspended
+            && element.network == NETWORK_IDLE
+            && !element.waits_for_play(&self.document.borrow(), node)
+        {
+            element.network = NETWORK_LOADING;
+            let generation = element.generation;
+            self.schedule_native_task(Native::MediaLoad(node, generation));
+        }
+    }
+
     pub(super) fn deliver_media_load(
         &mut self,
         node: NodeId,
@@ -1746,7 +1777,10 @@ impl ScriptRuntime {
             self.media.streams_changed = true;
             return Ok(Value::Undefined);
         }
-        let url = if let Some((_, child)) = element.candidate {
+        // resuming uses the selected url even if the source child was edited since
+        let url = if let Some((_, child)) = element.candidate
+            && !element.preload_suspended
+        {
             let url = self
                 .media_url(child)
                 .filter(|_| self.supports_source(node, child));
@@ -1757,6 +1791,19 @@ impl ScriptRuntime {
         } else {
             element.url.clone()
         };
+        let element = self.media.elements.get_mut(&node).expect("loading");
+        if url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
+            && element.waits_for_play(&self.document.borrow(), node)
+        {
+            element.network = NETWORK_IDLE;
+            if !std::mem::replace(&mut element.preload_suspended, true) {
+                self.queue_cues(node, vec![Cue::Event("suspend")]);
+            }
+            return Ok(Value::Undefined);
+        }
+        element.preload_suspended = false;
         let pictures = self.shows_pictures(node);
         let url = url.filter(|url| self.permits_media(url));
         if let Some(url) = &url
@@ -2249,6 +2296,16 @@ impl ScriptRuntime {
         if !self.is_media_element(node) {
             return Ok(None);
         }
+        if name == "preload" {
+            if access == Get {
+                return Ok(Some(Value::String(
+                    preload(&self.document.borrow(), node).into(),
+                )));
+            }
+            let value = self.coerce_string(first)?;
+            self.set_element_attribute(&self.node_handle(node), "preload", value);
+            return Ok(Some(Value::Undefined));
+        }
         if access == Get && name == "textTracks" {
             return Ok(Some(Value::Object(self.ensure_text_track_list(node))));
         }
@@ -2588,6 +2645,7 @@ impl ScriptRuntime {
         element.reported = now;
         element.settle_clock(now);
         self.queue_cues(node, cues);
+        self.resume_preload(node);
         promise
     }
 
@@ -3643,6 +3701,193 @@ mod tests {
         rt
     }
 
+    #[derive(Default)]
+    struct MediaRequests(RefCell<Vec<String>>);
+
+    impl ResourceProvider for MediaRequests {
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            self.0.borrow_mut().push(url.path().to_string());
+            Ok(Some(Resource::new("audio/wav", silent_clip())))
+        }
+    }
+
+    fn preload_page(markup: &str) -> (ScriptRuntime, Rc<MediaRequests>) {
+        let requests = Rc::new(MediaRequests::default());
+        let mut rt = ScriptRuntime::with_context(
+            Rc::new(RefCell::new(Document::parse(markup).unwrap())),
+            Some(ResourceBundle::default()),
+            Some(requests.clone()),
+            Some(AppUrl::parse_web("https://media.test/").unwrap()),
+            None,
+            None,
+            None,
+        );
+        rt.load_document_images();
+        (rt, requests)
+    }
+
+    #[test]
+    fn preload_none_waits_for_play_without_restarting_the_load() {
+        let (mut rt, requests) =
+            preload_page("<audio id=m muted preload=NoNe src=/clip.wav></audio>");
+        rt.execute(
+            r#"
+            const m = document.getElementById('m');
+            const events = [];
+            m.onloadstart = () => events.push('start');
+            m.onsuspend = () => events.push('suspend');
+            m.pause();
+            "#,
+        )
+        .unwrap();
+        rt.advance_time(16).unwrap();
+        assert!(requests.0.borrow().is_empty(), "{:?}", requests.0.borrow());
+        assert_eq!(
+            rt.evaluate_script(
+                "[m.preload, m.networkState, m.readyState, m.currentSrc, m.paused, m.error, events].join('|')",
+            )
+            .as_deref(),
+            Ok("none|1|0|https://media.test/clip.wav|true||start,suspend")
+        );
+        rt.execute("m.play().then(() => events.push('playing')); m.play()")
+            .unwrap();
+        pump_until(&mut rt, |rt| {
+            rt.evaluate_script("events.includes('playing')").as_deref() == Ok("true")
+        });
+        assert_eq!(&*requests.0.borrow(), &["/clip.wav"]);
+        assert_eq!(
+            rt.evaluate_script("events.join(',')").as_deref(),
+            Ok("start,suspend,playing")
+        );
+    }
+
+    #[test]
+    fn preload_changes_resume_the_selected_source_only_once() {
+        let (mut rt, requests) = preload_page(
+            r#"<video id=v muted preload=none>
+                <source type="video/x-unknown" src="/skip">
+                <source id=clip src="/chosen.wav">
+            </video>"#,
+        );
+        rt.advance_time(16).unwrap();
+        assert!(requests.0.borrow().is_empty());
+        assert_eq!(
+            rt.evaluate_script("const v = document.getElementById('v'); v.currentSrc")
+                .as_deref(),
+            Ok("https://media.test/chosen.wav")
+        );
+        rt.execute(
+            r#"
+            document.getElementById('clip').src = '/changed.wav';
+            v.preload = 'METADATA';
+            v.setAttribute('preload', 'auto');
+            "#,
+        )
+        .unwrap();
+        rt.advance_time(16).unwrap();
+        assert_eq!(&*requests.0.borrow(), &["/chosen.wav"]);
+        rt.execute("v.preload = 'none'; v.load()").unwrap();
+        rt.advance_time(16).unwrap();
+        assert_eq!(&*requests.0.borrow(), &["/chosen.wav"]);
+        rt.execute("v.removeAttribute('preload')").unwrap();
+        rt.advance_time(16).unwrap();
+        assert_eq!(&*requests.0.borrow(), &["/chosen.wav", "/changed.wav"]);
+    }
+
+    #[test]
+    fn preload_none_allows_autoplay_unless_paused() {
+        let (mut rt, requests) = preload_page(
+            r#"<audio muted preload=none autoplay src="/auto.wav"></audio>
+            <audio id=paused muted preload=none autoplay src="/paused.wav"></audio>
+            <audio id=later muted preload=none src="/later.wav"></audio>"#,
+        );
+        rt.execute("document.getElementById('paused').pause()")
+            .unwrap();
+        rt.advance_time(16).unwrap();
+        assert_eq!(&*requests.0.borrow(), &["/auto.wav"]);
+        rt.execute("document.getElementById('later').autoplay = true")
+            .unwrap();
+        rt.advance_time(16).unwrap();
+        assert_eq!(&*requests.0.borrow(), &["/auto.wav", "/later.wav"]);
+    }
+
+    #[test]
+    fn preload_resume_does_not_fetch_a_replaced_or_cancelled_url() {
+        let (mut rt, requests) = preload_page("<audio id=m preload=none src=/old.wav></audio>");
+        rt.advance_time(16).unwrap();
+        rt.execute(
+            r#"
+            const m = document.getElementById('m');
+            const events = [];
+            m.onabort = () => events.push('abort');
+            m.onemptied = () => events.push('emptied');
+            m.onsuspend = () => events.push('suspend');
+            m.play().catch(e => events.push(e.name));
+            m.src = '/new.wav';
+            "#,
+        )
+        .unwrap();
+        rt.advance_time(16).unwrap();
+        assert_eq!(
+            rt.evaluate_script("events.join(',') + '|' + m.currentSrc")
+                .as_deref(),
+            Ok("AbortError,abort,emptied,suspend|https://media.test/new.wav")
+        );
+        rt.execute("m.preload = 'auto'; m.removeAttribute('src'); m.load()")
+            .unwrap();
+        rt.advance_time(16).unwrap();
+        assert!(requests.0.borrow().is_empty());
+        assert_eq!(
+            rt.evaluate_script("m.networkState + '|' + m.currentSrc")
+                .as_deref(),
+            Ok("0|")
+        );
+    }
+
+    #[test]
+    fn preload_none_keeps_streams_and_media_source_urls_active() {
+        let mut rt = stream_page();
+        rt.execute(
+            r#"
+            const v = document.getElementById('v');
+            const ms = new MediaSource();
+            v.preload = 'none';
+            v.src = URL.createObjectURL(ms);
+            const live = document.createElement('video');
+            live.preload = 'none';
+            live.srcObject = document.createElement('canvas').captureStream();
+            "#,
+        )
+        .unwrap();
+        pump_until(&mut rt, |rt| {
+            rt.evaluate_script("ms.readyState === 'open' && live.readyState > 0")
+                .as_deref()
+                == Ok("true")
+        });
+    }
+
+    #[test]
+    fn preload_reflects_known_values_and_preserves_the_attribute() {
+        let mut rt = stream_page();
+        assert_eq!(
+            rt.evaluate_script(
+                r#"
+                const v = document.getElementById('v');
+                const hints = [v.preload];
+                for (const hint of ['nOnE', 'AUTO', '', 'invalid', 'METADATA', ' none ']) {
+                    v.preload = hint;
+                    hints.push(v.preload, v.getAttribute('preload'));
+                }
+                hints.join('|')
+                "#,
+            )
+            .as_deref(),
+            Ok(
+                "metadata|none|nOnE|auto|AUTO|auto||metadata|invalid|metadata|METADATA|metadata| none "
+            )
+        );
+    }
+
     #[test]
     fn media_source_buffers_append_abort_and_detach_independently() {
         let mut rt = stream_page();
@@ -4052,6 +4297,7 @@ mod tests {
             const gone = URL.createObjectURL(blob);
             URL.revokeObjectURL(gone);
             const clips = [new Audio('data:audio/wav;base64,{data}'), new Audio(live), new Audio(gone)];
+            for (const clip of clips) clip.preload = 'none';
         "#)).unwrap();
         pump_until(&mut runtime, |rt| {
             rt.evaluate_script("clips.every(c => c.readyState > 0 || c.error)")
