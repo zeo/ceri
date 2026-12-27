@@ -2068,16 +2068,10 @@ impl ScriptRuntime {
         let resources = self.resources.as_ref().unwrap_or(&empty);
         let provider = self.resource_provider.as_deref();
         let page = self.cors_page();
-        let load = |url: &AppUrl, asks: &cors::ElementLoad| {
-            crate::navigation::load_for_element(
-                resources,
-                provider,
-                page.as_deref(),
-                url,
-                asks,
-                None,
-            )
-            .map(|(_, resource)| resource)
+        let load = crate::navigation::SheetLoader::Page {
+            resources,
+            provider,
+            origin: page.as_deref(),
         };
         let base = self
             .document_base()

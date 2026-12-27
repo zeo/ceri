@@ -2833,7 +2833,7 @@ impl Browser {
             &runtime.document().borrow(),
             layout_inputs,
             base,
-            &|target, asks| self.load_sheet_resource(provider.as_deref(), url, target, asks),
+            &self.sheet_loader(provider.as_deref(), url),
         );
     }
 
@@ -3205,9 +3205,7 @@ impl Browser {
                 &page.document.borrow(),
                 &page.layout_inputs,
                 &base,
-                &|url: &AppUrl, asks: &ElementLoad| {
-                    self.load_sheet_resource(provider.as_deref(), page_url, url, asks)
-                },
+                &self.sheet_loader(provider.as_deref(), page_url),
             );
         }
         let current = page.layout_inputs.borrow().stylesheet.clone();
@@ -3267,22 +3265,16 @@ impl Browser {
         self.web_mode.then(|| page.origin().to_string())
     }
 
-    fn load_sheet_resource(
-        &self,
-        provider: Option<&dyn ResourceProvider>,
-        page: &AppUrl,
-        url: &AppUrl,
-        asks: &ElementLoad,
-    ) -> Result<Resource, NavigationError> {
-        load_for_element(
-            &self.resources,
+    fn sheet_loader<'a>(
+        &'a self,
+        provider: Option<&'a dyn ResourceProvider>,
+        page: &'a AppUrl,
+    ) -> SheetLoader<'a> {
+        SheetLoader::Page {
+            resources: &self.resources,
             provider,
-            self.web_origin(page).as_deref(),
-            url,
-            asks,
-            None,
-        )
-        .map(|(_, resource)| resource)
+            origin: self.web_mode.then(|| page.origin()),
+        }
     }
 
     fn load_picture(&self, page: &Page, request: &ResourceRequest) -> Option<Resource> {
@@ -3557,9 +3549,7 @@ impl Browser {
         );
         let provider = runtime.resource_provider();
         // a stylesheet that fails to load is left out and the page renders without it
-        let load = |target: &AppUrl, asks: &ElementLoad| {
-            self.load_sheet_resource(provider.as_deref(), &url, target, asks)
-        };
+        let load = self.sheet_loader(provider.as_deref(), &url);
         let base = {
             let document = document.borrow();
             document_base(&url, &document, document.root())
@@ -7842,8 +7832,56 @@ fn is_html(resource: &Resource) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
 }
 
-pub(crate) type LoadResource<'a> =
-    &'a dyn Fn(&AppUrl, &ElementLoad) -> Result<Resource, NavigationError>;
+pub(crate) enum SheetLoader<'a> {
+    Page {
+        resources: &'a ResourceBundle,
+        provider: Option<&'a dyn ResourceProvider>,
+        origin: Option<&'a str>,
+    },
+    Sealed,
+}
+
+impl SheetLoader<'_> {
+    fn fetch(
+        &self,
+        url: &AppUrl,
+        asks: &ElementLoad,
+    ) -> Result<(AppUrl, Resource), NavigationError> {
+        let Self::Page {
+            resources,
+            provider,
+            origin,
+        } = self
+        else {
+            return Err(NavigationError::Refused(url.to_string()));
+        };
+        load_for_element(resources, *provider, *origin, url, asks, None)
+    }
+
+    fn external(
+        &self,
+        url: &AppUrl,
+        asks: &ElementLoad,
+    ) -> Result<(AppUrl, String), NavigationError> {
+        let (url, resource) = self.fetch(url, asks)?;
+        if !is_css(&resource) {
+            return Err(NavigationError::UnsupportedMimeType {
+                path: url.path().to_string(),
+                mime_type: resource.mime_type,
+            });
+        }
+        let text = String::from_utf8(resource.body)
+            .map_err(|_| NavigationError::InvalidUtf8(url.path().to_string()))?;
+        // each imported sheet has its own base, including after a redirect
+        let text = crate::css::absolutize_urls(&text, &|reference| {
+            url.resolve(reference)
+                .ok()
+                .map(|absolute| absolute.to_string())
+        });
+        Ok((url, text))
+    }
+}
+
 // the fourth is the shadow root a sheet is inside, whose style rules reach that tree and its
 // host and nothing in the page; then what a link asks of its load, and whether the sheet
 // participates in the cascade. Inactive named sheets still load and keep their CSSOM rules.
@@ -7969,7 +8007,7 @@ pub(crate) fn document_base(url: &AppUrl, document: &Document, root: NodeId) -> 
 // one style element's or stylesheet link's text with its imports spliced in, or none when the
 // policy refuses it
 fn load_sheet(
-    load: LoadResource,
+    load: &SheetLoader<'_>,
     base: &AppUrl,
     (nonce, source, _, _, asks, _): &SheetSource,
     policies: &Policies,
@@ -7984,29 +8022,15 @@ fn load_sheet(
             if !policies.permits(policies.inline(Directive::StyleElem, source, element)) {
                 return Ok(None);
             }
-            expand_imports(load, source.clone(), base, 0, policies)
+            expand_imports(load, source.clone(), base, 0, &[], policies)
         }
         StylesheetSource::External(reference) => {
             let url = base.resolve(reference)?;
             if !policies.permits(policies.url(Directive::StyleElem, &url.to_string(), element)) {
                 return Ok(None);
             }
-            let resource = load(&url, asks)?;
-            if !is_css(&resource) {
-                return Err(NavigationError::UnsupportedMimeType {
-                    path: url.path().to_string(),
-                    mime_type: resource.mime_type,
-                });
-            }
-            let text = String::from_utf8(resource.body)
-                .map_err(|_| NavigationError::InvalidUtf8(url.path().to_string()))?;
-            // urls in an external sheet are relative to it, not to the page
-            let text = crate::css::absolutize_urls(&text, &|reference| {
-                url.resolve(reference)
-                    .ok()
-                    .map(|absolute| absolute.to_string())
-            });
-            expand_imports(load, text, &url, 0, policies)
+            let (url, text) = load.external(&url, asks)?;
+            expand_imports(load, text, &url, 0, &[&url], policies)
         }
     };
     Ok(Some(sealed_sheet(text)))
@@ -8107,10 +8131,11 @@ fn origin_storage_key(origin: &str) -> String {
 // splices each @import's stylesheet in place of the rule, inside the layer, supports and
 // media conditions it names; one that fails to load is skipped, as a browser does
 fn expand_imports(
-    load: LoadResource,
+    load: &SheetLoader<'_>,
     text: String,
     base: &AppUrl,
     depth: usize,
+    ancestors: &[&AppUrl],
     policies: &Policies,
 ) -> String {
     const MAX_IMPORT_DEPTH: usize = 8;
@@ -8118,32 +8143,64 @@ fn expand_imports(
     if imports.is_empty() {
         return text;
     }
-    let mut expanded = statements;
+    if depth >= MAX_IMPORT_DEPTH {
+        return statements + &rest;
+    }
+    let circular = |url: &AppUrl| {
+        ancestors.iter().any(|parent| {
+            parent.origin() == url.origin()
+                && parent.path() == url.path()
+                && parent.query() == url.query()
+        })
+    };
+    let asks = ElementLoad::default();
+    let mut pending = Vec::with_capacity(imports.len());
     for import in imports {
-        if depth >= MAX_IMPORT_DEPTH {
-            continue;
-        }
         let Ok(url) = base.resolve(&import.url) else {
             continue;
         };
-        if !policies.permits(policies.url(
-            Directive::StyleElem,
-            &url.to_string(),
-            Initiator::default(),
-        )) {
+        if circular(&url)
+            || !policies.permits(policies.url(
+                Directive::StyleElem,
+                &url.to_string(),
+                Initiator::default(),
+            ))
+        {
             continue;
         }
-        let Ok(resource) = load(&url, &ElementLoad::default()) else {
+        pending.push((import, url));
+    }
+    // send for siblings together, then splice them in cascade order
+    if pending.len() > 1
+        && let SheetLoader::Page {
+            provider, origin, ..
+        } = load
+    {
+        for (_, url) in &pending {
+            if url.is_web() {
+                read_element_ahead(*provider, *origin, url, &asks);
+            }
+        }
+    }
+    let mut expanded = statements;
+    for (import, url) in pending {
+        let Ok((url, body)) = load.external(&url, &asks) else {
             continue;
         };
-        if !is_css(&resource) {
+        if circular(&url) {
             continue;
         }
-        let Ok(body) = String::from_utf8(resource.body) else {
-            continue;
-        };
+        let mut chain = ancestors.to_vec();
+        chain.push(&url);
         expanded.push_str(&import.open);
-        expanded.push_str(&expand_imports(load, body, &url, depth + 1, policies));
+        expanded.push_str(&expand_imports(
+            load,
+            body,
+            &url,
+            depth + 1,
+            &chain,
+            policies,
+        ));
         expanded.push_str(&import.close);
         expanded.push('\n');
     }
@@ -8181,7 +8238,7 @@ fn find_subresource_in(
 // registers each @font-face rule's resolved and CSP-permitted sources; when a lazy fetcher is
 // installed on the font set, bytes are fetched and decoded on first matching glyph
 fn load_web_fonts(
-    load: LoadResource,
+    load: &SheetLoader<'_>,
     fonts: &FontSet,
     base: &AppUrl,
     stylesheet: &Stylesheet,
@@ -8272,7 +8329,8 @@ fn load_web_fonts(
             None => {
                 let fetch = |url: &str| {
                     let url = base.resolve(url).ok()?;
-                    Some(load(&url, &ElementLoad::default()).ok()?.body)
+                    let (_, resource) = load.fetch(&url, &ElementLoad::default()).ok()?;
+                    Some(resource.body)
                 };
                 let (family, ranges) = (&rule.family, rule.ranges.clone());
                 match resolve(&fetch) {
@@ -8317,7 +8375,7 @@ pub(crate) fn refresh_stylesheet(
     document: &Document,
     inputs: &RefCell<LayoutInputs>,
     base: &AppUrl,
-    load: LoadResource,
+    load: &SheetLoader<'_>,
 ) {
     if inputs.borrow().sheets_version == document.version() {
         return;

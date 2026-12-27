@@ -424,6 +424,25 @@ mod tests {
                     headers.insert("location".to_string(), "/data".to_string());
                     (302, "text/plain", String::new())
                 }
+                "/theme.css" => {
+                    headers.insert("location".to_string(), "/assets/theme.css".to_string());
+                    (302, "text/plain", String::new())
+                }
+                "/assets/theme.css" => (
+                    200,
+                    "text/css",
+                    "@import 'colors/first.css?ms=160' layer(base) screen;
+                     @import 'colors/last.css?ms=80' layer(base) screen;
+                     @import 'https://other.test/blocked.css';"
+                        .into(),
+                ),
+                "/assets/colors/first.css" => (
+                    200,
+                    "text/css",
+                    "@import '../theme.css'; body { margin-left: 13px; background: url(tile.png) }"
+                        .into(),
+                ),
+                "/assets/colors/last.css" => (200, "text/css", "body { margin-left: 23px }".into()),
                 path if path.ends_with(".js") => {
                     let name = path.trim_matches('/').trim_end_matches(".js");
                     (200, "text/javascript", script(name))
@@ -568,6 +587,55 @@ mod tests {
             assert!(crate::dom::Document::parse_head(source).is_none());
         }
         assert!(crate::dom::Document::parse_head("<head></HEAD>").is_some());
+    }
+
+    #[test]
+    fn sibling_imports_load_together_and_keep_their_order_and_base() {
+        for shares in [true, false] {
+            let mut site = Site::new(
+                r#"<meta http-equiv="Content-Security-Policy" content="style-src 'self'">
+                <link rel="stylesheet" href="/theme.css"><body>page"#,
+            );
+            site.shares = shares;
+            let mut browser = site.open();
+            let result = browser
+                .evaluate_script(
+                    "const css = getComputedStyle(document.body);
+                 [css.marginLeft, css.backgroundImage].join('|')",
+                )
+                .unwrap();
+            assert_eq!(
+                result,
+                r#"23px|url("https://site.test/assets/colors/tile.png")"#
+            );
+            assert_eq!(site.seen.lock().unwrap().most, if shares { 2 } else { 1 });
+            assert_eq!(site.asked("blocked.css"), 0);
+            for path in [
+                "test/theme.css",
+                "assets/theme.css",
+                "first.css",
+                "last.css",
+            ] {
+                assert_eq!(site.asked(path), 1, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn added_style_imports_overlap_without_losing_valid_sheets_after_a_failure() {
+        let site = Site::new("<head></head><body>page");
+        let mut browser = site.open();
+        let result = browser.evaluate_script(
+            r#"const style = document.createElement('style');
+               style.textContent = "@import '/failed?ms=100'; @import '/note?ms=100'; @import '/a.css?ms=100';";
+               document.head.append(style);
+               getComputedStyle(document.body).marginLeft"#,
+        ).unwrap();
+        assert_eq!(result, "7px");
+        assert_eq!(site.seen.lock().unwrap().most, 3);
+        for path in ["failed?", "note?", "a.css?"] {
+            assert_eq!(site.asked(path), 1, "{path}");
+        }
     }
 
     #[test]

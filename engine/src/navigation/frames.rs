@@ -1,6 +1,6 @@
 use super::{
-    AppUrl, Browser, ElementLoad, NavigationError, Page, StyleState, animation_layers,
-    collect_image_sources, page_sheet, refresh_stylesheet, size_markers,
+    Browser, Page, SheetLoader, StyleState, animation_layers, collect_image_sources, page_sheet,
+    refresh_stylesheet, size_markers,
 };
 use crate::css::{Shared, Stylesheet};
 use crate::dom::{Document, NodeId};
@@ -201,11 +201,10 @@ impl Browser {
         };
         let sealed = srcdoc.is_some();
         let provider = page.runtime.resource_provider();
-        let load = |url: &AppUrl, asks: &ElementLoad| {
-            if sealed {
-                return Err(NavigationError::Refused(url.to_string()));
-            }
-            self.load_sheet_resource(provider.as_deref(), page_url, url, asks)
+        let load = if sealed {
+            SheetLoader::Sealed
+        } else {
+            self.sheet_loader(provider.as_deref(), page_url)
         };
         let standing = Standing::at(&paint.document, paint.stand);
         refresh_stylesheet(&paint.document.borrow(), &paint.inputs, &paint.base, &load);
