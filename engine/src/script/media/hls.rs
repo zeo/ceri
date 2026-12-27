@@ -1,7 +1,11 @@
 use super::*;
 use crate::video::segments::{Ranges, Segments, Tracks, Transport, intersect};
 use crate::weburl::Url;
+use std::cell::Cell;
+use std::future::poll_fn;
 use std::ops::Range;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 
 const PREFETCH_SECONDS: f64 = 12.0;
 const MAX_VARIANTS: usize = 8;
@@ -377,10 +381,11 @@ fn parse(body: &[u8], supported: impl Fn(Option<&str>) -> bool) -> Option<Playli
 }
 
 enum Change {
+    Opened,
     Idle,
     Appended,
     Reindexed,
-    Restart(f64),
+    Restart,
 }
 
 #[derive(Clone, Copy)]
@@ -395,14 +400,14 @@ struct Variants {
     pictures: bool,
 }
 
-pub(super) struct Player {
+struct Player {
     renditions: Vec<Rendition>,
     buffered: Ranges,
     alternatives: Option<Variants>,
 }
 
 impl Player {
-    pub(super) fn reload_at(&self) -> Option<u64> {
+    fn reload_at(&self) -> Option<u64> {
         self.renditions
             .iter()
             .filter(|r| !r.playlist.complete)
@@ -410,7 +415,7 @@ impl Player {
             .min()
     }
 
-    pub(super) fn seekable(&self) -> (f64, f64) {
+    fn seekable(&self) -> (f64, f64) {
         let start = self.renditions.iter().map(|r| r.origin).fold(0.0, f64::max);
         let end = if self.reload_at().is_some() {
             self.renditions
@@ -439,7 +444,7 @@ impl Player {
             * 0.003
     }
 
-    pub(super) fn window(&self) -> StreamWindow<'_> {
+    fn window(&self) -> StreamWindow<'_> {
         StreamWindow {
             duration: self
                 .renditions
@@ -449,6 +454,23 @@ impl Player {
             ended: self.renditions.iter().all(|r| r.window().ended),
             buffered: &self.buffered,
         }
+    }
+
+    fn needs_update(&self, now: u64, position: f64, seeking: bool) -> bool {
+        self.reload_at().is_some_and(|at| now >= at)
+            || self.ready_to_switch(position) && !seeking
+            || self.renditions.iter().any(|r| {
+                r.next_index(position, self.seek_period(position, seeking))
+                    .is_some()
+            })
+    }
+
+    fn seek_period(&self, position: f64, seeking: bool) -> Option<u64> {
+        seeking.then(|| {
+            let primary = &self.renditions[0];
+            let index = primary.playlist.index_at(position - primary.origin);
+            primary.playlist.segments[index].period.number
+        })
     }
 
     fn ready_to_switch(&self, position: f64) -> bool {
@@ -472,7 +494,7 @@ impl Player {
         (!self.buffered.is_empty()).then_some(())
     }
 
-    pub(super) fn buffers(&self) -> impl Iterator<Item = (&Segments, Tracks, bool)> {
+    fn buffers(&self) -> impl Iterator<Item = (&Segments, Tracks, bool)> {
         self.renditions
             .iter()
             .map(|r| (&r.segments, r.segments.tracks().unwrap(), r.appended))
@@ -639,30 +661,115 @@ impl Rendition {
     }
 }
 
-impl ScriptRuntime {
-    fn playlist_part(&mut self, base: &Url, part: &Part) -> Option<(String, MediaBytes)> {
+// the media element keeps its last complete window while the next segment arrives
+pub(super) struct Playback {
+    player: Option<Player>,
+    duration: f64,
+    ended: bool,
+    buffered: Ranges,
+    seekable: (f64, f64),
+    reload_at: Option<u64>,
+}
+
+impl Playback {
+    fn new(player: Player) -> Self {
+        let window = player.window();
+        Self {
+            duration: window.duration,
+            ended: window.ended,
+            buffered: player.buffered.clone(),
+            seekable: player.seekable(),
+            reload_at: player.reload_at(),
+            player: Some(player),
+        }
+    }
+
+    pub(super) fn reload_at(&self) -> Option<u64> {
+        self.reload_at
+    }
+
+    pub(super) fn seekable(&self) -> (f64, f64) {
+        self.seekable
+    }
+
+    pub(super) fn window(&self) -> StreamWindow<'_> {
+        StreamWindow {
+            duration: self.duration,
+            ended: self.ended,
+            buffered: &self.buffered,
+        }
+    }
+
+    pub(super) fn buffers(&self) -> impl Iterator<Item = (&Segments, Tracks, bool)> {
+        self.player.iter().flat_map(Player::buffers)
+    }
+}
+
+struct Request {
+    url: String,
+    range: Option<Range<usize>>,
+    reload: bool,
+}
+
+type Response = Result<Option<(String, MediaBytes)>, u16>;
+
+#[derive(Default)]
+struct Loader {
+    clock: Cell<u64>,
+    target: Cell<(u64, f64)>,
+    request: Cell<Option<Request>>,
+    response: Cell<Option<Response>>,
+}
+
+type Update = Result<(Player, Change), u16>;
+
+pub(super) struct Loading {
+    loader: Rc<Loader>,
+    work: Pin<Box<dyn Future<Output = Update>>>,
+    range: Option<Range<usize>>,
+}
+
+impl Loading {
+    fn new<F: Future<Output = Update> + 'static>(start: impl FnOnce(Rc<Loader>) -> F) -> Self {
+        let loader = Rc::new(Loader::default());
+        let work = Box::pin(start(loader.clone()));
+        Self {
+            loader,
+            work,
+            range: None,
+        }
+    }
+
+    fn respond(&self, source: Option<(String, MediaSource)>) {
+        self.loader.response.set(Some(Ok(match source {
+            Some((url, MediaSource::Bytes { body, .. })) => Some((url, body)),
+            _ => None,
+        })));
+    }
+}
+
+impl Loader {
+    async fn get(&self, url: String, range: Option<Range<usize>>, reload: bool) -> Response {
+        self.request.set(Some(Request { url, range, reload }));
+        poll_fn(|_| self.response.take().map_or(Poll::Pending, Poll::Ready)).await
+    }
+
+    async fn playlist_part(&self, base: &Url, part: &Part) -> Option<(String, MediaBytes)> {
         let url = Url::parse(&part.uri, Some(base))?;
         match url.scheme() {
             "http" | "https" | "blob" | "data" => {}
             "file" if base.scheme() == "file" => {}
             _ => return None,
         }
-        let url = url.to_string();
-        if !self.permits_media(&url) {
-            return None;
-        }
-        let (url, MediaSource::Bytes { body, .. }) =
-            self.media_source(&url, part.range.as_ref(), false)?
-        else {
-            return None;
-        };
-        Some((url, body))
+        self.get(url.to_string(), part.range.clone(), false)
+            .await
+            .ok()?
     }
 
     // fetches a segment or map and decrypts it with its key; without an iv the media sequence
     // number of the segment is the iv
-    fn media_part(&mut self, base: &Url, part: &Part, number: u64) -> Option<MediaBytes> {
-        let (_, body) = self.playlist_part(base, part)?;
+    async fn media_part(&self, base: &Url, part: &Part, number: u64) -> Option<MediaBytes> {
+        let (_, body) = self.playlist_part(base, part).await?;
         let Some(key) = &part.key else {
             return Some(body);
         };
@@ -671,64 +778,90 @@ impl ScriptRuntime {
             range: None,
             key: None,
         };
-        let (_, secret) = self.playlist_part(base, &key_part)?;
+        let (_, secret) = self.playlist_part(base, &key_part).await?;
         let clear = decrypt(key, &secret, number, &body)?;
         Some(MediaBytes::Shared(Arc::from(clear)))
     }
 
-    fn load_playlist(&mut self, base: &str, body: &[u8], pictures: bool) -> Option<Player> {
-        let decoder = self.media.decoder.clone()?;
-        let supported = |codecs: Option<&str>| can_decode(decoder.as_ref(), codecs);
+    async fn load_playlist(
+        &self,
+        base: &str,
+        body: &[u8],
+        pictures: bool,
+        decoder: &dyn MediaDecoder,
+    ) -> Option<Player> {
+        let supported = |codecs: Option<&str>| can_decode(decoder, codecs);
         let base = Url::parse(base, None)?;
         match parse(body, supported)? {
-            Playlist::Master(variants) => self.next_variant(
-                Variants {
-                    base,
-                    remaining: variants.into_iter(),
-                    pictures,
-                },
-                None,
-            ),
+            Playlist::Master(variants) => {
+                self.next_variant(
+                    Variants {
+                        base,
+                        remaining: variants.into_iter(),
+                        pictures,
+                    },
+                    None,
+                )
+                .await
+            }
             media => {
                 let rendition =
                     self.start_rendition(base, media, (!pictures).then_some(Tracks::Audio))?;
-                self.prime_player(vec![rendition], None)
+                self.prime_player(vec![rendition], None).await
             }
         }
     }
 
-    fn next_variant(
-        &mut self,
+    async fn next_variant(
+        &self,
         mut variants: Variants,
         resume: Option<Resume<'_>>,
     ) -> Option<Player> {
         let base = &variants.base;
         let pictures = variants.pictures;
-        let mut player = variants.remaining.find_map(|variant| {
-            let mut renditions = Vec::new();
-            if let Some(audio) = variant.audio {
-                if pictures {
-                    renditions.push(self.load_rendition(
-                        base,
-                        &variant.primary,
-                        Some(Tracks::Video),
-                    )?);
-                }
-                renditions.push(self.load_rendition(base, &audio, Some(Tracks::Audio))?);
-            } else {
-                let selection = (!pictures).then_some(Tracks::Audio);
-                renditions.push(self.load_rendition(base, &variant.primary, selection)?);
+        while let Some(variant) = variants.remaining.next() {
+            let Some(mut player) = self.load_variant(base, variant, pictures, resume).await else {
+                continue;
+            };
+            if !variants.remaining.as_slice().is_empty() {
+                player.alternatives = Some(variants);
             }
-            self.prime_player(renditions, resume)
-        })?;
-        if !variants.remaining.as_slice().is_empty() {
-            player.alternatives = Some(variants);
+            return Some(player);
         }
-        Some(player)
+        None
     }
 
-    fn prime_player(
-        &mut self,
+    async fn load_variant(
+        &self,
+        base: &Url,
+        variant: Variant,
+        pictures: bool,
+        resume: Option<Resume<'_>>,
+    ) -> Option<Player> {
+        let mut renditions = Vec::new();
+        if let Some(audio) = variant.audio {
+            if pictures {
+                renditions.push(
+                    self.load_rendition(base, &variant.primary, Some(Tracks::Video))
+                        .await?,
+                );
+            }
+            renditions.push(
+                self.load_rendition(base, &audio, Some(Tracks::Audio))
+                    .await?,
+            );
+        } else {
+            let selection = (!pictures).then_some(Tracks::Audio);
+            renditions.push(
+                self.load_rendition(base, &variant.primary, selection)
+                    .await?,
+            );
+        }
+        self.prime_player(renditions, resume).await
+    }
+
+    async fn prime_player(
+        &self,
         renditions: Vec<Rendition>,
         resume: Option<Resume<'_>>,
     ) -> Option<Player> {
@@ -740,7 +873,7 @@ impl ScriptRuntime {
         if let Some(resume) = resume {
             let mut period = None;
             for rendition in &mut player.renditions {
-                period = Some(self.resume_rendition(rendition, resume, period)?);
+                period = Some(self.resume_rendition(rendition, resume, period).await?);
             }
             player.refresh_ranges()?;
             if resume.position > player.seekable().1 {
@@ -749,15 +882,15 @@ impl ScriptRuntime {
         } else {
             let delay = player.live_delay();
             for rendition in &mut player.renditions {
-                self.prime_rendition(rendition, delay).ok()?;
+                self.prime_rendition(rendition, delay).await.ok()?;
             }
-            self.align_playlist(&mut player).ok()?;
+            self.align_playlist(&mut player).await.ok()?;
         }
         Some(player)
     }
 
-    fn resume_rendition(
-        &mut self,
+    async fn resume_rendition(
+        &self,
         rendition: &mut Rendition,
         resume: Resume<'_>,
         period: Option<u64>,
@@ -781,7 +914,7 @@ impl ScriptRuntime {
             }
         };
         let index = index_at(rendition);
-        self.start_segment(rendition, index).ok()?;
+        self.start_segment(rendition, index).await.ok()?;
         if let (Some((before, Init::Transport(old))), Some((after, Init::Transport(new)))) = (
             previous.and_then(|r| r.init.as_ref()),
             rendition.init.as_mut(),
@@ -789,27 +922,27 @@ impl ScriptRuntime {
         {
             new.sync_clock(old);
         }
-        self.append_segment(rendition, resume.position).ok()?;
+        self.append_segment(rendition, resume.position).await.ok()?;
         if previous.is_some() {
             // live variants can publish different windows with unrelated sequence numbers
             rendition.origin =
                 (rendition.segments.start() - rendition.playlist.start(index)).max(0.0);
             let actual = index_at(rendition);
             if actual != index {
-                self.start_segment(rendition, actual).ok()?;
-                self.append_segment(rendition, resume.position).ok()?;
+                self.start_segment(rendition, actual).await.ok()?;
+                self.append_segment(rendition, resume.position).await.ok()?;
             }
         }
         Some(rendition.init.as_ref()?.0)
     }
 
-    fn load_rendition(
-        &mut self,
+    async fn load_rendition(
+        &self,
         base: &Url,
         part: &Part,
         selection: Option<Tracks>,
     ) -> Option<Rendition> {
-        let (url, bytes) = self.playlist_part(base, part)?;
+        let (url, bytes) = self.playlist_part(base, part).await?;
         self.start_rendition(
             Url::parse(&url, None)?,
             parse(&bytes, |_| false)?,
@@ -818,7 +951,7 @@ impl ScriptRuntime {
     }
 
     fn start_rendition(
-        &mut self,
+        &self,
         base: Url,
         playlist: Playlist,
         selection: Option<Tracks>,
@@ -829,7 +962,7 @@ impl ScriptRuntime {
         Some(Rendition {
             base,
             init: None,
-            reload_at: self.clock.saturating_add(playlist.target_ms),
+            reload_at: self.clock.get().saturating_add(playlist.target_ms),
             failures: 0,
             origin: 0.0,
             playlist,
@@ -841,13 +974,14 @@ impl ScriptRuntime {
         })
     }
 
-    fn start_segment(&mut self, rendition: &mut Rendition, index: usize) -> Result<(), u16> {
+    async fn start_segment(&self, rendition: &mut Rendition, index: usize) -> Result<(), u16> {
         if !rendition.same_period(index) {
             let period = &rendition.playlist.segments[index].period;
             let init = if let Some(map) = &period.map {
                 let number = rendition.playlist.sequence + index as u64;
                 let bytes = self
                     .media_part(&rendition.base, map, number)
+                    .await
                     .ok_or(MEDIA_ERR_NETWORK)?;
                 if bytes.len() > 4 * 1024 * 1024 {
                     return Err(MEDIA_ERR_DECODE);
@@ -865,7 +999,7 @@ impl ScriptRuntime {
         rendition.start(index).ok_or(MEDIA_ERR_DECODE)
     }
 
-    fn append_segment(&mut self, rendition: &mut Rendition, position: f64) -> Result<bool, u16> {
+    async fn append_segment(&self, rendition: &mut Rendition, position: f64) -> Result<bool, u16> {
         let number = rendition.playlist.sequence + rendition.next as u64;
         let data = self
             .media_part(
@@ -873,14 +1007,15 @@ impl ScriptRuntime {
                 &rendition.playlist.segments[rendition.next].part,
                 number,
             )
+            .await
             .ok_or(MEDIA_ERR_NETWORK)?;
         rendition.append(&data, position).ok_or(MEDIA_ERR_DECODE)
     }
 
-    fn prime_rendition(&mut self, rendition: &mut Rendition, delay: f64) -> Result<(), u16> {
+    async fn prime_rendition(&self, rendition: &mut Rendition, delay: f64) -> Result<(), u16> {
         let index = rendition.playlist.first_index(delay);
-        self.start_segment(rendition, index)?;
-        self.append_segment(rendition, 0.0)?;
+        self.start_segment(rendition, index).await?;
+        self.append_segment(rendition, 0.0).await?;
         if !rendition.playlist.complete || rendition.playlist.sequence != 0 {
             rendition.origin =
                 (rendition.segments.start() - rendition.playlist.start(index)).max(0.0);
@@ -888,7 +1023,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    fn align_playlist(&mut self, player: &mut Player) -> Result<bool, u16> {
+    async fn align_playlist(&self, player: &mut Player) -> Result<bool, u16> {
         if player.refresh_ranges().is_some() {
             return Ok(false);
         }
@@ -902,113 +1037,36 @@ impl ScriptRuntime {
             let (first, last) = rendition.buffered[0];
             if time < first || time >= last {
                 let index = rendition.playlist.index_at(time - rendition.origin);
-                self.start_segment(rendition, index)?;
-                self.append_segment(rendition, time)?;
+                self.start_segment(rendition, index).await?;
+                self.append_segment(rendition, time).await?;
             }
         }
         player.refresh_ranges().ok_or(MEDIA_ERR_DECODE)?;
         Ok(true)
     }
 
-    fn reload_rendition(&mut self, rendition: &mut Rendition) -> Result<Reload, u16> {
+    async fn reload_rendition(&self, rendition: &mut Rendition) -> Result<Reload, u16> {
         let url = rendition.base.to_string();
-        if !self.permits_media(&url) {
-            return Err(MEDIA_ERR_NETWORK);
-        }
-        let Some((url, MediaSource::Bytes { body, .. })) = self.media_source(&url, None, true)
-        else {
+        let Some((url, body)) = self.get(url, None, true).await? else {
             rendition.failures += 1;
             if rendition.failures > 3 {
                 return Err(MEDIA_ERR_NETWORK);
             }
-            rendition.reload_at = self.clock.saturating_add(rendition.playlist.target_ms);
+            rendition.reload_at = self
+                .clock
+                .get()
+                .saturating_add(rendition.playlist.target_ms);
             return Ok(Reload::Unchanged);
         };
         let Some(Playlist::Media(fresh)) = parse(&body, |_| false) else {
             return Err(MEDIA_ERR_DECODE);
         };
         rendition.base = Url::parse(&url, None).ok_or(MEDIA_ERR_NETWORK)?;
-        rendition.merge(fresh, self.clock)
+        rendition.merge(fresh, self.clock.get())
     }
 
-    pub(super) fn open_playlist(&mut self, node: NodeId, base: &str, body: &[u8], pictures: bool) {
-        let Some(player) = self.load_playlist(base, body, pictures) else {
-            self.fail_media(node);
-            return;
-        };
-        let element = self.media.elements.get_mut(&node).unwrap();
-        element.pictures = pictures;
-        element.hls = Some(Box::new(player));
-        self.refresh_stream(node, None);
-        self.queue_cues(node, vec![Cue::Event("progress")]);
-    }
-
-    pub(super) fn pump_playlist(&mut self, node: NodeId, connected: bool) {
-        let element = self.media.elements.get_mut(&node).unwrap();
-        if element.dormant || element.error.is_some() || (element.connected && !connected) {
-            return;
-        }
-        let position = element.current_time(self.clock);
-        let seeking = element.seeking;
-        let previous_duration = element.duration();
-        let mut player = element.hls.take().unwrap();
-        let mut update = self.advance_playlist(&mut player, position, seeking);
-        if update.is_err()
-            && let Some(variants) = player.alternatives.take()
-        {
-            let resume = Resume {
-                position,
-                live: previous_duration.is_infinite().then_some(&player),
-            };
-            if let Some(next) = self.next_variant(variants, Some(resume)) {
-                update = Ok(Change::Restart(next.buffered[0].0));
-                *player = next;
-            }
-        }
-        let element = self.media.elements.get_mut(&node).unwrap();
-        element.hls = Some(player);
-        let mut cues = Vec::new();
-        match update {
-            Err(code) => {
-                if element.info.is_some() {
-                    self.fail_stream(node, code);
-                } else {
-                    self.fail_media(node);
-                }
-                return;
-            }
-            Ok(Change::Idle) => return,
-            Ok(Change::Restart(start)) => {
-                element.track = None;
-                element.sound = None;
-                element.shown = false;
-                if position < element.seek_window().0 && !seeking {
-                    cues.extend(element.begin_seek(self.clock, start));
-                } else {
-                    element.position = position.max(start);
-                    if !seeking {
-                        cues.extend(element.wait_for_data(element.position));
-                    }
-                }
-            }
-            Ok(Change::Reindexed) => element.reset_stream_readers(position, self.clock),
-            Ok(Change::Appended) => {
-                if element.position < element.seek_window().0 && element.anchor.is_some() {
-                    element.position = position;
-                    element.anchor = Some(self.clock);
-                }
-            }
-        }
-        if element.info.is_some() && previous_duration != element.duration() {
-            cues.push(Cue::Event("durationchange"));
-        }
-        self.refresh_stream(node, None);
-        cues.push(Cue::Event("progress"));
-        self.queue_cues(node, cues);
-    }
-
-    fn advance_playlist(
-        &mut self,
+    async fn advance_playlist(
+        &self,
         player: &mut Player,
         position: f64,
         seeking: bool,
@@ -1019,12 +1077,12 @@ impl ScriptRuntime {
         let delay = player.live_delay();
         for rendition in &mut player.renditions {
             rendition.appended = false;
-            if !rendition.playlist.complete && self.clock >= rendition.reload_at {
-                match self.reload_rendition(rendition)? {
+            if !rendition.playlist.complete && self.clock.get() >= rendition.reload_at {
+                match self.reload_rendition(rendition).await? {
                     Reload::Unchanged => {}
                     Reload::Updated => refreshed = true,
                     Reload::Missed => {
-                        self.prime_rendition(rendition, delay)?;
+                        self.prime_rendition(rendition, delay).await?;
                         restart = true;
                         rendition.appended = true;
                     }
@@ -1032,11 +1090,7 @@ impl ScriptRuntime {
             }
         }
         let switch = !seeking && !restart && player.ready_to_switch(position);
-        let seek_period = seeking.then(|| {
-            let primary = &player.renditions[0];
-            let index = primary.playlist.index_at(position - primary.origin);
-            primary.playlist.segments[index].period.number
-        });
+        let seek_period = player.seek_period(position, seeking);
         for rendition in &mut player.renditions {
             if rendition.appended {
                 continue;
@@ -1050,22 +1104,193 @@ impl ScriptRuntime {
             };
             if index != rendition.next || !rendition.same_period(index) {
                 restart = true;
-                self.start_segment(rendition, index)?;
+                self.start_segment(rendition, index).await?;
             }
-            reindexed |= self.append_segment(rendition, position)?;
+            reindexed |= self.append_segment(rendition, position).await?;
             rendition.appended = true;
         }
         if !refreshed && !player.renditions.iter().any(|r| r.appended) {
             return Ok(Change::Idle);
         }
-        restart |= self.align_playlist(player)?;
+        restart |= self.align_playlist(player).await?;
         Ok(if restart || position < player.seekable().0 {
-            Change::Restart(player.buffered[0].0)
+            Change::Restart
         } else if reindexed {
             Change::Reindexed
         } else {
             Change::Appended
         })
+    }
+}
+
+impl ScriptRuntime {
+    pub(super) fn open_playlist(
+        &mut self,
+        node: NodeId,
+        base: String,
+        body: MediaBytes,
+        pictures: bool,
+    ) {
+        let Some(decoder) = self.media.decoder.clone() else {
+            self.fail_media(node);
+            return;
+        };
+        self.media.elements.get_mut(&node).unwrap().pictures = pictures;
+        let load = Loading::new(move |loader| async move {
+            let player = loader
+                .load_playlist(&base, &body, pictures, &*decoder)
+                .await
+                .ok_or(MEDIA_ERR_DECODE)?;
+            Ok((player, Change::Opened))
+        });
+        self.poll_playlist(node, load);
+    }
+
+    pub(super) fn pump_playlist(&mut self, node: NodeId, connected: bool) {
+        let element = self.media.elements.get_mut(&node).unwrap();
+        if element.dormant
+            || element.error.is_some()
+            || (element.connected && !connected)
+            || element.loading_playlist.is_some()
+        {
+            return;
+        }
+        let position = element.current_time(self.clock);
+        let seeking = element.seeking;
+        let playback = element.hls.as_mut().unwrap();
+        let Some(player) = &playback.player else {
+            return;
+        };
+        if !player.needs_update(self.clock, position, seeking) {
+            return;
+        }
+        let mut player = playback.player.take().unwrap();
+        let live = playback.duration.is_infinite();
+        let load = Loading::new(move |loader| async move {
+            let mut seek = loader.target.get().0;
+            let mut update = loader
+                .advance_playlist(&mut player, position, seeking)
+                .await;
+            if update.is_err()
+                && let Some(variants) = player.alternatives.take()
+            {
+                let resume = Resume {
+                    position,
+                    live: live.then_some(&player),
+                };
+                if let Some(next) = loader.next_variant(variants, Some(resume)).await {
+                    player = next;
+                    update = Ok(Change::Restart);
+                }
+            }
+            let change = update?;
+            if matches!(change, Change::Restart) {
+                // a new seek may have landed on the old buffer while the replacement was loading
+                while loader.target.get().0 != seek {
+                    let (latest, at) = loader.target.get();
+                    seek = latest;
+                    if at < player.seekable().0 || player.window().limit(at) > at {
+                        break;
+                    }
+                    loader.advance_playlist(&mut player, at, true).await?;
+                }
+            }
+            Ok((player, change))
+        });
+        self.poll_playlist(node, load);
+    }
+
+    pub(super) fn answer_playlist(&mut self, node: NodeId, load: Loading, answer: &PromiseOutcome) {
+        load.respond(media_answer(answer, load.range.as_ref()));
+        self.poll_playlist(node, load);
+    }
+
+    fn poll_playlist(&mut self, node: NodeId, mut load: Loading) {
+        // the page's network queue wakes the runtime and passes each answer back here
+        let mut cx = Context::from_waker(Waker::noop());
+        load.loader.clock.set(self.clock);
+        let element = &self.media.elements[&node];
+        load.loader
+            .target
+            .set((element.seek, element.current_time(self.clock)));
+        loop {
+            if let Poll::Ready(update) = load.work.as_mut().poll(&mut cx) {
+                self.finish_playlist(node, update);
+                return;
+            }
+            let request = load
+                .loader
+                .request
+                .take()
+                .expect("waiting for a playlist part");
+            let range = request.range.as_ref();
+            if !self.permits_media(&request.url) {
+                load.loader.response.set(Some(Err(MEDIA_ERR_NETWORK)));
+            } else if let Some(held) = self.held_media(&request.url, range) {
+                load.respond(held);
+            } else {
+                let answer = self.fetch_media(node, &request.url, range, request.reload);
+                let answer = answer.borrow();
+                if self.web_mode && matches!(answer.outcome, PromiseOutcome::Pending) {
+                    load.range = request.range;
+                    self.media.elements.get_mut(&node).unwrap().loading_playlist =
+                        Some(Box::new(load));
+                    return;
+                }
+                load.respond(media_answer(&answer.outcome, range));
+            }
+        }
+    }
+
+    fn finish_playlist(&mut self, node: NodeId, update: Update) {
+        let element = self.media.elements.get_mut(&node).unwrap();
+        let position = element.current_time(self.clock);
+        let seeking = element.seeking;
+        let previous_duration = element.duration();
+        let (player, change) = match update {
+            Ok(done) => done,
+            Err(code) => {
+                if element.info.is_some() {
+                    self.fail_stream(node, code);
+                } else {
+                    self.fail_media(node);
+                }
+                return;
+            }
+        };
+        let start = player.buffered[0].0;
+        element.hls = Some(Box::new(Playback::new(player)));
+        let mut cues = Vec::new();
+        match change {
+            Change::Idle => return,
+            Change::Opened => {}
+            Change::Restart => {
+                element.track = None;
+                element.sound = None;
+                element.shown = false;
+                if position < element.seek_window().0 && !seeking {
+                    cues.extend(element.begin_seek(self.clock, start));
+                } else {
+                    element.position = position.max(start);
+                    if !seeking {
+                        cues.extend(element.wait_for_data(element.position));
+                    }
+                }
+            }
+            Change::Reindexed => element.reset_stream_readers(position, self.clock),
+            Change::Appended => {
+                if element.position < element.seek_window().0 && element.anchor.is_some() {
+                    element.position = position;
+                    element.anchor = Some(self.clock);
+                }
+            }
+        }
+        if element.info.is_some() && previous_duration != element.duration() {
+            cues.push(Cue::Event("durationchange"));
+        }
+        self.refresh_stream(node, None);
+        cues.push(Cue::Event("progress"));
+        self.queue_cues(node, cues);
     }
 }
 

@@ -379,7 +379,8 @@ struct MediaElement {
     preload_suspended: bool,
     source: Option<MediaSource>,
     stream: Option<Box<mse::Playback>>,
-    hls: Option<Box<hls::Player>>,
+    hls: Option<Box<hls::Playback>>,
+    loading_playlist: Option<Box<hls::Loading>>,
     // the MediaStream in srcObject, which wins over any src
     live: Option<Box<live::Live>>,
     pictures: bool,
@@ -442,6 +443,7 @@ impl MediaElement {
             source: None,
             stream: None,
             hls: None,
+            loading_playlist: None,
             live: None,
             pictures: false,
             sound_deferred: false,
@@ -1070,6 +1072,8 @@ impl ScriptRuntime {
             .filter_map(|element| {
                 if element.anchor.is_some() {
                     Some(frame_interval)
+                } else if element.loading_playlist.is_some() {
+                    None
                 } else {
                     element
                         .hls
@@ -1815,8 +1819,7 @@ impl ScriptRuntime {
             Some(url) => match self.held_media(url, None) {
                 Some(held) => held,
                 None => {
-                    let asker = netfetch::Asker::Media(node, generation);
-                    let answer = self.fetch_media(url, None, false, Some(asker));
+                    let answer = self.fetch_media(node, url, None, false);
                     if matches!(answer.borrow().outcome, PromiseOutcome::Pending) {
                         return Ok(Value::Undefined);
                     }
@@ -1831,6 +1834,18 @@ impl ScriptRuntime {
 
     // the answer to a load that was sent on another thread, unless a newer one replaced it
     pub(super) fn media_answered(&mut self, node: NodeId, generation: u64, answer: PromiseOutcome) {
+        let Some(element) = self
+            .media
+            .elements
+            .get_mut(&node)
+            .filter(|e| e.generation == generation)
+        else {
+            return;
+        };
+        if let Some(load) = element.loading_playlist.take() {
+            self.answer_playlist(node, *load, &answer);
+            return;
+        }
         self.open_media(node, generation, media_answer(&answer, None));
     }
 
@@ -1847,7 +1862,7 @@ impl ScriptRuntime {
         if let Some((base, MediaSource::Bytes { body, mime_type })) = &source
             && (body.starts_with(b"#EXTM3U") || hls::is_playlist_type(mime_type))
         {
-            self.open_playlist(node, base, body, pictures);
+            self.open_playlist(node, base.clone(), body.clone(), pictures);
             return;
         }
         let waker = self.media.waker.clone();
@@ -1934,7 +1949,7 @@ impl ScriptRuntime {
         let Some(element) = self.media.elements.get_mut(&node) else {
             return;
         };
-        if !element.dormant {
+        if !element.dormant || element.loading_playlist.is_some() {
             return;
         }
         element.dormant = false;
@@ -2000,6 +2015,7 @@ impl ScriptRuntime {
     }
 
     fn fail_media(&mut self, node: NodeId) {
+        self.forget_media_fetch(node);
         let error = self.media_error(MEDIA_ERR_SRC_NOT_SUPPORTED);
         let Some(element) = self.media.elements.get_mut(&node) else {
             return;
@@ -2008,6 +2024,7 @@ impl ScriptRuntime {
         element.sound = None;
         element.source = None;
         element.hls = None;
+        element.loading_playlist = None;
         element.sound_deferred = false;
         element.dormant = false;
         if element.candidate.is_some() {
@@ -2031,21 +2048,6 @@ impl ScriptRuntime {
             crate::csp::Initiator::default(),
         );
         self.permits(check)
-    }
-
-    // what the embedder holds is read where it is; anything else is fetched whole
-    fn media_source(
-        &mut self,
-        url: &str,
-        range: Option<&std::ops::Range<usize>>,
-        reload: bool,
-    ) -> Option<(String, MediaSource)> {
-        if let Some(held) = self.held_media(url, range) {
-            return held;
-        }
-        let answer = self.fetch_media(url, range, reload, None);
-        let answer = answer.borrow();
-        media_answer(&answer.outcome, range)
     }
 
     // none when it has to be fetched
@@ -2079,10 +2081,10 @@ impl ScriptRuntime {
 
     fn fetch_media(
         &mut self,
+        node: NodeId,
         url: &str,
         range: Option<&std::ops::Range<usize>>,
         reload: bool,
-        asker: Option<netfetch::Asker>,
     ) -> PromiseHandle {
         let mut args = vec![Value::String(url.to_string().into())];
         if let Some(range) = range {
@@ -2095,7 +2097,14 @@ impl ScriptRuntime {
                 self.object_from_entries(vec![("cache".into(), Value::String("reload".into()))]),
             );
         }
-        self.fetch_for(&args, crate::csp::Directive::Media, "Media", false, asker)
+        let asker = netfetch::Asker::Media(node, self.media.elements[&node].generation);
+        self.fetch_for(
+            &args,
+            crate::csp::Directive::Media,
+            "Media",
+            false,
+            Some(asker),
+        )
     }
 
     // takes up what the decoder threads did; the count is of frames that changed what shows
@@ -3699,6 +3708,145 @@ mod tests {
             None,
         );
         rt
+    }
+
+    #[derive(Clone)]
+    struct PlaylistProvider {
+        page: std::thread::ThreadId,
+        paths: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    const LIVE_PLAYLIST: &[u8] =
+        b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:0.4,\none";
+
+    impl ResourceProvider for PlaylistProvider {
+        fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+            Some(Arc::new(self.clone()))
+        }
+
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            assert_ne!(self.page, std::thread::current().id(), "{}", url.path());
+            self.paths.lock().unwrap().push(url.path().to_string());
+            let bytes = include_bytes!("../../../tests/fixtures/fragmented.mp4");
+            let (mime, data): (&str, &[u8]) = match url.path() {
+                "/live" => ("application/vnd.apple.mpegurl", LIVE_PLAYLIST),
+                "/list" => ("application/vnd.apple.mpegurl", b"#EXTM3U\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:0.4,\none\n#EXTINF:0.4,\ntwo\n#EXTINF:0.2,\nthree\n#EXT-X-ENDLIST"),
+                "/init" => ("video/mp4", &bytes[..742]),
+                "/one" => ("video/mp4", &bytes[742..1857]),
+                "/two" => ("video/mp4", &bytes[1857..2367]),
+                "/three" => ("video/mp4", &bytes[2367..]),
+                _ => return Ok(None),
+            };
+            Ok(Some(Resource::new(mime, data.to_vec())))
+        }
+    }
+
+    fn playlist_page() -> (ScriptRuntime, NodeId, PlaylistProvider) {
+        let mut rt = stream_page();
+        rt.base_url = Some(AppUrl::parse_web("https://media.test/").unwrap());
+        rt.set_web_mode(true);
+        let provider = PlaylistProvider {
+            page: std::thread::current().id(),
+            paths: Arc::default(),
+        };
+        rt.resource_provider = Some(Rc::new(provider.clone()));
+        let node = rt.document.borrow().find_element_by_id("v").unwrap();
+        rt.load_media(node);
+        (rt, node, provider)
+    }
+
+    fn finish_requests(rt: &mut ScriptRuntime) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !rt.apart.is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            if rt.pump_apart() == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[test]
+    fn playlist_requests_leave_the_page_thread_and_keep_the_last_complete_window() {
+        let (mut rt, node, provider) = playlist_page();
+        rt.open_playlist(
+            node,
+            "https://media.test/master".into(),
+            MediaBytes::Static(b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000\nlist"),
+            true,
+        );
+        finish_requests(&mut rt);
+        for end in [0.4, 0.8] {
+            rt.pump_playlist(node, true);
+            let element = &rt.media.elements[&node];
+            assert!(element.loading_playlist.is_some());
+            assert_eq!(element.seek_window(), (0.0, 1.0));
+            assert_eq!(element.window().unwrap().buffered, &[(0.0, end)]);
+            finish_requests(&mut rt);
+        }
+        let window = rt.media.elements[&node].window().unwrap();
+        assert!(window.ended);
+        assert_eq!(window.buffered, &[(0.0, 1.0)]);
+        assert_eq!(
+            &*provider.paths.lock().unwrap(),
+            &["/list", "/init", "/one", "/two", "/three"]
+        );
+    }
+
+    #[test]
+    fn playlist_restart_respects_a_new_seek_while_the_segment_is_in_flight() {
+        let (mut rt, node, _) = playlist_page();
+        rt.open_playlist(node, "https://media.test/list".into(),
+            MediaBytes::Static(b"#EXTM3U\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:0.4,\none\n#EXT-X-DISCONTINUITY\n#EXTINF:0.4,\none\n#EXT-X-ENDLIST"), true);
+        finish_requests(&mut rt);
+        rt.media.elements.get_mut(&node).unwrap().begin_seek(0, 0.6);
+        rt.pump_playlist(node, true);
+        assert!(rt.media.elements[&node].loading_playlist.is_some());
+        rt.media.elements.get_mut(&node).unwrap().begin_seek(0, 0.1);
+        finish_requests(&mut rt);
+        let element = &rt.media.elements[&node];
+        assert_eq!(element.current_time(0), 0.1);
+        assert_eq!(element.window().unwrap().buffered, &[(0.0, 0.4)]);
+    }
+
+    #[test]
+    fn playlist_readers_reopen_after_reattaching_during_a_live_reload() {
+        let (mut rt, node, _) = playlist_page();
+        rt.open_playlist(
+            node,
+            "https://media.test/live".into(),
+            MediaBytes::Static(LIVE_PLAYLIST),
+            true,
+        );
+        finish_requests(&mut rt);
+        rt.clock = 1000;
+        rt.pump_playlist(node, true);
+        assert!(rt.media.elements[&node].loading_playlist.is_some());
+        rt.media
+            .elements
+            .get_mut(&node)
+            .unwrap()
+            .advance(1000, false, false, false);
+        rt.wake_media(node);
+        assert!(rt.media.elements[&node].dormant);
+        finish_requests(&mut rt);
+        rt.wake_media(node);
+        assert!(rt.media.elements[&node].track.is_some());
+    }
+
+    #[test]
+    fn playlist_failure_forgets_the_outstanding_part() {
+        let (mut rt, node, _) = playlist_page();
+        rt.open_playlist(
+            node,
+            "https://media.test/list".into(),
+            MediaBytes::Static(
+                b"#EXTM3U\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:0.4,\none\n#EXT-X-ENDLIST",
+            ),
+            true,
+        );
+        assert_eq!(rt.apart.len(), 1);
+        rt.fail_media(node);
+        assert!(rt.apart.is_empty());
     }
 
     #[derive(Default)]
