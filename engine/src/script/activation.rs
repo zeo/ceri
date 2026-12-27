@@ -106,19 +106,19 @@ impl ScriptRuntime {
     }
 
     fn step_radio_group(&mut self, node: NodeId, forward: bool) -> Result<bool, ScriptError> {
-        let mut group = self.radio_group(node);
-        group.retain(|&other| !self.is_disabled(other));
+        let group = self.radio_group(node);
         let Some(at) = group.iter().position(|&other| other == node) else {
             return Ok(false);
         };
-        let step = if forward { 1 } else { group.len() - 1 };
-        let next = group[(at + step) % group.len()];
-        if next == node {
-            return Ok(false);
+        for step in 1..group.len() {
+            let offset = if forward { step } else { group.len() - step };
+            let next = group[(at + offset) % group.len()];
+            if self.focus_node(next)? {
+                self.reveal_focus()?;
+                return self.simulate_click(next, true);
+            }
         }
-        self.focus_node(next)?;
-        self.reveal_focus()?;
-        self.simulate_click(next, true)
+        Ok(false)
     }
 
     // Enter in a field submits its form through the first submit button, or without one when

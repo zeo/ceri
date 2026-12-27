@@ -2571,14 +2571,62 @@ impl ScriptRuntime {
         found
     }
 
-    // whether an element has a box to see, as far as a document nobody lays out can tell
+    // an empty inline can take focus without any text or box geometry
     pub(super) fn is_shown(&mut self, node: NodeId) -> bool {
+        use crate::css::{ContentVisibility, Display, Visibility};
+
         if let Some(found) = self.in_frame(node, |runtime| runtime.is_shown(node)) {
             return found;
         }
-        self.layout_inputs.is_none()
-            || (!self.node_boxes(node).is_empty()
-                && self.computed_single_property(node, "visibility").as_deref() == Some("visible"))
+        // without layout the frame document has its own root and cannot stand in for the page
+        if self.layout_inputs.is_none()
+            && let Some(owner) = self.frame_of_node(node)
+        {
+            return self.document.borrow().is_connected(owner);
+        }
+        let mut chain = vec![node];
+        {
+            let document = self.document.borrow();
+            if self.frame_unrendered || !document.is_connected(node) {
+                return false;
+            }
+            let mut child = node;
+            for parent in document.event_ancestors(node) {
+                let Some(element) = document.element(parent) else {
+                    continue;
+                };
+                if element.name == "details"
+                    && element.attr("open").is_none()
+                    && self.details_of_summary(child) != Some(parent)
+                {
+                    return false;
+                }
+                if (document.shadow_root(parent).is_some() || element.name == "slot")
+                    && !document.flat_children(parent).contains(&child)
+                {
+                    return false;
+                }
+                chain.push(parent);
+                child = parent;
+            }
+        }
+        self.with_computed_styles(Some(node), |sheet, document, state| {
+            let root = chain.pop()?;
+            let (mut style, mut size) = sheet.computed_style(document, root, state)?;
+            for child in chain.into_iter().rev() {
+                if style.display == Display::None
+                    || style.content_visibility == ContentVisibility::Hidden
+                {
+                    return Some(false);
+                }
+                (style, size) = sheet.child_style(document, child, &style, size, state);
+            }
+            Some(
+                !matches!(style.display, Display::None | Display::Contents)
+                    && style.visibility == Visibility::Visible,
+            )
+        })
+        .unwrap_or(true)
     }
 
     // whether an element is rendered, as Element.checkVisibility answers: it needs a box, and

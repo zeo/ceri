@@ -708,27 +708,18 @@ impl ScriptRuntime {
                     pending.reverse();
                     while let Some(node) = pending.pop() {
                         pending.extend(document.flat_children(node).iter().rev());
-                        shown.push(node);
+                        if self.is_focusable(node) {
+                            shown.push(node);
+                        }
                     }
+                    shown.sort_by_key(|&node| document.attribute(node, "autofocus").is_none());
                     shown
                 }
             }
         };
-        let focusable = descendants
-            .iter()
-            .copied()
-            .filter(|&node| self.is_focusable(node))
-            .collect::<Vec<_>>();
-        let target = focusable
-            .iter()
-            .copied()
-            .find(|&node| {
-                self.document
-                    .borrow()
-                    .attribute(node, "autofocus")
-                    .is_some()
-            })
-            .or(focusable.first().copied())
+        let target = descendants
+            .into_iter()
+            .find(|&node| self.is_shown(node))
             .unwrap_or(dialog);
         self.move_focus(target)?;
         Ok(())

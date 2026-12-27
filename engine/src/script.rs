@@ -5025,7 +5025,7 @@ impl ScriptRuntime {
                 None => Ok(false),
             };
         }
-        if !self.is_focusable(node) {
+        if !self.is_focusable(node) || !self.is_shown(node) {
             return Ok(false);
         }
         self.move_focus(node)
@@ -5180,14 +5180,32 @@ impl ScriptRuntime {
         stops
     }
 
-    // tab stops once in a group of radio buttons, at the one that is on or else the first
-    fn tab_skips(&self, node: NodeId) -> bool {
+    // a radio group has one tab stop, the checked button or the first available one
+    fn tab_skips(&mut self, node: NodeId) -> bool {
         let group = self.radio_group(node);
-        let on = group.iter().find(|&&other| self.is_control_checked(other));
-        on.or(group.first()).is_some_and(|&stop| stop != node)
-            || self
-                .focused_element
-                .is_some_and(|focused| group.contains(&focused))
+        if group.is_empty() {
+            return false;
+        }
+        if self
+            .focused_element
+            .is_some_and(|focused| group.contains(&focused))
+        {
+            return true;
+        }
+        let checked = group
+            .iter()
+            .copied()
+            .find(|&other| self.is_control_checked(other));
+        checked
+            .into_iter()
+            .chain(group.into_iter().filter(|&other| Some(other) != checked))
+            .find(|&other| {
+                other == node
+                    || (self.tab_index(other) >= 0
+                        && self.is_focusable(other)
+                        && self.is_shown(other))
+            })
+            .is_some_and(|stop| stop != node)
     }
 
     // the stop after one of a document's, or its first, where an iframe stands for the stops of
@@ -5251,7 +5269,7 @@ impl ScriptRuntime {
         let moved = if self.is_live_frame(next) {
             self.change_focus(Some(next), None)?
         } else {
-            self.focus_node(next)?
+            self.move_focus(next)?
         };
         // a field reached by tab has its text selected, ready to type over
         if self.focused_element == Some(next)
@@ -8663,6 +8681,13 @@ impl ScriptRuntime {
         {
             return false;
         }
+        if element.name == "input"
+            && element
+                .attr("type")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"))
+        {
+            return false;
+        }
         if element.attr("tabindex").is_some() || self.is_live_frame(node) {
             return true;
         }
@@ -8673,12 +8698,9 @@ impl ScriptRuntime {
             return host == node;
         }
         match element.name.as_str() {
-            "button" | "select" | "textarea" => true,
+            "button" | "input" | "select" | "textarea" => true,
             #[cfg(feature = "media")]
             "audio" | "video" => element.attr("controls").is_some(),
-            "input" => !element
-                .attr("type")
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden")),
             "a" => element.attr("href").is_some(),
             "summary" => self.details_of_summary(node).is_some(),
             _ => false,

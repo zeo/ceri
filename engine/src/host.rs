@@ -7510,6 +7510,81 @@ b
         }
     }
 
+    #[test]
+    fn focus_skips_hidden_controls_and_reaches_them_once_revealed() {
+        let (mut host, _) = prose_host(
+            "<input id=a hidden autofocus><input id=b autofocus>\
+             <div style='display:none'><input id=c></div>\
+             <input id=d style='visibility:hidden'><input id=e type=hidden tabindex=0>\
+             <details><input id=f></details><input id=g style='opacity:0'><span id=empty tabindex=0></span>\
+             <div id=h><input id=light></div><div style='content-visibility:hidden'><input id=blocked></div>\
+             <div style='visibility:hidden'><input id=v style='visibility:visible'></div>\
+             <dialog id=box><input hidden autofocus><button id=ok>ok</button></dialog>",
+            320.0,
+            180.0,
+        );
+        assert_eq!(said(&mut host, "document.activeElement.id"), "b");
+        assert_eq!(
+            said(
+                &mut host,
+                "h.attachShadow({mode:'open'});
+                 [a,c,d,e,f,document.createElement('input'),light,blocked,v,g,empty].map(x => {
+                     x.focus();
+                     return document.activeElement.id;
+                 }).join()"
+            ),
+            "b,b,b,b,b,b,b,b,v,g,empty"
+        );
+        assert_eq!(
+            said(
+                &mut host,
+                "a.hidden=false; a.focus(); document.activeElement.id"
+            ),
+            "a"
+        );
+        assert_eq!(
+            said(&mut host, "box.showModal(); document.activeElement.id"),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn radio_navigation_skips_unavailable_options_in_both_directions() {
+        for unavailable in [
+            "disabled",
+            "hidden checked",
+            "style='visibility:hidden'",
+            "style='display:none'",
+            "inert",
+        ] {
+            let (mut host, _) = prose_host(
+                &format!(
+                    "<button id=s>start</button><input type=radio name=g {unavailable}>\
+                     <input id=a type=radio name=g><input id=b type=radio name=g>\
+                     <button id=e>end</button>"
+                ),
+                320.0,
+                120.0,
+            );
+            said(&mut host, "s.focus()");
+            for (key, id) in [
+                ("Tab", "a"),
+                ("Tab", "e"),
+                ("shift+Tab", "a"),
+                ("ArrowLeft", "b"),
+                ("ArrowRight", "a"),
+            ] {
+                keys(&mut host, key);
+                assert_eq!(
+                    said(&mut host, "document.activeElement.id"),
+                    id,
+                    "{unavailable} {key}"
+                );
+            }
+            assert_eq!(said(&mut host, "a.checked"), "true");
+        }
+    }
+
     // every expectation in these is what edge logs for the same keys and presses
     #[test]
     fn keys_step_a_closed_select() {
