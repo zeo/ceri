@@ -18396,6 +18396,7 @@ mod frame_windows {
         "##,
             VIEWPORT,
         );
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
         let frame = render_frame(&mut host);
         assert_eq!(pixel_at(&frame, 10, 10), [0, 136, 68, 255]);
         assert_eq!(pixel_at(&frame, 82, 10), [0, 136, 68, 255]);
@@ -18417,6 +18418,11 @@ mod frame_windows {
         assert_eq!(pixel_at(&edited, 10, 10), [51, 68, 187, 255]);
         host.evaluate("f.srcdoc = '<style>body{background:#ee11cc}</style>'")
             .unwrap();
+        assert_eq!(
+            pixel_at(&render_frame(&mut host), 10, 10),
+            [51, 68, 187, 255]
+        );
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
         let navigated = render_frame(&mut host);
         assert_eq!(pixel_at(&navigated, 10, 10), [238, 17, 204, 255]);
     }
@@ -18430,6 +18436,7 @@ mod frame_windows {
         "##,
             VIEWPORT,
         );
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
         let frame = render_frame(&mut host);
         assert_eq!(pixel_at(&frame, 16, 16), [128, 80, 192, 255]);
         assert!(host.evaluate("frames[0].frameElement").is_err());
@@ -18462,6 +18469,7 @@ mod frame_windows {
         "##,
             VIEWPORT,
         );
+        restricted.input(InputEvent::AdvanceTime(10)).unwrap();
         assert_eq!(
             pixel_at(&render_frame(&mut restricted), 20, 20),
             [255, 255, 255, 255]
@@ -18474,6 +18482,7 @@ mod frame_windows {
             r#"<iframe name="child" srcdoc="<title>inside</title><p id='text'>child</p>"></iframe>"#,
             VIEWPORT,
         );
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
         let result = host.evaluate(r#"
             const f = document.querySelector('iframe');
             const w = f.contentWindow, d = f.contentDocument;
@@ -18500,7 +18509,7 @@ mod frame_windows {
     #[test]
     fn changing_the_document_preserves_the_window_but_removal_discards_it() {
         let mut host = open_host("<div id='owner'></div>", VIEWPORT);
-        let result = host
+        let pending = host
             .evaluate(
                 r#"
             const owner = document.getElementById('owner');
@@ -18510,6 +18519,15 @@ mod frame_windows {
             const first = frame.contentWindow;
             const blank = first.document;
             frame.srcdoc = '<body>second</body>';
+            frame.contentDocument === blank
+        "#,
+            )
+            .unwrap();
+        assert_eq!(pending, "true");
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
+        let result = host
+            .evaluate(
+                r#"
             const changed = first.document;
             const kept = first === frame.contentWindow && blank !== changed;
             owner.remove();
@@ -18532,6 +18550,7 @@ mod frame_windows {
             <iframe sandbox="allow-same-origin" srcdoc="<p>visible</p>"></iframe>"#,
             VIEWPORT,
         );
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
         let result = host.evaluate(r#"
             const all = document.querySelectorAll('iframe');
             function check(f) {
@@ -18565,7 +18584,7 @@ mod frame_windows {
             data.x = 9;
             child.postMessage(data, 'https://other.invalid');
         "#).unwrap();
-        host.browser_mut().advance_time(10).unwrap();
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
         assert_eq!(
             host.evaluate("received.join(',')").unwrap(),
             "4/true/https://app.ceri.invalid/true/true/true"
@@ -18591,8 +18610,14 @@ mod frame_windows {
         "#,
         )
         .unwrap();
-        host.browser_mut().advance_time(10).unwrap();
-        assert_eq!(host.evaluate("seen.join(',')").unwrap(), "load:two,second");
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
+        assert_eq!(
+            host.evaluate("seen.join(',')").unwrap(),
+            "first,second,load:two"
+        );
+        host.evaluate("w.onmessage = e => seen.push(e.data); w.postMessage('present', '*')")
+            .unwrap();
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
         host.evaluate(
             r#"
             w.postMessage('third', '*');
@@ -18601,17 +18626,18 @@ mod frame_windows {
         "#,
         )
         .unwrap();
-        host.browser_mut().advance_time(10).unwrap();
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
         assert_eq!(
             host.evaluate("seen.join(',')").unwrap(),
-            "load:two,second,load:two"
+            "first,second,load:two,present,load:two"
         );
     }
 
     #[test]
     fn sandbox_changes_apply_only_to_the_next_frame_navigation() {
         let mut host = open_host("<iframe sandbox srcdoc='<p>one</p>'></iframe>", VIEWPORT);
-        let result = host
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
+        let pending = host
             .evaluate(
                 r#"
             const f = document.querySelector('iframe');
@@ -18622,10 +18648,28 @@ mod frame_windows {
             let blocked = false;
             try { w.document; } catch (e) { blocked = e.name === 'SecurityError'; }
             f.setAttribute('srcdoc', '<p>two</p>');
+            f.contentDocument === null
+        "#,
+            )
+            .unwrap();
+        assert_eq!(pending, "true");
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
+        let pending = host
+            .evaluate(
+                r#"
             const visible = w.document;
             f.setAttribute('sandbox', '');
             const same = f.contentDocument === visible;
             f.srcdoc = '<p>three</p>';
+            f.contentDocument === visible
+        "#,
+            )
+            .unwrap();
+        assert_eq!(pending, "true");
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
+        let result = host
+            .evaluate(
+                r#"
             [hidden, blocked, visible.body.textContent, same, w===f.contentWindow,
              f.contentDocument === null].join('|')
         "#,
@@ -18651,14 +18695,15 @@ mod frame_windows {
         "#,
         )
         .unwrap();
-        host.browser_mut().advance_time(10).unwrap();
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
         assert_eq!(host.evaluate("seen.join(',')").unwrap(), "first,second");
     }
 
     #[test]
     fn a_window_reference_rechecks_access_after_navigation() {
         let mut host = open_host("<iframe srcdoc='<p>one</p>'></iframe>", VIEWPORT);
-        let result = host
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
+        let pending = host
             .evaluate(
                 r#"
             const f = document.querySelector('iframe');
@@ -18671,6 +18716,15 @@ mod frame_windows {
             try { w.document; } catch (e) { blocked = e.name === 'SecurityError'; }
             const inaccessible = f.contentDocument === null && oldDoc.defaultView === null;
             f.srcdoc = '<p>new</p>';
+            f.contentDocument === null
+        "#,
+            )
+            .unwrap();
+        assert_eq!(pending, "true");
+        host.input(InputEvent::AdvanceTime(10)).unwrap();
+        let result = host
+            .evaluate(
+                r#"
             [same,blocked,inaccessible,w===f.contentWindow,w.document.body.textContent,
               typeof w.fromFirst].join('|')
         "#,

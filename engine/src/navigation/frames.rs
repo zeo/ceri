@@ -400,7 +400,7 @@ impl Browser {
         held: Option<&FramePicture>,
     ) -> Option<(FramePaint, String)> {
         let parent = page.document.borrow();
-        let markup = parent.attribute(node, "srcdoc")?;
+        let markup = page.runtime.sealed_srcdoc(node)?;
         let held = held.filter(|held| held.srcdoc.as_deref() == Some(markup));
         let (document, inputs) = match held {
             Some(held) => (held.document.clone(), held.inputs.clone()),

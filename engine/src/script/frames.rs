@@ -14,12 +14,14 @@ const WRITE_DEPTH: usize = 20;
 pub(super) enum FrameLoad {
     // what its attributes ask for
     Attributes,
+    Srcdoc(Box<FrameSource>),
+    CommitSrcdoc(Box<FrameSource>),
     // with what the document learns of the one that asked for it
     Blank(String),
     Page(Box<ResourceRequest>, String),
 }
 
-struct FrameSource {
+pub(super) struct FrameSource {
     srcdoc: Option<String>,
     request: Option<ResourceRequest>,
     // sandboxed into an origin of its own
@@ -76,6 +78,7 @@ pub(super) struct FrameWindow {
     policy: Option<String>,
     pub(super) referrer: Referrer,
     next: Option<FrameLoad>,
+    sealed_srcdoc: Option<String>,
     loaded_at: u64,
     pub(super) document: Option<ElementHandle>,
     // made when something first needs it, as it costs the page its compiled code
@@ -426,6 +429,19 @@ impl ScriptRuntime {
     fn navigate_frame(&mut self, owner: NodeId) -> Result<(), ScriptError> {
         // sandbox flags are fixed for the lifetime of the loaded document
         let mut source = self.frame_source(owner);
+        if source.srcdoc.is_some() {
+            if !self.document.borrow().frame_hosts.contains(&owner) {
+                let initial = FrameSource {
+                    srcdoc: None,
+                    request: None,
+                    referrer: Referrer::new(self.blank_referrer(), None),
+                    ..source
+                };
+                self.install_frame(owner, initial, None, false)?;
+            }
+            self.request_frame(owner, FrameLoad::Srcdoc(Box::new(source)));
+            return Ok(());
+        }
         let request = source.request.take();
         let (blank, fragment) = {
             let document = self.document.borrow();
@@ -441,9 +457,8 @@ impl ScriptRuntime {
         {
             return Ok(());
         }
-        let loads = source.srcdoc.is_some() || blank;
         let referrer = source.referrer.text.clone();
-        self.install_frame(owner, source, None, loads)?;
+        self.install_frame(owner, source, None, blank)?;
         if let Some(request) = request {
             self.request_frame(owner, FrameLoad::Page(Box::new(request), referrer));
         }
@@ -453,7 +468,9 @@ impl ScriptRuntime {
     // has a frame load something else; what it shows stays until then
     pub(super) fn request_frame(&mut self, owner: NodeId, load: FrameLoad) {
         if let Some(frame) = self.frame_windows.get_mut(&owner) {
-            frame.next = Some(load);
+            if frame.next.replace(load).is_some() {
+                return;
+            }
             frame.progress = FrameProgress::Loading;
             let id = frame.target;
             self.schedule_native_task(Native::Frame(FrameMethod::Fetch(owner, id)));
@@ -472,15 +489,24 @@ impl ScriptRuntime {
         else {
             return Ok(());
         };
-        let mut source = self.frame_source(owner);
-        let page = match load {
+        let (mut source, page) = match load {
             FrameLoad::Attributes => return self.navigate_frame(owner),
+            FrameLoad::Srcdoc(source) => {
+                // messages already queued for the current document run before it is replaced
+                self.request_frame(owner, FrameLoad::CommitSrcdoc(source));
+                return Ok(());
+            }
+            FrameLoad::CommitSrcdoc(source) => {
+                return self.install_frame(owner, *source, None, true);
+            }
             FrameLoad::Blank(referrer) => {
+                let mut source = self.frame_source(owner);
                 source.referrer = Referrer::new(referrer, None);
                 source.opaque = source.sandboxed;
-                None
+                (source, None)
             }
             FrameLoad::Page(request, referrer) => {
+                let mut source = self.frame_source(owner);
                 let asked = request.url().origin().to_string();
                 let mut page = if source.sandboxed {
                     None
@@ -502,7 +528,7 @@ impl ScriptRuntime {
                     .as_ref()
                     .and_then(|page| page.referrer_policy.as_deref());
                 source.referrer = Referrer::new(referrer, policy);
-                page
+                (source, page)
             }
         };
         source.srcdoc = None;
@@ -846,6 +872,7 @@ impl ScriptRuntime {
                 policy,
                 referrer: source.referrer,
                 next: None,
+                sealed_srcdoc: if source.opaque { source.srcdoc } else { None },
                 loaded_at: self.document.borrow().change_stamp(),
                 document,
                 realm: None,
@@ -1217,6 +1244,10 @@ impl ScriptRuntime {
             || self.location.borrow().to_string(),
             |owner| self.frame_windows[&owner].address(),
         )
+    }
+
+    pub(crate) fn sealed_srcdoc(&self, owner: NodeId) -> Option<&str> {
+        self.frame_windows.get(&owner)?.sealed_srcdoc.as_deref()
     }
 
     // the policy a frame's page was served with
@@ -1754,7 +1785,7 @@ impl ScriptRuntime {
         let Some(frame) = self
             .frame_windows
             .get_mut(&owner)
-            .filter(|frame| frame.target == id)
+            .filter(|frame| frame.target == id && frame.next.is_none())
         else {
             return Ok(());
         };
@@ -2323,6 +2354,50 @@ mod tests {
         }
         let logs = runtime.logs().to_vec();
         (runtime, logs)
+    }
+
+    #[test]
+    fn srcdoc_commits_only_the_latest_navigation_after_the_current_script() {
+        let (_, logs) = page(
+            "<body></body>",
+            r#"
+            const f = document.createElement('iframe');
+            const html = text => '<p>' + text + '</p><script>parent.console.log("ran ' + text + '")<\/script>';
+            f.srcdoc = html('one');
+            document.body.appendChild(f);
+            const view = f.contentWindow;
+            const first = f.contentDocument;
+            const note = () => console.log(view === f.contentWindow, f.contentDocument === first,
+                f.contentDocument.URL, f.contentDocument.querySelector('p')?.textContent ?? '-');
+            note();
+            Promise.resolve().then(note);
+            f.onload = () => {
+                note();
+                if (f.contentDocument.querySelector('p').textContent === 'one') {
+                    f.srcdoc = html('skip');
+                    note();
+                    f.srcdoc = html('two');
+                    note();
+                } else {
+                    f.srcdoc = html('cancel');
+                    f.remove();
+                }
+            };
+            "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "true true about:blank -",
+                "true true about:blank -",
+                "ran one",
+                "true false about:srcdoc one",
+                "true false about:srcdoc one",
+                "true false about:srcdoc one",
+                "ran two",
+                "true false about:srcdoc two",
+            ]
+        );
     }
 
     #[test]

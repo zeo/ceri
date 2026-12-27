@@ -17573,6 +17573,7 @@ bb</pre>
         browser
             .navigate("https://app.ceri.invalid/")
             .expect("page should load");
+        browser.advance_time(10).expect("frame should load");
         let viewport = Size {
             width: 400.0,
             height: 320.0,
@@ -22383,9 +22384,26 @@ b</code></pre>
         browser
             .navigate("https://media.example/")
             .expect("the page loads");
+        let blank = browser.paint(size).unwrap();
+        assert_ne!(pixel_at(&blank, 10, 10), [0, 255, 0, 255]);
+        browser.advance_time(10).unwrap();
         let canvas = browser.paint(size).expect("the page paints");
         assert_eq!(pixel_at(&canvas, 10, 10), [0, 255, 0, 255]);
         assert_eq!(pixel_at(&canvas, 30, 30), [0, 255, 0, 255]);
+        browser
+            .evaluate_script(
+                "document.querySelector('iframe').srcdoc = '<style>body{background:red}</style>'",
+            )
+            .unwrap();
+        assert_eq!(
+            pixel_at(&browser.paint(size).unwrap(), 10, 10),
+            [0, 255, 0, 255]
+        );
+        browser.advance_time(10).unwrap();
+        assert_eq!(
+            pixel_at(&browser.paint(size).unwrap(), 10, 10),
+            [255, 0, 0, 255]
+        );
     }
 
     #[test]
