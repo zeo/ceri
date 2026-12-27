@@ -3907,20 +3907,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_middle_click_opens_only_the_uncancelled_link_under_both_press_and_release() {
-        #[derive(Default)]
-        struct Links(std::cell::RefCell<Vec<String>>);
-        impl crate::LinkOpener for Links {
-            fn open(&self, url: &str) {
-                panic!("unexpected foreground navigation to {url}");
-            }
+    #[derive(Default)]
+    struct Links {
+        foreground: std::cell::RefCell<Vec<String>>,
+        background: std::cell::RefCell<Vec<String>>,
+    }
 
-            fn open_in_background(&self, url: &str) {
-                self.0.borrow_mut().push(url.to_owned());
-            }
+    impl crate::LinkOpener for Links {
+        fn open(&self, url: &str) {
+            self.foreground.borrow_mut().push(url.to_owned());
         }
 
+        fn open_in_background(&self, url: &str) {
+            self.background.borrow_mut().push(url.to_owned());
+        }
+    }
+
+    fn link_host() -> (EngineHost, Rc<Links>) {
         struct Page;
         impl ResourceProvider for Page {
             fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
@@ -3928,10 +3931,13 @@ mod tests {
                 <style>body { margin: 0 } a, span { display: block; height: 20px }</style></head>
                 <body><a href="next" style="height:40px"><span id="one">a</span><span id="two">b</span></a>
                 <a id="cancel" href="next">c</a>
+                <input type="checkbox" id="box" style="margin:0;width:20px;height:20px">
                 <script>
                   var seen = [];
                   document.getElementById('cancel').addEventListener('auxclick', e => e.preventDefault());
+                  document.getElementById('cancel').addEventListener('click', e => e.preventDefault());
                   document.addEventListener('auxclick', e => seen.push(e.target.id || e.target.tagName));
+                  document.addEventListener('click', e => seen.push(e.target.id + ':' + e.ctrlKey + ':' + e.shiftKey));
                 </script></body></html>"#;
                 Ok(Some(Resource::new("text/html", html.to_vec())))
             }
@@ -3948,6 +3954,12 @@ mod tests {
             },
         );
         host.navigate("https://site.test/").unwrap();
+        (host, links)
+    }
+
+    #[test]
+    fn a_middle_click_opens_only_the_uncancelled_link_under_both_press_and_release() {
+        let (mut host, links) = link_host();
         let button = PointerButton::Auxiliary;
         for (down, up) in [(10.0, 30.0), (50.0, 50.0), (50.0, 10.0)] {
             host.input(InputEvent::PointerDown {
@@ -3964,7 +3976,50 @@ mod tests {
             .unwrap();
         }
         assert_eq!(host.evaluate("seen.join(',')").unwrap(), "A,cancel,BODY");
-        assert_eq!(&*links.0.borrow(), &["https://site.test/docs/next"]);
+        assert_eq!(
+            &*links.background.borrow(),
+            &["https://site.test/docs/next"]
+        );
+        assert!(links.foreground.borrow().is_empty());
+    }
+
+    #[test]
+    fn control_click_reaches_controls_and_opens_only_uncancelled_links() {
+        let (mut host, links) = link_host();
+        let click = |host: &mut EngineHost, y, control, shift| {
+            host.input(InputEvent::ModifiersChanged(KeyModifiers {
+                control,
+                shift,
+                ..KeyModifiers::default()
+            }))
+            .unwrap();
+            press(host, (10.0, y));
+            release(host, (10.0, y));
+        };
+        click(&mut host, 70.0, true, false);
+        assert_eq!(
+            said(&mut host, "document.getElementById('box').checked"),
+            "true"
+        );
+        click(&mut host, 50.0, true, false);
+        click(&mut host, 10.0, true, false);
+        assert_eq!(
+            &*links.background.borrow(),
+            &["https://site.test/docs/next"]
+        );
+        assert!(links.foreground.borrow().is_empty());
+        click(&mut host, 30.0, true, true);
+        assert_eq!(
+            &*links.foreground.borrow(),
+            &["https://site.test/docs/next"]
+        );
+        assert_eq!(
+            said(&mut host, "seen.join(',')"),
+            "box:true:false,cancel:true:false,one:true:false,two:true:true"
+        );
+        assert_eq!(said(&mut host, "location.href"), "https://site.test/");
+        click(&mut host, 10.0, false, false);
+        assert_eq!(said(&mut host, "location.pathname"), "/docs/next");
     }
 
     #[test]

@@ -2058,7 +2058,7 @@ impl ScriptRuntime {
             if self.is_leaving() {
                 return Ok(invoked);
             }
-            Ok(self.activate(node, target, toggled.as_ref(), event.trusted)? || invoked)
+            Ok(self.activate(node, target, toggled.as_ref(), event)? || invoked)
         });
         self.temp_roots.truncate(root_base);
         outcome

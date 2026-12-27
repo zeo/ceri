@@ -263,8 +263,9 @@ impl ScriptRuntime {
         node: NodeId,
         target: NodeId,
         toggled: Option<&Toggled>,
-        trusted: bool,
+        event: &EventRecord,
     ) -> Result<bool, ScriptError> {
+        let trusted = event.is_trusted();
         if let Some(toggled) = toggled {
             // a radio button that was on already has nothing to report
             let radio = self.input_type(node).as_deref() == Some("radio");
@@ -323,11 +324,18 @@ impl ScriptRuntime {
             && self.editing_host(node).is_none()
             && let Some((mut reference, target, download)) = link
         {
-            // what a frame's link names is relative to the frame, wherever it opens
-            if self.frame_of_node(node).is_some()
-                && !reference.trim_start().starts_with('#')
-                && let Some(url) = self.resolve_node_url(node, &reference)
-            {
+            let new_tab = trusted
+                && self.web_mode
+                && matches!(event.field("ctrlKey"), Some(Value::Bool(true)));
+            // a frame handles its own fragments, while a page's base can move even a fragment
+            let custom_base = match self.frame_of_node(node) {
+                Some(_) => !reference.trim_start().starts_with('#'),
+                None => self.web_mode && self.document.borrow().has_base_element(),
+            };
+            if new_tab || custom_base {
+                let Some(url) = self.resolve_node_url(node, &reference) else {
+                    return Ok(false);
+                };
                 reference = url.to_string();
             }
             let saved = (download.as_deref())
@@ -335,6 +343,11 @@ impl ScriptRuntime {
                 .and_then(|name| self.saved_by_link(node, &reference, name));
             if let Some(save) = saved {
                 self.queue_navigation(NavigationRequest::Save(save));
+            } else if new_tab {
+                self.queue_navigation(NavigationRequest::Open {
+                    reference,
+                    background: !matches!(event.field("shiftKey"), Some(Value::Bool(true))),
+                });
             } else if let Some(link) = self.target_link(node, &target) {
                 let url = (self.resolve_node_url(node, &reference))
                     .map_or(reference, |url| url.to_string());
