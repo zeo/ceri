@@ -185,7 +185,7 @@ impl StrPoolBatch {
     }
 
     #[inline]
-    pub(super) fn new(&mut self, text: &str) -> JsStr {
+    pub(super) fn new_str(&mut self, text: &str) -> JsStr {
         let len = text.len();
         if len == 0 {
             return EMPTY.with(JsStr::clone);
@@ -1021,7 +1021,7 @@ mod tests {
     fn str_pool_batch_round_trips_and_nests() {
         let mut outer = super::StrPoolBatch::take();
         let a = outer.new_ascii("hello");
-        let b = outer.new("héllo");
+        let b = outer.new_str("héllo");
         let mut inner = super::StrPoolBatch::take();
         let c = inner.new_ascii("world");
         assert_eq!(&*a, "hello");

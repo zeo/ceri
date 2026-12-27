@@ -242,7 +242,7 @@ impl<'a> JsonParser<'a> {
                 let (text, ascii) = self.scan_str_ascii()?;
                 Ok(match text {
                     Cow::Borrowed(slice) if ascii => Value::String(self.str_pool.new_ascii(slice)),
-                    Cow::Borrowed(slice) => Value::String(self.str_pool.new(slice)),
+                    Cow::Borrowed(slice) => Value::String(self.str_pool.new_str(slice)),
                     Cow::Owned(owned) => Value::String(JsStr::from(owned)),
                 })
             }
