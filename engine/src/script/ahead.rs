@@ -440,6 +440,12 @@ mod tests {
 
     fn script(name: &str) -> String {
         match name {
+            "shared" => {
+                "import './branch.js'; import './leaf.js?ms=60'; log.push('shared');".into()
+            }
+            "branch" => {
+                "import './leaf.js?ms=60'; import './leaf.js?ms=10'; log.push('branch');".into()
+            }
             "tree" => "import '/leaf1.js?ms=150'; import '/leaf2.js?ms=150'; \
                        import '/leaf3.js?ms=150'; log.push('tree'); export const n = 5;"
                 .to_string(),
@@ -713,6 +719,18 @@ mod tests {
         assert!(pos("slow") < pos("quick"), "{log}");
         assert!(pos("free") < pos("last"), "{log}");
         assert_eq!(site.asked(".js"), 4, "each file is asked for once");
+    }
+
+    #[test]
+    fn two_importers_in_one_graph_share_the_first_request_for_each_url() {
+        let site = Site::new(
+            "<script>const log = []; import('/shared.js').then(() => log.push('done'));</script>",
+        );
+        let mut browser = site.open();
+        let log = settle(&mut browser, "log.includes('done')");
+        assert_eq!(log, "leaf|leaf|branch|shared|done");
+        assert_eq!(site.asked("leaf.js?ms=60"), 1);
+        assert_eq!(site.asked("leaf.js?ms=10"), 1);
     }
 
     #[test]

@@ -7738,7 +7738,7 @@ impl ModuleLoader<'_> {
 }
 
 impl ModuleSourceLoader for ModuleLoader<'_> {
-    fn read_ahead(&self, referrer: &AppUrl, reference: &str) {
+    fn read_ahead(&self, referrer: &AppUrl, reference: &str) -> bool {
         if let Ok(url) = referrer.resolve(reference)
             && url.is_web()
             && let check = self.policies.url(
@@ -7749,8 +7749,9 @@ impl ModuleSourceLoader for ModuleLoader<'_> {
             && check.is_ok()
         {
             let asks = ElementLoad::default().module().imported_by(referrer);
-            read_element_ahead(self.provider, self.page.as_deref(), &url, &asks);
+            return read_element_ahead(self.provider, self.page.as_deref(), &url, &asks).is_some();
         }
+        false
     }
 
     fn load_module(

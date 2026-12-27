@@ -163,6 +163,8 @@ impl ModuleMap {
 #[derive(Default)]
 pub(super) struct ModuleGraph {
     records: HashMap<String, ModuleRecord>,
+    // a shared import can be reached through another module before its first importer reads it
+    pending_scripts: HashMap<String, (AppUrl, String)>,
     // keys in the order they were instantiated
     order: Vec<String>,
     namespaces: HashMap<String, ModuleNamespace>,
@@ -1065,13 +1067,20 @@ impl ScriptRuntime {
             }
             let mapped = self.import_map.resolve(specifier, &url);
             let target = mapped.as_deref().unwrap_or(specifier);
-            let known = url.resolve(target).is_ok_and(|asked| {
-                let loaded = self.resolved_module_urls.get(&asked.to_string());
-                let key = module_cache_key(loaded.unwrap_or(&asked), kind);
-                graph.records.contains_key(&key) || self.modules.cache.contains_key(&key)
-            });
-            if !known {
-                loader.read_ahead(&url, target);
+            let Ok(asked) = url.resolve(target) else {
+                continue;
+            };
+            let request = asked.to_string();
+            let loaded = self.resolved_module_urls.get(&request);
+            let key = module_cache_key(loaded.unwrap_or(&asked), kind);
+            if !graph.records.contains_key(&key)
+                && !self.modules.cache.contains_key(&key)
+                && !graph.pending_scripts.contains_key(&request)
+                && loader.read_ahead(&url, target)
+            {
+                graph
+                    .pending_scripts
+                    .insert(request, (url.clone(), target.to_owned()));
             }
         }
         for (specifier, kind, deferred) in requested {
@@ -1121,7 +1130,15 @@ impl ScriptRuntime {
             let dependency = if let Some(existing) = cached_dependency {
                 existing
             } else {
-                let (dependency_url, bytes) = loader.load_module_bytes(&url, target_ref, &kind)?;
+                let pending = candidate_url
+                    .as_ref()
+                    .filter(|_| kind == ast::ImportKind::Script)
+                    .and_then(|asked| graph.pending_scripts.remove(&asked.to_string()));
+                let (referrer, reference) = pending
+                    .as_ref()
+                    .map_or((&url, target_ref), |(from, target)| (from, target.as_str()));
+                let (dependency_url, bytes) =
+                    loader.load_module_bytes(referrer, reference, &kind)?;
                 // a json, text or bytes import would hand a local page any file it can name
                 if dependency_url.is_local() && kind != ast::ImportKind::Script {
                     return Err(runtime_error("a local page cannot import a file as data"));

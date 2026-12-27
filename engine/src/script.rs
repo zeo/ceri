@@ -2132,7 +2132,9 @@ pub struct ScriptRuntime {
 
 pub(crate) trait ModuleSourceLoader {
     // sends for a module that load_module will be asked for
-    fn read_ahead(&self, _referrer: &AppUrl, _reference: &str) {}
+    fn read_ahead(&self, _referrer: &AppUrl, _reference: &str) -> bool {
+        false
+    }
 
     fn load_module(
         &mut self,
