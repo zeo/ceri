@@ -627,10 +627,21 @@ enum Part {
     Attribute,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Slot {
     generation: u32,
+    sibling_index: std::cell::Cell<u32>,
     node: Option<NodeData>,
+}
+
+impl Clone for Slot {
+    fn clone(&self) -> Self {
+        Self {
+            generation: self.generation,
+            sibling_index: std::cell::Cell::default(),
+            node: self.node.clone(),
+        }
+    }
 }
 
 // a boundary point: a node and an offset into its children, or into the UTF-16 units of
@@ -1362,11 +1373,13 @@ impl Document {
         let id = if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.node = Some(node);
+            slot.sibling_index.set(0);
             NodeId::new(index, slot.generation)
         } else {
             let index = u32::try_from(self.slots.len()).expect("node arena exceeds u32 slots");
             self.slots.push(Slot {
                 generation: 0,
+                sibling_index: std::cell::Cell::default(),
                 node: Some(node),
             });
             NodeId::new(index, 0)
@@ -1703,7 +1716,9 @@ impl Document {
             data.parent = Some(parent);
         }
         if let Some(data) = self.listing_mut(parent) {
+            let index = data.children.len();
             data.children.push(child);
+            self.slots[child.index()].sibling_index.set(index as u32);
         }
     }
 
@@ -1715,12 +1730,7 @@ impl Document {
 
     fn detach_recorded(&mut self, id: NodeId, record: bool) -> Option<(NodeId, usize)> {
         let parent = self.data(id)?.parent?;
-        let (last, rest) = self.children(parent).split_last()?;
-        let index = if *last == id {
-            rest.len()
-        } else {
-            rest.iter().position(|&child| child == id)?
-        };
+        let index = self.child_index_for_edit(parent, id)?;
         if record && (self.mutations.is_some() || self.element_changes.is_some()) {
             let previous = index
                 .checked_sub(1)
@@ -2781,15 +2791,43 @@ impl Document {
             .filter(|&child| self.is_element(child))
     }
 
+    fn known_child_index(&self, siblings: &[NodeId], id: NodeId) -> Option<usize> {
+        let index = self.slots[id.index()].sibling_index.get() as usize;
+        if siblings.get(index) == Some(&id) {
+            Some(index)
+        } else if siblings.last() == Some(&id) {
+            Some(siblings.len() - 1)
+        } else if siblings.first() == Some(&id) {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn child_index_for_edit(&self, parent: NodeId, id: NodeId) -> Option<usize> {
+        let siblings = self.children(parent);
+        self.known_child_index(siblings, id)
+            .or_else(|| siblings.iter().position(|&child| child == id))
+    }
+
+    // a shifted list repairs its positions on the next walk, never on a push or removal
+    fn siblings_at(&self, id: NodeId) -> Option<(&[NodeId], usize)> {
+        let siblings = self.children(self.parent(id)?);
+        let index = self.known_child_index(siblings, id).or_else(|| {
+            for (index, child) in siblings.iter().enumerate() {
+                self.slots[child.index()].sibling_index.set(index as u32);
+            }
+            self.known_child_index(siblings, id)
+        })?;
+        Some((siblings, index))
+    }
+
     pub fn index_in_parent(&self, id: NodeId) -> Option<usize> {
-        let parent = self.parent(id)?;
-        self.children(parent).iter().position(|&child| child == id)
+        self.siblings_at(id).map(|(_, index)| index)
     }
 
     pub fn sibling(&self, id: NodeId, next: bool) -> Option<NodeId> {
-        let parent = self.parent(id)?;
-        let siblings = self.children(parent);
-        let index = siblings.iter().position(|&child| child == id)?;
+        let (siblings, index) = self.siblings_at(id)?;
         if next {
             siblings.get(index + 1).copied()
         } else {
@@ -2798,9 +2836,7 @@ impl Document {
     }
 
     pub fn element_sibling(&self, id: NodeId, next: bool) -> Option<NodeId> {
-        let parent = self.parent(id)?;
-        let siblings = self.children(parent);
-        let index = siblings.iter().position(|&child| child == id)?;
+        let (siblings, index) = self.siblings_at(id)?;
         if next {
             siblings[index + 1..]
                 .iter()
@@ -3417,9 +3453,7 @@ impl Document {
         }
         let index = match reference {
             Some(reference) => self
-                .children(parent)
-                .iter()
-                .position(|&child| child == reference)
+                .child_index_for_edit(parent, reference)
                 .ok_or(DomError::NotFound)?,
             None => self.children(parent).len(),
         };
@@ -3431,7 +3465,7 @@ impl Document {
                     .data(node)
                     .is_some_and(|d| d.written_within == stamp && !d.hosts);
             if frag_stamped {
-                for &child in &inserted {
+                for (offset, &child) in inserted.iter().enumerate() {
                     if let Some(slot) = self.slots.get_mut(child.index())
                         && slot.generation == child.generation()
                         && let Some(data) = slot.node.as_mut()
@@ -3440,12 +3474,16 @@ impl Document {
                         data.written = stamp;
                         data.written_within = stamp;
                         data.parent = Some(parent);
+                        slot.sibling_index.set((index + offset) as u32);
                     }
                 }
             } else {
-                for &child in &inserted {
+                for (offset, &child) in inserted.iter().enumerate() {
                     if let Some(data) = self.data_mut(child) {
                         data.parent = Some(parent);
+                        self.slots[child.index()]
+                            .sibling_index
+                            .set((index + offset) as u32);
                     }
                 }
             }
@@ -5353,6 +5391,68 @@ mod tests {
             document.radio_group(id("small")),
             Some(vec![id("small"), id("large")])
         );
+    }
+
+    #[test]
+    fn inserting_before_a_trailing_anchor_keeps_the_anchor_last() {
+        let mut document = Document::parse("<main><!--end--></main>").unwrap();
+        let parent = element_named(&document, "main");
+        let anchor = document.children(parent)[0];
+        for index in 0..256 {
+            let row = document.create_element("div");
+            document.insert_before(parent, row, Some(anchor)).unwrap();
+            assert_eq!(document.index_in_parent(row), Some(index));
+            assert_eq!(document.sibling(anchor, false), Some(row));
+        }
+        let first = document.children(parent)[0];
+        document.insert_before(parent, first, Some(anchor)).unwrap();
+        assert_eq!(document.index_in_parent(first), Some(255));
+        assert_eq!(document.remove(first), Some((parent, 255)));
+        assert_eq!(document.index_in_parent(anchor), Some(255));
+    }
+
+    #[test]
+    fn sibling_positions_follow_reorders_fragments_and_slot_reuse() {
+        let mut document = Document::parse(
+            "<ul><li class=seed></li>gap<li></li><!--x--><li></li><li></li></ul><ol></ol>",
+        )
+        .unwrap();
+        let list = element_named(&document, "ul");
+        let other = element_named(&document, "ol");
+        let [a, gap, b, comment, c, d] = *document.children(list) else {
+            panic!("expected four items with text and a comment");
+        };
+        let selected =
+            |document: &Document, selector| document.find_elements_by_selector(selector).unwrap();
+        assert_eq!(selected(&document, ".seed + li"), [b]);
+        assert_eq!(selected(&document, ".seed ~ li"), [b, c, d]);
+        document.insert_before(list, d, Some(b)).unwrap();
+        let copy = document.clone();
+        assert_eq!(copy.index_in_parent(b), Some(3));
+        assert_eq!(copy.sibling(b, true), Some(comment));
+        assert_eq!(copy.element_sibling(b, true), Some(c));
+        assert_eq!(selected(&document, ".seed + li"), [d]);
+        assert_eq!(selected(&document, ".seed ~ li"), [d, b, c]);
+
+        let fragment = document.create_fragment();
+        document.append_child(fragment, d).unwrap();
+        document.append_child(fragment, b).unwrap();
+        document.append_child(other, fragment).unwrap();
+        assert_eq!(document.element_sibling(c, false), Some(a));
+        assert_eq!(document.sibling(gap, true), Some(comment));
+        assert_eq!(document.sibling(b, false), Some(d));
+        assert_eq!(selected(&document, ".seed ~ li"), [c]);
+        assert_eq!(selected(&copy, ".seed ~ li"), [d, b, c]);
+
+        document.remove(b).unwrap();
+        assert_eq!(document.index_in_parent(b), None);
+        document.free_tree(b);
+        let fresh = document.create_element("li");
+        assert_eq!(fresh.index(), b.index());
+        document.insert_before(other, fresh, Some(d)).unwrap();
+        assert_eq!(document.sibling(b, true), None);
+        assert_eq!(document.index_in_parent(fresh), Some(0));
+        assert_eq!(document.element_sibling(d, false), Some(fresh));
     }
 
     #[test]
