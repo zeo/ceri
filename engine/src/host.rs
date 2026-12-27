@@ -7282,6 +7282,48 @@ b
     }
 
     #[test]
+    fn copying_and_cutting_an_editing_host_use_the_displayed_text() {
+        let (mut host, clipboard) = prose_host(
+            "<div id=h contenteditable>one   two<br><span hidden>hidden</span>three\
+             <div style='white-space:pre-wrap'>four  five</div></div>",
+            320.0,
+            120.0,
+        );
+        press(&mut host, (12.0, 14.0));
+        release(&mut host, (12.0, 14.0));
+        said(&mut host, "getSelection().setBaseAndExtent(h,1,h,2)");
+        assert_eq!(copied(&mut host, &clipboard), "\n");
+        keys(&mut host, "ctrl+a");
+        let expected = "one two\nthree\nfour  five";
+        assert_eq!(copied(&mut host, &clipboard), expected);
+        said(
+            &mut host,
+            "h.oncopy = e => {
+                const nested = document.execCommand('copy');
+                e.clipboardData.setData('text/plain', 'custom:' + nested);
+                e.preventDefault();
+            }",
+        );
+        assert_eq!(copied(&mut host, &clipboard), "custom:false");
+        clipboard.text.borrow_mut().clear();
+        assert_eq!(said(&mut host, "document.execCommand('copy')"), "true");
+        assert_eq!(clipboard.text.borrow().as_str(), "custom:false");
+        said(&mut host, "h.oncopy = null");
+        clipboard.text.borrow_mut().clear();
+        assert_eq!(said(&mut host, "document.execCommand('copy')"), "true");
+        assert_eq!(clipboard.text.borrow().as_str(), expected);
+        clipboard.text.borrow_mut().clear();
+        keys(&mut host, "ctrl+x");
+        assert_eq!(clipboard.text.borrow().as_str(), expected);
+        assert_eq!(said(&mut host, "h.textContent"), "");
+        keys(&mut host, "ctrl+v");
+        assert_eq!(
+            said(&mut host, "h.innerText.replace(/\\u00a0/g, ' ')"),
+            expected
+        );
+    }
+
+    #[test]
     fn an_editing_host_takes_modified_keys() {
         for (html, steps, expected) in [
             (

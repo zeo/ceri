@@ -2338,13 +2338,6 @@ pub struct UserPreferences {
     pub forced_colors: Option<crate::css::SystemColors>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProseKey {
-    Copy,
-    SelectAll,
-    Extend,
-}
-
 fn script_error(error: crate::script::ScriptError) -> NavigationError {
     NavigationError::Script(error.to_string())
 }
@@ -4950,33 +4943,34 @@ impl Browser {
         Ok(text.unwrap_or_default())
     }
 
-    // copy, select-all and keyboard extension over prose while no text control has focus
+    // select-all and keyboard extension over prose outside editing hosts and text controls
     fn prose_key(
         &mut self,
         key: &str,
         modifiers: KeyModifiers,
     ) -> Result<Option<bool>, NavigationError> {
         let command = modifiers.control || modifiers.meta;
+        let select_all = match key {
+            "a" | "A" if command => true,
+            "ArrowLeft" | "ArrowRight" | "Home" | "End" if modifiers.shift => false,
+            _ => return Ok(None),
+        };
         let by_word = crate::script::word_modifier(modifiers);
         let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
-        if (modifiers.alt && !by_word) || page.runtime.focused_text_control() {
+        if (modifiers.alt && !by_word)
+            || page.runtime.focused_text_control()
+            || page.runtime.focused_list_box()
+            || page.runtime.focused_host().is_some()
+        {
             return Ok(None);
         }
         let frame = page.runtime.focused_frame();
-        let points = self.prose_points(frame)?;
-        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
-        let action = match key {
-            "c" | "C" if command && points.is_some_and(|(anchor, focus)| anchor != focus) => {
-                ProseKey::Copy
-            }
-            _ if page.runtime.focused_list_box() || page.runtime.focused_host().is_some() => {
-                return Ok(None);
-            }
-            "a" | "A" if command => ProseKey::SelectAll,
-            "ArrowLeft" | "ArrowRight" | "Home" | "End" if modifiers.shift && points.is_some() => {
-                ProseKey::Extend
-            }
-            _ => return Ok(None),
+        let points = if select_all {
+            None
+        } else if let Some(points) = self.prose_points(frame)? {
+            Some(points)
+        } else {
+            return Ok(None);
         };
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let dispatch = page
@@ -4990,17 +4984,10 @@ impl Browser {
             width: self.viewport.width,
             height: self.viewport.height,
         };
-        if action == ProseKey::Copy {
-            let text = self.selected_text(viewport)?;
-            if let Some(clipboard) = &self.clipboard_provider {
-                clipboard.write_text(&text)?;
-            }
-            return Ok(Some(true));
-        }
         let selection = self.read_document(viewport, frame, |layout, document| {
             let prose = crate::selection::ProseText::new(layout, document);
             let place = |position| page_boundary(document, position);
-            let Some((anchor, focus)) = points.filter(|_| action == ProseKey::Extend) else {
+            let Some((anchor, focus)) = points else {
                 let (start, end) = prose.bounds()?;
                 let body = document.body();
                 return Some((place(start)?, place(end)?, body));
@@ -5028,7 +5015,7 @@ impl Browser {
         }
         self.selection_unit = None;
         page.runtime
-            .select_boundaries(anchor, focus, action == ProseKey::SelectAll)
+            .select_boundaries(anchor, focus, select_all)
             .map_err(script_error)?;
         Ok(Some(true))
     }

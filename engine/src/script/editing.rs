@@ -385,32 +385,39 @@ impl ScriptRuntime {
     // document.execCommand: copy and cut go through the host clipboard while the page is
     // transiently active, and the rest edit the focused text control or the editing host the
     // selection is in; a command that is not enabled reports false
-    pub(super) fn exec_command(&mut self, command: &str, value: &str) -> Result<bool, ScriptError> {
+    pub(super) fn exec_command(
+        &mut self,
+        document: NodeId,
+        command: &str,
+        value: &str,
+    ) -> Result<bool, ScriptError> {
         let command = command.to_ascii_lowercase();
+        if matches!(command.as_str(), "copy" | "cut") {
+            if !self.transiently_active()
+                || self
+                    .current_events
+                    .iter()
+                    .any(|(_, event)| event.event_type() == command)
+            {
+                return Ok(false);
+            }
+            let target = self
+                .active_element_in(document)
+                .or_else(|| self.document.borrow().body_of(document))
+                .unwrap_or(document);
+            let key = if command == "copy" { "c" } else { "x" };
+            if self.clipboard_shortcut(target, key)? {
+                return Ok(true);
+            }
+        }
         let control = self
             .focused_element
             .filter(|&node| self.is_text_control(node))
             .filter(|&node| self.frame_of_node(node) == self.current_frame());
         match (command.as_str(), control) {
-            ("copy" | "cut", _) if !self.transiently_active() => Ok(false),
             ("copy", Some(node)) => self.run_editing_shortcut(node, "c"),
             ("cut", Some(node)) => self.run_editing_shortcut(node, "x"),
-            ("copy", None) => {
-                let Some(range) = self.current_selection().range() else {
-                    return Ok(false);
-                };
-                let text = self.range_text(range.get());
-                let Some(clipboard) = self.clipboard_provider.clone() else {
-                    return Ok(false);
-                };
-                if text.is_empty() {
-                    return Ok(false);
-                }
-                clipboard
-                    .write_text(&text)
-                    .map_err(|error| runtime_error(format!("clipboard write failed: {error}")))?;
-                Ok(true)
-            }
+            ("copy", None) => self.copy_selection(false),
             ("selectall", Some(node)) => self.run_editing_shortcut(node, "a"),
             ("undo", Some(node)) => self.undo_edit(node, false),
             ("redo", Some(node)) => self.undo_edit(node, true),
@@ -833,12 +840,13 @@ impl ScriptRuntime {
         let shortcut = key.to_ascii_lowercase();
         // the clipboard keys fire their events wherever the keys go, and a handler that takes
         // one over leaves the element's own copying or pasting undone
-        if command
-            && !modifiers.alt
-            && matches!(shortcut.as_str(), "c" | "x" | "v")
-            && self.clipboard_shortcut(focused, &shortcut)?
-        {
-            return Ok(true);
+        if command && !modifiers.alt && matches!(shortcut.as_str(), "c" | "x" | "v") {
+            if self.clipboard_shortcut(focused, &shortcut)? {
+                return Ok(true);
+            }
+            if shortcut == "c" && !self.is_text_control(focused) {
+                return self.copy_selection(false);
+            }
         }
         if self.is_select(focused) {
             return self.press_select_key(focused, key, modifiers);

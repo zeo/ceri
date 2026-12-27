@@ -5016,7 +5016,7 @@ impl ScriptRuntime {
                     Some(value) => self.coerce_string(value)?,
                 };
                 Value::Bool(
-                    self.editing_in(node, |runtime| runtime.exec_command(&command, &value))?,
+                    self.editing_in(node, |runtime| runtime.exec_command(node, &command, &value))?,
                 )
             }
             ("queryCommandSupported", Access::Call) | ("queryCommandEnabled", Access::Call) => {

@@ -1270,6 +1270,26 @@ impl ScriptRuntime {
                 .borrow_mut()
                 .replace_data(at.node, at.offset - 1, 1, " ");
         }
+        // keep leading and repeated spaces visible when a paste inserts a whole line at once
+        let protected;
+        let text = if collapses && (text.starts_with(' ') || text.contains("  ")) {
+            let mut space = text.starts_with(' ')
+                && match at.offset.checked_sub(1) {
+                    Some(index) => is_space(units[index]),
+                    None => !self.goes_on(host, at, false),
+                };
+            protected = text
+                .chars()
+                .map(|ch| {
+                    let ch = if space && ch == ' ' { '\u{a0}' } else { ch };
+                    space = ch == ' ';
+                    ch
+                })
+                .collect::<String>();
+            protected.as_str()
+        } else {
+            text
+        };
         self.document
             .borrow_mut()
             .replace_data(at.node, at.offset, usize::from(held_open), text);
@@ -2108,7 +2128,7 @@ impl ScriptRuntime {
                     }
                     return Ok(true);
                 }
-                "x" => return self.cut_from_host(),
+                "x" => return self.copy_selection(true),
                 "v" => return self.paste_into_host(),
                 "b" => format_named("bold"),
                 "i" => format_named("italic"),
@@ -2315,7 +2335,30 @@ impl ScriptRuntime {
         Ok(edited)
     }
 
-    fn cut_from_host(&mut self) -> Result<bool, ScriptError> {
+    fn clipboard_text(&mut self, range: LiveRange) -> String {
+        if let Some(text) = self.in_frame(range.start.node, |runtime| runtime.clipboard_text(range))
+        {
+            return text;
+        }
+        let Some(layout) = self.measure_layout() else {
+            return self.selected_text(range);
+        };
+        let document = self.document.borrow();
+        let Some((start, end)) = document
+            .boundary_text_position(range.start)
+            .zip(document.boundary_text_position(range.end))
+        else {
+            return String::new();
+        };
+        // selecting a br alone spans no characters in the document's flat text
+        if start == end {
+            drop(document);
+            return self.selected_text(range);
+        }
+        crate::selection::ProseText::new(&layout, &document).text_between(start, end)
+    }
+
+    pub(super) fn copy_selection(&mut self, cut: bool) -> Result<bool, ScriptError> {
         let Some(range) = self.current_selection().range().map(|range| range.get()) else {
             return Ok(false);
         };
@@ -2323,11 +2366,18 @@ impl ScriptRuntime {
             return Ok(false);
         };
         if Self::is_collapsed(range) {
-            return Ok(true);
+            return Ok(cut);
+        }
+        let text = self.clipboard_text(range);
+        if text.is_empty() && !cut {
+            return Ok(false);
         }
         clipboard
-            .write_text(&self.range_text(range))
+            .write_text(&text)
             .map_err(|error| runtime_error(format!("clipboard write failed: {error}")))?;
+        if !cut {
+            return Ok(true);
+        }
         let cut = Edit::Delete {
             forward: false,
             word: false,
@@ -2395,7 +2445,7 @@ impl ScriptRuntime {
             word: false,
         };
         let (edit, input_type, data) = match command {
-            "cut" => return self.cut_from_host(),
+            "cut" => return self.copy_selection(true),
             "selectall" => {
                 self.select_host_contents(host);
                 return Ok(true);
