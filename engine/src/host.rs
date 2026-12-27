@@ -10428,8 +10428,13 @@ b
         let mut host = EngineHost::new(
             Browser::new(bundle(
                 "<script>globalThis.frames = 0; globalThis.timers = 0;\
-                 const frame = () => { frames++; requestAnimationFrame(frame); };\
-                 requestAnimationFrame(frame); requestAnimationFrame(() => frames += 100);\
+                 const stamps = [];\
+                 const frame = t => {\
+                     frames++; stamps.push(t, document.timeline.currentTime);\
+                     requestAnimationFrame(frame);\
+                 };\
+                 requestAnimationFrame(frame);\
+                 requestAnimationFrame(t => { frames += 100; stamps.push(t); });\
                  setInterval(() => timers++, 20);</script>",
             )),
             Size {
@@ -10446,9 +10451,16 @@ b
         };
         host.tick(100).expect("a tick should run");
         assert_eq!(seen(&mut host), "101,5");
-        // the frame asked for during the last one was due long ago, and runs alone
+        assert_eq!(host.evaluate("stamps.join()").unwrap(), "100,100,100");
+        // the frame requested during a late frame waits for the next refresh
         host.tick(1).expect("a tick should run");
+        assert_eq!(seen(&mut host), "101,5");
+        host.tick(15).expect("a tick should run");
         assert_eq!(seen(&mut host), "102,5");
+        assert_eq!(
+            host.evaluate("stamps.join()").unwrap(),
+            "100,100,100,116,116"
+        );
         host.input(InputEvent::AdvanceTime(100))
             .expect("the clock should advance");
         assert_eq!(seen(&mut host), "108,10");

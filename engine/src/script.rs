@@ -6880,6 +6880,8 @@ impl ScriptRuntime {
                 && next_frame.is_none()
                 && matches!(self.tasks[index].kind, TaskKind::AnimationFrame)
             {
+                // all callbacks share this frame's time, even when their deadlines have passed
+                self.clock = target;
                 next_frame = Some(self.next_task_id);
             }
             // the tasks left over stay due, and the window gets to draw and to hear input
