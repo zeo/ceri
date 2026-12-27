@@ -18920,6 +18920,8 @@ mod tests {
             }],
             fonts: None,
             followed_scrollers: Vec::new(),
+            scroll_paths: Default::default(),
+            marker_sources: Vec::new(),
             topmost_modal: None,
         };
 
@@ -19883,6 +19885,8 @@ mod tests {
             prose_selections: Vec::new(),
             fonts: None,
             followed_scrollers: Vec::new(),
+            scroll_paths: Default::default(),
+            marker_sources: Vec::new(),
             topmost_modal: None,
         };
         let canvas = paint(&document);
@@ -20092,6 +20096,8 @@ mod tests {
             prose_selections: Vec::new(),
             fonts: None,
             followed_scrollers: Vec::new(),
+            scroll_paths: Default::default(),
+            marker_sources: Vec::new(),
             topmost_modal: None,
         };
         let canvas = paint(&document);

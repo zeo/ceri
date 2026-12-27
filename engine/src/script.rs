@@ -5971,7 +5971,7 @@ impl ScriptRuntime {
     pub(super) fn scroll_position(&mut self, node: NodeId) -> (f32, f32) {
         let node = self.scroller_of(node);
         let asked = self.scroll_offset(node);
-        if asked == (0.0, 0.0) {
+        if asked == (0.0, 0.0) && !self.tracked_scroller(node) {
             return asked;
         }
         settled_scroll(asked, self.scroll_range(node))
@@ -6026,8 +6026,11 @@ impl ScriptRuntime {
         smooth: Option<bool>,
     ) {
         let node = self.scroller_of(node);
-        // every scroller can be at its start, so staying there needs no layout
-        if offset == (0.0, 0.0) && self.scroll_offset(node) == offset {
+        // layout can move a snapped item even when it started at zero
+        if offset == (0.0, 0.0)
+            && self.scroll_offset(node) == offset
+            && !self.tracked_scroller(node)
+        {
             self.smooth_scrolls.remove(&node);
             return;
         }

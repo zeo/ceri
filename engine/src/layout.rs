@@ -580,6 +580,7 @@ impl Anchoring {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SnapTargetPoint {
+    node: NodeId,
     pub(crate) x: Option<f32>,
     pub(crate) y: Option<f32>,
     pub(crate) x_range: (f32, f32),
@@ -629,6 +630,8 @@ pub struct LayoutDocument {
     pub(crate) fonts: Option<LayoutFonts>,
     // the scrollers whose offsets drive animations
     pub(crate) followed_scrollers: Vec<NodeId>,
+    pub(crate) scroll_paths: BTreeMap<NodeId, Vec<usize>>,
+    pub(crate) marker_sources: Vec<crate::image::ImageSource>,
     // topmost open modal dialog in the top layer so content outside it is inert to hit-testing
     pub(crate) topmost_modal: Option<NodeId>,
     // the root font and viewport the layout resolved rem and viewport units against, which
@@ -3068,6 +3071,18 @@ pub fn layout_with_state(
     viewport: Size,
     style_state: &StyleState,
 ) -> LayoutDocument {
+    let mut layout = layout_for_scroll(document, stylesheet, viewport, style_state);
+    layout.finish_scroll();
+    layout
+}
+
+// the runtime settles the scroll anchor before placing the contents of plain scrollers
+pub(crate) fn layout_for_scroll(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    viewport: Size,
+    style_state: &StyleState,
+) -> LayoutDocument {
     crate::host::between::pause();
     let layout = lay_out_document(document, stylesheet, viewport, style_state);
     // a box as wide as its content widens by the scrollbar it turned out to need
@@ -3291,7 +3306,11 @@ fn lay_out_document(
         root.has_auto_visibility = flags.has_auto_visibility;
         root.has_anchor_data = flags.has_anchor_data;
         root.has_motion_path = flags.has_motion_path;
-        flush_child_shifts(root, (0.0, 0.0));
+        root.child_shift = (0.0, 0.0);
+        root.has_child_shift = flags.has_child_shift;
+        if style_state.scroll_offsets.is_empty() || !can_shift_contents(root) {
+            flush_child_shifts(root, (0.0, 0.0));
+        }
         // the viewport takes its direction from the body
         let html = root.children.iter().find(|child| child.tag == "html");
         root.from_right = html.is_some_and(|html| {
@@ -3355,6 +3374,11 @@ fn lay_out_document(
         }
     });
     let effective_viewport = scrollport_beside(bars);
+    let has_scroll_timeline =
+        stylesheet.has_scroll_timelines() || document.has_inline_scroll_timeline();
+    if root.has_child_shift && (has_scroll_timeline || !can_shift_contents(&root)) {
+        flush_child_shifts(&mut root, (0.0, 0.0));
+    }
     if root.has_anchor_data {
         resolve_anchor_positioning(
             &mut root,
@@ -3365,8 +3389,6 @@ fn lay_out_document(
             root_font,
         );
     }
-    let has_scroll_timeline =
-        stylesheet.has_scroll_timelines() || document.has_inline_scroll_timeline();
     let mut motion_resolved = false;
     let mut followed_scrollers = Vec::new();
     if has_scroll_timeline && !style_state.reduced_motion {
@@ -3394,10 +3416,52 @@ fn lay_out_document(
         style_state.top_layer.iter().rev().copied().find(|node| {
             !style_state.popovers.contains(node) && Some(*node) != style_state.fullscreen
         });
+    fn index(
+        layout: &LayoutBox,
+        state: &StyleState,
+        path: &mut Vec<usize>,
+        scroll_paths: &mut BTreeMap<NodeId, Vec<usize>>,
+        markers: &mut Vec<crate::image::ImageSource>,
+    ) {
+        if layout
+            .scroll_snap
+            .as_ref()
+            .is_some_and(|s| !s.targets.is_empty())
+            || ((matches!(layout.overflow, Overflow::Auto | Overflow::Hidden)
+                || layout.is_document())
+                && state.scroll_offsets.contains_key(&layout.node))
+        {
+            scroll_paths
+                .entry(layout.node)
+                .or_insert_with(|| path.clone());
+        }
+        if let Some(layer) = layout.backgrounds.first()
+            && (layer.replaces || matches!(layout.tag.as_str(), "::marker" | "::picture"))
+            && let crate::css::LayerImage::Url(source) = &layer.image
+        {
+            markers.push(*source);
+        }
+        for (i, child) in layout.children.iter().enumerate() {
+            path.push(i);
+            index(child, state, path, scroll_paths, markers);
+            path.pop();
+        }
+    }
+    let mut scroll_paths = BTreeMap::new();
+    let mut marker_sources = Vec::new();
+    index(
+        &root,
+        style_state,
+        &mut Vec::new(),
+        &mut scroll_paths,
+        &mut marker_sources,
+    );
     LayoutDocument {
         viewport,
         root,
         canvas_base,
+        scroll_paths,
+        marker_sources,
         images: Vec::new(),
         prose_selections: Vec::new(),
         fonts: Some(LayoutFonts(crate::font::active_fonts())),
@@ -5616,6 +5680,9 @@ fn resolve_scroll_driven_animations(
     root.has_motion_path = flags.has_motion_path;
     flush_child_shifts(root, (0.0, 0.0));
     finalize_scroll(root, ResolvedEdges::default(), true, 0.0, style_state);
+    if root.has_child_shift {
+        flush_child_shifts(root, (0.0, 0.0));
+    }
     if root.has_anchor_data {
         resolve_anchor_positioning(
             root,
@@ -8099,7 +8166,16 @@ impl LayoutDocument {
     }
 
     fn scroller(&self, node: NodeId) -> Option<&LayoutBox> {
-        let layout = find_node_box(&self.root, node)?;
+        let layout = self
+            .scroll_paths
+            .get(&node)
+            .and_then(|path| {
+                path.iter().try_fold(&self.root, |parent, &i| {
+                    parent.children.get(i).map(Rc::as_ref)
+                })
+            })
+            .filter(|layout| layout.node == node)
+            .or_else(|| find_node_box(&self.root, node))?;
         if !matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) && !layout.is_document() {
             return None;
         }
@@ -10512,6 +10588,7 @@ fn collect_snap_targets(
                 .flatten();
             if px.is_some() || py.is_some() {
                 out.push(SnapTargetPoint {
+                    node: child.node,
                     x: px.map(|v| v.0),
                     y: py.map(|v| v.0),
                     x_range: px.map_or((0.0, 0.0), |v| v.1),
@@ -10603,6 +10680,51 @@ fn pick_1d_snap(
         Some(val) if (val - req_axis).abs() <= proximity => val,
         _ => req_axis,
     }
+}
+
+// a resize or insertion moves a snap point with its element
+fn retained_snap(
+    before: &LayoutBox,
+    after: &LayoutBox,
+    state: &StyleState,
+) -> Option<(NodeId, (f32, f32))> {
+    let old = before.scroll_snap.as_deref()?;
+    let new = after.scroll_snap.as_deref()?;
+    let (x, y) = before.scroll_offset;
+    let aligned = old.targets.iter().filter_map(|target| {
+        let horizontal = target.x == Some(x)
+            && target.area.bottom() > old.snapport.y + y
+            && target.area.y < old.snapport.bottom() + y;
+        let vertical = target.y == Some(y)
+            && target.area.right() > old.snapport.x + x
+            && target.area.x < old.snapport.right() + x;
+        (horizontal || vertical).then_some((target.node, horizontal, vertical))
+    });
+    let mut fallback = None;
+    for (node, horizontal, vertical) in aligned {
+        let preferred = state.focused == Some(node) || state.target == Some(node);
+        if !preferred && fallback.is_some() {
+            continue;
+        }
+        let Some(next) = new.targets.iter().find(|t| t.node == node) else {
+            continue;
+        };
+        let left = next.x.filter(|_| horizontal);
+        let top = next.y.filter(|_| vertical);
+        if left.is_none() && top.is_none() {
+            continue;
+        }
+        let offset = (
+            left.unwrap_or(after.scroll_offset.0),
+            top.unwrap_or(after.scroll_offset.1),
+        );
+        fallback = Some((node, offset));
+        if preferred || (state.focused.is_none() && state.target.is_none()) {
+            break;
+        }
+    }
+    let (node, offset) = fallback?;
+    Some((node, settle_snap(new, offset, None)))
 }
 
 fn settle_container_scroll_snap(
@@ -11375,8 +11497,8 @@ enum Move {
 }
 
 struct MovedBox {
-    // held so its address stays its
-    from: Rc<LayoutBox>,
+    // two cached moves can share the same source without keeping it alive
+    from: std::rc::Weak<LayoutBox>,
     how: Move,
     to: Rc<LayoutBox>,
 }
@@ -11656,9 +11778,7 @@ impl Drop for KeptPass {
             prune(&mut kept.widths, works);
             prune(&mut kept.table_rows, works);
             prune(&mut kept.table_auto_rows, works);
-            // a box only held here belongs to no answer any more
-            kept.moved
-                .retain(|_, moved| Rc::strong_count(&moved.from) > 1);
+            kept.moved.retain(|_, moved| moved.from.strong_count() > 0);
         });
     }
 }
@@ -23034,6 +23154,8 @@ fn paginate_document(
             prose_selections: Vec::new(),
             fonts: full.fonts.clone(),
             followed_scrollers: Vec::new(),
+            scroll_paths: BTreeMap::new(),
+            marker_sources: Vec::new(),
             topmost_modal: None,
             environment: full.environment,
         }
@@ -32450,9 +32572,28 @@ fn finalize_scroll(
         }
         return;
     }
+    if can_shift_contents(layout) {
+        shift_contents(layout, (-offset.0, -offset.1));
+        return;
+    }
     flush_child_shifts(layout, (0.0, 0.0));
     scroll_contents(layout, contains_absolute, (-offset.0, -offset.1), false);
     stick_contents(layout, padding);
+}
+
+fn can_shift_contents(layout: &LayoutBox) -> bool {
+    !layout.has_sticky
+        && !layout.has_stacking_descendant
+        && !layout.has_anchor_data
+        && !layout.has_auto_visibility
+        && !layout.has_motion_path
+}
+
+fn shift_contents(layout: &mut LayoutBox, shift: (f32, f32)) {
+    translate_text(layout, shift);
+    layout.child_shift.0 += shift.0;
+    layout.child_shift.1 += shift.1;
+    layout.has_child_shift = true;
 }
 
 // settles the sticky boxes a scroller holds where its scroll offset puts them
@@ -32640,8 +32781,13 @@ impl AnchorSearch {
         before: &LayoutBox,
         after: &LayoutBox,
         offset: (f32, f32),
+        pending: (f32, f32),
         contains_absolute: bool,
     ) -> Option<AnchorMatch> {
+        let shift = (
+            pending.0 + after.child_shift.0,
+            pending.1 + after.child_shift.1,
+        );
         for (index, child) in before.children.iter().enumerate() {
             if matches!(child.position, Position::Fixed | Position::Sticky)
                 || (child.position == Position::Absolute && !contains_absolute)
@@ -32681,16 +32827,21 @@ impl AnchorSearch {
             else {
                 continue;
             };
+            // match the order of the final placement even at a rounding boundary
+            let mut next = next.clone();
+            let pending = from_origin(&mut next, shift);
             let suppressed =
                 child.position != next.position || child.anchor_style != next.anchor_style;
             let previous = self.along(child.visual_offset);
             let current = self.along(next.visual_offset);
             if (!candidate || visible != bounds)
                 && descend
+                && !is_scroll_container_box(&next)
                 && let Some(mut found) = self.select(
                     child,
-                    next,
+                    &next,
                     visual,
+                    pending,
                     contains_absolute || child.anchoring.contains_absolute(),
                 )
             {
@@ -32703,7 +32854,7 @@ impl AnchorSearch {
                 return Some(AnchorMatch {
                     node: child.node,
                     previous: self.start(child.rect) + previous,
-                    current: self.start(next.rect) + current,
+                    current: self.start(translate_rect(next.rect, pending)) + current,
                     suppressed,
                 });
             }
@@ -32713,79 +32864,140 @@ impl AnchorSearch {
 }
 
 impl LayoutDocument {
+    pub(crate) fn finish_scroll(&mut self) {
+        if self.root.has_child_shift {
+            flush_child_shifts(&mut self.root, (0.0, 0.0));
+        }
+    }
+
     pub(crate) fn scroll_adjustment(
         &self,
         document: &Document,
         previous: &Self,
         node: NodeId,
-        asked: (f32, f32),
         preferred: Option<NodeId>,
-    ) -> Option<(NodeId, (f32, f32))> {
+        prior: &StyleState,
+        state: &StyleState,
+    ) -> Option<(NodeId, Option<(f32, f32)>)> {
         let before = previous.scroller(node)?;
         let after = self.scroller(node)?;
-        let style = before.anchor_style.as_ref()?;
-        let vertical = style.writing_mode.is_vertical();
-        let requested = scroll_span(before).clamp(asked);
-        if requested != asked
-            || (if vertical { requested.0 } else { requested.1 }) == 0.0
-            || style.overflow_anchor_none
-            || before.position != after.position
-            || before.anchor_style != after.anchor_style
-            || before.scroll_snap.as_ref().is_some_and(|snap| {
-                snap.snap_type.axis.axes(snap.writing_mode)[usize::from(!vertical)]
-            })
-        {
-            return None;
-        }
-        // a scrollTop read can settle the offset without having moved the old boxes
-        let mut port = overflow_clip_rect(before);
-        if let Some(snap) = before.scroll_snap.as_deref() {
-            port = scroll_padded(port, snap);
-        }
-        let mut search = AnchorSearch {
-            port: translate_rect(
-                port,
-                (
-                    requested.0 - before.scroll_offset.0,
-                    requested.1 - before.scroll_offset.1,
-                ),
-            ),
-            vertical,
-            from_right: style.writing_mode.is_vertical_rl(),
-            preferred,
-            ancestors: Default::default(),
-        };
-        let contains = before.is_document() || before.anchoring.contains_absolute();
-        if let Some(id) = preferred {
-            add_all_above(document, id, &mut search.ancestors);
-        }
-        let anchor = search
-            .select(before, after, (0., 0.), contains)
-            .or_else(|| {
-                search.preferred.take()?;
-                search.select(before, after, (0., 0.), contains)
-            })?;
-        if anchor.suppressed {
-            return None;
-        }
-        // rounding each movement independently accumulates drift on fractional scales
-        let scale = crate::font::device_scale();
-        let edge = |position: f32, scroller: &LayoutBox| {
-            let offset =
-                position - search.start(scroller.rect) + search.along(scroller.scroll_offset);
-            (offset * scale).round()
-        };
-        let delta = (edge(anchor.current, after) - edge(anchor.previous, before)) / scale;
-        if delta != 0.0 && changed_flow(before, after) {
-            return None;
-        }
-        let proposed = if vertical {
-            (requested.0 + delta, requested.1)
+        let requested = |s: &StyleState| s.scroll_offsets.get(&node).copied().unwrap_or_default();
+        let asked = requested(state);
+        let snapped = if requested(prior) == asked || before.scroll_offset == asked {
+            retained_snap(before, after, state)
         } else {
-            (requested.0, requested.1 + delta)
+            None
         };
-        Some((anchor.node, scroll_span(after).clamp(proposed)))
+        let anchored = anchor_adjustment(document, before, after, asked, preferred);
+        let (anchor, offset) = match (snapped, anchored) {
+            (Some((_, snap)), Some((node, pos))) => {
+                let vertical = before.anchor_style.as_ref()?.writing_mode.is_vertical();
+                (
+                    node,
+                    if vertical {
+                        (pos.0, snap.1)
+                    } else {
+                        (snap.0, pos.1)
+                    },
+                )
+            }
+            (Some(found), None) | (None, Some(found)) => found,
+            (None, None) => return None,
+        };
+        Some((
+            anchor,
+            (offset != asked || offset != after.scroll_offset).then_some(offset),
+        ))
     }
+
+    pub(crate) fn apply_scroll_adjustment(&mut self, node: NodeId, offset: (f32, f32)) -> bool {
+        if self.root.has_anchor_data {
+            return false;
+        }
+        let Some(path) = self.scroll_paths.get(&node) else {
+            return false;
+        };
+        let mut layout = &mut self.root;
+        for &i in path {
+            layout.cached_extent.clear();
+            layout = Rc::make_mut(&mut layout.children[i]);
+        }
+        move_scroll(layout, offset, Some(&self.followed_scrollers))
+    }
+}
+
+fn anchor_adjustment(
+    document: &Document,
+    before: &LayoutBox,
+    after: &LayoutBox,
+    asked: (f32, f32),
+    preferred: Option<NodeId>,
+) -> Option<(NodeId, (f32, f32))> {
+    let style = before.anchor_style.as_ref()?;
+    let vertical = style.writing_mode.is_vertical();
+    let requested = scroll_span(before).clamp(asked);
+    if requested != asked
+        || (if vertical { requested.0 } else { requested.1 }) == 0.0
+        || style.overflow_anchor_none
+        || before.position != after.position
+        || before.anchor_style != after.anchor_style
+        || (before.scroll_snap.is_some()
+            && after.scroll_snap.as_ref().is_some_and(|snap| {
+                snap.snap_type.axis.axes(snap.writing_mode)[usize::from(!vertical)]
+            }))
+    {
+        return None;
+    }
+    // a scrollTop read can settle the offset without having moved the old boxes
+    let mut port = overflow_clip_rect(before);
+    if let Some(snap) = before.scroll_snap.as_deref() {
+        port = scroll_padded(port, snap);
+    }
+    let mut search = AnchorSearch {
+        port: translate_rect(
+            port,
+            (
+                requested.0 - before.scroll_offset.0,
+                requested.1 - before.scroll_offset.1,
+            ),
+        ),
+        vertical,
+        from_right: style.writing_mode.is_vertical_rl(),
+        preferred,
+        ancestors: Default::default(),
+    };
+    let contains = before.is_document() || before.anchoring.contains_absolute();
+    if let Some(id) = preferred {
+        add_all_above(document, id, &mut search.ancestors);
+    }
+    let anchor = search
+        .select(before, after, (0., 0.), (0., 0.), contains)
+        .or_else(|| {
+            search.preferred.take()?;
+            search.select(before, after, (0., 0.), (0., 0.), contains)
+        })?;
+    if anchor.suppressed {
+        return None;
+    }
+    // rounding each movement independently accumulates drift on fractional scales
+    let scale = crate::font::device_scale();
+    let edge = |position: f32, scroller: &LayoutBox| {
+        let offset = position - search.start(scroller.rect) + search.along(scroller.scroll_offset);
+        (offset * scale).round()
+    };
+    let delta = (edge(anchor.current, after) - edge(anchor.previous, before)) / scale;
+    if delta != 0.0 && changed_flow(before, after) {
+        return None;
+    }
+    let proposed = if vertical {
+        (requested.0 + delta, requested.1)
+    } else {
+        (requested.0, requested.1 + delta)
+    };
+    Some((
+        anchor.node,
+        settle_container_scroll_snap(after, proposed, scroll_span(after), None),
+    ))
 }
 
 // what laying out again with only the scroll offsets changed would give, by moving each
@@ -32794,16 +33006,40 @@ pub(crate) fn rescroll(
     document: &LayoutDocument,
     offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
 ) -> Option<LayoutDocument> {
+    if document.root.has_anchor_data {
+        return None;
+    }
     let mut moved = document.clone();
-    rescroll_in_place(&mut moved, offsets).then_some(moved)
+    scroll_boxes(&mut moved, offsets, true).then_some(moved)
 }
 
-// a failed move may have moved earlier boxes, so the caller must discard the result
-pub(crate) fn rescroll_in_place(
-    document: &mut LayoutDocument,
-    offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
-) -> bool {
-    !document.root.has_anchor_data && scroll_boxes(document, offsets, true)
+fn move_scroll(layout: &mut LayoutBox, offset: (f32, f32), exact: Option<&[NodeId]>) -> bool {
+    if offset != layout.scroll_offset {
+        let follows = |followed: &[NodeId]| {
+            followed.contains(&layout.node)
+                || (layout.children.iter()).any(|child| child.has_auto_visibility)
+        };
+        if exact.is_some_and(follows) {
+            return false;
+        }
+        let port = unstick_contents(&mut layout.children);
+        let shift = (
+            layout.scroll_offset.0 - offset.0,
+            layout.scroll_offset.1 - offset.1,
+        );
+        layout.cached_extent.clear();
+        let contains = layout.anchoring.contains_absolute() || layout.is_document();
+        if layout.has_child_shift && can_shift_contents(layout) {
+            shift_contents(layout, shift);
+        } else {
+            scroll_contents(layout, contains, shift, exact.is_none());
+        }
+        layout.scroll_offset = offset;
+        if let Some(port) = port {
+            stick_contents(layout, port);
+        }
+    }
+    true
 }
 
 // the same for a frame shown until the page has its next one ready: what follows a scroll by
@@ -32856,26 +33092,8 @@ fn scroll_boxes(
                 scroll_span(layout),
                 Some(layout.scroll_offset),
             );
-            if offset != layout.scroll_offset {
-                let follows = |followed: &[NodeId]| {
-                    followed.contains(&layout.node)
-                        || (layout.children.iter()).any(|child| child.has_auto_visibility)
-                };
-                if exact.is_some_and(follows) {
-                    return false;
-                }
-                let port = unstick_contents(&mut layout.children);
-                let shift = (
-                    layout.scroll_offset.0 - offset.0,
-                    layout.scroll_offset.1 - offset.1,
-                );
-                layout.cached_extent.clear();
-                let contains = layout.anchoring.contains_absolute() || layout.is_document();
-                scroll_contents(layout, contains, shift, exact.is_none());
-                layout.scroll_offset = offset;
-                if let Some(port) = port {
-                    stick_contents(layout, port);
-                }
+            if !move_scroll(layout, offset, exact) {
+                return false;
             }
         }
         for child in &mut layout.children {
@@ -33201,11 +33419,11 @@ fn move_shared(layout: &mut Rc<LayoutBox>, how: Move, apply: impl Fn(&mut Layout
         *layout = known;
         return;
     }
-    let from = layout.clone();
+    let from = Rc::downgrade(layout);
     apply(Rc::make_mut(layout));
     KEPT.with(|kept| {
         let kept = &mut *kept.borrow_mut();
-        if kept.pass.is_some() && kept.under.is_some() {
+        if kept.under.is_some() && (kept.pass.is_some() || matches!(how, Move::Flush(_))) {
             let to = layout.clone();
             kept.moved.insert(key, MovedBox { from, how, to });
         }
@@ -33234,6 +33452,34 @@ fn translate_layout_box(layout: &mut LayoutBox, offset_x: f32, offset_y: f32) {
     }
 }
 
+// a kept box can move in flow by exactly the amount its parent scrolls
+fn from_origin(child: &mut Rc<LayoutBox>, shift: (f32, f32)) -> (f32, f32) {
+    if !child.has_child_shift || shift == (0.0, 0.0) || child.children.is_empty() {
+        return shift;
+    }
+    KEPT.with_borrow(|kept| {
+        let Some(entries) = kept.boxes.get(&(child.node, None)) else {
+            return shift;
+        };
+        for entry in entries {
+            if let Some(origin) = &entry.answer.origin
+                && !Rc::ptr_eq(&origin.layout, child)
+                && entry
+                    .answer
+                    .layout
+                    .as_ref()
+                    .is_some_and(|here| Rc::ptr_eq(here, child))
+            {
+                let here = entry.inputs.spot();
+                let delta = |i: usize| f32::from_bits(here.0[i]) - f32::from_bits(origin.spot.0[i]);
+                *child = origin.layout.clone();
+                return (shift.0 + delta(0), shift.1 + delta(1));
+            }
+        }
+        shift
+    })
+}
+
 // applies deferred flex/grid/table translations in one top-down pass so nested containers do
 // not deep-clone shared children at every level
 fn flush_child_shifts(layout: &mut LayoutBox, shift: (f32, f32)) {
@@ -33255,10 +33501,11 @@ fn flush_child_shifts(layout: &mut LayoutBox, shift: (f32, f32)) {
     layout.child_shift = (0.0, 0.0);
     layout.has_child_shift = false;
     let moves = child_shift != (0.0, 0.0);
-    let how = Move::Flush([child_shift.0.to_bits(), child_shift.1.to_bits()]);
     for child in &mut layout.children {
         if moves || child.has_child_shift {
-            move_shared(child, how, |child| flush_child_shifts(child, child_shift));
+            let shift = from_origin(child, child_shift);
+            let how = Move::Flush([shift.0.to_bits(), shift.1.to_bits()]);
+            move_shared(child, how, |child| flush_child_shifts(child, shift));
         }
     }
 }

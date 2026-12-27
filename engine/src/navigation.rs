@@ -5,7 +5,7 @@ use crate::font::FontSet;
 use crate::host::InputEvent;
 use crate::image::{Image, Natural};
 use crate::layout::{
-    ImageLayer, LayoutDocument, RangeDrag, Size, ThumbDrag, layout_with_state as build_layout,
+    ImageLayer, LayoutDocument, RangeDrag, Size, ThumbDrag, layout_for_scroll as build_layout,
 };
 use crate::paint::Canvas;
 use crate::script::cors::ElementLoad;
@@ -6260,7 +6260,7 @@ impl Browser {
         let measured = page
             .runtime
             .measured_layout(sheet_id.clone(), &style_state)
-            .filter(|(layout, ..)| unsized_markers(&layout.root, &style_state).is_empty());
+            .filter(|(layout, ..)| markers_sized(layout, &style_state));
         let reused = measured.is_some();
         let (mut layout, motion, wake_at, timeless) = match measured {
             Some((layout, wake_at, motion)) => {
@@ -6743,7 +6743,7 @@ impl Browser {
             return;
         };
         // a marker takes the size of its picture
-        if unsized_markers(&cached.layout.root, &cached.key.state).is_empty() {
+        if markers_sized(&cached.layout, &cached.key.state) {
             self.attach_image_layers(page, base, document, &mut cached.layout);
             cached.generation = next_generation();
             *self.layout_cache.borrow_mut() = Some(cached);
@@ -8454,23 +8454,11 @@ fn animation_layers(page: &Page, layout: &LayoutDocument) -> Vec<ImageLayer> {
 }
 
 // the pictures of list markers and content laid out before their sizes were known
-fn unsized_markers(
-    layout: &crate::layout::LayoutBox,
-    state: &StyleState,
-) -> Vec<crate::image::ImageSource> {
-    let mut sources = Vec::new();
-    let mut stack = vec![layout];
-    while let Some(layout) = stack.pop() {
-        if let Some(layer) = layout.backgrounds.first()
-            && (layer.replaces || matches!(layout.tag.as_str(), "::marker" | "::picture"))
-            && let crate::css::LayerImage::Url(source) = &layer.image
-            && !state.marker_images.contains_key(source)
-        {
-            sources.push(*source);
-        }
-        stack.extend(layout.children.iter().map(|child| &**child));
-    }
-    sources
+fn markers_sized(layout: &LayoutDocument, state: &StyleState) -> bool {
+    layout
+        .marker_sources
+        .iter()
+        .all(|source| state.marker_images.contains_key(source))
 }
 
 // asks for the size of each picture not yet sized, none where it is not known yet, and answers
@@ -8481,7 +8469,10 @@ pub(crate) fn size_markers(
     load: impl Fn(&str) -> Option<Option<Natural>>,
 ) -> bool {
     let mut sized = false;
-    for source in unsized_markers(&layout.root, state) {
+    for &source in &layout.marker_sources {
+        if state.marker_images.contains_key(&source) {
+            continue;
+        }
         let natural = crate::image::image_source_url(source).map_or(Some(None), |url| load(&url));
         if let Some(natural) = natural {
             state.marker_images.make_mut().insert(source, natural);
@@ -20872,6 +20863,222 @@ b</code></pre>
                 .unwrap(),
             "166,166"
         );
+    }
+
+    #[test]
+    fn anchored_rows_keep_their_boxes_when_flow_and_scroll_cancel() {
+        let mut browser = scrolling_page(
+            "<section id=feed style='height:80px;overflow:auto'>
+             <header id=cover style='height:120px'></header>
+             <main id=posts><div style='height:48px'>first</div>
+             <div id=story style='height:48px'>second</div>
+             <div style='height:200px'>third</div></main></section>",
+        );
+        let document = browser.document().unwrap();
+        let feed = document.borrow().find_element_by_id("feed").unwrap();
+        let story = document.borrow().find_element_by_id("story").unwrap();
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        browser
+            .evaluate_script("$('feed').scrollTop = 168")
+            .unwrap();
+        let mut previous = None;
+        for height in [200, 80, 120, 160] {
+            let value = browser
+                .evaluate_script(&format!(
+                    "$('cover').style.height = '{height}px';
+                 [$('story').getBoundingClientRect().top, $('feed').scrollTop].join()"
+                ))
+                .unwrap();
+            assert_eq!(value, format!("8,{}", height + 48));
+            let layout = browser.layout(viewport).unwrap();
+            let posts = &find_node_box(&layout.root, feed).unwrap().children[1];
+            assert_eq!(posts.children[1].rect.y, 8.0);
+            assert_eq!(layout.hit_test(20.0, 40.0), Some(story));
+            if let Some(known) = previous.as_ref() {
+                assert!(Rc::ptr_eq(known, posts));
+            }
+            previous = Some(posts.clone());
+        }
+        browser
+            .evaluate_script("$('story').textContent = 'updated'")
+            .unwrap();
+        let layout = browser.layout(viewport).unwrap();
+        let posts = &find_node_box(&layout.root, feed).unwrap().children[1];
+        assert!(!Rc::ptr_eq(previous.as_ref().unwrap(), posts));
+        assert_eq!(posts.children[1].text[0].text, "updated");
+    }
+
+    #[test]
+    fn snap_follows_the_same_post_when_a_nested_list_moves() {
+        for display in ["flex", "grid"] {
+            let mut browser = scrolling_page(&format!(
+                "<style>body{{margin:0}}section{{display:{display};align-items:end;height:200px}}
+                 main{{height:120px;width:240px;overflow:auto;scroll-snap-type:y mandatory}}
+                 article{{height:48px;scroll-snap-align:start}}</style>
+                 <header id=hero style='height:160px'></header>
+                 <section><main id=feed><aside id=cover style='height:160px'></aside>
+                 <div id=posts></div></main></section><footer style='height:1400px'></footer>"
+            ));
+            let result = browser.evaluate_script(
+                "const feed = $('feed'), posts = $('posts');
+                 posts.innerHTML = '<article>story</article>'.repeat(20);
+                 const target = posts.children[3];
+                 const position = () => [scrollY, feed.scrollTop, target.getBoundingClientRect().top,
+                    document.elementFromPoint(20, 95) === target].join();
+                 scrollTo(0,160);
+                 feed.scrollTop = 304;
+                 const seen = [position()];
+                 $('cover').style.height = '236px';
+                 $('hero').style.height = '200px';
+                 seen.push(position());
+                 $('cover').style.height = '120px';
+                 $('hero').style.height = '88px';
+                 seen.push(position());
+                 seen.join('/')"
+            ).unwrap();
+            assert_eq!(
+                result, "160,304,80,true/200,380,80,true/88,264,80,true",
+                "{display}"
+            );
+        }
+    }
+
+    #[test]
+    fn snap_follows_a_horizontal_item_across_insertion_and_removal() {
+        let mut browser = scrolling_page(
+            "<style>main{display:flex;width:180px;height:60px;overflow:auto;
+              scroll-snap-type:x mandatory;overflow-anchor:none}
+             article{flex:none;width:120px;scroll-snap-align:start}</style>
+             <main id=feed></main>",
+        );
+        let value = browser
+            .evaluate_script(
+                "const feed = $('feed');
+             feed.innerHTML = '<article>post</article>'.repeat(8);
+             const first = feed.firstElementChild;
+             feed.getBoundingClientRect();
+             const item = document.createElement('article');
+             feed.insertBefore(item, first);
+             const top = [feed.scrollLeft, first.getBoundingClientRect().left].join();
+             item.remove();
+             const reset = feed.scrollLeft;
+             const target = feed.children[3];
+             const position = () => [feed.scrollLeft, target.getBoundingClientRect().left].join();
+             feed.scrollLeft = 360;
+             const seen = [position()];
+             feed.insertBefore(item, feed.firstElementChild);
+             seen.push(position());
+             item.remove();
+             seen.push(position());
+             feed.scrollLeft = 120;
+             seen.push(position());
+             [top, reset, ...seen].join('/')",
+            )
+            .unwrap();
+        assert_eq!(value, "120,8/0/360,8/480,8/360,8/120,248");
+    }
+
+    #[test]
+    fn snapping_across_the_page_keeps_the_vertical_anchor() {
+        let mut browser = scrolling_page(
+            "<style>main{display:flex;width:180px;height:80px;overflow:auto;scroll-snap-type:x mandatory}
+             article{flex:none;width:120px;height:450px;scroll-snap-align:start}
+             header{height:160px}div{height:36px}</style><main id=feed></main>",
+        );
+        let value = browser.evaluate_script(
+            "const feed = $('feed');
+             feed.innerHTML = '<article><header>headline</header><div>body</div></article>'.repeat(6);
+             const post = feed.children[1], story = post.lastElementChild;
+             const pos = () => [feed.scrollLeft, feed.scrollTop, story.getBoundingClientRect().top].join();
+             feed.scrollLeft = 120;
+             feed.scrollTop = 160;
+             const seen = [pos()];
+             post.firstElementChild.style.height = '200px';
+             seen.push(pos());
+             feed.insertBefore(document.createElement('article'), feed.firstElementChild);
+             post.firstElementChild.style.height = '172px';
+             seen.push(pos());
+             seen.join('/')"
+        ).unwrap();
+        assert_eq!(value, "120,160,8/120,200,8/240,172,8");
+    }
+
+    #[test]
+    fn resnapping_passes_inserted_stops_after_settling_a_scroll() {
+        let mut browser = scrolling_page(
+            "<style>main{width:200px;height:96px;overflow:auto;scroll-snap-type:y mandatory;overflow-anchor:none}
+             p{margin:0;height:48px;scroll-snap-align:start;scroll-snap-stop:always}</style>
+             <main id=feed></main>",
+        );
+        browser
+            .evaluate_script(
+                "const feed = $('feed');
+             feed.innerHTML = '<p>post</p>'.repeat(12);
+             const post = feed.children[1];
+             feed.scrollTop = 50;",
+            )
+            .unwrap();
+        browser
+            .settle_scroll(Size {
+                width: 400.0,
+                height: 300.0,
+            })
+            .unwrap();
+        let value = browser
+            .evaluate_script(
+                "for (let i=0; i<3; i++) feed.insertBefore(document.createElement('p'), post);
+             [feed.scrollTop,post.getBoundingClientRect().top].join()",
+            )
+            .unwrap();
+        assert_eq!(value, "192,8");
+    }
+
+    #[test]
+    fn focus_breaks_a_tie_at_the_last_snap_position() {
+        let mut browser = scrolling_page(
+            "<style>main{width:200px;height:144px;overflow:auto;scroll-snap-type:y mandatory;overflow-anchor:none}
+             p{margin:0;height:48px;scroll-snap-align:start}</style><main id=feed></main>",
+        );
+        let value = browser.evaluate_script(
+            "const feed = $('feed');
+             feed.innerHTML = '<p tabindex=0>post</p>'.repeat(12);
+             const last = feed.lastElementChild;
+             last.focus({preventScroll:true});
+             feed.scrollTop = 528;
+             const start = feed.scrollTop;
+             for (let i=0; i<5; i++) feed.appendChild(document.createElement('p'));
+             [start,feed.scrollTop,last.getBoundingClientRect().top,document.activeElement===last].join()"
+        ).unwrap();
+        assert_eq!(value, "432,528,8,true");
+    }
+
+    #[test]
+    fn layout_below_a_fractionally_moved_row_does_not_change_its_scroll() {
+        let mut browser = scrolling_page(
+            "<section id=feed style='height:80px;overflow:auto'><header id=cover style='height:99.4px'></header>
+             <main><div style='height:60px'></div><div id=story style='height:48px'>story</div></main>
+             <footer id=tail style='height:200px'></footer></section>",
+        );
+        let value = browser
+            .evaluate_script(
+                "const feed = $('feed'), story = $('story'), tail = $('tail');
+             feed.scrollTop = 160;
+             const position = () => [feed.scrollTop, story.getBoundingClientRect().top].join();
+             position();
+             $('cover').style.height = '50.5px';
+             const settled = position();
+             let same = true;
+             for (let n = 0; n < 8; n++) {
+                 tail.style.height = (201 + n) + 'px';
+                 if (position() !== settled) same = false;
+             }
+             [same, settled, position()].join()",
+            )
+            .unwrap();
+        assert!(value.starts_with("true,"), "{value}");
     }
 
     #[test]

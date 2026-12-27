@@ -12,7 +12,7 @@ use crate::css::{
 };
 use crate::font::FontSet;
 use crate::layout::{
-    BoxGeometry, LayoutDocument, Rect, Size, layout_with_state, resolve_edges, resolve_margins,
+    BoxGeometry, LayoutDocument, Rect, Size, layout_for_scroll, resolve_edges, resolve_margins,
     used_border,
 };
 
@@ -2156,10 +2156,18 @@ impl ScriptRuntime {
         measured.layout.fixed_scroll_metrics(node)
     }
 
+    pub(super) fn tracked_scroller(&self, node: NodeId) -> bool {
+        self.measured
+            .borrow()
+            .as_ref()
+            .is_some_and(|last| last.layout.scroll_paths.contains_key(&node))
+    }
+
     // keep the previous geometry until a late image or font has moved the anchor
     pub(super) fn invalidate_sizes(&mut self) {
-        if self.has_scrolled()
-            && let Some(measured) = self.measured.get_mut().as_mut()
+        let scrolled = self.has_scrolled();
+        if let Some(measured) = self.measured.get_mut().as_mut()
+            && (scrolled || !measured.layout.scroll_paths.is_empty())
         {
             measured.sizes_dirty = true;
             self.computed_styles = None;
@@ -2176,7 +2184,17 @@ impl ScriptRuntime {
         layout: &mut LayoutDocument,
         rebuild: impl FnOnce(&StyleState) -> LayoutDocument,
     ) {
-        if state.scroll_offsets.is_empty() {
+        self.adjust_scroll(state, layout, rebuild);
+        layout.finish_scroll();
+    }
+
+    fn adjust_scroll(
+        &self,
+        state: &mut StyleState,
+        layout: &mut LayoutDocument,
+        rebuild: impl FnOnce(&StyleState) -> LayoutDocument,
+    ) {
+        if state.scroll_offsets.is_empty() && layout.scroll_paths.is_empty() {
             return;
         }
         let measured = self.measured.borrow();
@@ -2193,30 +2211,42 @@ impl ScriptRuntime {
         let document = self.document.borrow();
         let mut scrolls = self.scrolls.borrow_mut();
         let positions = state.scroll_offsets.clone();
-        let mut changed = false;
-        for (&node, &requested) in positions.iter() {
-            if requested == (0.0, 0.0) || self.smooth_scrolls.contains_key(&node) {
+        let mut changed = Vec::new();
+        let snapped = layout
+            .scroll_paths
+            .keys()
+            .filter(|id| !positions.contains_key(id));
+        for &node in positions.keys().chain(snapped) {
+            if self.smooth_scrolls.contains_key(&node) {
                 continue;
             }
             let preferred = scrolls.anchors.get(&node).copied();
-            let Some((anchor, offset)) =
-                layout.scroll_adjustment(&document, &last.layout, node, requested, preferred)
-            else {
+            let Some((anchor, offset)) = layout.scroll_adjustment(
+                &document,
+                &last.layout,
+                node,
+                preferred,
+                &last.state,
+                state,
+            ) else {
                 scrolls.anchors.remove(&node);
                 continue;
             };
             scrolls.anchors.insert(node, anchor);
-            if offset != requested {
+            if let Some(offset) = offset {
                 state.scroll_offsets.make_mut().insert(node, offset);
                 scrolls.offsets.insert(node, offset);
                 if !scrolls.adjusted.contains(&node) {
                     scrolls.adjusted.push(node);
                 }
-                changed = true;
+                changed.push((node, offset));
             }
         }
         drop(scrolls);
-        if changed && !crate::layout::rescroll_in_place(layout, &state.scroll_offsets) {
+        if changed
+            .into_iter()
+            .any(|(node, offset)| !layout.apply_scroll_adjustment(node, offset))
+        {
             *layout = rebuild(state);
         }
     }
@@ -2489,7 +2519,7 @@ impl ScriptRuntime {
 
     fn run_layout(&self, inputs: &LayoutInputs, state: &StyleState) -> LayoutDocument {
         let _fonts = crate::font::use_fonts(inputs.fonts.clone(), self.viewport.device_pixel_ratio);
-        layout_with_state(
+        layout_for_scroll(
             &self.document.borrow(),
             &inputs.stylesheet,
             Size {
