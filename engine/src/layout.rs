@@ -1333,8 +1333,17 @@ struct PlacedFloat {
     shape: Option<Box<FloatShape>>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum PageProbe {
+    #[default]
+    Off,
+    Measuring,
+    Overflow,
+}
+
 // the floats of one block formatting context, as margin boxes in layout coordinates
 struct FloatArea {
+    page: Cell<PageProbe>,
     placed: std::cell::RefCell<Vec<PlacedFloat>>,
     // the highest top asked about since this was last reset: what was laid out meanwhile comes
     // out the same with any floats that end above it
@@ -1345,6 +1354,7 @@ struct FloatArea {
 impl Default for FloatArea {
     fn default() -> Self {
         Self {
+            page: Cell::default(),
             placed: Default::default(),
             looked: Cell::new(f32::INFINITY),
             clamp: Default::default(),
@@ -3250,8 +3260,24 @@ fn lay_out_document(
             })
         });
         CONTAINERS.with(|containers| containers.borrow_mut().clear());
+        let flow = Rc::new(FloatArea::default());
+        let gutter = root.scrollbar.thickness().0.min(viewport.width);
+        if bars == ScrollbarRoom::default()
+            && gutter > 0.0
+            && user_scroll_axes(root)[1]
+            && requested_root_scroll == (0.0, 0.0)
+            && scroll == requested_root_scroll
+        {
+            flow.page.set(PageProbe::Measuring);
+        }
         root.children =
-            layout_document_children(document, stylesheet, scrollport, style_state, scroll);
+            layout_document_children(document, stylesheet, scrollport, style_state, scroll, &flow);
+        if flow.page.get() == PageProbe::Overflow {
+            return ScrollbarRoom {
+                width: gutter,
+                height: 0.0,
+            };
+        }
         let flags = child_flags(&root.children);
         root.has_sticky = flags.has_sticky;
         root.has_stacking_descendant = flags.has_stacking_descendant;
@@ -3299,21 +3325,22 @@ fn lay_out_document(
         bars = ScrollbarRoom::default();
         wanted = lay_out_beside(&mut root, bars, requested_root_scroll);
     }
-    // the room of one bar can make the page need the other
-    for _ in 0..2 {
-        if wanted.width <= bars.width && wanted.height <= bars.height {
+    // either bar can require the other, and clamping a scroll can reveal
+    // content that needs a bar after all
+    let mut scroll = requested_root_scroll;
+    for _ in 0..3 {
+        if wanted.width <= bars.width
+            && wanted.height <= bars.height
+            && (!root.has_auto_visibility || root.scroll_offset == scroll)
+        {
             break;
         }
         bars = ScrollbarRoom {
             width: wanted.width.max(bars.width),
             height: wanted.height.max(bars.height),
         };
-        let scroll = root.scroll_offset;
+        scroll = root.scroll_offset;
         wanted = lay_out_beside(&mut root, bars, scroll);
-    }
-    if root.has_auto_visibility && root.scroll_offset != requested_root_scroll {
-        let scroll = root.scroll_offset;
-        lay_out_beside(&mut root, bars, scroll);
     }
     SCROLLBARS.with(|rooms| {
         let mut rooms = rooms.borrow_mut();
@@ -5570,6 +5597,7 @@ fn resolve_scroll_driven_animations(
         effective_viewport,
         style_state,
         root.scroll_offset,
+        &Rc::default(),
     );
     // the next pass starts without the progress these boxes were laid out with
     KEPT.with(|kept| kept.borrow_mut().forget_boxes(&stale));
@@ -5614,6 +5642,7 @@ fn layout_document_children(
     viewport: Size,
     style_state: &StyleState,
     root_scroll: (f32, f32),
+    root_floats: &Rc<FloatArea>,
 ) -> Vec<Rc<LayoutBox>> {
     let track_viewport = stylesheet.has_auto_content_visibility()
         || document.has_inline_content_visibility()
@@ -5641,7 +5670,6 @@ fn layout_document_children(
         opacity: 1.0,
     };
     // the document is one formatting context, shared by elements outside any html element
-    let root_floats = Rc::new(FloatArea::default());
     for node in document.element_children(document.root()) {
         let node = Subject::new(document, node);
         let before_style = crate::css::moment_reports();
@@ -5739,6 +5767,9 @@ fn layout_document_children(
         }) {
             cursor_y = child_box.rect.bottom() + child_box.margin.bottom;
             children.push(child_box);
+        }
+        if root_floats.page.get() == PageProbe::Overflow {
+            return Vec::new();
         }
     }
     let positioned_context = PositionedLayoutContext {
@@ -12100,7 +12131,14 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         if cfg!(feature = "recheck") {
             let reported = crate::css::moment_reports();
             let before = floats.as_ref().map_or(0, |area| area.placed.borrow().len());
+            // the comparison needs a complete box, even during a gutter probe
+            let probe = floats
+                .as_ref()
+                .map(|area| area.page.replace(PageProbe::Off));
             let fresh = layout_element_fresh(input);
+            if let (Some(area), Some(probe)) = (&floats, probe) {
+                area.page.set(probe);
+            }
             assert!(
                 match (&fresh, &layout) {
                     (Some(fresh), Some(layout)) => same_after_move(fresh, layout),
@@ -12209,6 +12247,9 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     // content-visibility: auto depends on the active viewport window, which can change within one pass,
     // and a box left for a containing block outside this one to place is placed only when laid out
     if met_float
+        || floats
+            .as_ref()
+            .is_some_and(|area| area.page.get() == PageProbe::Overflow)
         || deferred_abspos_mark() != waiting
         || style.content_visibility == ContentVisibility::Auto
         || layout
@@ -13844,10 +13885,25 @@ fn layout_element_with_clamp(
         has_in_flow_block: &mut has_in_flow_block,
         list_counter: &mut list_counter,
     };
+    // a block past the viewport proves the page needs a gutter only while every
+    // block around it passes its overflow through in the same coordinates
+    let pause_probe = float_area.page.get() == PageProbe::Measuring
+        && (!static_passthrough
+            || style.display != Display::Block
+            || style.overflow_axes()[1] != Overflow::Visible
+            || holds_lines
+            || control.is_some()
+            || control_value.is_some());
+    if pause_probe {
+        float_area.page.set(PageProbe::Off);
+    }
     let mut visit_child = |child,
                            pre_style: Option<(Rc<Style>, bool)>,
                            effective_parent: &ParentStyle,
                            bidi_tail: Option<&[Child<'_>]>| {
+        if float_area.page.get() == PageProbe::Overflow {
+            return;
+        }
         let effective_context = InlineContext {
             font_size: effective_parent.font_size,
             color: effective_parent.color,
@@ -13932,6 +13988,15 @@ fn layout_element_with_clamp(
                         &mut text,
                         &mut line,
                     );
+                    if float_area.page.get() == PageProbe::Measuring
+                        && let Some(last) = flow_host.children.last()
+                        && last.rect.bottom() > viewport.height + 1.0
+                        && last.position == Position::Static
+                        && last.transform.is_none()
+                        && last.visual_offset == (0.0, 0.0)
+                    {
+                        float_area.page.set(PageProbe::Overflow);
+                    }
                 } else {
                     if let Some(tail) = bidi_tail
                         && line.bidi.is_none()
@@ -14059,6 +14124,12 @@ fn layout_element_with_clamp(
                 },
             );
         }
+    }
+    if pause_probe {
+        float_area.page.set(PageProbe::Measuring);
+    }
+    if float_area.page.get() == PageProbe::Overflow {
+        return None;
     }
     flush_line(
         &mut line,
@@ -16208,6 +16279,24 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             pre_style: Some((item.style.clone(), item.style_momentary)),
         };
         if own_height {
+            // the row already keeps its text leaves. keeping a second copy at the
+            // origin would force a deep clone to move each leaf into place
+            if row
+                && input.size_override.0.is_some()
+                && input.node.generated.is_none()
+                && matches!(item.style.display, Display::Inline | Display::Block)
+                && item.style.position == Position::Static
+                && let [child] = input.node.document.children(input.node.node)
+                && input
+                    .node
+                    .document
+                    .text(*child)
+                    .is_some_and(|text| text.len() <= 128)
+                && input.node.document.shadow_root(input.node.node).is_none()
+            {
+                crate::host::between::pause();
+                return layout_element_fresh(input).map(Rc::new);
+            }
             return layout_element_rc(input);
         }
         let mut open_style = *item.style;
@@ -30175,7 +30264,10 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 let (letter_spacing, word_spacing) =
                     (spacing(text.letter_spacing), spacing(text.word_spacing));
                 let font = parent.font();
-                let value = text.transform.apply(&raw_text);
+                let value = match text.transform {
+                    crate::css::TextTransform::None => raw_text,
+                    transform => std::borrow::Cow::Owned(transform.apply(&raw_text)),
+                };
                 let measure = |value: &str| {
                     measure_text(value, text.family, font_size, font, letter_spacing)
                         + word_spacing_in(value, word_spacing)
@@ -34215,6 +34307,9 @@ struct TextUnit<'a> {
 
 impl TextPlacer {
     fn new(context: InlineContext, source: InlineSource) -> Self {
+        let leading = half_leading(context.line_height, context.text.family, context.font_size);
+        let baseline =
+            leading + crate::font::active_fonts().ascent(context.text.family, context.font_size);
         let mut placer = Self {
             context,
             source,
@@ -34232,8 +34327,8 @@ impl TextPlacer {
             font: context.font(),
             levels: None,
             space: 0.0,
-            leading: half_leading(context.line_height, context.text.family, context.font_size),
-            baseline: line_extent(context.line_height, context.text.family, context.font_size).0,
+            leading,
+            baseline,
         };
         placer.space = placer.measure(" ");
         placer
@@ -34325,24 +34420,26 @@ impl TextPlacer {
     }
 
     // where a word may break inside, for scripts without spaces, hyphens and the like
-    fn pieces<'a>(&self, word: &'a str) -> Vec<&'a str> {
-        if !self.context.text.wrap
-            || (!may_break_inside(word) && self.context.text.word_break != WordBreak::BreakAll)
+    fn pieces<'a>(&self, word: &'a str) -> impl Iterator<Item = &'a str> + use<'a> {
+        let breaks = if self.context.text.wrap
+            && (may_break_inside(word) || self.context.text.word_break == WordBreak::BreakAll)
         {
-            return vec![word];
-        }
-        let mut pieces = Vec::new();
+            break_opportunities(word, self.context.text.word_break)
+        } else {
+            Vec::new()
+        };
         let mut start = 0;
-        for (offset, _) in break_opportunities(word, self.context.text.word_break) {
+        breaks
+            .into_iter()
+            .map(|(offset, _)| offset)
             // soft hyphens are handled by hyphenation rather than plain line breaks
-            if word[..offset].ends_with('\u{00AD}') {
-                continue;
-            }
-            pieces.push(&word[start..offset]);
-            start = offset;
-        }
-        pieces.push(&word[start..]);
-        pieces
+            .filter(move |&offset| !word[..offset].ends_with('\u{00AD}'))
+            .chain(std::iter::once(word.len()))
+            .map(move |end| {
+                let piece = &word[start..end];
+                start = end;
+                piece
+            })
     }
 
     // a line feed kept by white-space ends the line, or makes an empty one
@@ -34389,7 +34486,7 @@ impl TextPlacer {
                 .find(|character: char| character.is_ascii_whitespace())
                 .unwrap_or(rest.len());
             let word = &rest[..word_end];
-            for (index, piece) in self.pieces(word).into_iter().enumerate() {
+            for (index, piece) in self.pieces(word).enumerate() {
                 let first = index == 0;
                 self.place(
                     TextUnit {
@@ -34480,7 +34577,7 @@ impl TextPlacer {
                     continue;
                 }
                 let word_end = rest.find([' ', '\t']).unwrap_or(rest.len());
-                for (piece_index, piece) in self.pieces(&rest[..word_end]).into_iter().enumerate() {
+                for (piece_index, piece) in self.pieces(&rest[..word_end]).enumerate() {
                     self.place(
                         TextUnit {
                             text: piece,
@@ -39782,6 +39879,99 @@ mod tests {
         document.remove(inner);
         state.hovered = None;
         assert_eq!(height(&document, &state), 0.0);
+    }
+
+    #[test]
+    fn a_tall_page_only_measures_the_first_rows_twice() {
+        let rows = "<div><span>one</span><span>two</span></div>".repeat(100);
+        let document = Document::parse_markup(&format!(
+            "<html><style>body {{ margin: 0 }} div {{ display: flex; height: 25px }}</style>
+             <body><main id='list'>{rows}</main><footer id='tail'>end</footer></body></html>"
+        ))
+        .unwrap();
+        let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+        let size = Size {
+            width: 400.0,
+            height: 100.0,
+        };
+        let state = StyleState::default();
+        crate::profile::enable(true);
+        let result = layout_with_state(&document, &stylesheet, size, &state);
+        let rows = crate::profile::phases()
+            .iter()
+            .find(|(name, ..)| *name == "layout: flex")
+            .map_or(0, |(.., count)| *count);
+        crate::profile::enable(false);
+        if !cfg!(feature = "recheck") {
+            assert!((100..=105).contains(&rows), "{rows} rows laid out");
+        }
+        let rect = |id| result.find_node_boxes(document.find_element_by_id(id).unwrap())[0].rect;
+        assert_eq!(rect("list").width, 400.0 - SCROLLBAR_THICKNESS);
+        assert_eq!(rect("list").height, 2500.0);
+        assert_eq!(rect("tail").y, 2500.0);
+        assert_eq!(result, layout_afresh(&document, &stylesheet, size, &state));
+    }
+
+    #[test]
+    fn the_page_gutter_follows_only_overflow_that_reaches_the_viewport() {
+        let size = Size {
+            width: 400.0,
+            height: 100.0,
+        };
+        for (outer, inner, tail, vertical, horizontal) in [
+            (
+                "height:40px;overflow:hidden",
+                "height:200px",
+                "",
+                false,
+                false,
+            ),
+            (
+                "height:40px;overflow:auto",
+                "height:200px",
+                "",
+                false,
+                false,
+            ),
+            (
+                "height:40px;transform:translateY(-120px)",
+                "height:200px",
+                "",
+                false,
+                false,
+            ),
+            ("", "height:100px", "", false, false),
+            ("", "height:200px", "width:500px", true, true),
+            (
+                "height:40px;overflow:hidden",
+                "height:200px",
+                "height:100px",
+                true,
+                false,
+            ),
+        ] {
+            let document = Document::parse_markup(&format!(
+                "<html><body style='margin:0'><main id='box' style='{outer}'><section>
+                 <div style='{inner}'></div></section></main><footer id='end' style='{tail}'></footer></body></html>"
+            ))
+            .unwrap();
+            let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+            let result = layout(&document, &stylesheet, size);
+            let bars = scrollbar_metrics(&result.root);
+            assert_eq!(bars.vertical_track.is_some(), vertical, "{outer} {tail}");
+            assert_eq!(
+                bars.horizontal_track.is_some(),
+                horizontal,
+                "{outer} {tail}"
+            );
+            let node = document.find_element_by_id("box").unwrap();
+            assert_eq!(
+                result.find_node_boxes(node)[0].rect.width,
+                bars.scrollport.width
+            );
+            let end = document.find_element_by_id("end").unwrap();
+            assert_eq!(result.find_node_boxes(end).len(), 1);
+        }
     }
 
     // it starts from the scrollbar of the last layout, which must not outlive its cause
@@ -45191,6 +45381,31 @@ mod tests {
             &canvas.rgba_pixels()[idx..idx + 4],
             &[0x11, 0x22, 0x33, 255]
         );
+    }
+
+    #[test]
+    fn a_clamped_page_scroll_reveals_the_whole_auto_section() {
+        let document = Document::parse_markup(
+            "<html><body style='margin:0'><section style='content-visibility:auto;contain-intrinsic-size:20px'>
+             <div id='inside' style='height:200px'></div></section><footer id='tail'></footer></body></html>",
+        )
+        .unwrap();
+        let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+        let mut state = StyleState::default();
+        state
+            .scroll_offsets
+            .make_mut()
+            .insert(document.root(), (0.0, 1000.0));
+        let size = Size {
+            width: 400.0,
+            height: 100.0,
+        };
+        let result = layout_with_state(&document, &stylesheet, size, &state);
+        let rect = |id| result.find_node_boxes(document.find_element_by_id(id).unwrap())[0].rect;
+        assert_eq!(rect("inside").height, 200.0);
+        assert_eq!(rect("tail").y - rect("inside").y, 200.0);
+        assert_eq!(rect("inside").width, 400.0 - SCROLLBAR_THICKNESS);
+        assert!(scrollbar_metrics(&result.root).horizontal_track.is_none());
     }
 
     #[test]
