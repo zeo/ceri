@@ -11,7 +11,7 @@ use crate::paint::Canvas;
 use crate::script::cors::ElementLoad;
 use crate::script::{
     Arrival, EntryRecord, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers, LayoutInputs,
-    Load, LoadLog, ModuleSourceLoader, NavigationRequest, ScriptRuntime, StorageData,
+    Load, LoadLog, ModuleSourceLoader, NavigationRequest, Referring, ScriptRuntime, StorageData,
     StorageHandle, ViewportMetrics, runtime_error,
 };
 use std::cell::{Cell, RefCell};
@@ -816,6 +816,15 @@ pub trait ResourceProvider {
             .map(|resource| resource.map(ResourceResponse::from_resource))
     }
 
+    // a streaming provider can offer the closed head and its policy headers before the body
+    fn provide_document(
+        &self,
+        request: &ResourceRequest,
+        _on_head: &dyn Fn(&[u8], &BTreeMap<String, String>),
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.provide_response(request)
+    }
+
     // what an audio or video URL names as a decoder reads it, a file in place or bytes the app
     // already holds; none fetches it
     fn media(&self, _url: &AppUrl) -> Option<crate::MediaSource> {
@@ -906,6 +915,19 @@ impl ResourceProvider for LocalFiles {
         self.inner
             .as_ref()
             .map_or(Ok(None), |inner| inner.provide_response(request))
+    }
+
+    fn provide_document(
+        &self,
+        request: &ResourceRequest,
+        on_head: &dyn Fn(&[u8], &BTreeMap<String, String>),
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        if request.url().is_local() {
+            return self.provide_response(request);
+        }
+        self.inner
+            .as_ref()
+            .map_or(Ok(None), |inner| inner.provide_document(request, on_head))
     }
 
     fn media(&self, url: &AppUrl) -> Option<crate::MediaSource> {
@@ -1561,10 +1583,11 @@ fn load_provider_request_at(
     request: &ResourceRequest,
     redirect_depth: usize,
 ) -> Result<Option<(AppUrl, Resource)>, NavigationError> {
-    load_provider_document_at(provider, request, redirect_depth, None)
+    load_provider_document_at(provider, request, redirect_depth, None, None)
 }
 
 struct DocumentResponse {
+    head: Option<Referring>,
     status: u16,
     policy: Option<String>,
     frame_options: Option<String>,
@@ -1579,6 +1602,7 @@ struct DocumentResponse {
 impl Default for DocumentResponse {
     fn default() -> Self {
         Self {
+            head: None,
             status: 200,
             policy: None,
             frame_options: None,
@@ -1598,6 +1622,7 @@ fn load_document(
     web_mode: bool,
     request: &ResourceRequest,
     served: &mut DocumentResponse,
+    browser: Option<&Browser>,
 ) -> Result<LoadedResource, NavigationError> {
     let url = request.url();
     if request.method() != "GET" {
@@ -1606,14 +1631,14 @@ fn load_document(
                 "non-GET navigation requires a resource provider".to_string(),
             ));
         };
-        return load_provider_document_at(provider, request, 0, Some(served))?
+        return load_provider_document_at(provider, request, 0, Some(served), browser)?
             .map(|(url, resource)| LoadedResource { url, resource })
             .ok_or_else(|| NavigationError::ResourceNotFound(url.path().to_string()));
     }
     if web_mode || url.is_custom_origin() {
         if let Some(provider) = provider
             && let Some((loaded_url, resource)) =
-                load_provider_document_at(provider, request, 0, Some(served))?
+                load_provider_document_at(provider, request, 0, Some(served), browser)?
         {
             return Ok(LoadedResource {
                 url: loaded_url,
@@ -1674,7 +1699,7 @@ pub(crate) fn load_frame_page(
     let sent = crate::netlog::send();
     let started = std::time::Instant::now();
     let mut served = DocumentResponse::default();
-    let loaded = load_document(resources, provider, web_mode, request, &mut served);
+    let loaded = load_document(resources, provider, web_mode, request, &mut served, None);
     let answer = loaded
         .as_ref()
         .map(|loaded| &loaded.resource)
@@ -1713,8 +1738,32 @@ fn load_provider_document_at(
     request: &ResourceRequest,
     redirect_depth: usize,
     mut served: Option<&mut DocumentResponse>,
+    browser: Option<&Browser>,
 ) -> Result<Option<(AppUrl, Resource)>, NavigationError> {
-    let Some(response) = provider.provide_response(request)? else {
+    let response = if request.is_top_level()
+        && request.method() == "GET"
+        && request.url().is_web()
+        && let Some(browser) = browser
+        && let Some(served) = served.as_deref_mut()
+    {
+        let offered = Cell::new(None);
+        let response = provider.provide_document(request, &|bytes, headers| {
+            if let Some(head) = browser.read_head(request.url(), bytes, headers) {
+                offered.set(Some((bytes.to_vec(), head)));
+            }
+        })?;
+        if let Some((prefix, head)) = offered.into_inner()
+            && let Some(reply) = &response
+            && reply.status() == 200
+            && reply.body().starts_with(&prefix)
+        {
+            served.head = Some(head);
+        }
+        response
+    } else {
+        provider.provide_response(request)?
+    };
+    let Some(response) = response else {
         return Ok(None);
     };
     if is_http_redirect(response.status()) {
@@ -1733,7 +1782,7 @@ fn load_provider_document_at(
             served.crossed_origins |= target.origin() != request.url().origin();
         }
         let request = redirect_navigation_request(request, target, response.status())?;
-        return load_provider_document_at(provider, &request, redirect_depth + 1, served);
+        return load_provider_document_at(provider, &request, redirect_depth + 1, served, browser);
     }
     let resource = Resource::new(response.mime_type().to_string(), response.body().to_vec());
     let own_page = served.is_some()
@@ -2388,6 +2437,7 @@ impl Browser {
         &self,
         document: Rc<RefCell<Document>>,
         url: AppUrl,
+        head: Option<Referring>,
     ) -> Box<ScriptRuntime> {
         let (local_storage, session_storage) = self.storage_for_origin(url.origin());
         let mut runtime = Box::new(ScriptRuntime::with_resources_and_storage_and_runtime_info(
@@ -2399,6 +2449,9 @@ impl Browser {
             session_storage,
             self.host_runtime_info.clone(),
         ));
+        if let Some(head) = head {
+            runtime.take_head_reads(head);
+        }
         runtime.set_web_mode(self.web_mode);
         runtime.set_link(match &self.embedding {
             Some(embedding) => embedding.link.clone(),
@@ -3316,6 +3369,41 @@ impl Browser {
         )
     }
 
+    fn read_head(
+        &self,
+        url: &AppUrl,
+        bytes: &[u8],
+        headers: &BTreeMap<String, String>,
+    ) -> Option<Referring> {
+        if bytes.len() > 64 * 1024 {
+            return None;
+        }
+        let mut document = Document::parse_head(std::str::from_utf8(bytes).ok()?)?;
+        let header = headers.get("content-security-policy").map(String::as_str);
+        document.set_content_security_policy(self.document_policies(url, &document, header));
+        let base = document_base(url, &document, document.root());
+        let document = Rc::new(RefCell::new(document));
+        let provider = Referring::for_head(
+            self.resource_provider.clone()?,
+            url.clone(),
+            document.clone(),
+            headers.get("referrer-policy").map(String::as_str),
+        );
+        {
+            let document = document.borrow();
+            read_page_ahead(
+                Some(&provider),
+                self.web_origin(url).as_deref(),
+                &base,
+                &document,
+                &sheet_sources(&document),
+                &page_scripts(&document).0,
+                16,
+            );
+        }
+        Some(provider)
+    }
+
     fn navigate_request(
         &mut self,
         mut request: ResourceRequest,
@@ -3355,6 +3443,7 @@ impl Browser {
                 self.web_mode,
                 &request,
                 &mut response,
+                self.web_mode.then_some(self),
             ),
         };
         let served = response.status;
@@ -3445,44 +3534,18 @@ impl Browser {
             .set_content_security_policy(policies.clone());
         let (stylesheet_sources, sheet_nodes, (script_sources, blocking_scripts)) = {
             let document = document.borrow();
-            let nonce = |node| document.attribute(node, "nonce").map(str::to_string);
-            let has = |node, name| document.attribute(node, name).is_some();
-            // a classic script marked nomodule is for browsers without modules
-            let mut scripts = document
-                .script_elements()
-                .into_iter()
-                .filter(|(node, source)| {
-                    !(matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_))
-                        && has(*node, "nomodule"))
-                })
-                .map(|(node, source)| (node, nonce(node), source))
-                .collect::<Vec<_>>();
-            // module scripts, and classic scripts with src and defer, wait until parsing ends
-            // and then run in document order, after the async ones, which hold nothing up
-            let turn = |(node, _, source): &(NodeId, _, ScriptSource)| match source {
-                ScriptSource::InlineModule(_)
-                | ScriptSource::ExternalModule(_)
-                | ScriptSource::External(_)
-                    if has(*node, "async") =>
-                {
-                    1
-                }
-                ScriptSource::InlineModule(_) | ScriptSource::ExternalModule(_) => 2,
-                ScriptSource::External(_) if has(*node, "defer") => 2,
-                _ => 0,
-            };
-            scripts.sort_by_key(turn);
-            let blocking = scripts.iter().filter(|script| turn(script) == 0).count();
             (
                 sheet_sources(&document),
                 document.stylesheet_elements(),
-                (scripts, blocking),
+                page_scripts(&document),
             )
         };
         let around = self.take_surroundings();
         self.resources = std::mem::take(&mut self.resources).with_new_loads();
         self.meet_opener_policy(&url, response.opener_policy.as_deref());
-        let mut runtime = self.alloc_page_runtime(document.clone(), url.clone());
+        let streamed = response.head.is_some();
+        let mut runtime =
+            self.alloc_page_runtime(document.clone(), url.clone(), response.head.take());
         let inspecting = crate::devtools_serving() || self.inspection.attached();
         self.configure_page_runtime(&mut runtime, true, true, inspecting);
         runtime.set_last_modified(response.last_modified.as_deref());
@@ -3506,7 +3569,11 @@ impl Browser {
             &document.borrow(),
             &stylesheet_sources,
             &script_sources,
+            usize::MAX,
         );
+        if streamed {
+            runtime.finish_head_reads();
+        }
         let mut failed_sheets = Vec::new();
         let mut parsed_links = Vec::new();
         let sheets = stylesheet_sources
@@ -7536,6 +7603,38 @@ pub(crate) fn read_element_ahead(
     provider.read_ahead(&request, true)
 }
 
+fn page_scripts(document: &Document) -> (Vec<PageScript>, usize) {
+    let nonce = |node| document.attribute(node, "nonce").map(str::to_string);
+    let has = |node, name| document.attribute(node, name).is_some();
+    // a classic script marked nomodule is for browsers without modules
+    let mut scripts = document
+        .script_elements()
+        .into_iter()
+        .filter(|(node, source)| {
+            !(matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_))
+                && has(*node, "nomodule"))
+        })
+        .map(|(node, source)| (node, nonce(node), source))
+        .collect::<Vec<_>>();
+    // module scripts, and classic scripts with src and defer, wait until parsing ends
+    // and then run in document order, after the async ones, which hold nothing up
+    let turn = |(node, _, source): &(NodeId, _, ScriptSource)| match source {
+        ScriptSource::InlineModule(_)
+        | ScriptSource::ExternalModule(_)
+        | ScriptSource::External(_)
+            if has(*node, "async") =>
+        {
+            1
+        }
+        ScriptSource::InlineModule(_) | ScriptSource::ExternalModule(_) => 2,
+        ScriptSource::External(_) if has(*node, "defer") => 2,
+        _ => 0,
+    };
+    scripts.sort_by_key(turn);
+    let blocking = scripts.iter().filter(|script| turn(script) == 0).count();
+    (scripts, blocking)
+}
+
 // sends for the sheets and scripts a parsed page names, which it then takes one after another
 fn read_page_ahead(
     provider: Option<&dyn ResourceProvider>,
@@ -7544,18 +7643,21 @@ fn read_page_ahead(
     document: &Document,
     sheets: &[SheetSource],
     scripts: &[PageScript],
+    mut remaining: usize,
 ) {
     let policies = document.content_security_policy();
-    let read = |directive, reference: &str, nonce: &Option<String>, asks: &ElementLoad| {
+    let mut read = |directive, reference: &str, nonce: &Option<String>, asks: &ElementLoad| {
         let element = Initiator {
             nonce: nonce.as_deref(),
             parser_inserted: true,
         };
-        if let Ok(url) = base.resolve(reference)
+        if remaining > 0
+            && let Ok(url) = base.resolve(reference)
             && url.is_web()
             && policies.url(directive, &url.to_string(), element).is_ok()
+            && read_element_ahead(provider, page, &url, asks).is_some()
         {
-            read_element_ahead(provider, page, &url, asks);
+            remaining -= 1;
         }
     };
     for (nonce, source, _, _, asks, _) in sheets {

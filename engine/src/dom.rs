@@ -1112,17 +1112,25 @@ impl Document {
     }
 
     pub fn parse(source: &str) -> Result<Self, ParseError> {
+        Ok(Self::parse_page(source).0)
+    }
+
+    // a head end tag in a string or a comment never moved the parser out of the head
+    pub(crate) fn parse_head(source: &str) -> Option<Self> {
+        let (document, after_head) = Self::parse_page(source);
+        after_head.then_some(document)
+    }
+
+    fn parse_page(source: &str) -> (Self, bool) {
         let mut document = Self::new();
         let root = document.root();
         let page = Source::Document { scripting: true };
-        if document
-            .parse_into(root, without_mark(source), page)
-            .saw_shadow_template
-        {
+        let parsed = document.parse_into(root, without_mark(source), page);
+        if parsed.saw_shadow_template {
             document.attach_declarative_shadows(root);
         }
         document.orphans.clear();
-        Ok(document)
+        (document, parsed.after_head)
     }
 
     // each <template shadowrootmode> a parse built becomes its parent's shadow root holding

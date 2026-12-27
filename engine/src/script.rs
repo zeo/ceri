@@ -66,7 +66,7 @@ mod messaging;
 mod navigation_api;
 pub(crate) use navigation_api::EntryRecord;
 pub(crate) use perf_entries::{Load, LoadLog};
-pub(crate) use referrer::{asked_policy, redirected_referrer};
+pub(crate) use referrer::{Referring, asked_policy, redirected_referrer};
 mod navigator_apis;
 mod netfetch;
 mod transfer;

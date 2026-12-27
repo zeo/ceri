@@ -124,6 +124,7 @@ impl<T> Drop for Incoming<T> {
 
 struct Early {
     id: u64,
+    tentative: bool,
     request: ResourceRequest,
     incoming: Incoming<Answer>,
     arrived: Option<Result<Answer, ()>>,
@@ -150,6 +151,17 @@ fn same_request(a: &ResourceRequest, b: &ResourceRequest) -> bool {
 }
 
 impl Ahead {
+    // a later base or policy can change what the whole page asks for
+    pub(super) fn mark_tentative(&self) {
+        for early in self.early.borrow_mut().iter_mut() {
+            early.tentative = true;
+        }
+    }
+
+    pub(super) fn drop_unconfirmed(&self) {
+        self.early.borrow_mut().retain(|early| !early.tentative);
+    }
+
     pub(super) fn set_waker(&self, waker: Option<crate::bridge::Waker>) {
         *self.waker.borrow_mut() = waker;
     }
@@ -197,8 +209,9 @@ impl Ahead {
         request: ResourceRequest,
         urgent: bool,
     ) -> Option<u64> {
-        let sent = |early: &&Early| same_request(&early.request, &request);
-        if let Some(early) = self.early.borrow().iter().find(sent) {
+        let sent = |early: &&mut Early| same_request(&early.request, &request);
+        if let Some(early) = self.early.borrow_mut().iter_mut().find(sent) {
+            early.tentative = false;
             return Some(early.id);
         }
         let asked = request.clone();
@@ -209,6 +222,7 @@ impl Ahead {
         self.next_id.set(id + 1);
         self.early.borrow_mut().push(Early {
             id,
+            tentative: false,
             request,
             incoming,
             arrived: None,
@@ -448,6 +462,106 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         browser.evaluate_script("log.join('|')").expect("a log")
+    }
+
+    #[test]
+    fn a_streamed_head_starts_only_allowed_requests_and_reuses_their_answers() {
+        use std::sync::Condvar;
+
+        #[derive(Clone, Default)]
+        struct Stream(Arc<(Mutex<Vec<ResourceRequest>>, Condvar)>);
+
+        impl ResourceProvider for Stream {
+            fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+
+            fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+                Some(Arc::new(self.clone()))
+            }
+
+            fn provide_document(
+                &self,
+                _: &ResourceRequest,
+                on_head: &dyn Fn(&[u8], &BTreeMap<String, String>),
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let head = r#"<head><base href="/assets/">
+                    <meta http-equiv="Content-Security-Policy" content="style-src 'none'">
+                    <link rel="stylesheet" href="blocked.css">
+                    <script src="https://elsewhere.test/blocked.js"></script>
+                    <template><script src="inert.js"></script></template>
+                    <script nomodule src="old.js"></script>
+                    <script src="one.js"></script>
+                    <script src="two.js"></script></head>"#;
+                let headers = BTreeMap::from([
+                    ("content-security-policy".into(), "script-src 'self'".into()),
+                    ("referrer-policy".into(), "origin".into()),
+                ]);
+                on_head(head.as_bytes(), &headers);
+                let (seen, arrived) = &*self.0;
+                let (requests, _) = arrived
+                    .wait_timeout_while(seen.lock().unwrap(), Duration::from_secs(5), |requests| {
+                        requests.len() < 2
+                    })
+                    .unwrap();
+                assert_eq!(requests.len(), 2, "{requests:?}");
+                let html = format!("{head}<body>page</body>");
+                ResourceResponse::new(200, "text/html", headers, html.into_bytes()).map(Some)
+            }
+
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let (seen, arrived) = &*self.0;
+                seen.lock().unwrap().push(request.clone());
+                arrived.notify_one();
+                let js = format!("document.title += '{}';", request.url().path());
+                let headers = BTreeMap::from([("cache-control".into(), "no-store".into())]);
+                ResourceResponse::new(200, "text/javascript", headers, js.into_bytes()).map(Some)
+            }
+        }
+
+        let stream = Stream::default();
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(stream.clone()))
+                .with_web_mode(true)
+                .with_local_files(true);
+        browser
+            .navigate("https://site.test/path/index.html")
+            .unwrap();
+        assert_eq!(
+            browser.title().as_deref(),
+            Some("/assets/one.js/assets/two.js")
+        );
+        let seen = stream.0.0.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        for request in &*seen {
+            assert_eq!(request.headers()["referer"], "https://site.test/");
+        }
+    }
+
+    #[test]
+    fn a_changed_referrer_discards_the_earlier_answer() {
+        let ahead = super::Ahead::default();
+        let site = Arc::new(Site::new(""));
+        let request = ResourceRequest::get(AppUrl::parse_web("https://site.test/a.js").unwrap());
+        let original = request.clone().led_from("https://site.test/page");
+        let first = ahead.send(site.clone(), original.clone(), true).unwrap();
+        ahead.mark_tentative();
+        let confirmed = ahead.send(site, request, true).unwrap();
+        assert_ne!(first, confirmed);
+        ahead.drop_unconfirmed();
+        assert!(ahead.take(&original).is_none());
+        assert_eq!(ahead.early.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_head_end_in_script_or_comment_is_not_a_complete_head() {
+        for source in ["<head><script>let s = '</head>", "<head><!-- </head>"] {
+            assert!(crate::dom::Document::parse_head(source).is_none());
+        }
+        assert!(crate::dom::Document::parse_head("<head></HEAD>").is_some());
     }
 
     #[test]

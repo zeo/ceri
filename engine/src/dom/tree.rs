@@ -19,6 +19,7 @@ pub(super) enum Source {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Parsed {
     pub(super) saw_shadow_template: bool,
+    pub(super) after_head: bool,
     // whether the markup ended with an element open, or inside a tag or a comment
     pub(super) unfinished: bool,
 }
@@ -437,9 +438,11 @@ impl<'d> TreeBuilder<'d> {
         }
         self.flush_table_text();
         let unfinished = tokens.cut_short || self.stack.len() > 1;
+        let after_head = self.mode == Mode::AfterHead;
         self.finish();
         Parsed {
             saw_shadow_template: self.saw_shadow_template,
+            after_head,
             unfinished,
         }
     }

@@ -117,7 +117,7 @@ fn told(policy: &str, from: &AppUrl, to: Option<&AppUrl>) -> String {
 
 // names the page a request was made from to the server, as far as the policy lets it; every
 // hop of a redirect comes through here on its own
-struct Referring {
+pub(crate) struct Referring {
     inner: Rc<dyn ResourceProvider>,
     ahead: Rc<ahead::Ahead>,
     page: LocationHandle,
@@ -126,6 +126,21 @@ struct Referring {
 }
 
 impl Referring {
+    pub(crate) fn for_head(
+        inner: Rc<dyn ResourceProvider>,
+        page: AppUrl,
+        document: Rc<RefCell<Document>>,
+        policy: Option<&str>,
+    ) -> Self {
+        Self {
+            inner,
+            ahead: Rc::default(),
+            page: Rc::new(RefCell::new(page)),
+            document,
+            policy: Referrer::new(String::new(), policy).policy,
+        }
+    }
+
     fn signed(&self, request: &ResourceRequest) -> Option<ResourceRequest> {
         if request.headers().contains_key("referer") {
             return None;
@@ -268,6 +283,15 @@ impl ResourceProvider for Referring {
 }
 
 impl ScriptRuntime {
+    pub(crate) fn take_head_reads(&mut self, head: Referring) {
+        self.ahead = head.ahead;
+        self.ahead.mark_tentative();
+    }
+
+    pub(crate) fn finish_head_reads(&self) {
+        self.ahead.drop_unconfirmed();
+    }
+
     pub(crate) fn set_referrer(&mut self, referrer: &str, policy: Option<&str>) {
         let named = Referrer::new(referrer.to_string(), policy);
         self.referrer.text = named.text;
