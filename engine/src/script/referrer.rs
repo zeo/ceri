@@ -78,17 +78,19 @@ fn named_by_meta(policy: &str) -> Option<&'static str> {
 
 // the policy the last meta that names one gives the document at a root
 fn by_meta(document: &Document, root: NodeId) -> Option<&'static str> {
-    document
-        .descendants(root)
-        .filter_map(|node| document.element(node))
-        .filter(|element| {
-            element.name == "meta"
-                && element
-                    .attr("name")
-                    .is_some_and(|name| name.eq_ignore_ascii_case("referrer"))
-        })
-        .filter_map(|element| named_by_meta(element.attr("content")?))
-        .last()
+    document.cached_meta_referrer(root, || {
+        document
+            .descendants(root)
+            .filter_map(|node| document.element(node))
+            .filter(|element| {
+                element.name == "meta"
+                    && element
+                        .attr("name")
+                        .is_some_and(|name| name.eq_ignore_ascii_case("referrer"))
+            })
+            .filter_map(|element| named_by_meta(element.attr("content")?))
+            .last()
+    })
 }
 
 fn without_fragment(url: &AppUrl) -> String {
@@ -426,5 +428,58 @@ impl ScriptRuntime {
     // the blank document an iframe starts with learns the address whatever the policy
     pub(super) fn blank_referrer(&self) -> String {
         without_fragment(&self.location.borrow())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_referrers_follow_edits_and_tree_order() {
+        let mut doc = Document::parse("<meta id=a name=referrer content=origin>").unwrap();
+        let root = doc.root();
+        let head = doc.head().unwrap();
+        let a = doc.find_element_by_id("a").unwrap();
+        assert_eq!(by_meta(&doc, root), Some("origin"));
+        let b = doc.create_element("meta");
+        doc.set_attribute(b, "name", "Referrer".into());
+        doc.set_attribute(b, "content", "never".into());
+        assert_eq!(by_meta(&doc, root), Some("origin"));
+        doc.append_child(head, b).unwrap();
+        assert_eq!(by_meta(&doc, root), Some("no-referrer"));
+        doc.set_attribute(b, "content", "invalid".into());
+        assert_eq!(by_meta(&doc, root), Some("origin"));
+        doc.set_attribute(b, "content", "always".into());
+        assert_eq!(by_meta(&doc, root), Some("unsafe-url"));
+        doc.insert_before(head, b, Some(a)).unwrap();
+        assert_eq!(by_meta(&doc, root), Some("origin"));
+        doc.remove_attribute(a, "name");
+        assert_eq!(by_meta(&doc, root), Some("unsafe-url"));
+        doc.remove(b);
+        assert_eq!(by_meta(&doc, root), None);
+        doc.set_attribute(a, "name", "referrer".into());
+        assert_eq!(by_meta(&doc, root), Some("origin"));
+    }
+
+    #[test]
+    fn frame_and_page_reuse_separate_results_without_caching_the_header() {
+        let mut doc = Document::parse("<p>page</p>").unwrap();
+        let page = doc.root();
+        let frame = doc.parse_document("<meta name=referrer content=never>");
+        let document = Rc::new(RefCell::new(doc));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        assert_eq!(runtime.client(None).1, "strict-origin-when-cross-origin");
+        let doc = document.borrow();
+        let home = doc.stand_at((frame, Document::new_identity()));
+        assert_eq!(runtime.client(None).1, "no-referrer");
+        doc.stand_at(home);
+        runtime.set_referrer("", Some("origin"));
+        assert_eq!(runtime.client(None).1, "origin");
+        assert_eq!(
+            doc.cached_meta_referrer(frame, || unreachable!()),
+            Some("no-referrer")
+        );
+        assert_eq!(doc.cached_meta_referrer(page, || unreachable!()), None);
     }
 }

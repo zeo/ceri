@@ -816,6 +816,12 @@ impl ElementIds {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct MetaReferrers {
+    version: u64,
+    roots: HashMap<NodeId, Option<&'static str>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     slots: Vec<Slot>,
@@ -873,6 +879,7 @@ pub struct Document {
     // the same changes for custom element reactions, recorded once an element is defined
     element_changes: Option<Vec<MutationEntry>>,
     content_security_policy: Rc<crate::csp::Policies>,
+    meta_referrers: RefCell<MetaReferrers>,
     // the policies of the documents in frames, by their roots
     frame_policies: HashMap<NodeId, Rc<crate::csp::Policies>>,
     // elements whose markup style attribute the policy refused, until script sets one
@@ -1133,6 +1140,7 @@ impl Document {
             mutations: None,
             element_changes: None,
             content_security_policy: Rc::default(),
+            meta_referrers: RefCell::default(),
             frame_policies: HashMap::default(),
             blocked_styles: HashSet::default(),
             sheet_rules: HashMap::default(),
@@ -2609,6 +2617,20 @@ impl Document {
 
     pub(crate) fn style_blocked(&self, node: NodeId) -> bool {
         self.blocked_styles.contains(&node)
+    }
+
+    // a page and its frames share an arena, but each has its own referrer policy
+    pub(crate) fn cached_meta_referrer(
+        &self,
+        root: NodeId,
+        read: impl FnOnce() -> Option<&'static str>,
+    ) -> Option<&'static str> {
+        let mut cache = self.meta_referrers.borrow_mut();
+        if cache.version != self.version {
+            cache.roots.clear();
+            cache.version = self.version;
+        }
+        *cache.roots.entry(root).or_insert_with(read)
     }
 
     // policies from <meta http-equiv="content-security-policy"> in the head
