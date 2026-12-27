@@ -119,6 +119,27 @@ impl WindowLink {
         self.frames.borrow().clone()
     }
 
+    pub(super) fn frame_count(&self) -> usize {
+        self.frames.borrow().len()
+    }
+
+    pub(super) fn child_frame(&self, key: &str) -> Option<Rc<Self>> {
+        let frames = self.frames.borrow();
+        match super::runtime_array_property_index(key) {
+            Some(index) => frames.get(index).cloned(),
+            None => frames
+                .iter()
+                .find(|frame| !key.is_empty() && *frame.name.borrow() == key)
+                .cloned(),
+        }
+    }
+
+    pub(super) fn accepts_child(self: &Rc<Self>) -> bool {
+        std::iter::successors(Some(self.clone()), |link| link.parent())
+            .nth(MAX_DEPTH)
+            .is_none()
+    }
+
     pub(super) fn opener(&self) -> Option<Rc<Self>> {
         self.opener.borrow().clone()
     }
@@ -265,7 +286,8 @@ impl WindowLink {
         }
         let foreign = pages.iter().any(|page| page.origin() != url.origin());
         if ancestors.len() > MAX_DEPTH
-            || foreign && pages.iter().any(|page| whole(page) == whole(url))
+            || (foreign || ancestors.len() > 1)
+                && pages.iter().any(|page| whole(page) == whole(url))
         {
             return Err(format!(
                 "Refused to frame '{url}' because it is already open around the frame."
@@ -503,15 +525,7 @@ impl ScriptRuntime {
         get: bool,
         has: bool,
     ) -> Result<Value, ScriptError> {
-        let inner = {
-            let frames = link.frames.borrow();
-            match super::runtime_array_property_index(key) {
-                Some(index) => frames.get(index).cloned(),
-                None => (frames.iter())
-                    .find(|frame| !key.is_empty() && *frame.name.borrow() == key)
-                    .cloned(),
-            }
-        };
+        let inner = link.child_frame(key);
         let known = MEMBERS.contains(&key);
         if has && (known || inner.is_some()) {
             return Ok(Value::Bool(true));

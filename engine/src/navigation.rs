@@ -5991,31 +5991,59 @@ impl Browser {
             Some(captor) => Some(page.runtime.frame_of_node(captor)),
             None => self.frame_press.map(|press| Some(press.owner)),
         };
-        let Some(owner) = holder.unwrap_or(hit) else {
+        let Some(mut owner) = holder.unwrap_or(hit) else {
             return Ok(None);
         };
         if page.runtime.frame_paint_root(owner).is_none() {
             return Ok(None);
         }
-        let Some((x, y, inside)) = self.layout(viewport)?.frame_point(owner, x, y) else {
+        // a captured pointer stays in its frame even when it leaves an ancestor's box
+        let mut path = Vec::new();
+        while let Some(parent) = page.runtime.frame_of_node(owner) {
+            path.push(owner);
+            owner = parent;
+        }
+        let Some((mut x, mut y, inside)) = self.layout(viewport)?.frame_point(owner, x, y) else {
             return Ok(None);
         };
         if !inside && holder.is_none() {
             return Ok(None);
         }
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-        let hit = page.runtime.read_frame_layout(owner, |layout, document| {
-            let node = layout
-                .hit_test_where(x, y, |node| crate::layout::is_inert(document, node))
-                .or_else(|| document.document_element())?;
-            Some(FrameHit {
-                owner,
-                node,
-                point: (x, y),
-                cursor: layout.cursor_at(x, y),
-            })
-        });
-        Ok(hit.flatten())
+        loop {
+            let next = path.pop();
+            let hit = page.runtime.read_frame_layout(owner, |layout, document| {
+                let node = layout
+                    .hit_test_where(x, y, |node| crate::layout::is_inert(document, node))
+                    .or_else(|| document.document_element())?;
+                let child = next.or_else(|| {
+                    (holder.is_none() && document.frame_hosts.contains(&node)).then_some(node)
+                });
+                let point = child.and_then(|child| {
+                    let (x, y, inside) = layout.frame_point(child, x, y)?;
+                    (inside || holder.is_some()).then_some((child, x, y))
+                });
+                Some((
+                    FrameHit {
+                        owner,
+                        node,
+                        point: (x, y),
+                        cursor: layout.cursor_at(x, y),
+                    },
+                    point,
+                ))
+            });
+            let Some((hit, point)) = hit.flatten() else {
+                return Ok(None);
+            };
+            if let Some((child, left, top)) = point
+                && page.runtime.frame_paint_root(child).is_some()
+            {
+                (owner, x, y) = (child, left, top);
+            } else {
+                return Ok(Some(hit));
+            }
+        }
     }
 
     fn input_hit(&self, viewport: Size, x: f32, y: f32) -> Result<Option<NodeId>, NavigationError> {

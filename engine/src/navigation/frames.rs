@@ -31,6 +31,7 @@ pub(super) struct FramePicture {
     state: StyleState,
     layout: Rc<LayoutDocument>,
     layers: Vec<ImageLayer>,
+    children: BTreeMap<NodeId, FramePicture>,
     wake: Option<u64>,
     // how many of the pictures layout sent for had come
     drawn_pictures: u64,
@@ -115,20 +116,42 @@ impl Browser {
         // a page that is printed shows its frames as they last were
         live: bool,
     ) -> Vec<ImageLayer> {
+        let mut pictures = page.frame_pictures.borrow_mut();
+        let mut remaining = crate::image::MAX_RASTER_PIXELS;
+        let layers = self.child_frame_layers(
+            page,
+            layout,
+            device_scale,
+            live,
+            &mut pictures,
+            &mut remaining,
+        );
+        page.frame_wake
+            .set(pictures.values().filter_map(|picture| picture.wake).min());
+        layers
+    }
+
+    fn child_frame_layers(
+        &self,
+        page: &Page,
+        layout: &LayoutDocument,
+        device_scale: f32,
+        live: bool,
+        pictures: &mut BTreeMap<NodeId, FramePicture>,
+        remaining: &mut usize,
+    ) -> Vec<ImageLayer> {
         let mut boxes = Vec::new();
         if page.document.borrow().has_iframes {
             collect_frames(&layout.root, &mut boxes);
         }
-        let mut pictures = page.frame_pictures.borrow_mut();
         let shown: BTreeSet<_> = boxes.iter().map(|element| element.node).collect();
         pictures.retain(|node, _| shown.contains(node));
-        let mut remaining = crate::image::MAX_RASTER_PIXELS;
         let mut layers = Vec::new();
         for element in boxes {
             let node = element.node;
             if let Some(embedded) = page.embedded.borrow_mut().get_mut(&node) {
                 let image = if live {
-                    frame_size(element, device_scale, &mut remaining)
+                    frame_size(element, device_scale, remaining)
                         .and_then(|(viewport, scale)| embedded.picture(viewport, scale))
                 } else {
                     embedded.shown()
@@ -143,7 +166,7 @@ impl Browser {
             }
             let held = pictures.remove(&node);
             if let Some(picture) =
-                self.frame_picture(page, element, device_scale, held, &mut remaining)
+                self.frame_picture(page, element, device_scale, live, held, remaining)
             {
                 layers.push(ImageLayer {
                     node,
@@ -154,8 +177,6 @@ impl Browser {
                 pictures.insert(node, picture);
             }
         }
-        page.frame_wake
-            .set(pictures.values().filter_map(|picture| picture.wake).min());
         layers
     }
 
@@ -164,6 +185,7 @@ impl Browser {
         page: &Page,
         element: &LayoutBox,
         device_scale: f32,
+        live: bool,
         held: Option<FramePicture>,
         remaining: &mut usize,
     ) -> Option<FramePicture> {
@@ -185,7 +207,7 @@ impl Browser {
             }
             self.load_sheet_resource(provider.as_deref(), page_url, url, asks)
         };
-        let _standing = Standing::at(&paint.document, paint.stand);
+        let standing = Standing::at(&paint.document, paint.stand);
         refresh_stylesheet(&paint.document.borrow(), &paint.inputs, &paint.base, &load);
         let notes = std::mem::take(&mut paint.inputs.borrow_mut().notes);
         page.layout_inputs.borrow_mut().notes.extend(notes);
@@ -198,7 +220,7 @@ impl Browser {
                 inputs.extras.clone(),
             )
         };
-        let held = held.filter(|held| Rc::ptr_eq(&held.inputs, &paint.inputs));
+        let mut held = held.filter(|held| Rc::ptr_eq(&held.inputs, &paint.inputs));
         let styled = match (&held, &self.user_stylesheet) {
             (Some(held), user) if Rc::ptr_eq(&held.sheet, &sheet) && held.user_css == *user => {
                 held.styled.clone()
@@ -305,6 +327,28 @@ impl Browser {
         }
         let mut layers = paint.layers;
         layers.extend(animation_layers(page, &layout));
+        let (change_stamp, rules_version) = (document.change_stamp(), document.rules_version());
+        drop(document);
+        drop(standing);
+        let mut children = BTreeMap::new();
+        let mut wake = wake;
+        if !sealed && page.runtime.has_child_frames(element.node) {
+            if let Some(held) = &mut held {
+                children = std::mem::take(&mut held.children);
+            }
+            layers.extend(self.child_frame_layers(
+                page,
+                &layout,
+                scale,
+                live,
+                &mut children,
+                remaining,
+            ));
+            wake = wake
+                .into_iter()
+                .chain(children.values().filter_map(|child| child.wake))
+                .min();
+        }
         let font_changes = fonts.web_face_changes();
         let shown = match held {
             Some(held)
@@ -323,8 +367,6 @@ impl Browser {
             }
             _ => FramedPicture::paint(&layout, &layers, scale),
         };
-        let (change_stamp, rules_version) = (document.change_stamp(), document.rules_version());
-        drop(document);
         Some(FramePicture {
             document: paint.document,
             stand: paint.stand,
@@ -340,6 +382,7 @@ impl Browser {
             state,
             layout,
             layers,
+            children,
             wake,
             drawn_pictures,
             fonts,

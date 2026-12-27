@@ -42,11 +42,23 @@ pub(crate) struct FramePaint {
 impl ScriptRuntime {
     // the size a frame's document is laid out in: the content box of its iframe, or nothing
     // while that has no box
-    pub(super) fn frame_viewport(&self, owner: NodeId) -> Size {
-        (self.box_sizes(owner)).map_or_else(Size::default, |(_, content)| Size {
+    fn frame_box_size(&self, owner: NodeId) -> Option<Size> {
+        self.box_sizes(owner).map(|(_, content)| Size {
             width: content.width,
             height: content.height,
         })
+    }
+
+    fn measure_frame_box(&mut self, owner: NodeId) -> Option<Size> {
+        if self.document.borrow().is_connected(owner) {
+            self.frame_box_size(owner)
+        } else {
+            self.in_frame(owner, |runtime| runtime.frame_box_size(owner))?
+        }
+    }
+
+    pub(super) fn frame_viewport(&mut self, owner: NodeId) -> Size {
+        self.measure_frame_box(owner).unwrap_or_default()
     }
 
     pub(super) fn viewport_of(&self, frame: Option<NodeId>) -> Size {
@@ -55,7 +67,7 @@ impl ScriptRuntime {
                 width: self.viewport.width,
                 height: self.viewport.height,
             },
-            |owner| self.frame_viewport(owner),
+            |owner| self.frame_box_size(owner).unwrap_or_default(),
         )
     }
 
@@ -71,10 +83,11 @@ impl ScriptRuntime {
         let page_inputs = self.layout_inputs.clone()?;
         let page = match self.frame_windows[&owner].page_location() {
             Some(page) => page.borrow().clone(),
-            None => self.document_base()?,
+            None => self.node_base(owner)?,
         };
-        let unrendered = self.box_sizes(owner).is_none();
-        let size = self.frame_viewport(owner);
+        let size = self.measure_frame_box(owner);
+        let unrendered = size.is_none();
+        let size = size.unwrap_or_default();
         let view = self.frame_view(owner, &page_inputs)?;
 
         let viewport = ViewportMetrics {

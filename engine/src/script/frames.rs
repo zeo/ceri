@@ -53,6 +53,14 @@ pub(crate) struct ForeignLoad {
     pub(crate) allow: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameProgress {
+    Queued,
+    Loading,
+    WaitingForChildren,
+    Complete,
+}
+
 pub(super) struct FrameWindow {
     // how windows of other origins know this one, for as long as the iframe stands
     pub(super) link: Rc<WindowLink>,
@@ -73,7 +81,8 @@ pub(super) struct FrameWindow {
     // made when something first needs it, as it costs the page its compiled code
     realm: Option<u16>,
     scripts: bool,
-    load_pending: bool,
+    parent: Option<NodeId>,
+    progress: FrameProgress,
     // its document was told that it is being left
     pub(super) left: bool,
     // the scripts it was loaded with, until the load runs them
@@ -119,6 +128,7 @@ pub(super) enum FrameMethod {
     Get(NodeId, u32),
     Set(NodeId, u32),
     Has(NodeId, u32),
+    Length(NodeId),
     Width(NodeId),
     Height(NodeId),
     Event(NodeId),
@@ -160,7 +170,7 @@ impl ScriptRuntime {
                     if document.element(node).is_some_and(|el| {
                         el.name == "iframe" && el.namespace == crate::dom::Namespace::Html
                     }) && !document.frame_hosts.contains(&node)
-                        && document.is_connected(node)
+                        && self.frame_can_open(node)
                     {
                         frames.push(node);
                     }
@@ -174,6 +184,14 @@ impl ScriptRuntime {
                 self.report(error.to_string());
             }
         }
+    }
+
+    fn frame_can_open(&self, owner: NodeId) -> bool {
+        if self.document.borrow().is_connected(owner) {
+            return self.link.accepts_child();
+        }
+        self.frame_of_node(owner)
+            .is_some_and(|parent| self.frame_windows[&parent].link.accepts_child())
     }
 
     pub(super) fn frame_source_changed(&mut self, owner: NodeId, name: &str) {
@@ -192,6 +210,18 @@ impl ScriptRuntime {
 
     fn discard_frame(&mut self, owner: NodeId) {
         if let Some(frame) = self.frame_windows.remove(&owner) {
+            if frame.link.frame_count() != 0 && !frame.foreign {
+                let children: Vec<_> = self
+                    .frame_windows
+                    .iter()
+                    .filter_map(|(&node, child)| (child.parent == Some(owner)).then_some(node))
+                    .collect();
+                for child in children {
+                    self.document.borrow_mut().frame_hosts.remove(&child);
+                    self.close_frame(child);
+                }
+            }
+            frame.link.set_frames(Vec::new());
             let id = frame.target;
             self.forget_frame_focus(owner, frame.document.as_ref().map(|handle| handle.id));
             self.held_targets.remove(&id);
@@ -205,6 +235,15 @@ impl ScriptRuntime {
             }
             self.orphan_recheck_at = 0;
         }
+    }
+
+    fn close_frame(&mut self, owner: NodeId) {
+        if let Some(frame) = self.frame_windows.get(&owner) {
+            let link = frame.link.clone();
+            link.close();
+            self.forget_remote(&link);
+        }
+        self.discard_frame(owner);
     }
 
     // what was focused in a document that is gone hears nothing of it; an iframe that only shows
@@ -272,14 +311,14 @@ impl ScriptRuntime {
             return;
         }
         for owner in detached {
-            if let Some(frame) = self.frame_windows.get(&owner) {
-                let link = frame.link.clone();
-                link.close();
-                self.forget_remote(&link);
-            }
-            self.discard_frame(owner);
+            let parent = self
+                .frame_windows
+                .get(&owner)
+                .and_then(|frame| frame.parent);
+            self.close_frame(owner);
+            self.name_frames(parent);
+            self.resume_parent_frame(parent);
         }
-        self.name_frames();
         self.release_page_load();
     }
 
@@ -289,6 +328,10 @@ impl ScriptRuntime {
 
     fn frame_source(&self, owner: NodeId) -> FrameSource {
         let document = self.document.borrow();
+        let inherited = self
+            .frame_of_node(owner)
+            .map(|parent| self.frame_windows[&parent].link.sandbox())
+            .unwrap_or_default();
         let allows = |flag: &str| {
             document.attribute(owner, "sandbox").is_none_or(|tokens| {
                 tokens
@@ -297,13 +340,13 @@ impl ScriptRuntime {
             })
         };
         let sandboxed = !allows("allow-same-origin");
-        let scripts = allows("allow-scripts");
+        let scripts = inherited.scripts && allows("allow-scripts");
         let sandbox = Sandbox {
             scripts,
-            forms: allows("allow-forms"),
-            popups: allows("allow-popups"),
-            top: allows("allow-top-navigation"),
-            top_by_user: allows("allow-top-navigation-by-user-activation"),
+            forms: inherited.forms && allows("allow-forms"),
+            popups: inherited.popups && allows("allow-popups"),
+            top: inherited.top && allows("allow-top-navigation"),
+            top_by_user: inherited.top_by_user && allows("allow-top-navigation-by-user-activation"),
         };
         let srcdoc = document.attribute(owner, "srcdoc").map(str::to_owned);
         let src = if srcdoc.is_some() {
@@ -319,7 +362,7 @@ impl ScriptRuntime {
         let mut foreign = false;
         if !src.is_empty() && !src.eq_ignore_ascii_case("about:blank") {
             request = self
-                .resolve_document_url(&src)
+                .resolve_node_url(owner, &src)
                 .and_then(|url| self.location.borrow().resolve(&url.to_string()).ok())
                 .filter(|url| {
                     let same = url.origin() == self.location.borrow().origin();
@@ -411,6 +454,7 @@ impl ScriptRuntime {
     pub(super) fn request_frame(&mut self, owner: NodeId, load: FrameLoad) {
         if let Some(frame) = self.frame_windows.get_mut(&owner) {
             frame.next = Some(load);
+            frame.progress = FrameProgress::Loading;
             let id = frame.target;
             self.schedule_native_task(Native::Frame(FrameMethod::Fetch(owner, id)));
         }
@@ -441,7 +485,7 @@ impl ScriptRuntime {
                 let mut page = if source.sandboxed {
                     None
                 } else {
-                    self.load_frame_page(&(*request).led_from(&referrer))
+                    self.load_frame_page(owner, &(*request).led_from(&referrer))
                 };
                 if let Some(page) =
                     page.take_if(|page| page.url.origin() != self.location.borrow().origin())
@@ -466,9 +510,10 @@ impl ScriptRuntime {
     }
 
     // the page a frame asked for, unless a policy or its origin keeps it from the frame
-    fn load_frame_page(&mut self, request: &ResourceRequest) -> Option<FramePage> {
+    fn load_frame_page(&mut self, owner: NodeId, request: &ResourceRequest) -> Option<FramePage> {
         let parent = self.location.borrow().clone();
-        let policies = self.content_security_policy();
+        let link = self.frame_windows[&owner].link.parent()?;
+        let policies = self.script_policies(owner);
         let allowed =
             |url: &AppUrl| policies.url(Directive::Frame, &url.to_string(), Initiator::default());
         let web = |url: &AppUrl| self.web_mode && url.is_web();
@@ -476,7 +521,7 @@ impl ScriptRuntime {
         if !within || !self.permits(allowed(request.url())) {
             return None;
         }
-        if let Err(refused) = self.link.may_frame(request.url()) {
+        if let Err(refused) = link.may_frame(request.url()) {
             self.report(refused);
             return None;
         }
@@ -485,7 +530,7 @@ impl ScriptRuntime {
             &resources,
             self.resource_provider.clone().as_deref(),
             self.web_mode,
-            &request.clone().framed_by(self.link.origins()),
+            &request.clone().framed_by(link.origins()),
         );
         let page = match loaded {
             Ok(page) => page,
@@ -498,7 +543,7 @@ impl ScriptRuntime {
         if !within || !self.permits(allowed(&page.url)) {
             return None;
         }
-        if let Err(refused) = self.link.admits(&page) {
+        if let Err(refused) = link.admits(&page) {
             self.report(refused);
             return None;
         }
@@ -533,6 +578,7 @@ impl ScriptRuntime {
         self.install_frame(owner, source, None, false)?;
         let frame = (self.frame_windows.get_mut(&owner)).expect("the frame was just installed");
         frame.foreign = true;
+        frame.progress = FrameProgress::Loading;
         frame.link.set_sandbox(sandbox);
         frame.link.show(&page.url);
         self.foreign_loads.push_back(ForeignLoad {
@@ -577,7 +623,7 @@ impl ScriptRuntime {
             self.foreign_opening = None;
         }
         if self.foreign_target(owner) == Some(target) {
-            self.dispatch_event(owner, "load")?;
+            self.dispatch_frame_load(owner)?;
         }
         self.release_page_load();
         self.drain_microtasks()
@@ -631,7 +677,21 @@ impl ScriptRuntime {
     }
 
     // tells windows of other origins which frames this one has now
-    fn name_frames(&self) {
+    fn name_frames(&self, parent: Option<NodeId>) {
+        if let Some(parent) = parent {
+            if let Some(frame) = self.frame_windows.get(&parent)
+                && let Some(root) = &frame.document
+            {
+                let document = self.document.borrow();
+                let children = document
+                    .descendants(root.id)
+                    .filter(|node| document.frame_hosts.contains(node))
+                    .filter_map(|node| Some(self.frame_windows.get(&node)?.link.clone()))
+                    .collect();
+                frame.link.set_frames(children);
+            }
+            return;
+        }
         let frames = self.element_lists()[5]
             .iter()
             .filter_map(|node| Some(self.frame_windows.get(node)?.link.clone()))
@@ -647,13 +707,21 @@ impl ScriptRuntime {
         load_pending: bool,
     ) -> Result<(), ScriptError> {
         self.leave_frame(owner);
+        let parent = self.frame_of_node(owner);
         let retained = self.document.borrow_mut().frame_hosts.remove(&owner);
         let previous = self
             .frame_windows
             .get(&owner)
             .filter(|_| retained)
             .map(|frame| (frame.connection, frame.window.clone(), frame.link.clone()));
-        self.discard_frame(owner);
+        if retained {
+            self.discard_frame(owner);
+        } else if let Some(old) = self.frame_windows.get(&owner) {
+            let old_parent = old.parent;
+            self.close_frame(owner);
+            self.name_frames(old_parent);
+            self.resume_parent_frame(old_parent);
+        }
         let document = if source.opaque {
             None
         } else {
@@ -671,10 +739,16 @@ impl ScriptRuntime {
             let name = (self.document.borrow().attribute(owner, "name"))
                 .unwrap_or_default()
                 .to_string();
-            let link = WindowLink::within(&self.link, name);
+            let container = parent.map_or(&self.link, |node| &self.frame_windows[&node].link);
+            let link = WindowLink::within(container, name);
             (id, self.new_frame_proxy(owner, id), link)
         });
-        link.show(&self.location.borrow());
+        link.set_sandbox(source.sandbox);
+        if let Some(page) = &page {
+            link.show(&page.url);
+        } else {
+            link.show(&self.location.borrow());
+        }
         let target = match &document {
             Some(_) => Value::Object(inner.clone()),
             None => self.closed_frame_target(),
@@ -777,7 +851,12 @@ impl ScriptRuntime {
                 realm: None,
                 custom_registry: Value::Undefined,
                 scripts: source.scripts,
-                load_pending,
+                parent,
+                progress: if load_pending {
+                    FrameProgress::Queued
+                } else {
+                    FrameProgress::Complete
+                },
                 left: false,
                 markup_scripts,
                 written_scripts: 0,
@@ -787,7 +866,9 @@ impl ScriptRuntime {
                 reported_selection: None,
             },
         );
-        self.name_frames();
+        if !retained {
+            self.name_frames(parent);
+        }
         Ok(())
     }
 
@@ -1052,7 +1133,12 @@ impl ScriptRuntime {
     pub(super) fn target_frame(&self, node: NodeId, target: &str) -> Option<NodeId> {
         let target = target.trim();
         let is = |name: &str| target.eq_ignore_ascii_case(name);
-        if is("_top") || is("_parent") || is("_blank") {
+        if is("_parent") {
+            return self
+                .frame_of_node(node)
+                .and_then(|owner| self.frame_windows[&owner].parent);
+        }
+        if is("_top") || is("_blank") {
             return None;
         }
         let document = self.document.borrow();
@@ -1082,7 +1168,10 @@ impl ScriptRuntime {
         let frame = &self.frame_windows[&owner];
         let page = match frame.page_location() {
             Some(page) => page.borrow().clone(),
-            None => self.document_base()?,
+            None => match frame.parent {
+                Some(parent) => self.frame_base(parent)?,
+                None => self.document_base()?,
+            },
         };
         Some(match &frame.document {
             Some(root) => crate::navigation::document_base(&page, &self.document.borrow(), root.id),
@@ -1140,7 +1229,7 @@ impl ScriptRuntime {
         owner: NodeId,
         document: bool,
     ) -> Result<Value, ScriptError> {
-        if !self.document.borrow().is_connected(owner) {
+        if !self.frame_can_open(owner) {
             return Ok(Value::Null);
         }
         if !self.document.borrow().frame_hosts.contains(&owner) {
@@ -1167,6 +1256,12 @@ impl ScriptRuntime {
             return None;
         }
         Some(root)
+    }
+
+    pub(crate) fn has_child_frames(&self, owner: NodeId) -> bool {
+        self.frame_windows
+            .get(&owner)
+            .is_some_and(|frame| frame.link.frame_count() != 0)
     }
 
     // whether an iframe shows a document that input can reach
@@ -1238,15 +1333,21 @@ impl ScriptRuntime {
     }
 
     pub(super) fn script_policies(&self, node: NodeId) -> Rc<crate::csp::Policies> {
-        let mut policies = self.content_security_policy();
-        if let Some(owner) = self.frame_of_node(node) {
-            let document = self.document.borrow();
-            let root = document.shadow_including_root(node);
-            let served = self.frame_policy(owner).map(String::from);
-            let written = document.meta_policies_of(root);
-            for policy in served.into_iter().chain(written) {
-                Rc::make_mut(&mut policies).add(&policy);
-            }
+        let Some(owner) = self.frame_of_node(node) else {
+            return self.content_security_policy();
+        };
+        let frame = &self.frame_windows[&owner];
+        let mut policies = if frame.parent.is_some() && frame.page_location().is_none() {
+            self.script_policies(owner)
+        } else {
+            self.content_security_policy()
+        };
+        let document = self.document.borrow();
+        let root = document.shadow_including_root(node);
+        let served = self.frame_policy(owner).map(String::from);
+        let written = document.meta_policies_of(root);
+        for policy in served.into_iter().chain(written) {
+            Rc::make_mut(&mut policies).add(&policy);
         }
         policies
     }
@@ -1280,8 +1381,30 @@ impl ScriptRuntime {
         self.frame_element_named(owner, name)
     }
 
+    fn frame_parent_window(&self, owner: NodeId) -> Value {
+        self.frame_windows[&owner]
+            .parent
+            .and_then(|parent| self.frame_windows.get(&parent))
+            .map_or(Value::Window, |parent| Value::Object(parent.window.clone()))
+    }
+
+    // a removed iframe leaves the tree before its window is collected
+    fn child_windows(&self, owner: NodeId) -> &WindowLink {
+        let frame = &self.frame_windows[&owner];
+        if frame.link.frame_count() != 0
+            && self.document.borrow().frame_hosts.len() != self.frame_windows.len()
+        {
+            self.name_frames(Some(owner));
+        }
+        &frame.link
+    }
+
     fn frame_element_named(&self, owner: NodeId, name: &str) -> Option<Value> {
-        let root = self.frame_windows[&owner].document.as_ref()?.id;
+        let frame = &self.frame_windows[&owner];
+        if let Some(child) = self.child_windows(owner).child_frame(name) {
+            return Some(self.window_of(&child));
+        }
+        let root = frame.document.as_ref()?.id;
         self.named_property_under(root, name)
     }
 
@@ -1363,11 +1486,11 @@ impl ScriptRuntime {
                         .unwrap_or_default()
                         .into(),
                 ),
-                "length" => Value::Number(0.0),
-                "parent" => Value::Window,
-                "innerWidth" | "innerHeight" | "scrollX" | "scrollY" | "pageXOffset"
+                "parent" => self.frame_parent_window(owner),
+                "length" | "innerWidth" | "innerHeight" | "scrollX" | "scrollY" | "pageXOffset"
                 | "pageYOffset" => {
                     let (method, title) = match name {
+                        "length" => (FrameMethod::Length(owner), "get length"),
                         "innerWidth" => (FrameMethod::Width(owner), "get innerWidth"),
                         "innerHeight" => (FrameMethod::Height(owner), "get innerHeight"),
                         "scrollX" => (FrameMethod::ScrollX(owner), "get scrollX"),
@@ -1635,7 +1758,7 @@ impl ScriptRuntime {
         else {
             return Ok(());
         };
-        frame.load_pending = false;
+        frame.progress = FrameProgress::Loading;
         let scripts = std::mem::take(&mut frame.markup_scripts);
         if !self.document.borrow().frame_hosts.contains(&owner) {
             return Ok(());
@@ -1644,6 +1767,9 @@ impl ScriptRuntime {
         let root = frame.document.as_ref().map(|handle| handle.id);
         if let Some(root) = root {
             let scripts_run = frame.scripts;
+            if self.document.borrow().has_iframes {
+                self.prepare_frame_trees(&[root]);
+            }
             self.load_images_in(root);
             if scripts_run {
                 let (deferred, blocking): (Vec<_>, Vec<_>) = {
@@ -1693,6 +1819,17 @@ impl ScriptRuntime {
             if !self.frame_is_loading(root, id) || self.frame_windows[&owner].next.is_some() {
                 return Ok(());
             }
+            if frame.link.frame_count() != 0
+                && self.frame_windows.iter().any(|(node, child)| {
+                    child.parent == Some(owner)
+                        && child.progress != FrameProgress::Complete
+                        && self.document.borrow().frame_hosts.contains(node)
+                })
+            {
+                self.frame_windows.get_mut(&owner).unwrap().progress =
+                    FrameProgress::WaitingForChildren;
+                return Ok(());
+            }
             if self.frame_images_coming(owner) {
                 self.hold_frame(owner, id);
                 return Ok(());
@@ -1720,8 +1857,29 @@ impl ScriptRuntime {
                 return Ok(());
             }
         }
+        self.dispatch_frame_load(owner)
+    }
+
+    fn dispatch_frame_load(&mut self, owner: NodeId) -> Result<(), ScriptError> {
+        let Some(frame) = self.frame_windows.get_mut(&owner) else {
+            return Ok(());
+        };
+        frame.progress = FrameProgress::Complete;
+        let parent = frame.parent;
         self.dispatch_event(owner, "load")?;
+        self.resume_parent_frame(parent);
         Ok(())
+    }
+
+    fn resume_parent_frame(&mut self, parent: Option<NodeId>) {
+        if let Some(owner) = parent
+            && let Some(frame) = self.frame_windows.get_mut(&owner)
+            && frame.progress == FrameProgress::WaitingForChildren
+        {
+            frame.progress = FrameProgress::Loading;
+            let id = frame.target;
+            self.schedule_native_task(Native::Frame(FrameMethod::Loaded(owner, id)));
+        }
     }
 
     // takes what a script of a document's markup writes to it. it goes in at once, unless it
@@ -1782,7 +1940,8 @@ impl ScriptRuntime {
             .frame_windows
             .get_mut(&owner)
             .expect("owner has a frame");
-        if !std::mem::replace(&mut frame.load_pending, true) {
+        if frame.progress != FrameProgress::Queued {
+            frame.progress = FrameProgress::Queued;
             let id = frame.target;
             self.schedule_native_task(Native::Frame(FrameMethod::Load(owner, id)));
         }
@@ -1941,6 +2100,13 @@ impl ScriptRuntime {
                 };
                 return Ok(Value::Number(f64::from(side.round())));
             }
+            FrameMethod::Length(owner) => {
+                let count = self
+                    .frame_windows
+                    .get(&owner)
+                    .map_or(0, |_| self.child_windows(owner).frame_count());
+                return Ok(Value::Number(count as f64));
+            }
             FrameMethod::Event(owner) => {
                 let realm = self.frame_windows.get(&owner).and_then(|frame| frame.realm);
                 return Ok(realm.map_or(Value::Undefined, |realm| self.current_event(realm)));
@@ -2044,9 +2210,11 @@ impl ScriptRuntime {
         if get {
             match key.as_str() {
                 "window" | "self" | "frames" => return Ok(Value::Object(frame.window.clone())),
-                "parent" => return Ok(Value::Window),
+                "parent" => return Ok(self.frame_parent_window(owner)),
                 "top" => return Ok(self.top_window()),
-                "length" => return Ok(Value::Number(0.0)),
+                "length" => {
+                    return Ok(Value::Number(self.child_windows(owner).frame_count() as f64));
+                }
                 "opener" => return Ok(Value::Null),
                 "postMessage" => return self.get_property(&inner, &key),
                 "then" if frame.document.is_none() => return Ok(Value::Undefined),

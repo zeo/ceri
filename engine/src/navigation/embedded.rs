@@ -1486,6 +1486,224 @@ mod tests {
     }
 
     #[test]
+    fn a_local_frame_loads_its_own_children_before_its_load_event() {
+        let (mut host, web) = open(&[
+            (
+                "https://page.test/",
+                html(
+                    r#"<script>
+                    window.seen = [];
+                    onmessage = e => seen.push(e.data + ':' + (e.source === frames[0][0]));
+                    </script><iframe id=outer src="/app/shell" onload="seen.push('outer')"></iframe>"#,
+                ),
+            ),
+            (
+                "https://page.test/app/shell",
+                html(
+                    r#"<base href="parts/"><iframe name=widget src="child" onload="top.seen.push('inner')"></iframe>
+                       <script>window.onload = () => top.seen.push('shell:' + length)</script>"#,
+                ),
+            ),
+            (
+                "https://page.test/app/parts/child",
+                html(
+                    r#"<script>
+                    top.seen.push([parent !== top, parent.parent === top, parent.frames[0] === window,
+                        parent.frames.widget === window, frameElement.contentWindow === window].join());
+                    top.postMessage('ready', '*');
+                    </script>"#,
+                ),
+            ),
+        ]);
+        assert_eq!(
+            read(
+                &mut host,
+                "seen.filter(x=>!x.startsWith('ready')).join('|')"
+            ),
+            "true,true,true,true,true|inner|shell:1|outer"
+        );
+        assert_eq!(read(&mut host, "seen.includes('ready:true')"), "true");
+        assert_eq!(web.asked.borrow().len(), 3);
+        assert_eq!(
+            read(
+                &mut host,
+                "const w=outer.contentWindow; [length,w.length,w[0]===w.document.querySelector('iframe').contentWindow].join()"
+            ),
+            "1,1,true"
+        );
+    }
+
+    #[test]
+    fn a_nested_local_frame_draws_and_takes_the_pointer_at_its_own_offset() {
+        let (mut host, _) = open(&[
+            (
+                "https://page.test/",
+                html(
+                    "<iframe src='/shell' style='position:absolute;left:40px;top:30px;border:0;width:180px;height:130px'></iframe>",
+                ),
+            ),
+            (
+                "https://page.test/shell",
+                html(
+                    "<iframe src='/button' style='position:absolute;left:25px;top:20px;border:0;width:80px;height:65px'></iframe>",
+                ),
+            ),
+            (
+                "https://page.test/button",
+                html(
+                    r#"<style>body{margin:0}button{width:80px;height:65px;border:0;background:#008000}</style>
+                    <button onclick="top.clicked=[event.clientX,event.clientY].join(); this.style.background='#0000c8'"></button>"#,
+                ),
+            ),
+        ]);
+        assert_eq!(pixel(&mut host, 75, 63), [0, 128, 0]);
+        assert_eq!(pixel_kept(&mut host, 55, 63), [255, 255, 255]);
+        press(&mut host, 75.0, 63.0);
+        assert_eq!(read(&mut host, "window.clicked"), "10,13");
+        assert_eq!(pixel(&mut host, 75, 63), [0, 0, 200]);
+    }
+
+    #[test]
+    fn a_local_frame_tracks_dynamic_windows_and_drops_them_on_navigation() {
+        let (mut host, _) = open(&[
+            (
+                "https://page.test/",
+                html("<iframe id=outer src='/app/shell'></iframe>"),
+            ),
+            ("https://page.test/app/shell", html("<body>shell")),
+            ("https://page.test/app/page", html("<body>child")),
+        ]);
+        assert_eq!(
+            read(
+                &mut host,
+                r#"
+                const w=outer.contentWindow, doc=w.document;
+                const c=doc.createElement('iframe'), d=doc.createElement('iframe');
+                c.src='page';
+                doc.body.append(c);
+                d.srcdoc='<body>first';
+                doc.body.prepend(d);
+                [length,w.length,w[1]===c.contentWindow,w[0]===d.contentWindow].join()
+            "#
+            ),
+            "1,2,true,true"
+        );
+        settle(&mut host);
+        assert_eq!(
+            read(
+                &mut host,
+                "const saved=w[1]; [saved.document.body.textContent,saved.parent===w,w[0].document.body.textContent].join()"
+            ),
+            "child,true,first"
+        );
+        assert_eq!(read(&mut host, "d.remove(); w.length"), "1");
+        settle(&mut host);
+        assert_eq!(read(&mut host, "[w.length,w[0]===saved].join()"), "1,true");
+        read(&mut host, "outer.srcdoc='<body>new'; 0");
+        settle(&mut host);
+        assert_eq!(
+            read(
+                &mut host,
+                "[w.length,saved.closed,c.contentWindow===null,w.document.body.textContent].join()"
+            ),
+            "0,true,true,new"
+        );
+    }
+
+    #[test]
+    fn a_local_frame_link_can_replace_its_parent_without_leaving_the_page() {
+        let (mut host, _) = open(&[
+            (
+                "https://page.test/",
+                html("<iframe id=outer src='/app/shell'></iframe>"),
+            ),
+            (
+                "https://page.test/app/shell",
+                html("<iframe src='parts/child'></iframe>"),
+            ),
+            (
+                "https://page.test/app/parts/child",
+                html("<a target='_parent' href='../done'>finish</a>"),
+            ),
+            ("https://page.test/app/done", html("<body>done")),
+        ]);
+        read(
+            &mut host,
+            "frames[0][0].document.querySelector('a').click(); 0",
+        );
+        settle(&mut host);
+        assert_eq!(
+            read(
+                &mut host,
+                "[location.pathname,outer.contentDocument.body.textContent].join()"
+            ),
+            "/,done"
+        );
+    }
+
+    #[test]
+    fn nested_frames_respect_ancestor_limits_and_their_parents_policy() {
+        let (mut host, web) = open(&[
+            (
+                "https://page.test/",
+                html(
+                    r#"<iframe id=looping src="/loop"></iframe><iframe id=blocked src="/blocked"></iframe>
+                       <iframe id=quiet sandbox="allow-same-origin" src="/quiet"></iframe>
+                       <iframe id=restricted src="/restricted"></iframe>"#,
+                ),
+            ),
+            (
+                "https://page.test/loop",
+                html("<iframe src='/loop#again'></iframe>"),
+            ),
+            (
+                "https://page.test/blocked",
+                (
+                    200,
+                    &[("content-security-policy", "frame-src 'none'")],
+                    "<iframe src='/no'></iframe>",
+                ),
+            ),
+            (
+                "https://page.test/quiet",
+                html("<iframe srcdoc='<script>top.ran=true</script>'></iframe>"),
+            ),
+            (
+                "https://page.test/restricted",
+                (
+                    200,
+                    &[("content-security-policy", "script-src 'none'")],
+                    "<iframe srcdoc='<script>top.ran=true</script>'></iframe>",
+                ),
+            ),
+        ]);
+        assert_eq!(web.asked.borrow().len(), 5);
+        assert_eq!(
+            read(
+                &mut host,
+                "[typeof ran, quiet.contentWindow.length, blocked.contentWindow.length, restricted.contentWindow.length].join()"
+            ),
+            "undefined,1,1,1"
+        );
+        assert_eq!(
+            read(
+                &mut host,
+                r#"
+                let count = 0, doc = document;
+                while (doc && count < 12) {
+                    const frame = doc.createElement('iframe');
+                    doc.body.append(frame);
+                    doc = frame.contentDocument;
+                    if (doc) count++;
+                }
+                count
+            "#
+            ),
+            "8"
+        );
+    }
+
+    #[test]
     fn a_nested_frame_keeps_its_document_when_src_moves_to_a_fragment() {
         let (mut host, web) = open(&[
             (
