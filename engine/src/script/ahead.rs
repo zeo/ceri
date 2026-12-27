@@ -428,6 +428,18 @@ mod tests {
                     headers.insert("location".to_string(), "/data".to_string());
                     (302, "text/plain", String::new())
                 }
+                "/left.css" => (
+                    200,
+                    "text/css",
+                    "@import 'children/left.css?ms=160';".into(),
+                ),
+                "/right.css" => (
+                    200,
+                    "text/css",
+                    "@import 'children/middle.css?ms=160'; @import 'children/right.css?ms=160';"
+                        .into(),
+                ),
+                "/children/right.css" => (200, "text/css", "body { margin-left: 31px }".into()),
                 "/theme.css" => {
                     headers.insert("location".to_string(), "/assets/theme.css".to_string());
                     (302, "text/plain", String::new())
@@ -632,6 +644,21 @@ mod tests {
                 assert_eq!(site.asked(path), 1, "{path}");
             }
         }
+    }
+
+    #[test]
+    fn imports_from_separate_branches_load_together() {
+        let site = Site::new("<style>@import '/left.css'; @import '/right.css';</style><body>page");
+        let mut browser = site.open();
+        assert_eq!(
+            browser
+                .evaluate_script("getComputedStyle(document.body).marginLeft")
+                .unwrap(),
+            "31px"
+        );
+        let seen = site.seen.lock().unwrap();
+        assert_eq!(seen.most, 3);
+        assert_eq!(seen.asked.len(), 6, "{:?}", seen.asked);
     }
 
     #[test]

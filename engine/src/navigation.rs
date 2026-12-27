@@ -8174,7 +8174,7 @@ fn load_sheet(
             if !policies.permits(policies.inline(Directive::StyleElem, source, element)) {
                 return Ok(None);
             }
-            expand_imports(load, source.clone(), base, 0, &[], policies)
+            SheetImports::read(load, source.clone(), base, &[], policies)
         }
         StylesheetSource::External(reference) => {
             let url = base.resolve(reference)?;
@@ -8182,7 +8182,7 @@ fn load_sheet(
                 return Ok(None);
             }
             let (url, text) = load.external(&url, asks)?;
-            expand_imports(load, text, &url, 0, &[&url], policies)
+            SheetImports::read(load, text, &url, &[&url], policies)
         }
     };
     Ok(Some(sealed_sheet(text)))
@@ -8280,84 +8280,133 @@ fn origin_storage_key(origin: &str) -> String {
     format!("{slug}_{hash:016x}")
 }
 
-// splices each @import's stylesheet in place of the rule, inside the layer, supports and
-// media conditions it names; one that fails to load is skipped, as a browser does
-fn expand_imports(
-    load: &SheetLoader<'_>,
-    text: String,
-    base: &AppUrl,
-    depth: usize,
-    ancestors: &[&AppUrl],
-    policies: &Policies,
-) -> String {
-    const MAX_IMPORT_DEPTH: usize = 8;
-    let (imports, statements, rest) = crate::css::leading_imports(&text);
-    if imports.is_empty() {
-        return text;
+struct SheetImports {
+    statements: String,
+    pending: Vec<(crate::css::StyleImport, AppUrl)>,
+    rest: String,
+}
+
+impl SheetImports {
+    fn read(
+        load: &SheetLoader<'_>,
+        text: String,
+        base: &AppUrl,
+        ancestors: &[&AppUrl],
+        policies: &Policies,
+    ) -> String {
+        let sheet = Self::parse(text, base, 0, ancestors, policies);
+        if sheet.pending.len() > 1 {
+            sheet.start(load);
+        }
+        sheet.expand(load, 0, ancestors, policies)
     }
-    if depth >= MAX_IMPORT_DEPTH {
-        return statements + &rest;
-    }
-    let circular = |url: &AppUrl| {
+
+    fn circular(ancestors: &[&AppUrl], url: &AppUrl) -> bool {
         ancestors.iter().any(|parent| {
             parent.origin() == url.origin()
                 && parent.path() == url.path()
                 && parent.query() == url.query()
         })
-    };
-    let asks = ElementLoad::default();
-    let mut pending = Vec::with_capacity(imports.len());
-    for import in imports {
-        let Ok(url) = base.resolve(&import.url) else {
-            continue;
-        };
-        if circular(&url)
-            || !policies.permits(policies.url(
-                Directive::StyleElem,
-                &url.to_string(),
-                Initiator::default(),
-            ))
-        {
-            continue;
-        }
-        pending.push((import, url));
     }
-    // send for siblings together, then splice them in cascade order
-    if pending.len() > 1
-        && let SheetLoader::Page {
+
+    fn parse(
+        text: String,
+        base: &AppUrl,
+        depth: usize,
+        ancestors: &[&AppUrl],
+        policies: &Policies,
+    ) -> Self {
+        const MAX_IMPORT_DEPTH: usize = 8;
+        let (imports, statements, rest) = crate::css::leading_imports(&text);
+        if imports.is_empty() {
+            return Self {
+                statements: String::new(),
+                pending: Vec::new(),
+                rest: text,
+            };
+        }
+        let mut pending = Vec::new();
+        if depth < MAX_IMPORT_DEPTH {
+            for import in imports {
+                let Ok(url) = base.resolve(&import.url) else {
+                    continue;
+                };
+                if !Self::circular(ancestors, &url)
+                    && policies.permits(policies.url(
+                        Directive::StyleElem,
+                        &url.to_string(),
+                        Initiator::default(),
+                    ))
+                {
+                    pending.push((import, url));
+                }
+            }
+        }
+        Self {
+            statements,
+            pending,
+            rest,
+        }
+    }
+
+    fn start(&self, load: &SheetLoader<'_>) {
+        if let SheetLoader::Page {
             provider, origin, ..
         } = load
-    {
-        for (_, url) in &pending {
-            if url.is_web() {
-                read_element_ahead(*provider, *origin, url, &asks);
+        {
+            for (_, url) in &self.pending {
+                if url.is_web() {
+                    read_element_ahead(*provider, *origin, url, &ElementLoad::default());
+                }
             }
         }
     }
-    let mut expanded = statements;
-    for (import, url) in pending {
-        let Ok((url, body)) = load.external(&url, &asks) else {
-            continue;
-        };
-        if circular(&url) {
-            continue;
+
+    fn expand(
+        self,
+        load: &SheetLoader<'_>,
+        depth: usize,
+        ancestors: &[&AppUrl],
+        policies: &Policies,
+    ) -> String {
+        if self.pending.is_empty() && self.statements.is_empty() {
+            return self.rest;
         }
-        let mut chain = ancestors.to_vec();
-        chain.push(&url);
-        expanded.push_str(&import.open);
-        expanded.push_str(&expand_imports(
-            load,
-            body,
-            &url,
-            depth + 1,
-            &chain,
-            policies,
-        ));
-        expanded.push_str(&import.close);
-        expanded.push('\n');
+        // start each branch's child requests before waiting for any of the children
+        let siblings = self.pending.len() > 1;
+        let mut children = Vec::with_capacity(self.pending.len());
+        for (import, url) in self.pending {
+            let Ok((url, body)) = load.external(&url, &ElementLoad::default()) else {
+                continue;
+            };
+            if Self::circular(ancestors, &url) {
+                continue;
+            }
+            let mut chain = ancestors.to_vec();
+            chain.push(&url);
+            let child = Self::parse(body, &url, depth + 1, &chain, policies);
+            if siblings || child.pending.len() > 1 {
+                child.start(load);
+            }
+            children.push((import, url, child));
+        }
+        let mut expanded = self.statements;
+        for (import, url, child) in children {
+            expanded.push_str(&import.open);
+            if child.pending.is_empty() {
+                expanded.push_str(&child.statements);
+                expanded.push_str(&child.rest);
+            } else {
+                let mut chain = ancestors.to_vec();
+                chain.push(&url);
+                expanded.push_str(&child.expand(load, depth + 1, &chain, policies));
+            }
+            expanded.push_str(&import.close);
+            expanded.push('\n');
+        }
+        expanded.push_str(&self.rest);
+        expanded
     }
-    expanded.push_str(&rest);
-    expanded
 }
 
 fn find_subresource_in(
