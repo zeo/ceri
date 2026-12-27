@@ -486,6 +486,13 @@ impl Default for FrameExtra {
 }
 
 impl FrameExtra {
+    pub(super) fn with_new_target(new_target: Value) -> Self {
+        Self {
+            new_target,
+            ..Self::default()
+        }
+    }
+
     fn is_empty(&self) -> bool {
         matches!(self.new_target, Value::Undefined)
             && self.arguments.is_empty()

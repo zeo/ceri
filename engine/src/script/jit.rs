@@ -13,8 +13,8 @@ use super::object::{
 };
 use super::vm::{
     Closure, FLAG_CALLBACK_REUSE, FLAG_CALLEE_ON_STACK, FLAG_CONSTRUCT, FLAG_OWNS_SCOPE,
-    FLAG_USES_REGS, FastNativeCall, Frame, Grown, Handler, HeldGlobal, MAX_FRAMES, Pending,
-    RunResult, Scope, VmIter,
+    FLAG_USES_REGS, FastNativeCall, Frame, FrameExtra, Grown, Handler, HeldGlobal, MAX_FRAMES,
+    Pending, RunResult, Scope, VmIter,
 };
 use super::*;
 use std::cell::Cell;
@@ -1729,8 +1729,10 @@ unsafe fn materialize_fast_frames(run: *mut JitRun) {
                     FLAG_USES_REGS | FLAG_CALLEE_ON_STACK,
                 )
             };
+            let mut extra = None;
             if (ff_flags & FF_FLAG_CONSTRUCT) != 0 {
                 flags |= FLAG_CONSTRUCT;
+                extra = Some(Box::new(FrameExtra::with_new_target(callee_val.clone())));
             }
             let this = std::ptr::replace(&mut ff.callee_this, Value::Undefined);
             push_frame_fast(
@@ -1753,7 +1755,7 @@ unsafe fn materialize_fast_frames(run: *mut JitRun) {
                     scopes: 0,
                     escaped_scopes,
                     flags,
-                    extra: None,
+                    extra,
                 },
             );
             top += 1;
@@ -16894,6 +16896,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "40,40,40,40,40,40,40,40");
+    }
+
+    #[test]
+    fn jit_new_tells_a_function_what_it_was_called_with() {
+        let out = run_js(
+            r#"
+            function Guarded(x) {
+                if (!new.target) return new Guarded(x);
+                this.x = x;
+                this.own = new.target === Guarded;
+            }
+            function plain(x) { return new.target === undefined ? x : -1; }
+            let called = 0, made = 0, plainly = 0;
+            for (let i = 0; i < 100; i++) {
+                const a = Guarded(i), b = new Guarded(i);
+                if (a instanceof Guarded && a.x === i && a.own) called++;
+                if (b instanceof Guarded && b.x === i && b.own) made++;
+                if (plain(i) === i) plainly++;
+            }
+            document.getElementById("out").textContent = [called, made, plainly].join();
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "100,100,100");
     }
 
     #[test]
