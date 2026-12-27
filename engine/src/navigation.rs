@@ -25208,6 +25208,32 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn the_pages_bars_take_their_room_from_what_is_fixed_and_from_percent_heights() {
+        let mut browser = scrolling_page(
+            "<style>html, body { height: 100%; margin: 0 }</style>
+             <div id=wide style='height: 10px'></div>
+             <div id=foot style='position: fixed; bottom: 0; right: 0; width: 30px; height: 24px'></div>
+             <div id=fill style='position: fixed; inset: 0'></div>
+             <div id=units style='position: fixed; height: 100vh'></div>",
+        );
+        let mut sizes = |width: &str, height: &str| {
+            browser
+                .evaluate_script(&format!(
+                    "{{ $('wide').style.width = '{width}'; $('wide').style.height = '{height}'; const at = (id) => $(id).getBoundingClientRect(); [at('foot').right, at('foot').bottom, at('fill').width, at('fill').height, document.body.offsetHeight, at('units').height].join(' ') }}"
+                ))
+                .expect("the page should measure")
+        };
+        assert_eq!(sizes("10px", "10px"), "400 300 400 300 300 300");
+        assert_eq!(sizes("600px", "10px"), "400 285 400 285 285 300");
+        assert_eq!(sizes("600px", "900px"), "385 285 385 285 285 300");
+        // the bar of one axis makes the page overflow along the other
+        assert_eq!(sizes("100vw", "900px"), "385 285 385 285 285 300");
+        assert_eq!(sizes("600px", "290px"), "385 285 385 285 285 300");
+        assert_eq!(sizes("10px", "900px"), "385 300 385 300 300 300");
+        assert_eq!(sizes("10px", "10px"), "400 300 400 300 300 300");
+    }
+
+    #[test]
     fn the_root_or_the_body_says_which_bars_the_page_has() {
         let mut browser = scrolling_page("<div style='width: 600px; height: 900px'></div>");
         let mut sizes = |html: &str, body: &str| {

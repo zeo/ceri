@@ -3228,17 +3228,22 @@ fn lay_out_document(
         .get(&document.root())
         .copied()
         .unwrap_or((0.0, 0.0));
-    // lays the page out beside the room a scrollbar leaves it. a classic vertical scrollbar
-    // takes its width from the initial and fixed containing blocks; vw keeps the whole viewport
-    // unless the root always holds the bar's gutter, as chromium 145 has it
-    let lay_out_beside = |root: &mut LayoutBox, bar: f32, scroll: (f32, f32)| {
-        let scrollport = Size {
-            width: (viewport.width - bar).max(0.0),
-            ..viewport
-        };
-        let _gutter_units = (root_keeps_gutter && bar > 0.0).then(|| {
+    // lays the page out in the room its scrollbars leave it, and tells which it shows then.
+    // classic scrollbars take their width and height from the initial and fixed containing
+    // blocks; vw keeps the whole viewport unless the root always holds the bar's gutter, as
+    // chromium 145 has it, and vh always does
+    let scrollport_beside = |bars: ScrollbarRoom| Size {
+        width: (viewport.width - bars.width).max(0.0),
+        height: (viewport.height - bars.height).max(0.0),
+    };
+    let lay_out_beside = |root: &mut LayoutBox, bars: ScrollbarRoom, scroll: (f32, f32)| {
+        let scrollport = scrollport_beside(bars);
+        let _gutter_units = (root_keeps_gutter && bars.width > 0.0).then(|| {
             crate::css::use_layout_environment(crate::css::LayoutEnvironment {
-                viewport: scrollport,
+                viewport: Size {
+                    width: scrollport.width,
+                    ..viewport
+                },
                 root_font_size: root_font,
                 root_line_height,
                 zoom: None,
@@ -3264,40 +3269,61 @@ fn lay_out_document(
             body.unwrap_or(html).from_right
         });
         finalize_scroll(root, ResolvedEdges::default(), true, 0.0, style_state);
-        root.rect.width - scrollbar_metrics(root).scrollport.width
+        let shown = scrollbar_metrics(root).scrollport;
+        let mut wanted = ScrollbarRoom {
+            width: root.rect.width - shown.width,
+            height: root.rect.height - shown.height,
+        };
+        // a page as large as the window only outgrows it by the other axis' new bar, which it
+        // may well make room for
+        let [scrolls_x, scrolls_y] = root.overflow_axes.map(|axis| axis == Overflow::Scroll);
+        let (fits_x, fits_y) = (
+            root.scroll_content.width <= scrollport.width,
+            root.scroll_content.height <= scrollport.height,
+        );
+        if fits_y && !fits_x && !scrolls_y && !keeps_gutter(root) {
+            wanted.width = wanted.width.min(bars.width);
+        }
+        if fits_x && !fits_y && !scrolls_x {
+            wanted.height = wanted.height.min(bars.height);
+        }
+        wanted
     };
-    // the page starts with the scrollbar it had last time, as a scroller in it does, so one that
+    // the page starts with the scrollbars it had last time, as a scroller in it does, so one that
     // still overflows is laid out once instead of twice
     let page = (document.identity(), document.root());
-    let last = SCROLLBARS.with(|rooms| rooms.borrow().get(&page).map(|room| room.width));
-    let mut bar = last.unwrap_or(0.0);
-    let mut wanted = lay_out_beside(&mut root, bar, requested_root_scroll);
-    if bar > 0.0 && wanted != bar {
-        bar = 0.0;
-        wanted = lay_out_beside(&mut root, bar, requested_root_scroll);
+    let last = SCROLLBARS.with(|rooms| rooms.borrow().get(&page).copied());
+    let mut bars = last.unwrap_or_default();
+    let mut wanted = lay_out_beside(&mut root, bars, requested_root_scroll);
+    if wanted.width < bars.width || wanted.height < bars.height {
+        bars = ScrollbarRoom::default();
+        wanted = lay_out_beside(&mut root, bars, requested_root_scroll);
     }
-    let scrolled = root.has_auto_visibility && root.scroll_offset != requested_root_scroll;
-    if wanted != bar || scrolled {
-        bar = wanted;
+    // the room of one bar can make the page need the other
+    for _ in 0..2 {
+        if wanted.width <= bars.width && wanted.height <= bars.height {
+            break;
+        }
+        bars = ScrollbarRoom {
+            width: wanted.width.max(bars.width),
+            height: wanted.height.max(bars.height),
+        };
         let scroll = root.scroll_offset;
-        lay_out_beside(&mut root, bar, scroll);
+        wanted = lay_out_beside(&mut root, bars, scroll);
+    }
+    if root.has_auto_visibility && root.scroll_offset != requested_root_scroll {
+        let scroll = root.scroll_offset;
+        lay_out_beside(&mut root, bars, scroll);
     }
     SCROLLBARS.with(|rooms| {
         let mut rooms = rooms.borrow_mut();
-        if bar == 0.0 {
+        if bars == ScrollbarRoom::default() {
             rooms.remove(&page);
         } else {
-            let room = ScrollbarRoom {
-                width: bar,
-                ..ScrollbarRoom::default()
-            };
-            rooms.insert(page, room);
+            rooms.insert(page, bars);
         }
     });
-    let effective_viewport = Size {
-        width: (viewport.width - bar).max(0.0),
-        ..viewport
-    };
+    let effective_viewport = scrollport_beside(bars);
     if root.has_anchor_data {
         resolve_anchor_positioning(
             &mut root,
