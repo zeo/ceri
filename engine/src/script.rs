@@ -20391,6 +20391,13 @@ mod tests {
             document.borrow().element_text_content(status).as_deref(),
             Some("1")
         );
+    }
+
+    #[test]
+    fn a_window_runs_each_interval_due_during_an_idle_tick() {
+        let document = document("<p id='status'></p>");
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        let mut runtime = ScriptRuntime::new(document.clone());
         runtime
             .execute(
                 r#"
