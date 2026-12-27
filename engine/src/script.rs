@@ -5937,12 +5937,19 @@ impl ScriptRuntime {
 
     // how far a scroller goes and how far it is, none inside for one that does not scroll and
     // none at all while nothing is laid out
-    fn scroll_range(&mut self, node: NodeId) -> Option<Option<ScrollRange>> {
-        let range = |runtime: &mut Self, node| Some(runtime.measure_layout()?.scroll_range(node));
-        if self.frame_of_node(node).is_some() {
-            return self.in_frame(node, |runtime| range(runtime, node).flatten());
+    fn local_scroll_range(&self, node: NodeId) -> Option<Option<ScrollRange>> {
+        let _fonts = self.viewport_fonts();
+        if let Some((span, _)) = self.fixed_scroll_metrics(node) {
+            return Some(Some((span, span.clamp(self.scroll_offset(node)))));
         }
-        range(self, node)
+        Some(self.measure_layout()?.scroll_range(node))
+    }
+
+    fn scroll_range(&mut self, node: NodeId) -> Option<Option<ScrollRange>> {
+        if self.frame_of_node(node).is_some() {
+            return self.in_frame(node, |runtime| runtime.local_scroll_range(node).flatten());
+        }
+        self.local_scroll_range(node)
     }
 
     // how far an element is scrolled, which its content may have kept short of what was asked
@@ -5960,8 +5967,12 @@ impl ScriptRuntime {
         if let Some(end) = self.in_frame(node, |runtime| runtime.step_scroll_end(node, to)) {
             return end;
         }
-        let from = self.scroll_position(node);
+        let _fonts = self.viewport_fonts();
         let node = self.scroller_of(node);
+        if let Some((span, _)) = self.fixed_scroll_metrics(node) {
+            return span.clamp(to);
+        }
+        let from = self.scroll_position(node);
         self.measure_layout()
             .map_or(to, |layout| layout.settle_scroll_step(node, from, to))
     }
@@ -5973,6 +5984,9 @@ impl ScriptRuntime {
         }
         if self.scroller_of(node) != node {
             return 1.0;
+        }
+        if let Some((_, zoom)) = self.fixed_scroll_metrics(node) {
+            return zoom;
         }
         self.node_boxes(node)
             .first()
@@ -7064,8 +7078,7 @@ impl ScriptRuntime {
                 let (x, y) = if asked == (0.0, 0.0) {
                     asked
                 } else {
-                    let layout = self.measure_layout();
-                    settled_scroll(asked, layout.map(|layout| layout.scroll_range(root)))
+                    settled_scroll(asked, self.local_scroll_range(root))
                 };
                 let along = if matches!(property, "scrollX" | "pageXOffset") {
                     x

@@ -8094,12 +8094,32 @@ impl LayoutDocument {
         )
     }
 
-    // how far script may scroll an element and how far it is, none for one that is no scroller
-    pub(crate) fn scroll_range(&self, node: NodeId) -> Option<(ScrollSpan, (f32, f32))> {
+    fn scroller(&self, node: NodeId) -> Option<&LayoutBox> {
         let layout = find_node_box(&self.root, node)?;
         if !matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) && !layout.is_document() {
             return None;
         }
+        Some(layout)
+    }
+
+    // a snapped position can depend on the previously settled offset
+    pub(crate) fn fixed_scroll_metrics(&self, node: NodeId) -> Option<(ScrollSpan, f32)> {
+        if self.root.has_anchor_data
+            || self.root.has_auto_visibility
+            || !self.followed_scrollers.is_empty()
+        {
+            return None;
+        }
+        let layout = self.scroller(node)?;
+        layout
+            .scroll_snap
+            .is_none()
+            .then(|| (scroll_span(layout), layout.zoom))
+    }
+
+    // how far script may scroll an element and how far it is, none for one that is no scroller
+    pub(crate) fn scroll_range(&self, node: NodeId) -> Option<(ScrollSpan, (f32, f32))> {
+        let layout = self.scroller(node)?;
         Some((scroll_span(layout), layout.scroll_offset))
     }
 
@@ -8739,8 +8759,10 @@ pub(crate) fn user_scroll_span(layout: &LayoutBox) -> ScrollSpan {
 // how far a scroller's content goes past its scrollport, in whole device pixels
 pub(crate) fn scroll_span(layout: &LayoutBox) -> ScrollSpan {
     let scrollport = scrollbar_metrics(layout).scrollport;
-    let snap = crate::font::round_to_device;
-    let past = |content: f32, port: f32| (snap(content) - snap(port)).max(0.0);
+    let scale = crate::font::device_scale();
+    let past = |content: f32, port: f32| {
+        ((content * scale).round() - (port * scale).round()).max(0.0) / scale
+    };
     let across = past(layout.scroll_content.width, scrollport.width);
     ScrollSpan {
         x: if layout.from_right {
@@ -32435,11 +32457,12 @@ fn stick_contents(layout: &mut LayoutBox, padding: ResolvedEdges) {
     );
     // a sticky box keeps its insets from the edges its scroller's own padding leaves
     let scrollport = inner_rect(inner_rect(scrollport, border), padding);
+    // the scrollport and its contents share the scroller's own visual offset
     apply_sticky_descendants(
         &mut layout.children,
         (scrollport, padding),
         scroll_area,
-        layout.visual_offset,
+        (0.0, 0.0),
     );
 }
 

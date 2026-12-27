@@ -2117,6 +2117,43 @@ impl ScriptRuntime {
         version
     }
 
+    pub(super) fn viewport_fonts(&self) -> Option<crate::font::ActiveFonts> {
+        self.layout_inputs.as_ref().map(|inputs| {
+            crate::font::use_fonts(
+                inputs.borrow().fonts.clone(),
+                self.viewport.device_pixel_ratio,
+            )
+        })
+    }
+
+    // a scroll offset depends on the limits even before the next layout moves the descendants
+    pub(super) fn fixed_scroll_metrics(
+        &self,
+        node: NodeId,
+    ) -> Option<(crate::layout::ScrollSpan, f32)> {
+        if self.frame_unrendered || self.in_frame_view || self.measure_pinned.get() {
+            return None;
+        }
+        let inputs = self.layout_inputs.as_ref()?;
+        self.refresh_stylesheet();
+        let inputs = inputs.borrow();
+        let measured = self.measured.borrow();
+        let measured = measured.as_ref()?;
+        if measured.version != self.document.borrow().version()
+            || measured.stylesheet != crate::navigation::SheetIdentity::of(&inputs.stylesheet)
+        {
+            return None;
+        }
+        let mut state = self.layout_state(&inputs);
+        if measured.timeless {
+            state.clock = measured.state.clock;
+        }
+        if !measured.state.eq_ignoring_scroll(&state) {
+            return None;
+        }
+        measured.layout.fixed_scroll_metrics(node)
+    }
+
     // a fresh layout when the document or its state changed since the last measurement
     pub(super) fn measure(&self) -> Option<std::cell::Ref<'_, MeasuredLayout>> {
         let _profile = crate::profile::scope("script: measure");
@@ -2153,8 +2190,11 @@ impl ScriptRuntime {
             if measured.timeless {
                 then.clock = measured.state.clock;
             }
-            (measured.state.eq_ignoring_scroll(&then))
-                .then(|| crate::layout::rescroll(&measured.layout, &state.scroll_offsets))?
+            if !measured.state.eq_ignoring_scroll(&then) {
+                return None;
+            }
+            let _fonts = self.viewport_fonts();
+            crate::layout::rescroll(&measured.layout, &state.scroll_offsets)
         });
         if let Some(layout) = scrolled {
             if let Some(measured) = self.measured.borrow_mut().as_mut() {
@@ -2855,12 +2895,7 @@ impl ScriptRuntime {
             );
         }
         // text measures with the page's fonts, which only layout and paint have active
-        let _active = self.layout_inputs.as_ref().map(|inputs| {
-            crate::font::use_fonts(
-                inputs.borrow().fonts.clone(),
-                self.viewport.device_pixel_ratio,
-            )
-        });
+        let _active = self.viewport_fonts();
         let fonts = crate::font::active_fonts();
         let mut texts: Vec<(NodeId, Rect)> = Vec::new();
         for prose in &runs {

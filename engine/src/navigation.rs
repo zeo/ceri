@@ -20807,6 +20807,113 @@ b</code></pre>
     }
 
     #[test]
+    fn reading_scroll_offsets_does_not_move_each_box_until_geometry_is_needed() {
+        let mut browser = Browser::new(bundle(
+            "<style>body{margin:0;height:2000px} #panel{height:100px;overflow:auto} \
+             #row{position:relative;top:3px;height:900px}</style>\
+             <div id=panel><div id=row></div></div>",
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser
+            .evaluate_script("panel.scrollTop = 20; scrollTo(0, 10)")
+            .unwrap();
+        let measured = |browser: &Browser| {
+            browser
+                .page
+                .as_ref()
+                .unwrap()
+                .runtime
+                .measure_layout()
+                .unwrap()
+        };
+        let first = measured(&browser);
+        let offsets = browser
+            .evaluate_script(
+                "const values = []; for (const n of [180, 90, 20]) {
+                    panel.scrollTop = n;
+                    window.scrollTo(0, n / 2);
+                    values.push(panel.scrollTop, scrollY);
+                } values.join()",
+            )
+            .unwrap();
+        assert_eq!(offsets, "180,90,90,45,20,10");
+        assert!(Rc::ptr_eq(&first, &measured(&browser)));
+        let geometry = browser
+            .evaluate_script(
+                "panel.scrollBy(0, 60); scrollBy(0, 30);
+                 [panel.scrollTop, scrollY, row.getBoundingClientRect().top,
+                  getComputedStyle(row).top].join()",
+            )
+            .unwrap();
+        assert_eq!(geometry, "80,40,-117,3px");
+        assert!(!Rc::ptr_eq(&first, &measured(&browser)));
+    }
+
+    #[test]
+    fn scroll_limits_keep_fractional_offsets_at_the_viewport_scale() {
+        let mut browser = Browser::new(bundle(
+            "<style>#box{height:100px;overflow:auto;scrollbar-width:none} \
+             #row{height:300px}</style><div id=box><div id=row></div></div>",
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let viewport = Size {
+            width: 600.0,
+            height: 400.0,
+        };
+        for (scale, offset) in [(2.0, "1.50000"), (1.5, "1.33333")] {
+            browser.set_viewport(viewport, scale);
+            let positions = browser
+                .evaluate_script(
+                    "row.style.height = '300px';
+                     box.scrollTop = 100;
+                     row.style.height = '101.5px';
+                     void box.offsetHeight;
+                     var at = [box.scrollTop];
+                     box.scrollTop = 0;
+                     box.scrollBy(0, 40);
+                     at.push(box.scrollTop);
+                     box.scrollTop = 1;
+                     row.style.height = '101.25px';
+                     box.scrollTop = 60;
+                     at.push(box.scrollTop);
+                     at.map(value => value.toFixed(5)).join()",
+                )
+                .unwrap();
+            assert_eq!(positions, [offset; 3].join(","));
+        }
+    }
+
+    #[test]
+    fn a_sticky_child_keeps_its_insets_inside_a_shifted_scroller() {
+        let positions = logged(
+            "<style>body{margin:0} #panel{position:relative;left:18px;top:24px;overflow:auto;\
+             width:200px;height:120px} #pin{position:sticky;top:12px;left:10px;width:50px;\
+             height:20px} #fill{width:600px;height:600px}</style>\
+             <div id=panel><div id=pin></div><div id=fill></div></div>",
+            "for (const n of [0, 40, 100, 10, 0]) {
+                panel.scrollTo(n, n);
+                const r = pin.getBoundingClientRect();
+                console.log(r.left, r.top);
+            }",
+        );
+        assert_eq!(positions, ["28 36"; 5]);
+    }
+
+    #[test]
+    fn reading_scroll_offsets_after_resizing_or_hiding_a_zoomed_panel() {
+        let values = logged(
+            "<style>#box{zoom:2;overflow:auto;width:120px;height:80px;scrollbar-width:none} \
+             #content{height:300px;width:240px}</style><div id=box><div id=content></div></div>",
+            "const at = () => console.log(box.scrollTop, box.scrollLeft);
+             box.scrollTop = 200; box.scrollLeft = 100; at();
+             box.scrollTop += 30; box.scrollLeft += 70; at();
+             content.style.height = '100px'; content.style.width = '125px'; at();
+             box.style.display = 'none'; at()",
+        );
+        assert_eq!(values, ["200 100", "220 120", "20 5", "0 0"]);
+    }
+
+    #[test]
     fn a_scroll_step_snaps_only_to_what_lies_ahead_of_it() {
         let logs = logged(
             "<style>div{width:100px;height:100px;overflow:auto;scrollbar-width:none} \
