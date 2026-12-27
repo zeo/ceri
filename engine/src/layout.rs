@@ -29961,15 +29961,6 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         || style.display == Display::TableRow;
     let nowrap_row = (row_flex && style.flex_wrap == crate::css::FlexWrap::NoWrap)
         || style.display == Display::TableRow;
-    let letter_spacing = style
-        .letter_spacing
-        .resolve(font_size, font_size)
-        .unwrap_or(0.0);
-    let word_spacing = style
-        .word_spacing
-        .resolve(font_size, font_size)
-        .unwrap_or(0.0);
-    let font = font_style(&style, font_size);
     let mut inline = 0.0_f32;
     let mut widest_block = 0.0_f32;
     let mut indent = used_indent(style.text_indent, 0.0, font_size);
@@ -30054,8 +30045,9 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     }
     let mut joined = String::new();
     let mut after_element = false;
-    // a collapsible space takes width only between content on its line, not at either end
-    let mut pending_space = false;
+    // a collapsible space takes width only between content on its line, not at either end, and
+    // the first of those that meet is the one kept, in the font it was written in
+    let mut pending_space: Option<f32> = None;
     let mut line_has_content = false;
     let mut flex_items = 0_usize;
     // floats at their widest sit side by side with the line they float beside
@@ -30124,11 +30116,13 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     ];
                     let has_words = !value.trim_ascii().is_empty();
                     if keeps_spaces && edges[0] {
-                        pending_space = true;
+                        pending_space.get_or_insert_with(|| measure(" "));
                     }
                     if has_words {
-                        if std::mem::take(&mut pending_space) && line_has_content {
-                            inline += measure(" ");
+                        if let Some(space) = pending_space.take()
+                            && line_has_content
+                        {
+                            inline += space;
                         }
                         line_has_content = true;
                     }
@@ -30151,7 +30145,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         inline += width;
                     }
                     if keeps_spaces && edges[1] {
-                        pending_space = true;
+                        pending_space.get_or_insert_with(|| measure(" "));
                     }
                 }
                 match broken.take() {
@@ -30178,7 +30172,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     inline = 0.0;
                     indent = 0.0;
                     after_element = false;
-                    pending_space = false;
+                    pending_space = None;
                     line_has_content = false;
                     continue;
                 }
@@ -30200,7 +30194,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         containing_height: child_containing_height,
                         own_width: true,
                         definite: false,
-                        pre_style: Some((child_style, child_momentary)),
+                        pre_style: Some((child_style.clone(), child_momentary)),
                     },
                     minimum,
                 );
@@ -30232,7 +30226,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     };
                     widest_block = widest_block.max(beside);
                     inline = 0.0;
-                    pending_space = false;
+                    pending_space = None;
                     line_has_content = false;
                     continue;
                 }
@@ -30267,32 +30261,43 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         edge.is_some_and(|c| c.is_ascii_whitespace())
                     })
                 };
+                let space = || {
+                    let font_size = (child_style.font_size)
+                        .resolve(parent.font_size, parent.font_size)
+                        .unwrap_or(parent.font_size)
+                        .max(0.0);
+                    let spacing =
+                        |length: Length| length.resolve(font_size, font_size).unwrap_or(0.0);
+                    measure_text(
+                        " ",
+                        child_style.font_family,
+                        font_size,
+                        font_style(&child_style, font_size),
+                        spacing(child_style.letter_spacing),
+                    ) + spacing(child_style.word_spacing)
+                };
                 if edge(false) {
-                    pending_space = true;
+                    pending_space.get_or_insert_with(space);
                 }
                 if side_by_side {
                     let atomic =
                         child_display.is_inline_level() && child_display != Display::Inline;
                     if width > 0.0 || atomic {
-                        if std::mem::take(&mut pending_space) && line_has_content {
-                            inline += measure_text(
-                                " ",
-                                style.font_family,
-                                font_size,
-                                font,
-                                letter_spacing,
-                            ) + word_spacing;
+                        if let Some(space) = pending_space.take()
+                            && line_has_content
+                        {
+                            inline += space;
                         }
                         line_has_content = true;
                     }
                     inline += width;
                 } else {
                     widest_block = widest_block.max(width);
-                    pending_space = false;
+                    pending_space = None;
                     line_has_content = false;
                 }
                 if edge(true) {
-                    pending_space = true;
+                    pending_space.get_or_insert_with(space);
                 }
                 if side_by_side && row_flex && child_display != Display::None {
                     flex_items += 1;
@@ -42842,6 +42847,25 @@ mod tests {
                 ));
                 assert_eq!(between, direct, "{container} {own}");
                 assert_eq!(between[0][2], 140.0, "{container} {own}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_space_at_the_edge_of_an_inline_element_is_measured_in_its_font() {
+        for style in [
+            "font-size: 20px",
+            "letter-spacing: 5px",
+            "word-spacing: 9px",
+        ] {
+            for text in ["aa<b> bb </b>cc", "aa<b> </b>cc", "aa <b> bb </b> cc"] {
+                let height = |width: &str| {
+                    let text = text.replace("<b>", &format!("<b style='{style}'>"));
+                    measured_in_squares(&format!(
+                        "<i style='display: inline-block; {width}'>{text}</i>"
+                    ))[0][3]
+                };
+                assert_eq!(height(""), height("width: 500px"), "{style} {text}");
             }
         }
     }
