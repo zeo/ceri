@@ -2764,6 +2764,29 @@ impl InlineContext {
         inherited_font(&self.text, self.weight, self.font_size)
     }
 
+    // the same place in the text for a piece that inherits from an element without a box
+    fn inheriting(self, inherits: &Inherits) -> Self {
+        let Some(parent) = inherits else {
+            return self;
+        };
+        let hidden = parent.text.visibility != Visibility::Visible;
+        Self {
+            font_size: parent.font_size,
+            color: if hidden {
+                Color::transparent()
+            } else {
+                parent.color
+            },
+            weight: parent.weight,
+            text: *parent.text,
+            ..self
+        }
+    }
+
+    fn measures_like(&self, other: &Self) -> bool {
+        self.font_size == other.font_size && self.weight == other.weight && self.text == other.text
+    }
+
     // glyphs take -webkit-text-fill-color over color, while lines and strokes keep color
     fn glyph_paint(&self) -> (Color, crate::css::TextDecoration) {
         let color = self.color.scale_alpha(self.opacity);
@@ -13716,7 +13739,7 @@ fn layout_element_with_clamp(
             (chosen.unwrap_or(FILE_EMPTY_LABEL), button + 4.0 * zoom),
         ] {
             let laid = layout_text_item(
-                &[(None, label)],
+                &[(None, label, None)],
                 node.node,
                 content_width,
                 inline_context,
@@ -14257,7 +14280,7 @@ fn layout_control_text(
         // a character without width stands in an empty line
         let shown = if line.is_empty() { "\u{200B}" } else { line };
         let width = context.content_width;
-        let laid = layout_text_item(&[(None, shown)], node.node, width, context, 1.0);
+        let laid = layout_text_item(&[(None, shown, None)], node.node, width, context, 1.0);
         let mut runs: Vec<TextRun> = Vec::new();
         for run in laid.text {
             match runs.last_mut() {
@@ -14875,10 +14898,13 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
 }
 
 // a flex or grid item: an element child, generated pseudo-element, or a run of text
+// text beside its node, if it has one, and what it inherits where that is not the container's
+type TextPiece<'a> = (Option<NodeId>, &'a str, Inherits);
+
 enum FlexSource<'a> {
     Element(Subject<'a>),
     Generated(&'a Document, NodeId, PseudoElement, String),
-    Text(Vec<(Option<NodeId>, &'a str)>),
+    Text(Vec<TextPiece<'a>>),
 }
 
 impl FlexSource<'_> {
@@ -15193,11 +15219,15 @@ fn used_indent(indent: Length, width: f32, font_size: f32) -> f32 {
 }
 
 // a br among the text of a flex or grid container, which breaks the line its text is on
-const LINE_BREAK: (Option<NodeId>, &str) = (None, "\u{2028}");
+const LINE_BREAK: TextPiece<'static> = (None, "\u{2028}", None);
+
+fn is_line_break(&(node, value, _): &TextPiece<'_>) -> bool {
+    (node, value) == (LINE_BREAK.0, LINE_BREAK.1)
+}
 
 // lays out a run of text at a width, as an anonymous block
 fn layout_text_item(
-    pieces: &[(Option<NodeId>, &str)],
+    pieces: &[TextPiece<'_>],
     node: NodeId,
     width: f32,
     context: InlineContext,
@@ -15257,7 +15287,7 @@ fn layout_text_item(
         && (context.text.rtl
             || pieces
                 .iter()
-                .any(|(_, value)| value.bytes().any(|b| b >= 0xD6)))
+                .any(|(_, value, _)| value.bytes().any(|b| b >= 0xD6)))
     {
         attach_text_pieces_bidi(
             &mut line,
@@ -15267,14 +15297,15 @@ fn layout_text_item(
         );
     }
     let mut text = Vec::new();
-    for &(text_node, value) in pieces {
-        if (text_node, value) == LINE_BREAK {
+    for piece in pieces {
+        if is_line_break(piece) {
             break_line(&mut line, &mut text, &context);
             continue;
         }
+        let &(text_node, value, ref inherits) = piece;
         append_inline_text(
             value,
-            context,
+            context.inheriting(inherits),
             InlineSource {
                 node: text_node,
                 offset: 0,
@@ -15316,68 +15347,101 @@ fn layout_text_item(
 }
 
 // the narrowest or the widest a run of text can be laid out
-fn text_intrinsic_width(
-    pieces: &[(Option<NodeId>, &str)],
-    context: InlineContext,
-    minimum: bool,
-) -> f32 {
-    let letter_spacing = context
-        .text
-        .letter_spacing
-        .resolve(context.font_size, context.font_size)
-        .unwrap_or(0.0);
-    let word_spacing = context
-        .text
-        .word_spacing
-        .resolve(context.font_size, context.font_size)
-        .unwrap_or(0.0);
-    let font = context.font();
-    let measure = |value: &str| {
-        measure_text(
-            value,
-            context.text.family,
-            context.font_size,
-            font,
-            letter_spacing,
-        ) + word_spacing_in(value, word_spacing)
-    };
+fn text_intrinsic_width(pieces: &[TextPiece<'_>], context: InlineContext, minimum: bool) -> f32 {
     let mut indent = used_indent(context.text.text_indent, 0.0, context.font_size);
+    let alike = |a: &TextPiece<'_>, b: &TextPiece<'_>| {
+        let [a, b] = [&a.2, &b.2].map(|inherits| context.inheriting(inherits));
+        a.measures_like(&b)
+    };
     pieces
-        .split(|piece| *piece == LINE_BREAK)
+        .split(is_line_break)
         .map(|line| {
-            let joined: std::borrow::Cow<'_, str> = match line {
-                [] => std::borrow::Cow::Borrowed(""),
-                [(_, single)] if context.text.transform == crate::css::TextTransform::None => {
-                    std::borrow::Cow::Borrowed(*single)
+            let mut width = 0.0_f32;
+            // of the spaces where two runs meet the first stands on the line, though it is in the
+            // width of neither
+            let mut space = None;
+            let mut runs = line.chunk_by(alike).peekable();
+            while let Some(run) = runs.next() {
+                let context = context.inheriting(&run[0].2);
+                let one_space = || text_run_measure(&context, " ");
+                let mut chars = run.iter().flat_map(|(_, value, _)| value.chars());
+                let collapses = !matches!(
+                    context.text.space_collapse,
+                    SpaceCollapse::Preserve | SpaceCollapse::BreakSpaces
+                );
+                if collapses && chars.clone().all(char::is_whitespace) {
+                    space = space.or_else(|| (width > 0.0).then(one_space));
+                    continue;
                 }
-                [(_, single)] => std::borrow::Cow::Owned(context.text.transform.apply(single)),
-                _ => {
-                    let combined = line.iter().map(|(_, value)| *value).collect::<String>();
-                    if context.text.transform == crate::css::TextTransform::None {
-                        std::borrow::Cow::Owned(combined)
-                    } else {
-                        std::borrow::Cow::Owned(context.text.transform.apply(&combined))
-                    }
+                let starts = collapses && chars.next().is_some_and(char::is_whitespace);
+                let before = space.or_else(|| (starts && width > 0.0).then(one_space));
+                let ends = collapses && chars.next_back().is_some_and(char::is_whitespace);
+                space = (ends && runs.peek().is_some()).then(one_space);
+                let extent = text_run_width(run, &context, minimum, std::mem::take(&mut indent));
+                if minimum && context.text.wrap {
+                    width = width.max(extent);
+                } else {
+                    width += before.unwrap_or(0.0) + extent;
                 }
-            };
-            let width = text_extent(
-                &joined,
-                0.0,
-                &context.text,
-                context.font_size,
-                minimum,
-                &measure,
-            );
-            match std::mem::take(&mut indent) {
-                0.0 => width,
-                indent if minimum => {
-                    let first = joined.split_whitespace().next().unwrap_or_default();
-                    width.max(measure(first) + indent)
-                }
-                indent => width + indent,
             }
+            width
         })
         .fold(0.0, f32::max)
+}
+
+fn text_run_measure(context: &InlineContext, value: &str) -> f32 {
+    let spacing =
+        |length: Length| (length.resolve(context.font_size, context.font_size)).unwrap_or(0.0);
+    measure_text(
+        value,
+        context.text.family,
+        context.font_size,
+        context.font(),
+        spacing(context.text.letter_spacing),
+    ) + word_spacing_in(value, spacing(context.text.word_spacing))
+}
+
+// how wide text of one font is after an indent
+fn text_run_width(
+    pieces: &[TextPiece<'_>],
+    context: &InlineContext,
+    minimum: bool,
+    indent: f32,
+) -> f32 {
+    let measure = |value: &str| text_run_measure(context, value);
+    let transform = context.text.transform;
+    let joined: std::borrow::Cow<'_, str> = match pieces {
+        [] => std::borrow::Cow::Borrowed(""),
+        [(_, single, _)] if transform == crate::css::TextTransform::None => {
+            std::borrow::Cow::Borrowed(*single)
+        }
+        [(_, single, _)] => std::borrow::Cow::Owned(transform.apply(single)),
+        _ => {
+            let combined = pieces
+                .iter()
+                .map(|(_, value, _)| *value)
+                .collect::<String>();
+            if transform == crate::css::TextTransform::None {
+                std::borrow::Cow::Owned(combined)
+            } else {
+                std::borrow::Cow::Owned(transform.apply(&combined))
+            }
+        }
+    };
+    let extent = text_extent(
+        &joined,
+        0.0,
+        &context.text,
+        context.font_size,
+        minimum,
+        &measure,
+    );
+    if indent != 0.0 && minimum {
+        let first = joined.split_whitespace().next().unwrap_or_default();
+        extent.max(measure(first) + indent)
+    } else {
+        extent + indent
+    }
 }
 
 // a text's min-content width, its widest unbreakable piece, or its max-content width, its
@@ -15897,8 +15961,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let generated = node.generated_content(stylesheet, style_state);
     let mut items = Vec::new();
     let mut positioned = Vec::new();
-    let mut pending_text: Option<(Option<NodeId>, &str)> = None;
-    let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
+    let mut pending_text: Option<TextPiece<'_>> = None;
+    let mut run: Vec<TextPiece<'_>> = Vec::new();
     let mut has_text_item = false;
     // an anonymous item inherits text styles and none of the container's box
     let mut anonymous_style: Option<Rc<Style>> = None;
@@ -15963,15 +16027,15 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         }
     };
     fn flush_text_pieces<'t>(
-        pending: &mut Option<(Option<NodeId>, &'t str)>,
-        run: &mut Vec<(Option<NodeId>, &'t str)>,
-    ) -> Option<Vec<(Option<NodeId>, &'t str)>> {
+        pending: &mut Option<TextPiece<'t>>,
+        run: &mut Vec<TextPiece<'t>>,
+    ) -> Option<Vec<TextPiece<'t>>> {
         if run.is_empty() {
             match pending.take() {
-                Some((n, v)) if !v.trim().is_empty() => Some(vec![(n, v)]),
+                Some(piece) if !piece.1.trim().is_empty() => Some(vec![piece]),
                 _ => None,
             }
-        } else if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+        } else if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
             Some(std::mem::take(run))
         } else {
             run.clear();
@@ -16011,15 +16075,16 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         0,
         &mut |child, pre_style, parent| match child {
             Child::Text(text_node, value) => {
+                let piece = (text_node, value, inherits_between(parent, &child_parent));
                 if run.is_empty() {
                     if let Some(first) = pending_text.take() {
                         run.push(first);
-                        run.push((text_node, value));
+                        run.push(piece);
                     } else {
-                        pending_text = Some((text_node, value));
+                        pending_text = Some(piece);
                     }
                 } else {
-                    run.push((text_node, value));
+                    run.push(piece);
                 }
             }
             Child::Element(child) if legend.is_some_and(|(node, _)| node == child.node) => {}
@@ -17154,8 +17219,8 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let generated = node.generated_content(stylesheet, style_state);
     let mut items = Vec::new();
     let mut positioned = Vec::new();
-    let mut pending_text: Option<(Option<NodeId>, &str)> = None;
-    let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
+    let mut pending_text: Option<TextPiece<'_>> = None;
+    let mut run: Vec<TextPiece<'_>> = Vec::new();
     let mut has_text_item = false;
     // an anonymous item inherits text styles and none of the container's box or placement
     let mut anonymous_style: Option<Rc<Style>> = None;
@@ -17188,15 +17253,15 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         }
     };
     fn flush_text_pieces<'t>(
-        pending: &mut Option<(Option<NodeId>, &'t str)>,
-        run: &mut Vec<(Option<NodeId>, &'t str)>,
-    ) -> Option<Vec<(Option<NodeId>, &'t str)>> {
+        pending: &mut Option<TextPiece<'t>>,
+        run: &mut Vec<TextPiece<'t>>,
+    ) -> Option<Vec<TextPiece<'t>>> {
         if run.is_empty() {
             match pending.take() {
-                Some((n, v)) if !v.trim().is_empty() => Some(vec![(n, v)]),
+                Some(piece) if !piece.1.trim().is_empty() => Some(vec![piece]),
                 _ => None,
             }
-        } else if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+        } else if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
             Some(std::mem::take(run))
         } else {
             run.clear();
@@ -17229,15 +17294,16 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         0,
         &mut |child, pre_style, parent| match child {
             Child::Text(text_node, value) => {
+                let piece = (text_node, value, inherits_between(parent, &child_parent));
                 if run.is_empty() {
                     if let Some(first) = pending_text.take() {
                         run.push(first);
-                        run.push((text_node, value));
+                        run.push(piece);
                     } else {
-                        pending_text = Some((text_node, value));
+                        pending_text = Some(piece);
                     }
                 } else {
-                    run.push((text_node, value));
+                    run.push(piece);
                 }
             }
             Child::Element(child) if legend.is_some_and(|(node, _)| node == child.node) => {}
@@ -22990,7 +23056,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let generated = node.generated_content(stylesheet, style_state);
     let mut sources = Vec::new();
     let mut positioned = Vec::new();
-    let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
+    let mut run: Vec<TextPiece<'_>> = Vec::new();
     for_each_display_child(
         node,
         &generated,
@@ -22999,10 +23065,12 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         style_state,
         0,
         &mut |child, pre_style, parent| match child {
-            Child::Text(text_node, value) => run.push((text_node, value)),
+            Child::Text(text_node, value) => {
+                run.push((text_node, value, inherits_between(parent, &child_parent)));
+            }
             Child::Element(child) => {
                 let (child_style, child_momentary) = pre_style.expect("display child style");
-                if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+                if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
                     sources.push((FlexSource::Text(std::mem::take(&mut run)), None, None));
                 }
                 run.clear();
@@ -23019,7 +23087,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
         },
     );
-    if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+    if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
         sources.push((FlexSource::Text(run), None, None));
     }
     let mut anonymous_style: Option<Rc<Style>> = None;
@@ -23138,7 +23206,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
      -> Option<Rc<LayoutBox>> {
         match &item.source {
             FlexSource::Text(pieces) => {
-                let joined: String = pieces.iter().map(|(_, t)| *t).collect();
+                let joined: String = pieces.iter().map(|(_, t, _)| *t).collect();
                 let run_font = font_style(&item.style, font_size);
                 let adv = measure_text(&joined, item.style.font_family, font_size, run_font, 0.0);
                 let lh = used_line_height(&item.style, font_size);
@@ -23158,7 +23226,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     writing_mode: style.writing_mode,
                     text_orientation: item.style.text_orientation,
                     decoration: item.style.text_decoration,
-                    node: pieces.first().and_then(|(n, _)| *n),
+                    node: pieces.first().and_then(|(n, ..)| *n),
                     node_offset: 0,
                     source_len: 0,
                     relative_y: 0.0,
@@ -24146,7 +24214,7 @@ fn prepare_subgrid_item<'a>(
         &mut sources,
         &mut positioned_generated,
     );
-    let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
+    let mut run: Vec<TextPiece<'_>> = Vec::new();
     for child in node.children(
         &EMPTY_GENERATED,
         env.stylesheet,
@@ -24154,7 +24222,7 @@ fn prepare_subgrid_item<'a>(
         env.style_state,
     ) {
         match child {
-            Child::Text(text_node, value) => run.push((text_node, value)),
+            Child::Text(text_node, value) => run.push((text_node, value, None)),
             Child::Element(child) => {
                 let before_style = crate::css::moment_reports();
                 let child_style = env
@@ -24164,7 +24232,7 @@ fn prepare_subgrid_item<'a>(
                 if child_style.display == Display::None {
                     continue;
                 }
-                if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+                if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
                     sources.push((FlexSource::Text(std::mem::take(&mut run)), None));
                 }
                 run.clear();
@@ -24179,7 +24247,7 @@ fn prepare_subgrid_item<'a>(
             }
         }
     }
-    if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+    if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
         sources.push((FlexSource::Text(run), None));
     }
     push_generated(
@@ -30055,6 +30123,8 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     // where the text of a flex item began, and its widest line once a br has ended one
     let mut text_start = 0.0;
     let mut broken: Option<f32> = None;
+    // the space owed after text of another font that began the same item, if there is any
+    let mut begun: Option<Option<f32>> = None;
     for (index, (child, own_parent)) in children.iter().enumerate() {
         let parent = own_parent.as_ref().unwrap_or(&child_parent);
         match *child {
@@ -30099,12 +30169,27 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 // a run of text in a flex row is an item of its own, with gaps beside it
                 let item =
                     row_flex && style.display != Display::TableRow && !value.trim().is_empty();
-                if item && (nowrap_row || !minimum) && broken.is_none() {
+                let same_item = !keeps_lines && begun.is_some() && !value.trim().is_empty();
+                if item && !same_item && (nowrap_row || !minimum) && broken.is_none() {
                     flex_items += 1;
                 }
-                let before = inline;
+                if !keeps_lines {
+                    let is_space = |c: char| c.is_ascii_whitespace();
+                    if value.trim().is_empty() {
+                        begun = begun.map(|space| space.or_else(|| Some(measure(" "))));
+                    } else {
+                        let owed = begun.flatten();
+                        if same_item && !wraps_to_min {
+                            let starts = value.starts_with(is_space);
+                            width += owed.or_else(|| starts.then(|| measure(" "))).unwrap_or(0.0);
+                        }
+                        let more = matches!(children.get(index + 1), Some((Child::Text(..), _)));
+                        begun = Some((more && value.ends_with(is_space)).then(|| measure(" ")));
+                    }
+                }
+                let before = if same_item { text_start } else { inline };
                 if minimum && item && nowrap_row {
-                    inline += width;
+                    inline = before + width.max(inline - before);
                 } else if wraps_to_min {
                     widest_block = widest_block.max(width);
                 } else {
@@ -30159,6 +30244,9 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 let before_style = crate::css::moment_reports();
                 let child_style = stylesheet.style_for_rc(child.style_context(parent, style_state));
                 let child_momentary = crate::css::moment_reports() != before_style;
+                if child_style.display != Display::None {
+                    begun = None;
+                }
                 if child_style.position.is_out_of_flow() {
                     continue;
                 }
@@ -30332,10 +30420,12 @@ fn measure_grid_intrinsic_width(
         .unwrap_or(0.0)
         .max(0.0);
     let mut sources = Vec::new();
-    let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
+    let mut run: Vec<TextPiece<'_>> = Vec::new();
     for (child, own_parent) in children {
         match *child {
-            Child::Text(text_node, value) => run.push((text_node, value)),
+            Child::Text(text_node, value) => {
+                run.push((text_node, value, own_parent.clone().map(Box::new)));
+            }
             Child::Element(child) => {
                 let before_style = crate::css::moment_reports();
                 let parent = own_parent.as_ref().unwrap_or(child_parent);
@@ -30344,7 +30434,7 @@ fn measure_grid_intrinsic_width(
                 if child_style.display == Display::None {
                     continue;
                 }
-                if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+                if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
                     sources.push((FlexSource::Text(std::mem::take(&mut run)), None, None));
                 }
                 run.clear();
@@ -30359,7 +30449,7 @@ fn measure_grid_intrinsic_width(
             }
         }
     }
-    if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+    if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
         sources.push((FlexSource::Text(run), None, None));
     }
     let mut anonymous_style: Option<Rc<Style>> = None;
@@ -33284,12 +33374,12 @@ fn attach_paragraph_bidi(
 
 fn attach_text_pieces_bidi(
     line: &mut InlineLine,
-    pieces: &[(Option<NodeId>, &str)],
+    pieces: &[TextPiece<'_>],
     space_collapse: SpaceCollapse,
     rtl: bool,
 ) {
     let mut builder = BidiBuilder::new(Some(u8::from(rtl)), None);
-    for &(_, value) in pieces {
+    for &(_, value, _) in pieces {
         builder.push_text(value, space_collapse);
     }
     let bidi = builder.finish();
@@ -34834,13 +34924,12 @@ impl TextPlacer {
             line.fit_to_floats(content_x, content_width);
             line.make_room(word_width, content_x, content_width);
         }
-        // a space left before an edge of an element belongs to the text before it, in that text's
-        // font; one the text after the edge starts with stays with that text
+        // a space left before an edge of an element, or before text of another font, belongs to the
+        // text before it, in that text's font; one the text after starts with stays with that text
         let mut after_edge = self.space_left_before
-            && line
-                .fragments
-                .last()
-                .is_some_and(|fragment| fragment.edge.is_some());
+            && (line.fragments.last()).is_some_and(|fragment| {
+                fragment.edge.is_some() || fragment.atomic.is_none() && !self.shares_font(fragment)
+            });
         let spaced = space_before && line.has_content();
         let (mut kern_before, mut kern) = (0.0, 0.0);
         let mut space_width = match line.text_before_edges() {
@@ -42871,6 +42960,42 @@ mod tests {
     }
 
     #[test]
+    fn text_in_an_element_without_a_box_keeps_its_font_in_an_item() {
+        let texts = [
+            (
+                "<b style='display: contents; font-size: 20px'>aaa bb</b>",
+                "<u style='font-size: 20px'>aaa bb</u>",
+            ),
+            (
+                "aa <b style='display: contents; font-size: 20px'>bb</b> cc",
+                "aa <u style='font-size: 20px'>bb</u> cc",
+            ),
+            (
+                "aa<b style='display: contents; letter-spacing: 5px'> bb </b>cc dd",
+                "aa<u style='letter-spacing: 5px'> bb </u>cc dd",
+            ),
+        ];
+        for container in [
+            "display: inline-flex",
+            "display: inline-flex; flex-direction: column",
+            "display: inline-grid",
+        ] {
+            for (text, inline) in texts {
+                let whole = |style: &str, text: &str| {
+                    measured_in_squares(&format!("<i style='{container}; {style}'>{text}</i>"))[0]
+                };
+                for style in ["", "width: min-content"] {
+                    let (without, inline) = (
+                        whole(style, text),
+                        whole(style, &format!("<s>{inline}</s>")),
+                    );
+                    assert_eq!(without, inline, "{container} {style} {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn flex_row_deferred_min_matches_flex_1_and_explicit_basis_with_long_word() {
         let word =
             measured_in_squares("<i style='display: block; width: max-content'>AAAAAAAAAA</i>")[0]
@@ -46506,8 +46631,8 @@ mod tests {
             align_last: None,
             raise: 0.0,
         };
-        let single = [(None, "hello")];
-        let split = [(None, "hel"), (None, "lo")];
+        let single = [(None, "hello", None)];
+        let split = [(None, "hel", None), (None, "lo", None)];
         let none_ctx = context(crate::css::TextTransform::None);
         let upper_ctx = context(crate::css::TextTransform::Uppercase);
         assert_eq!(text_intrinsic_width(&[], none_ctx, false), 0.0);
@@ -46521,7 +46646,7 @@ mod tests {
         );
         assert_eq!(
             text_intrinsic_width(&single, upper_ctx, false),
-            text_intrinsic_width(&[(None, "HELLO")], none_ctx, false)
+            text_intrinsic_width(&[(None, "HELLO", None)], none_ctx, false)
         );
     }
 }
