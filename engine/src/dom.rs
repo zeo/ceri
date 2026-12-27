@@ -4378,8 +4378,9 @@ impl Document {
 
     pub fn find_element_by_selector_within(&self, scope: NodeId, selector: &str) -> Option<NodeId> {
         let selectors = crate::css::Selector::parse_list(selector).ok()?;
-        self.descendants(scope)
-            .find(|&node| self.matches_selectors(node, &selectors))
+        let state = crate::css::StyleState::default();
+        let _query = crate::css::sibling_query();
+        self.matching_within(scope, &selectors, &state).next()
     }
 
     pub fn find_elements_by_selector_within(
@@ -4388,19 +4389,9 @@ impl Document {
         selector: &str,
     ) -> Option<Vec<NodeId>> {
         let selectors = crate::css::Selector::parse_list(selector).ok()?;
-        Some(
-            self.descendants(scope)
-                .filter(|&node| self.matches_selectors(node, &selectors))
-                .collect(),
-        )
-    }
-
-    pub(crate) fn matches_selectors(
-        &self,
-        node: NodeId,
-        selectors: &[crate::css::Selector],
-    ) -> bool {
-        self.matches_selectors_in(node, selectors, &crate::css::StyleState::default())
+        let state = crate::css::StyleState::default();
+        let _query = crate::css::sibling_query();
+        Some(self.matching_within(scope, &selectors, &state).collect())
     }
 
     // matching against what the page is doing: focus, hover, checkedness and the top layer
@@ -4416,39 +4407,19 @@ impl Document {
                 .any(|selector| selector.matches(self, node, None, state))
     }
 
-    fn matching_within<'a>(
+    pub(crate) fn matching_within<'a>(
         &'a self,
         scope: NodeId,
-        selector: &str,
+        selectors: &'a [crate::css::Selector],
         state: &'a crate::css::StyleState,
-    ) -> Option<impl Iterator<Item = NodeId> + 'a> {
-        let selectors = crate::css::Selector::parse_list(selector).ok()?;
-        let (classes, attributes) = crate::css::Selector::blooms_of_any(&selectors);
-        Some(self.descendants(scope).filter(move |&node| {
+    ) -> impl Iterator<Item = NodeId> + 'a {
+        let (classes, attributes) = crate::css::Selector::blooms_of_any(selectors);
+        self.descendants(scope).filter(move |&node| {
             self.element(node).is_some_and(|element| {
                 element.class_bloom() & classes == classes
                     && element.attr_bloom() & attributes == attributes
-            }) && self.matches_selectors_in(node, &selectors, state)
-        }))
-    }
-
-    pub(crate) fn select_first_within(
-        &self,
-        scope: NodeId,
-        selector: &str,
-        state: &crate::css::StyleState,
-    ) -> Option<NodeId> {
-        self.matching_within(scope, selector, state)?.next()
-    }
-
-    pub(crate) fn select_within(
-        &self,
-        scope: NodeId,
-        selector: &str,
-        state: &crate::css::StyleState,
-    ) -> Option<Vec<NodeId>> {
-        self.matching_within(scope, selector, state)
-            .map(Iterator::collect)
+            }) && self.matches_selectors_in(node, selectors, state)
+        })
     }
 
     pub fn accessibility_tree(&self) -> AccessibilityNode {

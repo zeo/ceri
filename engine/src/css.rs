@@ -3978,6 +3978,7 @@ struct PopulatedCustom {
 
 pub(crate) struct MemoizedStyles {
     previous: (Option<StyleMemo>, Option<ContentMemo>),
+    _siblings: SiblingPass,
 }
 
 impl Drop for MemoizedStyles {
@@ -4015,6 +4016,7 @@ pub(crate) fn with_kept_styles<R>(kept: &mut KeptStyles, run: impl FnOnce() -> R
 pub(crate) fn memoize_styles() -> MemoizedStyles {
     STYLE_PASS.with(|pass| pass.set(pass.get() + 1));
     MemoizedStyles {
+        _siblings: SiblingPass::begin(false),
         previous: (
             STYLE_MEMO.with(|memo| memo.borrow_mut().replace(StyleMemo::default())),
             CONTENT_MEMO.with(|memo| memo.borrow_mut().replace(HashMap::default())),
@@ -20541,9 +20543,9 @@ impl NthPattern {
                 return Err(format!("unsupported nth-child offset: {offset_text}"));
             }
             let mag = rest
-                .parse::<i32>()
+                .parse::<i64>()
                 .map_err(|_| format!("unsupported nth-child offset: {offset_text}"))?;
-            sign * mag
+            (sign * mag).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
         };
         Ok(Self { step, offset })
     }
@@ -20552,8 +20554,9 @@ impl NthPattern {
         if self.step == 0 {
             return position == self.offset;
         }
-        let distance = position - self.offset;
-        distance % self.step == 0 && distance / self.step >= 0
+        position
+            .checked_sub(self.offset)
+            .is_some_and(|distance| distance % self.step == 0 && distance / self.step >= 0)
     }
 }
 
@@ -20706,6 +20709,21 @@ impl Selector {
     }
 
     pub(crate) fn parse_list(source: &str) -> Result<Vec<Self>, String> {
+        let cleaned;
+        let source = if source.contains("/*") {
+            let (text, cuts) = strip_comments(source);
+            for (at, _) in cuts {
+                let name =
+                    |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii();
+                if text[..at].ends_with(name) && text[at..].starts_with(name) {
+                    return Err("adjacent selector names".into());
+                }
+            }
+            cleaned = text;
+            cleaned.as_str()
+        } else {
+            source
+        };
         split_selector_list(source)?
             .into_iter()
             .map(Self::parse)
@@ -20916,6 +20934,15 @@ impl Selector {
                 .element_sibling(node, false)
                 .is_some_and(|c| self.matches_part(index - 1, document, c, state)),
             Some(Combinator::SubsequentSibling) => {
+                if let Some(position) = indexed_position(
+                    document,
+                    node,
+                    SiblingSet::Following(&self.parts[index]),
+                    false,
+                    |candidate| self.matches_part(index - 1, document, candidate, state),
+                ) {
+                    return position > 0;
+                }
                 let mut sibling = document.element_sibling(node, false);
                 while let Some(candidate) = sibling {
                     if self.matches_part(index - 1, document, candidate, state) {
@@ -21668,18 +21695,22 @@ impl PseudoClass {
                             .iter()
                             .any(|selector| selector.matches(document, candidate, None, state))
                 };
-                counts(node)
-                    && sibling_position(document, node, last, counts)
-                        .is_some_and(|position| pattern.matches(position))
+                let set = if of.is_empty() {
+                    SiblingSet::Children
+                } else {
+                    SiblingSet::Filtered(of.as_ptr())
+                };
+                sibling_position(document, node, set, last, counts)
+                    .is_some_and(|position| pattern.matches(position))
             }
             Self::FirstOfType | Self::LastOfType | Self::OnlyOfType => {
-                document.parent(node).is_some_and(|parent| {
+                document.parent(node).is_none_or(|parent| {
                     let children = document.children(parent);
                     let edge = |from_end| {
                         matching_edge(children, from_end, |id| {
-                            document
-                                .element(id)
-                                .is_some_and(|other| other.name == element.name)
+                            document.element(id).is_some_and(|other| {
+                                other.name == element.name && other.namespace == element.namespace
+                            })
                         }) == Some(node)
                     };
                     match self {
@@ -21691,12 +21722,18 @@ impl PseudoClass {
             }
             Self::NthOfType(pattern) | Self::NthLastOfType(pattern) => {
                 let same = |candidate: NodeId| {
-                    document
-                        .element(candidate)
-                        .is_some_and(|other| other.name == element.name)
+                    document.element(candidate).is_some_and(|other| {
+                        other.name == element.name && other.namespace == element.namespace
+                    })
                 };
-                sibling_position(document, node, matches!(self, Self::NthLastOfType(_)), same)
-                    .is_some_and(|position| pattern.matches(position))
+                sibling_position(
+                    document,
+                    node,
+                    SiblingSet::OfType,
+                    matches!(self, Self::NthLastOfType(_)),
+                    same,
+                )
+                .is_some_and(|position| pattern.matches(position))
             }
             Self::Empty => document.children(node).iter().all(|&child| {
                 use crate::dom::NodeKind;
@@ -21842,14 +21879,148 @@ fn matching_edge(
     }
 }
 
-// the 1-based position of a node among its element siblings that count, from either end
-fn sibling_position(
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SiblingSet {
+    Children,
+    OfType,
+    Filtered(*const Selector),
+    Following(*const SelectorPart),
+}
+
+#[derive(Default)]
+struct SiblingIndexes {
+    query: bool,
+    rows: HashMap<(u64, NodeId, SiblingSet, bool), Box<[i32]>>,
+    entries: usize,
+}
+
+thread_local! {
+    static SIBLING_INDEXES: RefCell<Option<SiblingIndexes>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct SiblingPass(Option<SiblingIndexes>);
+
+impl SiblingPass {
+    fn begin(query: bool) -> Self {
+        Self(SIBLING_INDEXES.with(|slot| {
+            slot.borrow_mut().replace(SiblingIndexes {
+                query,
+                ..Default::default()
+            })
+        }))
+    }
+}
+
+impl Drop for SiblingPass {
+    fn drop(&mut self) {
+        SIBLING_INDEXES.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+// only a single immutable query keeps the same selectors, state and :scope throughout
+pub(crate) fn sibling_query() -> SiblingPass {
+    SiblingPass::begin(true)
+}
+
+fn indexed_position(
     document: &Document,
     node: NodeId,
+    set: SiblingSet,
     from_end: bool,
     counts: impl Fn(NodeId) -> bool,
 ) -> Option<i32> {
     let parent = document.parent(node)?;
+    let children = document.children(parent);
+    if children.len() < 32 {
+        return None;
+    }
+    let key = (document.identity(), parent, set, from_end);
+    let found = SIBLING_INDEXES.with(|slot| {
+        use std::collections::hash_map::Entry;
+        let mut indexes = slot.borrow_mut();
+        let indexes = indexes.as_mut()?;
+        if !indexes.query && matches!(set, SiblingSet::Filtered(_) | SiblingSet::Following(_)) {
+            return None;
+        }
+        match indexes.rows.entry(key) {
+            // a single candidate is often cheaper to check directly than to index its siblings
+            Entry::Vacant(slot) => {
+                slot.insert(Box::default());
+                None
+            }
+            Entry::Occupied(slot) => Some(slot.get().get(document.index_in_parent(node)?).copied()),
+        }
+    })?;
+    if found.is_some() {
+        return found;
+    }
+
+    // matching a filter may itself ask for another sibling index
+    let mut row = vec![0; children.len()];
+    let mut total = 0;
+    let mut types = HashMap::default();
+    for offset in 0..children.len() {
+        let index = if from_end {
+            children.len() - 1 - offset
+        } else {
+            offset
+        };
+        let child = children[index];
+        let Some(element) = document.element(child) else {
+            continue;
+        };
+        match set {
+            SiblingSet::OfType => {
+                let position = types
+                    .entry((element.namespace, element.name.as_str()))
+                    .or_insert(0);
+                *position += 1;
+                row[index] = *position;
+            }
+            SiblingSet::Following(_) => {
+                row[index] = total;
+                if total == 0 && counts(child) {
+                    total = 1;
+                }
+            }
+            _ if counts(child) => {
+                total += 1;
+                row[index] = total;
+            }
+            _ => {}
+        }
+    }
+    let position = row[document.index_in_parent(node)?];
+    SIBLING_INDEXES.with(|slot| {
+        if let Some(indexes) = slot.borrow_mut().as_mut() {
+            if indexes.entries + row.len() > 1 << 20 {
+                indexes.rows.clear();
+                indexes.entries = 0;
+            }
+            indexes.entries += row.len();
+            indexes.rows.insert(key, row.into_boxed_slice());
+        }
+    });
+    Some(position)
+}
+
+// the 1-based position of a node among its element siblings that count, from either end
+fn sibling_position(
+    document: &Document,
+    node: NodeId,
+    set: SiblingSet,
+    from_end: bool,
+    counts: impl Fn(NodeId) -> bool,
+) -> Option<i32> {
+    if let Some(position) = indexed_position(document, node, set, from_end, &counts) {
+        return (position > 0).then_some(position);
+    }
+    if !counts(node) {
+        return None;
+    }
+    let Some(parent) = document.parent(node) else {
+        return Some(1);
+    };
     let children = document.children(parent);
     let mut pos = 0_i32;
     if from_end {
@@ -23197,6 +23368,13 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
 // an identifier as written: ids and classes keep their case, and backslash escapes and
 // non-ASCII characters are part of the name
 fn parse_selector_name(source: &str, cursor: &mut usize) -> Result<String, String> {
+    let tail = &source[*cursor..];
+    let start = tail.strip_prefix('-').unwrap_or(tail);
+    if !start.starts_with(|c: char| {
+        c.is_ascii_alphabetic() || matches!(c, '-' | '_' | '\\') || !c.is_ascii()
+    }) {
+        return Err(format!("invalid selector name: {source}"));
+    }
     let mut name = String::new();
     while let Some(character) = source[*cursor..].chars().next() {
         if character.is_ascii_alphanumeric()
@@ -23214,15 +23392,21 @@ fn parse_selector_name(source: &str, cursor: &mut usize) -> Result<String, Strin
                 .collect::<String>();
             if hex.is_empty() {
                 let Some(escaped) = source[*cursor..].chars().next() else {
+                    name.push('\u{fffd}');
                     break;
                 };
+                if matches!(escaped, '\n' | '\r' | '\x0c') {
+                    return Err(format!("invalid selector escape: {source}"));
+                }
                 name.push(escaped);
                 *cursor += escaped.len_utf8();
             } else {
                 *cursor += hex.len();
                 let code = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
                 name.push(char::from_u32(code).unwrap_or('\u{fffd}'));
-                if source[*cursor..].starts_with(' ') {
+                if source[*cursor..].starts_with("\r\n") {
+                    *cursor += 2;
+                } else if source[*cursor..].starts_with([' ', '\t', '\n', '\r', '\x0c']) {
                     *cursor += 1;
                 }
             }
@@ -32777,6 +32961,8 @@ fn parse_function_argument(source: &str, cursor: &mut usize) -> Result<String, S
             }
         } else if byte == b'\'' || byte == b'"' {
             quote = Some(byte);
+        } else if byte == b'\\' {
+            index += 1;
         } else if byte == b'(' {
             depth += 1;
         } else if byte == b')' {
@@ -32788,7 +32974,9 @@ fn parse_function_argument(source: &str, cursor: &mut usize) -> Result<String, S
         }
         index += 1;
     }
-    Err(format!("unterminated functional pseudo-class: {source}"))
+    // css closes a function at the end of the token stream
+    *cursor = source.len();
+    Ok(source[open + 1..].to_string())
 }
 
 pub(crate) fn split_selector_list(source: &str) -> Result<Vec<&str>, String> {
@@ -32831,7 +33019,7 @@ pub(crate) fn split_selector_list(source: &str) -> Result<Vec<&str>, String> {
         }
         index += 1;
     }
-    if quote.is_some() || bracket_depth != 0 || parenthesis_depth != 0 {
+    if quote.is_some() || bracket_depth != 0 {
         return Err(format!("unterminated selector list: {source}"));
     }
     let selector = source[start..].trim();
@@ -43004,7 +43192,7 @@ mod tests {
             [false, false, false, false, true, false]
         );
         document.remove(c).unwrap();
-        assert_eq!(edges(&document, c), [true, true, true, false, false, false]);
+        assert_eq!(edges(&document, c), [true; 6]);
         document.remove(b).unwrap();
         assert_eq!(edges(&document, a), [true; 6]);
         document.append_child(parent, c).unwrap();

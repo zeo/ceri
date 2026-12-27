@@ -39034,7 +39034,7 @@ mod tests {
             "p:nth-child(2) { margin-top: 4px } li:last-child { height: 12px } .hot ~ li p { --gap: 1px } p:empty { height: 6px }",
             ".row:has(.hot) { padding: 5px } li:has(+ .tall) { width: 90px } p::before { content: attr(data-k) \"b\" }",
             ":host(:first-child) p { width: 44px } ::slotted(:last-child) { margin-top: 5px } :host(:nth-child(2)) { padding: 6px }",
-            ":host(:has(.hot)) { padding: 6px } ::slotted(:empty) { height: 5px } p::part(2) { --gap: 2px } p { transition: width 1s }",
+            r":host(:has(.hot)) { padding: 6px } ::slotted(:empty) { height: 5px } p::part(\32) { --gap: 2px } p { transition: width 1s }",
             "@media (min-width: 100px) { li { padding: 1px } } p[data-k] { width: var(--gap) } .hot > * { --gap: 13px }",
         ];
         for (index, rules) in RULES.into_iter().enumerate() {
@@ -39044,7 +39044,7 @@ mod tests {
                     r#"<!-- ::slotted([data-k]) --><style>
                     #root {{ width: 300px; --gap: 4px; font-size: 14px }} .row {{ display: flex; gap: var(--gap) }}
                     .wide {{ width: 80% }} .tall {{ height: 40px }} .hot {{ font-size: 18px }}
-                    .hot::part(1) {{ padding-left: 9px }} .wide div::part(2) {{ --gap: 3px }} .hot + div {{ padding-left: 5px }}
+                    .hot::part(\31) {{ padding-left: 9px }} .wide div::part(\32) {{ --gap: 3px }} .hot + div {{ padding-left: 5px }}
                     </style>
                     <div id="root"><p>before</p><section><div id="a"><template shadowrootmode="open"><style>{rules} p {{ margin-left: var(--gap) }}</style>
                     <ul><li><p>one</p><p part="1">two</p></li><li class="tall"><p>three</p></li><li><div class="row"><span>four</span><i>five</i></div></li></ul>

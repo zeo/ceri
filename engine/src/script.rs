@@ -5611,18 +5611,6 @@ impl ScriptRuntime {
         }
     }
 
-    // an element's own queries take it as :scope, while a document or fragment leaves :scope
-    // to its root element
-    fn with_query_scope<T>(&self, node: NodeId, read: impl FnOnce(&Document) -> T) -> T {
-        let document = self.document.borrow();
-        let select = || crate::css::with_exact_names(self.is_xml(node), || read(&document));
-        if document.element(node).is_some() {
-            crate::css::with_scope_root(node, select)
-        } else {
-            select()
-        }
-    }
-
     // what the selectors of a query match against: gathering it takes a walk over the document
     // after each change, so one that only reads the tree goes without
     pub(crate) fn query_state(&self, selectors: &str) -> StyleState {
@@ -11665,38 +11653,8 @@ impl ScriptRuntime {
                     .find_element_by_id(&id)
                     .map_or(Value::Null, |node| self.node_value(node)))
             }
-            Builtin::DocumentQuerySelector => {
-                let selector = arguments
-                    .first()
-                    .map(|value| self.coerce_string(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let state = self.query_state(&selector);
-                let root = self.document.borrow().root();
-                Ok(self
-                    .document
-                    .borrow()
-                    .select_first_within(root, &selector, &state)
-                    .map_or(Value::Null, |node| self.node_value(node)))
-            }
-            Builtin::DocumentQuerySelectorAll => {
-                let selector = arguments
-                    .first()
-                    .map(|value| self.coerce_string(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let state = self.query_state(&selector);
-                let root = self.document.borrow().root();
-                let nodes = self
-                    .document
-                    .borrow()
-                    .select_within(root, &selector, &state)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|node| self.node_handle(node))
-                    .collect();
-                Ok(Value::NodeList(NodeListData::fixed(nodes)))
-            }
+            Builtin::DocumentQuerySelector => self.query_selector(None, &arguments, false),
+            Builtin::DocumentQuerySelectorAll => self.query_selector(None, &arguments, true),
             Builtin::DocumentCreateElement => {
                 let name = arguments
                     .first()
@@ -13600,37 +13558,8 @@ impl ScriptRuntime {
                     .map(|text| Value::String(text.into()))
                     .unwrap_or(Value::Null))
             }
-            Builtin::ElementQuerySelector(handle) => {
-                let selector = arguments
-                    .first()
-                    .map(|value| self.coerce_string(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let node = handle.id;
-                let state = self.query_state(&selector);
-                let found = self.with_query_scope(node, |document| {
-                    document.select_first_within(node, &selector, &state)
-                });
-                Ok(found.map_or(Value::Null, |node| self.node_value(node)))
-            }
-            Builtin::ElementQuerySelectorAll(handle) => {
-                let selector = arguments
-                    .first()
-                    .map(|value| self.coerce_string(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let node = handle.id;
-                let state = self.query_state(&selector);
-                let found = self.with_query_scope(node, |document| {
-                    document.select_within(node, &selector, &state)
-                });
-                let nodes = found
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|node| self.node_handle(node))
-                    .collect();
-                Ok(Value::NodeList(NodeListData::fixed(nodes)))
-            }
+            Builtin::ElementQuerySelector(handle) => self.query_selector(Some(handle.id), &arguments, false),
+            Builtin::ElementQuerySelectorAll(handle) => self.query_selector(Some(handle.id), &arguments, true),
             Builtin::IteratorNext(iterator) => {
                 let mut iterator = iterator.borrow_mut();
                 let mut result = BTreeMap::new();
@@ -22116,6 +22045,98 @@ mod tests {
                  |true|true|true|[object ValidityState]"
             )
         );
+    }
+
+    #[test]
+    fn query_selector_throws_for_invalid_selectors_and_preserves_no_match() {
+        let doc = document("<main><b></b></main>");
+        let mut runtime = ScriptRuntime::new(doc);
+        let result = runtime.evaluate_script(
+            r#"const main = document.querySelector("main");
+            const roots = [document, main, document.createDocumentFragment(), main.attachShadow({mode:"open"})];
+            const results = [];
+            for (const root of roots) {
+                for (const method of ["querySelector", "querySelectorAll"]) {
+                    try { root[method]("b, ["); results.push("no error"); }
+                    catch (e) { results.push(e.name); }
+                }
+                results.push(root.querySelector(".missing") === null && root.querySelectorAll(".missing").length === 0);
+            }
+            results.join(",")"#,
+        ).unwrap();
+        assert_eq!(result, ["SyntaxError,SyntaxError,true"; 4].join(","));
+    }
+
+    #[test]
+    fn query_selector_distinguishes_identifier_starts_escapes_and_comments() {
+        let doc = document(r#"<div class="active" id="123"></div>"#);
+        let mut runtime = ScriptRuntime::new(doc);
+        let seen = runtime
+            .evaluate_script(
+                r##"["div/**/.active", "d/**/iv", "#123", ".1", "#\\31 23", "#-1", "div, [",
+                 "div:invalid-control", "div:is(:no", ".a,", "div:nth-child(2n-2147483647)",
+                 "::-webkit-scrollbar", "div/**/"].map(selector => {
+                    try { return document.querySelectorAll(selector).length; }
+                    catch (e) { return e.name; }
+                 }).join()"##,
+            )
+            .unwrap();
+        assert_eq!(
+            seen,
+            "1,SyntaxError,SyntaxError,SyntaxError,1,SyntaxError,SyntaxError,SyntaxError,0,SyntaxError,0,0,1"
+        );
+    }
+
+    #[test]
+    fn structural_selectors_match_detached_elements_as_singletons() {
+        let doc = document("<main></main>");
+        let mut runtime = ScriptRuntime::new(doc);
+        let result = runtime
+            .evaluate_script(
+                r#"const el = document.createElement('span');
+            [':first-child', ':last-child', ':only-child', ':nth-child(odd)',
+             ':nth-last-child(1 of span)', ':first-of-type', ':last-of-type', ':only-of-type',
+             ':nth-of-type(1)', ':nth-last-of-type(1)', ':not(:nth-child(2))',
+             ':not(:nth-last-child(1 of p))'].filter(s => !el.matches(s)).join(',')"#,
+            )
+            .unwrap();
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn sibling_queries_agree_with_single_matches_across_edits() {
+        let doc = document("<main></main>");
+        let mut runtime = ScriptRuntime::new(doc);
+        let result = runtime.evaluate_script(
+            r#"const main = document.querySelector("main");
+            const group = "<p class='a'></p> <!-- gap --><b></b><p class='b'></p><b class='a'></b>";
+            main.innerHTML = "<div>" + group.repeat(18) + "</div><div>" + group.repeat(11) + "</div>";
+            const selectors = [
+                ":nth-child(even), :nth-last-child(3n)",
+                "p:nth-of-type(odd), b:nth-last-of-type(2n+1)",
+                ":nth-child(2n of .a):nth-last-child(odd of b, .b)",
+                ":nth-last-child(3n of :nth-child(odd of .a))",
+                ".absent ~ b, .b ~ .a, .a ~ .b ~ p",
+                ":nth-child(3 of p ~ b)",
+                "p:nth-child(-2n+7), b:nth-child(2n-2147483647)"
+            ];
+            function check() {
+                const all = [...main.querySelectorAll("*")];
+                for (const selector of selectors) {
+                    const expected = all.filter(el => el.matches(selector));
+                    const actual = main.querySelectorAll(selector);
+                    if (expected.length !== actual.length || expected.some((el,i) => el !== actual[i])) return selector;
+                }
+                return "ok";
+            }
+            const before = check();
+            const a = main.firstElementChild, b = main.lastElementChild;
+            a.prepend(b.lastElementChild);
+            b.firstElementChild.className = "b";
+            a.children[5].remove();
+            before + "/" + check()"#,
+        ).unwrap();
+        assert_eq!(result, "ok/ok");
     }
 
     #[test]

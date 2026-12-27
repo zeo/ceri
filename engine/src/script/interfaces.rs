@@ -3403,6 +3403,37 @@ impl ScriptRuntime {
         })
     }
 
+    pub(super) fn query_selector(
+        &mut self,
+        root: Option<NodeId>,
+        arguments: &[Value],
+        all: bool,
+    ) -> Result<Value, ScriptError> {
+        let Some(arg) = arguments.first() else {
+            return Err(self.type_error("A selector is required."));
+        };
+        let source = self.coerce_string(arg.clone())?;
+        let root = root.unwrap_or_else(|| self.document.borrow().root());
+        let selectors =
+            crate::css::with_exact_names(self.is_xml(root), || self.selector_list(&source))?;
+        let state = self.query_state(&source);
+        let document = self.document.borrow();
+        let select = || {
+            let _query = crate::css::sibling_query();
+            let mut matches = document.matching_within(root, &selectors, &state);
+            if all {
+                self.node_list(matches.collect())
+            } else {
+                self.optional_node(matches.next())
+            }
+        };
+        Ok(if document.is_element(root) {
+            crate::css::with_scope_root(root, select)
+        } else {
+            select()
+        })
+    }
+
     pub(super) fn node_list(&self, nodes: Vec<NodeId>) -> Value {
         Value::NodeList(NodeListData::fixed(
             nodes
