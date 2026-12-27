@@ -934,6 +934,17 @@ impl<'a> OutOfFlow<'a> {
             origin: None,
         }
     }
+
+    fn inheriting(node: Subject<'a>, inherits: Inherits) -> Self {
+        Self {
+            origin: inherits.map(|parent| InlineOrigin {
+                parent: *parent,
+                generated: None,
+                anchor: None,
+            }),
+            ..Self::of(node)
+        }
+    }
 }
 
 // the inline element an out-of-flow box was met in: the box inherits from it, may be a
@@ -2496,6 +2507,20 @@ const NO_GENERATED_CONTENT: [Option<String>; 2] = [None, None];
 
 const MAX_CONTENTS_DEPTH: usize = 32;
 
+// what an item inherits, where an element that shows its contents in its place stands between it
+// and its container
+type Inherits = Option<Box<ParentStyle>>;
+
+// such an element has no box, so its opacity fades nothing
+fn inherits_between(parent: &ParentStyle, container: &ParentStyle) -> Inherits {
+    (!std::ptr::eq(parent, container)).then(|| {
+        Box::new(ParentStyle {
+            opacity: container.opacity,
+            ..parent.clone()
+        })
+    })
+}
+
 fn for_each_display_child<'a>(
     node: Subject<'a>,
     generated: &'a [Option<String>; 2],
@@ -2806,6 +2831,7 @@ struct FlexLayoutInput<'a> {
 
 struct GridItem<'a> {
     source: FlexSource<'a>,
+    inherits: Inherits,
     style: Rc<Style>,
     style_momentary: bool,
     margin: ResolvedEdges,
@@ -2819,6 +2845,10 @@ struct GridItem<'a> {
 }
 
 impl GridItem<'_> {
+    fn parent<'p>(&'p self, container: &'p ParentStyle) -> &'p ParentStyle {
+        self.inherits.as_deref().unwrap_or(container)
+    }
+
     // a picture keeps its own size in an area that other boxes fill
     fn stretches(&self, axis: usize) -> bool {
         self.style.stretches(axis)
@@ -14867,6 +14897,7 @@ impl FlexSource<'_> {
 
 struct FlexItem<'a> {
     source: FlexSource<'a>,
+    inherits: Inherits,
     style: Rc<Style>,
     style_momentary: bool,
     font_size: f32,
@@ -14890,6 +14921,10 @@ struct FlexItem<'a> {
 }
 
 impl FlexItem<'_> {
+    fn parent<'p>(&'p self, container: &'p ParentStyle) -> &'p ParentStyle {
+        self.inherits.as_deref().unwrap_or(container)
+    }
+
     fn main_inner(&self, row: bool) -> f32 {
         if row {
             self.padding.left + self.padding.right + self.border.left + self.border.right
@@ -15867,11 +15902,17 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let mut has_text_item = false;
     // an anonymous item inherits text styles and none of the container's box
     let mut anonymous_style: Option<Rc<Style>> = None;
-    let build_flex_item = |source, child_style: Rc<Style>, style_momentary: bool| -> FlexItem<'_> {
+    let build_flex_item = |source,
+                           child_style: Rc<Style>,
+                           style_momentary: bool,
+                           inherits: Inherits|
+     -> FlexItem<'_> {
+        let parent_font_size =
+            (inherits.as_deref()).map_or(font_size, |parent: &ParentStyle| parent.font_size);
         let child_font_size = child_style
             .font_size
-            .resolve(font_size, font_size)
-            .unwrap_or(font_size)
+            .resolve(parent_font_size, parent_font_size)
+            .unwrap_or(parent_font_size)
             .max(0.0);
         let child_margin = resolve_margins(child_style.margin, content_width, child_font_size);
         let child_padding =
@@ -15902,6 +15943,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         ];
         FlexItem {
             source,
+            inherits,
             style: child_style,
             style_momentary,
             font_size: child_font_size,
@@ -15967,7 +16009,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         &child_parent,
         style_state,
         0,
-        &mut |child, pre_style, _| match child {
+        &mut |child, pre_style, parent| match child {
             Child::Text(text_node, value) => {
                 if run.is_empty() {
                     if let Some(first) = pending_text.take() {
@@ -15995,16 +16037,18 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         FlexSource::Text(pieces),
                         anon_flex_style(&mut anonymous_style),
                         false,
+                        None,
                     ));
                 }
                 if child_style.position.is_out_of_flow() {
-                    positioned.push(child);
+                    positioned.push((child, inherits_between(parent, &child_parent)));
                     return;
                 }
                 items.push(build_flex_item(
                     FlexSource::Element(child),
                     child_style,
                     child_momentary,
+                    inherits_between(parent, &child_parent),
                 ));
             }
         },
@@ -16015,6 +16059,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             FlexSource::Text(pieces),
             anon_flex_style(&mut anonymous_style),
             false,
+            None,
         ));
     }
     let line_height = if has_text_item {
@@ -16060,7 +16105,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             open_height: item.open_main,
             floats: None,
             list_ordinal: 1,
-            parent: child_parent.clone(),
+            parent: item.parent(&child_parent).clone(),
             context: LayoutContext {
                 viewport,
                 containing_block: item_block,
@@ -16168,7 +16213,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                                 node: child,
                                 stylesheet,
                                 style_state,
-                                parent: child_parent.clone(),
+                                parent: item.parent(&child_parent).clone(),
                                 containing_width: content_width,
                                 containing_height: cross_height,
                                 own_width: false,
@@ -16974,7 +17019,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         height: (layout.rect.height - border.top - border.bottom - padding.top - padding.bottom)
             .max(0.0),
     };
-    for subject in positioned {
+    for (subject, inherits) in positioned {
+        let child_parent = inherits.as_deref().unwrap_or(&child_parent);
         let before = layout.children.len();
         append_positioned_to(
             &mut layout,
@@ -16998,8 +17044,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         }
         // an absolutely positioned child whose insets are auto sits where it would as the
         // container's only item, aligned by justify-content and align-self
-        let child_style =
-            stylesheet.style_for_rc(subject.style_context(&child_parent, style_state));
+        let child_style = stylesheet.style_for_rc(subject.style_context(child_parent, style_state));
         let shift = layout.child_shift;
         let child = &mut layout.children[before];
         let main_offset = |free: f32| match style.justify_content {
@@ -17114,17 +17159,24 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let mut has_text_item = false;
     // an anonymous item inherits text styles and none of the container's box or placement
     let mut anonymous_style: Option<Rc<Style>> = None;
-    let build_grid_item = |source, child_style: Rc<Style>, style_momentary: bool| -> GridItem<'_> {
+    let build_grid_item = |source,
+                           child_style: Rc<Style>,
+                           style_momentary: bool,
+                           inherits: Inherits|
+     -> GridItem<'_> {
+        let parent_font_size =
+            (inherits.as_deref()).map_or(font_size, |parent: &ParentStyle| parent.font_size);
         let child_font_size = child_style
             .font_size
-            .resolve(font_size, font_size)
-            .unwrap_or(font_size)
+            .resolve(parent_font_size, parent_font_size)
+            .unwrap_or(parent_font_size)
             .max(0.0);
         let margin = resolve_margins(child_style.margin, content_width, child_font_size);
         let padding = resolve_edges(child_style.used_padding(), content_width, child_font_size);
         let border = used_border(&child_style);
         GridItem {
             source,
+            inherits,
             style: child_style,
             style_momentary,
             margin,
@@ -17175,7 +17227,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &child_parent,
         style_state,
         0,
-        &mut |child, pre_style, _| match child {
+        &mut |child, pre_style, parent| match child {
             Child::Text(text_node, value) => {
                 if run.is_empty() {
                     if let Some(first) = pending_text.take() {
@@ -17203,16 +17255,18 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                         FlexSource::Text(pieces),
                         anon_grid_style(&mut anonymous_style),
                         false,
+                        None,
                     ));
                 }
                 if child_style.position.is_out_of_flow() {
-                    positioned.push(child);
+                    positioned.push((child, inherits_between(parent, &child_parent)));
                     return;
                 }
                 items.push(build_grid_item(
                     FlexSource::Element(child),
                     child_style,
                     child_momentary,
+                    inherits_between(parent, &child_parent),
                 ));
             }
         },
@@ -17223,6 +17277,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             FlexSource::Text(pieces),
             anon_grid_style(&mut anonymous_style),
             false,
+            None,
         ));
     }
     let line_height = if has_text_item {
@@ -17337,7 +17392,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 Some(Box::new(prepare_subgrid_item(
                     child_node,
                     item,
-                    &child_parent,
+                    item.parent(&child_parent),
                     [sub_col, sub_row],
                     [item.area[0].1, item.area[1].1],
                     [column_gap, row_gap],
@@ -17396,7 +17451,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     node: item.source.subject().expect("element source"),
                     stylesheet,
                     style_state,
-                    parent: child_parent.clone(),
+                    parent: item.parent(&child_parent).clone(),
                     containing_width: content_width,
                     containing_height: ortho_height_for(item),
                     own_width: true,
@@ -17583,7 +17638,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 open_height: false,
                 floats: None,
                 list_ordinal: 1,
-                parent: child_parent.clone(),
+                parent: item.parent(&child_parent).clone(),
                 context: LayoutContext {
                     viewport,
                     containing_block: item_block,
@@ -18125,9 +18180,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         width: content_width,
         height: content_height,
     };
-    for subject in positioned {
-        let child_style =
-            stylesheet.style_for_rc(subject.style_context(&child_parent, style_state));
+    for (subject, inherits) in positioned {
+        let child_parent = inherits.as_deref().unwrap_or(&child_parent);
+        let child_style = stylesheet.style_for_rc(subject.style_context(child_parent, style_state));
         let holds = child_style.position == Position::Absolute && !passes_containing_block(style);
         let block = if holds {
             let from_start = if style.rtl {
@@ -22943,32 +22998,34 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &child_parent,
         style_state,
         0,
-        &mut |child, pre_style, _| match child {
+        &mut |child, pre_style, parent| match child {
             Child::Text(text_node, value) => run.push((text_node, value)),
             Child::Element(child) => {
                 let (child_style, child_momentary) = pre_style.expect("display child style");
                 if run.iter().any(|(_, value)| !value.trim().is_empty()) {
-                    sources.push((FlexSource::Text(std::mem::take(&mut run)), None));
+                    sources.push((FlexSource::Text(std::mem::take(&mut run)), None, None));
                 }
                 run.clear();
                 if child_style.position.is_out_of_flow() {
-                    positioned.push(child);
+                    let inherits = inherits_between(parent, &child_parent);
+                    positioned.push(OutOfFlow::inheriting(child, inherits));
                     return;
                 }
                 sources.push((
                     FlexSource::Element(child),
                     Some((child_style, child_momentary)),
+                    inherits_between(parent, &child_parent),
                 ));
             }
         },
     );
     if run.iter().any(|(_, value)| !value.trim().is_empty()) {
-        sources.push((FlexSource::Text(run), None));
+        sources.push((FlexSource::Text(run), None, None));
     }
     let mut anonymous_style: Option<Rc<Style>> = None;
     let mut items = sources
         .into_iter()
-        .map(|(source, child_style)| {
+        .map(|(source, child_style, inherits)| {
             let (child_style, style_momentary) = child_style.unwrap_or_else(|| {
                 let anon = anonymous_style.get_or_insert_with(|| {
                     let mut anon = *style;
@@ -22986,10 +23043,12 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 });
                 (anon.clone(), false)
             });
+            let parent_font_size =
+                (inherits.as_deref()).map_or(font_size, |parent: &ParentStyle| parent.font_size);
             let child_font = child_style
                 .font_size
-                .resolve(font_size, font_size)
-                .unwrap_or(font_size)
+                .resolve(parent_font_size, parent_font_size)
+                .unwrap_or(parent_font_size)
                 .max(0.0);
             let m = resolve_margins(
                 child_style.margin,
@@ -23004,6 +23063,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             let b = used_border(&child_style);
             GridItem {
                 source,
+                inherits,
                 style: child_style,
                 style_momentary,
                 margin: m,
@@ -23127,7 +23187,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 open_height: false,
                 floats: None,
                 list_ordinal: 1,
-                parent: child_parent.clone(),
+                parent: item.parent(&child_parent).clone(),
                 context: LayoutContext {
                     viewport,
                     containing_block: item_block,
@@ -23166,7 +23226,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     node: subject,
                     stylesheet,
                     style_state,
-                    parent: child_parent.clone(),
+                    parent: item.parent(&child_parent).clone(),
                     containing_width: content_width,
                     containing_height: None,
                     own_width: true,
@@ -23527,7 +23587,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
     let positioned_block = padding_block(&layout);
-    append_positioned_to(
+    append_positioned_with_static_to(
         &mut layout,
         positioned,
         PositionedLayoutContext {
@@ -23795,7 +23855,7 @@ fn grid_item_width_contribution(
                 node: item.source.subject().expect("element source"),
                 stylesheet,
                 style_state,
-                parent: child_parent.clone(),
+                parent: item.parent(child_parent).clone(),
                 containing_width: content_width,
                 containing_height,
                 own_width: true,
@@ -24163,6 +24223,7 @@ fn prepare_subgrid_item<'a>(
             let border = used_border(&child_style);
             GridItem {
                 source,
+                inherits: None,
                 style: child_style,
                 style_momentary,
                 margin,
@@ -30265,7 +30326,7 @@ fn measure_grid_intrinsic_width(
         .resolve(0.0, font_size)
         .unwrap_or(0.0)
         .max(0.0);
-    let mut sources: Vec<StyledSource<'_>> = Vec::new();
+    let mut sources = Vec::new();
     let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
     for (child, own_parent) in children {
         match *child {
@@ -30279,7 +30340,7 @@ fn measure_grid_intrinsic_width(
                     continue;
                 }
                 if run.iter().any(|(_, value)| !value.trim().is_empty()) {
-                    sources.push((FlexSource::Text(std::mem::take(&mut run)), None));
+                    sources.push((FlexSource::Text(std::mem::take(&mut run)), None, None));
                 }
                 run.clear();
                 if child_style.position.is_out_of_flow() {
@@ -30288,17 +30349,18 @@ fn measure_grid_intrinsic_width(
                 sources.push((
                     FlexSource::Element(child),
                     Some((child_style, child_momentary)),
+                    own_parent.clone().map(Box::new),
                 ));
             }
         }
     }
     if run.iter().any(|(_, value)| !value.trim().is_empty()) {
-        sources.push((FlexSource::Text(run), None));
+        sources.push((FlexSource::Text(run), None, None));
     }
     let mut anonymous_style: Option<Rc<Style>> = None;
     let mut items = sources
         .into_iter()
-        .map(|(source, child_style)| {
+        .map(|(source, child_style, inherits)| {
             let (child_style, style_momentary) = child_style.unwrap_or_else(|| {
                 let anon = anonymous_style.get_or_insert_with(|| {
                     let mut anon = *style;
@@ -30316,10 +30378,12 @@ fn measure_grid_intrinsic_width(
                 });
                 (anon.clone(), false)
             });
+            let parent_font_size =
+                (inherits.as_deref()).map_or(font_size, |parent: &ParentStyle| parent.font_size);
             let child_font_size = child_style
                 .font_size
-                .resolve(font_size, font_size)
-                .unwrap_or(font_size)
+                .resolve(parent_font_size, parent_font_size)
+                .unwrap_or(parent_font_size)
                 .max(0.0);
             let margin = resolve_margins(child_style.margin, containing_width, child_font_size);
             let padding = resolve_edges(
@@ -30330,6 +30394,7 @@ fn measure_grid_intrinsic_width(
             let border = used_border(&child_style);
             GridItem {
                 source,
+                inherits,
                 style: child_style,
                 style_momentary,
                 margin,
@@ -30448,7 +30513,7 @@ fn measure_grid_intrinsic_width(
             Some(Box::new(prepare_subgrid_item(
                 child_node,
                 item,
-                child_parent,
+                item.parent(child_parent),
                 [true, sub_row],
                 [item.area[0].1, item.area[1].1],
                 [column_gap, row_gap],
@@ -42750,6 +42815,35 @@ mod tests {
             )[1][1],
             0.0
         );
+    }
+
+    #[test]
+    fn an_item_sizes_its_ems_by_the_element_around_it_that_has_no_box() {
+        let item = |style: &str| {
+            format!(
+                "<i style='{style}; width: 5em; height: 1em; font-size: 2em; padding: 1em'></i>"
+            )
+        };
+        for container in [
+            "display: flex",
+            "display: flex; flex-direction: column",
+            "display: flex; flex-wrap: wrap",
+            "display: grid",
+            "display: grid; writing-mode: vertical-rl",
+            "display: inline-grid",
+        ] {
+            for own in ["display: block", "position: absolute"] {
+                let item = item(own);
+                let between = measured_in_squares(&format!(
+                    "<div style='{container}; width: 200px; font-size: 20px'><b style='display: contents; font-size: 10px'>{item}</b></div>",
+                ));
+                let direct = measured_in_squares(&format!(
+                    "<div style='{container}; width: 200px; font-size: 10px'>{item}</div>",
+                ));
+                assert_eq!(between, direct, "{container} {own}");
+                assert_eq!(between[0][2], 140.0, "{container} {own}");
+            }
+        }
     }
 
     #[test]
