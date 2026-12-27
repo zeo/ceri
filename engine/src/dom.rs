@@ -848,6 +848,8 @@ pub struct Document {
     structural_stamp: u64,
     // style and link elements allocated in this document so stylesheet scans skip the full dom
     sheet_candidates: Vec<NodeId>,
+    // a short list avoids walking the whole page for a handful of controls and images
+    runtime_candidates: Option<Vec<NodeId>>,
     // nodes that were created or lost their parent, so their owner can decide whether to free them
     orphans: Vec<NodeId>,
     // script elements that were prepared already, which inserting again never runs: every
@@ -1115,6 +1117,7 @@ impl Document {
             changes_lost: 0,
             structural_stamp: 0,
             sheet_candidates: Vec::new(),
+            runtime_candidates: Some(Vec::new()),
             orphans: Vec::new(),
             started_scripts: std::collections::HashSet::default(),
             template_contents: HashMap::default(),
@@ -1304,6 +1307,7 @@ impl Document {
 
     fn allocate_inner(&mut self, kind: NodeKind, orphan: bool) -> NodeId {
         let mut is_sheet_candidate = false;
+        let mut listed = false;
         match &kind {
             NodeKind::Text(text) => {
                 if !self.has_bidi_content && text_has_bidi_trigger(text) {
@@ -1317,6 +1321,7 @@ impl Document {
             NodeKind::Element(element) => {
                 self.selector_version = next_stamp();
                 self.has_images_or_media = self.has_images_or_media || element.is_image_or_media();
+                listed = self.runtime_candidates.is_some() && element.runtime_list().is_some();
                 match element.name.as_str() {
                     "iframe" if !self.has_iframes && element.namespace == Namespace::Html => {
                         self.has_iframes = true;
@@ -1384,6 +1389,13 @@ impl Document {
             });
             NodeId::new(index, 0)
         };
+        if listed && let Some(nodes) = &mut self.runtime_candidates {
+            if nodes.len() < 64 {
+                nodes.push(id);
+            } else {
+                self.runtime_candidates = None;
+            }
+        }
         if is_sheet_candidate {
             if self.sheet_candidates.len() == self.sheet_candidates.capacity() {
                 let mut candidates = std::mem::take(&mut self.sheet_candidates);
@@ -2279,6 +2291,7 @@ impl Document {
         self.note_selector_change(id, Box::new(["*".to_string()]));
         // the caller can change the name through the returned reference
         self.element_ids.take();
+        self.runtime_candidates = None;
         self.has_images_or_media = true;
         self.has_select = true;
         match &mut self.data_mut(id)?.kind {
@@ -2492,7 +2505,12 @@ impl Document {
         } else {
             None
         };
+        let before = element.runtime_list();
         let result = edit(element);
+        if element.runtime_list() != before {
+            self.runtime_candidates = None;
+            self.selector_version = next_stamp();
+        }
         if let Some(index) = self.element_ids.get_mut() {
             let previous = if attribute == "id" { &old } else { &old_id };
             index.update(id, previous.as_deref(), element.id_attr());
@@ -3232,11 +3250,7 @@ impl Document {
         match (left_chain.get(shared), right_chain.get(shared)) {
             (None, _) => Ordering::Less,
             (_, None) => Ordering::Greater,
-            (Some(&a), Some(&b)) => {
-                let siblings = self.children(left_chain[shared - 1]);
-                let position = |node| siblings.iter().position(|&child| child == node);
-                position(a).cmp(&position(b))
-            }
+            (Some(&a), Some(&b)) => self.index_in_parent(a).cmp(&self.index_in_parent(b)),
         }
     }
 
@@ -4198,6 +4212,35 @@ impl Document {
             .filter_map(|node| self.element(node).map(|element| (node, element)))
     }
 
+    pub(crate) fn runtime_lists(&self) -> [Vec<NodeId>; 6] {
+        let mut lists: [Vec<NodeId>; 6] = Default::default();
+        let mut collect = |node, element: &Element| {
+            if let Some(index) = element.runtime_list() {
+                lists[index].push(node);
+                if index == 0 {
+                    lists[1].push(node);
+                }
+            }
+        };
+        if let Some(candidates) = &self.runtime_candidates {
+            for &node in candidates {
+                if let Some(element) = self.element(node)
+                    && self.tree_root(node) == self.root.get()
+                {
+                    collect(node, element);
+                }
+            }
+            for list in &mut lists {
+                list.sort_by(|&a, &b| self.tree_order(a, b));
+            }
+        } else {
+            for (node, element) in self.connected_elements() {
+                collect(node, element);
+            }
+        }
+        lists
+    }
+
     pub fn find_element_by_id(&self, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;
@@ -4519,6 +4562,20 @@ impl Element {
             name: name.to_ascii_lowercase(),
             namespace: Namespace::Html,
             attrs: Attributes::new(),
+        }
+    }
+
+    // options, controls, canvases, videos, images and frames
+    fn runtime_list(&self) -> Option<usize> {
+        match self.name.as_str() {
+            "option" => Some(0),
+            "button" | "input" | "select" | "textarea" | "optgroup" | "fieldset" => Some(1),
+            "canvas" => Some(2),
+            "video" => Some(3),
+            "img" => Some(4),
+            "image" if self.namespace == Namespace::Svg => Some(4),
+            "iframe" if self.namespace == Namespace::Html => Some(5),
+            _ => None,
         }
     }
 
@@ -4905,6 +4962,56 @@ mod tests {
                     .is_some_and(|element| element.name == name)
             })
             .expect("element should exist")
+    }
+
+    #[test]
+    fn small_and_large_control_lists_use_document_order() {
+        let mut doc = Document::parse("<main></main>").unwrap();
+        let parent = element_named(&doc, "main");
+        let mut controls = Vec::new();
+        for _ in 0..80 {
+            let input = doc.create_element("input");
+            doc.insert_before(parent, input, controls.first().copied())
+                .unwrap();
+            controls.insert(0, input);
+            assert_eq!(doc.runtime_lists()[1], controls);
+        }
+        assert!(doc.runtime_candidates.is_none());
+    }
+
+    #[test]
+    fn runtime_lists_follow_reordered_and_detached_elements() {
+        let mut doc = Document::parse(
+            "<main><input><select><option>one</option></select><button></button><aside></aside><svg><image/></svg><iframe></iframe></main>",
+        ).unwrap();
+        let parent = element_named(&doc, "main");
+        let input = element_named(&doc, "input");
+        let button = element_named(&doc, "button");
+        let select = element_named(&doc, "select");
+        let option = element_named(&doc, "option");
+        let shadow = doc
+            .attach_shadow(element_named(&doc, "aside"), true)
+            .unwrap();
+        doc.insert_before(parent, button, Some(input)).unwrap();
+        let lists = doc.runtime_lists();
+        assert_eq!(lists[0], [option]);
+        assert_eq!(lists[1], [button, input, select, option]);
+        assert_eq!(lists[4], [element_named(&doc, "image")]);
+        assert_eq!(lists[5], [element_named(&doc, "iframe")]);
+        doc.append_child(shadow, button).unwrap();
+        doc.remove(select);
+        assert!(doc.runtime_candidates.is_some());
+        assert_eq!(doc.runtime_lists()[1], [input]);
+        let other = doc.parse_document("<video></video><canvas></canvas>");
+        let home = doc.stand_at((other, Document::new_identity()));
+        let lists = doc.runtime_lists();
+        assert!(lists[1].is_empty());
+        assert_eq!(lists[2], [element_named(&doc, "canvas")]);
+        assert_eq!(lists[3], [element_named(&doc, "video")]);
+        doc.stand_at(home);
+        let aside = element_named(&doc, "aside");
+        doc.element_mut(aside).unwrap().name = "textarea".into();
+        assert_eq!(doc.runtime_lists()[1], [input, aside]);
     }
 
     #[test]

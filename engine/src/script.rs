@@ -3086,29 +3086,6 @@ impl HostRuntimeInfo {
     }
 }
 
-// the options, form controls, canvases, videos, images and frames, in that order
-fn list_elements(document: &Document) -> [Vec<NodeId>; 6] {
-    let mut lists: [Vec<NodeId>; 6] = Default::default();
-    for (node, element) in document.connected_elements() {
-        match element.name.as_str() {
-            "option" => {
-                lists[0].push(node);
-                lists[1].push(node);
-            }
-            "button" | "input" | "select" | "textarea" | "optgroup" | "fieldset" => {
-                lists[1].push(node);
-            }
-            "canvas" => lists[2].push(node),
-            "video" => lists[3].push(node),
-            "img" => lists[4].push(node),
-            "image" if element.namespace == crate::dom::Namespace::Svg => lists[4].push(node),
-            "iframe" if element.namespace == crate::dom::Namespace::Html => lists[5].push(node),
-            _ => {}
-        }
-    }
-    lists
-}
-
 // how far a scroller goes, and how far it is
 type ScrollRange = (crate::layout::ScrollSpan, (f32, f32));
 
@@ -5503,7 +5480,7 @@ impl ScriptRuntime {
         match controls.as_ref() {
             Some((found_at, lists)) if *found_at == version => lists.clone(),
             _ => {
-                let lists = Rc::new(list_elements(&document));
+                let lists = Rc::new(document.runtime_lists());
                 *controls = Some((version, lists.clone()));
                 lists
             }

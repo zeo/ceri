@@ -8557,9 +8557,8 @@ fn border_edge_rects(rect: Rect, widths: ResolvedEdges) -> [Rect; 4] {
     ]
 }
 
-fn can_split_rect_or_text(layout_box: &LayoutBox, depth: usize) -> bool {
-    (depth > 2 || !matches!(layout_box.tag.as_str(), "html" | "body"))
-        && layout_box.transform.is_none()
+fn can_split_rect_or_text(layout_box: &LayoutBox) -> bool {
+    layout_box.transform.is_none()
         && layout_box.filters.own().is_empty()
         && layout_box.filters.backdrop().is_empty()
         && layout_box.masks.is_empty()
@@ -8579,6 +8578,8 @@ fn can_split_rect_or_text(layout_box: &LayoutBox, depth: usize) -> bool {
             layout_box.tag.as_str(),
             "img" | "canvas" | "video" | "iframe"
         )
+        && layout_box.caption_insets() == (0.0, 0.0)
+        && layout_box.legend_gap().is_none()
         && is_plain_square_solid_border(&layout_box.border)
 }
 
@@ -8622,7 +8623,7 @@ fn uniform_contiguous_cells(old: &[Rc<LayoutBox>], new: &[Rc<LayoutBox>]) -> boo
                 || cell.z_index != z
                 || cell.creates_stacking_context
                 || cell.scroll_offset != (0.0, 0.0)
-                || !can_split_rect_or_text(cell, 3)
+                || !can_split_rect_or_text(cell)
                 || (cell.rect.y - row_y).abs() > 1e-3
                 || (cell.rect.height - row_h).abs() > 1e-3
                 || (cell.rect.x - expected_x).abs() > 1e-3
@@ -8833,7 +8834,8 @@ fn changed_area(
                 changed_area(old, new, inner, depth + 1, child_clip, false, area)
             });
         }
-        PaintDiff::RectOrTextOnly if can_split_rect_or_text(old, depth) => {
+        // a solid canvas background stays the same when only the root box grows
+        PaintDiff::RectOrTextOnly if can_split_rect_or_text(old) => {
             let inner = (
                 visual_offset_for(old, offsets.0),
                 visual_offset_for(new, offsets.1),
@@ -18522,6 +18524,121 @@ mod tests {
             );
             let whole = paint_with_canvases(&new, &[], scale, false);
             assert!(canvas.rgba_pixels() == whole.rgba_pixels(), "at {scale}x");
+        }
+    }
+
+    #[test]
+    fn local_background_tracks_content_outside_the_visible_scrollport() {
+        let doc =
+            Document::parse_markup("<html><body><main><div></div></main></body></html>").unwrap();
+        let size = Size {
+            width: 200.0,
+            height: 120.0,
+        };
+        for overflow in ["auto", "hidden"] {
+            let frame = |height| {
+                let sheet = Stylesheet::parse(&format!(
+                    "body{{margin:0}} main{{overflow:{overflow};width:120px;height:80px;
+                       background-image:linear-gradient(red,blue);background-attachment:local}}
+                     div{{height:{height}px}}"
+                ))
+                .unwrap();
+                crate::layout::layout(&doc, &sheet, size)
+            };
+            let (old, new) = (frame(128), frame(256));
+            let mut canvas = paint_with_canvases(&old, &[], 1.0, false);
+            let fresh = paint_with_canvases(&new, &[], 1.0, false);
+            let probe = (40 * canvas.width() as usize + 20) * 4;
+            assert_ne!(canvas.rgba_pixels()[probe], fresh.rgba_pixels()[probe]);
+            let damage = damage((&old, &[]), (&new, &[]), &[]);
+            let Damage::Areas(areas) = damage else {
+                panic!("{overflow}: {damage:?}")
+            };
+            repaint_areas(&mut canvas, &new, &[], &areas);
+            assert!(
+                canvas.rgba_pixels() == fresh.rgba_pixels(),
+                "{overflow}: {areas:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_a_caption_moves_the_table_border() {
+        let doc = Document::parse_markup(
+            "<html><body><aside></aside><main><div></div></main></body></html>",
+        )
+        .unwrap();
+        let size = Size {
+            width: 200.0,
+            height: 220.0,
+        };
+        let frame = |height| {
+            let sheet = Stylesheet::parse(&format!(
+                "body{{display:table;margin:0;border-top:6px solid red}}
+                 aside{{display:table-caption;height:{height}px}}
+                 main{{display:table-row}} div{{display:table-cell;width:100px;height:100px}}"
+            ))
+            .unwrap();
+            crate::layout::layout(&doc, &sheet, size)
+        };
+        let (old, new) = (frame(20), frame(50));
+        let mut canvas = paint_with_canvases(&old, &[], 1.0, false);
+        let fresh = paint_with_canvases(&new, &[], 1.0, false);
+        let probe = (22 * canvas.width() as usize + 20) * 4;
+        assert_ne!(
+            canvas.rgba_pixels()[probe + 1],
+            fresh.rgba_pixels()[probe + 1]
+        );
+        let damage = damage((&old, &[]), (&new, &[]), &[]);
+        match damage {
+            Damage::Everything => return,
+            Damage::Areas(areas) => repaint_areas(&mut canvas, &new, &[], &areas),
+            Damage::Nothing => (),
+        }
+        assert!(canvas.rgba_pixels() == fresh.rgba_pixels());
+    }
+
+    #[test]
+    fn resizing_a_panel_only_repaints_its_area_as_the_body_grows() {
+        let doc = Document::parse_markup(
+            "<html><body><main><p>one</p><p>two</p></main><footer>after</footer></body></html>",
+        )
+        .unwrap();
+        let size = Size {
+            width: 340.0,
+            height: 260.0,
+        };
+        for extra in [
+            "",
+            "body{background:#edf}",
+            "html{background:#ffe}body{background:#dfd9}",
+        ] {
+            let frame = |height| {
+                let sheet = Stylesheet::parse(&format!(
+                    "body{{margin:0}} main{{overflow:auto;width:180px;height:{height}px;background:#fea}}
+                     p{{height:96px}}footer{{border:1px solid red}} {extra}"
+                )).unwrap();
+                crate::layout::layout(&doc, &sheet, size)
+            };
+            let (a, b) = (frame(116), frame(128));
+            for (old, new) in [(&a, &b), (&b, &a)] {
+                let Damage::Areas(areas) = damage((old, &[]), (new, &[]), &[]) else {
+                    panic!("expected a partial repaint for {extra}");
+                };
+                assert!(
+                    areas.iter().all(|rect| rect.bottom() < size.height),
+                    "{areas:?}"
+                );
+                for scale in [1.0, 1.5, 2.0] {
+                    let mut canvas = paint_with_canvases(old, &[], scale, false);
+                    repaint_areas(&mut canvas, new, &[], &areas);
+                    let fresh = paint_with_canvases(new, &[], scale, false);
+                    assert!(
+                        canvas.rgba_pixels() == fresh.rgba_pixels(),
+                        "{extra} at {scale}x"
+                    );
+                }
+            }
         }
     }
 

@@ -395,9 +395,15 @@ impl LayoutBox {
         self.placement.as_ref()?.legend
     }
 
+    pub(crate) fn caption_insets(&self) -> (f32, f32) {
+        self.placement
+            .as_ref()
+            .map_or((0.0, 0.0), |place| place.captions)
+    }
+
     // the box that the border and background go around, which leaves out a table's captions
     pub(crate) fn without_captions(&self, rect: Rect) -> Rect {
-        let (above, below) = (self.placement.as_ref()).map_or((0.0, 0.0), |place| place.captions);
+        let (above, below) = self.caption_insets();
         Rect {
             y: rect.y + above,
             height: (rect.height - above - below).max(0.0),
@@ -12131,7 +12137,7 @@ fn take_moved_box(
     inputs: &BoxInputs,
     pass: u64,
     clear: impl Fn(&KeptBox) -> bool,
-    stands: impl Fn(u64) -> bool,
+    stands: impl Fn(&Kept<BoxInputs, KeptBox>) -> bool,
 ) -> Option<usize> {
     if inputs.mode != LayoutMode::Flow {
         return None;
@@ -12140,34 +12146,28 @@ fn take_moved_box(
         .iter()
         .position(|entry| entry.inputs.matches_elsewhere(inputs) && clear(&entry.answer))?;
     let entry = &entries[at];
-    if entry.pass != pass && !stands(entry.stamp) {
+    if !stands(entry) {
         return None;
     }
     let layout = match &entry.answer.origin {
         Some(origin) => Some(origin.moved_to(inputs.spot())?),
         None => None,
     };
-    let mut inputs_here = entry.inputs.clone();
-    inputs_here.numbers[..2].copy_from_slice(&inputs.numbers[..2]);
-    inputs_here.numbers[7..9].copy_from_slice(&inputs.numbers[7..9]);
-    let answer = KeptBox {
-        style: entry.answer.style.clone(),
-        layout,
-        origin: entry.answer.origin.clone(),
-        floats: entry.answer.floats.clone(),
-    };
-    if entry.pass == pass {
-        let moved = Kept {
-            inputs: inputs_here,
-            answer,
+    let at = if entry.pass == pass {
+        entries.push(Kept {
+            inputs: entry.inputs.clone(),
+            answer: entry.answer.clone(),
             sized: entry.sized.clone(),
             ..*entry
-        };
-        entries.push(moved);
-        return Some(entries.len() - 1);
-    }
-    entries[at].inputs = inputs_here;
-    entries[at].answer = answer;
+        });
+        entries.len() - 1
+    } else {
+        at
+    };
+    let entry = &mut entries[at];
+    entry.inputs.numbers[..2].copy_from_slice(&inputs.numbers[..2]);
+    entry.inputs.numbers[7..9].copy_from_slice(&inputs.numbers[7..9]);
+    entry.answer.layout = layout;
     Some(at)
 }
 
@@ -12232,34 +12232,31 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         let (pass, stamp) = kept.pass?;
         let works = kept.works;
         let KeptAnswers { boxes, writes, .. } = &mut *kept;
-        let hit = boxes
-            .get_mut(&key)
-            .and_then(|entries| {
-                let at = match entries
-                    .iter()
-                    .position(|entry| entry.inputs.matches_query(&inputs) && clear(&entry.answer))
-                {
-                    Some(at) => at,
-                    None => take_moved_box(entries, &inputs, pass, clear, |since| {
-                        writes.spare(document, node, since)
-                    })?,
-                };
-                Some(&mut entries[at])
-            })
-            .and_then(|entry| {
-                let earlier = entry.pass != pass;
-                if earlier && !writes.spare(document, node, entry.stamp) {
+        let hit = boxes.get_mut(&key).and_then(|entries| {
+            let stands = |entry: &Kept<BoxInputs, KeptBox>| {
+                entry.pass == pass || writes.spare(document, node, entry.stamp)
+            };
+            let at = match entries
+                .iter()
+                .position(|entry| entry.inputs.matches_query(&inputs) && clear(&entry.answer))
+            {
+                Some(at) if stands(&entries[at]) => at,
+                Some(_) => {
                     crate::profile::count("kept: answer written since");
                     return None;
                 }
-                if earlier {
-                    crate::profile::count("kept: answer taken");
-                }
-                entry.pass = pass;
-                entry.used = works;
-                entry.note_reads();
-                Some((entry.answer.clone(), earlier))
-            });
+                None => take_moved_box(entries, &inputs, pass, clear, stands)?,
+            };
+            let entry = &mut entries[at];
+            let earlier = entry.pass != pass;
+            if earlier {
+                crate::profile::count("kept: answer taken");
+            }
+            entry.pass = pass;
+            entry.used = works;
+            entry.note_reads();
+            Some((entry.answer.clone(), earlier))
+        });
         Some((pass, stamp, works, hit))
     });
     let Some((pass, stamp, works, known)) = lookup else {
@@ -34178,24 +34175,33 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
         line.bidi = None;
         line.rtl = self.block_style.rtl;
         *self.has_in_flow_block = true;
-        // adjacent vertical margins collapse into the larger one
-        let child_font_size = child_style
-            .font_size
-            .resolve(self.parent_font_size, self.parent_font_size)
-            .unwrap_or(self.parent_font_size)
-            .max(0.0);
-        let child_top = flow_top_info(
-            child,
-            &child_style,
-            child_font_size,
-            self.content_width,
-            self.explicit_height,
-            (self.stylesheet, self.style_state),
-        )
-        .top;
-        let child_top_total = child_top.total();
         let collapsed_with_top = *self.at_top_edge && child_style.clear == Clear::None;
         let prev_pending = self.pending_margin.take();
+        let own_context = establishes_formatting_context(&child_style);
+        // with no adjoining margin or floats to clear the child's own layout handles its margin
+        let child_top = if !collapsed_with_top
+            && !own_context
+            && child_style.clear == Clear::None
+            && prev_pending.unwrap_or_default() == MarginCollapse::default()
+        {
+            MarginCollapse::default()
+        } else {
+            let font_size = child_style
+                .font_size
+                .resolve(self.parent_font_size, self.parent_font_size)
+                .unwrap_or(self.parent_font_size)
+                .max(0.0);
+            flow_top_info(
+                child,
+                &child_style,
+                font_size,
+                self.content_width,
+                self.explicit_height,
+                (self.stylesheet, self.style_state),
+            )
+            .top
+        };
+        let child_top_total = child_top.total();
         let mut child_y = if let Some(pending) = prev_pending {
             line.y + pending.join(child_top).total() - child_top_total
         } else if collapsed_with_top {
@@ -34213,7 +34219,7 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             had_clearance = true;
         }
         // a box with its own formatting context sits beside floats, not under them
-        let (child_x, child_width) = if establishes_formatting_context(&child_style) {
+        let (child_x, child_width) = if own_context {
             let (left, right) = self.float_area.insets(
                 child_y + child_top_total,
                 1.0,
@@ -39020,6 +39026,8 @@ impl LayoutBox {
             && *shadows == other.shadows
             && *filters == other.filters
             && *border == other.border
+            && self.caption_insets() == other.caption_insets()
+            && self.legend_gap() == other.legend_gap()
             && *outline == other.outline
             && *control_value == other.control_value
             && *control_selection == other.control_selection
@@ -39044,7 +39052,12 @@ impl LayoutBox {
             && *scrollbar == other.scrollbar
             && *stable_gutter == other.stable_gutter
             && *from_right == other.from_right;
-        if !style_same {
+        if !style_same
+            || (*scroll_content != other.scroll_content
+                && backgrounds
+                    .iter()
+                    .any(|layer| layer.attachment == crate::css::Attachment::Local))
+        {
             return PaintDiff::Visual;
         }
         let scroll_same = *scroll_content == other.scroll_content

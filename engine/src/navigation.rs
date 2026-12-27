@@ -6520,8 +6520,14 @@ impl Browser {
                     let cached = self.layout_cache.borrow();
                     cached.as_ref()?.key.state.scroll_offsets.clone()
                 };
-                // its scrollers are there already
-                if *last.offsets == *offsets {
+                // after a reflow the scroll offset can change while the visible rows stand still
+                if *last.offsets == *offsets
+                    || offsets.iter().any(|(node, pos)| {
+                        last.offsets.get(node) != Some(pos)
+                            && last.layout.scroll_range(*node).map(|(range, _)| range)
+                                != layout.scroll_range(*node).map(|(range, _)| range)
+                    })
+                {
                     return None;
                 }
                 let moved = crate::layout::rescroll(&last.layout, &offsets)?;
@@ -20863,6 +20869,75 @@ b</code></pre>
                 .unwrap(),
             "166,166"
         );
+    }
+
+    #[test]
+    fn changing_the_scroll_range_while_reading_matches_a_full_paint() {
+        let mut browser = scrolling_page(
+            "<style>main{width:280px;height:120px;overflow:auto;
+              background:linear-gradient(#ddf,#fea) local}
+             article{height:36px;border-bottom:1px solid #753}</style>
+             <main id=feed><aside id=cover></aside></main>",
+        );
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        browser
+            .evaluate_script(
+                "const feed = $('feed');
+             for(let i=0; i<24; i++){
+               const post = document.createElement('article');
+               post.textContent = String(i);
+               feed.appendChild(post);
+             }
+             const story = feed.children[9];
+             feed.scrollTop = 296;",
+            )
+            .unwrap();
+        let mut held = browser.paint(viewport).unwrap();
+        for height in [81, 64, 120, 0] {
+            let value = browser
+                .evaluate_script(&format!(
+                    "$('cover').style.height = '{height}px';
+                 story.textContent = 'height {height}';
+                 [story.getBoundingClientRect().top, feed.scrollTop].join()"
+                ))
+                .unwrap();
+            assert_eq!(value, format!("8,{}", 296 + height));
+            let frame = browser.paint(viewport).unwrap();
+            let layout = browser.layout(viewport).unwrap();
+            let whole = crate::paint::paint_with_canvases(&layout, &[], 1.0, false);
+            assert!(
+                frame.rgba_pixels() == whole.rgba_pixels(),
+                "height {height}"
+            );
+            assert!(held.rgba_pixels() != frame.rgba_pixels());
+            held = frame;
+        }
+    }
+
+    #[test]
+    fn adjacent_blocks_preserve_fractional_and_cancelling_margins() {
+        let mut browser = scrolling_page(
+            "<style>div{height:10px}</style>
+            <main><div></div><section><div id=lead style='margin-top:5.25px'></div></section>
+            <div id=after style='margin-top:-2.5px;margin-bottom:12px'></div>
+            <section style='margin-top:-12px'></section><div id=end style='margin-top:4px'></div></main>",
+        );
+        for margin in ["5.25", "-1.25", "0", "16.5"] {
+            let expected = 18.0 + margin.parse::<f32>().unwrap();
+            let value = browser
+                .evaluate_script(&format!(
+                    "$('lead').style.marginTop = '{margin}px';
+                 ['lead','after','end'].map(id => $(id).getBoundingClientRect().top).join()"
+                ))
+                .unwrap();
+            assert_eq!(
+                value,
+                format!("{expected},{},{}", expected + 7.5, expected + 17.5)
+            );
+        }
     }
 
     #[test]
