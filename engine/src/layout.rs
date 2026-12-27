@@ -202,7 +202,7 @@ pub struct LayoutBox {
     // first layer on top
     pub(crate) backgrounds: Vec<crate::css::BackgroundLayer>,
     // the mask-image layers, whose alpha scales everything the box and its subtree paint
-    pub(crate) masks: Vec<crate::css::BackgroundLayer>,
+    pub(crate) masks: Box<[crate::css::BackgroundLayer]>,
     // the backgrounds show only through the glyphs of the box and its subtree
     pub(crate) background_clip_text: bool,
     pub(crate) object_fit: crate::css::ObjectFit,
@@ -268,6 +268,7 @@ pub struct LayoutBox {
     pub(crate) scroll_offset: (f32, f32),
     pub(crate) overscroll_behavior: [crate::css::OverscrollBehavior; 2],
     pub(crate) scroll_snap: Option<Box<ScrollSnapBox>>,
+    pub(crate) anchor_style: Option<Rc<ScrollAnchorStyle>>,
     // the shapes an outer svg element draws in its content box
     pub(crate) svg: Option<Rc<crate::svg::Scene>>,
     pub(crate) scrollbar: Scrollbar,
@@ -427,7 +428,7 @@ impl Clone for LayoutBox {
             rect: self.rect,
             background: self.background,
             backgrounds: clone_vec_fast(&self.backgrounds),
-            masks: clone_vec_fast(&self.masks),
+            masks: self.masks.clone(),
             background_clip_text: self.background_clip_text,
             object_fit: self.object_fit,
             zoom: self.zoom,
@@ -476,6 +477,7 @@ impl Clone for LayoutBox {
             scroll_offset: self.scroll_offset,
             overscroll_behavior: self.overscroll_behavior,
             scroll_snap: self.scroll_snap.clone(),
+            anchor_style: self.anchor_style.clone(),
             svg: self.svg.clone(),
             scrollbar: self.scrollbar.clone(),
             stable_gutter: self.stable_gutter,
@@ -3129,7 +3131,7 @@ fn lay_out_document(
         },
         background: Color::transparent(),
         backgrounds: Vec::new(),
-        masks: Vec::new(),
+        masks: Box::default(),
         background_clip_text: false,
         object_fit: crate::css::ObjectFit::Fill,
         zoom: 1.0,
@@ -3181,6 +3183,7 @@ fn lay_out_document(
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: [crate::css::OverscrollBehavior::Auto; 2],
         scroll_snap: None,
+        anchor_style: None,
         svg: None,
         scrollbar: Scrollbar::default(),
         stable_gutter: crate::css::ScrollbarGutter::Auto,
@@ -3232,6 +3235,7 @@ fn lay_out_document(
             scrollbar_for(stylesheet, (document, html), &style, font_size, style_state);
         root.overscroll_behavior = style.overscroll_behavior;
         root.scroll_snap = scroll_snap_container_for(&style, font_size);
+        root.anchor_style = Some(ScrollAnchorStyle::of(&style));
     }
     let requested_root_scroll = style_state
         .scroll_offsets
@@ -5976,7 +5980,7 @@ fn make_vt_box(
         tag,
         background: style.background,
         backgrounds: style.layers(),
-        masks: style.mask_layers(),
+        masks: style.mask_layers().into_boxed_slice(),
         object_fit: style.object_fit,
         zoom: style.zoom,
         pixelated: style.pixelated,
@@ -12421,7 +12425,11 @@ fn layout_element_fresh_with_style(
         return None;
     }
     let edge_base = input.percent_width.unwrap_or(input.containing_width);
+    let generated = input.node.generated.is_some();
     let mut layout = lay_out_styled_element(input, style)?;
+    if !generated {
+        layout.anchor_style = Some(ScrollAnchorStyle::of(style));
+    }
     if style.margin.has_percent() || style.padding.has_percent() {
         layout.placement.get_or_insert_default().edge_base = Some(edge_base);
     }
@@ -14536,6 +14544,7 @@ fn layout_skipped_element_box(
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: style.overscroll_behavior,
         scroll_snap: scroll_snap_for(style, font_size),
+        anchor_style: None,
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         from_right: style.runs_from_right(),
@@ -14930,6 +14939,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: style.overscroll_behavior,
         scroll_snap: scroll_snap_for(style, font_size),
+        anchor_style: None,
         svg,
         stable_gutter: style.scrollbar_gutter,
         from_right: style.runs_from_right(),
@@ -15132,7 +15142,7 @@ fn anonymous_box(
         rect,
         background: Color::transparent(),
         backgrounds: Vec::new(),
-        masks: Vec::new(),
+        masks: Box::default(),
         background_clip_text: false,
         object_fit: crate::css::ObjectFit::Fill,
         zoom: 1.0,
@@ -15181,6 +15191,7 @@ fn anonymous_box(
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: [crate::css::OverscrollBehavior::Auto; 2],
         scroll_snap: None,
+        anchor_style: None,
         svg: None,
         scrollbar: Scrollbar::default(),
         stable_gutter: crate::css::ScrollbarGutter::Auto,
@@ -17152,6 +17163,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: style.overscroll_behavior,
         scroll_snap: scroll_snap_for(style, font_size),
+        anchor_style: None,
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         from_right: style.runs_from_right(),
@@ -18321,6 +18333,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: style.overscroll_behavior,
         scroll_snap: scroll_snap_for(style, font_size),
+        anchor_style: None,
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         from_right: style.runs_from_right(),
@@ -19615,6 +19628,7 @@ fn layout_vertical_block_element(
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: style.overscroll_behavior,
         scroll_snap: scroll_snap_for(style, font_size),
+        anchor_style: None,
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         from_right: style.runs_from_right(),
@@ -20708,6 +20722,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: style.overscroll_behavior,
         scroll_snap: scroll_snap_for(style, font_size),
+        anchor_style: None,
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         from_right: style.runs_from_right(),
@@ -22828,6 +22843,7 @@ fn layout_multicol_element(
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: style.overscroll_behavior,
         scroll_snap: scroll_snap_for(style, font_size),
+        anchor_style: None,
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         from_right: style.runs_from_right(),
@@ -23750,6 +23766,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: style.overscroll_behavior,
         scroll_snap: scroll_snap_for(style, font_size),
+        anchor_style: None,
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         from_right: style.runs_from_right(),
@@ -25625,6 +25642,7 @@ fn finalize_subgrid(
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: sub.style.overscroll_behavior,
         scroll_snap: scroll_snap_for(&sub.style, sub.font_size),
+        anchor_style: None,
         svg: None,
         stable_gutter: sub.style.scrollbar_gutter,
         from_right: sub.style.runs_from_right(),
@@ -28043,10 +28061,11 @@ impl TableRowLayoutCtx<'_> {
             self.box_opacity * section_style.opacity,
         );
         section.tag = subject.name().to_string();
+        section.anchor_style = Some(ScrollAnchorStyle::of(section_style));
         section.zoom = section_style.zoom;
         section.background = section_style.background;
         section.backgrounds = section_style.layers();
-        section.masks = section_style.mask_layers();
+        section.masks = section_style.mask_layers().into_boxed_slice();
         section.background_clip_text = section_style.background_clip_text;
         section.visible = section_style.visibility == Visibility::Visible;
         section.pointer_events = section_style.pointer_events.any();
@@ -29192,6 +29211,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         overscroll_behavior: style.overscroll_behavior,
         scroll_snap: scroll_snap_for(style, font_size),
+        anchor_style: None,
         svg: None,
         stable_gutter: style.scrollbar_gutter,
         from_right: style.runs_from_right(),
@@ -31829,9 +31849,9 @@ fn box_masks(
     stylesheet: &Stylesheet,
     style_state: &StyleState,
     font_size: f32,
-) -> Vec<crate::css::BackgroundLayer> {
+) -> Box<[crate::css::BackgroundLayer]> {
     if style.masks.is_none() && style.svg.mask_url() == 0 {
-        Vec::new()
+        Box::default()
     } else {
         resolve_box_masks(
             document,
@@ -31843,6 +31863,7 @@ fn box_masks(
             style_state,
             font_size,
         )
+        .into_boxed_slice()
     }
 }
 
@@ -32499,16 +32520,290 @@ fn holds_sticky(layout: &LayoutBox) -> bool {
     layout.has_sticky
 }
 
+// keep only the computed values that can suppress a scroll adjustment
+#[derive(Debug, PartialEq)]
+pub(crate) struct ScrollAnchorStyle {
+    inset: Edges,
+    margin: Edges,
+    padding: Edges,
+    sizes: [Length; 6],
+    translate: (Length, Length),
+    transforms: [Option<crate::transform::TransformList>; 4],
+    zoom: f32,
+    writing_mode: crate::css::WritingMode,
+    overflow_anchor_none: bool,
+}
+
+impl ScrollAnchorStyle {
+    fn of(s: &Style) -> Rc<Self> {
+        let style = Self {
+            inset: s.inset,
+            margin: s.margin,
+            padding: s.padding,
+            sizes: [
+                s.width,
+                s.height,
+                s.min_width,
+                s.min_height,
+                s.max_width,
+                s.max_height,
+            ],
+            translate: s.translate,
+            transforms: [
+                s.transform,
+                s.translate_property,
+                s.rotate_property,
+                s.scale_property,
+            ],
+            zoom: s.zoom,
+            writing_mode: s.writing_mode,
+            overflow_anchor_none: s.overflow_anchor_none,
+        };
+        // adjacent rows and their cells often share these even with alternating colours
+        thread_local! {
+            static RECENT: std::cell::RefCell<Vec<Rc<ScrollAnchorStyle>>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        RECENT.with_borrow_mut(|entries| {
+            if let Some(known) = entries.iter().find(|known| known.as_ref() == &style) {
+                return known.clone();
+            }
+            let shared = Rc::new(style);
+            if entries.len() == 4 {
+                entries.remove(0);
+            }
+            entries.push(shared.clone());
+            shared
+        })
+    }
+}
+
+fn changed_flow(before: &LayoutBox, after: &LayoutBox) -> bool {
+    fn collect(layout: &LayoutBox, found: &mut crate::hashing::HashSet<NodeId>) {
+        if layout.has_stacking_descendant {
+            for child in &layout.children {
+                if child.anchor_style.is_some()
+                    && matches!(child.position, Position::Absolute | Position::Fixed)
+                {
+                    found.insert(child.node);
+                }
+                collect(child, found);
+            }
+        }
+    }
+    fn contains(layout: &LayoutBox, nodes: &crate::hashing::HashSet<NodeId>) -> bool {
+        (layout.anchor_style.is_some() && nodes.contains(&layout.node))
+            || layout.children.iter().any(|child| contains(child, nodes))
+    }
+    if !before.has_stacking_descendant && !after.has_stacking_descendant {
+        return false;
+    }
+    let mut old = crate::hashing::HashSet::default();
+    let mut new = crate::hashing::HashSet::default();
+    collect(before, &mut old);
+    collect(after, &mut new);
+    old.retain(|id| !new.remove(id));
+    (!old.is_empty() && contains(after, &old)) || (!new.is_empty() && contains(before, &new))
+}
+
+struct AnchorSearch {
+    port: Rect,
+    vertical: bool,
+    from_right: bool,
+    preferred: Option<NodeId>,
+    ancestors: crate::hashing::HashSet<NodeId>,
+}
+
+struct AnchorMatch {
+    node: NodeId,
+    previous: f32,
+    current: f32,
+    suppressed: bool,
+}
+
+impl AnchorSearch {
+    fn along(&self, (x, y): (f32, f32)) -> f32 {
+        if self.vertical { x } else { y }
+    }
+
+    fn start(&self, rect: Rect) -> f32 {
+        if !self.vertical {
+            rect.y
+        } else if self.from_right {
+            rect.right()
+        } else {
+            rect.x
+        }
+    }
+
+    fn select(
+        &self,
+        before: &LayoutBox,
+        after: &LayoutBox,
+        offset: (f32, f32),
+        contains_absolute: bool,
+    ) -> Option<AnchorMatch> {
+        for (index, child) in before.children.iter().enumerate() {
+            if matches!(child.position, Position::Fixed | Position::Sticky)
+                || (child.position == Position::Absolute && !contains_absolute)
+                || child.top_layer
+                || child
+                    .anchor_style
+                    .as_ref()
+                    .is_some_and(|s| s.overflow_anchor_none)
+                || (self.preferred.is_some() && !self.ancestors.contains(&child.node))
+            {
+                continue;
+            }
+            let visual = visual_offset_for(child, offset);
+            let mut bounds = translate_rect(child.rect, visual);
+            if child.overflow == Overflow::Visible {
+                bounds.width = bounds.width.max(child.scroll_content.width);
+                bounds.height = bounds.height.max(child.scroll_content.height);
+            }
+            let Some(visible) = intersect_rect(Some(self.port), bounds) else {
+                continue;
+            };
+            let candidate = !child.inline
+                && child.node != before.node
+                && child.visible
+                && child.anchor_style.is_some()
+                && self.preferred.is_none_or(|id| id == child.node);
+            let descend = !child.children.is_empty() && !is_scroll_container_box(child);
+            if !candidate && !descend {
+                continue;
+            }
+            let same = |c: &&Rc<LayoutBox>| c.node == child.node && c.tag == child.tag;
+            let Some(next) = after
+                .children
+                .get(index)
+                .filter(same)
+                .or_else(|| after.children.iter().find(same))
+            else {
+                continue;
+            };
+            let suppressed =
+                child.position != next.position || child.anchor_style != next.anchor_style;
+            let previous = self.along(child.visual_offset);
+            let current = self.along(next.visual_offset);
+            if (!candidate || visible != bounds)
+                && descend
+                && let Some(mut found) = self.select(
+                    child,
+                    next,
+                    visual,
+                    contains_absolute || child.anchoring.contains_absolute(),
+                )
+            {
+                found.previous += previous;
+                found.current += current;
+                found.suppressed |= suppressed;
+                return Some(found);
+            }
+            if candidate {
+                return Some(AnchorMatch {
+                    node: child.node,
+                    previous: self.start(child.rect) + previous,
+                    current: self.start(next.rect) + current,
+                    suppressed,
+                });
+            }
+        }
+        None
+    }
+}
+
+impl LayoutDocument {
+    pub(crate) fn scroll_adjustment(
+        &self,
+        document: &Document,
+        previous: &Self,
+        node: NodeId,
+        asked: (f32, f32),
+        preferred: Option<NodeId>,
+    ) -> Option<(NodeId, (f32, f32))> {
+        let before = previous.scroller(node)?;
+        let after = self.scroller(node)?;
+        let style = before.anchor_style.as_ref()?;
+        let vertical = style.writing_mode.is_vertical();
+        let requested = scroll_span(before).clamp(asked);
+        if requested != asked
+            || (if vertical { requested.0 } else { requested.1 }) == 0.0
+            || style.overflow_anchor_none
+            || before.position != after.position
+            || before.anchor_style != after.anchor_style
+            || before.scroll_snap.as_ref().is_some_and(|snap| {
+                snap.snap_type.axis.axes(snap.writing_mode)[usize::from(!vertical)]
+            })
+        {
+            return None;
+        }
+        // a scrollTop read can settle the offset without having moved the old boxes
+        let mut port = overflow_clip_rect(before);
+        if let Some(snap) = before.scroll_snap.as_deref() {
+            port = scroll_padded(port, snap);
+        }
+        let mut search = AnchorSearch {
+            port: translate_rect(
+                port,
+                (
+                    requested.0 - before.scroll_offset.0,
+                    requested.1 - before.scroll_offset.1,
+                ),
+            ),
+            vertical,
+            from_right: style.writing_mode.is_vertical_rl(),
+            preferred,
+            ancestors: Default::default(),
+        };
+        let contains = before.is_document() || before.anchoring.contains_absolute();
+        if let Some(id) = preferred {
+            add_all_above(document, id, &mut search.ancestors);
+        }
+        let anchor = search
+            .select(before, after, (0., 0.), contains)
+            .or_else(|| {
+                search.preferred.take()?;
+                search.select(before, after, (0., 0.), contains)
+            })?;
+        if anchor.suppressed {
+            return None;
+        }
+        // rounding each movement independently accumulates drift on fractional scales
+        let scale = crate::font::device_scale();
+        let edge = |position: f32, scroller: &LayoutBox| {
+            let offset =
+                position - search.start(scroller.rect) + search.along(scroller.scroll_offset);
+            (offset * scale).round()
+        };
+        let delta = (edge(anchor.current, after) - edge(anchor.previous, before)) / scale;
+        if delta != 0.0 && changed_flow(before, after) {
+            return None;
+        }
+        let proposed = if vertical {
+            (requested.0 + delta, requested.1)
+        } else {
+            (requested.0, requested.1 + delta)
+        };
+        Some((anchor.node, scroll_span(after).clamp(proposed)))
+    }
+}
+
 // what laying out again with only the scroll offsets changed would give, by moving each
 // scroller's content as finalize_scroll does; none where a box shows only once it is near
 pub(crate) fn rescroll(
     document: &LayoutDocument,
     offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
 ) -> Option<LayoutDocument> {
-    if document.root.has_anchor_data {
-        return None;
-    }
-    scroll_boxes(document, offsets, true)
+    let mut moved = document.clone();
+    rescroll_in_place(&mut moved, offsets).then_some(moved)
+}
+
+// a failed move may have moved earlier boxes, so the caller must discard the result
+pub(crate) fn rescroll_in_place(
+    document: &mut LayoutDocument,
+    offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
+) -> bool {
+    !document.root.has_anchor_data && scroll_boxes(document, offsets, true)
 }
 
 // the same for a frame shown until the page has its next one ready: what follows a scroll by
@@ -32517,14 +32812,16 @@ pub(crate) fn rescroll_for_now(
     document: &LayoutDocument,
     offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
 ) -> LayoutDocument {
-    scroll_boxes(document, offsets, false).unwrap_or_else(|| document.clone())
+    let mut moved = document.clone();
+    scroll_boxes(&mut moved, offsets, false);
+    moved
 }
 
 fn scroll_boxes(
-    document: &LayoutDocument,
+    document: &mut LayoutDocument,
     offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
     exact: bool,
-) -> Option<LayoutDocument> {
+) -> bool {
     fn scroll_offset_changes(
         layout: &LayoutBox,
         offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
@@ -32593,8 +32890,7 @@ fn scroll_boxes(
         true
     }
     let exact = exact.then_some(document.followed_scrollers.as_slice());
-    let mut moved = document.clone();
-    scroll(&mut moved.root, offsets, exact).then_some(moved)
+    scroll(&mut document.root, offsets, exact)
 }
 
 fn apply_sticky_descendants(
@@ -38433,6 +38729,7 @@ impl LayoutBox {
             scroll_offset,
             overscroll_behavior: _,
             scroll_snap: _,
+            anchor_style: _,
             svg,
             scrollbar,
             stable_gutter,

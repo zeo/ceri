@@ -265,7 +265,7 @@ impl ScriptRuntime {
         if drawn {
             self.pictures.drawn.set(self.pictures.drawn.get() + 1);
             // a measure made without its size
-            self.clear_measured();
+            self.invalidate_sizes();
         }
         for (owner, id) in std::mem::take(&mut self.pictures.frames) {
             self.schedule_native_task(Native::Frame(frames::FrameMethod::Loaded(owner, id)));

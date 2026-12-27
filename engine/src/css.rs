@@ -8345,6 +8345,7 @@ pub(crate) struct Style {
     pub overflow: Overflow,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
+    pub(crate) overflow_anchor_none: bool,
     pub visibility: Visibility,
     pub(crate) content_visibility: ContentVisibility,
     pub(crate) contain: Containment,
@@ -8816,6 +8817,7 @@ impl Style {
             overflow: default_overflow,
             overflow_x: default_overflow,
             overflow_y: default_overflow,
+            overflow_anchor_none: false,
             visibility: parent_text.visibility,
             content_visibility: ContentVisibility::Visible,
             contain: Containment::default(),
@@ -28540,6 +28542,7 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         }
         "overflow-x" => style.overflow_x = from.overflow_x,
         "overflow-y" => style.overflow_y = from.overflow_y,
+        "overflow-anchor" => style.overflow_anchor_none = from.overflow_anchor_none,
         "content-visibility" => style.content_visibility = from.content_visibility,
         "text-box-trim" => style.text_box_trim = from.text_box_trim,
         "contain" => style.contain = from.contain,
@@ -29326,6 +29329,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "outline-style",
     "outline-width",
     "overflow",
+    "overflow-anchor",
     "overflow-x",
     "overflow-y",
     "overscroll-behavior",
@@ -29944,7 +29948,7 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "mask-type" => (1, "alpha luminance"),
         "text-decoration-style" => (1, "dashed dotted double solid wavy"),
         "text-decoration-skip-ink" => (1, "all auto none"),
-        "font-optical-sizing" => (1, "auto none"),
+        "font-optical-sizing" | "overflow-anchor" => (1, "auto none"),
         "text-anchor" => (1, "end middle start"),
         "dominant-baseline" => (
             1,
@@ -31301,6 +31305,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 set_anchor_inset(style, 3, value);
             }
         }
+        "overflow-anchor" => style.overflow_anchor_none = value.trim().eq_ignore_ascii_case("none"),
         "overflow" | "overflow-x" | "overflow-y" => {
             let words = value
                 .split_ascii_whitespace()
@@ -34034,7 +34039,7 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         "justify-content" => "flex-start",
         "align-items" => "stretch",
         "align-self" | "pointer-events" | "user-select" | "cursor" | "isolation"
-        | "offset-rotate" | "offset-anchor" => "auto",
+        | "offset-rotate" | "offset-anchor" | "overflow-anchor" => "auto",
         "text-align" => "start",
         "box-sizing" => "content-box",
         "white-space" | "mix-blend-mode" | "offset-position" => "normal",
@@ -42941,6 +42946,41 @@ mod tests {
         assert_eq!(style.align_items, AlignItems::FlexEnd);
         assert_eq!(style.gap, Length::px(12.0));
         assert_eq!(style.flex_grow, 2.0);
+    }
+
+    #[test]
+    fn overflow_anchor_opts_out_without_implicitly_inheriting() {
+        assert!(supports_declaration("overflow-anchor", "auto"));
+        assert!(supports_declaration("overflow-anchor", "NONE"));
+        assert!(!supports_declaration("overflow-anchor", "normal"));
+        assert!(!supports_declaration("overflow-anchor", "none auto"));
+
+        let mut resources = crate::ResourceBundle::default();
+        resources
+            .insert(
+                "/index.html",
+                "text/html",
+                r#"<style>
+                main { overflow-anchor: NONE; overflow: auto }
+                b { overflow-anchor: inherit }
+                i { overflow-anchor: none; overflow-anchor: unset }
+                em { overflow-anchor: none !important; overflow-anchor: auto }
+                </style><main><span></span><b></b><i></i><em></em></main>"#,
+            )
+            .unwrap();
+        let mut browser = crate::Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let values = browser
+            .evaluate_script(
+                r#"const main = document.querySelector('main');
+                const read = el => getComputedStyle(el).overflowAnchor;
+                const values = [read(main), ...Array.from(main.children, read)];
+                main.style.overflowAnchor = 'initial';
+                values.push(read(main), read(main.querySelector('b')));
+                values.join(',')"#,
+            )
+            .unwrap();
+        assert_eq!(values, "none,auto,none,auto,none,auto,auto");
     }
 
     #[test]

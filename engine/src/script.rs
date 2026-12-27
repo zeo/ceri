@@ -1994,7 +1994,7 @@ pub struct ScriptRuntime {
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     frame_script: Option<frames::FrameScript>,
-    scroll_offsets: BTreeMap<NodeId, (f32, f32)>,
+    scrolls: RefCell<ScrollState>,
     // scrolled by script since the last frame, to be told of it once
     scrolled: Vec<NodeId>,
     smooth_scrolls: HashMap<NodeId, SmoothScroll>,
@@ -3112,6 +3112,13 @@ fn list_elements(document: &Document) -> [Vec<NodeId>; 6] {
 // how far a scroller goes, and how far it is
 type ScrollRange = (crate::layout::ScrollSpan, (f32, f32));
 
+#[derive(Default)]
+struct ScrollState {
+    offsets: BTreeMap<NodeId, (f32, f32)>,
+    anchors: BTreeMap<NodeId, NodeId>,
+    adjusted: Vec<NodeId>,
+}
+
 fn settled_scroll(asked: (f32, f32), range: Option<Option<ScrollRange>>) -> (f32, f32) {
     range.map_or(asked, |range| {
         range.map_or((0.0, 0.0), |(_, offset)| offset)
@@ -3466,7 +3473,7 @@ impl ScriptRuntime {
             document_writes: HashMap::default(),
             frame_script: None,
             bridge: None,
-            scroll_offsets: BTreeMap::new(),
+            scrolls: RefCell::default(),
             scrolled: Vec::new(),
             smooth_scrolls: HashMap::default(),
             scroll_ended: Vec::new(),
@@ -3918,7 +3925,12 @@ impl ScriptRuntime {
         self.text_selections.retain(|node, _| !gone(*node));
         self.selected_files.retain(|node, _| !gone(*node));
         self.file_lists.borrow_mut().retain(|node, _| !gone(*node));
-        self.scroll_offsets.retain(|node, _| !gone(*node));
+        let scrolls = self.scrolls.get_mut();
+        scrolls.offsets.retain(|node, _| !gone(*node));
+        scrolls
+            .anchors
+            .retain(|node, target| !gone(*node) && !gone(*target));
+        scrolls.adjusted.retain(|node| !gone(*node));
         self.scrolled.retain(|node| !gone(*node));
         self.canvas_contexts.retain(|node, _| !gone(*node));
         self.canvas_links.forget(&gone);
@@ -5534,11 +5546,7 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn style_state(&self, hovered_path: Option<NodeId>) -> StyleState {
-        let scroll_offsets = if self.scroll_offsets.is_empty() {
-            Shared::default()
-        } else {
-            Shared::new(self.scroll_offsets.clone())
-        };
+        let scroll_offsets = Shared::from_value(self.scrolls.borrow().offsets.clone());
         let text_selections = if self.text_selections.is_empty() {
             Shared::default()
         } else {
@@ -5732,7 +5740,12 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn scroll_offset(&self, node: NodeId) -> (f32, f32) {
-        self.scroll_offsets.get(&node).copied().unwrap_or_default()
+        self.scrolls
+            .borrow()
+            .offsets
+            .get(&node)
+            .copied()
+            .unwrap_or_default()
     }
 
     // selectstart as the user begins to select at the node; false when a handler prevented it
@@ -5913,7 +5926,9 @@ impl ScriptRuntime {
         );
         let changed = self.scroll_offset(node) != offset;
         if changed {
-            self.scroll_offsets.insert(node, offset);
+            let scrolls = self.scrolls.get_mut();
+            scrolls.offsets.insert(node, offset);
+            scrolls.anchors.remove(&node);
             self.smooth_scrolls.remove(&node);
         }
         changed
@@ -6133,7 +6148,8 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn has_scrolled(&self) -> bool {
-        (self.scroll_offsets.values()).any(|offset| *offset != (0.0, 0.0))
+        let scrolls = self.scrolls.borrow();
+        !scrolls.adjusted.is_empty() || scrolls.offsets.values().any(|offset| *offset != (0.0, 0.0))
     }
 
     pub(crate) fn has_loaded(&self) -> bool {
@@ -6141,7 +6157,12 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn settle_scroll(&mut self, layout: &crate::layout::LayoutDocument) {
-        let moved: Vec<_> = (self.scroll_offsets.iter())
+        self.report_adjustments();
+        let moved: Vec<_> = self
+            .scrolls
+            .get_mut()
+            .offsets
+            .iter()
             .filter(|(_, asked)| **asked != (0.0, 0.0))
             .filter_map(|(node, asked)| {
                 let (_, offset) = layout.scroll_range(*node)?;
@@ -6149,7 +6170,15 @@ impl ScriptRuntime {
             })
             .collect();
         for (node, offset) in moved {
-            self.scroll_offsets.insert(node, offset);
+            let scrolls = self.scrolls.get_mut();
+            scrolls.offsets.insert(node, offset);
+            scrolls.anchors.remove(&node);
+            self.report_scroll(node);
+        }
+    }
+
+    fn report_adjustments(&mut self) {
+        for node in std::mem::take(&mut self.scrolls.get_mut().adjusted) {
             self.report_scroll(node);
         }
     }
@@ -6443,8 +6472,11 @@ impl ScriptRuntime {
             .filter(|task| self.runs(task))
             .map(|task| task.due.saturating_sub(self.clock))
             .chain(
-                (self.has_posted() || self.awaits_foreign_load() || self.owes_resize())
-                    .then_some(0),
+                (self.has_posted()
+                    || self.awaits_foreign_load()
+                    || self.owes_resize()
+                    || !self.scrolls.borrow().adjusted.is_empty())
+                .then_some(0),
             )
             .min()
     }
@@ -6876,6 +6908,7 @@ impl ScriptRuntime {
     fn advance(&mut self, milliseconds: u64, one_frame: bool) -> Result<usize, ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let _profile = crate::profile::scope("script: tick");
+        self.report_adjustments();
         self.wake_indexed_db();
         self.gather_entries();
         self.receive_posted();
@@ -19544,7 +19577,7 @@ impl ScriptRuntime {
             cors_images: _,
             document_writes: _,
             frame_script: _,
-            scroll_offsets: _,
+            scrolls: _,
             scrolled: _,
             smooth_scrolls: _,
             scroll_ended: _,

@@ -6295,6 +6295,11 @@ impl Browser {
                 if size_markers(&layout, &mut style_state, load) {
                     layout = build_layout(&document, stylesheet, viewport, &style_state);
                 }
+                page.runtime
+                    .anchor_scroll(&mut style_state, &mut layout, |state| {
+                        build_layout(&document, stylesheet, viewport, state)
+                    });
+                key.state.scroll_offsets = style_state.scroll_offsets.clone();
                 let motion = crate::css::take_motion();
                 let wake_at = crate::css::take_animation_wake()
                     .map(|delay| style_state.clock.saturating_add(delay));
@@ -20835,6 +20840,139 @@ b</code></pre>
     }
 
     #[test]
+    fn scroll_anchoring_tracks_insertions_and_late_resizes_before_paint() {
+        let mut browser = scrolling_page(
+            "<div id=lead style='height:160px'></div>
+             <div id=row style='height:48px'></div><div style='height:1500px'></div>",
+        );
+        let script = "const lead = $('lead'), row = $('row');
+            const seen = [], events = [];
+            const read = () => seen.push(scrollY, row.getBoundingClientRect().top);
+            scrollTo(0, 176);
+            lead.style.height = '220px'; read();
+            lead.style.height = '90px'; read();
+            lead.remove(); read();
+            row.parentNode.insertBefore(lead, row); read();
+            seen.join()";
+        assert_eq!(
+            browser.evaluate_script(script).unwrap(),
+            "236,-8,106,-8,16,-8,106,-8"
+        );
+        browser.advance_time(17).unwrap();
+        browser
+            .evaluate_script(
+                "addEventListener('scroll', () => events.push(scrollY));
+             lead.style.height = '150px'; row.getBoundingClientRect().top",
+            )
+            .unwrap();
+        browser.advance_time(17).unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script("[scrollY, events.join()].join()")
+                .unwrap(),
+            "166,166"
+        );
+    }
+
+    #[test]
+    fn scroll_anchoring_does_not_accumulate_fractional_pixel_errors() {
+        let mut browser = scrolling_page(
+            "<div id=feed style='height:120px;overflow:auto'>
+             <div id=cover style='height:100px'></div><div style='height:48000px'></div>
+             <div id=row style='height:32px'></div><div style='height:400px'></div></div>",
+        );
+        browser.set_viewport(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            1.5,
+        );
+        let positions = browser
+            .evaluate_script(
+                "const feed = $('feed'), cover = $('cover'), row = $('row');
+                 const top = feed.getBoundingClientRect().top;
+                 feed.scrollTop = 48100;
+                 let drift = 0;
+                 for (let i = 0; i < 10; i++) {
+                     for (const height of [200, 125, 100]) {
+                         cover.style.height = height + 'px';
+                         drift = Math.max(drift, Math.abs(row.getBoundingClientRect().top - top));
+                     }
+                 }
+                 [drift < 0.5, feed.scrollTop].join()",
+            )
+            .unwrap();
+        assert_eq!(positions, "true,48100");
+    }
+
+    #[test]
+    fn scroll_anchoring_respects_the_scrollports_opt_out_and_suppression_triggers() {
+        let values = logged(
+            "<style>#box{overflow:auto;width:300px;height:120px}
+             #lead{height:160px} #row{height:48px} #next{height:48px} #end{height:1000px}</style>
+             <div id=box><div id=lead></div><div id=row></div><div id=next></div><div id=end></div></div>",
+            "function sample(setup,change) {
+                for (const el of [box,lead,row,next]) el.removeAttribute('style');
+                setup(); box.scrollTop = 176;
+                void row.offsetTop;
+                lead.style.height = '220px'; change();
+                console.log(box.scrollTop);
+             }
+             function noop(){}
+             sample(noop, noop);
+             sample(() => box.style.overflowAnchor = 'none', noop);
+             sample(noop, () => row.style.marginTop = '22px');
+             sample(noop, () => row.style.height = '60px');
+             sample(noop, () => next.style.position = 'absolute');
+             sample(noop, () => box.style.height = '130px');
+             sample(noop, () => row.style.transform = 'translateY(8px)');
+             sample(() => row.style.overflowAnchor = 'none', () => row.style.height = '60px');
+             sample(() => box.style.scrollPaddingTop = '40px', () => row.style.height = '60px');
+             sample(noop, () => box.scrollTop = 260)",
+        );
+        assert_eq!(
+            values,
+            [
+                "236", "176", "176", "176", "176", "176", "176", "248", "248", "260"
+            ]
+        );
+    }
+
+    #[test]
+    fn scroll_anchoring_skips_excluded_rows_and_keeps_a_visible_sibling() {
+        let values = logged(
+            "<style>body{margin:0}#list{height:120px;width:200px;overflow:auto}
+             table{border-spacing:0}td{padding:0;height:48px}</style>
+             <div id=list><div id=lead style='height:160px'></div><table>
+             <tr style='overflow-anchor:none'><td id=cell>One</td></tr>
+             <tr><td>Two</td></tr><tr><td>Three</td></tr><tr><td>Four</td></tr></table>
+             <div style='height:800px'></div></div>",
+            "list.scrollTop = 176;
+             lead.style.height = '220px'; cell.style.height = '60px';
+             console.log(list.scrollTop);
+             list.scrollTop = 0; lead.style.height = '100px'; console.log(list.scrollTop)",
+        );
+        assert_eq!(values, ["248", "0"]);
+    }
+
+    #[test]
+    fn scroll_anchoring_preserves_the_first_row_when_a_field_lower_down_has_focus() {
+        let values = logged(
+            "<style>#box{width:240px;height:120px;overflow:auto}
+             input{display:block;width:60px;height:48px}</style>
+             <div id=box><div style='height:160px'></div><div style='height:48px'></div>
+             <input id=field><div style='height:800px'></div></div>",
+            "box.scrollTop = 176; field.focus({preventScroll:true});
+             void field.offsetTop;
+             const pad = document.createElement('div'); pad.style.height = '24px';
+             box.insertBefore(pad,field);
+             console.log(box.scrollTop,document.activeElement===field)",
+        );
+        assert_eq!(values, ["176 true"]);
+    }
+
+    #[test]
     fn reading_scroll_offsets_does_not_move_each_box_until_geometry_is_needed() {
         let mut browser = Browser::new(bundle(
             "<style>body{margin:0;height:2000px} #panel{height:100px;overflow:auto} \
@@ -24981,6 +25119,59 @@ rustup</i></span></p>
             .expect("scrolled scrollbar page should layout");
         assert_eq!(layout.body().children[0].scroll_offset, (0.0, 10.0));
         assert_eq!(layout.body().children[0].children[0].rect.y, -10.0);
+    }
+
+    #[test]
+    fn wheel_scroll_anchoring_keeps_the_document_in_place() {
+        check_wheel_scroll_anchoring("");
+    }
+
+    #[test]
+    fn wheel_scroll_anchoring_keeps_the_panel_in_place() {
+        check_wheel_scroll_anchoring("height:80px;overflow:auto");
+    }
+
+    fn check_wheel_scroll_anchoring(container: &str) {
+        let browser = Browser::new(bundle(&format!(
+            "<main style='{container}'><div id=lead style='height:160px'></div>
+             <div style='height:48px;background:green'></div>
+             <div id=tail style='height:500px'></div></main>"
+        )));
+        let mut host = crate::EngineHost::new(
+            browser,
+            Size {
+                width: 160.0,
+                height: 120.0,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/").unwrap();
+        let wheel = |delta_y| crate::InputEvent::Scroll {
+            x: 20.0,
+            y: 20.0,
+            delta_x: 0.0,
+            delta_y,
+        };
+        let visible_green = |host: &mut crate::EngineHost| {
+            let canvas = host.render().unwrap().expect("a frame").canvas;
+            canvas
+                .rgba_pixels()
+                .chunks_exact(canvas.width() as usize * 4)
+                .take_while(|row| row[40..43] == [0, 128, 0])
+                .count()
+        };
+        assert_eq!(visible_green(&mut host), 0);
+        host.input(wheel(176.0)).unwrap();
+        assert_eq!(visible_green(&mut host), 32);
+        for change in [
+            "lead.style.height = '220px'",
+            "tail.style.background = 'blue'",
+            "lead.style.height = '130px'",
+        ] {
+            host.evaluate(change).unwrap();
+            assert_eq!(visible_green(&mut host), 32, "{change}");
+        }
+        host.input(wheel(12.0)).unwrap();
+        assert_eq!(visible_green(&mut host), 20);
     }
 
     #[test]

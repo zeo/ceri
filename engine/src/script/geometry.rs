@@ -97,6 +97,7 @@ pub(super) struct MeasuredLayout {
     motion: Option<std::collections::BTreeSet<NodeId>>,
     // true when only plain background colors changed since this layout was built
     paint_dirty: bool,
+    sizes_dirty: bool,
     boxes: RefCell<BoxCache>,
     // the lines of the inline elements asked for, which have no box to look up
     lines: RefCell<HashMap<NodeId, Vec<BoxGeometry>>>,
@@ -493,7 +494,6 @@ const PLAIN: &[(&str, &str)] = &[
     ("scrollbar-width", "auto"),
     ("scrollbar-gutter", "auto"),
     ("content-visibility", "visible"),
-    ("overflow-anchor", "auto"),
     ("overflow-clip-margin", "0px"),
     ("border-image-source", "none"),
     ("break-inside", "auto"),
@@ -1689,6 +1689,7 @@ const COMPUTED: &[&str] = &[
     "bottom",
     "left",
     "z-index",
+    "overflow-anchor",
     "overflow-x",
     "overflow-y",
     "flex-direction",
@@ -2139,7 +2140,8 @@ impl ScriptRuntime {
         let inputs = inputs.borrow();
         let measured = self.measured.borrow();
         let measured = measured.as_ref()?;
-        if measured.version != self.document.borrow().version()
+        if measured.sizes_dirty
+            || measured.version != self.document.borrow().version()
             || measured.stylesheet != crate::navigation::SheetIdentity::of(&inputs.stylesheet)
         {
             return None;
@@ -2152,6 +2154,71 @@ impl ScriptRuntime {
             return None;
         }
         measured.layout.fixed_scroll_metrics(node)
+    }
+
+    // keep the previous geometry until a late image or font has moved the anchor
+    pub(super) fn invalidate_sizes(&mut self) {
+        if self.has_scrolled()
+            && let Some(measured) = self.measured.get_mut().as_mut()
+        {
+            measured.sizes_dirty = true;
+            self.computed_styles = None;
+            self.computed_style_template = None;
+        } else {
+            self.clear_measured();
+        }
+    }
+
+    // script reads and painted frames share one previous layout and one scroll position
+    pub(crate) fn anchor_scroll(
+        &self,
+        state: &mut StyleState,
+        layout: &mut LayoutDocument,
+        rebuild: impl FnOnce(&StyleState) -> LayoutDocument,
+    ) {
+        if state.scroll_offsets.is_empty() {
+            return;
+        }
+        let measured = self.measured.borrow();
+        let Some(last) = measured.as_ref() else {
+            return;
+        };
+        if last.layout.viewport != layout.viewport
+            || last.state.resolution != state.resolution
+            || last.layout.root.node != layout.root.node
+        {
+            return;
+        }
+        let _fonts = self.viewport_fonts();
+        let document = self.document.borrow();
+        let mut scrolls = self.scrolls.borrow_mut();
+        let positions = state.scroll_offsets.clone();
+        let mut changed = false;
+        for (&node, &requested) in positions.iter() {
+            if requested == (0.0, 0.0) || self.smooth_scrolls.contains_key(&node) {
+                continue;
+            }
+            let preferred = scrolls.anchors.get(&node).copied();
+            let Some((anchor, offset)) =
+                layout.scroll_adjustment(&document, &last.layout, node, requested, preferred)
+            else {
+                scrolls.anchors.remove(&node);
+                continue;
+            };
+            scrolls.anchors.insert(node, anchor);
+            if offset != requested {
+                state.scroll_offsets.make_mut().insert(node, offset);
+                scrolls.offsets.insert(node, offset);
+                if !scrolls.adjusted.contains(&node) {
+                    scrolls.adjusted.push(node);
+                }
+                changed = true;
+            }
+        }
+        drop(scrolls);
+        if changed && !crate::layout::rescroll_in_place(layout, &state.scroll_offsets) {
+            *layout = rebuild(state);
+        }
     }
 
     // a fresh layout when the document or its state changed since the last measurement
@@ -2176,14 +2243,19 @@ impl ScriptRuntime {
                 .is_some_and(|until| (measured.state.clock..until).contains(&state.clock));
             // repaint-only motion never moves or resizes boxes, so geometry stays valid
             let paint_only = measured.motion.is_some();
-            measured.version != version
+            measured.sizes_dirty
+                || measured.version != version
                 || measured.stylesheet != stylesheet
                 || !measured.state.eq_for_measured(&state)
                 || (measured.state.clock != state.clock
                     && !(measured.timeless || held || paint_only))
         });
         let scrolled = self.measured.borrow().as_ref().and_then(|measured| {
-            if !stale || measured.version != version || measured.stylesheet != stylesheet {
+            if !stale
+                || measured.sizes_dirty
+                || measured.version != version
+                || measured.stylesheet != stylesheet
+            {
                 return None;
             }
             let mut then = state.clone();
@@ -2241,6 +2313,9 @@ impl ScriptRuntime {
                     }
                 }
             }
+            self.anchor_scroll(&mut state, &mut layout, |state| {
+                self.run_layout(&inputs, state)
+            });
             let motion = crate::css::pop_motion(outer_motion);
             let wake = crate::css::take_animation_wake();
             crate::css::restore_animation_wake(match (outer_wake, wake) {
@@ -2258,6 +2333,7 @@ impl ScriptRuntime {
                 wake_at,
                 motion,
                 paint_dirty: false,
+                sizes_dirty: false,
                 state,
                 boxes: RefCell::new(BoxCache::default()),
                 lines: RefCell::default(),
@@ -2351,6 +2427,7 @@ impl ScriptRuntime {
             .is_some_and(|until| (measured.state.clock..until).contains(&state.clock));
         let same_moment = measured.timeless || measured.state.clock == state.clock || held;
         (!measured.paint_dirty
+            && !measured.sizes_dirty
             && measured.version == version
             && measured.stylesheet == stylesheet
             && same
@@ -2393,6 +2470,7 @@ impl ScriptRuntime {
             wake_at,
             motion,
             paint_dirty: false,
+            sizes_dirty: false,
             state,
             boxes: RefCell::new(BoxCache::default()),
             lines: RefCell::default(),
@@ -5686,6 +5764,12 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             .z_index
             .map_or_else(|| "auto".to_string(), |index| index.to_string()),
         "contain" => style.contain.name(),
+        "overflow-anchor" => if style.overflow_anchor_none {
+            "none"
+        } else {
+            "auto"
+        }
+        .to_string(),
         "overflow-x" => style.overflow_axes()[0].name().to_string(),
         "overflow-y" => style.overflow_axes()[1].name().to_string(),
         "flex-direction" => match style.flex_direction {

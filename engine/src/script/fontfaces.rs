@@ -396,7 +396,7 @@ impl ScriptRuntime {
         if !fonts.settle_web_faces(wait) {
             return false;
         }
-        self.clear_measured();
+        self.invalidate_sizes();
         self.sheet_faces();
         if !fonts.awaits_web_faces() {
             if let Some(ready) = self.fonts_ready.take() {

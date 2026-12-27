@@ -71,11 +71,28 @@ fn exercise(fixture: &str) {
         "alphabetagamma",
         "{fixture} added item"
     );
+    let before = browser
+        .evaluate_script(
+            "const list = document.getElementById('items');
+             list.style.cssText = 'height:40px; overflow:auto; padding:0';
+             for (const item of list.children) item.style.height = '48px';
+             list.scrollTop = 56;
+             const beta = list.children[1];
+             const position = () => beta.getBoundingClientRect().top - list.getBoundingClientRect().top;
+             position()",
+        )
+        .unwrap();
+    assert_eq!(before, "-8", "{fixture} scrolled to beta");
     click(&mut browser, "drop");
     assert_eq!(
         text(&mut browser, "items"),
         "betagamma",
         "{fixture} dropped item"
+    );
+    assert_eq!(
+        browser.evaluate_script("position()").unwrap(),
+        before,
+        "{fixture} visible row after dropping the first item"
     );
     let errors = browser
         .console_logs()
