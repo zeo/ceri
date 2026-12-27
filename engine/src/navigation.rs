@@ -772,6 +772,8 @@ pub fn external_url(reference: &str) -> Result<String, NavigationError> {
     Ok(reference.to_string())
 }
 
+pub type DocumentHead<'a> = &'a dyn Fn(&[u8], &BTreeMap<String, String>);
+
 pub trait ResourceProvider {
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError>;
 
@@ -820,7 +822,7 @@ pub trait ResourceProvider {
     fn provide_document(
         &self,
         request: &ResourceRequest,
-        _on_head: &dyn Fn(&[u8], &BTreeMap<String, String>),
+        _on_head: DocumentHead<'_>,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
         self.provide_response(request)
     }
@@ -920,7 +922,7 @@ impl ResourceProvider for LocalFiles {
     fn provide_document(
         &self,
         request: &ResourceRequest,
-        on_head: &dyn Fn(&[u8], &BTreeMap<String, String>),
+        on_head: DocumentHead<'_>,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
         if request.url().is_local() {
             return self.provide_response(request);

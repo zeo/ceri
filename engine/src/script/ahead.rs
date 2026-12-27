@@ -483,7 +483,7 @@ mod tests {
             fn provide_document(
                 &self,
                 _: &ResourceRequest,
-                on_head: &dyn Fn(&[u8], &BTreeMap<String, String>),
+                on_head: crate::DocumentHead<'_>,
             ) -> Result<Option<ResourceResponse>, NavigationError> {
                 let head = r#"<head><base href="/assets/">
                     <meta http-equiv="Content-Security-Policy" content="style-src 'none'">

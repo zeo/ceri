@@ -437,11 +437,11 @@ pub use layout::{LayoutDocument, Rect, Size, ThumbDrag, layout};
 #[cfg(feature = "native-http")]
 pub use native_http::{NativeHttpProvider, request_external};
 pub use navigation::{
-    APP_ORIGIN, AppUrl, Browser, ClipboardProvider, ExternalEvent, ExternalReport, ExternalRequest,
-    FILES_ORIGIN, FilePicker, FilePickerRequest, FileSelection, GamepadReading, Gamepads,
-    LinkOpener, MediaCommand, MediaControls, MediaPanel, MediaReport, MediaStatus, NavigationError,
-    NavigationFailure, NavigationStatus, PathPickerKind, PathPickerRequest, PickerFileType,
-    Resource, ResourceBundle, ResourceCacheMode, ResourceProvider, ResourceRequest,
+    APP_ORIGIN, AppUrl, Browser, ClipboardProvider, DocumentHead, ExternalEvent, ExternalReport,
+    ExternalRequest, FILES_ORIGIN, FilePicker, FilePickerRequest, FileSelection, GamepadReading,
+    Gamepads, LinkOpener, MediaCommand, MediaControls, MediaPanel, MediaReport, MediaStatus,
+    NavigationError, NavigationFailure, NavigationStatus, PathPickerKind, PathPickerRequest,
+    PickerFileType, Resource, ResourceBundle, ResourceCacheMode, ResourceProvider, ResourceRequest,
     ResourceResponse, SaveRequest, ScreenWake, ScriptDialogs, SocketConnector, SocketStream,
     SocketTransport, UserPreferences, WindowLine, WindowRequest, external_url, mime_type_for,
 };
