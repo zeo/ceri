@@ -976,6 +976,9 @@ impl<'d> TreeBuilder<'d> {
     }
 
     fn merge_attributes(&mut self, id: NodeId, attrs: Attributes) {
+        if attrs.id_value().is_some() {
+            self.document.element_ids.take();
+        }
         let mut mentions_cv = false;
         let mut mentions_bidi = false;
         let mut mentions_timeline = false;

@@ -779,9 +779,36 @@ pub(crate) fn text_has_bidi_trigger(text: &str) -> bool {
     })
 }
 
+// candidates include detached elements, so moving a subtree never has to visit all its ids
+#[derive(Clone, Debug, Default)]
+struct ElementIds(HashMap<Box<str>, Vec<NodeId>>);
+
+impl ElementIds {
+    fn update(&mut self, node: NodeId, old: Option<&str>, new: Option<&str>) {
+        if old == new {
+            return;
+        }
+        if let Some(old) = old
+            && let Some(nodes) = self.0.get_mut(old)
+        {
+            nodes.retain(|&id| id != node);
+            if nodes.is_empty() {
+                self.0.remove(old);
+            }
+        }
+        if let Some(new) = new.filter(|id| !id.is_empty()) {
+            self.0
+                .entry(new.into())
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(node);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     slots: Vec<Slot>,
+    element_ids: std::cell::OnceCell<ElementIds>,
     free: Vec<u32>,
     root: std::cell::Cell<NodeId>,
     identity: Identity,
@@ -1062,6 +1089,7 @@ impl Document {
     pub fn new() -> Self {
         let mut document = Self {
             slots: Vec::new(),
+            element_ids: std::cell::OnceCell::new(),
             free: Vec::new(),
             root: std::cell::Cell::new(NodeId::new(0, 0)),
             identity: Identity(std::cell::Cell::new(next_stamp())),
@@ -1353,6 +1381,12 @@ impl Document {
         }
         if orphan {
             self.orphans.push(id);
+        }
+        if let Some(index) = self.element_ids.get_mut()
+            && let Some(NodeKind::Element(element)) =
+                self.slots[id.index()].node.as_ref().map(|node| &node.kind)
+        {
+            index.update(id, None, element.id_attr());
         }
         id
     }
@@ -2234,6 +2268,7 @@ impl Document {
         self.structural_stamp = self.stamp;
         self.note_selector_change(id, Box::new(["*".to_string()]));
         // the caller can change the name through the returned reference
+        self.element_ids.take();
         self.has_images_or_media = true;
         self.has_select = true;
         match &mut self.data_mut(id)?.kind {
@@ -2442,7 +2477,16 @@ impl Document {
         if unblocked {
             element.attrs.remove("style");
         }
+        let old_id = if attribute != "id" && self.element_ids.get().is_some() {
+            element.id_attr().map(str::to_owned)
+        } else {
+            None
+        };
         let result = edit(element);
+        if let Some(index) = self.element_ids.get_mut() {
+            let previous = if attribute == "id" { &old } else { &old_id };
+            index.update(id, previous.as_deref(), element.id_attr());
+        }
         self.has_images_or_media = self.has_images_or_media || element.is_image_or_media();
         self.has_select |= element.name == "select";
         // an edit that leaves the attribute as it was is one for observers to see and for
@@ -3501,6 +3545,11 @@ impl Document {
                 self.shadow_hosts.remove(&root);
             }
             let slot = &mut self.slots[node.index()];
+            if let Some(index) = self.element_ids.get_mut()
+                && let Some(NodeKind::Element(element)) = slot.node.as_ref().map(|data| &data.kind)
+            {
+                index.update(node, element.id_attr(), None);
+            }
             slot.node = None;
             slot.generation = slot.generation.wrapping_add(1);
             self.free.push(node.index() as u32);
@@ -3630,6 +3679,11 @@ impl Document {
             };
             let attr_name = key_ref;
             let new_str = element.attrs.entries[index].1.as_str();
+            if attr_name == "id"
+                && let Some(ids) = self.element_ids.get_mut()
+            {
+                ids.update(id, old.as_deref(), Some(new_str));
+            }
             let custom_style = is_style
                 && (unblocked
                     || old.as_deref().is_some_and(|v| v.contains("--"))
@@ -4107,8 +4161,36 @@ impl Document {
     }
 
     pub fn find_element_by_id(&self, id: &str) -> Option<NodeId> {
+        if id.is_empty() {
+            return None;
+        }
+        let ids = self.element_ids.get_or_init(|| {
+            let mut ids = ElementIds::default();
+            for (i, slot) in self.slots.iter().enumerate() {
+                if let Some(NodeKind::Element(element)) = slot.node.as_ref().map(|node| &node.kind)
+                {
+                    ids.update(
+                        NodeId::new(i as u32, slot.generation),
+                        None,
+                        element.id_attr(),
+                    );
+                }
+            }
+            ids
+        });
+        let nodes = ids.0.get(id)?;
+        let root = self.root();
+        let mut matches = nodes
+            .iter()
+            .copied()
+            .filter(|&node| self.ancestors(node).any(|p| p == root));
+        let first = matches.next()?;
+        if matches.next().is_none() {
+            return Some(first);
+        }
+        // duplicate ids belong to the first element in tree order, regardless of creation order
         self.connected_elements()
-            .find(|(_, element)| element.attr("id") == Some(id))
+            .find(|(_, element)| element.id_attr() == Some(id))
             .map(|(node, _)| node)
     }
 
@@ -4814,6 +4896,78 @@ mod tests {
                     .is_some_and(|element| element.name == name)
             })
             .expect("element should exist")
+    }
+
+    #[test]
+    fn id_lookup_follows_tree_order_and_the_active_document() {
+        let mut doc = Document::parse(
+            "<main><i id=dup></i><b id=dup></b><u id=''></u><aside></aside></main>",
+        )
+        .unwrap();
+        let parent = element_named(&doc, "main");
+        let first = element_named(&doc, "i");
+        let last = element_named(&doc, "b");
+        assert_eq!(doc.find_element_by_id("dup"), Some(first));
+        doc.insert_before(parent, last, Some(first)).unwrap();
+        assert_eq!(doc.find_element_by_id("dup"), Some(last));
+        doc.remove(last);
+        assert_eq!(doc.find_element_by_id("dup"), Some(first));
+        let shadow = doc
+            .attach_shadow(element_named(&doc, "aside"), true)
+            .unwrap();
+        doc.append_child(shadow, first).unwrap();
+        assert_eq!(doc.find_element_by_id("dup"), None);
+        let other = doc.parse_document("<html><html id=dup><p>other</p>");
+        let home = doc.stand_at((other, Document::new_identity()));
+        assert_eq!(
+            doc.find_element_by_id("dup"),
+            Some(element_named(&doc, "html"))
+        );
+        doc.stand_at(home);
+        assert_eq!(doc.find_element_by_id("dup"), None);
+        doc.append_child(parent, first).unwrap();
+        assert_eq!(doc.find_element_by_id("dup"), Some(first));
+        assert_eq!(doc.find_element_by_id(""), None);
+    }
+
+    #[test]
+    fn id_lookup_tracks_edits_clones_and_reused_slots() {
+        let mut doc = Document::parse("<main><b id=old></b></main>").unwrap();
+        let parent = element_named(&doc, "main");
+        let node = doc.find_element_by_id("old").unwrap();
+        doc.set_attribute(node, "ID", "fresh".into());
+        assert_eq!(doc.find_element_by_id("old"), None);
+        assert_eq!(doc.find_element_by_id("fresh"), Some(node));
+        doc.observe_mutations(true);
+        doc.remove_attribute(node, "ID");
+        assert_eq!(doc.find_element_by_id("fresh"), None);
+        doc.set_attribute(node, "id", "fresh".into());
+        assert_eq!(doc.find_element_by_id("fresh"), Some(node));
+        let copy = doc.clone_node(node, true).unwrap();
+        doc.remove(node);
+        doc.free_tree(node);
+        let reused = doc.create_element("i");
+        assert_eq!(reused.index(), node.index());
+        assert_ne!(reused, node);
+        doc.append_child(parent, reused).unwrap();
+        assert_eq!(doc.find_element_by_id("fresh"), None);
+        doc.append_child(parent, copy).unwrap();
+        assert_eq!(doc.find_element_by_id("fresh"), Some(copy));
+        doc.element_mut(copy)
+            .unwrap()
+            .attrs
+            .insert("id".into(), "edited".into());
+        assert_eq!(doc.find_element_by_id("fresh"), None);
+        assert_eq!(doc.find_element_by_id("edited"), Some(copy));
+        doc.edit_element(copy, "class", |element| {
+            element.attrs.insert("id".into(), "renamed".into());
+        });
+        assert_eq!(doc.find_element_by_id("edited"), None);
+        assert_eq!(doc.find_element_by_id("renamed"), Some(copy));
+        let fragment = doc.parse_fragment("<i id=added></i>").unwrap();
+        assert_eq!(doc.find_element_by_id("added"), None);
+        doc.append_child(parent, fragment).unwrap();
+        assert!(doc.find_element_by_id("added").is_some());
     }
 
     #[test]
