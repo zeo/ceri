@@ -1593,6 +1593,7 @@ impl ScriptRuntime {
                 if matches!(
                     &**native,
                     Native::ScriptElement(_)
+                        | Native::AsyncScript(_)
                         | Native::LinkElement(..)
                         | Native::ParsedLink(..)
                         | Native::Frame(

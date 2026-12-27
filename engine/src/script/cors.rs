@@ -438,6 +438,14 @@ impl ElementLoad {
         self
     }
 
+    pub(crate) fn requested_by(mut self, client: &(AppUrl, &'static str)) -> Self {
+        self.referral.0 = Some(Box::new(client.0.clone()));
+        if self.referral.1.is_empty() {
+            self.referral.1 = client.1;
+        }
+        self
+    }
+
     pub(crate) fn referral(&self) -> &Referral {
         &self.referral
     }

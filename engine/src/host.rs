@@ -1548,11 +1548,12 @@ fn run_live_engine_worker(
             host.browser.rest();
             reserved = false;
         }
+        let waiting_for_script = unfinished && host.browser.waiting_for_script();
         let wait = wait
             .into_iter()
             .chain(quiet.filter(|quiet| !quiet.is_zero()))
             .chain((woken && !hold_for_first_frame).then_some(Duration::ZERO))
-            .chain(unfinished.then(|| {
+            .chain((unfinished && !waiting_for_script).then(|| {
                 undrawn.map_or(Duration::ZERO, |since| {
                     SCRIPTS_WITHIN.saturating_sub(since.elapsed())
                 })
@@ -1631,11 +1632,11 @@ fn run_live_engine_worker(
                 | EngineWorkerCommand::Reload { .. }
                 | EngineWorkerCommand::Shutdown,
             ) => false,
-            Some(
-                EngineWorkerCommand::Evaluate { .. }
-                | EngineWorkerCommand::QueryDom { .. }
-                | EngineWorkerCommand::PrintPdf { .. },
-            ) => true,
+            Some(EngineWorkerCommand::PrintPdf { .. }) => true,
+            _ if waiting_for_script => false,
+            Some(EngineWorkerCommand::Evaluate { .. } | EngineWorkerCommand::QueryDom { .. }) => {
+                true
+            }
             // a frame that was asked for comes first however late, and one between two turns
             // of the scripts
             Some(EngineWorkerCommand::Render { .. }) if undrawn.is_some() || !shown => false,
@@ -1644,18 +1645,17 @@ fn run_live_engine_worker(
             }
         };
         if unfinished && finishes {
-            // the scripts have about five parts in six of the time, and the frames, input and
-            // answers in between the rest; whoever reads the page waits for all of them
-            let whole = matches!(
-                command,
+            // allow inspection to run all ready scripts without blocking on the network
+            let time = match command {
+                Some(EngineWorkerCommand::PrintPdf { .. }) => None,
                 Some(
-                    EngineWorkerCommand::Evaluate { .. }
-                        | EngineWorkerCommand::QueryDom { .. }
-                        | EngineWorkerCommand::PrintPdf { .. }
-                )
-            );
-            let between = turn_ended.map_or(Duration::ZERO, |at| at.elapsed());
-            let time = (!whole).then(|| (between * 5).clamp(SCRIPTS_TURN, SCRIPTS_TURN * 5));
+                    EngineWorkerCommand::Evaluate { .. } | EngineWorkerCommand::QueryDom { .. },
+                ) => Some(Duration::MAX),
+                _ => {
+                    let between = turn_ended.map_or(Duration::ZERO, |at| at.elapsed());
+                    Some((between * 5).clamp(SCRIPTS_TURN, SCRIPTS_TURN * 5))
+                }
+            };
             let turns = Turns {
                 between: &breaks,
                 shown: shown_frame.as_ref(),
@@ -10028,6 +10028,61 @@ b
             }
             _ => None,
         }
+    }
+
+    #[test]
+    fn reading_a_loading_page_keeps_its_timers_running_while_a_script_downloads() {
+        #[derive(Clone)]
+        struct Site(Arc<Mutex<mpsc::Receiver<()>>>);
+
+        impl ResourceProvider for Site {
+            fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+                Some(Arc::new(self.clone()))
+            }
+
+            fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                let (kind, body) = if url.path() == "/story.js" {
+                    let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    ("text/javascript", "document.title = 'story'")
+                } else {
+                    (
+                        "text/html",
+                        "<script>setTimeout(() => document.title = 'timer', 50)</script>
+                    <script defer src='/story.js'></script><body>news",
+                    )
+                };
+                Ok(Some(Resource::new(kind, body.as_bytes().to_vec())))
+            }
+        }
+
+        let (send, receive) = mpsc::channel();
+        let view = Size {
+            width: 120.0,
+            height: 100.0,
+        };
+        let page = move || {
+            let site = Site(Arc::new(Mutex::new(receive)));
+            Ok(
+                Browser::with_resource_provider(Default::default(), Rc::new(site))
+                    .with_web_mode(true),
+            )
+        };
+        let mut worker = EngineWorker::spawn_live(view, page, Arc::new(|| {})).unwrap();
+        worker.navigate("https://defer.test/").unwrap();
+        worker.evaluate("document.readyState").unwrap();
+        let read = wait_for(&mut worker, |event| match event {
+            EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+            _ => None,
+        });
+        assert_eq!(read.as_deref(), Ok("interactive"));
+        let title = |event| match event {
+            EngineWorkerEvent::NavigationChanged { title, .. } => title,
+            _ => None,
+        };
+        assert_eq!(wait_for(&mut worker, title), "timer");
+        send.send(()).unwrap();
+        assert_eq!(wait_for(&mut worker, title), "story");
+        worker.shutdown();
     }
 
     #[test]

@@ -291,6 +291,7 @@ pub(super) enum Native {
     PageLoad,
     // an inserted script element's load and run, as a task
     ScriptElement(crate::dom::NodeId),
+    AsyncScript(Rc<crate::navigation::AsyncScript>),
     ScriptSupports,
     // an inserted or updated stylesheet link's fetch and load/error event, as a task
     LinkElement(crate::dom::NodeId, u64),
@@ -5460,6 +5461,11 @@ impl ScriptRuntime {
                 )))
             }
             Native::ScriptElement(node) => self.run_script_element(*node),
+            Native::AsyncScript(script) => {
+                let resources = self.resources.clone().unwrap_or_default();
+                script.run(self, &resources);
+                Ok(Value::Undefined)
+            }
             Native::LinkElement(node, generation) => self.run_link_element(*node, *generation),
             Native::ParsedLink(node, loaded) => self.run_parsed_link(*node, *loaded),
             Native::Headers(member) => self.call_headers(*member, this, arguments),

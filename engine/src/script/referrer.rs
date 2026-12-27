@@ -133,10 +133,13 @@ impl Referring {
         page: AppUrl,
         document: Rc<RefCell<Document>>,
         policy: Option<&str>,
+        waker: Option<crate::bridge::Waker>,
     ) -> Self {
+        let ahead = Rc::new(ahead::Ahead::default());
+        ahead.set_waker(waker);
         Self {
             inner,
-            ahead: Rc::default(),
+            ahead,
             page: Rc::new(RefCell::new(page)),
             document,
             policy: Referrer::new(String::new(), policy).policy,
@@ -405,7 +408,7 @@ impl ScriptRuntime {
     }
 
     // the address and policy the document of a frame, or the page, goes by
-    pub(super) fn client(&self, frame: Option<NodeId>) -> (AppUrl, &'static str) {
+    pub(crate) fn client(&self, frame: Option<NodeId>) -> (AppUrl, &'static str) {
         let shown = frame.and_then(|owner| self.frame_windows.get(&owner));
         // a srcdoc or blank document goes by the address and policy of the page
         let page = shown.and_then(|frame| frame.page_location());

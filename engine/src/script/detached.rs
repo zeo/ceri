@@ -303,6 +303,9 @@ impl ScriptRuntime {
                     | Native::ScriptElement(node) => {
                         busy.insert(*node);
                     }
+                    Native::AsyncScript(script) => {
+                        busy.insert(script.node);
+                    }
                     Native::MediaCue(cue) => {
                         busy.insert(cue.0);
                     }

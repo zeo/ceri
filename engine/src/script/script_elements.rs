@@ -186,6 +186,16 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    pub(crate) fn schedule_async_script(
+        &mut self,
+        id: Option<u64>,
+        script: crate::navigation::AsyncScript,
+    ) {
+        let node = script.node;
+        let callback = Value::builtin(Builtin::native(Native::AsyncScript(Rc::new(script))));
+        self.schedule_after(id, Some(node), false, callback);
+    }
+
     pub(super) fn start_script(&mut self, node: NodeId, source: ScriptSource) {
         // a classic script marked nomodule is for browsers without modules
         if matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_))

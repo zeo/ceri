@@ -1867,6 +1867,7 @@ struct Unfinished {
     scripts: PageScripts,
     // the first of the scripts that has yet to run
     next: usize,
+    waiting: Option<u64>,
     // the page's source, for a debugger
     html: Option<String>,
 }
@@ -1902,6 +1903,7 @@ fn script_behind_content(document: &Document, scripts: &[NodeId]) -> Option<usiz
 
 struct PageScripts {
     all: Vec<PageScript>,
+    client: Option<(AppUrl, &'static str)>,
     // how many of them run before the parser is done, the rest after
     blocking: usize,
     // how far a debugger has gone through the page's source for them; modules run after classic
@@ -1909,7 +1911,28 @@ struct PageScripts {
     places: Cell<[usize; 2]>,
 }
 
-type PageScript = (NodeId, Option<String>, ScriptSource);
+struct PageScript {
+    node: NodeId,
+    nonce: Option<String>,
+    source: ScriptSource,
+    order: ScriptOrder,
+    request: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ScriptOrder {
+    Blocking,
+    Async,
+    Deferred,
+}
+
+pub(crate) struct AsyncScript {
+    pub(crate) node: NodeId,
+    base: AppUrl,
+    source: ScriptSource,
+    nonce: Option<String>,
+    asks: ElementLoad,
+}
 
 type PictureKeys = (
     Option<AppUrl>,
@@ -2766,6 +2789,15 @@ impl Browser {
         (self.page.as_ref()).is_some_and(|page| page.unfinished.is_some())
     }
 
+    pub(crate) fn waiting_for_script(&self) -> bool {
+        self.page.as_ref().is_some_and(|page| {
+            page.unfinished
+                .as_ref()
+                .and_then(|rest| rest.waiting)
+                .is_some_and(|id| page.runtime.request_pending(id))
+        })
+    }
+
     // runs what a page that was drawn early left for after, in one go or, given a time, as much
     // as fits in it
     pub(crate) fn finish_page(
@@ -2780,16 +2812,34 @@ impl Browser {
             let runtime = &mut page.runtime;
             let html = rest.html.as_deref();
             let count = rest.scripts.all.len();
+            rest.waiting = None;
             while rest.next < count {
+                let script = &rest.scripts.all[rest.next];
+                if time.is_some()
+                    && script.order == ScriptOrder::Deferred
+                    && let Some(id) = script.request
+                    && runtime.request_pending(id)
+                {
+                    if rest.next == rest.scripts.blocking
+                        && let Err(error) = runtime.become_interactive()
+                    {
+                        runtime.report(format!("page load events failed: {error}"));
+                    }
+                    rest.waiting = Some(id);
+                    break;
+                }
                 let run = rest.next..rest.next + 1;
                 self.execute_scripts(&rest.url, html, &rest.scripts, run, &rest.policies, runtime);
                 rest.next += 1;
-                if rest.next < count && time.is_some_and(|time| started.elapsed() >= time) {
-                    page.unfinished = Some(rest);
-                    self.page = Some(page);
-                    self.process_pending_navigation()?;
-                    return Ok(true);
+                if time.is_some_and(|time| started.elapsed() >= time) {
+                    break;
                 }
+            }
+            if rest.next < count {
+                page.unfinished = Some(rest);
+                self.page = Some(page);
+                self.process_pending_navigation()?;
+                return Ok(true);
             }
             self.end_parsing(&rest.url, &rest.base, &page.layout_inputs, runtime);
             if let Err(error) = runtime.apply_autofocus() {
@@ -3382,6 +3432,7 @@ impl Browser {
             url.clone(),
             document.clone(),
             headers.get("referrer-policy").map(String::as_str),
+            self.waker.clone(),
         );
         {
             let document = document.borrow();
@@ -3391,7 +3442,7 @@ impl Browser {
                 &base,
                 &document,
                 &sheet_sources(&document),
-                &page_scripts(&document).0,
+                &mut page_scripts(&document).0,
                 16,
             );
         }
@@ -3526,7 +3577,7 @@ impl Browser {
         document
             .borrow_mut()
             .set_content_security_policy(policies.clone());
-        let (stylesheet_sources, sheet_nodes, (script_sources, blocking_scripts)) = {
+        let (stylesheet_sources, sheet_nodes, (mut script_sources, blocking_scripts)) = {
             let document = document.borrow();
             (
                 sheet_sources(&document),
@@ -3560,11 +3611,21 @@ impl Browser {
             &base,
             &document.borrow(),
             &stylesheet_sources,
-            &script_sources,
+            &mut script_sources,
             usize::MAX,
         );
+        let script_client = script_sources
+            .iter()
+            .any(|script| script.request.is_some())
+            .then(|| runtime.client(None));
         if streamed {
             runtime.finish_head_reads();
+        }
+        if stylesheet_sources
+            .iter()
+            .any(|(_, source, ..)| matches!(source, StylesheetSource::External(_)))
+        {
+            runtime.start_eager_images();
         }
         let mut failed_sheets = Vec::new();
         let mut parsed_links = Vec::new();
@@ -3656,7 +3717,7 @@ impl Browser {
         runtime.announce_parsed_links(parsed_links);
         let blocking_nodes = script_sources[..blocking_scripts]
             .iter()
-            .map(|(node, ..)| *node)
+            .map(|script| script.node)
             .collect::<Vec<_>>();
         // the script to draw the page before, with what the parser has come to by then
         let early = (self.draws_early && self.web_mode).then(|| {
@@ -3680,6 +3741,7 @@ impl Browser {
         runtime.begin_loading();
         let scripts = PageScripts {
             all: script_sources,
+            client: script_client,
             blocking: blocking_scripts,
             places: Cell::default(),
         };
@@ -3726,6 +3788,7 @@ impl Browser {
             policies,
             next,
             scripts,
+            waiting: None,
             html: inspecting.then_some(source),
         });
         self.page = Some(Page {
@@ -7299,7 +7362,13 @@ impl Browser {
         };
         let blocking = scripts.blocking;
         for index in run {
-            let (node, nonce, source) = &scripts.all[index];
+            let PageScript {
+                node,
+                nonce,
+                source,
+                order,
+                request,
+            } = &scripts.all[index];
             // an earlier script took this one, or what it stands in, out of the document
             if index < blocking && !runtime.connected_to_document(*node) {
                 runtime.parse_on();
@@ -7309,6 +7378,26 @@ impl Browser {
                 && let Err(error) = runtime.become_interactive()
             {
                 runtime.report(format!("page load events failed: {error}"));
+            }
+            let mut asks = ElementLoad::of(&runtime.document().borrow(), *node);
+            // history and referrer changes after a request leave its headers alone
+            if request.is_some()
+                && let Some(client) = &scripts.client
+            {
+                asks = asks.requested_by(client);
+            }
+            if *order == ScriptOrder::Async {
+                runtime.schedule_async_script(
+                    *request,
+                    AsyncScript {
+                        node: *node,
+                        base: base.clone(),
+                        source: source.clone(),
+                        nonce: nonce.clone(),
+                        asks,
+                    },
+                );
+                continue;
             }
             let element = Initiator {
                 nonce: nonce.as_deref(),
@@ -7341,18 +7430,12 @@ impl Browser {
             }
             let classic = matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_));
             runtime.set_current_script(classic.then_some(*node));
-            let asks = ElementLoad::of(&runtime.document().borrow(), *node);
             module_loader.failed = false;
             if index < blocking {
                 runtime.begin_markup_script(*node);
             }
-            let outcome =
-                self.execute_script(base, source, element, asks, &mut module_loader, runtime);
-            let mut loaded = matches!(outcome, Ok(true)) && !module_loader.failed;
-            if let Err(error) = outcome {
-                loaded = matches!(error, NavigationError::Script(_));
-                runtime.report(format!("script failed to load: {error}"));
-            }
+            let loaded =
+                Self::run_page_script(base, source, element, asks, &mut module_loader, runtime);
             runtime.set_current_script(None);
             runtime.clear_script_origin();
             runtime.end_markup_script();
@@ -7368,9 +7451,25 @@ impl Browser {
         }
     }
 
+    fn run_page_script(
+        base: &AppUrl,
+        source: &ScriptSource,
+        element: Initiator,
+        asks: ElementLoad,
+        module_loader: &mut ModuleLoader,
+        runtime: &mut ScriptRuntime,
+    ) -> bool {
+        match Self::execute_script(base, source, element, asks, module_loader, runtime) {
+            Ok(ran) => ran && !module_loader.failed,
+            Err(error) => {
+                runtime.report(format!("script failed to load: {error}"));
+                matches!(error, NavigationError::Script(_))
+            }
+        }
+    }
+
     // whether the script was let run
     fn execute_script(
-        &self,
         base: &AppUrl,
         source: &ScriptSource,
         element: Initiator,
@@ -7634,6 +7733,46 @@ pub(crate) fn read_element_ahead(
     provider.read_ahead(&request, true)
 }
 
+impl AsyncScript {
+    pub(crate) fn run(&self, runtime: &mut ScriptRuntime, resources: &ResourceBundle) {
+        let policies = runtime.content_security_policy();
+        let provider = runtime.resource_provider();
+        let mut loader = ModuleLoader {
+            resources,
+            provider: provider.as_deref(),
+            policies: &policies,
+            page: runtime.cors_page(),
+            failed: false,
+        };
+        let element = Initiator {
+            nonce: self.nonce.as_deref(),
+            parser_inserted: true,
+        };
+        if let ScriptSource::External(reference) = &self.source {
+            runtime.set_current_script(Some(self.node));
+            if let Ok(url) = self.base.resolve(reference) {
+                runtime.set_script_origin(url.to_string(), 0, 0);
+            }
+        }
+        let loaded = Browser::run_page_script(
+            &self.base,
+            &self.source,
+            element,
+            self.asks.clone(),
+            &mut loader,
+            runtime,
+        );
+        runtime.set_current_script(None);
+        runtime.clear_script_origin();
+        if matches!(
+            self.source,
+            ScriptSource::External(_) | ScriptSource::ExternalModule(_)
+        ) {
+            runtime.announce_script(self.node, loaded);
+        }
+    }
+}
+
 fn page_scripts(document: &Document) -> (Vec<PageScript>, usize) {
     let nonce = |node| document.attribute(node, "nonce").map(str::to_string);
     let has = |node, name| document.attribute(node, name).is_some();
@@ -7645,24 +7784,32 @@ fn page_scripts(document: &Document) -> (Vec<PageScript>, usize) {
             !(matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_))
                 && has(*node, "nomodule"))
         })
-        .map(|(node, source)| (node, nonce(node), source))
+        .map(|(node, source)| {
+            let order = match source {
+                ScriptSource::InlineModule(_)
+                | ScriptSource::ExternalModule(_)
+                | ScriptSource::External(_)
+                    if has(node, "async") =>
+                {
+                    ScriptOrder::Async
+                }
+                ScriptSource::InlineModule(_) | ScriptSource::ExternalModule(_) => {
+                    ScriptOrder::Deferred
+                }
+                ScriptSource::External(_) if has(node, "defer") => ScriptOrder::Deferred,
+                _ => ScriptOrder::Blocking,
+            };
+            PageScript {
+                node,
+                nonce: nonce(node),
+                source,
+                order,
+                request: None,
+            }
+        })
         .collect::<Vec<_>>();
-    // module scripts, and classic scripts with src and defer, wait until parsing ends
-    // and then run in document order, after the async ones, which hold nothing up
-    let turn = |(node, _, source): &(NodeId, _, ScriptSource)| match source {
-        ScriptSource::InlineModule(_)
-        | ScriptSource::ExternalModule(_)
-        | ScriptSource::External(_)
-            if has(*node, "async") =>
-        {
-            1
-        }
-        ScriptSource::InlineModule(_) | ScriptSource::ExternalModule(_) => 2,
-        ScriptSource::External(_) if has(*node, "defer") => 2,
-        _ => 0,
-    };
-    scripts.sort_by_key(turn);
-    let blocking = scripts.iter().filter(|script| turn(script) == 0).count();
+    scripts.sort_by_key(|script| script.order);
+    let blocking = scripts.partition_point(|script| script.order == ScriptOrder::Blocking);
     (scripts, blocking)
 }
 
@@ -7673,7 +7820,7 @@ fn read_page_ahead(
     base: &AppUrl,
     document: &Document,
     sheets: &[SheetSource],
-    scripts: &[PageScript],
+    scripts: &mut [PageScript],
     mut remaining: usize,
 ) {
     let policies = document.content_security_policy();
@@ -7686,27 +7833,32 @@ fn read_page_ahead(
             && let Ok(url) = base.resolve(reference)
             && url.is_web()
             && policies.url(directive, &url.to_string(), element).is_ok()
-            && read_element_ahead(provider, page, &url, asks).is_some()
+            && let Some(id) = read_element_ahead(provider, page, &url, asks)
         {
             remaining -= 1;
+            return Some(id);
         }
+        None
     };
     for (nonce, source, _, _, asks, _) in sheets {
         if let StylesheetSource::External(reference) = source {
             read(Directive::StyleElem, reference, nonce, asks);
         }
     }
-    for (node, nonce, source) in scripts {
-        let asks = || ElementLoad::of(document, *node);
-        match source {
+    for script in scripts {
+        let asks = || ElementLoad::of(document, script.node);
+        script.request = match &script.source {
             ScriptSource::External(reference) => {
-                read(Directive::ScriptElem, reference, nonce, &asks());
+                read(Directive::ScriptElem, reference, &script.nonce, &asks())
             }
-            ScriptSource::ExternalModule(reference) => {
-                read(Directive::ScriptElem, reference, nonce, &asks().module());
-            }
-            _ => {}
-        }
+            ScriptSource::ExternalModule(reference) => read(
+                Directive::ScriptElem,
+                reference,
+                &script.nonce,
+                &asks().module(),
+            ),
+            _ => None,
+        };
     }
 }
 

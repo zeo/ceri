@@ -303,6 +303,10 @@ impl ScriptRuntime {
         }
     }
 
+    pub(crate) fn request_pending(&self, id: u64) -> bool {
+        self.ahead.is_coming(id)
+    }
+
     // whether the load event has to wait for an element's answer
     pub(super) fn element_pending(&self) -> bool {
         self.awaiting.iter().any(|awaiting| awaiting.node.is_some())
@@ -552,9 +556,18 @@ mod tests {
             Browser::with_resource_provider(ResourceBundle::default(), Rc::new(stream.clone()))
                 .with_web_mode(true)
                 .with_local_files(true);
+        let (wake, wakes) = std::sync::mpsc::channel();
+        browser.set_waker(Arc::new(move || {
+            let _ = wake.send(());
+        }));
         browser
             .navigate("https://site.test/path/index.html")
             .unwrap();
+        for _ in 0..2 {
+            wakes
+                .recv_timeout(Duration::from_secs(2))
+                .expect("head response wakes the page");
+        }
         assert_eq!(
             browser.title().as_deref(),
             Some("/assets/one.js/assets/two.js")
@@ -635,6 +648,145 @@ mod tests {
         assert_eq!(site.seen.lock().unwrap().most, 3);
         for path in ["failed?", "note?", "a.css?"] {
             assert_eq!(site.asked(path), 1, "{path}");
+        }
+    }
+
+    #[test]
+    fn slow_async_scripts_hold_load_but_not_defer_or_dom_content_loaded() {
+        for kind in ["", "type=module"] {
+            let site = Site::new(&format!(
+                r#"<script>
+                  window.log = [];
+                  document.addEventListener('DOMContentLoaded', () => log.push('ready'));
+                  addEventListener('load', () => log.push('loaded'));
+                </script>
+                <script {kind} async src="/slow.js?ms=300" onload="log.push('slow load')"></script>
+                <script {kind} async src="/fast.js?ms=20" onload="log.push('fast load')"></script>
+                <script defer src="/first.js?ms=30"></script>
+                <script defer src="/second.js"></script><body>story"#
+            ));
+            let mut browser = site.open();
+            assert_eq!(
+                browser.evaluate_script("log.join('|')").unwrap(),
+                "first|second|ready"
+            );
+            assert_eq!(
+                settle(&mut browser, "log.includes('loaded')"),
+                "first|second|ready|fast|fast load|slow|slow load|loaded"
+            );
+            for path in ["first.js", "second.js", "fast.js", "slow.js"] {
+                assert_eq!(site.asked(path), 1, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_script_downloads_leave_time_for_ready_async_scripts_and_timers() {
+        for asynchronous in ["", r#"<script async src="/fast.js?ms=20"></script>"#] {
+            let site = Site::new(&format!(
+                r#"<script>
+                  window.log = [];
+                  setTimeout(() => log.push('timer'), 1);
+                  document.addEventListener('DOMContentLoaded', () => log.push('ready'));
+                  addEventListener('load', () => log.push('loaded'));
+                </script>
+                {asynchronous}
+                <script defer src="/first.js?ms=400"></script>
+                <script defer src="/second.js"></script><body>story"#
+            ));
+            let mut browser =
+                Browser::with_resource_provider(Default::default(), Rc::new(site.clone()))
+                    .with_web_mode(true);
+            browser.draw_early();
+            browser.navigate("https://site.test/").unwrap();
+            browser.finish_page(Some(Duration::from_secs(2))).unwrap();
+            assert!(browser.is_unfinished());
+            assert_eq!(
+                browser.evaluate_script("document.readyState").unwrap(),
+                "interactive"
+            );
+            let log = if asynchronous.is_empty() {
+                settle(&mut browser, "log.includes('timer')")
+            } else {
+                settle(
+                    &mut browser,
+                    "log.includes('timer') && log.includes('fast')",
+                )
+            };
+            assert!(!log.contains("first"), "{log}");
+            browser.finish_page(None).unwrap();
+            assert_eq!(
+                settle(&mut browser, "log.includes('loaded')"),
+                format!("{log}|first|second|ready|loaded")
+            );
+            assert_eq!(site.asked("first.js"), 1);
+        }
+    }
+
+    #[test]
+    fn updating_history_does_not_repeat_a_script_request() {
+        let site = Site::new(
+            r#"<script>
+                window.log = [];
+                setTimeout(() => history.replaceState(null, '', '/story'), 1);
+                onload = () => log.push('loaded');
+            </script>
+            <script async src="/slow.js?ms=150"></script>"#,
+        );
+        let mut browser = site.open();
+        browser.advance_time(10).unwrap();
+        assert_eq!(
+            browser.evaluate_script("location.pathname").unwrap(),
+            "/story"
+        );
+        assert_eq!(
+            settle(&mut browser, "log.includes('loaded')"),
+            "slow|loaded"
+        );
+        assert_eq!(site.asked("slow.js"), 1);
+    }
+
+    #[test]
+    fn async_script_errors_do_not_block_the_page_or_skip_load() {
+        let site = Site::new(
+            r#"<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-inline'">
+            <script>window.log = []; addEventListener('load', () => log.push('loaded'));</script>
+            <script async src="/failed?ms=120" onerror="log.push('failed')"></script>
+            <script async src="https://other.test/refused.js" onerror="log.push('refused')"></script>
+            <script async src="/tampered.js" integrity="sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" onerror="log.push('integrity')"></script>
+            <script>document.addEventListener('DOMContentLoaded', () => log.push('ready'))</script>"#,
+        );
+        let mut browser = site.open();
+        let log = settle(&mut browser, "log.includes('loaded')");
+        let steps = log.split('|').collect::<Vec<_>>();
+        assert_eq!(steps.len(), 5, "{log}");
+        assert_eq!(steps[0], "ready");
+        assert_eq!(steps[4], "loaded");
+        for name in ["failed", "refused", "integrity"] {
+            assert!(steps.contains(&name), "{log}");
+        }
+        assert_eq!(site.asked("refused.js"), 0);
+    }
+
+    #[test]
+    fn eager_images_overlap_the_stylesheet_without_fetching_lazy_or_rejected_sources() {
+        let site = Site::new(
+            r#"<meta http-equiv="Content-Security-Policy" content="img-src 'self'">
+               <link rel=stylesheet href="/main.css?ms=160">
+               <img loading=lazy style="position:absolute;top:9000px" src="/later.svg">
+               <img src="/cover.svg?ms=80">
+               <img src="https://other.test/refused.svg">
+               <picture><source srcset="/wide.svg"><img src="/fallback.svg"></picture>
+               <script>window.log = []; onload = () => log.push('loaded');</script>"#,
+        );
+        let mut browser = site.open();
+        assert_eq!(site.seen.lock().unwrap().most, 2);
+        assert_eq!(settle(&mut browser, "log.includes('loaded')"), "loaded");
+        for name in ["main.css", "cover.svg", "wide.svg"] {
+            assert_eq!(site.asked(name), 1, "{name}");
+        }
+        for name in ["later.svg", "fallback.svg", "refused.svg"] {
+            assert_eq!(site.asked(name), 0, "{name}");
         }
     }
 

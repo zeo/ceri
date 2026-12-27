@@ -129,6 +129,37 @@ impl ScriptRuntime {
         self.object_urls.get(url)
     }
 
+    pub(crate) fn start_eager_images(&mut self) {
+        let nodes = {
+            let document = self.document.borrow();
+            if !self.web_mode || !document.has_images_or_media {
+                return;
+            }
+            // leave room for imports the sheets have yet to name
+            document
+                .connected_elements()
+                .filter(|&(node, element)| {
+                    element.name == "img"
+                        && element.namespace == Namespace::Html
+                        && element
+                            .attr("src")
+                            .is_some_and(|src| !src.trim().is_empty())
+                        && element.attr("srcset").is_none()
+                        && !is_lazy(&document, node)
+                        && !document
+                            .parent(node)
+                            .is_some_and(|parent| is_html(&document, parent, "picture"))
+                })
+                .take(2)
+                .map(|(node, _)| node)
+                .collect::<Vec<_>>()
+        };
+        let _heap = heap::enter(self.heap_id);
+        for node in nodes {
+            self.update_image(node);
+        }
+    }
+
     pub(crate) fn load_document_images(&mut self) {
         // a track element's text track is a script object made here
         let _heap = heap::enter(self.heap_id);
