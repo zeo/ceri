@@ -3451,6 +3451,7 @@ impl Matching {
 }
 
 // a cascade compared by identity, held so its address is not taken by another
+#[derive(Clone)]
 pub(crate) struct CascadeIdentity(Rc<Cascade>, WritingMode, bool, bool, Display);
 
 impl PartialEq for CascadeIdentity {

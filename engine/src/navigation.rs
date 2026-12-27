@@ -13110,6 +13110,49 @@ r.join('|')"#
     }
 
     #[test]
+    fn shared_transition_rules_compare_once_and_keep_each_elements_values() {
+        let rows = "<div></div>".repeat(32);
+        let mut browser = Browser::new(bundle(&format!(
+            r#"<style>
+            section {{ --w:20px; color:red }}
+            .wide section {{ --w:100px; color:blue }}
+            .wide section:last-child {{ --w:180px; color:lime }}
+            div {{ width:var(--w); transition:all 200ms linear, width 100ms linear }}
+            </style><main id="group"><section>{rows}</section><section>{rows}</section></main>"#,
+        )));
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.sample_transitions(viewport).unwrap();
+        browser.evaluate_script("group.className = 'wide'").unwrap();
+        crate::profile::enable(true);
+        browser.sample_transitions(viewport).unwrap();
+        let comparisons = crate::profile::phases()
+            .iter()
+            .find(|phase| phase.0 == "motion: transition comparisons")
+            .map_or(0, |phase| phase.3);
+        crate::profile::enable(false);
+        browser.advance_time(50).unwrap();
+        browser.sample_transitions(viewport).unwrap();
+        let values = browser.evaluate_script(
+            "Array.from(document.querySelectorAll('div'), el => el.offsetWidth + ':' + getComputedStyle(el).color).join('|')"
+        ).unwrap();
+        let values: Vec<_> = values.split('|').collect();
+        assert_eq!(values.len(), 64);
+        assert!(
+            values[..32].iter().all(|v| *v == "60:rgb(191, 0, 64)"),
+            "{values:?}"
+        );
+        assert!(
+            values[32..].iter().all(|v| *v == "100:rgb(191, 64, 0)"),
+            "{values:?}"
+        );
+        assert!((2..=4).contains(&comparisons), "{comparisons} comparisons");
+    }
+
+    #[test]
     fn a_style_write_starts_the_transition_a_rule_declares() {
         let mut browser = Browser::new(bundle(
             r#"<style>#box { width: 100px; transition: width 100ms linear }</style><div id="box"></div>"#,

@@ -480,6 +480,7 @@ impl Motion {
             colors: HashMap::default(),
             transitions: HashMap::default(),
             animations: HashMap::default(),
+            comparison: Comparison::default(),
             changed: false,
         };
         let structure = std::mem::replace(&mut self.structure, document.structural_stamp());
@@ -620,39 +621,39 @@ impl Motion {
         let from = before.map(|before| &before.cascade).or(starting.as_ref());
         // with nothing to move from, or the same values as before, only what is inherited is read
         let unmoved = from.is_none_or(|from| pass.custom_unchanged && *from == cascade);
-        let mut listed = Vec::new();
         let mut inherited_color = None;
-        for transition in transitions.iter().filter(|_| shown) {
-            for property in transition.property.expand() {
-                // of several entries for a property the last one listed comes first here
-                if listed.contains(&property) {
-                    continue;
+        if shown && !transitions.is_empty() {
+            let mut comparison = std::mem::take(&mut pass.comparison);
+            comparison.compare(&transitions, from, &cascade, last_custom, custom, unmoved);
+            for change in &comparison.changed {
+                let mut old = change.old.as_ref();
+                let mut new = change.new.as_ref();
+                // two elements with the same cascade can inherit different colours
+                if change.property == AnimatableProperty::Color {
+                    if new.is_none() {
+                        inherited_color = pass.inherited_color(node);
+                        new = inherited_color.as_ref();
+                    }
+                    if old.is_none() {
+                        old = before.and_then(|last| last.inherited_color.as_ref());
+                    }
                 }
-                listed.push(property);
-                if unmoved && property != AnimatableProperty::Color {
-                    continue;
-                }
-                let name = property.name();
-                let mut value = cascade.value(name, custom);
-                let mut from = from.and_then(|from| from.value(name, last_custom));
-                if property == AnimatableProperty::Color && value.is_none() {
-                    inherited_color = pass.inherited_color(node);
-                    value = inherited_color.clone().map(std::borrow::Cow::Owned);
-                }
-                if property == AnimatableProperty::Color && from.is_none() {
-                    from = before
-                        .and_then(|before| before.inherited_color.clone())
-                        .map(std::borrow::Cow::Owned);
-                }
-                if let (Some(from), Some(value)) = (from, value)
-                    && from != value
+                if let (Some(old), Some(new)) = (old, new)
+                    && old != new
                 {
-                    let moved = (from.into_owned(), value.into_owned());
-                    self.change(pass, (node, property), transition, moved);
+                    self.change(
+                        pass,
+                        (node, change.property),
+                        &transitions[change.index],
+                        (old.clone(), new.clone()),
+                    );
                 }
             }
+            self.cancel_transitions(pass, node, &comparison.listed);
+            pass.comparison = comparison;
+        } else {
+            self.cancel_transitions(pass, node, &[]);
         }
-        self.cancel_transitions(pass, node, &listed);
         self.nodes.insert(
             node,
             MotionNode {
@@ -814,12 +815,11 @@ impl Motion {
         if over.is_empty() {
             return false;
         }
-        for key in &over {
-            self.phases.remove(key);
+        let transitions = self.transitions.make_mut();
+        for key in over {
+            self.phases.remove(&key);
+            transitions.remove(&key);
         }
-        self.transitions
-            .make_mut()
-            .retain(|key, _| !over.contains(key));
         if self.transitions.is_empty() {
             self.transitions = Shared::default();
         }
@@ -857,6 +857,74 @@ impl Motion {
 
 type Parsed<T> = HashMap<(usize, usize), T>;
 
+// keep the last pair of cascades alive while their comparison can be reused
+#[derive(Default)]
+struct Comparison {
+    before: Option<CascadeIdentity>,
+    after: Option<CascadeIdentity>,
+    custom: [Option<*const crate::css::CustomProps>; 2],
+    listed: Vec<AnimatableProperty>,
+    changed: Vec<Change>,
+}
+
+struct Change {
+    index: usize,
+    property: AnimatableProperty,
+    old: Option<String>,
+    new: Option<String>,
+}
+
+impl Comparison {
+    fn compare(
+        &mut self,
+        transitions: &[Transition],
+        from: Option<&CascadeIdentity>,
+        to: &CascadeIdentity,
+        previous: Option<&crate::css::CustomProps>,
+        current: Option<&crate::css::CustomProps>,
+        unmoved: bool,
+    ) {
+        // the two style states own the property maps throughout this pass
+        let custom = [
+            previous.map(std::ptr::from_ref),
+            current.map(std::ptr::from_ref),
+        ];
+        if self.before.as_ref() == from && self.after.as_ref() == Some(to) && self.custom == custom
+        {
+            return;
+        }
+        crate::profile::count("motion: transition comparisons");
+        self.before = from.cloned();
+        self.after = Some(to.clone());
+        self.custom = custom;
+        self.listed.clear();
+        self.changed.clear();
+        for (index, transition) in transitions.iter().enumerate() {
+            for property in transition.property.expand() {
+                // the last entry for a property comes first
+                if self.listed.contains(&property) {
+                    continue;
+                }
+                self.listed.push(property);
+                if unmoved && property != AnimatableProperty::Color {
+                    continue;
+                }
+                let name = property.name();
+                let old = from.and_then(|from| from.value(name, previous));
+                let new = to.value(name, current);
+                if old != new || property == AnimatableProperty::Color && new.is_none() {
+                    self.changed.push(Change {
+                        index,
+                        property,
+                        old: old.map(std::borrow::Cow::into_owned),
+                        new: new.map(std::borrow::Cow::into_owned),
+                    });
+                }
+            }
+        }
+    }
+}
+
 // one look over the elements that can move
 struct Pass<'a> {
     document: &'a Document,
@@ -872,6 +940,7 @@ struct Pass<'a> {
     colors: HashMap<NodeId, Option<String>>,
     transitions: Parsed<Rc<[Transition]>>,
     animations: Parsed<Vec<Animation>>,
+    comparison: Comparison,
     changed: bool,
 }
 
