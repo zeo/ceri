@@ -468,8 +468,8 @@ pub use video::{
     PictureInPictureFrame, VideoColorSpace, VideoDecoderConfig, VideoDecoderQueue,
     VideoDecoderSupport, VideoEncodeOptions, VideoEncoderConfig, VideoEncoderHost,
     VideoEncoderSupport, VideoFrame, VideoPacketDecoder, VideoPacketEncoder, VideoReader,
-    VideoSurface, can_play_mime, check_audio_decoder_support, check_audio_encoder_support,
-    check_video_decoder_support, check_video_encoder_support,
+    VideoSurface, can_play_mime, can_play_mime_with, check_audio_decoder_support,
+    check_audio_encoder_support, check_video_decoder_support, check_video_encoder_support,
 };
 #[cfg(feature = "windowed")]
 pub use window::{

@@ -821,6 +821,14 @@ pub fn can_play_mime(
     containers: &[&str],
     caps: CodecCapabilities,
 ) -> &'static str {
+    can_play_mime_with(mime_type, containers, |codec| caps.supports(codec))
+}
+
+pub fn can_play_mime_with(
+    mime_type: &str,
+    containers: &[&str],
+    supports: impl Fn(MediaCodec) -> bool,
+) -> &'static str {
     let essence = mime_type.split(';').next().unwrap_or_default().trim();
     if !containers
         .iter()
@@ -838,7 +846,7 @@ pub fn can_play_mime(
         let Some(codec) = MediaCodec::from_rfc6381(token) else {
             return "";
         };
-        if !codec_allowed_in_container(essence, codec) || !caps.supports(codec) {
+        if !codec_allowed_in_container(essence, codec) || !supports(codec) {
             return "";
         }
     }
@@ -9901,6 +9909,30 @@ mod tests {
         let opaque = to_image(2, 1, &rgbx_frame).expect("rgbx image");
         assert_eq!(opaque.pixels[0].alpha, 255);
         assert_eq!(opaque.pixels[1].alpha, 255);
+    }
+
+    #[test]
+    fn bare_containers_and_invalid_codecs_do_not_query_the_system() {
+        let containers = &["video/mp4"];
+        for (mime, expected) in [
+            ("video/mp4", "maybe"),
+            ("video/mp4; other=1", "maybe"),
+            ("video/x-unknown; codecs=avc1.42E01E", ""),
+            ("video/mp4; codecs=vp8", ""),
+            ("video/mp4; codecs=unknown", ""),
+        ] {
+            assert_eq!(
+                can_play_mime_with(mime, containers, |_| panic!("{mime}")),
+                expected
+            );
+        }
+        assert_eq!(
+            can_play_mime_with("video/mp4; codecs=avc1.42E01E", containers, |codec| {
+                assert_eq!(codec, MediaCodec::H264);
+                true
+            }),
+            "probably"
+        );
     }
 
     #[test]

@@ -54,7 +54,11 @@ impl MediaDecoder for DesktopVideo {
     }
 
     fn can_play(&self, mime_type: &str) -> &'static str {
-        ceri_engine::can_play_mime(mime_type, platform::TYPES, self.codec_capabilities())
+        #[cfg(target_os = "windows")]
+        let supports = platform::supports;
+        #[cfg(not(target_os = "windows"))]
+        let supports = |codec| self.codec_capabilities().supports(codec);
+        ceri_engine::can_play_mime_with(mime_type, platform::TYPES, supports)
     }
 }
 
@@ -1340,100 +1344,91 @@ mod platform {
         "application/ogg",
     ];
 
+    fn decoder_available(codec: MediaCodec, hardware: bool) -> bool {
+        static SOFTWARE: [OnceLock<bool>; 8] = [const { OnceLock::new() }; 8];
+        static HARDWARE: [OnceLock<bool>; 8] = [const { OnceLock::new() }; 8];
+        let cached = if hardware { &HARDWARE } else { &SOFTWARE };
+        *cached[codec as usize].get_or_init(|| {
+            let Ok(_apartment) = apartment() else {
+                return false;
+            };
+            let Some(enum_mfts) = mfplat().ok().and_then(|mf| mf.enum_mfts) else {
+                return false;
+            };
+            let (category, major) = if codec.is_audio() {
+                (MFT_CATEGORY_AUDIO_DECODER, MFMediaType_Audio)
+            } else {
+                (MFT_CATEGORY_VIDEO_DECODER, MFMediaType_Video)
+            };
+            let subtype = match codec {
+                MediaCodec::H264 => MFVideoFormat_H264,
+                MediaCodec::Hevc => MFVideoFormat_HEVC,
+                MediaCodec::Vp8 => MFVideoFormat_VP80,
+                MediaCodec::Vp9 => MFVideoFormat_VP90,
+                MediaCodec::Av1 => MFVideoFormat_AV1,
+                MediaCodec::Vorbis => MFAudioFormat_Vorbis,
+                MediaCodec::Opus => MFAudioFormat_Opus,
+                MediaCodec::Aac => MFAudioFormat_AAC,
+            };
+            let kinds = if hardware {
+                MFT_ENUM_FLAG_HARDWARE.0
+            } else {
+                MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_LOCALMFT.0
+            };
+            let flags = (kinds | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+            let input = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: major,
+                guidSubtype: subtype,
+            };
+            let mut activates: *mut *mut c_void = std::ptr::null_mut();
+            let mut count = 0u32;
+            // safety: input and out pointers are valid locals; returned com array is released below
+            let hr = unsafe {
+                enum_mfts(
+                    category,
+                    flags,
+                    &input,
+                    std::ptr::null(),
+                    &mut activates,
+                    &mut count,
+                )
+            };
+            if !activates.is_null() {
+                // safety: mftenumex allocated an array of count imfactivate pointers via cotaskmemalloc
+                unsafe {
+                    for idx in 0..count as usize {
+                        let raw = *activates.add(idx);
+                        if !raw.is_null() {
+                            drop(IMFActivate::from_raw(raw));
+                        }
+                    }
+                    CoTaskMemFree(Some(activates.cast()));
+                }
+            }
+            hr.is_ok() && count > 0
+        })
+    }
+
+    pub(super) fn supports(codec: MediaCodec) -> bool {
+        decoder_available(codec, false) || decoder_available(codec, true)
+    }
+
     pub(super) fn codec_capability_matrix() -> CodecCapabilityMatrix {
         static MATRIX: OnceLock<CodecCapabilityMatrix> = OnceLock::new();
         *MATRIX.get_or_init(|| {
-            let Ok(_apartment) = apartment() else {
-                return CodecCapabilityMatrix::default();
-            };
-            let Ok(mf) = mfplat() else {
-                return CodecCapabilityMatrix::default();
-            };
-            let Some(enum_mfts) = mf.enum_mfts else {
-                return CodecCapabilityMatrix::default();
-            };
-            let sw_flags = (MFT_ENUM_FLAG_SYNCMFT.0
-                | MFT_ENUM_FLAG_ASYNCMFT.0
-                | MFT_ENUM_FLAG_LOCALMFT.0
-                | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
-            let hw_flags = (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
-            let has_decoder = |category: GUID, major: GUID, subtype: GUID, flags: u32| -> bool {
-                let input = MFT_REGISTER_TYPE_INFO {
-                    guidMajorType: major,
-                    guidSubtype: subtype,
-                };
-                let mut activates: *mut *mut c_void = std::ptr::null_mut();
-                let mut count = 0u32;
-                // safety: input and out pointers are valid locals; returned com array is released below
-                let hr = unsafe {
-                    enum_mfts(
-                        category,
-                        flags,
-                        &input,
-                        std::ptr::null(),
-                        &mut activates,
-                        &mut count,
-                    )
-                };
-                if !activates.is_null() {
-                    // safety: mftenumex allocated an array of count imfactivate pointers via cotaskmemalloc
-                    unsafe {
-                        for idx in 0..count as usize {
-                            let raw = *activates.add(idx);
-                            if !raw.is_null() {
-                                drop(IMFActivate::from_raw(raw));
-                            }
-                        }
-                        CoTaskMemFree(Some(activates.cast()));
-                    }
-                }
-                hr.is_ok() && count > 0
-            };
-            let detail = |category: GUID, major: GUID, subtype: GUID| CodecCapabilityDetail {
-                software: has_decoder(category, major, subtype, sw_flags),
-                hardware: has_decoder(category, major, subtype, hw_flags),
+            let detail = |codec| CodecCapabilityDetail {
+                software: decoder_available(codec, false),
+                hardware: decoder_available(codec, true),
             };
             CodecCapabilityMatrix {
-                h264: detail(
-                    MFT_CATEGORY_VIDEO_DECODER,
-                    MFMediaType_Video,
-                    MFVideoFormat_H264,
-                ),
-                hevc: detail(
-                    MFT_CATEGORY_VIDEO_DECODER,
-                    MFMediaType_Video,
-                    MFVideoFormat_HEVC,
-                ),
-                vp8: detail(
-                    MFT_CATEGORY_VIDEO_DECODER,
-                    MFMediaType_Video,
-                    MFVideoFormat_VP80,
-                ),
-                vorbis: detail(
-                    MFT_CATEGORY_AUDIO_DECODER,
-                    MFMediaType_Audio,
-                    MFAudioFormat_Vorbis,
-                ),
-                vp9: detail(
-                    MFT_CATEGORY_VIDEO_DECODER,
-                    MFMediaType_Video,
-                    MFVideoFormat_VP90,
-                ),
-                av1: detail(
-                    MFT_CATEGORY_VIDEO_DECODER,
-                    MFMediaType_Video,
-                    MFVideoFormat_AV1,
-                ),
-                opus: detail(
-                    MFT_CATEGORY_AUDIO_DECODER,
-                    MFMediaType_Audio,
-                    MFAudioFormat_Opus,
-                ),
-                aac: detail(
-                    MFT_CATEGORY_AUDIO_DECODER,
-                    MFMediaType_Audio,
-                    MFAudioFormat_AAC,
-                ),
+                h264: detail(MediaCodec::H264),
+                hevc: detail(MediaCodec::Hevc),
+                vp8: detail(MediaCodec::Vp8),
+                vorbis: detail(MediaCodec::Vorbis),
+                vp9: detail(MediaCodec::Vp9),
+                av1: detail(MediaCodec::Av1),
+                opus: detail(MediaCodec::Opus),
+                aac: detail(MediaCodec::Aac),
             }
         })
     }
