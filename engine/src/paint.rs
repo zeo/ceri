@@ -18177,6 +18177,60 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_a_busy_page_shares_rows_and_matches_the_settled_frame() {
+        let rows = (0..60)
+            .map(|n| format!("<article><span>row {n}</span><b>#{n}</b></article>"))
+            .collect::<String>();
+        let html = format!("<html><body><main id='list'>{rows}</main></body></html>");
+        let document = Document::parse_markup(&html).unwrap();
+        let list = document.find_element_by_id("list").unwrap();
+        let viewport = Size {
+            width: 240.0,
+            height: 180.0,
+        };
+        for (nested, sticky) in [(false, false), (true, false), (false, true)] {
+            let mut css = String::from(
+                "body {margin:0} article {height:24px;display:flex}
+                 article:nth-child(even) {background:#ace} span {flex:1} b {width:50px}",
+            );
+            if nested {
+                css.push_str("main {height:120px; overflow:auto; margin:4px}");
+            }
+            if sticky {
+                css.push_str("article:first-child {position:sticky; top:0; background:#ddd}");
+            }
+            let sheet = Stylesheet::parse(&css).unwrap();
+            let scroller = if nested { list } else { document.root() };
+            let mut state = crate::css::StyleState::default();
+            let mut previous =
+                crate::layout::layout_with_state(&document, &sheet, viewport, &state);
+            for y in [36.0, 144.0, 72.0, 0.0] {
+                state.scroll_offsets.make_mut().insert(scroller, (0.0, y));
+                let moved = crate::layout::rescroll_for_now(&previous, &state.scroll_offsets);
+                let settled = crate::layout::layout_with_state(&document, &sheet, viewport, &state);
+                for scale in [1.0, 1.25, 1.5, 2.0] {
+                    let mut canvas = paint_with_canvases(&previous, &[], scale, false);
+                    let plan = scroll_repaint(&canvas, &previous, &moved).unwrap();
+                    scroll(&mut canvas, plan, &moved, &[], Vec::new());
+                    let fresh = paint_with_canvases(&settled, &[], scale, false);
+                    assert!(
+                        canvas.rgba_pixels() == fresh.rgba_pixels(),
+                        "{nested} {sticky} {scale} {y}"
+                    );
+                }
+                for y in [8.0, 47.0, 92.0, 160.0] {
+                    assert_eq!(moved.hit_test(20.0, y), settled.hit_test(20.0, y));
+                }
+                assert!(Rc::ptr_eq(
+                    &previous.body().children[0].children[5].children[0],
+                    &moved.body().children[0].children[5].children[0],
+                ));
+                previous = moved;
+            }
+        }
+    }
+
+    #[test]
     fn scrolling_falls_back_where_pixels_cannot_move() {
         let old = scroll_layout(0.0, 0.0);
         let canvas = paint_with_canvases(&old, &[], 1.5, false);

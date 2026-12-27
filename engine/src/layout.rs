@@ -32408,7 +32408,7 @@ fn finalize_scroll(
         return;
     }
     flush_child_shifts(layout, (0.0, 0.0));
-    scroll_contents(layout, contains_absolute, (-offset.0, -offset.1));
+    scroll_contents(layout, contains_absolute, (-offset.0, -offset.1), false);
     stick_contents(layout, padding);
 }
 
@@ -32551,7 +32551,7 @@ fn scroll_boxes(
                 );
                 layout.cached_extent.clear();
                 let contains = layout.anchoring.contains_absolute() || layout.is_document();
-                scroll_contents(layout, contains, shift);
+                scroll_contents(layout, contains, shift, exact.is_none());
                 layout.scroll_offset = offset;
                 if let Some(port) = port {
                     stick_contents(layout, port);
@@ -32822,7 +32822,12 @@ fn scroll_content_from_raw(layout: &LayoutBox, (far, bottom): (f32, f32), floor:
 
 // moves what a scroller holds: its own text and every box inside, save those placed against
 // something outside it
-fn scroll_contents(layout: &mut LayoutBox, contains_absolute: bool, shift: (f32, f32)) {
+fn scroll_contents(
+    layout: &mut LayoutBox,
+    contains_absolute: bool,
+    shift: (f32, f32),
+    preview: bool,
+) {
     if shift == (0.0, 0.0) {
         return;
     }
@@ -32833,14 +32838,25 @@ fn scroll_contents(layout: &mut LayoutBox, contains_absolute: bool, shift: (f32,
         {
             continue;
         }
-        let how = Move::Scroll([shift.0.to_bits(), shift.1.to_bits()], contains_absolute);
-        move_shared(child, how, |child| {
+        let move_child = |child: &mut LayoutBox| {
             child.cached_extent.clear();
+            // a frame shown while the page is busy needs only paint and hit-testing coordinates
+            if preview && !child.has_sticky && !child.has_stacking_descendant {
+                child.visual_offset.0 += shift.0;
+                child.visual_offset.1 += shift.1;
+                return;
+            }
             child.rect.x += shift.0;
             child.rect.y += shift.1;
             let contains_absolute = contains_absolute || child.anchoring.contains_absolute();
-            scroll_contents(child, contains_absolute, shift);
-        });
+            scroll_contents(child, contains_absolute, shift, preview);
+        };
+        if preview {
+            move_child(Rc::make_mut(child));
+        } else {
+            let how = Move::Scroll([shift.0.to_bits(), shift.1.to_bits()], contains_absolute);
+            move_shared(child, how, move_child);
+        }
     }
 }
 
