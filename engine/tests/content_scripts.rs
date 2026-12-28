@@ -1,6 +1,7 @@
 use ceri_engine::{
     AppUrl, Browser, CommandCall, CommandReply, CommandRouter, ContentScript, ContentScripts,
     NavigationError, NavigationStatus, Resource, ResourceBundle, ResourceProvider, ScriptTiming,
+    Size, png_from_rgba,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -14,11 +15,13 @@ impl ResourceProvider for Site {
         let html = match url.path() {
             "/" => self.0,
             "/next" => "<p>second page</p>",
-            _ => return Ok(None),
+            _ => panic!("unexpected site request for {url}"),
         };
         Ok(Some(Resource::new("text/html", html.as_bytes())))
     }
 }
+
+const PACKAGE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 struct Scripts {
     revision: AtomicU64,
@@ -38,6 +41,29 @@ impl ContentScripts for Scripts {
 
     fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
+    }
+
+    fn resource(&self, document: &AppUrl, revision: u64, address: &str) -> Option<Resource> {
+        assert_eq!(document.to_string(), "https://example.test/");
+        if revision != 1 || revision != self.revision() {
+            return None;
+        }
+        let path = address.strip_prefix(&format!("chrome-extension://{PACKAGE}/"))?;
+        match path {
+            "cards/first%20theme.json?tag=blue%20sky" => Some(Resource::new(
+                "application/json",
+                br#"{"theme":"blue"}"#.to_vec(),
+            )),
+            "icon.png" | "tile.png" => {
+                let pixel = if path == "icon.png" {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 0, 0, 255]
+                };
+                Some(Resource::new("image/png", png_from_rgba(1, 1, &pixel)))
+            }
+            _ => None,
+        }
     }
 
     fn storage(
@@ -477,6 +503,303 @@ fn runtime_metadata_only_reaches_its_isolated_world() {
         browser.evaluate_script("[document.body.dataset.first, document.body.dataset.second, typeof window.chrome, typeof window.descriptor].join('|')").unwrap(),
         "first,first,changed,chrome-extension://first/ui/icon.svg|second|undefined|undefined"
     );
+}
+
+#[test]
+fn extension_resources_support_requests_from_content_scripts_and_the_page() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![script(
+            PACKAGE,
+            ScriptTiming::Idle,
+            "const data = document.body.dataset;
+             data.url = chrome.runtime.getURL('/ui/../cards/first theme.json?tag=blue sky#section');
+             const request = new Request(data.url).clone();
+             data.cloned = request.url === data.url;
+             fetch(request, {mode: 'same-origin'}).then(response => {
+                 data.response = [response.url, response.status, response.headers.get('content-type')].join();
+                 return response.json();
+             }).then(item => data.theme = item.theme);",
+        )]
+    });
+    let url = format!("chrome-extension://{PACKAGE}/cards/first%20theme.json?tag=blue%20sky");
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "const data = document.body.dataset;
+                 [data.url, data.cloned, data.response, data.theme].join('|')"
+            )
+            .unwrap(),
+        format!("{url}#section|true|{url},200,application/json|blue")
+    );
+    browser
+        .evaluate_script(
+            "const url = data.url;
+         fetch(url).then(r => r.arrayBuffer()).then(b => data.bytes = new TextDecoder().decode(b));
+         fetch(url, {method: 'HEAD'}).then(async r => {
+             const copy = r.clone();
+             const text = await r.text();
+             data.head = [r.status, (await copy.json()).theme, text.length, r.bodyUsed].join();
+         });
+         fetch(url, {mode: 'no-cors'}).then(r => data.opaque = r.type + ':' + r.status);
+         fetch(url, {mode: 'same-origin'}).catch(() => data.origin = 'blocked');
+         const post = new Request(url, {method: 'POST', body: 'ignored'});
+         fetch(post).then(r => r.json()).then(v => data.post = v.theme + ':' + post.bodyUsed);
+         fetch(url, {credentials: 'include'}).then(r => data.credentials = r.type);
+         fetch(url, {integrity: 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='})
+             .catch(() => data.integrity = 'blocked');
+         fetch(url, {signal: AbortSignal.abort('stop')}).catch(reason => data.abort = reason);
+         fetch(url.replace('first', 'private')).catch(() => data.denied = 'blocked');",
+        )
+        .unwrap();
+    browser.pump().unwrap();
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "[data.bytes, data.head, data.opaque, data.origin, data.post, data.integrity,
+              data.abort, data.denied, data.credentials].join('|')"
+            )
+            .unwrap(),
+        r#"{"theme":"blue"}|200,blue,16,true|basic:200|blocked|blue:true|blocked|stop|blocked|basic"#
+    );
+}
+
+#[test]
+fn extension_file_ranges_select_one_slice_and_keep_status_200() {
+    let (mut browser, _) = open("<body></body>", |_| Vec::new());
+    browser.evaluate_script(
+        "const url = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cards/first%20theme.json?tag=blue%20sky';
+         const ranges = ['2-6','10-','-6','13-900','20-','x','9-5','0-1,4-5'];
+         const results = [];
+         ranges.forEach((value,i) => {
+             fetch(url, {headers: {Range: 'bytes=' + value}})
+               .then(async r => results[i] = r.status + ':' + await r.text())
+               .catch(e => results[i] = e.name);
+         });"
+    ).unwrap();
+    browser.pump().unwrap();
+    assert_eq!(
+        browser.evaluate_script("results.join('|')").unwrap(),
+        r#"200:theme|200:blue"}|200:blue"}|200:e"}|TypeError|TypeError|TypeError|TypeError"#
+    );
+}
+
+#[test]
+fn the_page_connect_policy_still_applies_to_network_requests() {
+    let (mut browser, _) = open(
+        r#"<meta http-equiv="Content-Security-Policy" content="connect-src 'none'"><body></body>"#,
+        |_| {
+            vec![script(
+                PACKAGE,
+                ScriptTiming::Idle,
+                "const data = document.body.dataset;
+                 data.url = chrome.runtime.getURL('cards/first theme.json?tag=blue sky');
+                 fetch(data.url).then(r => r.json()).then(item => data.theme = item.theme);",
+            )]
+        },
+    );
+    browser
+        .evaluate_script(
+            "const data = document.body.dataset;
+             fetch(data.url).then(r => r.json()).then(item => data.page = item.theme);
+             fetch('/ordinary.txt').catch(() => data.network = 'blocked');",
+        )
+        .unwrap();
+    browser.pump().unwrap();
+    assert_eq!(
+        browser
+            .evaluate_script("[data.theme, data.page, data.network].join()")
+            .unwrap(),
+        "blue,blue,blocked"
+    );
+}
+
+#[test]
+fn extension_images_paint_in_inserted_elements_and_injected_styles() {
+    let (mut browser, _) = open(
+        "<style>body{margin:0}img,div{display:block;width:12px;height:12px}</style><div></div>
+         <script>
+            document.addEventListener('load', event => {
+                const img = event.target;
+                if (img.tagName === 'IMG') document.body.dataset.page = img.naturalWidth + ':' + img.currentSrc;
+            }, true);
+         </script>",
+        |_| {
+            vec![ContentScript {
+                css: vec![format!(
+                    "div {{ background-image:url(chrome-extension://{PACKAGE}/tile.png) }}"
+                )],
+                ..script(
+                    PACKAGE,
+                    ScriptTiming::Idle,
+                    "const icon = document.createElement('img');
+                     icon.onload = () => icon.dataset.loaded = icon.naturalWidth;
+                     icon.src = chrome.runtime.getURL('icon.png');
+                     document.body.appendChild(icon);
+                     icon.decode().then(() => icon.dataset.decoded = icon.currentSrc);",
+                )
+            }]
+        },
+    );
+    let viewport = Size {
+        width: 48.0,
+        height: 48.0,
+    };
+    browser.set_viewport(viewport, 1.0);
+    browser.pump().unwrap();
+    browser.advance_time(16).unwrap();
+    let url = format!("chrome-extension://{PACKAGE}/icon.png");
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "const data = document.querySelector('img').dataset;
+             [document.body.dataset.page, data.loaded, data.decoded].join('|')"
+            )
+            .unwrap(),
+        format!("1:{url}|1|{url}")
+    );
+    let canvas = browser.paint(viewport).unwrap();
+    for (y, expected) in [(6, [255, 0, 0, 255]), (18, [0, 0, 255, 255])] {
+        let start = ((y * canvas.width() + 6) * 4) as usize;
+        assert_eq!(
+            &canvas.rgba_pixels()[start..start + 4],
+            &expected,
+            "row {y}"
+        );
+    }
+}
+
+#[test]
+fn approved_package_pixels_are_readable_in_a_canvas() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![script(
+            PACKAGE,
+            ScriptTiming::Idle,
+            "for (const mode of ['plain', 'anonymous', 'use-credentials']) {
+                 const icon = document.createElement('img');
+                 if (mode !== 'plain') icon.crossOrigin = mode;
+                 icon.src = chrome.runtime.getURL('icon.png');
+                 document.body.appendChild(icon);
+             }",
+        )]
+    });
+    browser.advance_time(16).unwrap();
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "Array.from(document.images, img => {
+                const ctx = document.createElement('canvas').getContext('2d');
+                ctx.drawImage(img, 0, 0);
+                try { return ctx.getImageData(0, 0, 1, 1).data[2] }
+                catch (err) { return err.name }
+            }).join()"
+            )
+            .unwrap(),
+        "255,255,255"
+    );
+}
+
+#[test]
+fn an_isolated_world_can_replace_a_picture_with_an_approved_package_image() {
+    let replace = |_| {
+        vec![script(
+            PACKAGE,
+            ScriptTiming::Idle,
+            "const img = document.querySelector('img');
+             img.onload = img.onerror = e => img.dataset.event = e.type;
+             img.src = chrome.runtime.getURL('icon.png');
+             img.decode().then(() => img.dataset.decode = 'ok', e => img.dataset.decode = e.name);",
+        )]
+    };
+    for (html, expected) in [
+        (
+            r#"<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='7'/%3E">"#,
+            "load,ok,1",
+        ),
+        (
+            r#"<meta http-equiv="Content-Security-Policy" content="img-src 'none'"><img>"#,
+            "load,ok,1",
+        ),
+    ] {
+        let (mut browser, _) = open(html, replace);
+        browser.advance_time(16).unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "const img = document.querySelector('img');
+                     [img.dataset.event, img.dataset.decode, img.naturalWidth].join()"
+                )
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn subframes_cannot_reuse_the_main_documents_package_grant() {
+    let (mut browser, _) = open(
+        r#"<img src='chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/icon.png'>
+        <iframe srcdoc="<body><img src='chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/icon.png'>
+        <script>
+            fetch('chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/icon.png')
+                .then(() => parent.read = 'unexpected', e => parent.read = e.name);
+        </script>"></iframe>"#,
+        |_| Vec::new(),
+    );
+    browser.advance_time(16).unwrap();
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "[window.read, document.querySelector('img').naturalWidth,
+          frames[0].document.querySelector('img').naturalWidth].join()"
+            )
+            .unwrap(),
+        "TypeError,1,0"
+    );
+}
+
+#[test]
+fn revoked_package_images_cannot_load_from_cache_or_after_reload() {
+    let (mut browser, scripts) = open(
+        "<style>body{margin:0;background:white}img,div{display:block;width:12px;height:12px}</style>
+         <img src='chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/icon.png'>",
+        |_| Vec::new(),
+    );
+    let width = "document.querySelector('img').naturalWidth";
+    assert_eq!(browser.evaluate_script(width).unwrap(), "1");
+    scripts.revision.store(2, Ordering::Relaxed);
+    browser
+        .evaluate_script(
+            "const copy = new Image();
+             copy.src = document.querySelector('img').currentSrc;
+             document.body.appendChild(copy);
+             const tile = document.createElement('div');
+             tile.style.backgroundImage = 'url(' + copy.src + ')';
+             document.body.appendChild(tile);",
+        )
+        .unwrap();
+    browser.advance_time(16).unwrap();
+    assert_eq!(browser.evaluate_script(width).unwrap(), "1");
+    assert_eq!(
+        browser
+            .evaluate_script("[copy.complete, copy.naturalWidth].join()")
+            .unwrap(),
+        "true,0"
+    );
+    let canvas = browser
+        .paint(Size {
+            width: 48.,
+            height: 48.,
+        })
+        .unwrap();
+    let blue = |y: usize| {
+        let start = (y * canvas.width() as usize + 6) * 4;
+        canvas.rgba_pixels()[start..start + 3] == [0, 0, 255]
+    };
+    assert!(blue(6));
+    assert!(!blue(18) && !blue(30));
+    assert_eq!(browser.reload().unwrap(), NavigationStatus::Loaded);
+    browser.advance_time(16).unwrap();
+    assert_eq!(browser.evaluate_script(width).unwrap(), "0");
 }
 
 #[test]

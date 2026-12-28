@@ -21,6 +21,9 @@ fn cached_image_bytes(key: &str, entry: &Option<Arc<Image>>) -> usize {
 pub(super) struct ImageLoad {
     generation: u64,
     ticket: Option<u64>,
+    // the page delivers this node to all its worlds, even when its source changes again
+    shared: bool,
+    shared_picture: Option<Arc<Image>>,
     // the resolved source, None when src is missing or names nothing usable
     url: Option<String>,
     // the reference srcset or src chose and the density its pixels are drawn at
@@ -62,6 +65,12 @@ fn is_data_url(url: &str) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
 }
 
+fn is_extension_url(reference: &str) -> bool {
+    reference
+        .get(.."chrome-extension:".len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("chrome-extension:"))
+}
+
 // the key layout and script both cache a decoded image reference under
 pub(crate) fn image_key(base: &AppUrl, reference: &str) -> Option<String> {
     let reference = reference.trim();
@@ -69,6 +78,9 @@ pub(crate) fn image_key(base: &AppUrl, reference: &str) -> Option<String> {
         scheme.eq_ignore_ascii_case("data:") || scheme.eq_ignore_ascii_case("blob:")
     }) {
         return Some(reference.to_string());
+    }
+    if is_extension_url(reference) {
+        return crate::script::extension_address(reference);
     }
     base.resolve(reference).ok().map(|url| url.to_string())
 }
@@ -78,6 +90,38 @@ fn decode_failure() -> Value {
 }
 
 impl ScriptRuntime {
+    pub(crate) fn stale_extension_image(&self, url: &str, owner: Option<(NodeId, bool)>) -> bool {
+        if !is_extension_url(url) {
+            return false;
+        }
+        if let Some((node, background)) = owner {
+            if self.frame_of_node(node).is_some() {
+                return true;
+            }
+            // a picture already on the page stays visible, but a new load needs a current grant
+            if !background
+                && let Some(load) = self.image_loads.get(&node)
+                && load.natural.is_some()
+                && load.url() == Some(url)
+            {
+                return false;
+            }
+        }
+        self.content_provider
+            .as_ref()
+            .is_none_or(|provider| provider.revision() != self.content_revision)
+    }
+
+    pub(crate) fn extension_picture(&self, url: &str) -> Option<Option<Arc<Image>>> {
+        if !is_extension_url(url) {
+            return None;
+        }
+        let decoded = self
+            .extension_resource(url)
+            .and_then(|resource| Decoded::new(resource.body(), resource.mime_type()));
+        Some(self.keep_picture(url, decoded))
+    }
+
     pub(crate) fn image_cache(&self) -> &ImageCache {
         &self.images
     }
@@ -243,10 +287,15 @@ impl ScriptRuntime {
         let density = chosen.as_ref().map_or(1.0, |&(_, density)| density);
         let url = source.as_deref().and_then(|source| {
             let base = self.node_base(node)?;
-            image_key(&base, source).filter(|_| !source.trim().is_empty())
+            image_key(&base, source).filter(|url| {
+                !source.trim().is_empty()
+                    && (!is_extension_url(url) || self.frame_around(node).is_none())
+            })
         });
+        let package = url.as_deref().is_some_and(is_extension_url);
         let cached = url
             .as_ref()
+            .filter(|url| !package || !self.stale_extension_image(url, None))
             .and_then(|url| self.images.borrow().get(url).cloned().flatten());
         let lazy = is_lazy(&self.document.borrow(), node);
         let load = self.image_loads.entry(node).or_default();
@@ -256,13 +305,17 @@ impl ScriptRuntime {
         {
             self.pictures.forget(url, ticket);
         }
+        load.shared |= package;
+        load.shared_picture = None;
+        let shared = load.shared;
+        let delegated = self.is_content_script && shared;
         load.generation += 1;
         let generation = load.generation;
         let abandoned = std::mem::take(&mut load.waiters);
         // an image this document already decoded is available at once, as in a browser
         load.natural = cached.as_ref().map(|image| natural_size(image, density));
         load.pending = source.is_some() && load.natural.is_none();
-        load.deferred = lazy && load.pending && url.is_some();
+        load.deferred = !delegated && lazy && load.pending && url.is_some();
         load.released = false;
         load.answered = false;
         load.url = url;
@@ -272,15 +325,90 @@ impl ScriptRuntime {
         } else {
             self.note_missing_image(node);
         }
-        for waiter in abandoned {
-            self.settle_promise(&waiter, PromiseOutcome::Rejected(decode_failure()));
-        }
-        // a missing src reports nothing, an empty or unusable one reports an error
-        if source.is_some() && !self.image_sent(node) {
-            self.schedule_native_task(Native::ImageDeliver(node, generation));
+        self.settle_image_waiters(abandoned, false);
+        if delegated {
+            self.content_images.push(node);
+        } else {
+            if shared {
+                self.share_image(node, cached.as_ref(), false);
+            }
+            // a missing src reports nothing, an empty or unusable one reports an error
+            if source.is_some() && !self.image_sent(node) {
+                self.schedule_native_task(Native::ImageDeliver(node, generation));
+            }
         }
         if previous.is_some() {
             self.release_picture_waiters();
+        }
+    }
+
+    pub(super) fn drain_content_images(&mut self) -> bool {
+        let mut nodes = Vec::new();
+        for world in &mut self.content_worlds {
+            nodes.append(&mut world.runtime.content_images);
+        }
+        let mut seen = HashSet::default();
+        for &node in &nodes {
+            if seen.insert(node) {
+                self.image_loads.entry(node).or_default().shared = true;
+                self.update_image(node);
+            }
+        }
+        !nodes.is_empty()
+    }
+
+    // only native image data crosses heaps, with decode promises settled in their own world
+    fn share_image(&mut self, node: NodeId, image: Option<&Arc<Image>>, finished: bool) {
+        let current = &self.image_loads[&node];
+        for world in &mut self.content_worlds {
+            let runtime = &mut world.runtime;
+            let _heap = heap::enter(runtime.heap_id);
+            let load = runtime.image_loads.entry(node).or_default();
+            let changed = load.url != current.url || load.chosen != current.chosen;
+            let previous = load.ticket.take();
+            if let Some(ticket) = previous
+                && let Some(url) = &load.url
+            {
+                runtime.pictures.forget(url, ticket);
+            }
+            load.generation += 1;
+            load.shared = true;
+            // storing the same arc in two caches pins both entries after the source changes
+            load.shared_picture = image.cloned();
+            load.url.clone_from(&current.url);
+            load.chosen.clone_from(&current.chosen);
+            load.natural = current.natural;
+            load.pending = current.pending;
+            load.deferred = false;
+            if changed || finished {
+                let waiters = std::mem::take(&mut load.waiters);
+                runtime.settle_image_waiters(waiters, !changed && image.is_some());
+            }
+            if let Some(url) = current.url.as_ref()
+                && image.is_some()
+            {
+                match self.cors_images.get(url) {
+                    Some(&allowed) => {
+                        runtime.cors_images.insert(url.clone(), allowed);
+                    }
+                    None => {
+                        runtime.cors_images.remove(url);
+                    }
+                }
+            }
+            if previous.is_some() {
+                runtime.release_picture_waiters();
+            }
+        }
+    }
+
+    fn settle_image_waiters(&mut self, waiters: Vec<PromiseHandle>, loaded: bool) {
+        for waiter in waiters {
+            let outcome = match loaded {
+                true => PromiseOutcome::Fulfilled(Value::Undefined),
+                false => PromiseOutcome::Rejected(decode_failure()),
+            };
+            self.settle_promise(&waiter, outcome);
         }
     }
 
@@ -296,6 +424,9 @@ impl ScriptRuntime {
         let Some(url) = load.url.as_deref() else {
             return false;
         };
+        if is_extension_url(url) {
+            return false;
+        }
         let ticket = self.send_for_image(node, load.generation, url, holds_page, load.ticket);
         self.image_loads
             .get_mut(&node)
@@ -404,8 +535,16 @@ impl ScriptRuntime {
     // none when that is not known yet
     pub(super) fn held_image(&self, url: &str) -> Option<Option<Natural>> {
         let key = image_key(&self.document_base()?, url)?;
+        if self.stale_extension_image(&key, None)
+            || (is_extension_url(&key) && self.script_frame().is_some())
+        {
+            return Some(None);
+        }
         if let Some(image) = self.images.borrow().get(&key) {
             return Some(image.as_ref().map(|image| image.natural(1.0)));
+        }
+        if let Some(image) = self.extension_picture(&key) {
+            return Some(image.map(|image| image.natural(1.0)));
         }
         let (mime_type, bytes) =
             crate::image::decode_data_url(&key).or_else(|| self.object_url(&key))?;
@@ -525,17 +664,14 @@ impl ScriptRuntime {
         load.pending = false;
         let loaded = load.natural.is_some();
         let waiters = std::mem::take(&mut load.waiters);
+        if load.shared {
+            self.share_image(node, image.as_ref(), true);
+        }
         match image {
             Some(image) => self.note_image(node, &image, density),
             None => self.note_missing_image(node),
         }
-        for waiter in waiters {
-            let outcome = match loaded {
-                true => PromiseOutcome::Fulfilled(Value::Undefined),
-                false => PromiseOutcome::Rejected(decode_failure()),
-            };
-            self.settle_promise(&waiter, outcome);
-        }
+        self.settle_image_waiters(waiters, loaded);
         if loaded && !self.observes_image_load(node) {
             return Ok(Value::Undefined);
         }
@@ -547,7 +683,10 @@ impl ScriptRuntime {
 
     // one decoded already, and checked if the load asks for that
     fn held_picture(&self, url: &str, cors: bool) -> Option<Arc<Image>> {
-        let checked = !cors || self.cors_images.contains_key(url);
+        if self.stale_extension_image(url, None) {
+            return None;
+        }
+        let checked = !cors || is_extension_url(url) || self.cors_images.contains_key(url);
         let image = self.images.borrow().get(url)?.clone()?;
         checked.then_some(image)
     }
@@ -560,8 +699,17 @@ impl ScriptRuntime {
         url: &str,
         cors: bool,
     ) -> Option<Arc<Image>> {
+        if is_extension_url(url) && self.frame_around(node).is_some() {
+            return None;
+        }
         if let Some(image) = self.held_picture(url, cors) {
             return Some(image);
+        }
+        if self.stale_extension_image(url, None) {
+            return None;
+        }
+        if let Some(image) = self.extension_picture(url) {
+            return image;
         }
         let held = crate::image::decode_data_url(url).or_else(|| self.object_url(url));
         let decoded = match held {
@@ -616,6 +764,12 @@ impl ScriptRuntime {
         .is_none()
     }
 
+    pub(super) fn loaded_package_image(&self, node: NodeId) -> bool {
+        self.image_loads
+            .get(&node)
+            .is_some_and(|load| load.natural.is_some() && load.url().is_some_and(is_extension_url))
+    }
+
     // whether the image an element shows came from a cors load its server let this origin read
     pub(super) fn image_passed_cors(&self, node: NodeId) -> bool {
         self.image_loads
@@ -633,7 +787,11 @@ impl ScriptRuntime {
         let Some(url) = &load.url else {
             return Ok(None);
         };
-        match self.images.borrow().get(url).cloned().flatten() {
+        let image = load
+            .shared_picture
+            .clone()
+            .or_else(|| self.images.borrow().get(url).cloned().flatten());
+        match image {
             Some(image) if load.natural.is_some() => Ok(Some(image)),
             _ => Err(()),
         }

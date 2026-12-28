@@ -24,7 +24,7 @@ pub(super) const REFERRER_POLICIES: &[&str] = &[
 // the members of a request that say how it may cross origins, and those only reported back
 #[derive(Clone)]
 pub(super) struct RequestPolicy {
-    // a blob: or data: address, which stands in for the request's url
+    // a non-network address, which stands in for the request's url
     pub(super) held: Option<String>,
     pub(super) mode: &'static str,
     pub(super) credentials: &'static str,

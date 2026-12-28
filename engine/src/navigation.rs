@@ -417,6 +417,10 @@ impl Resource {
     pub fn body(&self) -> &[u8] {
         &self.body
     }
+
+    pub fn into_parts(self) -> (String, Vec<u8>) {
+        (self.mime_type, self.body)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1976,12 +1980,27 @@ struct Page {
 
 impl Page {
     // the picture decoded for a reference, or that it could not be; none until either is known
-    fn held_picture(&self, base: &AppUrl, reference: &str) -> Option<Option<Arc<Image>>> {
+    fn held_picture(
+        &self,
+        base: &AppUrl,
+        reference: &str,
+        node: NodeId,
+        background: bool,
+    ) -> Option<Option<Arc<Image>>> {
         const LIMIT: usize = 4096;
         let cache = self.runtime.image_cache().borrow();
         let reference = reference.trim();
-        if let Some(image) = cache.get(reference) {
-            return Some(image.clone());
+        let lookup = |key: &str| {
+            if self
+                .runtime
+                .stale_extension_image(key, Some((node, background)))
+            {
+                return Some(None);
+            }
+            cache.get(key).cloned()
+        };
+        if let Some(image) = lookup(reference) {
+            return Some(image);
         }
         if (reference.get(..5)).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")) {
             return None;
@@ -1997,7 +2016,7 @@ impl Page {
                 crate::script::image_key(base, reference),
             );
         }
-        cache.get(keys.get(reference)?.as_ref()?).cloned()
+        lookup(keys.get(reference)?.as_ref()?)
     }
 
     fn wake(&self) -> Option<u64> {
@@ -2094,6 +2113,10 @@ pub struct ContentScript {
 pub trait ContentScripts: Send + Sync {
     fn for_page(&self, url: &AppUrl) -> (u64, Vec<ContentScript>);
     fn revision(&self) -> u64;
+
+    fn resource(&self, _document: &AppUrl, _revision: u64, _address: &str) -> Option<Resource> {
+        None
+    }
 
     fn storage(
         &self,
@@ -3811,10 +3834,13 @@ impl Browser {
         document
             .borrow_mut()
             .set_content_security_policy(policies.clone());
-        let (revision, mut extensions) = self
+        let content_provider = self
             .content_scripts
             .as_ref()
             .filter(|_| self.web_mode && self.embedding.is_none() && url.is_web())
+            .cloned();
+        let (revision, mut extensions) = content_provider
+            .as_ref()
             .map(|scripts| scripts.for_page(&url))
             .unwrap_or_default();
         if !extensions.is_empty() {
@@ -3837,6 +3863,8 @@ impl Browser {
         let streamed = response.head.is_some();
         let mut runtime =
             self.alloc_page_runtime(document.clone(), url.clone(), response.head.take());
+        runtime.content_provider = content_provider;
+        runtime.content_revision = revision;
         let inspecting = crate::devtools_serving() || self.inspection.attached();
         self.configure_page_runtime(&mut runtime, url.origin(), true, true, inspecting);
         runtime.set_last_modified(response.last_modified.as_deref());
@@ -4013,7 +4041,6 @@ impl Browser {
         // what the page before saves as it is left is there for this one
         self.leave_page_for_another(&around);
         runtime.begin_loading();
-        runtime.content_revision = revision;
         if !extensions.is_empty()
             && let Some(provider) = self.content_scripts.as_deref()
         {
@@ -6477,7 +6504,7 @@ impl Browser {
                         .or_else(|| crate::script::image_reference(&document, node))
                         .unzip();
                     let image = source.and_then(|source| {
-                        if let Some(held) = page.held_picture(&base, source) {
+                        if let Some(held) = page.held_picture(&base, source, node, false) {
                             return held;
                         }
                         if page.runtime.image_coming(node) {
@@ -7155,13 +7182,15 @@ impl Browser {
             let Some(reference) = reference else {
                 continue;
             };
-            let image = page.held_picture(&base, reference).or_else(|| {
-                let policy = match background {
-                    Some(_) => "",
-                    None => crate::script::asked_policy(document, node),
-                };
-                self.image_under(page, &base, policies, reference, policy)
-            });
+            let image = page
+                .held_picture(&base, reference, node, background.is_some())
+                .or_else(|| {
+                    let policy = match background {
+                        Some(_) => "",
+                        None => crate::script::asked_policy(document, node),
+                    };
+                    self.image_under(page, &base, policies, reference, policy)
+                });
             let Some(Some(image)) = image else {
                 continue;
             };
@@ -7203,8 +7232,14 @@ impl Browser {
         let Some(key) = crate::script::image_key(base, reference) else {
             return Some(None);
         };
+        if page.runtime.stale_extension_image(&key, None) {
+            return Some(None);
+        }
         if let Some(cached) = page.runtime.image_cache().borrow().get(&key) {
             return Some(cached.clone());
+        }
+        if let Some(image) = page.runtime.extension_picture(&key) {
+            return Some(image);
         }
         if page.runtime.send_for_drawn(&key, referrer_policy) {
             return None;

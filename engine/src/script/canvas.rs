@@ -4309,7 +4309,7 @@ impl ScriptRuntime {
                 .get(..name.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(name))
         };
-        if scheme("data:") || scheme("blob:") {
+        if scheme("data:") || scheme("blob:") || self.loaded_package_image(node) {
             return false;
         }
         let location = self.location.borrow();

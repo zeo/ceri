@@ -197,6 +197,7 @@ use realm::{Intrinsics, Native, create_intrinsics};
 
 pub use bridge::HostBridge;
 pub(crate) use canvas::{base64, canvas_size};
+pub(crate) use content::extension_address;
 pub(crate) use custom::valid_custom_element_name;
 pub use dates::TimeZone;
 pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
@@ -1906,10 +1907,12 @@ pub struct ScriptRuntime {
     image_loads: HashMap<NodeId, images::ImageLoad>,
     content_worlds: Vec<ContentWorld>,
     content_scripts: Vec<crate::ContentScript>,
+    pub(crate) content_provider: Option<Arc<dyn crate::ContentScripts>>,
     pub(crate) content_revision: u64,
     is_content_script: bool,
     content_journal: Option<Rc<RefCell<Vec<crate::dom::MutationEntry>>>>,
     content_insertions: Vec<(NodeId, crate::dom::ScriptSource)>,
+    content_images: Vec<NodeId>,
     link_loads: HashMap<NodeId, (u64, String)>,
     next_link_generation: u64,
     // the classic script element running, which document.currentScript names
@@ -3459,10 +3462,12 @@ impl ScriptRuntime {
             image_loads: HashMap::default(),
             content_worlds: Vec::new(),
             content_scripts: Vec::new(),
+            content_provider: None,
             content_revision: 0,
             is_content_script: false,
             content_journal: None,
             content_insertions: Vec::new(),
+            content_images: Vec::new(),
             link_loads: HashMap::default(),
             next_link_generation: 0,
             current_script: None,
@@ -14299,11 +14304,23 @@ impl ScriptRuntime {
             .clone()
             .or_else(|| external.clone())
             .unwrap_or_else(|| url.to_string());
-        let check = self
-            .content_security_policy()
-            .url(destination, &target, Initiator::default());
-        if !self.permits(check) {
+        let package = target.starts_with("chrome-extension://");
+        if package
+            && (self.worker_scope.is_some()
+                || self.script_frame().is_some()
+                || destination != Directive::Connect
+                || !matches!(asker, Some(netfetch::Asker::Page)))
+        {
             return self.rejected_promise("Failed to fetch");
+        }
+        // the host authorizes package reads against the manifest and never sends them to the network
+        if !package {
+            let check =
+                self.content_security_policy()
+                    .url(destination, &target, Initiator::default());
+            if !self.permits(check) {
+                return self.rejected_promise("Failed to fetch");
+            }
         }
         let options = match parse_fetch_options(
             arguments.get(1),
@@ -14321,13 +14338,16 @@ impl ScriptRuntime {
                 );
             }
         }
-        if options.body_from_request {
+        if options.body_from_request && (!package || !options.body.is_empty()) {
             let Some(request_input) = request_input.as_ref() else {
                 return self.rejected_promise("fetch request body source is unavailable");
             };
             if let Err(error) = self.consume_request_body(request_input) {
                 return self.rejected_promise(error.message);
             }
+        }
+        if package {
+            return self.fetch_extension(target, &options);
         }
         if let Some(held) = held {
             return self.fetch_held(held, &options.method, &options.policy.integrity);
@@ -17292,7 +17312,7 @@ fn clone_request(request: &RequestHandle) -> Result<RequestHandle, ScriptError> 
     Ok(cloned)
 }
 
-// a blob: or data: address without its fragment
+// a non-network address retained by Request and its clones
 fn held_address(reference: &str) -> Option<String> {
     let address = reference.trim().split('#').next().unwrap_or_default();
     ["blob:", "data:"]
@@ -17303,6 +17323,7 @@ fn held_address(reference: &str) -> Option<String> {
                 .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
         })
         .then(|| address.to_string())
+        .or_else(|| extension_address(reference))
 }
 
 // the type a data: URL names, with its parameters
@@ -19797,10 +19818,12 @@ impl ScriptRuntime {
             node_ceiling: _,
             content_worlds: _,
             content_scripts: _,
+            content_provider: _,
             content_revision: _,
             is_content_script: _,
             content_journal: _,
             content_insertions: _,
+            content_images: _,
             link_loads: _,
             next_link_generation: _,
         } = self;

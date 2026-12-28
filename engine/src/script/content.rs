@@ -1,6 +1,44 @@
 use super::*;
 use crate::{Capabilities, ContentScript, ContentScripts, Grant, ScriptTiming};
 
+pub(crate) fn extension_address(reference: &str) -> Option<String> {
+    const PREFIX: &str = "chrome-extension://";
+    let reference = reference.trim();
+    if !reference.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let url = crate::weburl::Url::parse(reference, None)?;
+    if url.hostname().is_empty()
+        || !url.username().is_empty()
+        || !url.password().is_empty()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+fn file_range(value: &str, len: usize) -> Option<std::ops::Range<usize>> {
+    let (unit, range) = value.split_once('=')?;
+    let (start, end) = range.trim().split_once('-')?;
+    if !unit.trim().eq_ignore_ascii_case("bytes")
+        || !start.bytes().chain(end.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (start, end) = if start.is_empty() {
+        (len.saturating_sub(end.parse().ok()?), len)
+    } else {
+        let end = if end.is_empty() {
+            len
+        } else {
+            end.parse::<usize>().ok()?.saturating_add(1).min(len)
+        };
+        (start.parse().ok()?, end)
+    };
+    (start < end).then_some(start..end)
+}
+
 #[derive(Default)]
 pub(super) struct StorageChanges {
     messages: Vec<String>,
@@ -86,6 +124,64 @@ impl ContentWorld {
 }
 
 impl ScriptRuntime {
+    pub(crate) fn extension_resource(&self, address: &str) -> Option<crate::Resource> {
+        self.content_provider.as_ref()?.resource(
+            &self.location.borrow(),
+            self.content_revision,
+            address,
+        )
+    }
+
+    pub(super) fn fetch_extension(
+        &self,
+        mut address: String,
+        options: &FetchOptions,
+    ) -> PromiseHandle {
+        if (options.policy.mode == "same-origin" && !self.is_content_script)
+            || (matches!(options.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+                && !options.body.is_empty())
+        {
+            return self.rejected_promise("Failed to fetch");
+        }
+        if let Some(fragment) = address.find('#') {
+            address.truncate(fragment);
+        }
+        let Some(resource) = self.extension_resource(&address) else {
+            return self.rejected_promise("Failed to fetch");
+        };
+        // chromium reads the same immutable file for every method, including head
+        let (mime, mut bytes) = resource.into_parts();
+        if let Some(value) = options.headers.get("range") {
+            let Some(range) = file_range(value, bytes.len()) else {
+                return self.rejected_promise("Failed to fetch");
+            };
+            bytes.copy_within(range.clone(), 0);
+            bytes.truncate(range.len());
+        }
+        let integrity = &options.policy.integrity;
+        if !integrity.is_empty() && !cors::integrity_holds(integrity, &bytes) {
+            return self.rejected_promise("Failed to fetch");
+        }
+        let headers = BTreeMap::from([
+            ("content-type".into(), mime.clone()),
+            ("access-control-allow-origin".into(), "*".into()),
+            ("cross-origin-resource-policy".into(), "cross-origin".into()),
+            ("cache-control".into(), "no-cache".into()),
+        ]);
+        self.fulfilled_promise(Value::Response(Rc::new(response_data(
+            address,
+            200,
+            "OK".into(),
+            mime,
+            headers_handle(headers, false),
+            bytes,
+            ResponseMetadata {
+                redirected: false,
+                response_type: "basic".to_string(),
+            },
+        ))))
+    }
+
     pub(crate) fn install_content_scripts(
         &mut self,
         scripts: Vec<ContentScript>,
@@ -104,6 +200,8 @@ impl ScriptRuntime {
             {
                 let mut runtime = make_world();
                 runtime.is_content_script = true;
+                runtime.content_provider = self.content_provider.clone();
+                runtime.content_revision = self.content_revision;
                 runtime.begin_loading();
                 let id = script.extension_id.clone();
                 let setup = format!(
@@ -113,7 +211,9 @@ impl ScriptRuntime {
                             id,
                             getManifest() {{ return JSON.parse(manifest) }},
                             getURL(path) {{
-                                return "chrome-extension://" + id + "/" + String(path).replace(/^\/+/, "")
+                                if (typeof path !== "string") throw new TypeError("Expected a path");
+                                const base = "chrome-extension://" + id;
+                                return new URL(base + (path.startsWith("/") ? "" : "/") + path).href
                             }}
                         }} }};
                     }})({},{});
@@ -223,6 +323,7 @@ impl ScriptRuntime {
             }
             inserted.append(&mut runtime.content_insertions);
         }
+        ran |= self.drain_content_images();
         self.run_element_reactions()?;
         for (node, source) in inserted {
             self.start_script(node, source);

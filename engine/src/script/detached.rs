@@ -316,6 +316,7 @@ impl ScriptRuntime {
         for world in &self.content_worlds {
             let _heap = heap::enter(world.runtime.heap_id);
             busy.extend(world.runtime.busy_nodes());
+            busy.extend(world.runtime.content_images.iter().copied());
             busy.extend(
                 world
                     .runtime
