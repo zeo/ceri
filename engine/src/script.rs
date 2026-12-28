@@ -25286,6 +25286,44 @@ mod tests {
     }
 
     #[test]
+    fn a_range_at_the_html_root_parses_body_contents_without_wrappers() {
+        let doc = Document::parse(
+            "<svg></svg><table><tr><!--row--></tr></table><textarea>note</textarea>",
+        )
+        .unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(doc)));
+        let result = runtime
+            .evaluate_script(
+                r#"const range = document.createRange();
+                const parse = (node, html) => {
+                    range.selectNodeContents(node);
+                    return range.createContextualFragment(html);
+                };
+                const nodes = [document, document.documentElement, document.createElement('html')];
+                const result = nodes.map(node => {
+                    const frag = parse(node, 'rust <b>language</b>');
+                    return frag.firstChild.nodeName + '/' + frag.lastChild.nodeName;
+                });
+                range.selectNode(document.body);
+                const span = document.createElement('span');
+                span.append(range.createContextualFragment('rust <b>language</b>'));
+                result.push(span.innerHTML);
+                const row = document.querySelector('tr');
+                result.push(parse(row.firstChild, '<td>one</td>').firstChild.nodeName);
+                const text = document.querySelector('textarea').firstChild;
+                result.push(parse(text, '<b>two</b>').firstChild.nodeName);
+                const svg = document.querySelector('svg');
+                result.push(parse(svg, '<circle/>').firstChild.namespaceURI);
+                result.join('|')"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            "#text/B|#text/B|#text/B|rust <b>language</b>|TD|#text|http://www.w3.org/2000/svg"
+        );
+    }
+
+    #[test]
     fn range_contents_delete_extract_clone_insert_and_surround() {
         let document = document(
             r#"<main id="root"><p id="a">hello <b id="bold">big</b> world</p><p id="status">idle</p></main>"#,

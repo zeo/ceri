@@ -1380,14 +1380,24 @@ impl ScriptRuntime {
                 let source =
                     self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
                 let start = live.start.node;
-                let context = {
+                let (context, as_body) = {
                     let document = self.document.borrow();
-                    match document.element(start) {
-                        Some(_) => start,
-                        None => document.parent(start).unwrap_or(start),
-                    }
+                    let node = match document.kind(start) {
+                        Some(NodeKind::Text(_) | NodeKind::Comment(_)) => {
+                            document.parent_element(start).unwrap_or(start)
+                        }
+                        _ => start,
+                    };
+                    let as_body = document.element(node).is_none_or(|element| {
+                        element.namespace == crate::dom::Namespace::Html && element.name == "html"
+                    });
+                    (node, as_body)
                 };
-                let fragment = self.parse_fragment_in(context, &source)?;
+                let fragment = if as_body && !self.is_xml(start) {
+                    self.parse_fragment(&source)?
+                } else {
+                    self.parse_fragment_in(context, &source)?
+                };
                 self.document.borrow_mut().unmark_started_scripts(fragment);
                 self.node_value(fragment)
             }
