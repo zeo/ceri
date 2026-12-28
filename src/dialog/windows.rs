@@ -252,6 +252,13 @@ struct Prompt {
     answer: Option<String>,
 }
 
+// a template's strings end at their first nul, so a nul inside one would have what follows it
+// read as the fields after it; the text is cut there, as every other windows string is
+fn template_text(out: &mut Vec<u16>, text: &str) {
+    let text = text.split('\0').next().unwrap_or_default();
+    out.extend(text.encode_utf16().chain([0]));
+}
+
 // one control of a dialog template: its style, place in dialog units, id, class atom and text
 fn template_item(out: &mut Vec<u16>, style: u32, place: [i16; 4], id: u16, class: u16, text: &str) {
     if out.len() % 2 == 1 {
@@ -260,7 +267,7 @@ fn template_item(out: &mut Vec<u16>, style: u32, place: [i16; 4], id: u16, class
     out.extend([style as u16, (style >> 16) as u16, 0, 0]);
     out.extend(place.map(|value| value as u16));
     out.extend([id, 0xffff, class]);
-    out.extend(text.encode_utf16().chain([0]));
+    template_text(out, text);
     out.push(0);
 }
 
@@ -280,7 +287,7 @@ pub(super) fn input(dialog: &InputDialog) -> Result<Option<String>, String> {
         (WS_POPUP | WS_CAPTION | WS_SYSMENU).0 | (DS_MODALFRAME | DS_CENTER | DS_SETFONT) as u32;
     let mut template: Vec<u16> = vec![style as u16, (style >> 16) as u16, 0, 0, 4];
     template.extend([0, 0, 260, (buttons_top + 14 + 7) as u16, 0, 0]);
-    template.extend(dialog.title.encode_utf16().chain([0]));
+    template_text(&mut template, &dialog.title);
     template.push(9);
     template.extend("Segoe UI".encode_utf16().chain([0]));
     let child = (WS_CHILD | WS_VISIBLE).0;
@@ -404,5 +411,17 @@ pub(super) fn message(dialog: &MessageDialog) -> Result<bool, String> {
     match answer.0 {
         0 => Err(windows::core::Error::from_thread().message()),
         _ => Ok(answer == IDOK || answer == IDYES),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_nul_ends_a_template_string_instead_of_starting_the_next_field() {
+        let mut cut = Vec::new();
+        super::template_item(&mut cut, 0, [0; 4], 1, 0x82, "safe\0\u{ffff}\u{ffff}");
+        let mut plain = Vec::new();
+        super::template_item(&mut plain, 0, [0; 4], 1, 0x82, "safe");
+        assert_eq!(cut, plain);
     }
 }
