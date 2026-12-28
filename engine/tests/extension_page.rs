@@ -49,6 +49,17 @@ impl CommandRouter for Router {
                 assert_eq!(arg, json!({"origins": ["https://app.example/*"]}));
                 reply.send(Ok((call.command == "permissions.request").to_string()));
             }
+            "alarms.create" => {
+                assert_eq!(arg, json!({"info":{"name":"check","when":4000}}));
+                reply.send(Ok("null".into()));
+            }
+            "alarms.getAll" => {
+                assert!(arg.is_null());
+                reply.send(Ok(
+                    r#"[{"name":"check","scheduledTime":4000,"persistAcrossSessions":true}]"#
+                        .into(),
+                ));
+            }
             "network.fetch" => reply.send(Err("No network provider".into())),
             name => panic!("unexpected popup command {name}"),
         }
@@ -362,4 +373,31 @@ fn standalone_popups_can_check_and_request_site_access() {
             .unwrap(),
         "true|https://app.example/*|undefined|undefined"
     );
+}
+
+#[test]
+fn standalone_popups_share_alarms_and_respect_manifest_permissions() {
+    let (mut plain, _) = open(manifest(), "<body>", "");
+    assert_eq!(plain.browser_mut().evaluate_script(
+        "[typeof browser.alarms, typeof chrome.alarms, browser.runtime === chrome.runtime].join()"
+    ).unwrap(),"undefined,undefined,true");
+    let mut enabled = manifest();
+    enabled["permissions"] = json!(["storage", "alarms"]);
+    let (mut host, _) = open(
+        enabled,
+        "<body>",
+        "const d = document.body.dataset;
+         chrome.alarms.onAlarm.addListener(alarm => d.name = alarm.name);
+         browser.alarms.create({name:'check',when:4000})
+            .then(() => browser.alarms.getAll()).then(items => d.time = items[0].scheduledTime);",
+    );
+    host.emit_event(
+        "alarm",
+        r#"{"name":"check","scheduledTime":4000,"persistAcrossSessions":true}"#,
+    )
+    .unwrap();
+    host.browser_mut().pump().unwrap();
+    assert_eq!(host.browser_mut().evaluate_script(
+        "[d.time,d.name,browser.storage === chrome.storage,browser.alarms === chrome.alarms].join()"
+    ).unwrap(),"4000,check,true,true");
 }

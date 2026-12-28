@@ -39,15 +39,27 @@ fn file_range(value: &str, len: usize) -> Option<std::ops::Range<usize>> {
     (start < end).then_some(start..end)
 }
 
-pub(super) fn extension_commands() -> [String; 5] {
-    [
+pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
+    let mut commands = vec![
         "network.fetch",
         "permissions.getAll",
         "permissions.contains",
         "permissions.request",
         "permissions.remove",
-    ]
-    .map(str::to_string)
+    ];
+    if manifest["permissions"]
+        .as_array()
+        .is_some_and(|permissions| permissions.iter().any(|name| name == "alarms"))
+    {
+        commands.extend([
+            "alarms.create",
+            "alarms.clear",
+            "alarms.clearAll",
+            "alarms.get",
+            "alarms.getAll",
+        ]);
+    }
+    commands.into_iter().map(str::to_string).collect()
 }
 
 pub(super) fn storage_commands() -> Vec<String> {
@@ -120,7 +132,13 @@ impl ContentWorld {
         if storage {
             self.changes = Some(queue);
         }
-        runtime.install_extension_client(&self.id, router, storage, provider.messaging(&self.id))
+        runtime.install_extension_client(
+            &self.id,
+            router,
+            storage,
+            provider.messaging(&self.id),
+            None,
+        )
     }
 }
 
@@ -142,7 +160,7 @@ impl ScriptRuntime {
         let messaging = manifest["background"]["service_worker"]
             .as_str()
             .is_some_and(|path| !path.is_empty());
-        self.install_extension_client(id, Some(router), storage, messaging)
+        self.install_extension_client(id, Some(router), storage, messaging, Some(manifest))
     }
 
     fn install_extension_client(
@@ -151,18 +169,19 @@ impl ScriptRuntime {
         router: Option<Rc<dyn crate::CommandRouter>>,
         storage: bool,
         messaging: bool,
+        page: Option<&serde_json::Value>,
     ) -> Result<(), ScriptError> {
         let connected = router.is_some() && messaging;
         if let Some(router) = router
-            && (storage || messaging || self.extension_page)
+            && (storage || messaging || page.is_some())
         {
             let mut commands = if storage {
                 storage_commands()
             } else {
                 Vec::new()
             };
-            if self.extension_page {
-                commands.extend(extension_commands());
+            if let Some(manifest) = page {
+                commands.extend(extension_commands(manifest));
             }
             if messaging {
                 commands.push("sendMessage".to_string());
@@ -178,14 +197,19 @@ impl ScriptRuntime {
                 origin,
                 self.socket_waker(),
             );
-            if self.extension_page {
+            if page.is_some() {
                 self.install_extension_api(include_str!("extension_api.js"), true)?;
             }
             if storage {
                 self.install_extension_api(include_str!("content_storage.js"), true)?;
             }
         }
-        self.install_extension_api(include_str!("content_messaging.js"), connected)
+        self.install_extension_api(include_str!("content_messaging.js"), connected)?;
+        self.install_browser_namespace()
+    }
+
+    pub(super) fn install_browser_namespace(&mut self) -> Result<(), ScriptError> {
+        self.execute("globalThis.browser = { ...chrome };")
     }
 
     pub(crate) fn install_extension_runtime(

@@ -50,6 +50,26 @@ impl CommandRouter for Host {
                     reply.send(Ok("true".into()));
                 }
             }
+            "alarms.create" => {
+                let args: Value = serde_json::from_str(&call.payload).unwrap();
+                if args["info"] == json!({}) {
+                    reply.send(Err("Missing time".into()));
+                } else {
+                    assert_eq!(
+                        args,
+                        json!({"name":"reload","info":{"delayInMinutes":2,"persistAcrossSessions":false}})
+                    );
+                    reply.send(Ok("null".into()));
+                }
+            }
+            "alarms.get" => {
+                assert_eq!(call.payload, r#""""#);
+                reply.send(Ok("null".into()));
+            }
+            "alarms.clear" => {
+                assert_eq!(call.payload, r#""reload""#);
+                reply.send(Ok("true".into()));
+            }
             "commands.getAll" => {
                 assert_eq!(call.payload, "null");
                 self.command_reads.set(self.command_reads.get() + 1);
@@ -651,5 +671,71 @@ fn permissions_use_host_answers_and_dispatch_changes_without_storage() {
             false,
             "undefined"
         ])
+    );
+}
+
+#[test]
+fn workers_share_extension_namespaces_and_only_get_declared_alarms() {
+    let (mut worker,host)=classic(
+        "browser.runtime.onMessage.addListener((_, __, reply) => reply([
+          browser !== chrome, browser.runtime === chrome.runtime, browser.commands === chrome.commands,
+          typeof browser.alarms, typeof chrome.alarms, typeof window
+        ]));"
+    );
+    message(&mut worker, 1, "inspect");
+    assert_eq!(
+        host.responses.borrow()[0]["value"],
+        json!([true, true, true, "undefined", "undefined", "undefined"])
+    );
+}
+
+#[test]
+fn alarms_accept_both_call_styles_and_validate_inputs_before_dispatch() {
+    let (mut worker, host) = start(
+        &[("worker.js",
+        "const calls = [];
+         const api = browser.alarms;
+         function collect(alarm) { calls.push(alarm); api.onAlarm.removeListener(collect); }
+         chrome.alarms.onAlarm.addListener(collect);
+         browser.runtime.onMessage.addListener((msg, sender, reply) => {
+             if (msg === 'create') {
+                 const info = { delayInMinutes: 2, persistAcrossSessions: false };
+                 api.create('reload', info, (...args) => reply(args.length));
+                 info.delayInMinutes = 3;
+                 return true;
+             }
+             if (msg === 'error') {
+                 api.create({}, () => reply(chrome.runtime.lastError.message));
+                 return true;
+             }
+             if (msg === 'get') {
+                 api.get((...args) => reply([args.length, typeof browser.runtime.lastError]));
+                 return true;
+             }
+             let invalid = 0;
+             for (const bad of [false, [], 42, null, {when: Infinity}, {delayInMinutes: '2'},
+                        {name: 0}, {unknown: 1}, {periodInMinutes: NaN}, {persistAcrossSessions: 1}]) {
+                 try { api.create(bad); } catch (e) { if (e instanceof TypeError) invalid++; }
+             }
+             return Promise.all([api === chrome.alarms, calls, api.onAlarm.hasListeners(),
+                                 invalid, api.clear('reload'), api.get().then(v => typeof v)]);
+         });")],
+        false, json!({"permissions":["alarms"]})
+    ).unwrap();
+    message(&mut worker, 1, "create");
+    let alarm = json!({"name":"reload","scheduledTime":5,"persistAcrossSessions":false});
+    for _ in 0..2 {
+        worker.dispatch("alarm", &alarm.to_string()).unwrap();
+    }
+    message(&mut worker, 2, "error");
+    message(&mut worker, 3, "get");
+    message(&mut worker, 4, "check");
+    let responses = host.responses.borrow();
+    assert_eq!(responses[0]["value"], 0);
+    assert_eq!(responses[1]["value"], "Missing time");
+    assert_eq!(responses[2]["value"], json!([0, "undefined"]));
+    assert_eq!(
+        responses[3]["value"],
+        json!([true, [alarm], false, 10, true, "undefined"])
     );
 }

@@ -164,7 +164,7 @@ impl ExtensionWorker {
         } else {
             Vec::new()
         };
-        commands.extend(super::content::extension_commands());
+        commands.extend(super::content::extension_commands(manifest));
         commands.push("commands.getAll".to_string());
         if manifest["action"].is_object() {
             commands.extend(
@@ -196,6 +196,7 @@ impl ExtensionWorker {
             runtime.install_extension_api(include_str!("content_storage.js"), true)?;
         }
         runtime.install_extension_api(include_str!("extension_api.js"), true)?;
+        runtime.install_browser_namespace()?;
         if module {
             runtime.execute_module_graph(source, url, None, &mut scripts.clone())?;
         } else {
@@ -219,6 +220,7 @@ impl ExtensionWorker {
                 | "action"
                 | "permissions.added"
                 | "permissions.removed"
+                | "alarm"
         ) {
             return Err(runtime_error("unknown extension worker event"));
         }

@@ -41,13 +41,13 @@
         }
     }
 
-    function method(name, details) {
+    function method(name, details, count = 1) {
         return function(...args) {
             const last = args[args.length - 1];
             const callback = typeof last === "function" ? last : null;
             if (callback || last == null) args.pop();
             let payload;
-            if (details && args.length <= 1) payload = details(args[0]);
+            if (details && args.length <= count) payload = details(...args);
             if (!details && !args.length) payload = null;
             if (payload === undefined) throw new TypeError("Invalid arguments for " + name);
             const result = invoke(name, payload).then(value => value === null ? undefined : value);
@@ -90,6 +90,49 @@
     listen("permissions.added", event => fire(added, event.payload));
     listen("permissions.removed", event => fire(removed, event.payload));
 
+    const manifest = runtime.getManifest();
+    if (manifest.permissions?.includes("alarms")) {
+        const listeners = new Set();
+        function alarmName(name) {
+            if (name == null) return "";
+            if (typeof name === "string") return name;
+        }
+
+        function alarm(name, input) {
+            if (arguments.length === 1) { input = name; name = undefined; }
+            if (!input || typeof input !== "object" || Array.isArray(input)) return;
+            const payload = Object.create(null);
+            if (name != null) {
+                if (typeof name !== "string") return;
+                payload.name = name;
+            }
+            const info = Object.create(null);
+            for (const key of Object.keys(input)) {
+                const value = input[key];
+                if (key === "name") {
+                    if (value != null && typeof value !== "string") return;
+                } else if (key === "persistAcrossSessions") {
+                    if (value != null && typeof value !== "boolean") return;
+                } else if (key === "when" || key === "delayInMinutes" || key === "periodInMinutes") {
+                    if (value != null && !Number.isFinite(value)) return;
+                } else return;
+                if (value != null) info[key] = value;
+            }
+            payload.info = info;
+            return payload;
+        }
+
+        chrome.alarms = {
+            create: method("alarms.create", alarm, 2),
+            clear: method("alarms.clear", alarmName),
+            clearAll: method("alarms.clearAll"),
+            get: method("alarms.get", alarmName),
+            getAll: method("alarms.getAll"),
+            onAlarm: event(listeners)
+        };
+        listen("alarm", event => fire(listeners, event.payload));
+    }
+
     if (typeof document !== "undefined") return;
     const messages = new Set();
     const installed = new Set();
@@ -106,7 +149,7 @@
     };
     listen("command", event => fire(commands, event.payload.name, event.payload.tab));
 
-    const action = runtime.getManifest().action;
+    const action = manifest.action;
     if (action && typeof action === "object" && !Array.isArray(action)) {
         const clicks = new Set();
         function tab(tabId) {
