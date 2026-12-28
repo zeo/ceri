@@ -50,6 +50,18 @@ impl CommandRouter for Host {
                     reply.send(Ok(result.to_string()));
                 }
             }
+            "tabs.create" | "tabs.update" => {
+                let args: Value = serde_json::from_str(&call.payload).unwrap();
+                if args["tabId"] == 404 {
+                    reply.send(Err("Unknown tab".into()));
+                } else {
+                    reply.send(Ok(call.payload));
+                }
+            }
+            "tabs.remove" => {
+                assert_eq!(call.payload, "[7,23]");
+                reply.send(Ok("null".into()));
+            }
             "tabs.reload" => {
                 let args: Value = serde_json::from_str(&call.payload).unwrap();
                 self.reloads.borrow_mut().push(args.clone());
@@ -479,6 +491,11 @@ fn tab_lookups_reject_invalid_filters_before_dispatch() {
                  () => tabs.query({index: 0.5}), () => tabs.query({groupId: -2}),
                  () => tabs.getCurrent(0), () => tabs.get(), () => tabs.get(-1),
                  () => tabs.get(2147483648), () => tabs.get(2, 3),
+                 () => tabs.create(), () => tabs.create({url: 1}), () => tabs.create({index: -1}),
+                 () => tabs.create({windowId: -3}), () => tabs.create({muted: true}),
+                 () => tabs.update(-1, {}), () => tabs.update(2), () => tabs.update({index: 0}),
+                 () => tabs.update({pinned: 0}), () => tabs.update({tabId: 7}),
+                 () => tabs.remove(), () => tabs.remove([3,-1]), () => tabs.remove('3'),
                  () => tabs.reload('12'), () => tabs.reload(-1),
                  () => tabs.reload({bypassCache: 'yes'}), () => tabs.reload(1, []),
                  () => tabs.reload({extra: true}), () => tabs.reload(0, true)
@@ -522,6 +539,37 @@ fn tab_messages_preserve_routing_options_and_distinguish_null_from_no_response()
     assert_eq!(
         host.responses.take(),
         [json!({"id":3, "value":[true, payload, true, true, false, "No receiver", true]})]
+    );
+}
+
+#[test]
+fn workers_can_create_change_and_remove_tabs_with_callbacks_and_promises() {
+    let (mut worker, host) = classic(
+        "const tabs = browser.tabs;
+         chrome.runtime.onMessage.addListener(async () => {
+             const options = Object.create({toJSON: () => ({active:true})});
+             options.url = 'https://site.test/read';
+             options.active = false;
+             options.index = 0;
+             const created = await tabs.create(options);
+             const changed = await new Promise(done => chrome.tabs.update(7, {muted:true}, done));
+             const current = await tabs.update({pinned:true, selected:true});
+             const missing = await new Promise(done => tabs.update(404, {}, () => {
+                 done(chrome.runtime.lastError.message);
+             }));
+             const ids = [7,23];
+             ids.toJSON = () => [8];
+             const closed = await tabs.remove(ids);
+             return [created, changed, current, missing, !chrome.runtime.lastError, typeof closed];
+         });",
+    );
+    message(&mut worker, 1, "change");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":1, "value":[
+            {"url":"https://site.test/read","active":false,"index":0},
+            {"tabId":7,"muted":true}, {"pinned":true,"active":true}, "Unknown tab", true, "undefined"
+        ]})]
     );
 }
 

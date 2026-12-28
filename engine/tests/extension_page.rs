@@ -51,6 +51,18 @@ impl CommandRouter for Router {
                 assert_eq!(arg, json!({"origins": ["https://app.example/*"]}));
                 reply.send(Ok((call.command == "permissions.request").to_string()));
             }
+            "tabs.create" => {
+                assert_eq!(arg, json!({"active":false,"openerTabId":7}));
+                reply.send(Ok(json!({"id":8}).to_string()));
+            }
+            "tabs.update" => {
+                assert_eq!(arg, json!({"tabId":8,"active":true}));
+                reply.send(Ok(json!({"id":8,"active":true}).to_string()));
+            }
+            "tabs.remove" => {
+                assert_eq!(arg, json!([8]));
+                reply.send(Ok("null".into()));
+            }
             "tabs.reload" => {
                 assert_eq!(arg, json!({"tabId":7,"bypassCache":true}));
                 reply.send(Ok("null".into()));
@@ -407,6 +419,28 @@ fn popup_messages_can_reach_a_tab_without_a_background_worker() {
             .evaluate_script("document.body.dataset.reply")
             .unwrap(),
         "dark"
+    );
+}
+
+#[test]
+fn a_popup_can_manage_tabs_without_a_worker() {
+    let (mut host, _) = open(
+        manifest(),
+        "<body>",
+        "chrome.tabs.create({active:false, openerTabId:7}, tab => {
+             browser.tabs.update(tab.id, {active:true}).then(active => {
+                 if (active.active) chrome.tabs.remove(active.id, (...args) => {
+                     document.body.dataset.closed = args.length;
+                 });
+             });
+         });",
+    );
+    host.browser_mut().pump().unwrap();
+    assert_eq!(
+        host.browser_mut()
+            .evaluate_script("document.body.dataset.closed")
+            .unwrap(),
+        "0"
     );
 }
 

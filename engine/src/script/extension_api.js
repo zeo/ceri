@@ -174,6 +174,46 @@
         if (Number.isInteger(id) && id >= 0 && id <= 0x7fffffff) return id;
     }
 
+    function tabOptions(input, create) {
+        if (!input || typeof input !== "object" || Array.isArray(input)) return;
+        const payload = Object.create(null);
+        for (const key of Object.keys(input)) {
+            const value = input[key];
+            if (value == null) continue;
+            if (key === "url") {
+                if (typeof value !== "string") return;
+            } else if (key === "openerTabId" || (create && key === "index")) {
+                if (tabIdentifier(value) === undefined) return;
+            } else if (create && key === "windowId") {
+                if (!Number.isInteger(value) || value < -2 || value > 0x7fffffff) return;
+            } else if (["active", "selected", "pinned"].includes(key)
+                       || (!create && ["muted", "autoDiscardable"].includes(key))) {
+                if (typeof value !== "boolean") return;
+            } else return;
+            payload[key] = value;
+        }
+        if (payload.active === undefined && payload.selected !== undefined) payload.active = payload.selected;
+        delete payload.selected;
+        return payload;
+    }
+
+    function updateTab(id, options) {
+        if (typeof id === "object" && id !== null && options === undefined) return tabOptions(id, false);
+        if (id != null && tabIdentifier(id) === undefined) return;
+        const payload = tabOptions(options, false);
+        if (payload && id != null) payload.tabId = id;
+        return payload;
+    }
+
+    function removeTabs(ids) {
+        const payload = [];
+        for (const id of Array.isArray(ids) ? ids : [ids]) {
+            if (tabIdentifier(id) === undefined) return;
+            payload.push(id);
+        }
+        return Object.setPrototypeOf(payload, null);
+    }
+
     function reloadTab(id, options) {
         if (typeof id === "object" && id !== null && options === undefined) {
             options = id;
@@ -229,6 +269,9 @@
         query: method("tabs.query", tabQuery),
         get: method("tabs.get", tabIdentifier),
         getCurrent: method("tabs.getCurrent"),
+        create: method("tabs.create", options => tabOptions(options, true)),
+        update: method("tabs.update", updateTab, 2),
+        remove: method("tabs.remove", removeTabs),
         reload: method("tabs.reload", reloadTab, 2),
         sendMessage: sendTabMessage
     };
