@@ -216,8 +216,8 @@ mod tests {
 
     struct Window {
         worker: EngineWorker,
-        // when each frame with new pixels came
-        frames: Vec<(Instant, Frame)>,
+        frames: Vec<Frame>,
+        before_input: Option<usize>,
         answers: Vec<String>,
     }
 
@@ -235,6 +235,7 @@ mod tests {
             let mut window = Self {
                 worker,
                 frames: Vec::new(),
+                before_input: None,
                 answers: Vec::new(),
             };
             window.look_until(|window| !window.frames.is_empty());
@@ -250,7 +251,11 @@ mod tests {
                     EngineWorkerEvent::Frame {
                         result: Ok(Some(frame)),
                         ..
-                    } => self.frames.push((Instant::now(), frame)),
+                    } => self.frames.push(frame),
+                    EngineWorkerEvent::Input { result, .. } => {
+                        result.expect("wheel");
+                        self.before_input = Some(self.frames.len());
+                    }
                     EngineWorkerEvent::Evaluated { result, .. } => {
                         self.answers.push(result.expect("an answer"));
                     }
@@ -286,19 +291,21 @@ mod tests {
             self.worker.input(wheel).expect("a wheel");
         }
 
-        // scrolls while a timer of the page keeps it busy, and gives the frames from then
+        // a timer can repaint the same pixels before the worker answers the wheel
         fn scroll_a_busy_page(&mut self) -> Vec<Frame> {
             self.ask("setTimeout(work, 1); ''");
             thread::sleep(Duration::from_millis(100));
             self.look();
+            let before = self.frames.pop().expect("initial frame");
             self.frames.clear();
+            self.before_input = None;
             self.wheel(100.0);
-            let sent = Instant::now();
-            while sent.elapsed() < Duration::from_millis(650) {
-                self.look();
-            }
-            let frames = std::mem::take(&mut self.frames);
-            frames.into_iter().map(|(_, frame)| frame).collect()
+            self.look_until(|window| window.before_input.is_some());
+            let count = self.before_input.expect("wheel answered");
+            self.frames
+                .drain(..count)
+                .filter(|frame| frame.canvas.rgba_pixels() != before.canvas.rgba_pixels())
+                .collect()
         }
     }
 
@@ -351,7 +358,7 @@ mod tests {
             window.ask("[log[0], [...log].sort().at(-1), scrollY].join()"),
             "moved 0,wheel,100"
         );
-        let (_, last) = window.frames.last().expect("a frame");
+        let last = window.frames.last().expect("a frame");
         assert_eq!(row_color(last, 35), [5, 200, 100]);
         window.worker.shutdown();
     }
@@ -375,6 +382,7 @@ mod tests {
             )));
             let frames = window.scroll_a_busy_page();
             assert_eq!(frames.is_empty(), asked, "{listener}");
+            assert_eq!(window.ask("scrollY === 0"), asked.to_string(), "{listener}");
             window.worker.shutdown();
         }
     }
