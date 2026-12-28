@@ -443,12 +443,24 @@ impl ScriptRuntime {
                                 Some((_, bytes)) => bytes,
                                 None => {
                                     let url = base.as_ref()?.resolve(&url).ok()?;
+                                    let check = self.content_security_policy().url(
+                                        Directive::Font,
+                                        &url.to_string(),
+                                        Initiator::default(),
+                                    );
+                                    if !self.permits(check) {
+                                        return None;
+                                    }
                                     let started = Instant::now();
-                                    let found = resolve_runtime_resource(
+                                    let found = load_as_page(
                                         &resources,
                                         provider.as_deref(),
-                                        &url,
-                                    );
+                                        &ResourceRequest::get(url.clone()),
+                                        page.as_deref(),
+                                        "cors",
+                                        "same-origin",
+                                    )
+                                    .map(|found| found.map(|(_, resource)| resource));
                                     let seen = found.as_ref().map(Option::as_ref);
                                     resources.note_found(
                                         started,

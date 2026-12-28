@@ -305,7 +305,11 @@ impl ScriptRuntime {
             return Ok(false);
         }
         if self.input_type(node).as_deref() == Some("file") {
-            self.open_file_picker(node)?;
+            if trusted || self.transiently_active() {
+                self.open_file_picker(node)?;
+            } else {
+                self.report("File chooser dialog can only be shown with a user activation.");
+            }
             return Ok(false);
         }
         if let Some(details) = self.details_of_summary(node) {

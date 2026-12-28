@@ -214,7 +214,9 @@ impl ScriptRuntime {
                 }
             }
             ScriptSource::ImportMap(text) => {
-                if let Some(base) = self.base_url.clone() {
+                if let Some(base) = self.base_url.clone()
+                    && self.permits_script(node, Some(&text), None)
+                {
                     self.add_import_map(&text, &base);
                 }
             }

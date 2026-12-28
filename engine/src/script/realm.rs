@@ -3797,6 +3797,15 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    // eval and the Function constructors, which a policy without 'unsafe-eval' turns off
+    fn check_eval_policy(&mut self) -> Result<(), ScriptError> {
+        if let Err(message) = self.content_security_policy().eval() {
+            self.report(message.clone());
+            return Err(self.throw_error("EvalError", message));
+        }
+        Ok(())
+    }
+
     // a function from source text, as the Function constructor and on* attributes build one
     pub(super) fn compile_function_text(
         &mut self,
@@ -3842,6 +3851,7 @@ impl ScriptRuntime {
         scope: Option<ScopeRef>,
     ) -> Result<(Rc<Code>, ScopeRef), ScriptError> {
         self.check_string_compilation()?;
+        self.check_eval_policy()?;
         let script = super::parser::parse_eval_js(source, strict, context)
             .map_err(|error| self.throw_error("SyntaxError", error.message))?;
         let mut chain = Vec::new();
@@ -7640,10 +7650,7 @@ impl ScriptRuntime {
                     Some(body) => self.coerce_string(body.clone())?,
                     None => String::new(),
                 };
-                if let Err(message) = self.content_security_policy().eval() {
-                    self.report(message.clone());
-                    return Err(self.throw_error("EvalError", message));
-                }
+                self.check_eval_policy()?;
                 let is_async = matches!(
                     native,
                     Native::AsyncFunctionConstructor | Native::AsyncGeneratorFunctionConstructor
