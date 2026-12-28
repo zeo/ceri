@@ -6191,14 +6191,10 @@ unsafe fn try_fast_leaf_string_regexp(
                             ScriptRuntime::try_string_replace_text(method, text, needle, &rep_str)
                                 .map(Value::String)
                         }
-                        pat @ Value::Object(pat_h)
+                        pat @ Value::Object(_)
                             if rt.plain_regexp_data(heap, pat).is_some()
                                 && rt.regexp_proto_slot_intact(heap, 5, RM::Replace)
-                                && rt.regexp_flags_and_exec_intact(heap)
-                                && heap
-                                    .object_ref(pat_h)
-                                    .and_then(|o| o.plain_writable_last_index())
-                                    .is_some() =>
+                                && rt.regexp_flags_and_exec_intact(heap) =>
                         {
                             let subj = Value::String(text.clone());
                             let rep_v = Value::String(rep_str);
@@ -6222,14 +6218,9 @@ unsafe fn try_fast_leaf_string_regexp(
             }
             SM::Match if count_usize == 1 => {
                 let pat = &*stack_ptr.add(arg_start);
-                if let Value::Object(pat_h) = pat
-                    && let Some(data) = rt.plain_regexp_data(heap, pat)
+                if let Some(data) = rt.plain_regexp_data(heap, pat)
                     && !data.regex.flags.sticky
                     && rt.regexp_proto_slot_intact(heap, 3, RM::Match)
-                    && heap
-                        .object_ref(pat_h)
-                        .and_then(|o| o.plain_writable_last_index())
-                        .is_some()
                 {
                     rt.regexp_match_str(heap, pat, text).ok().flatten()
                 } else {
@@ -14408,6 +14399,38 @@ mod tests {
             .borrow()
             .element_text_content(out)
             .unwrap_or_default())
+    }
+
+    #[test]
+    fn regexp_calls_convert_an_object_index_once_and_propagate_its_exception() {
+        let out = run_js(
+            r#"
+            function exec(re) { return re.exec("aa") !== null; }
+            function test(re) { return re.test("aa"); }
+            const token = {};
+            let total = 0;
+            for (const call of [exec, test]) {
+                for (const re of [/a/g, /a/y, /a/]) {
+                    for (let i = 0; i < 32; i++) {
+                        re.lastIndex = 0;
+                        call(re);
+                    }
+                    re.lastIndex = { valueOf() { total++; return 0; } };
+                    if (!call(re)) throw new Error("expected a match");
+                    re.lastIndex = { valueOf() { total++; throw token; } };
+                    try {
+                        call(re);
+                        throw new Error("expected the conversion to throw");
+                    } catch (e) {
+                        if (e !== token) throw e;
+                    }
+                }
+            }
+            document.getElementById("out").textContent = String(total);
+            "#,
+        )
+        .unwrap();
+        assert_eq!(out, "12");
     }
 
     #[test]

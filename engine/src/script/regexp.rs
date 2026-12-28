@@ -248,9 +248,8 @@ impl ScriptRuntime {
         let ObjectClass::RegExp(data) = &borrowed.class else {
             return None;
         };
-        if !borrowed.is_plain_regexp_own() {
-            return None;
-        }
+        // converting an object in the last index can run script or throw
+        borrowed.plain_writable_last_index()?;
         borrowed
             .own_prototype()
             .is_some_and(|p| ObjectHandle::ptr_eq(p, &self.intrinsics.regexp_prototype))
@@ -630,15 +629,6 @@ impl ScriptRuntime {
             return Ok(None);
         };
         if !self.regexp_proto_slot_intact(heap, 0, RegExpMethod::Exec) {
-            return Ok(None);
-        }
-        let Value::Object(obj) = rx else {
-            return Ok(None);
-        };
-        let writable_li = unsafe { heap.object_ref(obj) }
-            .and_then(|o| o.plain_writable_last_index())
-            .is_some();
-        if !writable_li {
             return Ok(None);
         }
         if text.is_ascii_fast()
