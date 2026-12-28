@@ -901,7 +901,8 @@ fn messaging_shares_the_extension_router_without_granting_storage() {
                 ScriptTiming::Idle,
                 "const data = document.body.dataset;
                  data.access = [typeof chrome.storage, typeof chrome.permissions, typeof window.ceri,
-                     typeof chrome.alarms, typeof browser.alarms, chrome.runtime === browser.runtime].join();
+                     typeof chrome.alarms, typeof browser.alarms, typeof chrome.tabs,
+                     typeof browser.tabs, chrome.runtime === browser.runtime].join();
                  chrome.runtime.sendMessage({items: ['blue']}).then(reply => {
                      data.promise = [reply.id, reply.message.items[0], reply.count].join();
                  });",
@@ -923,7 +924,7 @@ fn messaging_shares_the_extension_router_without_granting_storage() {
             "const data = document.body.dataset;
              [data.access, data.promise, data.callback, typeof window.chrome, typeof window.ceri, typeof window.browser].join('|')"
         ).unwrap(),
-        "undefined,undefined,undefined,undefined,undefined,true|messenger,blue,0|both,read,7|undefined|undefined|undefined"
+        "undefined,undefined,undefined,undefined,undefined,undefined,undefined,true|messenger,blue,0|both,read,7|undefined|undefined|undefined"
     );
 }
 

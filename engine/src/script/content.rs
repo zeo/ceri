@@ -42,6 +42,9 @@ fn file_range(value: &str, len: usize) -> Option<std::ops::Range<usize>> {
 pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
     let mut commands = vec![
         "network.fetch",
+        "tabs.query",
+        "tabs.get",
+        "tabs.getCurrent",
         "permissions.getAll",
         "permissions.contains",
         "permissions.request",

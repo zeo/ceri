@@ -133,6 +133,52 @@
         listen("alarm", event => fire(listeners, event.payload));
     }
 
+    function tabQuery(input) {
+        if (!input || typeof input !== "object" || Array.isArray(input)) return;
+        const payload = Object.create(null);
+        for (const key of Object.keys(input)) {
+            const value = input[key];
+            if (value == null) continue;
+            if (key === "url" && Array.isArray(value)) {
+                const urls = [];
+                for (const url of value) {
+                    if (typeof url !== "string") return;
+                    urls.push(url);
+                }
+                payload.url = Object.setPrototypeOf(urls, null);
+                continue;
+            }
+            if (key === "url" || key === "title") {
+                if (typeof value !== "string") return;
+            } else if (key === "status") {
+                if (!["unloaded", "loading", "complete"].includes(value)) return;
+            } else if (key === "windowType") {
+                if (!["normal", "popup", "panel", "app", "devtools", "custom-tab"].includes(value)) return;
+            } else if (["groupId", "index", "splitViewId", "windowId"].includes(key)) {
+                const min = key === "windowId" ? -2 : key === "index" ? 0 : -1;
+                if (!Number.isInteger(value) || value < min || value > 0x7fffffff) return;
+            } else if (["active", "audible", "autoDiscardable", "currentWindow", "discarded",
+                        "frozen", "highlighted", "lastFocusedWindow", "muted", "pinned"].includes(key)) {
+                if (typeof value !== "boolean") return;
+            } else return;
+            payload[key] = value;
+        }
+        return payload;
+    }
+
+    function tabIdentifier(id) {
+        if (Number.isInteger(id) && id >= 0 && id <= 0x7fffffff) return id;
+    }
+
+    chrome.tabs = {
+        TAB_ID_NONE: -1,
+        TAB_INDEX_NONE: -1,
+        SPLIT_VIEW_ID_NONE: -1,
+        query: method("tabs.query", tabQuery),
+        get: method("tabs.get", tabIdentifier),
+        getCurrent: method("tabs.getCurrent")
+    };
+
     const action = manifest.action;
     if (action && typeof action === "object" && !Array.isArray(action)) {
         const clicks = new Set();
@@ -140,7 +186,7 @@
         function tab(tabId) {
             const payload = Object.create(null);
             if (tabId != null) {
-                if (!Number.isInteger(tabId) || tabId < 0 || tabId > 0x7fffffff) return;
+                if (tabIdentifier(tabId) === undefined) return;
                 payload.tabId = tabId;
             }
             return payload;

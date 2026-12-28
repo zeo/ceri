@@ -49,6 +49,14 @@ impl CommandRouter for Router {
                 assert_eq!(arg, json!({"origins": ["https://app.example/*"]}));
                 reply.send(Ok((call.command == "permissions.request").to_string()));
             }
+            "tabs.query" => {
+                assert_eq!(arg, json!({"active":true,"lastFocusedWindow":true}));
+                reply.send(Ok(json!([{"id":7}]).to_string()));
+            }
+            "tabs.getCurrent" => {
+                assert!(arg.is_null());
+                reply.send(Ok("null".into()));
+            }
             "action.getUserSettings" => {
                 assert!(arg.is_null());
                 reply.send(Ok(json!({"isOnToolbar":false}).to_string()));
@@ -350,6 +358,24 @@ fn popup_rejects_foreign_fetches_and_navigation_without_losing_its_document() {
             .evaluate_script("document.body.dataset.blocked")
             .unwrap(),
         "true,true,true"
+    );
+}
+
+#[test]
+fn popups_can_query_the_active_tab_but_have_no_tab_of_their_own() {
+    let (mut host, _) = open(
+        manifest(),
+        "<body>",
+        "const d = document.body.dataset;
+         chrome.tabs.query({active:true, lastFocusedWindow:true}, tabs => d.active = tabs[0].id);
+         browser.tabs.getCurrent().then(tab => d.current = typeof tab);",
+    );
+    host.browser_mut().pump().unwrap();
+    assert_eq!(
+        host.browser_mut()
+            .evaluate_script("[d.active,d.current,browser.tabs === chrome.tabs].join()")
+            .unwrap(),
+        "7,undefined,true"
     );
 }
 

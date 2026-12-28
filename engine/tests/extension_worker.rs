@@ -35,6 +35,23 @@ impl CommandRouter for Host {
                 assert_eq!(call.payload, r#""theme""#);
                 reply.send(Ok(r#"{"theme":"amber"}"#.into()));
             }
+            "tabs.query" => {
+                let query: Value = serde_json::from_str(&call.payload).unwrap();
+                assert_eq!(
+                    query,
+                    json!({"active": true, "currentWindow": true, "url": ["https://site.test/*"]})
+                );
+                reply.send(Ok(json!([{"id": 23}]).to_string()));
+            }
+            "tabs.get" => match call.payload.as_str() {
+                "23" => reply.send(Ok(json!({"id": 23}).to_string())),
+                "404" => reply.send(Err("Unknown tab".into())),
+                payload => panic!("unexpected tab id {payload}"),
+            },
+            "tabs.getCurrent" => {
+                assert_eq!(call.payload, "null");
+                reply.send(Ok("null".into()));
+            }
             "permissions.getAll" => {
                 assert_eq!(call.payload, "null");
                 reply.send(Ok(
@@ -392,6 +409,57 @@ fn toolbar_actions_deliver_the_clicked_tab_unless_a_popup_owns_the_click() {
         message(&mut worker, 1, "clicks");
         assert_eq!(host.responses.take(), [json!({"id": 1, "value": expected})]);
     }
+}
+
+#[test]
+fn workers_can_query_tabs_and_read_errors_without_the_tabs_permission() {
+    let (mut worker, host) = classic(
+        "const tabs = browser.tabs;
+         chrome.runtime.onMessage.addListener(async () => {
+             const urls = ['https://site.test/*'];
+             urls.toJSON = () => ['<all_urls>'];
+             let reads = 0;
+             const [active] = await tabs.query({
+                 get active() { reads++; return true; }, currentWindow: true, url: urls
+             });
+             const tab = await new Promise(done => chrome.tabs.get(active.id, done));
+             const current = await tabs.getCurrent();
+             const missing = await new Promise(done => tabs.get(404, () => {
+                 done(chrome.runtime.lastError.message);
+             }));
+             return [reads, tab.id, current === undefined, missing, !chrome.runtime.lastError,
+                     tabs.TAB_ID_NONE, tabs.SPLIT_VIEW_ID_NONE, tabs.TAB_INDEX_NONE];
+         });",
+    );
+    message(&mut worker, 1, "read");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":1, "value":[1, 23, true, "Unknown tab", true, -1, -1, -1]})]
+    );
+}
+
+#[test]
+fn tab_lookups_reject_invalid_filters_before_dispatch() {
+    let (mut worker, host) = classic(
+        "const tabs = chrome.tabs;
+         chrome.runtime.onMessage.addListener((message, sender, reply) => {
+             const invalid = [
+                 () => tabs.query(), () => tabs.query([]), () => tabs.query({wrong:true}),
+                 () => tabs.query({active: 1}), () => tabs.query({windowId: '4'}),
+                 () => tabs.query({status: 'loaded'}), () => tabs.query({title: []}),
+                 () => tabs.query({url: ['https://example.test/*', 8]}),
+                 () => tabs.query({index: 0.5}), () => tabs.query({groupId: -2}),
+                 () => tabs.getCurrent(0), () => tabs.get(), () => tabs.get(-1),
+                 () => tabs.get(2147483648), () => tabs.get(2, 3)
+             ];
+             reply(invalid.every(fn => {
+                 try { fn(); } catch (error) { return error instanceof TypeError; }
+                 return false;
+             }));
+         });",
+    );
+    message(&mut worker, 1, "invalid");
+    assert_eq!(host.responses.take(), [json!({"id": 1, "value": true})]);
 }
 
 #[test]
