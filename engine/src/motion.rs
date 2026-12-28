@@ -406,6 +406,16 @@ impl Motion {
             );
         let dirty = incremental
             .then(|| {
+                if self.nodes.is_empty()
+                    && !stylesheet.has_motion_rules()
+                    && !document.has_shadow_roots()
+                    && state.script_animations.is_empty()
+                    && self.structure == document.structural_stamp()
+                {
+                    // only a direct style write can introduce motion in this tree
+                    self.has_answers.clear();
+                    return Some(document.written_since(since).nodes);
+                }
                 let marks = (earlier.as_ref().map(|read| &read.5))
                     .zip(self.read.as_ref().map(|read| &read.5));
                 dirty_elements(
@@ -421,7 +431,6 @@ impl Motion {
         if dirty.is_none() {
             self.has_answers.clear();
         }
-        stylesheet.seed_has_answers(&mut self.has_answers, document, &state);
 
         // the cascades are read through the ones kept from layout to layout
         let _styles = crate::css::memoize_styles();
@@ -447,6 +456,7 @@ impl Motion {
         // custom properties cost a pass over the document, so only a page with elements that
         // can move pays for it
         if !candidates.is_empty() || (dirty.is_some() && !self.nodes.is_empty()) {
+            stylesheet.seed_has_answers(&mut self.has_answers, document, &state);
             stylesheet.populate_custom_properties(document, &mut state);
         }
         let last_custom = std::mem::replace(&mut self.custom, state.custom_properties.clone());

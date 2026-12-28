@@ -16450,6 +16450,10 @@ impl Stylesheet {
         })
     }
 
+    pub(crate) fn has_motion_rules(&self) -> bool {
+        self.indexes.has_motion
+    }
+
     // a cheap check before a full cascade: only rules that declare motion, or inline style
     pub(crate) fn may_animate_element(
         &self,

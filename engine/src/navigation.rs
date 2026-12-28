@@ -14424,6 +14424,79 @@ r.join('|')"#
     }
 
     #[test]
+    fn a_resize_and_the_first_inline_transition_settle_together() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+                #card { width: 40px; opacity: 1 }
+                body:has(.wide) #card { width: 120px }
+            </style>
+            <i id="flag"></i><main id="panel"><div id="card"></div></main>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        for (change, expected) in [
+            ("", "40,1"),
+            ("flag.className = 'wide'", "120,1"),
+            (
+                "panel.style.height = '80px';
+                 card.style.transition = 'opacity 100ms linear, width 100ms linear';
+                 card.style.opacity = 0",
+                "120,0.5",
+            ),
+            ("flag.className = ''", "80,0"),
+            ("", "40,0"),
+        ] {
+            browser.evaluate_script(change).unwrap();
+            browser.sample_transitions(viewport).unwrap();
+            browser.advance_time(50).unwrap();
+            browser.sample_transitions(viewport).unwrap();
+            let shown = browser
+                .evaluate_script("[card.offsetWidth, getComputedStyle(card).opacity].join()")
+                .unwrap();
+            assert_eq!(shown, expected, "{change}");
+        }
+    }
+
+    #[test]
+    fn a_subtree_or_a_sibling_can_start_the_first_motion() {
+        for (page, change) in [
+            (
+                r#"<style>@keyframes grow { from { width: 0 } }</style>
+                <main id="panel"></main><script>
+                    const branch = document.createElement('section');
+                    branch.innerHTML = '<div id="card" style="width: 100px; animation: grow 100ms linear"></div>';
+                </script>"#,
+                "panel.appendChild(branch)",
+            ),
+            (
+                r#"<style>
+                    #card { width: 0 }
+                    body:has(.wide) #card { width: 100px; transition: width 100ms linear }
+                </style><i id="flag"></i><div id="card"></div>"#,
+                "flag.className = 'wide'",
+            ),
+        ] {
+            let mut browser = Browser::new(bundle(page));
+            browser.navigate("https://app.ceri.invalid/").unwrap();
+            let viewport = Size {
+                width: 800.0,
+                height: 600.0,
+            };
+            browser.sample_transitions(viewport).unwrap();
+            browser.layout(viewport).unwrap();
+            browser.evaluate_script(change).unwrap();
+            browser.sample_transitions(viewport).unwrap();
+            browser.advance_time(50).unwrap();
+            browser.sample_transitions(viewport).unwrap();
+            let width = browser.evaluate_script("card.offsetWidth").unwrap();
+            assert_eq!(width, "50", "{change}");
+        }
+    }
+
+    #[test]
     fn an_animation_stops_with_its_box_and_plays_again_with_the_next() {
         let mut browser = Browser::new(bundle(
             r#"<style>@keyframes grow { from { width: 0 } } #box { width: 100px; opacity: .2; animation: grow 100ms linear }</style><div id="holder"><div id="box"></div></div><script>
