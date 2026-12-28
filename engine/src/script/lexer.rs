@@ -1253,6 +1253,8 @@ r""#
 
     #[test]
     fn string_literals_intern_short_unescaped_and_bound_table() {
+        use crate::script::JsStr;
+
         let mut lexer = Lexer::new(r#"'hello' "hello" 'a\x42' 'a\x42'"#);
         let first = match lexer.next_token().unwrap().kind {
             TokenKind::String(s) => s,
@@ -1262,7 +1264,7 @@ r""#
             TokenKind::String(s) => s,
             other => panic!("expected string, got {other:?}"),
         };
-        assert_eq!(first.as_raw_ptr(), second.as_raw_ptr());
+        assert!(JsStr::ptr_eq(&first, &second));
         let esc1 = match lexer.next_token().unwrap().kind {
             TokenKind::String(s) => s,
             other => panic!("expected string, got {other:?}"),
@@ -1271,7 +1273,7 @@ r""#
             TokenKind::String(s) => s,
             other => panic!("expected string, got {other:?}"),
         };
-        assert_ne!(esc1.as_raw_ptr(), esc2.as_raw_ptr());
+        assert!(!JsStr::ptr_eq(&esc1, &esc2));
 
         let long_lit = "x".repeat(65);
         let long_src = format!("'{long_lit}' '{long_lit}'");
@@ -1284,7 +1286,7 @@ r""#
             TokenKind::String(s) => s,
             other => panic!("expected string, got {other:?}"),
         };
-        assert_ne!(l1.as_raw_ptr(), l2.as_raw_ptr());
+        assert!(!JsStr::ptr_eq(&l1, &l2));
 
         // identifiers share the same 512-entry intern table
         let mut src = String::from("sharedId ");
@@ -1313,7 +1315,7 @@ r""#
             other => panic!("expected string, got {other:?}"),
         };
         assert_eq!(lexer.names.len(), 512);
-        assert_ne!(extra1.as_raw_ptr(), extra2.as_raw_ptr());
-        assert_eq!(id.as_raw_ptr(), shared.as_raw_ptr());
+        assert!(!JsStr::ptr_eq(&extra1, &extra2));
+        assert!(JsStr::ptr_eq(&id, &shared));
     }
 }

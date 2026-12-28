@@ -464,17 +464,20 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let shared = std::env::temp_dir().join(format!("ceri-open-inst-{}", std::process::id()));
-        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir(&shared).unwrap();
         let address = shared.join("instance.sock");
         let allow = |mode| {
             std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(mode)).unwrap();
         };
-        allow(0o777);
-        assert!(platform::private(&address).is_err());
-        allow(0o755);
-        assert!(platform::private(&address).is_ok());
-        assert!(platform::private(&std::env::temp_dir().join("instance.sock")).is_err());
-        let _ = std::fs::remove_dir_all(&shared);
+        for mode in [0o777, 0o1777] {
+            allow(mode);
+            assert!(platform::private(&address).is_err(), "{mode:o}");
+        }
+        for mode in [0o755, 0o700] {
+            allow(mode);
+            assert!(platform::private(&address).is_ok(), "{mode:o}");
+        }
+        std::fs::remove_dir(&shared).unwrap();
     }
 
     #[cfg(not(target_os = "windows"))]

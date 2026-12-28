@@ -8349,7 +8349,10 @@ b
             let moved = InputEvent::PointerMove { x: 5.0, y };
             host.input(moved).unwrap().link
         };
-        assert_eq!(link_at(10.0).as_deref(), Some("https://site.test/dir/one?a=1"));
+        assert_eq!(
+            link_at(10.0).as_deref(),
+            Some("https://site.test/dir/one?a=1")
+        );
         assert_eq!(link_at(30.0), None);
         assert_eq!(link_at(50.0).as_deref(), Some("https://other.test/"));
         assert_eq!(link_at(70.0), None);

@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::color_glyph::ColorGlyph;
 
@@ -17,8 +18,15 @@ pub(crate) struct AsciiMetrics {
     pub(crate) plain: bool,
 }
 
+// a cached bitmap can outlive the face whose address keyed it
+fn next_face_id() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 // glyph outlines and metrics read straight from an sfnt file, no shaping engine
 pub struct FontFace {
+    cache_id: usize,
     data: Arc<[u8]>,
     units_per_em: f32,
     // the @font-face size-adjust the em above was shrunk by, for the system rasterizer and the
@@ -189,6 +197,7 @@ impl FontFace {
             .map(Rc::new);
 
         Ok(Self {
+            cache_id: next_face_id(),
             data: data.into(),
             units_per_em,
             size_adjust: 1.0,
@@ -274,6 +283,7 @@ impl FontFace {
         };
         let base: &Self = self;
         let instance = Rc::new(Self {
+            cache_id: next_face_id(),
             data: base.data.clone(),
             cff: None,
             characters: base.characters.clone(),
@@ -2670,9 +2680,14 @@ impl FontSet {
         subpixel: f32,
         stroke: f32,
     ) -> Option<Rc<GlyphBitmap>> {
+        // bound pixels per em before fixed-point hinting and curve subdivision
+        let drawn = size * chosen.face.size_adjust;
+        if !(0.0..=f32::from(u16::MAX)).contains(&drawn) {
+            return None;
+        }
         let quarter = (((subpixel - subpixel.floor()) * 4.0).round() as u8) % 4;
         let key = GlyphKey {
-            face: Rc::as_ptr(&chosen.face) as usize,
+            face: chosen.face.cache_id,
             glyph,
             size: size.to_bits(),
             synthetic_bold: chosen.synthetic_bold,
@@ -2691,10 +2706,7 @@ impl FontSet {
                 // linux text takes freetype's light hinting as skia asks for it, so its heights
                 // sit on the pixel grid as chromium's do
                 let hinted = (cfg!(not(windows)) && stroke <= 0.0)
-                    .then(|| {
-                        let size = size * chosen.face.size_adjust;
-                        chosen.face.autohint()?.hint(glyph, &outline, size)
-                    })
+                    .then(|| chosen.face.autohint()?.hint(glyph, &outline, drawn))
                     .flatten();
                 let (outline, scale) = match hinted {
                     Some(hinted) => (hinted, 1.0),
@@ -2709,7 +2721,7 @@ impl FontSet {
                 if stroke > 0.0 {
                     rasterize_stroke(&outline, scale, subpixel, stroke)
                 } else if chosen.synthetic_bold {
-                    let growth = bold_growth(size * chosen.face.size_adjust);
+                    let growth = bold_growth(drawn);
                     rasterize_bold(&outline, scale, subpixel, growth)
                 } else {
                     rasterize(&outline, scale, subpixel)
@@ -2737,7 +2749,7 @@ impl FontSet {
         if stroke <= 0.0 && !chosen.synthetic_bold && drawn <= 256.0 {
             let quarter = (((subpixel - subpixel.floor()) * 4.0).round() as u8) % 4;
             let key = GlyphKey {
-                face: Rc::as_ptr(&chosen.face) as usize,
+                face: chosen.face.cache_id,
                 glyph,
                 size: size.to_bits(),
                 synthetic_bold: false,
@@ -2780,7 +2792,7 @@ impl FontSet {
         }
         let quarter = (((subpixel - subpixel.floor()) * 4.0).round() as u8) % 4;
         let key = GlyphKey {
-            face: Rc::as_ptr(&chosen.face) as usize,
+            face: chosen.face.cache_id,
             glyph,
             size: size.to_bits(),
             synthetic_bold: false,
@@ -3541,6 +3553,28 @@ pub(crate) mod tests {
             .map(u16::to_be_bytes)
             .concat();
         assert!(font_with_map(past_the_end).is_ok());
+    }
+
+    #[test]
+    fn glyph_cache_distinguishes_faces_at_the_same_address() {
+        let fonts = FontSet::builtin();
+        let mut chosen = ChosenFace {
+            face: Rc::new(fixture("ceri-test.ttf")),
+            synthetic_bold: false,
+            synthetic_italic: false,
+        };
+        let draw = |face: &ChosenFace| {
+            let glyph = face.face.glyph_for('A');
+            fonts.glyph_bitmap(face, glyph, 24.0, 0.0, 0.0).unwrap()
+        };
+        let first = draw(&chosen);
+        *Rc::get_mut(&mut chosen.face).unwrap() = fixture("ceri-test.ttf").adjusted(FaceAdjust {
+            size: Some(2.0),
+            ..FaceAdjust::default()
+        });
+        let second = draw(&chosen);
+        assert!(second.height > first.height);
+        assert!(Rc::ptr_eq(&second, &draw(&chosen)));
     }
 
     #[test]

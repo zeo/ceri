@@ -99,7 +99,7 @@ impl CommandReply {
         // a frozen page can accumulate large reads even from tiny requests
         if let (Some(bytes), Ok(text)) = (&self.storage_bytes, &result)
             && bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                     (n + text.len() <= STORAGE_QUEUE_BYTES).then_some(n + text.len())
                 })
                 .is_err()
