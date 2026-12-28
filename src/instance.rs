@@ -132,7 +132,14 @@ mod platform {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::Path;
-    use windows::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree,
+    };
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows::Win32::Security::{
+        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+    };
     use windows::Win32::Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, SECURITY_ANONYMOUS,
     };
@@ -140,6 +147,7 @@ mod platform {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
         PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     use windows::core::HSTRING;
 
@@ -206,6 +214,10 @@ mod platform {
             .security_qos_flags(SECURITY_ANONYMOUS.0)
             .open(address)
             .map_err(|error| error.to_string())?;
+        // any account can take the name before the first copy does
+        if !owned_by_user(&pipe).map_err(|error| error.message())? {
+            return Err("another account holds the pipe".to_string());
+        }
         let mut server = 0;
         // SAFETY: the handle is the open pipe
         if unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut server) }.is_ok()
@@ -214,6 +226,61 @@ mod platform {
             let _ = unsafe { AllowSetForegroundWindow(server) };
         }
         pipe.write_all(launch).map_err(|error| error.to_string())
+    }
+
+    // whether this account made the pipe; an elevated process owns what it makes as its
+    // administrators group, so the token's own default owner counts too
+    fn owned_by_user(pipe: &File) -> windows::core::Result<bool> {
+        let mut owner = PSID::default();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let mut token = HANDLE::default();
+        // SAFETY: the out pointers outlive the calls, the owner lies in the descriptor, which is
+        // freed after its last use, and each answer lies in a buffer that stays where it is
+        unsafe {
+            GetSecurityInfo(
+                HANDLE(pipe.as_raw_handle()),
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+            .ok()?;
+            let owned =
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).and_then(|()| {
+                    let user = token_information(token, TokenUser);
+                    let default = token_information(token, TokenOwner);
+                    let _ = CloseHandle(token);
+                    let (user, default) = (user?, default?);
+                    let user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+                    let default = (*default.as_ptr().cast::<TOKEN_OWNER>()).Owner;
+                    Ok(EqualSid(owner, user).is_ok() || EqualSid(owner, default).is_ok())
+                });
+            LocalFree(Some(HLOCAL(descriptor.0)));
+            owned
+        }
+    }
+
+    // a sid is at most 68 bytes, behind a pointer to it and its attributes
+    unsafe fn token_information(
+        token: HANDLE,
+        class: TOKEN_INFORMATION_CLASS,
+    ) -> windows::core::Result<Vec<u64>> {
+        let mut information = vec![0u64; 16];
+        let mut length = 0;
+        // SAFETY: the buffer is as long as it says
+        unsafe {
+            GetTokenInformation(
+                token,
+                class,
+                Some(information.as_mut_ptr().cast()),
+                (information.len() * 8) as u32,
+                &mut length,
+            )
+        }?;
+        Ok(information)
     }
 
     pub(super) fn bytes(part: &OsStr) -> Vec<u8> {
@@ -239,7 +306,7 @@ mod platform {
     use std::ffi::{OsStr, OsString};
     use std::io::Write;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -264,14 +331,11 @@ mod platform {
     // the runtime directory is private to its owner; the profile stands in when it is missing or
     // belongs to someone else, as WSLg's shared one can
     pub(super) fn address(profile: &Path, identifier: &str) -> PathBuf {
-        let owner = |path: &Path| std::fs::metadata(path).map(|metadata| metadata.uid()).ok();
+        let owned =
+            |path: &Path| std::fs::metadata(path).is_ok_and(|metadata| metadata.uid() == own_uid());
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .filter(|directory| {
-                directory.is_absolute()
-                    && owner(directory)
-                        .is_some_and(|uid| Some(uid) == owner(Path::new("/proc/self")))
-            });
+            .filter(|directory| directory.is_absolute() && owned(directory));
         let candidate = match &runtime {
             Some(directory) => directory.join(format!("ceri-{identifier}.sock")),
             None => profile.join("instance.sock"),
@@ -279,17 +343,44 @@ mod platform {
         if candidate.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH {
             return candidate;
         }
-        let fallback_dir = runtime.unwrap_or_else(std::env::temp_dir);
-        let hashed = hashed_socket(profile, identifier, &fallback_dir);
-        if hashed.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH {
-            hashed
-        } else {
-            hashed_socket(profile, identifier, &std::env::temp_dir())
+        // everyone can write to the temp directory, so the socket goes in one of its own there
+        let shared = std::env::temp_dir().join(format!("ceri-{}", own_uid()));
+        let hashed = runtime.map(|directory| hashed_socket(profile, identifier, &directory));
+        hashed
+            .filter(|path| path.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH)
+            .unwrap_or_else(|| hashed_socket(profile, identifier, &shared))
+    }
+
+    fn own_uid() -> u32 {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: it takes nothing and cannot fail
+        unsafe { geteuid() }
+    }
+
+    // whether another account could put a socket of its own at `address`
+    pub(super) fn private(address: &Path) -> Result<(), String> {
+        let directory = address.parent().ok_or("the socket has no directory")?;
+        match std::fs::DirBuilder::new().mode(0o700).create(directory) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error.to_string());
+            }
+            _ => {}
+        }
+        // a link to the directory is as good as the directory, if this account made it
+        let link = std::fs::symlink_metadata(directory).map_err(|error| error.to_string())?;
+        let target = std::fs::metadata(directory).map_err(|error| error.to_string())?;
+        let own = link.uid() == own_uid() && target.uid() == own_uid();
+        match own && target.is_dir() && target.mode() & 0o002 == 0 {
+            true => Ok(()),
+            false => Err(format!("{} is open to other accounts", directory.display())),
         }
     }
 
     pub(super) fn listen(address: &Path, on_launch: LaunchHandler) -> Result<(), String> {
         // holding the lock means any socket left here belongs to a copy that has exited
+        private(address)?;
         let _ = std::fs::remove_file(address);
         let listener = UnixListener::bind(address).map_err(|error| error.to_string())?;
         std::fs::set_permissions(address, std::fs::Permissions::from_mode(0o600))
@@ -308,6 +399,7 @@ mod platform {
     }
 
     pub(super) fn forward(address: &Path, launch: &[u8]) -> Result<(), String> {
+        private(address)?;
         let mut stream = UnixStream::connect(address).map_err(|error| error.to_string())?;
         stream.write_all(launch).map_err(|error| error.to_string())
     }
@@ -364,6 +456,25 @@ mod tests {
         assert!(decode(&launch).is_some());
         assert_eq!(decode(&launch[..launch.len() - 1]), None);
         assert_eq!(decode(&[]), None);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn a_socket_directory_open_to_other_accounts_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let shared = std::env::temp_dir().join(format!("ceri-open-inst-{}", std::process::id()));
+        std::fs::create_dir_all(&shared).unwrap();
+        let address = shared.join("instance.sock");
+        let allow = |mode| {
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o777);
+        assert!(platform::private(&address).is_err());
+        allow(0o755);
+        assert!(platform::private(&address).is_ok());
+        assert!(platform::private(&std::env::temp_dir().join("instance.sock")).is_err());
+        let _ = std::fs::remove_dir_all(&shared);
     }
 
     #[cfg(not(target_os = "windows"))]
