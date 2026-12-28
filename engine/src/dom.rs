@@ -1326,8 +1326,8 @@ impl Document {
                     self.has_bidi_content = true;
                 }
             }
-            NodeKind::Comment(_) => {}
-            NodeKind::Document | NodeKind::Fragment => {
+            NodeKind::Comment(_) | NodeKind::Fragment => {}
+            NodeKind::Document => {
                 self.selector_version = next_stamp();
             }
             NodeKind::Element(element) => {
@@ -2966,6 +2966,7 @@ impl Document {
             return None;
         }
         let root = self.allocate(NodeKind::Fragment);
+        self.selector_version = next_stamp();
         self.orphans.retain(|&orphan| orphan != root);
         self.shadow_roots.insert(host, root);
         self.shadow_hosts.insert(root, (host, open));
@@ -3629,7 +3630,12 @@ impl Document {
             return Vec::new();
         }
         let freed = self.subtree(id);
-        if freed.iter().any(|&node| !self.is_character_data(node)) {
+        // inserting a fragment moves its children and leaves an empty shell outside the tree
+        let empty_fragment = freed.len() == 1
+            && matches!(self.kind(id), Some(NodeKind::Fragment))
+            && self.shadow_host(id).is_none()
+            && self.template_of(id).is_none();
+        if !empty_fragment && freed.iter().any(|&node| !self.is_character_data(node)) {
             self.selector_version = next_stamp();
         }
         for &node in &freed {
@@ -5723,6 +5729,35 @@ mod tests {
         assert_eq!(document.inner_html(list), "<li>one</li><li></li>");
         assert_eq!(document.tree_order(first, second), Ordering::Less);
         assert_eq!(document.tree_order(text, list), Ordering::Greater);
+    }
+
+    #[test]
+    fn empty_and_drained_fragments_preserve_the_selector_version() {
+        let mut document = Document::new();
+        let initial = document.selector_version();
+        let empty = document.create_fragment();
+        assert_eq!(document.selector_version(), initial);
+        assert_eq!(document.free_tree(empty), vec![empty]);
+        assert_eq!(document.selector_version(), initial);
+
+        let fragment = document.create_fragment();
+        assert_eq!(fragment.index(), empty.index());
+        assert!(!document.contains(empty));
+        assert_eq!(document.selector_version(), initial);
+        let host = document.create_element("main");
+        assert_ne!(document.selector_version(), initial);
+        document.append_child(fragment, host).unwrap();
+        let before = document.selector_version();
+        document.append_child(document.root(), fragment).unwrap();
+        let inserted = document.selector_version();
+        assert_ne!(inserted, before);
+        assert_eq!(document.free_tree(fragment), vec![fragment]);
+        assert_eq!(document.selector_version(), inserted);
+
+        let shadow = document.attach_shadow(host, true).unwrap();
+        assert_eq!(shadow.index(), fragment.index());
+        assert!(!document.contains(fragment));
+        assert_ne!(document.selector_version(), inserted);
     }
 
     #[test]

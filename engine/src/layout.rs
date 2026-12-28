@@ -11137,6 +11137,7 @@ impl BoxInputs {
         (self.heights.0 == query.heights.0 || self.heights.0 == Some(ANY_DIM))
             && self.heights.1 == query.heights.1
             && self.heights.2 == query.heights.2
+            && self.open_height == query.open_height
             && (self.numbers[2] == ANY_DIM
                 || self.numbers[2] == query.numbers[2] && self.percent_width == query.percent_width)
             && self.numbers[3..7] == query.numbers[3..7]
@@ -11992,9 +11993,8 @@ fn drop_reached_answers(
     kept.forget_referring();
     // text and the style attribute are written with no change noted for a selector to ask after
     let subjects = stylesheet.unversioned_subjects(document, &written.nodes, kept.since);
-    let siblings =
-        stylesheet.restyled_by_selectors_with_paint(document, &subjects, &written, kept.since);
-    let Some((mut roots, paint_only)) = siblings else {
+    let siblings = stylesheet.selector_restyle_roots(document, &subjects, &written, kept.since);
+    let Some((mut roots, box_only)) = siblings else {
         kept.clear();
         return;
     };
@@ -12005,7 +12005,7 @@ fn drop_reached_answers(
     };
     roots.extend(shadowed);
     let restyles = !subjects.is_empty() || written.all().any(|node| document.is_element(node));
-    let mut paint_only = paint_only;
+    let mut box_only = box_only;
     if restyles && stylesheet.selector_reach() == SelectorReach::Anywhere {
         let written: Vec<NodeId> = subjects.iter().copied().chain(written.all()).collect();
         let since = kept.since;
@@ -12017,20 +12017,20 @@ fn drop_reached_answers(
             return;
         };
         if !reached.is_empty() {
-            roots.append(&mut paint_only);
+            roots.append(&mut box_only);
             roots.extend(reached);
         }
     }
     if stylesheet.unversioned_descendants() {
         roots.extend(subjects);
     }
-    if roots.is_empty() && paint_only.is_empty() {
+    if roots.is_empty() && box_only.is_empty() {
         return;
     }
     // one deep in the subtree of an element whose attribute changed has unwritten ones above it
     let mut stale = crate::hashing::HashSet::default();
     add_restyled(document, roots, &mut stale);
-    for node in paint_only {
+    for node in box_only {
         stale.insert(node);
         stale.extend(document.composed_ancestors(node));
         stale.extend(document.event_ancestors(node));
@@ -16890,9 +16890,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             }
             None => None,
         };
-        // the content layout serves only an item that ends as tall as its content, which a
-        // flex-basis need not leave it
+        // a definite height resolves percentages inside even when it equals the content height
         let reuse = !row
+            && item.open_main
             && available_cross.is_some()
             && item.layout.as_ref().is_some_and(|layout| {
                 (layout.rect.height - item.main_inner(row) - item.target).abs() <= 0.01
@@ -40931,6 +40931,86 @@ mod tests {
         assert!(
             KEPT.with(|kept| kept.borrow().boxes[&(b, None)][0].stamp) < document.change_stamp()
         );
+    }
+
+    #[test]
+    fn a_definite_flex_height_resolves_percentages_even_at_the_content_height() {
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        for width in ["auto", "100px"] {
+            let mut document = Document::parse_markup(
+                "<main><div><div style='height:100px'></div><div id=half></div></div></main>",
+            )
+            .unwrap();
+            let stylesheet = Stylesheet::parse(&format!(
+                "main {{ display:flex; flex-direction:column }} main > div {{ width:{width} }}
+                 #half {{ height:50% }} .fixed {{ height:100px }}"
+            ))
+            .unwrap();
+            let panel = document.find_element_by_selector("main").unwrap();
+            let half = document.find_element_by_id("half").unwrap();
+            for (key, value, height) in [
+                ("class", "", 0.0),
+                ("class", "fixed", 50.0),
+                ("class", "", 0.0),
+                ("style", "height:100px", 50.0),
+                ("style", "height:auto", 0.0),
+            ] {
+                document.set_attribute(panel, key, value.into());
+                let page = layout(&document, &stylesheet, viewport);
+                let child = find_node_box(&page.root, half).unwrap();
+                assert_eq!(child.rect.height, height, "{width} {key} {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_height_class_keeps_only_the_rows_independent_of_the_change() {
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        for (extra, tall, short) in [
+            ("", 10.0, 10.0),
+            (".short #row { height: 15px }", 10.0, 15.0),
+            (
+                ".short { --h: 16px } #row { height: var(--h, 10px) }",
+                10.0,
+                16.0,
+            ),
+            ("#row { height: inherit }", 100.0, 60.0),
+        ] {
+            let mut document = Document::parse_markup(
+                "<main id=panel><div id=row></div><div id=half></div></main>",
+            )
+            .unwrap();
+            let stylesheet = Stylesheet::parse(&format!(
+                "main {{ height: 100px }} .short {{ height: 60px }}
+                 #row {{ height: 10px }} #half {{ height: 50% }} {extra}"
+            ))
+            .unwrap();
+            let [panel, row, half] =
+                ["panel", "row", "half"].map(|id| document.find_element_by_id(id).unwrap());
+            layout(&document, &stylesheet, viewport);
+            let stamp = document.change_stamp();
+            for (class, height, percent) in [("short", short, 30.0), ("", tall, 50.0)] {
+                document.set_attribute(panel, "class", class.into());
+                let kept = layout(&document, &stylesheet, viewport);
+                let fresh = layout_afresh(&document, &stylesheet, viewport, &StyleState::default());
+                assert!(same_after_move(&fresh.root, &kept.root), "{extra}");
+                let size = |id| find_node_box(&kept.root, id).unwrap().rect.height;
+                assert_eq!((size(row), size(half)), (height, percent), "{extra}");
+                if extra.is_empty() {
+                    KEPT.with(|kept| {
+                        let kept = kept.borrow();
+                        let answer = &kept.boxes[&(row, None)][0];
+                        assert_eq!((answer.stamp, answer.pass), (stamp, kept.passes));
+                    });
+                }
+            }
+        }
     }
 
     // a box that places a float lays out each time, so the text after it still wraps around it

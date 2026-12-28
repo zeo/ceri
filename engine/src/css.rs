@@ -9689,6 +9689,8 @@ type ChangedKeys<'a> = HashMap<NodeId, Vec<&'a String>>;
 struct KeyUse {
     // the compounds that ask for the key and that rules style
     own: crate::hashing::HashSet<Asker>,
+    // the same where the rules only change the element's dimensions
+    sized: crate::hashing::HashSet<Asker>,
     // the same where the rules only paint the element's own box
     painted: crate::hashing::HashSet<Asker>,
     // those that ask for it of an element above the one they style, with that one
@@ -16910,15 +16912,15 @@ impl Stylesheet {
         // a written element for its siblings where a selector reads them sideways
         let mut subjects = self.unversioned_subjects(document, &written.nodes, since);
         extra_roots.extend(&subjects);
-        let Some((siblings, paint_only)) =
-            self.restyled_by_selectors_with_paint(document, &subjects, &written, since)
+        let Some((siblings, box_only)) =
+            self.selector_restyle_roots(document, &subjects, &written, since)
         else {
             entries.clear();
             answers.clear();
             return None;
         };
         extra_roots.extend(siblings);
-        let paint_only_set: crate::hashing::HashSet<NodeId> = paint_only.into_iter().collect();
+        let box_only_set: crate::hashing::HashSet<NodeId> = box_only.into_iter().collect();
         if self.selector_reach() == SelectorReach::Anywhere {
             subjects.extend(written.all());
             let kept = Some((&mut *answers, state));
@@ -16934,11 +16936,11 @@ impl Stylesheet {
             .nodes
             .iter()
             .chain(&extra_roots)
-            .chain(&paint_only_set))
+            .chain(&box_only_set))
         .copied()
         .collect();
         // for localized writes walk only the dirty subtrees instead of scanning every kept entry
-        if (written.nodes.len() + extra_roots.len() + paint_only_set.len()).saturating_mul(2)
+        if (written.nodes.len() + extra_roots.len() + box_only_set.len()).saturating_mul(2)
             < entries.len()
         {
             let mut visited = crate::hashing::HashSet::default();
@@ -16954,16 +16956,16 @@ impl Stylesheet {
                     true
                 });
             }
-            for node in paint_only_set {
+            for node in box_only_set {
                 entries.remove(&(node, 0));
             }
             return Some(reached);
         }
-        if extra_roots.is_empty() && paint_only_set.is_empty() {
+        if extra_roots.is_empty() && box_only_set.is_empty() {
             entries.retain(|(node, _), _| document.unwritten_chain_since(*node, since));
         } else {
             entries.retain(|(node, pseudo), _| {
-                if *pseudo == 0 && paint_only_set.contains(node) {
+                if *pseudo == 0 && box_only_set.contains(node) {
                     return false;
                 }
                 document.unwritten_chain_since(*node, since)
@@ -17505,13 +17507,13 @@ impl Stylesheet {
         written: &crate::dom::Written,
         since: u64,
     ) -> Option<Vec<NodeId>> {
-        let (mut roots, paint_only) =
-            self.restyled_by_selectors_with_paint(document, subjects, written, since)?;
-        roots.extend(paint_only);
+        let (mut roots, box_only) =
+            self.selector_restyle_roots(document, subjects, written, since)?;
+        roots.extend(box_only);
         Some(roots)
     }
 
-    pub(crate) fn restyled_by_selectors_with_paint(
+    pub(crate) fn selector_restyle_roots(
         &self,
         document: &Document,
         subjects: &[NodeId],
@@ -17519,10 +17521,10 @@ impl Stylesheet {
         since: u64,
     ) -> Option<(Vec<NodeId>, Vec<NodeId>)> {
         let mut roots = self.restyled_siblings(document, subjects, &written.relisted, since)?;
-        let mut paint_only = Vec::new();
+        let mut box_only = Vec::new();
         self.restyled_by_validity(document, written, &mut roots);
         if written.attributed.is_empty() {
-            return Some((roots, paint_only));
+            return Some((roots, box_only));
         }
         let attributed: crate::hashing::HashSet<NodeId> =
             written.attributed.iter().copied().collect();
@@ -17532,8 +17534,8 @@ impl Stylesheet {
                 changed.entry(node).or_default().extend(keys);
             }
         }
-        self.restyled_by_keys_with_paint(document, changed, &mut roots, &mut paint_only);
-        Some((roots, paint_only))
+        self.key_restyle_roots(document, changed, &mut roots, &mut box_only);
+        Some((roots, box_only))
     }
 
     fn restyled_by_validity(
@@ -17616,7 +17618,7 @@ impl Stylesheet {
             changed.entry(node).or_default().push(&key[0]);
         }
         let mut painted = Vec::new();
-        self.restyled_by_keys_with_paint(document, changed, &mut roots, &mut painted);
+        self.key_restyle_roots(document, changed, &mut roots, &mut painted);
         let asked_by_has = with_user_agent_sheet(|ua| {
             [self, ua].iter().any(|sheet| {
                 sheet.has_anchors.as_ref().is_none_or(|anchors| {
@@ -17645,17 +17647,17 @@ impl Stylesheet {
         changed: ChangedKeys<'_>,
         roots: &mut Vec<NodeId>,
     ) {
-        let mut paint_only = Vec::new();
-        self.restyled_by_keys_with_paint(document, changed, roots, &mut paint_only);
-        roots.extend(paint_only);
+        let mut box_only = Vec::new();
+        self.key_restyle_roots(document, changed, roots, &mut box_only);
+        roots.extend(box_only);
     }
 
-    fn restyled_by_keys_with_paint(
+    fn key_restyle_roots(
         &self,
         document: &Document,
         changed: HashMap<NodeId, Vec<&String>>,
         roots: &mut Vec<NodeId>,
-        paint_only: &mut Vec<NodeId>,
+        box_only: &mut Vec<NodeId>,
     ) {
         with_user_agent_sheet(|ua| {
             for (&node, keys) in &changed {
@@ -17675,6 +17677,27 @@ impl Stylesheet {
                     roots.push(node);
                     continue;
                 }
+                if uses.iter().any(|used| used.sized.iter().any(asks)) {
+                    // children already check the space their parent offers them on each layout
+                    if keys
+                        .iter()
+                        .all(|key| key.as_str() == "[class]" || key.starts_with("class:"))
+                        && uses
+                            .iter()
+                            .all(|used| used.below.is_empty() && !used.painted.iter().any(asks))
+                        && !sizes_inherited()
+                        && !document.has_shadow_roots()
+                        && !self.has_attr_functions
+                        && !self.reads_container_sizes()
+                        && !self.has_motion_rules()
+                        && self.reach.max(ua.reach) == SelectorReach::Subtree
+                    {
+                        box_only.push(node);
+                    } else {
+                        roots.push(node);
+                    }
+                    continue;
+                }
                 // what is in an element painted anew keeps its look unless it inherits it
                 let takes_on = |node: NodeId| {
                     let inline = document.element(node).and_then(|it| it.attr("style"));
@@ -17689,7 +17712,7 @@ impl Stylesheet {
                         roots.push(node);
                         continue;
                     }
-                    paint_only.push(node);
+                    box_only.push(node);
                 }
                 let below: crate::hashing::HashSet<&Fit> = uses
                     .iter()
@@ -17709,7 +17732,7 @@ impl Stylesheet {
                     let reached = below.iter().any(|fit| fit.could_fit(element, changed));
                     if paints && !(reached && document.hosts_shadow(inner)) && !takes_on(inner) {
                         if reached {
-                            paint_only.push(inner);
+                            box_only.push(inner);
                         }
                         return true;
                     }
@@ -17745,9 +17768,20 @@ impl Stylesheet {
             let mut uses: HashMap<String, KeyUse> = HashMap::default();
             for rule in &self.rules {
                 let paints = only_paints_a_box(rule);
+                let sizes = rule.declarations.iter().all(|decl| {
+                    matches!(
+                        decl.property.as_str(),
+                        "width"
+                            | "height"
+                            | "min-width"
+                            | "min-height"
+                            | "max-width"
+                            | "max-height"
+                    )
+                });
                 for selector in rule.selectors.iter() {
-                    let paints = paints && !selector_contains_pseudo_element(selector);
-                    selector.key_uses(&mut uses, paints);
+                    let element = !selector_contains_pseudo_element(selector);
+                    selector.key_uses(&mut uses, paints && element, sizes && element);
                 }
             }
             let scopes = self.scope_chains.iter().flatten();
@@ -21254,7 +21288,7 @@ impl Selector {
         }
     }
 
-    fn key_uses(&self, uses: &mut HashMap<String, KeyUse>, paints: bool) {
+    fn key_uses(&self, uses: &mut HashMap<String, KeyUse>, paints: bool, sizes: bool) {
         // the keys asked for above, with what asks for them
         let mut above: Vec<(String, Asker)> = Vec::new();
         for (index, part) in self.parts.iter().enumerate() {
@@ -21280,6 +21314,8 @@ impl Selector {
                     let used = uses.entry(key.clone()).or_default();
                     let own = if paints {
                         &mut used.painted
+                    } else if sizes {
+                        &mut used.sized
                     } else {
                         &mut used.own
                     };
