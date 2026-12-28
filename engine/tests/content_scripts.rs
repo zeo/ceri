@@ -348,6 +348,133 @@ fn isolated_worlds_share_markup_but_keep_their_own_globals_wrappers_and_prototyp
 }
 
 #[test]
+fn an_extension_route_changes_the_page_address_and_back_restores_each_world() {
+    let (mut browser, _) = open(
+        r#"<button id="go">Go</button><script>
+            const data = document.body.dataset;
+            history.replaceState({kind:'home'}, '', '/home');
+            document.addEventListener('click', () => {
+                data.page = [location.pathname, history.state?.kind, history.length, navigation.currentEntry.index].join();
+                history.replaceState({kind:'changed'}, '', '/news/weekly');
+            });
+            addEventListener('popstate', e => {
+                data.pop = [location.pathname, e.state?.kind, history.state === e.state].join();
+            });
+        </script>"#,
+        |_| {
+            vec![script(
+                "reader",
+                ScriptTiming::Start,
+                r#"document.addEventListener('click', () => {
+                const data = document.body.dataset;
+                data.before = [location.pathname, history.state?.kind, history.length].join();
+                history.pushState({kind:'news'}, '', '/news');
+                history.state.kind = 'local';
+                data.now = [location.pathname, history.state.kind, navigation.currentEntry.index].join();
+                setTimeout(() => {
+                    data.later = [location.pathname, history.state?.kind, history.length, navigation.currentEntry.index].join();
+                }, 10);
+            }, true);
+            addEventListener('popstate', e => {
+                const data = document.body.dataset;
+                data.world = [location.pathname, e.state?.kind, history.state === e.state].join();
+                if (e.state) e.state.kind = 'extension';
+            });"#,
+            )]
+        },
+    );
+    browser.click_id("go").unwrap();
+    browser.advance_time(30).unwrap();
+    assert_eq!(
+        browser
+            .evaluate_script("[data.before, data.now, data.page, data.later].join('|')")
+            .unwrap(),
+        "/home,home,1|/news,local,1|/news,news,2,1|/news/weekly,changed,2,1"
+    );
+    assert_eq!(browser.current_url().unwrap().path(), "/news/weekly");
+    assert_eq!(browser.history().len(), 2);
+    assert!(browser.back().unwrap());
+    assert_eq!(browser.current_url().unwrap().path(), "/home");
+    assert_eq!(
+        browser
+            .evaluate_script("[data.pop, data.world, history.state.kind].join('|')")
+            .unwrap(),
+        "/home,home,true|/home,home,true|home"
+    );
+    assert!(browser.forward().unwrap());
+    assert_eq!(
+        browser
+            .evaluate_script("[data.pop, data.world].join('|')")
+            .unwrap(),
+        "/news/weekly,changed,true|/news/weekly,changed,true"
+    );
+}
+
+#[test]
+fn separate_extensions_see_each_others_entries_and_can_traverse_them() {
+    let (mut browser, _) = open("<body><p>home</p></body>", |_| {
+        vec![
+            script(
+                "first",
+                ScriptTiming::End,
+                "history.pushState('first', '', '/one');
+                 navigation.updateCurrentEntry({state: {name: 'note'}});
+                 addEventListener('popstate', () => {
+                     document.body.dataset.back = [location.pathname, history.state,
+                         navigation.currentEntry.getState()?.name].join();
+                 });",
+            ),
+            script(
+                "second",
+                ScriptTiming::End,
+                "document.body.dataset.note = [location.pathname, history.state,
+                     navigation.currentEntry.getState()?.name].join();
+                 history.pushState('second', '', '/two');
+                 setTimeout(() => history.back(), 50);",
+            ),
+        ]
+    });
+    assert_eq!(
+        browser
+            .evaluate_script("[document.body.dataset.note, location.pathname, history.state, history.length].join('|')")
+            .unwrap(),
+        "/one,first,note|/two|second|3"
+    );
+    browser.advance_time(80).unwrap();
+    assert_eq!(browser.current_url().unwrap().path(), "/one");
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "[document.body.dataset.back, navigation.currentEntry.getState()?.name].join('|')"
+            )
+            .unwrap(),
+        "/one,first,note|note"
+    );
+}
+
+#[test]
+fn an_isolated_timer_can_navigate_the_tab_and_cannot_rewrite_another_origin() {
+    let (mut browser, _) = open("<p>news</p>", |_| {
+        vec![script(
+            "reader",
+            ScriptTiming::End,
+            r#"try { history.pushState(null, '', 'https://other.test/'); }
+               catch (e) { document.title = e.name; }
+               setTimeout(() => location.assign('/next'), 45);"#,
+        )]
+    });
+    assert_eq!(
+        browser.evaluate_script("document.title").unwrap(),
+        "SecurityError"
+    );
+    browser.advance_time(80).unwrap();
+    assert_eq!(browser.current_url().unwrap().path(), "/next");
+    assert_eq!(browser.history().len(), 2);
+    assert!(browser.back().unwrap());
+    assert_eq!(browser.current_url().unwrap().path(), "/");
+}
+
+#[test]
 fn click_listeners_share_cancellation_and_get_local_event_and_node_wrappers() {
     let (mut browser, _) = open(
         r#"<input type=checkbox id=box onclick="document.body.dataset.calls += 'i'">

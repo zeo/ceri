@@ -474,6 +474,11 @@ impl ScriptRuntime {
     // the entries the host has for this document's site; the objects of those that stay do too
     pub(crate) fn set_navigation_entries(&mut self, records: Vec<EntryRecord>, offset: usize) {
         let _heap = heap::enter(self.heap_id);
+        for world in &mut self.content_worlds {
+            world
+                .runtime
+                .set_navigation_entries(records.clone(), offset);
+        }
         let old = std::mem::take(&mut self.navigation.entries);
         self.navigation.entries = records
             .into_iter()
@@ -533,6 +538,109 @@ impl ScriptRuntime {
             })
     }
 
+    pub(super) fn inherit_history(&mut self, page: &Self) -> Result<(), ScriptError> {
+        let history = page.history.borrow();
+        self.set_history_position(history.length, history.index);
+        let entries = page
+            .navigation
+            .entries
+            .iter()
+            .map(|entry| entry.record.borrow().clone())
+            .collect();
+        self.set_navigation_entries(entries, page.navigation.offset);
+        let state = {
+            let _heap = heap::enter(page.heap_id);
+            clone_for_storage(&history.state)?
+        };
+        let _heap = heap::enter(self.heap_id);
+        self.history.borrow_mut().state = state.into_value()?;
+        Ok(())
+    }
+
+    pub(crate) fn restore_history_entry(
+        &mut self,
+        url: &AppUrl,
+        state: &HistoryState,
+    ) -> Result<(), ScriptError> {
+        self.set_location(url.clone());
+        self.set_history_state(state)?;
+        for world in &mut self.content_worlds {
+            world.runtime.restore_history_entry(url, state)?;
+        }
+        Ok(())
+    }
+
+    fn record_history_entry(
+        &mut self,
+        url: &AppUrl,
+        state: &HistoryState,
+        replace: bool,
+    ) -> Result<Vec<Rc<Entry>>, ScriptError> {
+        self.set_history_state(state)?;
+        self.set_location(url.clone());
+        self.ensure_entries();
+        let entry = Entry::new(state.record(url.clone(), true));
+        let index = self.entry_index();
+        if replace {
+            Ok(vec![std::mem::replace(
+                &mut self.navigation.entries[index],
+                entry,
+            )])
+        } else {
+            let dropped = self.navigation.entries.split_off(index + 1);
+            self.navigation.entries.push(entry);
+            let mut history = self.history.borrow_mut();
+            history.index += 1;
+            history.length = history.index + 1;
+            Ok(dropped)
+        }
+    }
+
+    fn mirror_navigation(&mut self, request: &NavigationRequest) -> Result<(), ScriptError> {
+        match request {
+            NavigationRequest::PushState { url, state }
+            | NavigationRequest::ReplaceState { url, state } => {
+                let replace = matches!(request, NavigationRequest::ReplaceState { .. });
+                for old in self.record_history_entry(url, state, replace)? {
+                    *old.object.borrow_mut() = None;
+                }
+            }
+            NavigationRequest::UpdateEntry { entry } => self.mirror_entry_state(entry),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn mirror_entry_state(&mut self, record: &EntryRecord) {
+        if let Some(entry) = self
+            .navigation
+            .entries
+            .iter()
+            .find(|e| e.record.borrow().id == record.id)
+        {
+            entry.record.borrow_mut().state = record.state.clone();
+        }
+    }
+
+    // share serialized state between worlds before the next listener runs, never js objects
+    pub(super) fn take_content_navigation(&mut self, index: usize) -> Result<(), ScriptError> {
+        let source = &mut self.content_worlds[index].runtime;
+        let history = std::mem::take(&mut source.pending_history);
+        for request in history {
+            self.mirror_navigation(&request)?;
+            for (other, world) in self.content_worlds.iter_mut().enumerate() {
+                if other != index {
+                    world.runtime.mirror_navigation(&request)?;
+                }
+            }
+            self.queue_navigation(request);
+        }
+        if let Some(request) = self.content_worlds[index].runtime.pending_navigation.take() {
+            self.queue_navigation(request);
+        }
+        Ok(())
+    }
+
     // moves the document to a url and state at once and has the host record the entry
     pub(super) fn update_history(
         &mut self,
@@ -544,29 +652,16 @@ impl ScriptRuntime {
         if replace {
             state.key.clone_from(&from.record.borrow().key);
         }
-        self.set_history_state(&state)?;
-        self.set_location(url.clone());
-        let entry = Entry::new(state.record(url.clone(), true));
-        let index = self.entry_index();
-        let dropped = if replace {
-            vec![std::mem::replace(
-                &mut self.navigation.entries[index],
-                entry,
-            )]
+        let dropped = self.record_history_entry(&url, &state, replace)?;
+        let request = if replace {
+            NavigationRequest::ReplaceState { url, state }
         } else {
-            let dropped = self.navigation.entries.split_off(index + 1);
-            self.navigation.entries.push(entry);
-            let mut history = self.history.borrow_mut();
-            history.index += 1;
-            history.length = history.index + 1;
-            dropped
+            NavigationRequest::PushState { url, state }
         };
-        let reference = url.to_string();
-        self.queue_navigation(if replace {
-            NavigationRequest::ReplaceState { reference, state }
-        } else {
-            NavigationRequest::PushState { reference, state }
-        });
+        for world in &mut self.content_worlds {
+            world.runtime.mirror_navigation(&request)?;
+        }
+        self.queue_navigation(request);
         if !self.navigation.seen.get() {
             return Ok(());
         }
@@ -1069,6 +1164,9 @@ impl ScriptRuntime {
             return;
         }
         record.state = state;
+        for world in &mut self.content_worlds {
+            world.runtime.mirror_entry_state(&record);
+        }
         let request = NavigationRequest::UpdateEntry {
             entry: record.clone(),
         };

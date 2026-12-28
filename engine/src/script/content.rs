@@ -416,7 +416,12 @@ impl ScriptRuntime {
                 };
                 if let Err(error) = world
                     .runtime
-                    .install_extension_runtime(&world.id, &script.manifest)
+                    .inherit_history(self)
+                    .and_then(|_| {
+                        world
+                            .runtime
+                            .install_extension_runtime(&world.id, &script.manifest)
+                    })
                     .and_then(|_| {
                         world.install_apis(
                             provider,
@@ -506,8 +511,8 @@ impl ScriptRuntime {
     pub(super) fn drain_content_scripts(&mut self) -> Result<bool, ScriptError> {
         let mut ran = false;
         let mut inserted = Vec::new();
-        for world in &mut self.content_worlds {
-            let runtime = &mut world.runtime;
+        for index in 0..self.content_worlds.len() {
+            let runtime = &mut self.content_worlds[index].runtime;
             if runtime.has_mutations() || runtime.mutation_records_waiting() {
                 if let Err(error) = runtime.drain_microtasks() {
                     runtime.report(error.to_string());
@@ -516,6 +521,7 @@ impl ScriptRuntime {
                 ran = true;
             }
             inserted.append(&mut runtime.content_insertions);
+            self.take_content_navigation(index)?;
         }
         ran |= self.drain_content_images();
         self.run_element_reactions()?;

@@ -2041,6 +2041,10 @@ impl ScriptRuntime {
             .expect("a new event is unshared")
             .time_stamp = source.time_stamp;
         for (name, value) in source.fields.borrow().iter() {
+            if source.trusted && source.interface == "PopStateEvent" && name == "state" {
+                event.set_field(name, self.history.borrow().state.clone());
+                continue;
+            }
             let projected = match value {
                 Value::Undefined
                 | Value::Null
@@ -2222,6 +2226,8 @@ impl ScriptRuntime {
                         Ok(invoked) => heard |= invoked,
                         Err(error) => runtime.report_exception(error),
                     }
+                    drop(_heap);
+                    self.take_content_navigation(*index)?;
                     let mut state = event.state.borrow_mut();
                     let other = copy.state.borrow();
                     state.canceled |= other.canceled;

@@ -2859,11 +2859,11 @@ pub(crate) enum NavigationRequest {
         state: HistoryState,
     },
     PushState {
-        reference: String,
+        url: AppUrl,
         state: HistoryState,
     },
     ReplaceState {
-        reference: String,
+        url: AppUrl,
         state: HistoryState,
     },
     // the entry's navigation state changed where it is
@@ -6713,6 +6713,9 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn set_history_position(&mut self, length: usize, index: usize) {
+        for world in &mut self.content_worlds {
+            world.runtime.set_history_position(length, index);
+        }
         let mut history = self.history.borrow_mut();
         history.length = length;
         history.index = index;
@@ -7196,11 +7199,13 @@ impl ScriptRuntime {
         self.observers_took = observed.elapsed();
         let _profile = crate::profile::scope("script: workers");
         self.pump_workers()?;
-        for world in &mut self.content_worlds {
+        for index in 0..self.content_worlds.len() {
+            let world = &mut self.content_worlds[index];
             match world.runtime.advance(milliseconds, one_frame) {
                 Ok(count) => executed += count,
                 Err(error) => world.runtime.report(error.to_string()),
             }
+            self.take_content_navigation(index)?;
         }
         if !self.content_worlds.is_empty() {
             self.drain_microtasks()?;
@@ -8505,11 +8510,13 @@ impl ScriptRuntime {
             + self.pump_notices()?
             + self.pump_media()
             + self.settle_async_waits();
-        for world in &mut self.content_worlds {
+        for index in 0..self.content_worlds.len() {
+            let world = &mut self.content_worlds[index];
             match world.pump() {
                 Ok(count) => processed += count,
                 Err(error) => world.runtime.report(error.to_string()),
             }
+            self.take_content_navigation(index)?;
         }
         self.drain_microtasks()?;
         Ok(processed + self.present_offscreens())

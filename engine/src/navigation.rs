@@ -7548,12 +7548,12 @@ impl Browser {
                 HistoryCommit::Push { state },
                 redirect_depth + 1,
             ),
-            NavigationRequest::PushState { reference, state } => {
-                self.apply_state_navigation(reference, state, false)?;
+            NavigationRequest::PushState { url, state } => {
+                self.apply_state_navigation(url, state, false)?;
                 Ok(NavigationStatus::Loaded)
             }
-            NavigationRequest::ReplaceState { reference, state } => {
-                self.apply_state_navigation(reference, state, true)?;
+            NavigationRequest::ReplaceState { url, state } => {
+                self.apply_state_navigation(url, state, true)?;
                 Ok(NavigationStatus::Loaded)
             }
             NavigationRequest::UpdateEntry { entry } => {
@@ -7629,20 +7629,12 @@ impl Browser {
 
     fn apply_state_navigation(
         &mut self,
-        reference: String,
+        url: AppUrl,
         state: HistoryState,
         replace_history: bool,
     ) -> Result<(), NavigationError> {
-        let base = self.current_url.clone().ok_or(NavigationError::NoPage)?;
-        let url = base.resolve(&reference)?;
+        // the script already changed the address and each world's copy of history.state
         let document_id = self.current_document_id.ok_or(NavigationError::NoPage)?;
-        {
-            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-            page.runtime.set_location(url.clone());
-            page.runtime
-                .set_history_state(&state)
-                .map_err(|error| NavigationError::Script(error.to_string()))?;
-        }
         let commit = if replace_history {
             HistoryCommit::Replace { state }
         } else {
@@ -7664,11 +7656,10 @@ impl Browser {
         let old = self.current_url.replace(url.clone());
         {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
-            page.runtime.set_location(url);
             page.runtime
                 .set_history_position(self.history.len(), target);
             page.runtime
-                .set_history_state(state)
+                .restore_history_entry(&url, state)
                 .map_err(|error| NavigationError::Script(error.to_string()))?;
             let intercepted = page
                 .runtime
