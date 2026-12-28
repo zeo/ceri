@@ -1679,12 +1679,11 @@ fn run_live_engine_worker(
                 fresh = true;
             }
         }
-        let skip_pre_tick = is_explicit_advance
-            || (fresh
-                && ((host.is_dirty() && nav_at.elapsed() < frame_wait && command.is_none())
-                    || command
-                        .as_ref()
-                        .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }))));
+        let skip_pre_tick = fresh
+            && ((host.is_dirty() && nav_at.elapsed() < frame_wait && command.is_none())
+                || command
+                    .as_ref()
+                    .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. })));
         // the frame of the turn the page has just taken
         let in_turn = matches!(command, Some(EngineWorkerCommand::Render { .. }))
             && offered.is_some_and(|(at, within)| at.elapsed() < within + LONG_TURN);
@@ -1695,7 +1694,10 @@ fn run_live_engine_worker(
             let gone = last_tick.elapsed().as_millis() as u64;
             last_tick += Duration::from_millis(gone);
             // until the page first shows, its timers are not charged for what loading it took
-            let elapsed = if fresh {
+            let elapsed = if is_explicit_advance {
+                // settle time the script already observed before stepping the virtual clock
+                0
+            } else if fresh {
                 gone.min(waited.max(50))
             } else {
                 gone
@@ -10730,6 +10732,41 @@ b
         }
         worker.shutdown();
         assert_eq!(answer, "true,true");
+    }
+
+    #[test]
+    fn advancing_a_live_worker_skips_intervals_missed_during_script_execution() {
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 240.0,
+                height: 160.0,
+            },
+            || Ok(Browser::new(bundle("<p>timers</p>"))),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        worker.navigate("https://app.ceri.invalid/").unwrap();
+        wait_for(&mut worker, |event| match event {
+            EngineWorkerEvent::Navigated { result, .. } => Some(result.unwrap()),
+            _ => None,
+        });
+        worker
+            .evaluate(
+                "let ticks = 0, atTimeout = -1;
+                 const timer = setInterval(() => ticks++, 1);
+                 const until = performance.now() + 80;
+                 while (performance.now() < until) {}
+                 setTimeout(() => { clearInterval(timer); atTimeout = ticks; }, 0);",
+            )
+            .unwrap();
+        worker.input(InputEvent::AdvanceTime(250)).unwrap();
+        let asked = worker.evaluate("atTimeout").unwrap();
+        let count = wait_for(&mut worker, |event| match event {
+            EngineWorkerEvent::Evaluated { id, result } if id == asked => Some(result.unwrap()),
+            _ => None,
+        });
+        worker.shutdown();
+        assert_eq!(count, "1");
     }
 
     #[test]
