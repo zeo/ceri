@@ -3,7 +3,7 @@
 
 use crate::css::Color;
 use crate::font::{FontFace, rasterize};
-use crate::image::Image;
+use crate::image::{Image, MAX_RASTER_PIXELS, check_dimensions};
 
 // a glyph drawn in its own colours, placed like a coverage bitmap
 #[derive(Clone, Debug, PartialEq)]
@@ -119,25 +119,36 @@ fn render_layers(
     foreground: Color,
 ) -> Option<ColorGlyph> {
     let scale = size / face.units_per_em();
-    let rendered = layers
-        .iter()
-        .filter_map(|&(layer, palette)| {
-            let coverage = rasterize(&face.outline(layer)?, scale, subpixel)?;
-            Some((coverage, palette_color(face, palette, foreground)))
-        })
-        .collect::<Vec<_>>();
+    let mut rendered = Vec::new();
+    let mut pixels = 0;
+    for &(layer, palette) in layers {
+        let Some(coverage) = face
+            .outline(layer)
+            .and_then(|outline| rasterize(&outline, scale, subpixel))
+        else {
+            continue;
+        };
+        pixels += coverage.coverage.len();
+        if pixels > MAX_RASTER_PIXELS {
+            return None;
+        }
+        rendered.push((coverage, palette_color(face, palette, foreground)));
+    }
     let left = rendered.iter().map(|(bitmap, _)| bitmap.left).min()?;
     let top = rendered.iter().map(|(bitmap, _)| bitmap.top).min()?;
     let right = rendered
         .iter()
-        .map(|(bitmap, _)| bitmap.left + bitmap.width as i32)
+        .map(|(bitmap, _)| i64::from(bitmap.left) + bitmap.width as i64)
         .max()?;
     let bottom = rendered
         .iter()
-        .map(|(bitmap, _)| bitmap.top + bitmap.height as i32)
+        .map(|(bitmap, _)| i64::from(bitmap.top) + bitmap.height as i64)
         .max()?;
-    let (width, height) = ((right - left) as usize, (bottom - top) as usize);
-    let mut image = Image::new(width as u32, height as u32);
+    // layers small on their own may sit far apart
+    let width = u32::try_from(right - i64::from(left)).ok()?;
+    let height = u32::try_from(bottom - i64::from(top)).ok()?;
+    check_dimensions(width, height).ok()?;
+    let mut image = Image::new(width, height);
     for (bitmap, color) in rendered {
         for row in 0..bitmap.height {
             for column in 0..bitmap.width {
@@ -157,8 +168,8 @@ fn render_layers(
     Some(ColorGlyph {
         left,
         top,
-        width,
-        height,
+        width: width as usize,
+        height: height as usize,
         pixels: image.pixels,
     })
 }
@@ -224,12 +235,12 @@ fn bitmap(face: &FontFace, glyph: u16, size: f32) -> Option<ColorGlyph> {
         };
         let image = crate::png::decode_png(png).ok()?;
         let scale = size / f32::from(ppem.max(1));
-        return Some(scaled(
+        return scaled(
             &image,
             scale,
             f32::from(bearing_x) * scale,
             f32::from(bearing_y) * scale,
-        ));
+        );
     }
     None
 }
@@ -261,12 +272,7 @@ fn sbix(face: &FontFace, glyph: u16, size: f32) -> Option<ColorGlyph> {
     let scale = size / f32::from(ppem.max(1));
     // the origin offsets place the image's bottom left corner from the glyph origin
     let top = f32::from(origin_y) + image.height as f32;
-    Some(scaled(
-        &image,
-        scale,
-        f32::from(origin_x) * scale,
-        top * scale,
-    ))
+    scaled(&image, scale, f32::from(origin_x) * scale, top * scale)
 }
 
 // whether a strike suits a size better than the one chosen so far: the smallest at or above
@@ -280,11 +286,13 @@ fn closer_strike(ppem: u16, current: u16, size: f32) -> bool {
     }
 }
 
-// an image resampled by a factor, with its top-left corner at a bearing from the pen
-fn scaled(image: &Image, scale: f32, left: f32, top: f32) -> ColorGlyph {
-    let width = ((image.width as f32 * scale).round() as usize).max(1);
-    let height = ((image.height as f32 * scale).round() as usize).max(1);
-    let mut pixels = Vec::with_capacity(width * height);
+// an image resampled by a factor, with its top-left corner at a bearing from the pen, or none
+// when that would be too large
+fn scaled(image: &Image, scale: f32, left: f32, top: f32) -> Option<ColorGlyph> {
+    let width = ((image.width as f32 * scale).round() as u32).max(1);
+    let height = ((image.height as f32 * scale).round() as u32).max(1);
+    check_dimensions(width, height).ok()?;
+    let mut pixels = Vec::with_capacity(width as usize * height as usize);
     for row in 0..height {
         for column in 0..width {
             let source_x = ((column as f32 + 0.5) / scale) as u32;
@@ -295,13 +303,13 @@ fn scaled(image: &Image, scale: f32, left: f32, top: f32) -> ColorGlyph {
             ));
         }
     }
-    ColorGlyph {
+    Some(ColorGlyph {
         left: left.round() as i32,
         top: -top.round() as i32,
-        width,
-        height,
+        width: width as usize,
+        height: height as usize,
         pixels,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -363,6 +371,52 @@ mod tests {
                 .iter()
                 .all(|pixel| *pixel == Color::rgba(0, 0, 255, 255))
         );
+    }
+
+    #[test]
+    fn a_layered_glyph_whose_layers_sit_too_far_apart_is_left_out() {
+        let square = |left: i16| {
+            let mut glyph = [1, left, 0, left + 10, 10, 3, 0]
+                .map(i16::to_be_bytes)
+                .concat();
+            glyph.extend([1; 4]);
+            glyph.extend(
+                [left, 10, 0, -10, 0, 0, 10, 0]
+                    .map(i16::to_be_bytes)
+                    .concat(),
+            );
+            glyph
+        };
+        let glyf = [square(-32_000), square(32_000)].concat();
+        let end = glyf.len() as u16 / 2;
+        // glyph 0 is empty, and glyph 1's layers are itself and glyph 2
+        let loca = [0, 0, end / 2, end].map(u16::to_be_bytes).concat();
+        let mut maxp = vec![0; 32];
+        maxp[..6].copy_from_slice(&[0, 1, 0, 0, 0, 3]);
+        let colr = [0_u16, 1, 0, 14, 0, 20, 2, 1, 0, 2, 1, 0xffff, 2, 0xffff];
+        let colr = colr.map(u16::to_be_bytes).concat();
+        let face = FontFace::parse(crate::font::tests::synthetic_font_with(vec![
+            (b"glyf", glyf),
+            (b"loca", loca),
+            (b"maxp", maxp),
+            (b"COLR", colr),
+        ]))
+        .expect("the font parses");
+        let draw = |size: f32| render(&face, 1, size, 0.0, Color::BLACK);
+        assert!(draw(100.0).expect("the glyph draws").width > 6_000);
+        assert!(draw(1_000.0).is_none());
+        assert!(draw(1.0e30).is_none());
+    }
+
+    #[test]
+    fn bitmaps_are_not_scaled_past_what_an_image_may_be() {
+        let face = fixture();
+        for character in ['\u{25CF}', '\u{2605}'] {
+            let glyph = face.glyph_for(character);
+            for size in [1.0e6, 1.0e30] {
+                assert!(render(&face, glyph, size, 0.0, Color::BLACK).is_none());
+            }
+        }
     }
 
     #[test]

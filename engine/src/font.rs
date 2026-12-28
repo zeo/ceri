@@ -8,7 +8,7 @@ use crate::color_glyph::ColorGlyph;
 
 const MAX_COMPOSITE_DEPTH: u8 = 5;
 const MAX_CONTOUR_POINTS: usize = 20_000;
-const MAX_GLYPH_PIXELS: usize = 4_000_000;
+pub(crate) const MAX_GLYPH_PIXELS: usize = 4_000_000;
 
 // cached ascii glyph ids, advance units, and whether default latin shaping is a no-op
 pub(crate) struct AsciiMetrics {
@@ -972,9 +972,9 @@ fn coverage_bitmap(segments: &[Segment]) -> Option<GlyphBitmap> {
     }
     let left = minimum.0.floor();
     let top = minimum.1.floor();
-    let width = (maximum.0.ceil() - left).max(1.0) as usize + 1;
-    let height = (maximum.1.ceil() - top).max(1.0) as usize + 1;
-    if width * height > MAX_GLYPH_PIXELS {
+    let width = ((maximum.0.ceil() - left).max(1.0) as usize).saturating_add(1);
+    let height = ((maximum.1.ceil() - top).max(1.0) as usize).saturating_add(1);
+    if width.saturating_mul(height) > MAX_GLYPH_PIXELS {
         return None;
     }
     Some(GlyphBitmap {
@@ -2732,7 +2732,9 @@ impl FontSet {
         stroke: f32,
     ) -> Option<Rc<GlyphBitmap>> {
         #[cfg(windows)]
-        if stroke <= 0.0 && !chosen.synthetic_bold && size <= 256.0 {
+        let drawn = size * chosen.face.size_adjust;
+        #[cfg(windows)]
+        if stroke <= 0.0 && !chosen.synthetic_bold && drawn <= 256.0 {
             let quarter = (((subpixel - subpixel.floor()) * 4.0).round() as u8) % 4;
             let key = GlyphKey {
                 face: Rc::as_ptr(&chosen.face) as usize,
@@ -2752,7 +2754,7 @@ impl FontSet {
                     &chosen.face,
                     &dwrite,
                     glyph,
-                    size * chosen.face.size_adjust,
+                    drawn,
                     f32::from(quarter) / 4.0,
                     chosen.synthetic_italic,
                 )
@@ -3174,6 +3176,10 @@ fn read_character_map(data: &[u8], cmap: usize) -> Result<BTreeMap<u32, u16>, St
     }
 }
 
+// how many codes the segments or groups of a map may cover in all: every one there is, which
+// only ones that overlap could pass
+const MOST_CODES: usize = 0x11_0000;
+
 fn read_character_map_format4(data: &[u8], subtable: usize) -> Result<BTreeMap<u32, u16>, String> {
     let segment_bytes = read_u16(data, subtable + 6).map_err(|error| error.to_string())?;
     let segments = usize::from(segment_bytes / 2);
@@ -3182,11 +3188,16 @@ fn read_character_map_format4(data: &[u8], subtable: usize) -> Result<BTreeMap<u
     let deltas = starts + segments * 2;
     let ranges = deltas + segments * 2;
     let mut characters = BTreeMap::new();
+    let mut codes = 0;
     for segment in 0..segments {
         let end = read_u16(data, ends + segment * 2).map_err(|error| error.to_string())?;
         let start = read_u16(data, starts + segment * 2).map_err(|error| error.to_string())?;
         if start > end {
             continue;
+        }
+        codes += usize::from(end - start) + 1;
+        if codes > MOST_CODES {
+            return Err("cmap segments overlap".to_string());
         }
         let delta = read_u16(data, deltas + segment * 2).map_err(|error| error.to_string())?;
         let range_offset_position = ranges + segment * 2;
@@ -3224,7 +3235,7 @@ fn read_character_map_format6(data: &[u8], subtable: usize) -> Result<BTreeMap<u
         let glyph = read_u16(data, subtable + 10 + usize::from(index) * 2)
             .map_err(|error| error.to_string())?;
         if glyph != 0 {
-            characters.insert(u32::from(first + index), glyph);
+            characters.insert(u32::from(first) + u32::from(index), glyph);
         }
     }
     Ok(characters)
@@ -3233,6 +3244,7 @@ fn read_character_map_format6(data: &[u8], subtable: usize) -> Result<BTreeMap<u
 fn read_character_map_format12(data: &[u8], subtable: usize) -> Result<BTreeMap<u32, u16>, String> {
     let groups = read_u32(data, subtable + 12).ok_or("cmap format 12 has no group count")?;
     let mut characters = BTreeMap::new();
+    let mut codes = 0;
     for index in 0..groups as usize {
         let group = subtable + 16 + index * 12;
         let start = read_u32(data, group).ok_or("cmap group has no start")?;
@@ -3241,8 +3253,12 @@ fn read_character_map_format12(data: &[u8], subtable: usize) -> Result<BTreeMap<
         if end < start || end - start > 0x10_000 {
             continue;
         }
+        codes += (end - start) as usize + 1;
+        if codes > MOST_CODES {
+            return Err("cmap groups overlap".to_string());
+        }
         for code in start..=end {
-            let mapped = glyph + (code - start);
+            let mapped = glyph.saturating_add(code - start);
             if mapped <= u32::from(u16::MAX) && mapped != 0 {
                 characters.insert(code, mapped as u16);
             }
@@ -3345,7 +3361,7 @@ pub(crate) mod tests {
         synthetic_font_with(Vec::new())
     }
 
-    fn synthetic_font_with(extra: Vec<(&[u8; 4], Vec<u8>)>) -> Vec<u8> {
+    pub(crate) fn synthetic_font_with(extra: Vec<(&[u8; 4], Vec<u8>)>) -> Vec<u8> {
         let head = {
             let mut table = vec![0_u8; 54];
             table[18..20].copy_from_slice(&1000_u16.to_be_bytes());
@@ -3469,6 +3485,74 @@ pub(crate) mod tests {
             (100.0, 0.0)
         );
         assert!(outline.contours[0].iter().all(|point| point.on_curve));
+    }
+
+    fn font_with_map(subtable: Vec<u8>) -> Result<FontFace, String> {
+        let mut cmap = [0_u16, 1, 3, 10].map(u16::to_be_bytes).concat();
+        cmap.extend(12_u32.to_be_bytes());
+        cmap.extend(subtable);
+        FontFace::parse(synthetic_font_with(vec![(b"cmap", cmap)]))
+    }
+
+    #[test]
+    fn a_character_map_covers_no_more_than_every_code() {
+        let groups = |count: u32, start: &dyn Fn(u32) -> u32| {
+            let mut subtable = [12_u16, 0].map(u16::to_be_bytes).concat();
+            subtable.extend([0, 0, count].map(u32::to_be_bytes).concat());
+            for index in 0..count {
+                let start = start(index);
+                subtable.extend([start, start + 0xffff, 1].map(u32::to_be_bytes).concat());
+            }
+            subtable
+        };
+        let whole = font_with_map(groups(17, &|index| index << 16)).expect("a whole map");
+        assert_eq!(whole.glyph_for('A'), 66);
+        assert!(font_with_map(groups(1500, &|_| 0)).is_err());
+
+        let segments = |count: u16| {
+            let mut subtable = [4_u16, 0, 0, count * 2, 0, 0, 0]
+                .map(u16::to_be_bytes)
+                .concat();
+            for value in [0xfffe_u16, 0, 0, 0] {
+                subtable.extend(value.to_be_bytes().repeat(usize::from(count)));
+                if value == 0xfffe {
+                    subtable.extend([0, 0]);
+                }
+            }
+            subtable
+        };
+        assert_eq!(
+            font_with_map(segments(1)).expect("a map").glyph_for('A'),
+            65
+        );
+        assert!(font_with_map(segments(32_767)).is_err());
+
+        let past_the_end = [6_u16, 14, 0, 0xffff, 2, 1, 1]
+            .map(u16::to_be_bytes)
+            .concat();
+        assert!(font_with_map(past_the_end).is_ok());
+    }
+
+    #[test]
+    fn glyphs_too_large_to_draw_are_left_out() {
+        let adjust = |size: f32| {
+            let adjust = FaceAdjust {
+                size: Some(size),
+                ..FaceAdjust::default()
+            };
+            Rc::new(fixture("ceri-test.ttf").adjusted(adjust))
+        };
+        let fonts = FontSet::builtin();
+        for (size, drawn) in [(1.0, true), (10_000.0, false), (1.0e30, false)] {
+            let chosen = ChosenFace {
+                face: adjust(size),
+                synthetic_bold: false,
+                synthetic_italic: false,
+            };
+            let glyph = chosen.face.glyph_for('A');
+            let bitmap = fonts.text_glyph(&chosen, glyph, 200.0, 0.0, 0.0);
+            assert_eq!(bitmap.is_some(), drawn, "size-adjust {size}");
+        }
     }
 
     #[test]

@@ -1389,7 +1389,16 @@ pub(crate) fn lookup_glyph_offsets(
 pub(crate) struct Shaper<'a> {
     face: &'a FontFace,
     data: &'a [u8],
+    // how many glyphs multiple substitutions may still add to the run
+    room: Cell<usize>,
+    // how many lookups contexts may still apply inside it
+    nested: Cell<usize>,
 }
+
+// the most a font may grow a run and work on it, by its characters and at least, as harfbuzz
+// holds it
+const GROWTH: (usize, usize) = (64, 16_384);
+const NESTED_LOOKUPS: (usize, usize) = (1024, 16_384);
 
 const MAX_SHAPED_GLYPHS: usize = 4096;
 
@@ -1445,6 +1454,8 @@ impl<'a> Shaper<'a> {
         Self {
             face,
             data: face.data(),
+            room: Cell::new(GROWTH.1),
+            nested: Cell::new(NESTED_LOOKUPS.1),
         }
     }
 
@@ -1452,6 +1463,9 @@ impl<'a> Shaper<'a> {
     // order, zero turning one off and higher values picking alternates; the glyphs come back in
     // logical order too
     pub(crate) fn shape(&self, characters: &[char], overrides: &[Feature]) -> Vec<ShapedGlyph> {
+        let most = |(each, least): (usize, usize)| (characters.len() * each).max(least);
+        self.room.set(most(GROWTH));
+        self.nested.set(most(NESTED_LOOKUPS));
         let ascii = characters
             .iter()
             .any(|c| c.is_ascii())
@@ -1657,6 +1671,8 @@ impl<'a> Shaper<'a> {
                 )?;
                 let sequence = subtable + usize::from(u16_at(data, subtable + 6 + covered * 2)?);
                 let count = usize::from(u16_at(data, sequence)?);
+                self.room
+                    .set(self.room.get().checked_sub(count.saturating_sub(1))?);
                 let orig = glyphs[index];
                 let replacement = (0..count)
                     .map(|position| {
@@ -1925,6 +1941,10 @@ impl<'a> Shaper<'a> {
             if target_pos >= glyphs.len() {
                 continue;
             }
+            let Some(left) = self.nested.get().checked_sub(1) else {
+                break;
+            };
+            self.nested.set(left);
             if let Some((kind, flag, mark_filter_set, subtables)) =
                 lookup_table_info(data, gsub, lookup, 7)
             {
@@ -2862,6 +2882,7 @@ impl<'a> Shaper<'a> {
                     }
                 }
                 4 => {
+                    let mut bases = Preceding::default();
                     for index in 1..len {
                         let mark = glyphs[index].glyph;
                         if !lookup.filter.may_contain(mark)
@@ -2871,9 +2892,8 @@ impl<'a> Shaper<'a> {
                             continue;
                         }
                         // scan backward over marks to the preceding base glyph
-                        let Some(base_idx) = (0..index)
-                            .rev()
-                            .find(|&i| !gdef.is_mark(data, glyphs[i].glyph))
+                        let Some(base_idx) =
+                            bases.before(index, |i| !gdef.is_mark(data, glyphs[i].glyph))
                         else {
                             continue;
                         };
@@ -2893,6 +2913,7 @@ impl<'a> Shaper<'a> {
                     }
                 }
                 5 => {
+                    let mut bases = Preceding::default();
                     for index in 1..len {
                         let mark = glyphs[index].glyph;
                         if !lookup.filter.may_contain(mark)
@@ -2901,9 +2922,8 @@ impl<'a> Shaper<'a> {
                         {
                             continue;
                         }
-                        let Some(lig_idx) = (0..index)
-                            .rev()
-                            .find(|&i| !gdef.is_mark(data, glyphs[i].glyph))
+                        let Some(lig_idx) =
+                            bases.before(index, |i| !gdef.is_mark(data, glyphs[i].glyph))
                         else {
                             continue;
                         };
@@ -2930,6 +2950,7 @@ impl<'a> Shaper<'a> {
                     }
                 }
                 6 => {
+                    let mut visible = Preceding::default();
                     for index in 1..len {
                         let mark1 = glyphs[index].glyph;
                         if !lookup.filter.may_contain(mark1)
@@ -2939,20 +2960,13 @@ impl<'a> Shaper<'a> {
                             continue;
                         }
                         // scan backward for the immediately preceding visible mark before any base
-                        let mut prev_mark = None;
-                        for cand in (0..index).rev() {
-                            let cg = glyphs[cand].glyph;
-                            if can_skip
-                                && gdef.skipped(data, lookup.flag, lookup.mark_filter_set, cg)
-                            {
-                                continue;
-                            }
-                            if gdef.is_mark(data, cg) {
-                                prev_mark = Some(cand);
-                            }
-                            break;
-                        }
-                        let Some(mark2_idx) = prev_mark else {
+                        let Some(mark2_idx) = visible
+                            .before(index, |i| {
+                                let (flag, set) = (lookup.flag, lookup.mark_filter_set);
+                                !(can_skip && gdef.skipped(data, flag, set, glyphs[i].glyph))
+                            })
+                            .filter(|&i| gdef.is_mark(data, glyphs[i].glyph))
+                        else {
                             continue;
                         };
                         // marks belonging to different components of the same ligature do not stack
@@ -3017,6 +3031,25 @@ impl<'a> Shaper<'a> {
             }
         }
         rtl_x
+    }
+}
+
+// the last glyph of a kind before each place asked about, in rising order; what is found is
+// kept, so a run of many marks is looked over once and not again for each of them
+#[derive(Default)]
+struct Preceding {
+    looked: usize,
+    found: Option<usize>,
+}
+
+impl Preceding {
+    fn before(&mut self, index: usize, wanted: impl Fn(usize) -> bool) -> Option<usize> {
+        self.found = (self.looked..index)
+            .rev()
+            .find(|&at| wanted(at))
+            .or(self.found);
+        self.looked = index;
+        self.found
     }
 }
 
@@ -4167,6 +4200,57 @@ mod tests {
         out.extend(cov);
         out.extend(set);
         out
+    }
+
+    #[test]
+    fn a_font_grows_a_run_only_so_far() {
+        // lookup 0: 1 -> 3000 times 1
+        let covered = build_cov_f1(&[1]);
+        let mut multiple = Vec::new();
+        for value in [1, 8, 1, 8 + covered.len() as u16] {
+            push_u16(&mut multiple, value);
+        }
+        multiple.extend(&covered);
+        push_u16(&mut multiple, 3000);
+        (0..3000).for_each(|_| push_u16(&mut multiple, 1));
+        // lookup 1: a context that applies lookup 0 to its one glyph ten thousand times
+        let records = 10_000;
+        let mut context = Vec::new();
+        for value in [3, 1, records, 8 + records * 4] {
+            push_u16(&mut context, value);
+        }
+        (0..records * 2).for_each(|_| push_u16(&mut context, 0));
+        context.extend(&covered);
+        let gsub = build_ot_layout(
+            *b"latn",
+            &[(*b"calt", vec![1])],
+            &[(2, 0, vec![multiple]), (5, 0, vec![context])],
+        );
+        let face = build_test_font(&[(b'a' as u16, 1)], &[500, 500], None, Some(gsub), None);
+        let shaper = Shaper::new(&face);
+        let grown = 1 + GROWTH.1 / 2999 * 2999;
+        for _ in 0..2 {
+            assert_eq!(shaper.shape(&['a'], &[]).len(), grown);
+        }
+    }
+
+    #[test]
+    fn a_run_of_marks_is_looked_over_once() {
+        let looked = Cell::new(0);
+        let mut bases = Preceding::default();
+        for index in 1..1000 {
+            let found = bases.before(index, |at| {
+                looked.set(looked.get() + 1);
+                at == 3 || at == 500
+            });
+            let expected = match index {
+                ..4 => None,
+                4..501 => Some(3),
+                _ => Some(500),
+            };
+            assert_eq!(found, expected);
+        }
+        assert_eq!(looked.get(), 999);
     }
 
     #[test]

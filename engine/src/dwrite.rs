@@ -246,7 +246,10 @@ fn texture(analysis: &IDWriteGlyphRunAnalysis, kind: DWRITE_TEXTURE_TYPE) -> Opt
     } else {
         1
     };
-    let mut coverage = vec![0; width.checked_mul(height)?.checked_mul(channels)?];
+    let pixels = width
+        .checked_mul(height)
+        .filter(|&pixels| pixels <= crate::font::MAX_GLYPH_PIXELS)?;
+    let mut coverage = vec![0; pixels * channels];
     unsafe { analysis.CreateAlphaTexture(kind, &bounds, &mut coverage) }.ok()?;
     Some(GlyphBitmap {
         left: bounds.left,
