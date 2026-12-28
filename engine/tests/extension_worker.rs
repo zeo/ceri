@@ -37,6 +37,36 @@ impl CommandRouter for Host {
                 assert_eq!(call.payload, r#""theme""#);
                 reply.send(Ok(r#"{"theme":"amber"}"#.into()));
             }
+            "scripting.registerContentScripts" => {
+                let scripts: Value = serde_json::from_str(&call.payload).unwrap();
+                assert_eq!(
+                    scripts,
+                    json!([{"id":"menu", "matches":["https://site.test/*"], "js":["menu.js"],
+                            "css":["style.css"], "runAt":"document_start", "allFrames":true,
+                            "matchOriginAsFallback":true, "persistAcrossSessions":false,
+                            "excludeMatches":["https://site.test/skip"], "world":"MAIN"}])
+                );
+                reply.send(Ok("null".into()));
+            }
+            "scripting.getRegisteredContentScripts" => {
+                assert_eq!(call.payload, "{}");
+                reply.send(Ok(json!([{"id":"menu"}]).to_string()));
+            }
+            "scripting.updateContentScripts" => {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&call.payload).unwrap(),
+                    json!([{"id":"menu","world":"ISOLATED"}])
+                );
+                reply.send(Ok("null".into()));
+            }
+            "scripting.unregisterContentScripts" => {
+                if call.payload == "{}" {
+                    reply.send(Ok("null".into()));
+                } else {
+                    assert_eq!(call.payload, r#"{"ids":["missing"]}"#);
+                    reply.send(Err("Unknown script".into()));
+                }
+            }
             "tabs.sendMessage" => {
                 let args: Value = serde_json::from_str(&call.payload).unwrap();
                 if args["tabId"] == 99 {
@@ -492,6 +522,62 @@ fn toolbar_actions_deliver_the_clicked_tab_unless_a_popup_owns_the_click() {
         message(&mut worker, 1, "clicks");
         assert_eq!(host.responses.take(), [json!({"id": 1, "value": expected})]);
     }
+}
+
+#[test]
+fn workers_register_scripts_only_with_the_scripting_permission() {
+    let (mut unapproved, host) = classic(
+        "chrome.runtime.onMessage.addListener(() => Promise.resolve(typeof chrome.scripting))",
+    );
+    message(&mut unapproved, 1, "read");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":1, "value":"undefined"})]
+    );
+
+    let code = r#"
+        const api = chrome.scripting;
+        chrome.runtime.onMessage.addListener(async () => {
+            const matches = ["https://site.test/*"];
+            matches.toJSON = () => ["<all_urls>"];
+            let reads = 0;
+            const registered = await api.registerContentScripts([{
+                id: "menu", matches, get js() { reads++; return ["menu.js"]; },
+                css: ["style.css"], runAt: "document_start", world: "MAIN",
+                allFrames: true, matchOriginAsFallback: true, persistAcrossSessions: false,
+                excludeMatches: ["https://site.test/skip"]
+            }]);
+            const [entry] = await api.getRegisteredContentScripts();
+            const updated = await new Promise(done =>
+                browser.scripting.updateContentScripts([{id: entry.id, world: "ISOLATED"}], done)
+            );
+            const missing = await new Promise(done => api.unregisterContentScripts(
+                {ids: ["missing"]}, () => done(chrome.runtime.lastError.message)
+            ));
+            await api.unregisterContentScripts();
+            let refused = 0;
+            for (const bad of [() => api.registerContentScripts({}),
+                    () => api.registerContentScripts([{id:"a", js:[3]}]),
+                    () => api.updateContentScripts([{id:"a", world:"custom"}]),
+                    () => api.getRegisteredContentScripts({ids:"menu"}),
+                    () => api.unregisterContentScripts({bad:true})]) {
+                try { bad(); } catch (e) { if (e instanceof TypeError) refused++; }
+            }
+            return [reads, entry.id, registered === undefined, updated === undefined, missing,
+                !chrome.runtime.lastError, refused];
+        });
+    "#;
+    let (mut worker, host) = start(
+        &[("worker.js", code)],
+        false,
+        json!({"permissions":["scripting"]}),
+    )
+    .unwrap();
+    message(&mut worker, 2, "read");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":2, "value":[1,"menu",true,true,"Unknown script",true,5]})]
+    );
 }
 
 #[test]

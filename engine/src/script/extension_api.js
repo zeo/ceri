@@ -63,6 +63,16 @@
         };
     }
 
+    function strings(values) {
+        if (!Array.isArray(values)) return;
+        const copy = [];
+        for (const value of values) {
+            if (typeof value !== "string") return;
+            copy.push(value);
+        }
+        return Object.setPrototypeOf(copy, null);
+    }
+
     function permissions(input) {
         if (!input || typeof input !== "object" || Array.isArray(input)) return;
         const payload = Object.create(null);
@@ -70,13 +80,9 @@
             if (key !== "origins" && key !== "permissions") return;
             const values = input[key];
             if (values == null) continue;
-            if (!Array.isArray(values)) return;
-            const copy = [];
-            for (const value of values) {
-                if (typeof value !== "string") return;
-                copy.push(value);
-            }
-            payload[key] = Object.setPrototypeOf(copy, null);
+            const copy = strings(values);
+            if (!copy) return;
+            payload[key] = copy;
         }
         return payload;
     }
@@ -95,6 +101,58 @@
     listen("permissions.removed", event => fire(removed, event.payload));
 
     const manifest = runtime.getManifest();
+    if (manifest.manifest_version === 3 && manifest.permissions?.includes("scripting")) {
+        function scripts(input) {
+            if (!Array.isArray(input)) return;
+            const result = [];
+            for (const entry of input) {
+                if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
+                const copy = Object.create(null);
+                for (const key of Object.keys(entry)) {
+                    let value = entry[key];
+                    if (value == null) continue;
+                    if (key === "id") {
+                        if (typeof value !== "string") return;
+                    } else if (["matches", "excludeMatches", "css", "js"].includes(key)) {
+                        value = strings(value);
+                        if (!value) return;
+                    } else if (["allFrames", "matchOriginAsFallback", "persistAcrossSessions"].includes(key)) {
+                        if (typeof value !== "boolean") return;
+                    } else if (key === "runAt") {
+                        if (!["document_start", "document_end", "document_idle"].includes(value)) return;
+                    } else if (key === "world") {
+                        if (value !== "MAIN" && value !== "ISOLATED") return;
+                    } else return;
+                    copy[key] = value;
+                }
+                if (copy.id === undefined) return;
+                result.push(copy);
+            }
+            return Object.setPrototypeOf(result, null);
+        }
+
+        function scriptFilter(input) {
+            const filter = Object.create(null);
+            if (input == null) return filter;
+            if (typeof input !== "object" || Array.isArray(input)) return;
+            for (const key of Object.keys(input)) {
+                if (key !== "ids") return;
+                const ids = input[key];
+                if (ids == null) continue;
+                filter.ids = strings(ids);
+                if (!filter.ids) return;
+            }
+            return filter;
+        }
+
+        chrome.scripting = {
+            registerContentScripts: method("scripting.registerContentScripts", scripts),
+            updateContentScripts: method("scripting.updateContentScripts", scripts),
+            getRegisteredContentScripts: method("scripting.getRegisteredContentScripts", scriptFilter),
+            unregisterContentScripts: method("scripting.unregisterContentScripts", scriptFilter)
+        };
+    }
+
     if (manifest.permissions?.includes("alarms")) {
         const listeners = new Set();
         function alarmName(name) {

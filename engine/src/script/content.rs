@@ -67,6 +67,18 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
             "alarms.getAll",
         ]);
     }
+    if manifest["manifest_version"] == 3
+        && manifest["permissions"]
+            .as_array()
+            .is_some_and(|permissions| permissions.iter().any(|name| name == "scripting"))
+    {
+        commands.extend([
+            "scripting.registerContentScripts",
+            "scripting.getRegisteredContentScripts",
+            "scripting.updateContentScripts",
+            "scripting.unregisterContentScripts",
+        ]);
+    }
     if manifest["action"].is_object() {
         commands.extend([
             "action.getUserSettings",
