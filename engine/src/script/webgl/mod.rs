@@ -1256,6 +1256,175 @@ mod tests {
         );
     }
 
+    // what a script pushes to `seen`, with a canvas `c` and a function that makes programs
+    fn seen(script: &str) -> String {
+        let document = crate::dom::Document::parse(
+            r#"<canvas id="c" width="4" height="4"></canvas><p id="out"></p>"#,
+        )
+        .expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(&format!(
+                r##"
+                const seen = [];
+                const canvas = document.getElementById("c");
+                function use(gl, vertex, fragment, captured) {{
+                    const program = gl.createProgram();
+                    for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {{
+                        const shader = gl.createShader(type);
+                        gl.shaderSource(shader, "#version 300 es\nprecision highp float;" + source);
+                        gl.compileShader(shader);
+                        gl.attachShader(program, shader);
+                    }}
+                    if (captured) gl.transformFeedbackVaryings(program, captured, gl.INTERLEAVED_ATTRIBS);
+                    gl.linkProgram(program);
+                    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) seen.push(gl.getProgramInfoLog(program));
+                    gl.useProgram(program);
+                    return program;
+                }}
+                {script}
+                document.getElementById("out").textContent = seen.join(" ");
+                "##
+            ))
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        let text = document.borrow().element_text_content(out);
+        text.unwrap_or_default()
+    }
+
+    #[test]
+    fn textures_past_the_limits_are_gl_errors() {
+        assert_eq!(
+            seen(
+                r##"
+                const gl = canvas.getContext("webgl2");
+                const tried = (target, define) => {
+                    gl.bindTexture(target, gl.createTexture());
+                    define();
+                    seen.push(gl.getError());
+                };
+                tried(gl.TEXTURE_2D, () => gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 100000, 100000));
+                tried(gl.TEXTURE_2D, () => gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 2147483647, 2147483647));
+                tried(gl.TEXTURE_CUBE_MAP, () => gl.texStorage2D(gl.TEXTURE_CUBE_MAP, 1, gl.RGBA8, 8193, 8193));
+                tried(gl.TEXTURE_3D, () => gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, 2049, 1, 1));
+                tried(gl.TEXTURE_3D, () => gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, 2048, 2048, 2048));
+                tried(gl.TEXTURE_2D_ARRAY, () => gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, 1, 1, 2049));
+                tried(gl.TEXTURE_3D, () => gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 2048, 2048, 2048, 0, gl.RGBA, gl.UNSIGNED_BYTE, null));
+                const source = new ImageData(2, 2);
+                const claim = (width, height) => ({ data: new Uint8ClampedArray(16), width, height });
+                tried(gl.TEXTURE_2D, () => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1 << 30, 1 << 30, 0, gl.RGBA, gl.UNSIGNED_BYTE, source));
+                tried(gl.TEXTURE_2D, () => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, claim(100000, 100000)));
+                tried(gl.TEXTURE_2D, () => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, claim(4294967295, 1)));
+                tried(gl.TEXTURE_3D, () => gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 2048, 2048, 2048, 0, gl.RGBA, gl.UNSIGNED_BYTE, source));
+                tried(gl.TEXTURE_2D, () => {
+                    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 4, 4);
+                    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1 << 30, 1 << 30, gl.RGBA, gl.UNSIGNED_BYTE, source);
+                });
+                tried(gl.TEXTURE_2D, () => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source));
+                tried(gl.TEXTURE_2D, () => gl.texStorage2D(gl.TEXTURE_2D, 14, gl.RGBA8, 8192, 1));
+                "##
+            ),
+            "1281 1281 1281 1281 1285 1281 1285 1281 1281 1281 1285 1281 0 0"
+        );
+    }
+
+    #[test]
+    fn a_canvas_past_the_limits_gets_a_smaller_drawing_buffer() {
+        assert_eq!(
+            seen(
+                r##"
+                canvas.width = 2147483647;
+                canvas.height = 2;
+                const gl = canvas.getContext("webgl");
+                seen.push(gl.drawingBufferWidth, gl.drawingBufferHeight, canvas.width);
+                seen.push(gl.getParameter(gl.VIEWPORT).join());
+                canvas.width = 3;
+                seen.push(gl.drawingBufferWidth);
+                canvas.width = 1000000;
+                seen.push(gl.drawingBufferWidth);
+                "##
+            ),
+            "8192 2 2147483647 0,0,8192,2 3 8192"
+        );
+    }
+
+    #[test]
+    fn draws_past_what_memory_holds_are_gl_errors() {
+        assert_eq!(
+            seen(
+                r##"
+                const gl = canvas.getContext("webgl2", { antialias: false });
+                use(gl, "void main() { gl_Position = vec4(0.0); gl_PointSize = 1.0; }", "out vec4 c; void main() { c = vec4(1.0); }");
+                gl.drawArrays(gl.TRIANGLES, 0, 2147483647);
+                seen.push(gl.getError());
+                gl.drawArraysInstanced(gl.POINTS, 0, 1, 2147483647);
+                seen.push(gl.getError());
+                gl.drawArraysInstanced(gl.POINTS, 0, 2147483647, 2147483647);
+                seen.push(gl.getError());
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+                gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(3), gl.STATIC_DRAW);
+                gl.drawElementsInstanced(gl.TRIANGLES, 3, gl.UNSIGNED_BYTE, 0, 2147483647);
+                seen.push(gl.getError());
+                gl.drawElementsInstanced(gl.TRIANGLES, 3, gl.UNSIGNED_BYTE, 0, 2);
+                seen.push(gl.getError());
+                "##
+            ),
+            "1285 1285 1285 1285 0"
+        );
+    }
+
+    #[test]
+    fn instances_draw_in_order_and_are_all_counted() {
+        assert_eq!(
+            seen(
+                r##"
+                const gl = canvas.getContext("webgl2", { antialias: false });
+                use(gl, `flat out int which;
+                    void main() {
+                        which = gl_InstanceID;
+                        gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);
+                    }`, "flat in int which; out vec4 c; void main() { if (which == 9) discard; c = vec4(float(which) / 255.0, 0.0, 0.0, 1.0); }");
+                const query = gl.createQuery();
+                gl.beginQuery(gl.ANY_SAMPLES_PASSED, query);
+                gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, 10);
+                gl.endQuery(gl.ANY_SAMPLES_PASSED);
+                const pixel = new Uint8Array(4);
+                gl.readPixels(3, 3, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+                seen.push(Array.from(pixel).join(), gl.getError());
+                "##
+            ),
+            "8,0,0,255 0"
+        );
+    }
+
+    #[test]
+    fn transform_feedback_does_not_outgrow_its_buffer() {
+        assert_eq!(
+            seen(
+                r##"
+                const gl = canvas.getContext("webgl2", { antialias: false });
+                use(gl, "out float x; void main() { x = float(gl_VertexID); gl_Position = vec4(0.0); }", "in float x; out vec4 c; void main() { c = vec4(x); }", ["x"]);
+                gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, gl.createBuffer());
+                gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 16, gl.STATIC_DRAW);
+                gl.enable(gl.RASTERIZER_DISCARD);
+                gl.beginTransformFeedback(gl.POINTS);
+                gl.drawArrays(gl.POINTS, 0, 3);
+                seen.push(gl.getError());
+                gl.drawArraysInstanced(gl.POINTS, 0, 1, 100000000);
+                seen.push(gl.getError());
+                gl.drawArrays(gl.POINTS, 3, 1);
+                seen.push(gl.getError());
+                gl.endTransformFeedback();
+                const kept = new Float32Array(4);
+                gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, kept);
+                seen.push(kept.join());
+                "##
+            ),
+            "0 1282 0 0,1,2,3"
+        );
+    }
+
     #[test]
     fn script_sees_multisampling_where_it_was_asked_for() {
         let document = crate::dom::Document::parse(r#"<canvas id="c" width="4" height="4"></canvas><canvas id="d" width="4" height="4"></canvas><p id="out"></p>"#).expect("document should parse");

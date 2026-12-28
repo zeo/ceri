@@ -10,7 +10,7 @@ use super::raster::{
 };
 use super::texture::{
     Bound, Format, Kind, Layout, Level, Params, SAMPLE_COUNT, Texture, channels, nearest,
-    pack_pixel, pixel_size, unpack,
+    pack_pixel, pixel_size, texel_count, unpack,
 };
 use crate::hashing::HashMap;
 use std::collections::BTreeMap;
@@ -27,6 +27,13 @@ pub(crate) const TEXTURE_UNITS: usize = 32;
 pub(crate) const COLOR_ATTACHMENTS: usize = 8;
 pub(crate) const UNIFORM_BUFFER_BINDINGS: usize = 24;
 pub(crate) const FEEDBACK_BUFFERS: usize = 4;
+
+// a draw works in memory on all its vertices, each with about this many words of its own
+// besides its varyings, and may take up to 2 GiB for them
+const VERTEX_WORDS: i64 = 20;
+const MOST_DRAW_WORDS: i64 = 1 << 29;
+// how many vertices one draw may shade over all its instances
+const MOST_DRAW_VERTICES: i64 = 1 << 28;
 
 pub(crate) struct Buffer {
     pub(crate) data: Vec<u8>,
@@ -209,6 +216,18 @@ pub(crate) struct Range {
     pub(crate) offset: u64,
     // zero means the whole buffer
     pub(crate) size: u64,
+}
+
+impl Range {
+    // how many bytes it covers of a buffer
+    fn room(self, length: usize) -> u64 {
+        let rest = (length as u64).saturating_sub(self.offset);
+        if self.size == 0 {
+            rest
+        } else {
+            rest.min(self.size)
+        }
+    }
 }
 
 pub(crate) struct Feedback {
@@ -543,6 +562,7 @@ impl Context {
     ) -> Context {
         let (color, depth_stencil) =
             Self::drawing_buffer(width, height, alpha, depth, stencil, antialias);
+        let (width, height) = (color.width, color.height);
         let face = StencilFace {
             func: ALWAYS,
             reference: 0,
@@ -649,6 +669,8 @@ impl Context {
         }
     }
 
+    // the color and depth of a canvas, smaller than it where it is past the limits or there is
+    // no memory for its size
     fn drawing_buffer(
         width: u32,
         height: u32,
@@ -658,24 +680,30 @@ impl Context {
         antialias: bool,
     ) -> (Level, Option<Level>) {
         let samples = if antialias { SAMPLE_COUNT } else { 1 };
-        let color = Level::new(
-            Format::sized(if alpha { RGBA8 } else { RGB8 }).expect("a color format"),
-            width,
-            height,
-            samples,
-        );
+        let color_format = Format::sized(if alpha { RGBA8 } else { RGB8 }).expect("a color format");
         let depth_format = match (depth, stencil) {
             (true, true) => Format::sized(DEPTH24_STENCIL8),
             (true, false) => Format::sized(DEPTH_COMPONENT24),
             (false, true) => Format::sized(STENCIL_INDEX8),
             (false, false) => None,
         };
-        let depth_stencil = depth_format.map(|format| {
-            let mut level = Level::new(format, width, height, samples);
-            level.fill([1.0, 0.0, 0.0, 1.0]);
-            level
-        });
-        (color, depth_stencil)
+        let (mut width, mut height) = (width.min(MAX_RENDERBUFFER), height.min(MAX_RENDERBUFFER));
+        loop {
+            let color = Level::new(color_format, width, height, samples);
+            let depth_stencil =
+                depth_format.map(|format| Level::new(format, width, height, samples));
+            if let (Some(color), Some(mut depth_stencil)) = (
+                color,
+                depth_stencil.map_or(Some(None), |level| level.map(Some)),
+            ) {
+                if let Some(level) = &mut depth_stencil {
+                    level.fill([1.0, 0.0, 0.0, 1.0]);
+                }
+                return (color, depth_stencil);
+            }
+            assert!(width > 1 || height > 1, "no memory for one pixel");
+            (width, height) = ((width / 2).max(1), (height / 2).max(1));
+        }
     }
 
     // the canvas changed size: a new drawing buffer, and a viewport that follows it
@@ -690,8 +718,8 @@ impl Context {
             .is_some_and(|level| level.format.has_stencil());
         (self.color, self.depth_stencil) =
             Self::drawing_buffer(width, height, self.alpha, depth, stencil, self.antialias);
-        self.width = width;
-        self.height = height;
+        self.width = self.color.width;
+        self.height = self.color.height;
         self.dirty = true;
         self.clear_pending = false;
     }
@@ -842,7 +870,7 @@ impl Context {
     }
 
     // checks the size of a level against its target's limits
-    fn check_level_size(
+    pub(crate) fn check_level_size(
         &mut self,
         target: u32,
         level: i32,
@@ -933,6 +961,10 @@ impl Context {
         let texture = self.textures.get(&id).expect("a bound texture exists");
         if texture.immutable_levels.is_some() {
             self.error(INVALID_OPERATION);
+            return None;
+        }
+        if texel_count(width as u32, height as u32, depth as u32).is_none() {
+            self.error(OUT_OF_MEMORY);
             return None;
         }
         Some((id, face, format))
@@ -1623,7 +1655,7 @@ impl Context {
         if id == 0 {
             let color = std::mem::replace(
                 &mut self.color,
-                Level::new(Format::sized(RGBA8).expect("rgba8"), 0, 0, 0),
+                Level::new(Format::sized(RGBA8).expect("rgba8"), 0, 0, 0).expect("an empty level"),
             );
             let colors = if self.default_draw_buffer == BACK {
                 vec![Some((color, 0, Attachment::Renderbuffer(0)))]
@@ -2387,17 +2419,23 @@ impl Context {
             self.error(INVALID_VALUE);
             return;
         }
-        let Some(program) = self
+        let Some(linked) = self
             .programs
             .get(&self.program)
-            .filter(|program| program.linked.is_some())
+            .and_then(|program| program.linked.as_ref())
         else {
             self.error(INVALID_OPERATION);
             return;
         };
-        let _ = program;
+        let words: usize = linked.links.iter().map(|link| link.count).sum();
         if self.feedback_active_mismatch(mode) {
             self.error(INVALID_OPERATION);
+            return;
+        }
+        if count > MOST_DRAW_WORDS / (VERTEX_WORDS + words as i64)
+            || count * instances > MOST_DRAW_VERTICES
+        {
+            self.error(OUT_OF_MEMORY);
             return;
         }
         let ids: Vec<u32> = match elements {
@@ -2423,7 +2461,10 @@ impl Context {
             self.error(INVALID_OPERATION);
             return;
         }
-        if !self.check_outputs() || self.feedback_loop() {
+        if !self.check_outputs()
+            || self.feedback_loop()
+            || !self.feedback_fits(count as u64, instances as u64)
+        {
             self.error(INVALID_OPERATION);
             return;
         }
@@ -2448,6 +2489,37 @@ impl Context {
             _ => TRIANGLES,
         };
         base != feedback.mode || mode != base
+    }
+
+    // whether the buffers of an active transform feedback have room for all a draw records
+    fn feedback_fits(&self, count: u64, instances: u64) -> bool {
+        let feedback = &self.feedbacks[&self.feedback];
+        if !feedback.active || feedback.paused {
+            return true;
+        }
+        let vertices = match feedback.mode {
+            POINTS => count,
+            LINES => count / 2 * 2,
+            _ => count / 3 * 3,
+        } * instances;
+        let linked = self.programs[&self.program]
+            .linked
+            .as_ref()
+            .expect("a linked program");
+        let mut sizes: Vec<u64> = linked
+            .feedback
+            .iter()
+            .map(|(_, _, _, words)| *words as u64 * 4)
+            .collect();
+        if linked.feedback_mode != SEPARATE_ATTRIBS {
+            sizes = vec![sizes.iter().sum()];
+        }
+        sizes.iter().enumerate().all(|(index, size)| {
+            let range = feedback.buffers[index];
+            self.buffers.get(&range.buffer).is_none_or(|buffer| {
+                feedback.written[index] + vertices * size <= range.room(buffer.data.len())
+            })
+        })
     }
 
     // every enabled array the program reads must hold the vertices and instances drawn
@@ -3897,7 +3969,7 @@ mod tests {
             gl.renderbuffers.insert(
                 id,
                 Renderbuffer {
-                    level: Some(Level::new(format, 8, 8, samples.max(1))),
+                    level: Level::new(format, 8, 8, samples.max(1)),
                     internal: RGBA8,
                     samples,
                     bound: true,

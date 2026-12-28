@@ -3,7 +3,7 @@
 // object as a TypeError
 
 use super::context::{self, Attachment, AttribArray, Capability, Setter};
-use super::texture::{Format, Kind as TexelKind, Level, SAMPLE_COUNT, Texture};
+use super::texture::{Format, Kind as TexelKind, Level, SAMPLE_COUNT, Texture, texel_count};
 use super::*;
 use crate::script::typed::{ElementKind, byte_range, new_typed};
 
@@ -19,7 +19,50 @@ enum Arg {
 enum Pixels {
     None,
     Bytes(Vec<u8>),
-    Texels(Vec<[f32; 4]>),
+    // width, height and rows from the top
+    Image(u32, u32, Vec<[u8; 4]>),
+}
+
+// the texels an upload of a size takes from an image's rows, or none where there is no memory
+// for them
+fn image_texels(
+    (source_width, source_height, rows): (u32, u32, &[[u8; 4]]),
+    [width, height, depth]: [u32; 3],
+    format: u32,
+    flip: bool,
+    premultiply: bool,
+) -> Option<Vec<[f32; 4]>> {
+    let slice_height = source_height / depth.max(1);
+    let mut texels = Vec::new();
+    texels
+        .try_reserve_exact(texel_count(width, height, depth)?)
+        .ok()?;
+    for layer in 0..depth {
+        for y in 0..height {
+            let row = if flip {
+                slice_height.saturating_sub(1 + y)
+            } else {
+                y
+            };
+            let start = (layer * slice_height + row) as usize * source_width as usize;
+            for x in 0..width {
+                let [r, g, b, a] = if x < source_width && row < slice_height {
+                    rows.get(start + x as usize).copied().unwrap_or([0; 4])
+                } else {
+                    [0; 4]
+                };
+                let alpha = f32::from(a) / 255.0;
+                let scale = if premultiply { alpha } else { 1.0 };
+                let channel = |value: u8| f32::from(value) / 255.0 * scale;
+                texels.push(match format {
+                    ALPHA => [alpha, 0.0, 0.0, 0.0],
+                    LUMINANCE_ALPHA => [channel(r), alpha, 0.0, 0.0],
+                    _ => [channel(r), channel(g), channel(b), alpha],
+                });
+            }
+        }
+    }
+    Some(texels)
 }
 
 fn float_array(values: &[f32]) -> Value {
@@ -2680,7 +2723,12 @@ impl ScriptRuntime {
                 }
                 // any request for samples gets the four the rasterizer draws with
                 let samples = if samples > 0 { SAMPLE_COUNT } else { 0 };
-                let mut level = Level::new(format, width as u32, height as u32, samples.max(1));
+                let Some(mut level) =
+                    Level::new(format, width as u32, height as u32, samples.max(1))
+                else {
+                    gl.error(OUT_OF_MEMORY);
+                    return undefined;
+                };
                 if format.has_depth() || format.has_stencil() {
                     level.fill([1.0, 0.0, 0.0, 1.0]);
                 }
@@ -2924,7 +2972,10 @@ impl ScriptRuntime {
                     gl.error(INVALID_OPERATION);
                     return undefined;
                 }
-                gl.textures.get_mut(&id).expect("bound").generate_mipmap();
+                let texture = gl.textures.get_mut(&id).expect("bound");
+                if texture.generate_mipmap().is_none() {
+                    gl.error(OUT_OF_MEMORY);
+                }
                 undefined
             }
             "texImage2D" | "texImage3D" | "texSubImage2D" | "texSubImage3D" => {
@@ -2960,6 +3011,9 @@ impl ScriptRuntime {
                     gl.error(INVALID_VALUE);
                     return undefined;
                 }
+                if !gl.check_level_size(target, 0, width, height, depth) {
+                    return undefined;
+                }
                 let largest = width
                     .max(height)
                     .max(if target == TEXTURE_3D { depth } else { 1 })
@@ -2970,22 +3024,30 @@ impl ScriptRuntime {
                     gl.error(INVALID_OPERATION);
                     return undefined;
                 }
-                let texture = gl.textures.get_mut(&id).expect("bound");
-                if texture.immutable_levels.is_some() {
+                if gl.textures[&id].immutable_levels.is_some() {
                     gl.error(INVALID_OPERATION);
                     return undefined;
                 }
                 let faces = if target == TEXTURE_CUBE_MAP { 6 } else { 1 };
                 let (mut w, mut h, mut d) = (width as u32, height as u32, depth as u32);
+                let mut images = Vec::new();
                 for level in 0..levels as usize {
                     for face in 0..faces {
-                        texture.set_level(face, level, Level::new(format, w, h, d));
+                        let Some(image) = Level::new(format, w, h, d) else {
+                            gl.error(OUT_OF_MEMORY);
+                            return undefined;
+                        };
+                        images.push((face, level, image));
                     }
                     w = (w / 2).max(1);
                     h = (h / 2).max(1);
                     if target == TEXTURE_3D {
                         d = (d / 2).max(1);
                     }
+                }
+                let texture = gl.textures.get_mut(&id).expect("bound");
+                for (face, level, image) in images {
+                    texture.set_level(face, level, image);
                 }
                 texture.immutable_levels = Some(levels as u32);
                 undefined
@@ -3885,44 +3947,7 @@ impl ScriptRuntime {
                     width = source_width as i32;
                     height = source_height as i32;
                 }
-                let (flip, premultiply) = {
-                    let gl = &context.borrow().gl;
-                    (gl.unpack_flip, gl.unpack_premultiply)
-                };
-                let layers = if three { depth.max(1) as u32 } else { 1 };
-                let slice_height = if three {
-                    source_height / layers
-                } else {
-                    source_height
-                };
-                let mut texels =
-                    Vec::with_capacity((width.max(0) * height.max(0)) as usize * layers as usize);
-                for layer in 0..layers {
-                    for y in 0..height.max(0) as u32 {
-                        let row = if flip {
-                            slice_height.saturating_sub(1 + y)
-                        } else {
-                            y
-                        };
-                        for x in 0..width.max(0) as u32 {
-                            let at = (layer * slice_height + row) * source_width + x;
-                            let [r, g, b, a] = if x < source_width && row < slice_height {
-                                rows.get(at as usize).copied().unwrap_or([0; 4])
-                            } else {
-                                [0; 4]
-                            };
-                            let alpha = f32::from(a) / 255.0;
-                            let scale = if premultiply { alpha } else { 1.0 };
-                            let channel = |value: u8| f32::from(value) / 255.0 * scale;
-                            texels.push(match format {
-                                ALPHA => [alpha, 0.0, 0.0, 0.0],
-                                LUMINANCE_ALPHA => [channel(r), alpha, 0.0, 0.0],
-                                _ => [channel(r), channel(g), channel(b), alpha],
-                            });
-                        }
-                    }
-                }
-                Pixels::Texels(texels)
+                Pixels::Image(source_width, source_height, rows)
             }
         };
         let gl = &mut context.borrow_mut().gl;
@@ -3948,7 +3973,12 @@ impl ScriptRuntime {
                     gl.error(INVALID_VALUE);
                     return Ok(Value::Undefined);
                 }
-                let blank = Level::new(target_format, width as u32, height as u32, depth as u32);
+                let Some(blank) =
+                    Level::new(target_format, width as u32, height as u32, depth as u32)
+                else {
+                    gl.error(OUT_OF_MEMORY);
+                    return Ok(Value::Undefined);
+                };
                 gl.store_level(id, face, level, blank);
                 return Ok(Value::Undefined);
             }
@@ -3975,10 +4005,19 @@ impl ScriptRuntime {
                     target_format,
                 )
             }
-            Pixels::Texels(values) => values
-                .into_iter()
-                .map(|value| target_format.store(value))
-                .collect(),
+            Pixels::Image(source_width, source_height, rows) => {
+                let size = [width as u32, height as u32, depth as u32];
+                let source = (source_width, source_height, rows.as_slice());
+                let (flip, premultiply) = (gl.unpack_flip, gl.unpack_premultiply);
+                let Some(texels) = image_texels(source, size, format, flip, premultiply) else {
+                    gl.error(OUT_OF_MEMORY);
+                    return Ok(Value::Undefined);
+                };
+                texels
+                    .into_iter()
+                    .map(|value| target_format.store(value))
+                    .collect()
+            }
         };
         if sub {
             gl.write_sub_level(

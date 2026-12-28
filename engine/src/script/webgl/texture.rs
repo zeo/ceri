@@ -638,8 +638,26 @@ pub(crate) struct Level {
     texels: Texels,
 }
 
+// the most texels a level may have, as many as the largest canvas has samples
+const MOST_TEXELS: usize = 1 << 28;
+
+pub(crate) fn texel_count(width: u32, height: u32, depth: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(depth as usize)
+        .filter(|&count| count <= MOST_TEXELS)
+}
+
+fn filled<T: Clone>(value: T, count: usize) -> Option<Vec<T>> {
+    let mut texels = Vec::new();
+    texels.try_reserve_exact(count).ok()?;
+    texels.resize(count, value);
+    Some(texels)
+}
+
 impl Level {
-    pub(crate) fn new(format: Format, width: u32, height: u32, depth: u32) -> Level {
+    // a blank level, or none where there is no memory for it
+    pub(crate) fn new(format: Format, width: u32, height: u32, depth: u32) -> Option<Level> {
         let blank = format.store([0.0; 4]);
         let blank = if format.has_depth() || format.has_stencil() {
             [0.0, 0.0, 0.0, 1.0]
@@ -652,21 +670,21 @@ impl Level {
         } else {
             blank
         };
-        let count = width as usize * height as usize * depth as usize;
+        let count = texel_count(width, height, depth)?;
         let texels = if compact(format) {
-            Texels::Bytes(vec![to_bytes(blank, format.kind == Kind::Srgb); count])
+            Texels::Bytes(filled(to_bytes(blank, format.kind == Kind::Srgb), count)?)
         } else if !format.is_color() {
-            Texels::Depths(vec![to_depth(blank); count])
+            Texels::Depths(filled(to_depth(blank), count)?)
         } else {
-            Texels::Floats(vec![blank; count])
+            Texels::Floats(filled(blank, count)?)
         };
-        Level {
+        Some(Level {
             width,
             height,
             depth,
             format,
             texels,
-        }
+        })
     }
 
     // a level holding texels already rounded to its format
@@ -1057,10 +1075,13 @@ impl Texture {
         true
     }
 
-    // fills every level past the base with box-filtered halves of the one before
-    pub(crate) fn generate_mipmap(&mut self) {
+    // fills every level past the base with box-filtered halves of the one before, or stops
+    // where there is no memory for one
+    pub(crate) fn generate_mipmap(&mut self) -> Option<()> {
         let top = {
-            let Some(base) = self.base() else { return };
+            let Some(base) = self.base() else {
+                return Some(());
+            };
             let largest = base
                 .width
                 .max(base.height)
@@ -1085,7 +1106,7 @@ impl Texture {
                 } else {
                     source.depth
                 };
-                let mut next = Level::new(source.format, width, height, depth);
+                let mut next = Level::new(source.format, width, height, depth)?;
                 for z in 0..depth {
                     for y in 0..height {
                         for x in 0..width {
@@ -1125,6 +1146,7 @@ impl Texture {
                 self.set_level(face, level, next);
             }
         }
+        Some(())
     }
 }
 

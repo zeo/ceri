@@ -129,6 +129,17 @@ pub(crate) struct View<'a> {
 }
 
 impl<'a> View<'a> {
+    fn reborrow(&mut self) -> View<'_> {
+        View {
+            texels: match &mut self.texels {
+                TexelsMut::Bytes(texels) => TexelsMut::Bytes(texels),
+                TexelsMut::Depths(texels) => TexelsMut::Depths(texels),
+                TexelsMut::Floats(texels) => TexelsMut::Floats(texels),
+            },
+            ..*self
+        }
+    }
+
     pub(crate) fn layer(level: &'a mut Level, layer: u32) -> View<'a> {
         let (format, width) = (level.format, level.width);
         View {
@@ -193,6 +204,19 @@ pub(crate) struct Target<'a> {
 }
 
 impl<'a> Target<'a> {
+    fn reborrow(&mut self) -> Target<'_> {
+        Target {
+            width: self.width,
+            height: self.height,
+            colors: self
+                .colors
+                .iter_mut()
+                .map(|view| view.as_mut().map(View::reborrow))
+                .collect(),
+            depth_stencil: self.depth_stencil.as_mut().map(View::reborrow),
+        }
+    }
+
     // horizontal bands of an even number of rows, so no 2x2 quad straddles two of them, each
     // with its rows of every attachment and the range of rows it covers
     fn split(self, bands: usize) -> Vec<([i32; 2], Target<'a>)> {
@@ -252,6 +276,10 @@ impl<'a> Target<'a> {
 
 // fragment work worth another thread, as the summed bounding boxes of the primitives
 const PIXELS_PER_WORKER: u64 = 16_384;
+
+// how many vertices of a draw's instances, in words, wait to be drawn together; few in tests, so
+// that instances of a small draw are drawn apart
+const MOST_HELD_WORDS: usize = if cfg!(test) { 64 } else { 1 << 26 };
 
 #[derive(Default)]
 pub(crate) struct Outcome {
@@ -468,7 +496,7 @@ impl Draw<'_> {
         shaded
     }
 
-    pub(crate) fn run(&self, pipeline: &Pipeline, target: Target) -> Outcome {
+    pub(crate) fn run(&self, pipeline: &Pipeline, mut target: Target) -> Outcome {
         let mut outcome = Outcome::default();
         // distinct ids, so a vertex shared by many triangles is shaded once
         let mut order: Vec<u32> = Vec::new();
@@ -492,6 +520,7 @@ impl Draw<'_> {
             .collect();
         let primitives = assemble(self.mode, &places);
         let mut batches: Vec<Shaded> = Vec::new();
+        let mut held = 0;
         for instance in 0..self.instances {
             let mut shaded = self.shade_vertices(&order, instance);
             outcome.primitives += primitives.len() as u64;
@@ -512,19 +541,44 @@ impl Draw<'_> {
                     .iter()
                     .map(|clip| pipeline.place(clip))
                     .collect();
+                held += shaded.positions.len() * (shaded.stride + 12);
                 batches.push(shaded);
+                if held >= MOST_HELD_WORDS {
+                    outcome.samples_passed += self.rasterize(
+                        &batches,
+                        &primitives,
+                        &flat_words,
+                        pipeline,
+                        target.reborrow(),
+                    );
+                    batches.clear();
+                    held = 0;
+                }
             }
         }
-        if batches.is_empty() {
-            return outcome;
+        if !batches.is_empty() {
+            outcome.samples_passed +=
+                self.rasterize(&batches, &primitives, &flat_words, pipeline, target);
         }
-        let threads = (estimate_area(&batches, &primitives, pipeline) / PIXELS_PER_WORKER)
+        outcome
+    }
+
+    // draws the primitives of each batch in turn, and gives how many samples passed
+    fn rasterize(
+        &self,
+        batches: &[Shaded],
+        primitives: &[Primitive],
+        flat_words: &[bool],
+        pipeline: &Pipeline,
+        target: Target,
+    ) -> u64 {
+        let threads = (estimate_area(batches, primitives, pipeline) / PIXELS_PER_WORKER)
             .clamp(1, workers::most() as u64) as usize;
         // every band sees every primitive in order, so blending keeps the draw order
         let rasterize = |rows: [i32; 2], band: Target| -> u64 {
-            let mut fragments = Fragments::new(self, pipeline, band, &flat_words, rows);
-            for shaded in &batches {
-                for primitive in &primitives {
+            let mut fragments = Fragments::new(self, pipeline, band, flat_words, rows);
+            for shaded in batches {
+                for primitive in primitives {
                     match *primitive {
                         Primitive::Point(a) => fragments.point(shaded, a as usize),
                         Primitive::Line(a, b) => fragments.line(shaded, a as usize, b as usize),
@@ -542,8 +596,7 @@ impl Draw<'_> {
         workers::each(bands, threads, |(rows, band)| {
             passed.fetch_add(rasterize(rows, band), Ordering::Relaxed);
         });
-        outcome.samples_passed = passed.into_inner();
-        outcome
+        passed.into_inner()
     }
 }
 
@@ -1880,7 +1933,7 @@ mod tests {
             capture: Vec::new(),
         };
         let format = Format::sized(RGBA32F).expect("a float format");
-        let mut color = Level::new(format, 8, 8, 1);
+        let mut color = Level::new(format, 8, 8, 1).expect("a small level");
         let target = Target {
             width: 8,
             height: 8,
@@ -1907,7 +1960,7 @@ mod tests {
         );
 
         // a target large enough to be drawn in bands on several threads
-        let mut large = Level::new(format, 256, 256, 1);
+        let mut large = Level::new(format, 256, 256, 1).expect("a small level");
         let target = Target {
             width: 256,
             height: 256,
