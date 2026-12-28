@@ -6680,7 +6680,7 @@ impl Browser {
         let sheet_id = SheetIdentity::of(stylesheet);
         let measured = page
             .runtime
-            .measured_layout(sheet_id.clone(), &style_state)
+            .measured_layout(sheet_id.clone(), &mut style_state)
             .filter(|(layout, ..)| markers_sized(layout, &style_state));
         let reused = measured.is_some();
         let (mut layout, motion, wake_at, timeless) = match measured {
@@ -6742,6 +6742,7 @@ impl Browser {
             };
         key.state.container_sizes = style_state.container_sizes.clone();
         key.state.marker_images = style_state.marker_images.clone();
+        key.state.image_sizes = style_state.image_sizes.clone();
         page.layout_inputs.borrow_mut().extras = StyleState {
             hovered: self.hovered_node,
             hovered_part: style_state.hovered_part,
@@ -17039,6 +17040,58 @@ return r.join(' | ');
                 "{white}|{black}|{white}|none|{white}|rgba(0, 0, 0, 0)|{red}|{red}|rgb(63, 242, 63)|rgb(26, 235, 255)|rgb(255, 255, 0)|{white}|{black}|7x9|true"
             )
         );
+    }
+
+    #[test]
+    fn unchanged_media_sizes_keep_the_shared_image_table_during_script_reads() {
+        for media in ["canvas", "video"] {
+            let mut browser = Browser::new(bundle(&format!(
+                r#"<{media} id="player" width="56" height="32"></{media}>"#
+            )));
+            browser.navigate("https://app.ceri.invalid/").unwrap();
+            let viewport = Size {
+                width: 640.0,
+                height: 480.0,
+            };
+            browser.set_viewport(viewport, 1.0);
+            let check = |browser: &Browser| {
+                let page = browser.page.as_ref().unwrap();
+                let inputs = page.layout_inputs.borrow();
+                assert!(!inputs.extras.image_sizes.is_empty());
+                let state = page.runtime.current_style_state().unwrap();
+                assert_eq!(
+                    state.image_sizes.id(),
+                    inputs.extras.image_sizes.id(),
+                    "{media}"
+                );
+            };
+            browser.layout(viewport).unwrap();
+            check(&browser);
+            let page = browser.page.as_ref().unwrap();
+            let first = page.layout_inputs.borrow().extras.image_sizes.id();
+            browser
+                .evaluate_script(
+                    "document.body.style.padding = '4px';
+                     document.getElementById('player').getBoundingClientRect().width",
+                )
+                .unwrap();
+            browser.layout(viewport).unwrap();
+            let page = browser.page.as_ref().unwrap();
+            assert_eq!(page.layout_inputs.borrow().extras.image_sizes.id(), first);
+            assert_eq!(
+                browser
+                    .evaluate_script(
+                        "const player = document.getElementById('player');
+                         const old = player.getBoundingClientRect().width;
+                         player.width = 96;
+                         [old, player.getBoundingClientRect().width].join(',')",
+                    )
+                    .unwrap(),
+                "56,96"
+            );
+            browser.layout(viewport).unwrap();
+            check(&browser);
+        }
     }
 
     #[test]

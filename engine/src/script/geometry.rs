@@ -2046,16 +2046,20 @@ impl ScriptRuntime {
         // a canvas and a video know their own sizes before the page has first laid out
         let lists = self.element_lists();
         if !lists[2].is_empty() || !lists[3].is_empty() {
-            let image_sizes = state.image_sizes.make_mut();
+            let mut update = |node, size| {
+                let natural = crate::image::Natural::of(size);
+                if state.image_sizes.get(&node) != Some(&natural) {
+                    state.image_sizes.make_mut().insert(node, natural);
+                }
+            };
             let document = self.document.borrow();
             for &node in &lists[2] {
-                let size = super::canvas_size(&document, node);
-                image_sizes.insert(node, crate::image::Natural::of(size));
+                update(node, super::canvas_size(&document, node));
             }
             drop(document);
             if !self.in_frame_view {
                 for &node in &lists[3] {
-                    image_sizes.insert(node, crate::image::Natural::of(self.video_size(node)));
+                    update(node, self.video_size(node));
                 }
             }
         }
@@ -2446,7 +2450,7 @@ impl ScriptRuntime {
     pub(crate) fn measured_layout(
         &self,
         stylesheet: crate::navigation::SheetIdentity,
-        state: &StyleState,
+        state: &mut StyleState,
     ) -> Option<MeasuredFrame> {
         let version = self.measured_version(&stylesheet);
         let measured = self.measured.borrow();
@@ -2463,6 +2467,8 @@ impl ScriptRuntime {
             && same
             && same_moment)
             .then(|| {
+                // keep subsequent box reads from comparing equal image tables entry by entry
+                state.image_sizes = measured.state.image_sizes.clone();
                 (
                     measured.layout.clone(),
                     measured.wake_at,

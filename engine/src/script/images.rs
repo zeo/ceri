@@ -466,7 +466,10 @@ impl ScriptRuntime {
     fn note_natural_size(&self, node: NodeId, natural: Natural) {
         if let Some(inputs) = &self.layout_inputs {
             let mut inputs = inputs.borrow_mut();
-            inputs.extras.image_sizes.make_mut().insert(node, natural);
+            let sizes = &mut inputs.extras.image_sizes;
+            if sizes.get(&node) != Some(&natural) {
+                sizes.make_mut().insert(node, natural);
+            }
         }
     }
 
