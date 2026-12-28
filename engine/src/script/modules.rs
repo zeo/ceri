@@ -785,7 +785,7 @@ impl ScriptRuntime {
 
     // sends for the module an import() names, unless the page has it
     pub(super) fn read_import_ahead(&mut self, pending: &PendingDynamicImport) -> Option<u64> {
-        if !self.web_mode || pending.type_attribute.is_some() {
+        if self.is_content_script || !self.web_mode || pending.type_attribute.is_some() {
             return None;
         }
         let base = pending.base_url.as_ref()?;
@@ -816,6 +816,11 @@ impl ScriptRuntime {
         pending: &PendingDynamicImport,
     ) -> Result<Value, ScriptError> {
         let outcome = (|| -> Result<(ModuleNamespace, Vec<PromiseHandle>), ScriptError> {
+            if self.is_content_script {
+                return Err(runtime_error(
+                    "Dynamic import is unavailable in content scripts",
+                ));
+            }
             let Some(base_url) = pending.base_url.clone() else {
                 return Err(runtime_error("dynamic import requires a document URL"));
             };

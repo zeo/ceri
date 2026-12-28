@@ -24,6 +24,7 @@ mod close_watchers;
 mod collections;
 mod compiler;
 mod console;
+mod content;
 mod cookies;
 mod crypto_keys;
 pub(crate) use ast::ImportKind;
@@ -1695,6 +1696,11 @@ type CheckedControls = (
     Shared<BTreeSet<NodeId>>,
 );
 
+struct ContentWorld {
+    id: String,
+    runtime: Box<ScriptRuntime>,
+}
+
 pub struct ScriptRuntime {
     document: Rc<RefCell<Document>>,
     resources: Option<ResourceBundle>,
@@ -1897,6 +1903,12 @@ pub struct ScriptRuntime {
     // the event each running listener was called with, and the realm whose window shows it
     current_events: Vec<(u16, Rc<events::EventRecord>)>,
     image_loads: HashMap<NodeId, images::ImageLoad>,
+    content_worlds: Vec<ContentWorld>,
+    content_scripts: Vec<crate::ContentScript>,
+    pub(crate) content_revision: u64,
+    is_content_script: bool,
+    content_journal: Option<Rc<RefCell<Vec<crate::dom::MutationEntry>>>>,
+    content_insertions: Vec<(NodeId, crate::dom::ScriptSource)>,
     link_loads: HashMap<NodeId, (u64, String)>,
     next_link_generation: u64,
     // the classic script element running, which document.currentScript names
@@ -3382,6 +3394,12 @@ impl ScriptRuntime {
             current_events: Vec::new(),
             pictures: pictures::Pictures::default(),
             image_loads: HashMap::default(),
+            content_worlds: Vec::new(),
+            content_scripts: Vec::new(),
+            content_revision: 0,
+            is_content_script: false,
+            content_journal: None,
+            content_insertions: Vec::new(),
             link_loads: HashMap::default(),
             next_link_generation: 0,
             current_script: None,
@@ -3781,6 +3799,14 @@ impl ScriptRuntime {
 
     // frees detached trees that no script value reaches, along with their runtime state
     fn collect_detached_nodes(&mut self) {
+        if self.is_content_script
+            || self
+                .content_worlds
+                .iter()
+                .any(|world| world.runtime.has_mutations())
+        {
+            return;
+        }
         self.discard_detached_frames();
         let mut candidates = self.document.borrow_mut().take_orphans();
         let has_detached_media = self
@@ -3845,6 +3871,10 @@ impl ScriptRuntime {
         self.orphan_recheck_at = (self.retained_orphans.len() * 2).max(64);
         if !freed.is_empty() {
             self.forget_nodes(&freed);
+            for world in &mut self.content_worlds {
+                let _heap = heap::enter(world.runtime.heap_id);
+                world.runtime.forget_nodes(&freed);
+            }
         }
     }
 
@@ -5880,6 +5910,9 @@ impl ScriptRuntime {
         if viewport.device_pixel_ratio != self.viewport.device_pixel_ratio {
             *self.measured.borrow_mut() = None;
         }
+        for world in &mut self.content_worlds {
+            world.runtime.set_viewport_metrics(viewport);
+        }
         let moved = viewport != self.viewport;
         self.viewport = viewport;
         if moved {
@@ -6452,6 +6485,11 @@ impl ScriptRuntime {
             .filter(|task| self.runs(task))
             .map(|task| task.due.saturating_sub(self.clock))
             .chain(
+                self.content_worlds
+                    .iter()
+                    .filter_map(|world| world.runtime.next_task_delay()),
+            )
+            .chain(
                 (self.has_posted()
                     || self.awaits_foreign_load()
                     || self.owes_resize()
@@ -6486,6 +6524,9 @@ impl ScriptRuntime {
             return Ok(());
         }
         self.visible = visible;
+        for world in &mut self.content_worlds {
+            world.runtime.visible = visible;
+        }
         if !visible {
             self.leave_fullscreen()?;
             self.leave_pointer_lock(false)?;
@@ -7019,6 +7060,15 @@ impl ScriptRuntime {
         self.observers_took = observed.elapsed();
         let _profile = crate::profile::scope("script: workers");
         self.pump_workers()?;
+        for world in &mut self.content_worlds {
+            match world.runtime.advance(milliseconds, one_frame) {
+                Ok(count) => executed += count,
+                Err(error) => world.runtime.report(error.to_string()),
+            }
+        }
+        if !self.content_worlds.is_empty() {
+            self.drain_microtasks()?;
+        }
         Ok(executed + self.present_offscreens())
     }
 
@@ -8295,7 +8345,7 @@ impl ScriptRuntime {
 
     pub fn pump(&mut self) -> Result<usize, ScriptError> {
         let _heap = heap::enter(self.heap_id);
-        let processed = self.pump_workers()?
+        let mut processed = self.pump_workers()?
             + self.pump_ports()?
             + self.settle_command_replies()?
             + self.pump_audio()?
@@ -8309,6 +8359,12 @@ impl ScriptRuntime {
             + self.pump_notices()?
             + self.pump_media()
             + self.settle_async_waits();
+        for world in &mut self.content_worlds {
+            match world.runtime.pump() {
+                Ok(count) => processed += count,
+                Err(error) => world.runtime.report(error.to_string()),
+            }
+        }
         self.drain_microtasks()?;
         Ok(processed + self.present_offscreens())
     }
@@ -10548,9 +10604,8 @@ impl ScriptRuntime {
             }
             self.gc_inhibit -= 1;
         }
-        let keep_order = self.observing_mutations || self.custom_registered > 0;
         let mut document = self.document.borrow_mut();
-        let keep_order = keep_order || document.has_shadow_roots();
+        let keep_order = document.records_mutations() || document.has_shadow_roots();
         let children = document.children(parent).to_vec();
         if keep_order {
             for child in children {
@@ -13918,9 +13973,7 @@ impl ScriptRuntime {
 
     fn queue_microtask(&mut self, task: Microtask) {
         // changes made so far are told to the mutation observers ahead of this task
-        if self.observers_turn.is_none()
-            && (self.document.try_borrow()).is_ok_and(|document| document.has_mutations())
-        {
+        if self.observers_turn.is_none() && self.has_mutations() {
             self.observers_turn = Some(self.microtasks.len());
         }
         self.microtasks.push_back(task);
@@ -13997,6 +14050,8 @@ impl ScriptRuntime {
         }
         let _heap = heap::enter(self.heap_id);
         let mut executed = 0;
+        let mut content_turns = 0;
+        let mut observer_turns = 0;
         loop {
             if self
                 .fullscreen_element
@@ -14015,12 +14070,17 @@ impl ScriptRuntime {
             }
             // mutation observers take their turn in the queue: tasks queued before the first
             // change run before them, so observers that keep changing the page hold up nothing
-            let changed = self.document.borrow().has_mutations();
+            let changed = self.has_mutations();
             if self.observers_turn.is_none() && (changed || self.mutation_records_waiting()) {
                 self.observers_turn = Some(self.microtasks.len());
             }
             if self.observers_turn == Some(0) {
                 self.observers_turn = None;
+                observer_turns += 1;
+                if self.is_content_script && observer_turns > self.microtask_limit.min(1024) {
+                    self.stop_content_observers();
+                    break;
+                }
                 self.notify_mutation_observers()?;
                 continue;
             }
@@ -14028,6 +14088,18 @@ impl ScriptRuntime {
                 self.relieve_memory();
             }
             let Some(task) = self.microtasks.pop_front() else {
+                if !self.content_worlds.is_empty() && self.drain_content_scripts()? {
+                    content_turns += 1;
+                    if content_turns > self.microtask_limit.min(1024) {
+                        for world in &mut self.content_worlds {
+                            if world.runtime.has_mutations() {
+                                world.runtime.stop_content_observers();
+                            }
+                        }
+                        break;
+                    }
+                    continue;
+                }
                 break;
             };
             self.observers_turn = self.observers_turn.map(|ahead| ahead - 1);
@@ -19655,6 +19727,12 @@ impl ScriptRuntime {
             retained_orphans: _,
             orphan_recheck_at: _,
             node_ceiling: _,
+            content_worlds: _,
+            content_scripts: _,
+            content_revision: _,
+            is_content_script: _,
+            content_journal: _,
+            content_insertions: _,
             link_loads: _,
             next_link_generation: _,
         } = self;

@@ -693,13 +693,13 @@ pub struct MutationEntry {
     pub mutation: Mutation,
 }
 
-// ranges that tree mutations keep up to date; a cloned document starts without any
-#[derive(Debug, Default)]
-struct LiveRanges(Vec<Weak<RefCell<LiveRange>>>);
+// a cloned document starts without live references from the original document
+#[derive(Debug)]
+struct LiveReferences<T>(Vec<Weak<RefCell<T>>>);
 
-impl Clone for LiveRanges {
+impl<T> Clone for LiveReferences<T> {
     fn clone(&self) -> Self {
-        Self::default()
+        Self(Vec::new())
     }
 }
 
@@ -873,12 +873,14 @@ pub struct Document {
     pub(crate) has_images_or_media: bool,
     pub(crate) has_select: bool,
     shadow_hosts: HashMap<NodeId, (NodeId, bool)>,
-    live_ranges: LiveRanges,
+    live_ranges: LiveReferences<LiveRange>,
     // mutations since the observers last looked, recorded only while something observes
     mutations: Option<Vec<MutationEntry>>,
+    content_journals: LiveReferences<Vec<MutationEntry>>,
     // the same changes for custom element reactions, recorded once an element is defined
     element_changes: Option<Vec<MutationEntry>>,
     content_security_policy: Rc<crate::csp::Policies>,
+    pub(crate) content_css: Vec<String>,
     meta_referrers: RefCell<MetaReferrers>,
     // the policies of the documents in frames, by their roots
     frame_policies: HashMap<NodeId, Rc<crate::csp::Policies>>,
@@ -1136,10 +1138,12 @@ impl Document {
             has_images_or_media: false,
             has_select: false,
             shadow_hosts: HashMap::default(),
-            live_ranges: LiveRanges::default(),
+            live_ranges: LiveReferences(Vec::new()),
             mutations: None,
+            content_journals: LiveReferences(Vec::new()),
             element_changes: None,
             content_security_policy: Rc::default(),
+            content_css: Vec::new(),
             meta_referrers: RefCell::default(),
             frame_policies: HashMap::default(),
             blocked_styles: HashSet::default(),
@@ -1751,7 +1755,7 @@ impl Document {
     fn detach_recorded(&mut self, id: NodeId, record: bool) -> Option<(NodeId, usize)> {
         let parent = self.data(id)?.parent?;
         let index = self.child_index_for_edit(parent, id)?;
-        if record && (self.mutations.is_some() || self.element_changes.is_some()) {
+        if record && self.records_mutations() {
             let previous = index
                 .checked_sub(1)
                 .map(|previous| self.children(parent)[previous]);
@@ -2340,7 +2344,7 @@ impl Document {
                 return false;
             };
             let unchanged = current == data;
-            if self.mutations.is_some() || self.element_changes.is_some() {
+            if self.records_mutations() {
                 let old = current.to_string();
                 self.record(id, Mutation::CharacterData { old });
             }
@@ -2382,7 +2386,7 @@ impl Document {
         replaced.push_str(data);
         replaced.push_str(&String::from_utf16_lossy(&units[offset + count..]));
         let unchanged = replaced == current;
-        if self.mutations.is_some() || self.element_changes.is_some() {
+        if self.records_mutations() {
             let old = current.to_string();
             self.record(id, Mutation::CharacterData { old });
         }
@@ -2438,6 +2442,21 @@ impl Document {
         }
     }
 
+    pub(crate) fn content_journal(&mut self) -> Rc<RefCell<Vec<MutationEntry>>> {
+        let journal = Rc::new(RefCell::new(Vec::new()));
+        self.content_journals
+            .0
+            .retain(|weak| weak.strong_count() != 0);
+        self.content_journals.0.push(Rc::downgrade(&journal));
+        journal
+    }
+
+    pub(crate) fn records_mutations(&self) -> bool {
+        self.mutations.is_some()
+            || self.element_changes.is_some()
+            || !self.content_journals.0.is_empty()
+    }
+
     pub fn has_mutations(&self) -> bool {
         self.mutations
             .as_ref()
@@ -2467,7 +2486,7 @@ impl Document {
     }
 
     fn record(&mut self, target: NodeId, mutation: Mutation) {
-        if self.mutations.is_none() && self.element_changes.is_none() {
+        if !self.records_mutations() {
             return;
         }
         let entry = MutationEntry {
@@ -2478,6 +2497,13 @@ impl Document {
         if let Some(changes) = self.element_changes.as_mut() {
             changes.push(entry.clone());
         }
+        self.content_journals.0.retain(|weak| {
+            let Some(journal) = weak.upgrade() else {
+                return false;
+            };
+            journal.borrow_mut().push(entry.clone());
+            true
+        });
         if let Some(mutations) = self.mutations.as_mut() {
             mutations.push(entry);
         }
@@ -2491,7 +2517,7 @@ impl Document {
         edit: impl FnOnce(&mut Element) -> R,
     ) -> Option<R> {
         let old = self.element(id)?.attr(attribute).map(str::to_string);
-        if self.mutations.is_some() || self.element_changes.is_some() {
+        if self.records_mutations() {
             self.record(
                 id,
                 Mutation::Attribute {
@@ -3533,7 +3559,7 @@ impl Document {
         }
         self.deal_out_anew(parent, &inserted);
         let count = inserted.len();
-        if !inserted.is_empty() && (self.mutations.is_some() || self.element_changes.is_some()) {
+        if !inserted.is_empty() && self.records_mutations() {
             let siblings = self.children(parent);
             let previous = index.checked_sub(1).map(|previous| siblings[previous]);
             let next = siblings.get(index + count).copied();
@@ -3728,7 +3754,7 @@ impl Document {
             self.enabled_sheets.remove(&id);
             self.rules_version += 1;
         }
-        if self.mutations.is_none() && self.element_changes.is_none() {
+        if !self.records_mutations() {
             let is_style = key_ref == "style";
             let unblocked = is_style && self.blocked_styles.remove(&id);
             let NodeKind::Element(element) = &mut self.slots[id.index()]
@@ -5066,6 +5092,36 @@ mod tests {
         doc.append_child(parent, first).unwrap();
         assert_eq!(doc.find_element_by_id("dup"), Some(first));
         assert_eq!(doc.find_element_by_id(""), None);
+    }
+
+    #[test]
+    fn content_journals_follow_only_the_original_document_while_live() {
+        let mut doc = Document::parse("<main></main>").unwrap();
+        let parent = element_named(&doc, "main");
+        let journal = doc.content_journal();
+        let mut copy = doc.clone();
+        copy.set_attribute(parent, "id", "copy".into());
+        assert!(journal.borrow().is_empty());
+
+        let child = doc.create_text("first");
+        doc.append_child(parent, child).unwrap();
+        doc.set_character_data(child, "second".into());
+        doc.remove(child);
+        let entries = journal.take();
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(
+            &entries[0].mutation, Mutation::ChildList { added, .. } if added.as_slice() == [child]
+        ));
+        assert!(matches!(
+            &entries[1].mutation, Mutation::CharacterData { old } if old == "first"
+        ));
+        assert!(matches!(
+            &entries[2].mutation, Mutation::ChildList { removed, .. } if removed.as_slice() == [child]
+        ));
+        assert!(!doc.has_mutations());
+        drop(journal);
+        doc.set_attribute(parent, "id", "original".into());
+        assert!(!doc.records_mutations());
     }
 
     #[test]

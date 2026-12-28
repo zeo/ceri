@@ -2917,7 +2917,7 @@ impl ScriptRuntime {
         match (this, name, member.access) {
             (Value::Element(handle), "setAttribute", Access::Call) => {
                 if !self.has_custom_elements()
-                    && !self.observing_mutations
+                    && !self.document.borrow().records_mutations()
                     && let (Some(Value::String(attr_s)), Some(val_arg)) =
                         (arguments.first(), arguments.get(1))
                     && !attr_s.as_bytes().iter().any(u8::is_ascii_uppercase)

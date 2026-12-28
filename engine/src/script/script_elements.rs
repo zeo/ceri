@@ -197,6 +197,10 @@ impl ScriptRuntime {
     }
 
     pub(super) fn start_script(&mut self, node: NodeId, source: ScriptSource) {
+        if self.is_content_script {
+            self.content_insertions.push((node, source));
+            return;
+        }
         // a classic script marked nomodule is for browsers without modules
         if matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_))
             && self.document.borrow().attribute(node, "nomodule").is_some()
@@ -316,6 +320,9 @@ impl ScriptRuntime {
 
     // the task that loads and runs a script with src, or a module, then reports how it went
     pub(super) fn run_script_element(&mut self, node: NodeId) -> Result<Value, ScriptError> {
+        if self.is_content_script {
+            return Ok(Value::Undefined);
+        }
         let source = self.document.borrow().script_source(node);
         let Some(source) = source else {
             return Ok(Value::Undefined);

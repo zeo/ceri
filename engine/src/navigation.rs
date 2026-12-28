@@ -2065,7 +2065,29 @@ enum TextHit {
     Units(Boundary, Boundary, SelectionUnit),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScriptTiming {
+    Start,
+    End,
+    Idle,
+}
+
+pub struct ContentScript {
+    pub extension_id: String,
+    pub manifest: serde_json::Value,
+    pub js: Vec<String>,
+    pub css: Vec<String>,
+    pub timing: ScriptTiming,
+    pub main_world: bool,
+}
+
+pub trait ContentScripts: Send + Sync {
+    fn for_page(&self, url: &AppUrl) -> (u64, Vec<ContentScript>);
+    fn revision(&self) -> u64;
+}
+
 pub struct Browser {
+    content_scripts: Option<Arc<dyn ContentScripts>>,
     resources: ResourceBundle,
     resource_provider: Option<Rc<dyn ResourceProvider>>,
     file_picker: Option<Rc<dyn FilePicker>>,
@@ -2458,22 +2480,31 @@ impl Browser {
 
     // keeps by-value ScriptRuntime construction out of navigate_request's debug stack frame
     #[cfg_attr(debug_assertions, inline(never))]
-    fn alloc_page_runtime(
+    fn new_runtime(
         &self,
         document: Rc<RefCell<Document>>,
         url: AppUrl,
-        head: Option<Referring>,
+        host: Option<HostRuntimeInfo>,
     ) -> Box<ScriptRuntime> {
         let (local_storage, session_storage) = self.storage_for_origin(url.origin());
-        let mut runtime = Box::new(ScriptRuntime::with_resources_and_storage_and_runtime_info(
+        Box::new(ScriptRuntime::with_resources_and_storage_and_runtime_info(
             document,
             self.resources.clone(),
             self.resource_provider.clone(),
             url,
             local_storage,
             session_storage,
-            self.host_runtime_info.clone(),
-        ));
+            host,
+        ))
+    }
+
+    fn alloc_page_runtime(
+        &self,
+        document: Rc<RefCell<Document>>,
+        url: AppUrl,
+        head: Option<Referring>,
+    ) -> Box<ScriptRuntime> {
+        let mut runtime = self.new_runtime(document, url, self.host_runtime_info.clone());
         if let Some(head) = head {
             runtime.take_head_reads(head);
         }
@@ -2618,6 +2649,7 @@ impl Browser {
             muted: false,
             pointer_lock: false,
             picture_in_picture: false,
+            content_scripts: None,
             user_stylesheet: None,
             console_logs: std::collections::VecDeque::new(),
             last_script_ms: Cell::new(0.0),
@@ -2688,6 +2720,11 @@ impl Browser {
 
     pub fn with_web_mode(mut self, enabled: bool) -> Self {
         self.web_mode = enabled;
+        self
+    }
+
+    pub fn with_content_scripts(mut self, scripts: Arc<dyn ContentScripts>) -> Self {
+        self.content_scripts = Some(scripts);
         self
     }
 
@@ -2868,6 +2905,7 @@ impl Browser {
         if let Err(error) = runtime.finish_parsing() {
             runtime.report(format!("page load events failed: {error}"));
         }
+        runtime.run_content_scripts(ScriptTiming::Idle);
     }
 
     // takes in the sheets that scripts have changed or the parser came to since
@@ -3270,7 +3308,11 @@ impl Browser {
         };
         if needs_merge {
             let mut inputs = page.layout_inputs.borrow_mut();
-            let (parsed, _) = page_sheet(&inputs.sheets, self.user_stylesheet.as_deref());
+            let (parsed, _) = page_sheet(
+                &inputs.sheets,
+                &page.document.borrow().content_css,
+                self.user_stylesheet.as_deref(),
+            );
             let merged = Rc::new(parsed);
             inputs.stylesheet = merged.clone();
             *page.applied_user_stylesheet.borrow_mut() = self
@@ -3577,6 +3619,19 @@ impl Browser {
         document
             .borrow_mut()
             .set_content_security_policy(policies.clone());
+        let (revision, mut extensions) = self
+            .content_scripts
+            .as_ref()
+            .filter(|_| self.web_mode && self.embedding.is_none() && url.is_web())
+            .map(|scripts| scripts.for_page(&url))
+            .unwrap_or_default();
+        if !extensions.is_empty() {
+            document.borrow_mut().content_css = extensions
+                .iter_mut()
+                .flat_map(|script| script.css.drain(..))
+                .map(sealed_sheet)
+                .collect();
+        }
         let (stylesheet_sources, sheet_nodes, (mut script_sources, blocking_scripts)) = {
             let document = document.borrow();
             (
@@ -3664,8 +3719,11 @@ impl Browser {
             runtime.report(failure);
         }
         runtime.report_refusals();
-        let (parsed_stylesheet, dropped_rules) =
-            page_sheet(&sheets, self.user_stylesheet.as_deref());
+        let (parsed_stylesheet, dropped_rules) = page_sheet(
+            &sheets,
+            &document.borrow().content_css,
+            self.user_stylesheet.as_deref(),
+        );
         for dropped in dropped_rules {
             runtime.report(format!("dropped CSS rule: {dropped}"));
         }
@@ -3739,6 +3797,25 @@ impl Browser {
         // what the page before saves as it is left is there for this one
         self.leave_page_for_another(&around);
         runtime.begin_loading();
+        runtime.content_revision = revision;
+        if !extensions.is_empty() {
+            runtime.install_content_scripts(extensions, || {
+                let mut world = self.new_runtime(document.clone(), url.clone(), None);
+                world.set_web_mode(self.web_mode);
+                world.show_address();
+                world.set_layout_inputs(layout_inputs.clone());
+                world.set_socket_waker(self.waker.clone());
+                world.set_viewport_metrics(self.effective_viewport_metrics());
+                world.set_frame_interval(self.frame_interval);
+                world.start_hidden(!self.visible);
+                world.start_focused(self.focused);
+                world.withhold_clipboard();
+                if self.real_time {
+                    world.follow_real_time();
+                }
+                world
+            });
+        }
         let scripts = PageScripts {
             all: script_sources,
             client: script_client,
@@ -3875,7 +3952,11 @@ impl Browser {
         }
         if let Some(page) = &self.page {
             let mut inputs = page.layout_inputs.borrow_mut();
-            let (parsed, _) = page_sheet(&inputs.sheets, self.user_stylesheet.as_deref());
+            let (parsed, _) = page_sheet(
+                &inputs.sheets,
+                &page.document.borrow().content_css,
+                self.user_stylesheet.as_deref(),
+            );
             let merged = Rc::new(parsed);
             inputs.stylesheet = merged.clone();
             *page.applied_user_stylesheet.borrow_mut() = self
@@ -8202,11 +8283,17 @@ fn place_in(html: &str, offset: usize) -> (u32, u32) {
 // style element inside one is read from the tree itself
 fn page_sheet(
     sheets: &[(SheetSource, String)],
+    content_css: &[String],
     user_css: Option<&str>,
 ) -> (Stylesheet, Vec<String>) {
     let user_css = user_css.map(str::trim).filter(|css| !css.is_empty());
-    let (mut stylesheet, dropped) =
-        Stylesheet::parse_parts(sheet_parts(sheets).chain(user_css.map(Into::into)));
+    let (mut stylesheet, dropped) = Stylesheet::parse_parts(
+        content_css
+            .iter()
+            .map(|css| css.as_str().into())
+            .chain(sheet_parts(sheets))
+            .chain(user_css.map(Into::into)),
+    );
     stylesheet.set_tree_links(
         sheets
             .iter()
@@ -8627,7 +8714,7 @@ pub(crate) fn refresh_stylesheet(
         };
         sheets.push((source, text));
     }
-    let (stylesheet, dropped) = page_sheet(&sheets, None);
+    let (stylesheet, dropped) = page_sheet(&sheets, &document.content_css, None);
     inputs.notes.extend(
         dropped
             .into_iter()

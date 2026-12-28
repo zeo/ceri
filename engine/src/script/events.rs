@@ -573,7 +573,16 @@ pub(super) enum ListenerTarget {
     Object(u32),
 }
 
+// all worlds of one document dispatch on the same thread
+fn listener_order() -> u64 {
+    thread_local! {
+        static NEXT: Cell<u64> = const { Cell::new(1) };
+    }
+    NEXT.with(|next| next.replace(next.get() + 1))
+}
+
 pub(super) struct Listener {
+    order: u64,
     pub(super) event: String,
     // the callback, or nothing for the slot an on* handler property holds
     callback: Option<Value>,
@@ -683,6 +692,16 @@ impl EventRecord {
 
     pub(super) fn canceled(&self) -> bool {
         self.state.borrow().canceled
+    }
+
+    fn finish_dispatch(&self) {
+        let mut state = self.state.borrow_mut();
+        state.dispatching = false;
+        state.phase = 0;
+        state.current_target = None;
+        state.stop = false;
+        state.stop_immediate = false;
+        state.path.clear();
     }
 
     pub(super) fn field(&self, name: &str) -> Option<Value> {
@@ -1453,6 +1472,7 @@ impl ScriptRuntime {
         let listeners = self.event_listeners.entry(target).or_default();
         if !duplicate {
             listeners.push(Listener {
+                order: listener_order(),
                 event,
                 callback: Some(callback),
                 capture,
@@ -1582,6 +1602,7 @@ impl ScriptRuntime {
         self.load_times.interactive = (self.clock as f64).max(3.0);
         self.note_load_times();
         self.dispatch_event(document, "readystatechange")?;
+        self.run_content_scripts(crate::ScriptTiming::End);
         self.drain_microtasks()
     }
 
@@ -1746,7 +1767,13 @@ impl ScriptRuntime {
     // the nodes whose listeners could call off what a wheel over them does, none when the
     // window's could
     pub(crate) fn wheel_refusers(&self) -> Option<Vec<NodeId>> {
-        (self.event_listeners.iter())
+        self.event_listeners
+            .iter()
+            .chain(
+                self.content_worlds
+                    .iter()
+                    .flat_map(|world| &world.runtime.event_listeners),
+            )
             .filter(|(_, listeners)| {
                 (listeners.iter()).any(|listener| listener.event == "wheel" && !listener.passive)
             })
@@ -1817,6 +1844,9 @@ impl ScriptRuntime {
         if let Some(handler) = self.event_handlers.get(&(target, event.to_string())) {
             return !is_primitive(handler);
         }
+        if self.is_content_script {
+            return false;
+        }
         let document = self.document.borrow();
         let node = match target {
             ListenerTarget::Node(node) => Some(node),
@@ -1850,6 +1880,7 @@ impl ScriptRuntime {
                 .entry(target)
                 .or_default()
                 .push(Listener {
+                    order: listener_order(),
                     event: event.to_string(),
                     callback: None,
                     capture: false,
@@ -1883,6 +1914,9 @@ impl ScriptRuntime {
         has: bool,
         change: impl FnOnce(&mut Self) -> bool,
     ) -> bool {
+        if self.is_content_script {
+            return change(self);
+        }
         let event = name
             .get(..2)
             .filter(|on| on.eq_ignore_ascii_case("on"))
@@ -1913,6 +1947,9 @@ impl ScriptRuntime {
 
     // a handler from an inline on* attribute, compiled once per source text
     fn attribute_handler(&mut self, node: NodeId, event: &str) -> Option<Value> {
+        if self.is_content_script {
+            return None;
+        }
         let source = self
             .document
             .borrow()
@@ -1961,6 +1998,55 @@ impl ScriptRuntime {
         }
     }
 
+    // only plain data crosses heaps. nodes and the event itself get this world's wrappers
+    fn project_event(&mut self, source: &EventRecord, path: &[ListenerTarget]) -> Rc<EventRecord> {
+        let meta = source.meta.borrow();
+        let mut event = self.new_event(
+            source.interface,
+            meta.event_type.clone(),
+            meta.bubbles,
+            meta.cancelable,
+            source.composed,
+            source.trusted,
+        );
+        Rc::get_mut(&mut event)
+            .expect("a new event is unshared")
+            .time_stamp = source.time_stamp;
+        for (name, value) in source.fields.borrow().iter() {
+            let projected = match value {
+                Value::Undefined
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::BigInt(_)
+                | Value::Window
+                | Value::Document => value.clone(),
+                Value::Element(node)
+                    if self.document.borrow().shadow_including_root(node.id)
+                        == self.document_node() =>
+                {
+                    self.node_value(node.id)
+                }
+                _ => continue,
+            };
+            event.set_field(name, projected);
+        }
+        {
+            let mut state = event.state.borrow_mut();
+            let original = source.state.borrow();
+            state.dispatching = true;
+            state.origin = original.origin;
+            state.target = Some(if matches!(original.target, Some(Value::Document)) {
+                Value::Document
+            } else {
+                self.target_value(path[0])
+            });
+            state.path = path.iter().map(|&item| self.target_value(item)).collect();
+        }
+        event
+    }
+
     // runs an event through its path; listener errors are reported, not thrown
     pub(super) fn dispatch(
         &mut self,
@@ -2000,6 +2086,33 @@ impl ScriptRuntime {
             });
             state.path = path.iter().map(|&item| self.target_value(item)).collect();
         }
+        let mut projected = Vec::new();
+        if !self.content_worlds.is_empty()
+            && match target {
+                ListenerTarget::Node(node) => self.frame_of_node(node).is_none(),
+                ListenerTarget::Window => true,
+                ListenerTarget::Object(_) => false,
+            }
+        {
+            for (index, world) in self.content_worlds.iter_mut().enumerate() {
+                let runtime = &mut world.runtime;
+                let _heap = super::heap::enter(runtime.heap_id);
+                runtime.ready_state.set(self.ready_state.get());
+                if !path.iter().any(|item| {
+                    runtime.event_listeners.get(item).is_some_and(|listeners| {
+                        listeners
+                            .iter()
+                            .any(|listener| listener.event == event_type)
+                    }) || runtime.has_handler(*item, &event_type)
+                }) {
+                    continue;
+                }
+                let copy = runtime.project_event(event, &path);
+                let base = runtime.temp_roots.len();
+                runtime.temp_roots.push(Value::Event(copy.clone()));
+                projected.push((index, copy, base));
+            }
+        }
         let inhibit_gc = event.interface == "MediaQueryListEvent";
         if inhibit_gc {
             self.gc_inhibit += 1;
@@ -2015,12 +2128,86 @@ impl ScriptRuntime {
                 .iter()
                 .map(|&item| (item, item == target || self.stands_for(event, item)))
                 .collect::<Vec<_>>();
+            // one path and one activation, with cancellation visible at each stop
+            let mut order = Vec::new();
+            let mut invoke = |item, phase, capture| -> Result<bool, ScriptError> {
+                if projected.is_empty() {
+                    return self.invoke_listeners(
+                        event,
+                        item,
+                        phase,
+                        capture,
+                        &event_type,
+                        0..=u64::MAX,
+                    );
+                }
+                // snapshot only registration numbers, keeping callbacks in their own heaps
+                order.clear();
+                if !capture {
+                    order.push((0, None));
+                }
+                let mut collect = |runtime: &Self, world| {
+                    if let Some(listeners) = runtime.event_listeners.get(&item) {
+                        order.extend(
+                            listeners
+                                .iter()
+                                .filter(|listener| {
+                                    listener.event == event_type && listener.capture == capture
+                                })
+                                .map(|listener| (listener.order, world)),
+                        );
+                    }
+                };
+                collect(self, None);
+                for (slot, (index, _, _)) in projected.iter().enumerate() {
+                    collect(&self.content_worlds[*index].runtime, Some(slot));
+                }
+                order.sort_unstable_by_key(|entry| entry.0);
+                let mut heard = false;
+                for group in order.chunk_by(|a, b| a.1 == b.1) {
+                    if event.state.borrow().stop_immediate {
+                        break;
+                    }
+                    let orders = group[0].0..=group[group.len() - 1].0;
+                    let Some(slot) = group[0].1 else {
+                        heard |= self.invoke_listeners(
+                            event,
+                            item,
+                            phase,
+                            capture,
+                            &event_type,
+                            orders,
+                        )?;
+                        continue;
+                    };
+                    let (index, copy, _) = &projected[slot];
+                    let runtime = &mut self.content_worlds[*index].runtime;
+                    let _heap = super::heap::enter(runtime.heap_id);
+                    {
+                        let source = event.state.borrow();
+                        let mut state = copy.state.borrow_mut();
+                        state.stop = source.stop;
+                        state.canceled = source.canceled;
+                    }
+                    match runtime.invoke_listeners(copy, item, phase, capture, &event_type, orders)
+                    {
+                        Ok(invoked) => heard |= invoked,
+                        Err(error) => runtime.report_exception(error),
+                    }
+                    let mut state = event.state.borrow_mut();
+                    let other = copy.state.borrow();
+                    state.canceled |= other.canceled;
+                    state.stop |= other.stop;
+                    state.stop_immediate |= other.stop_immediate;
+                }
+                Ok(heard)
+            };
             for &(item, targeted) in stops.iter().rev() {
                 if event.state.borrow().stop {
                     break;
                 }
                 let phase = if targeted { 2 } else { 1 };
-                invoked |= self.invoke_listeners(event, item, phase, true, &event_type)?;
+                invoked |= invoke(item, phase, true)?;
             }
             let bubbles = event.meta.borrow().bubbles;
             for &(item, targeted) in &stops {
@@ -2029,7 +2216,7 @@ impl ScriptRuntime {
                 }
                 if targeted || bubbles {
                     let phase = if targeted { 2 } else { 3 };
-                    invoked |= self.invoke_listeners(event, item, phase, false, &event_type)?;
+                    invoked |= invoke(item, phase, false)?;
                 }
             }
             Ok(invoked)
@@ -2037,14 +2224,13 @@ impl ScriptRuntime {
         if inhibit_gc {
             self.gc_inhibit -= 1;
         }
-        {
-            let mut state = event.state.borrow_mut();
-            state.dispatching = false;
-            state.phase = 0;
-            state.current_target = None;
-            state.stop = false;
-            state.stop_immediate = false;
-            state.path.clear();
+        event.finish_dispatch();
+        for (index, copy, base) in projected {
+            let runtime = &mut self.content_worlds[index].runtime;
+            let _heap = super::heap::enter(runtime.heap_id);
+            copy.state.borrow_mut().canceled = event.canceled();
+            copy.finish_dispatch();
+            runtime.temp_roots.truncate(base);
         }
         let outcome = outcome.and_then(|invoked| {
             let (Some(node), ListenerTarget::Node(target)) = (activation, target) else {
@@ -2074,6 +2260,7 @@ impl ScriptRuntime {
         phase: u8,
         capture: bool,
         event_type: &str,
+        orders: std::ops::RangeInclusive<u64>,
     ) -> Result<bool, ScriptError> {
         let current = self.target_value(target);
         let origin = event.state.borrow().origin;
@@ -2104,6 +2291,7 @@ impl ScriptRuntime {
         // a handler from markup, or a frame window's, has no place among the listeners and runs
         // ahead of them
         let implicit = !capture
+            && *orders.start() == 0
             && match target {
                 ListenerTarget::Object(id) => self.frame_by_target(id).is_some(),
                 _ => !self.event_listeners.get(&target).is_some_and(|listeners| {
@@ -2117,14 +2305,23 @@ impl ScriptRuntime {
             if !matches!(handler, Value::Null) {
                 invoked = true;
                 self.call_listener(event, target, &handler, &current, handler_kind)?;
+                if event.state.borrow().stop_immediate {
+                    return Ok(true);
+                }
             }
         }
         let snapshot = self
             .event_listeners
             .get(&target)
             .map(|listeners| {
-                listeners
+                let start = if *orders.start() == 0 {
+                    0
+                } else {
+                    listeners.partition_point(|listener| listener.order < *orders.start())
+                };
+                listeners[start..]
                     .iter()
+                    .take_while(|listener| listener.order <= *orders.end())
                     .filter(|listener| listener.event == event_type && listener.capture == capture)
                     .map(|listener| {
                         (

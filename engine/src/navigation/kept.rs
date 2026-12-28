@@ -119,6 +119,9 @@ impl Browser {
             .partition(|kept| {
                 kept.left_at.elapsed() < KEPT_FOR
                     && ids.get(kept.index) == Some(&kept.document_id)
+                    && self.content_scripts.as_ref().is_none_or(|scripts| {
+                        scripts.revision() == kept.page.runtime.content_revision
+                    })
                     && !kept.page.is_waited_for()
             });
         self.kept = kept;

@@ -673,6 +673,18 @@ impl ScriptRuntime {
         })
     }
 
+    pub(super) fn has_mutations(&self) -> bool {
+        if self.is_content_script {
+            self.content_journal
+                .as_ref()
+                .is_some_and(|journal| !journal.borrow().is_empty())
+        } else {
+            self.document
+                .try_borrow()
+                .is_ok_and(|document| document.has_mutations())
+        }
+    }
+
     pub(super) fn mutation_records_waiting(&self) -> bool {
         self.observers
             .values()
@@ -681,9 +693,7 @@ impl ScriptRuntime {
     }
 
     pub(super) fn observes_mutations(&self) -> bool {
-        self.observers
-            .values()
-            .any(|record| record.kind == ObserverKind::Mutation)
+        self.document.borrow().records_mutations()
     }
 
     fn observer_ids(&self) -> Vec<u32> {
@@ -702,7 +712,14 @@ impl ScriptRuntime {
 
     // turns journaled mutations into records queued on the observers that want them
     fn queue_mutation_records(&mut self) {
-        let entries = self.document.borrow_mut().take_mutations();
+        let entries = if self.is_content_script {
+            let Some(journal) = &self.content_journal else {
+                return;
+            };
+            journal.take()
+        } else {
+            self.document.borrow_mut().take_mutations()
+        };
         self.note_slot_mutations(&entries);
         // a page may hold thousands of intersection and resize observers, which no mutation
         // concerns, so each entry is checked against the mutation observers alone
@@ -1105,4 +1122,38 @@ impl ScriptRuntime {
         }
         entries
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mutation_observers_drain_independently_across_content_scripts_and_page() {
+    let document = Rc::new(RefCell::new(Document::parse("<main></main>").unwrap()));
+    let mut page = ScriptRuntime::new(document.clone());
+    let mut first = ScriptRuntime::new(document.clone());
+    let mut second = ScriptRuntime::new(document);
+    first.is_content_script = true;
+    second.is_content_script = true;
+    for runtime in [&mut page, &mut first, &mut second] {
+        runtime
+            .execute(
+                "const target = document.querySelector('main');
+                 const observer = new MutationObserver(records =>
+                     console.log(records.map(r => r.attributeName).join(',')));
+                 observer.observe(target, {attributes:true});",
+            )
+            .unwrap();
+    }
+    first.execute("target.setAttribute('title', 'a')").unwrap();
+    assert_eq!(first.logs(), ["title"]);
+    assert!(page.has_mutations() && second.has_mutations());
+    page.execute("console.log(observer.takeRecords().length); observer.disconnect()")
+        .unwrap();
+    assert_eq!(page.logs(), ["1"]);
+    first.execute("observer.disconnect()").unwrap();
+    page.execute("target.setAttribute('title', 'a'); target.setAttribute('id', 'b')")
+        .unwrap();
+    assert!(!first.has_mutations() && !page.has_mutations());
+    second.drain_microtasks().unwrap();
+    assert_eq!(second.logs(), ["title,title,id"]);
+    assert!(!second.has_mutations());
 }

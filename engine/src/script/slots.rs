@@ -190,7 +190,14 @@ impl ScriptRuntime {
     pub(super) fn journal_mutations(&mut self) {
         let mut document = self.document.borrow_mut();
         let journal = self.observing_mutations || document.has_shadow_roots();
-        document.observe_mutations(journal);
+        if !self.is_content_script {
+            document.observe_mutations(journal);
+        } else if journal {
+            self.content_journal
+                .get_or_insert_with(|| document.content_journal());
+        } else {
+            self.content_journal = None;
+        }
     }
 
     pub(super) fn follow_slots(&mut self) {

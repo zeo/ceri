@@ -226,7 +226,7 @@ impl Browser {
             }
             (_, Some(user)) => {
                 let inputs = paint.inputs.borrow();
-                Rc::new(page_sheet(&inputs.sheets, Some(user)).0)
+                Rc::new(page_sheet(&inputs.sheets, &[], Some(user)).0)
             }
             (_, None) => sheet.clone(),
         };

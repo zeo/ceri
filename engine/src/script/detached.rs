@@ -313,11 +313,30 @@ impl ScriptRuntime {
                 }
             }
         }
+        for world in &self.content_worlds {
+            let _heap = heap::enter(world.runtime.heap_id);
+            busy.extend(world.runtime.busy_nodes());
+            busy.extend(
+                world
+                    .runtime
+                    .content_insertions
+                    .iter()
+                    .map(|(node, _)| *node),
+            );
+            busy.extend(
+                world
+                    .runtime
+                    .node_handles
+                    .borrow()
+                    .iter()
+                    .filter_map(|(&node, handle)| (Rc::strong_count(handle) > 1).then_some(node)),
+            );
+        }
         busy
     }
 
     fn free_unreached_trees(&mut self) -> usize {
-        if self.nested_runs != 0 {
+        if self.nested_runs != 0 || self.is_content_script || !self.content_worlds.is_empty() {
             return 0;
         }
         let mut busy = self.busy_nodes();

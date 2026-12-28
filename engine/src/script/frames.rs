@@ -190,6 +190,9 @@ impl ScriptRuntime {
     }
 
     fn frame_can_open(&self, owner: NodeId) -> bool {
+        if self.is_content_script {
+            return false;
+        }
         if self.document.borrow().is_connected(owner) {
             return self.link.accepts_child();
         }

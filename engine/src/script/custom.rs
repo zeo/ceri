@@ -559,6 +559,9 @@ impl ScriptRuntime {
 
     // the custom element reactions for every change since the last DOM call returned
     pub(super) fn run_element_reactions(&mut self) -> Result<(), ScriptError> {
+        if self.is_content_script {
+            return Ok(());
+        }
         loop {
             let entries = self.document.borrow_mut().take_element_changes();
             if entries.is_empty() {

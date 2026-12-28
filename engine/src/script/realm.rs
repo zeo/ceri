@@ -3787,6 +3787,16 @@ fn argument(arguments: &[Value], index: usize) -> Value {
 }
 
 impl ScriptRuntime {
+    fn check_string_compilation(&mut self) -> Result<(), ScriptError> {
+        if self.is_content_script {
+            return Err(self.throw_error(
+                "EvalError",
+                "Content scripts cannot compile JavaScript strings",
+            ));
+        }
+        Ok(())
+    }
+
     // a function from source text, as the Function constructor and on* attributes build one
     pub(super) fn compile_function_text(
         &mut self,
@@ -3803,6 +3813,7 @@ impl ScriptRuntime {
         is_async: bool,
         is_generator: bool,
     ) -> Result<Value, ScriptError> {
+        self.check_string_compilation()?;
         let (function, source) =
             super::parser::parse_function_source(parameters, body, is_async, is_generator)
                 .map_err(|error| self.throw_error("SyntaxError", error.message))?;
@@ -3830,6 +3841,7 @@ impl ScriptRuntime {
         context: EvalContext,
         scope: Option<ScopeRef>,
     ) -> Result<(Rc<Code>, ScopeRef), ScriptError> {
+        self.check_string_compilation()?;
         let script = super::parser::parse_eval_js(source, strict, context)
             .map_err(|error| self.throw_error("SyntaxError", error.message))?;
         let mut chain = Vec::new();
