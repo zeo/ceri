@@ -133,25 +133,10 @@
         listen("alarm", event => fire(listeners, event.payload));
     }
 
-    if (typeof document !== "undefined") return;
-    const messages = new Set();
-    const installed = new Set();
-    const startup = new Set();
-    const commands = new Set();
-
-    runtime.onMessage = event(messages);
-    runtime.onInstalled = event(installed);
-    runtime.onStartup = event(startup);
-
-    chrome.commands = {
-        onCommand: event(commands),
-        getAll: method("commands.getAll")
-    };
-    listen("command", event => fire(commands, event.payload.name, event.payload.tab));
-
     const action = manifest.action;
     if (action && typeof action === "object" && !Array.isArray(action)) {
         const clicks = new Set();
+        const userSettings = new Set();
         function tab(tabId) {
             const payload = Object.create(null);
             if (tabId != null) {
@@ -189,6 +174,8 @@
         const color = details("color");
         chrome.action = {
             onClicked: event(clicks),
+            onUserSettingsChanged: event(userSettings),
+            getUserSettings: method("action.getUserSettings"),
             setBadgeText: method("action.setBadgeText", details("text")),
             getBadgeText: method("action.getBadgeText", query),
             setBadgeBackgroundColor: method("action.setBadgeBackgroundColor", color),
@@ -201,8 +188,25 @@
             disable: method("action.disable", tab),
             isEnabled: method("action.isEnabled", tab)
         };
+        listen("action.settings", event => fire(userSettings, event.payload));
         if (!action.default_popup) listen("action", event => fire(clicks, event.payload));
     }
+
+    if (typeof document !== "undefined") return;
+    const messages = new Set();
+    const installed = new Set();
+    const startup = new Set();
+    const commands = new Set();
+
+    runtime.onMessage = event(messages);
+    runtime.onInstalled = event(installed);
+    runtime.onStartup = event(startup);
+
+    chrome.commands = {
+        onCommand: event(commands),
+        getAll: method("commands.getAll")
+    };
+    listen("command", event => fire(commands, event.payload.name, event.payload.tab));
 
     listen("installed", event => {
         dispatchEvent(new Event("install"));

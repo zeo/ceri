@@ -166,24 +166,6 @@ impl ExtensionWorker {
         };
         commands.extend(super::content::extension_commands(manifest));
         commands.push("commands.getAll".to_string());
-        if manifest["action"].is_object() {
-            commands.extend(
-                [
-                    "action.setBadgeText",
-                    "action.getBadgeText",
-                    "action.setBadgeBackgroundColor",
-                    "action.getBadgeBackgroundColor",
-                    "action.setBadgeTextColor",
-                    "action.getBadgeTextColor",
-                    "action.setTitle",
-                    "action.getTitle",
-                    "action.enable",
-                    "action.disable",
-                    "action.isEnabled",
-                ]
-                .map(str::to_string),
-            );
-        }
         let origin = url.origin().to_string();
         let capabilities = Capabilities::default().grant(Grant {
             windows: vec![id.to_string()],
@@ -218,6 +200,7 @@ impl ExtensionWorker {
                 | "startup"
                 | "command"
                 | "action"
+                | "action.settings"
                 | "permissions.added"
                 | "permissions.removed"
                 | "alarm"

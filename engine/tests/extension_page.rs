@@ -49,6 +49,14 @@ impl CommandRouter for Router {
                 assert_eq!(arg, json!({"origins": ["https://app.example/*"]}));
                 reply.send(Ok((call.command == "permissions.request").to_string()));
             }
+            "action.getUserSettings" => {
+                assert!(arg.is_null());
+                reply.send(Ok(json!({"isOnToolbar":false}).to_string()));
+            }
+            "action.setBadgeText" => {
+                assert_eq!(arg, json!({"text":"READY"}));
+                reply.send(Ok("null".into()));
+            }
             "alarms.create" => {
                 assert_eq!(arg, json!({"info":{"name":"check","when":4000}}));
                 reply.send(Ok("null".into()));
@@ -313,7 +321,7 @@ fn packaged_scripts_cannot_run_inline_code_or_start_other_workers() {
                 .filter(name => typeof window[name] !== 'undefined');
              [document.body.dataset.denied, leaks.join(), typeof chrome.action, typeof chrome.commands].join('|')"
         ).unwrap(),
-        "true,true,true||undefined|undefined"
+        "true,true,true||object|undefined"
     );
 }
 
@@ -343,6 +351,25 @@ fn popup_rejects_foreign_fetches_and_navigation_without_losing_its_document() {
             .unwrap(),
         "true,true,true"
     );
+}
+
+#[test]
+fn action_settings_and_badge_methods_are_shared_with_popups() {
+    let (mut host, _) = open(
+        manifest(),
+        "<body>",
+        "const d = document.body.dataset;
+         chrome.action.getUserSettings(s => d.pinned = s.isOnToolbar);
+         browser.action.onUserSettingsChanged.addListener(s => d.newPin = s.isOnToolbar);
+         browser.action.setBadgeText({text:'READY'}).then(() => d.sent = true);",
+    );
+    host.emit_event("action.settings", r#"{"isOnToolbar":true}"#)
+        .unwrap();
+    host.browser_mut().pump().unwrap();
+    assert_eq!(host.browser_mut().evaluate_script(
+        "[document.body.dataset.pinned,document.body.dataset.newPin,document.body.dataset.sent,
+          browser.action === chrome.action,typeof window.ceri].join('|')").unwrap(),
+        "false|true|true|true|undefined");
 }
 
 #[test]

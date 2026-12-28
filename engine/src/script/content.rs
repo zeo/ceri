@@ -59,6 +59,22 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
             "alarms.getAll",
         ]);
     }
+    if manifest["action"].is_object() {
+        commands.extend([
+            "action.getUserSettings",
+            "action.setBadgeText",
+            "action.getBadgeText",
+            "action.setBadgeBackgroundColor",
+            "action.getBadgeBackgroundColor",
+            "action.setBadgeTextColor",
+            "action.getBadgeTextColor",
+            "action.setTitle",
+            "action.getTitle",
+            "action.enable",
+            "action.disable",
+            "action.isEnabled",
+        ]);
+    }
     commands.into_iter().map(str::to_string).collect()
 }
 

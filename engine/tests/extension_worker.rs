@@ -88,6 +88,7 @@ impl CommandRouter for Host {
                     "action.getBadgeBackgroundColor" => json!([0, 0, 255, 255]),
                     "action.getBadgeTextColor" => json!([255, 255, 255, 255]),
                     "action.isEnabled" => json!(false),
+                    "action.getUserSettings" => json!({"isOnToolbar":false}),
                     _ => Value::Null,
                 };
                 reply.send(Ok(result.to_string()));
@@ -391,6 +392,43 @@ fn toolbar_actions_deliver_the_clicked_tab_unless_a_popup_owns_the_click() {
         message(&mut worker, 1, "clicks");
         assert_eq!(host.responses.take(), [json!({"id": 1, "value": expected})]);
     }
+}
+
+#[test]
+fn action_settings_report_pinning_and_only_notify_registered_listeners() {
+    let code = "
+        const seen = [];
+        const record = change => seen.push(change.isOnToolbar);
+        browser.action.onUserSettingsChanged.addListener(record);
+        chrome.runtime.onMessage.addListener(async () => {
+            const settings = await chrome.action.getUserSettings();
+            const wasListening = chrome.action.onUserSettingsChanged.hasListener(record);
+            browser.action.onUserSettingsChanged.removeListener(record);
+            return [settings.isOnToolbar, wasListening, seen.slice()];
+        });";
+    let (mut worker, host) = start(&[("worker.js", code)], false, json!({"action": {}})).unwrap();
+    worker
+        .dispatch("action.settings", r#"{"isOnToolbar":true}"#)
+        .unwrap();
+    message(&mut worker, 1, "read");
+    worker
+        .dispatch("action.settings", r#"{"isOnToolbar":false}"#)
+        .unwrap();
+    message(&mut worker, 2, "read");
+    assert_eq!(
+        host.responses.take(),
+        [
+            json!({"id":1, "value":[false,true,[true]]}),
+            json!({"id":2, "value":[false,false,[true]]}),
+        ]
+    );
+    assert_eq!(
+        host.actions.take(),
+        [
+            json!(["action.getUserSettings", null]),
+            json!(["action.getUserSettings", null])
+        ]
+    );
 }
 
 #[test]
