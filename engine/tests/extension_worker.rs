@@ -203,6 +203,49 @@ fn message(worker: &mut ExtensionWorker, id: u64, message: &str) {
 }
 
 #[test]
+fn worker_messages_expand_once_and_escape_markup_before_substituting() {
+    let code = r#"
+        chrome.runtime.onMessage.addListener(() => {
+            const m = browser.i18n.getMessage;
+            return Promise.resolve([
+                m('FoO', ['a', 'b', 3]), m('price', '5'), m('markup', '<ok>', {escapeLt:true}),
+                m('missing'), m('constructor'), m('__proto__'), m('toString'),
+                m('price', '$2'), typeof m('foo', Array(10).fill('a')),
+                m('foo'), chrome.runtime.getManifest().name, typeof chrome.runtime.getManifest().messages
+            ]);
+        });
+    "#;
+    let messages = [
+        ("foo".into(), "first $1/$10 $3 $2 $$1 $$$2".into()),
+        ("price".into(), "$1.00".into()),
+        ("markup".into(), "<i title='x'>$1 &</i>".into()),
+        ("constructor".into(), "title".into()),
+        ("__proto__".into(), "text".into()),
+    ]
+    .into();
+    let host = Rc::new(Host::default());
+    let mut worker = ExtensionWorker::new_with_messages(
+        ID,
+        &json!({"name":"Colors"}),
+        &messages,
+        "worker.js",
+        false,
+        [("worker.js".into(), code.into())].into(),
+        host.clone(),
+    )
+    .unwrap();
+    message(&mut worker, 3, "read");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":3, "value":[
+            "first a/a0 3 b $1 $$2", "5.00", "&lt;i title='x'><ok> &&lt;/i>",
+            "", "title", "text", "", "$2.00", "undefined",
+            "first /0   $1 $$2", "Colors", "undefined"
+        ]})]
+    );
+}
+
+#[test]
 fn worker_globals_are_isolated_from_pages_and_host_commands() {
     let (mut worker, host) = classic(
         "const denied = fn => { try { fn(); return false; } catch { return true; } };

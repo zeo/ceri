@@ -124,6 +124,26 @@ impl ExtensionWorker {
         sources: BTreeMap<String, String>,
         router: Rc<dyn CommandRouter>,
     ) -> Result<Self, ScriptError> {
+        Self::new_with_messages(
+            id,
+            manifest,
+            &BTreeMap::new(),
+            entry,
+            module,
+            sources,
+            router,
+        )
+    }
+
+    pub fn new_with_messages(
+        id: &str,
+        manifest: &serde_json::Value,
+        messages: &BTreeMap<String, String>,
+        entry: &str,
+        module: bool,
+        sources: BTreeMap<String, String>,
+        router: Rc<dyn CommandRouter>,
+    ) -> Result<Self, ScriptError> {
         let url = AppUrl::extension_script(id, entry)
             .ok_or_else(|| runtime_error("invalid extension worker URL"))?;
         let scripts = ExtensionScripts(Rc::new(sources));
@@ -173,7 +193,7 @@ impl ExtensionWorker {
             commands,
         });
         runtime.set_host_bridge(HostBridge::new(router, capabilities, id), origin, None);
-        runtime.install_extension_runtime(id, manifest)?;
+        runtime.install_extension_runtime(id, manifest, messages)?;
         if storage {
             runtime.install_extension_api(include_str!("content_storage.js"), true)?;
         }

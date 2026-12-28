@@ -29,6 +29,10 @@ struct Scripts {
 }
 
 impl ContentScripts for Scripts {
+    fn messages(&self, id: &str, revision: u64) -> std::collections::BTreeMap<String, String> {
+        [("name".into(), format!("{id} {revision}"))].into()
+    }
+
     fn for_page(&self, url: &AppUrl) -> (u64, Vec<ContentScript>) {
         let revision = self.revision();
         let entries = if url.path() == "/" {
@@ -690,6 +694,28 @@ fn a_runaway_content_observer_does_not_block_the_page_or_another_world() {
     assert_eq!(
         browser.evaluate_script("document.title").unwrap(),
         "finished"
+    );
+}
+
+#[test]
+fn isolated_scripts_receive_only_their_own_messages() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![
+            script(
+                "first",
+                ScriptTiming::Idle,
+                "document.body.dataset.first = chrome.i18n.getMessage('NaMe');",
+            ),
+            script(
+                "second",
+                ScriptTiming::Idle,
+                "document.body.dataset.second = browser.i18n.getMessage('name');",
+            ),
+        ]
+    });
+    assert_eq!(
+        browser.evaluate_script("[document.body.dataset.first, document.body.dataset.second, typeof chrome, typeof browser].join('|')").unwrap(),
+        "first 1|second 1|undefined|undefined"
     );
 }
 

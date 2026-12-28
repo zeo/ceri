@@ -2121,6 +2121,7 @@ pub struct ScriptRuntime {
     time_zone: Rc<dyn dates::TimeZone>,
     // the locale Intl and navigator.language fall back to
     locale: String,
+    languages: std::cell::OnceCell<Value>,
     collation: std::cell::OnceCell<Arc<intl::Collation>>,
     host_runtime_info: Option<HostRuntimeInfo>,
     bridge: Option<Box<bridge::BridgeState>>,
@@ -3635,6 +3636,7 @@ impl ScriptRuntime {
             page_time: dates::PageTime::new(),
             time_zone: Rc::new(dates::Utc),
             locale: "en-US".to_string(),
+            languages: std::cell::OnceCell::new(),
             collation: std::cell::OnceCell::new(),
             host_runtime_info,
             modules: Box::default(),
@@ -4866,7 +4868,11 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn set_locale(&mut self, locale: String) {
+        if self.locale == locale {
+            return;
+        }
         self.locale = locale;
+        self.languages.take();
         self.collation = std::cell::OnceCell::new();
     }
 
@@ -7427,7 +7433,16 @@ impl ScriptRuntime {
         Some(match property {
             "clipboard" => Value::Object(self.clipboard.clone()?),
             "language" => Value::String(self.locale.as_str().into()),
-            "languages" => Self::frozen_array(vec![Value::String(self.locale.as_str().into())]),
+            "languages" => self
+                .languages
+                .get_or_init(|| {
+                    let mut tags = vec![Value::String(self.locale.as_str().into())];
+                    if self.locale == "en-US" {
+                        tags.push(Value::String("en".into()));
+                    }
+                    Self::frozen_array(tags)
+                })
+                .clone(),
             "userAgent" => Value::String(crate::devtools::user_agent().into()),
             "appVersion" => Value::String(
                 crate::devtools::user_agent()
@@ -19893,6 +19908,7 @@ impl ScriptRuntime {
             page_time: _,
             time_zone: _,
             locale: _,
+            languages: _,
             collation: _,
             host_runtime_info: _,
             bridge: _,
@@ -20140,6 +20156,9 @@ impl ScriptRuntime {
         }
         if let Some(implementation) = &*self.dom_implementation.borrow() {
             tracer.trace_value(implementation);
+        }
+        if let Some(languages) = self.languages.get() {
+            tracer.trace_value(languages);
         }
         for value in self.navigator_overrides.values() {
             tracer.trace_value(value);
@@ -27957,6 +27976,36 @@ mod tests {
                 .style_property(created, "color")
                 .as_deref(),
             Some("rgb(66, 211, 180)")
+        );
+    }
+
+    #[test]
+    fn navigator_keeps_its_frozen_language_list_until_the_locale_changes() {
+        let document = document("<main><p id='status'></p></main>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                "const initial = navigator.languages;
+                 const stable = initial === navigator.languages;
+                 const frozen = Object.isFrozen(initial);",
+            )
+            .unwrap();
+        runtime.set_locale("en-GB".to_string());
+        runtime
+            .execute(
+                "document.getElementById('status').textContent = [
+                     initial, stable, frozen, initial !== navigator.languages, navigator.languages,
+                     navigator.languages === navigator.languages
+                 ].join('|');",
+            )
+            .unwrap();
+        let status = document
+            .borrow()
+            .find_element_by_selector("#status")
+            .unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("en-US,en|true|true|true|en-GB|true")
         );
     }
 

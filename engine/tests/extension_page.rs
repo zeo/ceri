@@ -159,6 +159,33 @@ fn open(manifest: Value, html: &str, source: &str) -> (EngineHost, Rc<Router>) {
 }
 
 #[test]
+fn popup_languages_and_predefined_messages_work_without_a_catalog() {
+    let (mut host, _) = open(
+        manifest(),
+        "<body>",
+        "const api = browser.i18n;
+         const message = api.getMessage;
+         chrome.i18n.getAcceptLanguages(languages => {
+             languages.pop();
+             api.getAcceptLanguages().then(current => {
+                 document.body.dataset.locale = [
+                     message('@@extension_id'), api.getUILanguage(), message('@@UI_LOCALE'),
+                     message('@@bidi_dir'), message('@@bidi_reversed_dir'),
+                     message('@@bidi_start_edge'), message('@@bidi_end_edge'),
+                     current, message('constructor'), message('__proto__')
+                 ].join('|');
+             });
+         });",
+    );
+    assert_eq!(
+        host.browser_mut()
+            .evaluate_script("document.body.dataset.locale")
+            .unwrap(),
+        format!("{ID}|en-US|en_US|ltr|rtl|left|right|en-US,en||")
+    );
+}
+
+#[test]
 fn popup_loads_its_private_assets_relative_to_its_extension_origin() {
     let (mut host, _) = open(
         manifest(),

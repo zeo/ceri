@@ -2180,6 +2180,10 @@ pub trait ContentScripts: Send + Sync {
         None
     }
 
+    fn messages(&self, _id: &str, _revision: u64) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
     fn has_storage(&self, _id: &str) -> bool {
         true
     }
@@ -2211,6 +2215,7 @@ pub trait ContentScripts: Send + Sync {
 
 struct ExtensionPage {
     entry: AppUrl,
+    messages: BTreeMap<String, String>,
     manifest: serde_json::Value,
     files: BTreeMap<String, Vec<u8>>,
     router: Rc<dyn crate::CommandRouter>,
@@ -2876,6 +2881,17 @@ impl Browser {
         files: BTreeMap<String, Vec<u8>>,
         router: Rc<dyn crate::CommandRouter>,
     ) -> Result<Self, String> {
+        Self::extension_page_with_messages(id, manifest, BTreeMap::new(), entry, files, router)
+    }
+
+    pub fn extension_page_with_messages(
+        id: &str,
+        manifest: serde_json::Value,
+        messages: BTreeMap<String, String>,
+        entry: &str,
+        files: BTreeMap<String, Vec<u8>>,
+        router: Rc<dyn crate::CommandRouter>,
+    ) -> Result<Self, String> {
         let url = AppUrl::extension_script(id, entry).ok_or("invalid extension page address")?;
         if !files.contains_key(entry) || mime_type_for(Path::new(entry)) != "text/html" {
             return Err("extension page must name a packaged HTML file".into());
@@ -2888,6 +2904,7 @@ impl Browser {
         }
         let page = Rc::new(ExtensionPage {
             entry: url,
+            messages,
             manifest,
             files,
             router,
@@ -3998,7 +4015,12 @@ impl Browser {
         if let Some(page) = &self.extension_page {
             runtime.enter_extension_page();
             runtime
-                .install_extension_page(page.entry.host(), &page.manifest, page.router.clone())
+                .install_extension_page(
+                    page.entry.host(),
+                    &page.manifest,
+                    &page.messages,
+                    page.router.clone(),
+                )
                 .map_err(script_error)?;
         }
         runtime.set_last_modified(response.last_modified.as_deref());

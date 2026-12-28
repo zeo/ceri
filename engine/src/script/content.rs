@@ -211,13 +211,14 @@ impl ScriptRuntime {
         &mut self,
         id: &str,
         manifest: &serde_json::Value,
+        messages: &BTreeMap<String, String>,
         router: Rc<dyn crate::CommandRouter>,
     ) -> Result<(), ScriptError> {
         let origin = format!("chrome-extension://{id}");
         if !self.is_extension() || self.location.borrow().origin() != origin {
             return Err(runtime_error("invalid extension page origin"));
         }
-        self.install_extension_runtime(id, manifest)?;
+        self.install_extension_runtime(id, manifest, messages)?;
         let storage = manifest["permissions"]
             .as_array()
             .is_some_and(|permissions| permissions.iter().any(|name| name == "storage"));
@@ -281,25 +282,24 @@ impl ScriptRuntime {
         &mut self,
         id: &str,
         manifest: &serde_json::Value,
+        messages: &BTreeMap<String, String>,
     ) -> Result<(), ScriptError> {
-        let setup = format!(
-            r#"
-            ((id, manifest) => {{
-                globalThis.chrome = {{ runtime: {{
-                    id,
-                    getManifest() {{ return JSON.parse(manifest) }},
-                    getURL(path) {{
-                        if (typeof path !== "string") throw new TypeError("Expected a path");
-                        const base = "chrome-extension://" + id;
-                        return new URL(base + (path.startsWith("/") ? "" : "/") + path).href
-                    }}
-                }} }};
-            }})({},{});
-        "#,
-            serde_json::Value::String(id.to_string()),
-            serde_json::Value::String(manifest.to_string())
-        );
-        self.execute(&setup)
+        let _heap = heap::enter(self.heap_id);
+        let install = self.eval_script_value(include_str!("extension_runtime.js"))?;
+        let catalog = if messages.is_empty() {
+            Value::Undefined
+        } else {
+            Value::String(serde_json::to_string(messages).unwrap().into())
+        };
+        self.call(
+            install,
+            vec![
+                Value::String(id.into()),
+                Value::String(manifest.to_string().into()),
+                catalog,
+            ],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn install_extension_api(
@@ -421,9 +421,11 @@ impl ScriptRuntime {
                     .runtime
                     .inherit_history(self)
                     .and_then(|_| {
-                        world
-                            .runtime
-                            .install_extension_runtime(&world.id, &script.manifest)
+                        world.runtime.install_extension_runtime(
+                            &world.id,
+                            &script.manifest,
+                            &provider.messages(&world.id, self.content_revision),
+                        )
                     })
                     .and_then(|_| {
                         world.install_apis(
