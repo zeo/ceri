@@ -478,7 +478,19 @@ impl ScriptRuntime {
 
     // the running frames innermost first, one line each as v8 writes an error's stack
     pub(super) fn write_stack(&self, stack: &mut String) {
-        for frame in self.frames.iter().rev().take(STACK_FRAMES) {
+        self.write_stack_before(stack, None);
+    }
+
+    pub(super) fn write_stack_before(&self, stack: &mut String, skip: Option<&Value>) {
+        let end = match skip {
+            Some(function) => self
+                .frames
+                .iter()
+                .rposition(|frame| same_value(&frame.function_value(&self.vm_stack), function))
+                .unwrap_or(0),
+            None => self.frames.len(),
+        };
+        for frame in self.frames[..end].iter().rev().take(STACK_FRAMES) {
             let code = &frame.code;
             let Place { url, line, column } = self.place_of(code, frame.pc.saturating_sub(1));
             let url = if url.is_empty() { "<anonymous>" } else { &url };

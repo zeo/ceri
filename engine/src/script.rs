@@ -21063,6 +21063,57 @@ mod tests {
     }
 
     #[test]
+    fn capturing_a_stack_skips_the_helper_and_formats_the_header_on_first_read() {
+        let document = document("<p id='status'>idle</p>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.set_script_origin("https://example.test/stack.js".into(), 0, 0);
+        runtime.execute(r#"
+            const seen = [];
+            function helper(target) { Error.captureStackTrace(target, helper); }
+            function caller(target) { helper(target); }
+            const target = Object.create(null);
+            caller(target);
+            const desc = Object.getOwnPropertyDescriptor(target, 'stack');
+            seen.push(typeof desc.get, typeof desc.set, desc.enumerable, desc.configurable);
+            seen.push(Reflect.ownKeys(target).join(','));
+            target.name = 'Changed';
+            target.message = 'note';
+            let traps = 0;
+            const proxy = new Proxy(target, {
+                get() { ++traps; }, getOwnPropertyDescriptor() { ++traps; },
+                getPrototypeOf() { ++traps; return null; }
+            });
+            seen.push(desc.get.call(proxy) === undefined, desc.get.call(Object.create(proxy)) === undefined,
+                      desc.get.call(null) === undefined, traps);
+            const child = Object.create(target);
+            child.name = 'Other';
+            const stack = child.stack;
+            target.name = 'Later';
+            seen.push(stack.split('\n')[0], stack.includes('at caller (https://example.test/stack.js:'),
+                      !stack.includes('at helper'), target.stack === stack);
+            target.stack = {text: 'mine'};
+            seen.push(target.stack.text);
+            const untouched = { [Symbol.toPrimitive]() { throw Error('coerced'); } };
+            Error.captureStackTrace(untouched, function absent(){});
+            seen.push(untouched.stack);
+            const list = [];
+            Error.captureStackTrace(list);
+            seen.push(list.stack.split('\n')[0]);
+            for (const bad of [null, 1, Object.freeze({}), Object.defineProperty({}, 'stack', {value: 1})]) {
+                try { Error.captureStackTrace(bad); seen.push('unexpected'); }
+                catch (e) { seen.push(e.name); }
+            }
+            document.getElementById('status').textContent = seen.join('|');
+        "#).unwrap();
+        let document = document.borrow();
+        let status = document.find_element_by_id("status").unwrap();
+        assert_eq!(
+            document.text_content(status),
+            "function|function|false|true|stack|true|true|true|0|Changed: note|true|true|true|mine|Error|Error|TypeError|TypeError|TypeError|TypeError"
+        );
+    }
+
+    #[test]
     fn an_error_s_stack_names_its_frames_with_no_devtools_session() {
         let document = document("<p id='status'>idle</p>");
         let mut runtime = ScriptRuntime::new(document.clone());

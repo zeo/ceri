@@ -76,6 +76,8 @@ pub(super) enum Native {
     ErrorConstructor(&'static str),
     ErrorToString,
     ErrorCaptureStackTrace,
+    CapturedStackGet,
+    CapturedStackSet,
     ErrorIsError,
     ErrorStackGet,
     ErrorStackSet,
@@ -5377,6 +5379,8 @@ impl ScriptRuntime {
             | Native::RegExpEscape
             | Native::ErrorStackGet
             | Native::ErrorStackSet
+            | Native::CapturedStackGet
+            | Native::CapturedStackSet
             | Native::ErrorCaptureStackTrace => {
                 self.call_function_symbol_error_native(native, this, arguments)
             }
@@ -6306,6 +6310,127 @@ impl ScriptRuntime {
         }
     }
 
+    fn error_header(&mut self, target: &Value) -> Result<String, ScriptError> {
+        let name = match self.get_property(target, "name")? {
+            Value::Undefined => "Error".to_string(),
+            name => self.coerce_string(name)?,
+        };
+        let message = match self.get_property(target, "message")? {
+            Value::Undefined => String::new(),
+            message => self.coerce_string(message)?,
+        };
+        Ok(match (name.is_empty(), message.is_empty()) {
+            (_, true) => name,
+            (true, false) => message,
+            (false, false) => format!("{name}: {message}"),
+        })
+    }
+
+    const CAPTURED_STACK: &'static str = "\u{10ffff}#capturedStack";
+
+    fn capture_stack(&mut self, target: &Value, skip: Option<&Value>) -> Result<(), ScriptError> {
+        if is_primitive(target)
+            || matches!(target, Value::Object(object) if super::reflect::proxy_of(object).is_some())
+        {
+            return Err(self.type_error("Error.captureStackTrace requires an object"));
+        }
+        if !self.is_extensible_value(target)? {
+            return Err(self.type_error("Cannot define property stack, object is not extensible"));
+        }
+        const ACCESSORS: &str = "\u{10ffff}#stackAccessors";
+        let prototype = &self.intrinsics.error_prototype;
+        let cached = prototype
+            .borrow()
+            .property(ACCESSORS)
+            .map(|p| p.to_property());
+        let accessors = cached.unwrap_or_else(|| {
+            let property = Property {
+                slot: Slot::accessor(
+                    Some(self.native_function(Native::CapturedStackGet, "", 0)),
+                    Some(self.native_function(Native::CapturedStackSet, "", 1)),
+                ),
+                enumerable: false,
+                writable: false,
+                configurable: true,
+            };
+            prototype
+                .borrow_mut()
+                .define(ACCESSORS.into(), property.clone());
+            property
+        });
+        self.apply_property_descriptor(
+            target,
+            "stack".into(),
+            accessors,
+            [true, true, false, false, true, true],
+        )?;
+
+        // capture the frames now, without invoking any user code on the target
+        let mut frames = String::new();
+        self.write_stack_before(&mut frames, skip);
+        let mut record = JsObject::with_prototype(None, ObjectClass::Ordinary);
+        record.insert("frames".into(), Value::String(frames.into()));
+        let data = Property::hidden(Value::Object(new_object(record)));
+        if let Some(object) = self
+            .backing_object(target)
+            .or_else(|| self.added_object(target))
+        {
+            object
+                .borrow_mut()
+                .define(Self::CAPTURED_STACK.into(), data);
+            Ok(())
+        } else {
+            self.apply_property_descriptor(
+                target,
+                Self::CAPTURED_STACK.into(),
+                data,
+                [true, true, true, true, false, false],
+            )
+        }
+    }
+
+    fn captured_stack(&mut self, this: &Value, set: Option<Value>) -> Result<Value, ScriptError> {
+        // use the holder's name and message, and never send a private key through a proxy trap
+        let mut holder = this.clone();
+        let record = loop {
+            if is_primitive(&holder)
+                || matches!(&holder, Value::Object(object) if super::reflect::proxy_of(object).is_some())
+            {
+                return Ok(Value::Undefined);
+            }
+            if let Some(Property {
+                slot: Slot::Data(Value::Object(record)),
+                ..
+            }) = self.own_property_of(&holder, Self::CAPTURED_STACK)?
+            {
+                break record;
+            }
+            let Some(parent) = self.prototype_of(&holder) else {
+                return Ok(Value::Undefined);
+            };
+            holder = Value::Object(parent);
+        };
+        let (value, result) = if let Some(value) = set {
+            (value, Value::Undefined)
+        } else {
+            let frames = {
+                let data = record.borrow();
+                let Some(Value::String(frames)) = data.get("frames") else {
+                    return Ok(data.get("value").cloned().unwrap_or(Value::Undefined));
+                };
+                frames.clone()
+            };
+            let mut text = self.error_header(&holder)?;
+            text.push_str(&frames);
+            let value = Value::String(text.into());
+            (value.clone(), value)
+        };
+        let mut data = record.borrow_mut();
+        data.remove("frames");
+        data.insert("value".into(), value);
+        Ok(result)
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn call_function_symbol_error_native(
         &mut self,
@@ -6468,19 +6593,7 @@ impl ScriptRuntime {
                     return Err(self
                         .type_error("Error.prototype.toString requires that 'this' be an Object"));
                 }
-                let name = match self.get_property(&this, "name")? {
-                    Value::Undefined => "Error".to_string(),
-                    name => self.coerce_string(name)?,
-                };
-                let message = match self.get_property(&this, "message")? {
-                    Value::Undefined => String::new(),
-                    message => self.coerce_string(message)?,
-                };
-                let text = match (name.is_empty(), message.is_empty()) {
-                    (_, true) => name,
-                    (true, false) => message,
-                    (false, false) => format!("{name}: {message}"),
-                };
+                let text = self.error_header(&this)?;
                 Ok(Value::String(text.into()))
             }
             Native::ErrorIsError => Ok(Value::Bool(match first.resolve() {
@@ -6536,16 +6649,11 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Native::ErrorCaptureStackTrace => {
-                if let Value::Object(object) = &first {
-                    let mut text = self.coerce_string(first.clone())?;
-                    self.write_stack(&mut text);
-                    object.borrow_mut().define(
-                        "stack".to_string(),
-                        Property::hidden(Value::String(text.into())),
-                    );
-                }
+                self.capture_stack(&first, arguments.get(1).filter(|value| is_callable(value)))?;
                 Ok(Value::Undefined)
             }
+            Native::CapturedStackGet => self.captured_stack(&this, None),
+            Native::CapturedStackSet => self.captured_stack(&this, Some(first)),
             _ => unreachable!("unexpected function/symbol/error native"),
         }
     }
