@@ -1,25 +1,64 @@
 use ceri_engine::{CommandCall, CommandReply, CommandRouter, ExtensionWorker, ScriptError};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn registered_commands() -> Value {
+    json!([
+        {"name": "toggle-hub", "description": "Toggle Hub", "shortcut": "Ctrl+Shift+H"},
+        {"name": "focus-search", "shortcut": ""}
+    ])
+}
 
 #[derive(Default)]
 struct Host {
     responses: RefCell<Vec<Value>>,
     subscriptions: RefCell<Vec<bool>>,
     read: RefCell<Option<CommandReply>>,
+    command_reads: Cell<usize>,
+    actions: RefCell<Vec<Value>>,
 }
 
 impl CommandRouter for Host {
     fn invoke(&self, call: CommandCall, reply: CommandReply) {
         assert_eq!(call.window, ID);
         assert_eq!(call.origin, format!("chrome-extension://{ID}"));
-        assert_eq!(call.command, "get");
-        assert_eq!(call.payload, r#""theme""#);
-        assert!(self.read.replace(Some(reply)).is_none());
+        match call.command.as_str() {
+            "get" => {
+                assert_eq!(call.payload, r#""theme""#);
+                assert!(self.read.replace(Some(reply)).is_none());
+            }
+            "sync.get" => {
+                assert_eq!(call.payload, r#""theme""#);
+                reply.send(Ok(r#"{"theme":"amber"}"#.into()));
+            }
+            "commands.getAll" => {
+                assert_eq!(call.payload, "null");
+                self.command_reads.set(self.command_reads.get() + 1);
+                reply.send(Ok(registered_commands().to_string()));
+            }
+            name if name.starts_with("action.") => {
+                let details: Value = serde_json::from_str(&call.payload).unwrap();
+                self.actions.borrow_mut().push(json!([name, details]));
+                if details["tabId"] == 404 {
+                    reply.send(Err("Unknown tab".into()));
+                    return;
+                }
+                let result = match name {
+                    "action.getBadgeText" => json!("OFF"),
+                    "action.getTitle" => json!("Hub"),
+                    "action.getBadgeBackgroundColor" => json!([0, 0, 255, 255]),
+                    "action.getBadgeTextColor" => json!([255, 255, 255, 255]),
+                    "action.isEnabled" => json!(false),
+                    _ => Value::Null,
+                };
+                reply.send(Ok(result.to_string()));
+            }
+            name => panic!("unexpected worker command {name}"),
+        }
     }
 
     fn event(&self, window: &str, name: &str, payload: &str) {
@@ -41,14 +80,13 @@ impl CommandRouter for Host {
 fn start(
     files: &[(&str, &str)],
     module: bool,
-    permissions: &[&str],
+    mut manifest: Value,
 ) -> Result<(ExtensionWorker, Rc<Host>), ScriptError> {
     let entry = files[0].0;
-    let mut manifest = json!({
-        "manifest_version": 3, "name": "Colors", "version": "2",
-        "permissions": permissions,
-        "background": {"service_worker": entry}
-    });
+    manifest["manifest_version"] = json!(3);
+    manifest["name"] = json!("Colors");
+    manifest["version"] = json!("2");
+    manifest["background"] = json!({"service_worker": entry});
     if module {
         manifest["background"]["type"] = json!("module");
     }
@@ -62,7 +100,7 @@ fn start(
 }
 
 fn classic(code: &str) -> (ExtensionWorker, Rc<Host>) {
-    start(&[("worker.js", code)], false, &[]).unwrap()
+    start(&[("worker.js", code)], false, json!({})).unwrap()
 }
 
 fn message(worker: &mut ExtensionWorker, id: u64, message: &str) {
@@ -80,7 +118,8 @@ fn worker_globals_are_isolated_from_pages_and_host_commands() {
                           'indexedDB', 'caches', 'WebAssembly', 'showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']
              .filter(name => typeof globalThis[name] !== 'undefined');
          chrome.runtime.onMessage.addListener((message, sender, reply) => reply([
-             self === globalThis, exposed, typeof navigator.storage, typeof chrome.storage, chrome.runtime.id, chrome.runtime.getManifest().name,
+             self === globalThis, exposed, typeof navigator.storage, typeof chrome.storage,
+             typeof chrome.action, chrome.runtime.id, chrome.runtime.getManifest().name,
              chrome.runtime.getURL('/ui/color.png'), denied(() => eval('1')), denied(() => new Function(''))
          ]));",
     );
@@ -88,7 +127,7 @@ fn worker_globals_are_isolated_from_pages_and_host_commands() {
     assert_eq!(
         host.responses.take(),
         [json!({"id": 1, "value": [
-            true, [], "undefined", "undefined", ID, "Colors", format!("chrome-extension://{ID}/ui/color.png"), true, true
+            true, [], "undefined", "undefined", "undefined", ID, "Colors", format!("chrome-extension://{ID}/ui/color.png"), true, true
         ]})]
     );
 }
@@ -113,7 +152,7 @@ fn classic_and_module_workers_load_only_packaged_code() {
         let (mut worker, host) = start(
             &[("bg/worker.js", &code), ("shared.js", imported)],
             module,
-            &[],
+            json!({}),
         )
         .unwrap();
         message(&mut worker, 1, "color");
@@ -127,7 +166,7 @@ fn classic_and_module_workers_load_only_packaged_code() {
         (true, "importScripts('shared.js');"),
     ] {
         assert!(
-            start(&[("worker.js", code), ("shared.js", "")], module, &[]).is_err(),
+            start(&[("worker.js", code), ("shared.js", "")], module, json!({})).is_err(),
             "{code}"
         );
     }
@@ -146,7 +185,7 @@ fn worker_module_identity_includes_its_query_and_fragment() {
             ("version.js", "export const id = import.meta.url;"),
         ],
         true,
-        &[],
+        json!({}),
     )
     .unwrap();
     message(&mut worker, 3, "versions");
@@ -247,6 +286,217 @@ fn lifecycle_events_run_only_when_dispatched() {
 }
 
 #[test]
+fn command_listeners_receive_the_command_name_and_active_tab_until_removed() {
+    let (mut worker, host) = classic(
+        "const commands = chrome.commands.onCommand;
+         const seen = [];
+         function record(name, tab) {
+             seen.push([name, tab.id, tab.incognito, commands.hasListener(record)]);
+         }
+         commands.addListener(record);
+         commands.addListener(record);
+         chrome.runtime.onMessage.addListener((message, sender, reply) => {
+             if (message === 'stop') commands.removeListener(record);
+             reply([seen, commands.hasListeners(), commands.hasListener(record)]);
+         });",
+    );
+    let command = json!({"name": "toggle-hub", "tab": {"id": 21, "incognito": false}}).to_string();
+    worker.dispatch("command", &command).unwrap();
+    message(&mut worker, 1, "read");
+    message(&mut worker, 2, "stop");
+    worker.dispatch("command", &command).unwrap();
+    message(&mut worker, 3, "read");
+    let seen = json!([["toggle-hub", 21, false, true]]);
+    assert_eq!(
+        host.responses.take(),
+        [
+            json!({"id": 1, "value": [seen, true, true]}),
+            json!({"id": 2, "value": [seen, false, false]}),
+            json!({"id": 3, "value": [seen, false, false]}),
+        ]
+    );
+}
+
+#[test]
+fn command_queries_support_promises_and_callbacks_without_storage_permission() {
+    let (mut worker, host) = classic(
+        "chrome.runtime.onMessage.addListener((message, sender, reply) => {
+             if (message === 'promise') return chrome.commands.getAll();
+             const result = chrome.commands.getAll(commands => reply([typeof result, commands]));
+             return true;
+         });",
+    );
+    message(&mut worker, 1, "promise");
+    message(&mut worker, 2, "callback");
+    let commands = registered_commands();
+    assert_eq!(host.command_reads.get(), 2);
+    assert_eq!(
+        host.responses.take(),
+        [
+            json!({"id": 1, "value": commands}),
+            json!({"id": 2, "value": ["undefined", commands]}),
+        ]
+    );
+}
+
+#[test]
+fn toolbar_actions_deliver_the_clicked_tab_unless_a_popup_owns_the_click() {
+    let source = "
+        const clicks = [];
+        chrome.action.onClicked.addListener(tab => clicks.push(tab));
+        chrome.runtime.onMessage.addListener((message, sender, reply) => reply(clicks));";
+    let tab = json!({"id": 9, "incognito": false});
+    for (action, expected) in [
+        (json!({}), json!([tab])),
+        (json!({"default_popup": "panel.html"}), json!([])),
+    ] {
+        let (mut worker, host) =
+            start(&[("worker.js", source)], false, json!({"action": action})).unwrap();
+        worker.dispatch("action", &tab.to_string()).unwrap();
+        message(&mut worker, 1, "clicks");
+        assert_eq!(host.responses.take(), [json!({"id": 1, "value": expected})]);
+    }
+}
+
+#[test]
+fn action_methods_route_badges_titles_and_tab_overrides_to_the_host() {
+    let code = "
+        const a = chrome.action;
+        chrome.runtime.onMessage.addListener(async () => {
+            const result = await a.setBadgeText({text: 'OFF'});
+            await a.setBadgeBackgroundColor({color: '#0000ff'});
+            await a.setBadgeTextColor({color: [255, 255, 255, 255]});
+            await a.setTitle({title: 'Hub', tabId: 9});
+            await a.enable();
+            await a.disable(9);
+            return [typeof result, await a.getBadgeText({}), await a.getBadgeBackgroundColor({}),
+                    await a.getBadgeTextColor({}), await a.getTitle({tabId: 9}), await a.isEnabled(9)];
+        });";
+    let (mut worker, host) = start(&[("worker.js", code)], false, json!({"action": {}})).unwrap();
+    message(&mut worker, 1, "badge");
+    assert_eq!(
+        Value::Array(host.actions.take()),
+        json!([
+            ["action.setBadgeText", {"text": "OFF"}],
+            ["action.setBadgeBackgroundColor", {"color": "#0000ff"}],
+            ["action.setBadgeTextColor", {"color": [255, 255, 255, 255]}],
+            ["action.setTitle", {"title": "Hub", "tabId": 9}],
+            ["action.enable", {}], ["action.disable", {"tabId": 9}],
+            ["action.getBadgeText", {}], ["action.getBadgeBackgroundColor", {}],
+            ["action.getBadgeTextColor", {}], ["action.getTitle", {"tabId": 9}],
+            ["action.isEnabled", {"tabId": 9}]
+        ])
+    );
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id": 1, "value": [
+            "undefined", "OFF", [0, 0, 255, 255], [255, 255, 255, 255], "Hub", false
+        ]})]
+    );
+}
+
+#[test]
+fn invalid_action_arguments_throw_before_reaching_the_host() {
+    let code = "
+        const a = chrome.action;
+        const invalid = [
+            () => a.getTitle(),
+            () => a.getTitle({extra: true}),
+            () => a.getBadgeText({tabId: -1}),
+            () => a.getBadgeBackgroundColor({tabId: '4'}),
+            () => a.getBadgeTextColor({tabId: 2147483648}),
+            () => a.setTitle({}),
+            () => a.setTitle({title: null}, () => {}),
+            () => a.setBadgeText({text: 1}),
+            () => a.setBadgeBackgroundColor({}),
+            () => a.setBadgeBackgroundColor({color: [1, 2, 3]}),
+            () => a.setBadgeTextColor({color: [0, 0, 0, 256]}),
+            () => a.setBadgeTextColor({color: [0, 0.5, 0, 255]}),
+            () => a.setBadgeTextColor({color: [0, , 0, 255]}),
+            () => a.enable(-1),
+            () => a.disable(1.5),
+            () => a.isEnabled({tabId: 9}),
+            () => chrome.commands.getAll({})
+        ];
+        chrome.runtime.onMessage.addListener((message, sender, reply) => {
+            reply(invalid.every(call => {
+                try { call(); } catch (error) { return error instanceof TypeError; }
+                return false;
+            }));
+        });";
+    let (mut worker, host) = start(&[("worker.js", code)], false, json!({"action": {}})).unwrap();
+    message(&mut worker, 1, "invalid");
+    assert_eq!(host.responses.take(), [json!({"id": 1, "value": true})]);
+    assert!(host.actions.borrow().is_empty());
+    assert_eq!(host.command_reads.get(), 0);
+}
+
+#[test]
+fn action_calls_snapshot_details_and_allow_optional_resets() {
+    let code = "
+        const a = chrome.action;
+        let reads = 0;
+        const details = {
+            get tabId() { return reads++ ? 404 : 0; },
+            title: 'Hub'
+        };
+        Object.defineProperty(details, 'toJSON', {value: () => ({tabId: 404})});
+        const rgba = [1, 2, 3, 255];
+        rgba.toJSON = () => 'red';
+        chrome.runtime.onMessage.addListener(async () => {
+            await a.setTitle(details);
+            await a.setBadgeTextColor({color: rgba});
+            await a.setBadgeBackgroundColor({color: '#8a8a8a', tabId: null});
+            await a.setBadgeText({text: null, tabId: 9});
+            await a.setBadgeText({tabId: 9});
+            await a.getTitle({tabId: null});
+            await a.enable(null);
+            return reads;
+        });";
+    let (mut worker, host) = start(&[("worker.js", code)], false, json!({"action": {}})).unwrap();
+    message(&mut worker, 1, "reset");
+    assert_eq!(host.responses.take(), [json!({"id": 1, "value": 1})]);
+    assert_eq!(
+        Value::Array(host.actions.take()),
+        json!([
+            ["action.setTitle", {"title": "Hub", "tabId": 0}],
+            ["action.setBadgeTextColor", {"color": [1, 2, 3, 255]}],
+            ["action.setBadgeBackgroundColor", {"color": "#8a8a8a"}],
+            ["action.setBadgeText", {"text": null, "tabId": 9}],
+            ["action.setBadgeText", {"tabId": 9}],
+            ["action.getTitle", {}],
+            ["action.enable", {}]
+        ])
+    );
+}
+
+#[test]
+fn action_callbacks_get_no_argument_for_void_and_scope_last_error() {
+    let code = "
+        chrome.runtime.onMessage.addListener((message, sender, reply) => {
+            if (message === 'set') {
+                chrome.action.setBadgeText({text: 'OFF'}, function() { reply(arguments.length); });
+            } else {
+                chrome.action.getTitle({tabId: 404}, () => {
+                    const error = chrome.runtime.lastError.message;
+                    Promise.resolve().then(() => reply([error, typeof chrome.runtime.lastError]));
+                });
+            }
+            return true;
+        });";
+    let (mut worker, host) = start(&[("worker.js", code)], false, json!({"action": {}})).unwrap();
+    message(&mut worker, 1, "set");
+    message(&mut worker, 2, "missing");
+    assert_eq!(
+        host.responses.take(),
+        [
+            json!({"id": 1, "value": 0}),
+            json!({"id": 2, "value": ["Unknown tab", "undefined"]}),
+        ]
+    );
+}
+
+#[test]
 fn storage_replies_and_changes_reach_the_worker_between_turns() {
     let source = "
         let last;
@@ -259,7 +509,12 @@ fn storage_replies_and_changes_reach_the_worker_between_turns() {
             const item = await chrome.storage.local.get('theme');
             return [item.theme, last];
         });";
-    let (mut worker, host) = start(&[("worker.js", source)], false, &["storage"]).unwrap();
+    let (mut worker, host) = start(
+        &[("worker.js", source)],
+        false,
+        json!({"permissions": ["storage"]}),
+    )
+    .unwrap();
     message(&mut worker, 1, "theme");
     assert!(host.responses.borrow().is_empty());
     worker
@@ -274,6 +529,42 @@ fn storage_replies_and_changes_reach_the_worker_between_turns() {
     assert_eq!(
         host.responses.take(),
         [json!({"id": 1, "value": ["blue", ["local", "blue"]]})]
+    );
+}
+
+#[test]
+fn sync_reads_and_notifications_stay_separate_from_local_storage() {
+    let code = "
+        const all = [], local = [], sync = [];
+        chrome.storage.onChanged.addListener((delta, area) => all.push([area, delta.theme.newValue]));
+        chrome.storage.local.onChanged.addListener(delta => local.push(delta.theme.newValue));
+        chrome.storage.sync.onChanged.addListener(delta => sync.push(delta.theme.newValue));
+        chrome.runtime.onMessage.addListener(async () => {
+            const item = await chrome.storage.sync.get('theme');
+            return [item.theme, all, local, sync];
+        });";
+    let (mut worker, host) = start(
+        &[("worker.js", code)],
+        false,
+        json!({"permissions": ["storage"]}),
+    )
+    .unwrap();
+    worker
+        .dispatch("changed", r#"{"theme":{"newValue":"blue"}}"#)
+        .unwrap();
+    worker
+        .dispatch(
+            "changed",
+            r#"{"area":"sync","changes":{"theme":{"newValue":"amber"}}}"#,
+        )
+        .unwrap();
+    message(&mut worker, 1, "theme");
+    assert_eq!(host.subscriptions.take(), [true]);
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id": 1, "value": [
+            "amber", [["local", "blue"], ["sync", "amber"]], ["blue"], ["amber"]
+        ]})]
     );
 }
 

@@ -39,6 +39,13 @@ fn file_range(value: &str, len: usize) -> Option<std::ops::Range<usize>> {
     (start < end).then_some(start..end)
 }
 
+pub(super) fn storage_commands() -> Vec<String> {
+    ["get", "getKeys", "getBytesInUse", "set", "remove", "clear"]
+        .into_iter()
+        .flat_map(|name| [name.to_string(), format!("sync.{name}")])
+        .collect()
+}
+
 #[derive(Default)]
 pub(super) struct StorageChanges {
     messages: Vec<String>,
@@ -94,14 +101,12 @@ impl ContentWorld {
         let messaging = router.is_some() && provider.messaging(&self.id);
         if let Some(router) = router {
             let storage = provider.has_storage(&self.id);
-            let mut commands = Vec::new();
-            if storage {
+            let mut commands = if storage {
                 self.changes = Some(queue);
-                commands.extend(
-                    ["get", "getKeys", "getBytesInUse", "set", "remove", "clear"]
-                        .map(str::to_string),
-                );
-            }
+                storage_commands()
+            } else {
+                Vec::new()
+            };
             if messaging {
                 commands.push("sendMessage".to_string());
             }

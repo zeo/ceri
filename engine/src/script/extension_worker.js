@@ -4,6 +4,7 @@
     const messages = new Set();
     const installed = new Set();
     const startup = new Set();
+    const commands = new Set();
 
     function event(listeners) {
         return {
@@ -27,9 +28,106 @@
         }
     }
 
+    function fail(name, callback, error) {
+        let read = false;
+        const lastError = { message: error.message };
+        Object.defineProperty(runtime, "lastError", {
+            configurable: true,
+            get() {
+                read = true;
+                return lastError;
+            }
+        });
+        try {
+            callback();
+        } finally {
+            delete runtime.lastError;
+            if (!read) console.error("Unchecked runtime.lastError in " + name + ": " + error.message);
+        }
+    }
+
+    function method(name, details) {
+        return function(...args) {
+            const last = args[args.length - 1];
+            const callback = typeof last === "function" ? last : null;
+            if (callback || last == null) args.pop();
+            let payload;
+            if (details && args.length <= 1) payload = details(args[0]);
+            if (!details && !args.length) payload = null;
+            if (payload === undefined) throw new TypeError("Invalid arguments for " + name);
+            const result = invoke(name, payload).then(value => value === null ? undefined : value);
+            if (!callback) return result;
+            result.then(
+                value => value === undefined ? callback() : callback(value),
+                error => fail(name, callback, error)
+            );
+        };
+    }
+
     runtime.onMessage = event(messages);
     runtime.onInstalled = event(installed);
     runtime.onStartup = event(startup);
+
+    chrome.commands = {
+        onCommand: event(commands),
+        getAll: method("commands.getAll")
+    };
+    listen("command", event => fire(commands, event.payload.name, event.payload.tab));
+
+    const action = runtime.getManifest().action;
+    if (action && typeof action === "object" && !Array.isArray(action)) {
+        const clicks = new Set();
+        function tab(tabId) {
+            const payload = Object.create(null);
+            if (tabId != null) {
+                if (!Number.isInteger(tabId) || tabId < 0 || tabId > 0x7fffffff) return;
+                payload.tabId = tabId;
+            }
+            return payload;
+        }
+
+        function details(field) {
+            return input => {
+                if (!input || typeof input !== "object" || Array.isArray(input)) return;
+                // copy once so getters and toJSON cannot change the validated request
+                let tabId, value;
+                for (const key of Object.keys(input)) {
+                    if (key === "tabId") tabId = input[key];
+                    else if (key === field) value = input[key];
+                    else return;
+                }
+                const payload = tab(tabId);
+                if (!payload || !field || (field === "text" && value === undefined)) return payload;
+                if (field === "color" && Array.isArray(value)) {
+                    if (value.length !== 4) return;
+                    const rgba = [value[0], value[1], value[2], value[3]];
+                    if (!rgba.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return;
+                    value = Object.setPrototypeOf(rgba, null);
+                } else if (typeof value !== "string" && !(field === "text" && value === null)) {
+                    return;
+                }
+                payload[field] = value;
+                return payload;
+            };
+        }
+        const query = details();
+        const color = details("color");
+        chrome.action = {
+            onClicked: event(clicks),
+            setBadgeText: method("action.setBadgeText", details("text")),
+            getBadgeText: method("action.getBadgeText", query),
+            setBadgeBackgroundColor: method("action.setBadgeBackgroundColor", color),
+            getBadgeBackgroundColor: method("action.getBadgeBackgroundColor", query),
+            setBadgeTextColor: method("action.setBadgeTextColor", color),
+            getBadgeTextColor: method("action.getBadgeTextColor", query),
+            setTitle: method("action.setTitle", details("title")),
+            getTitle: method("action.getTitle", query),
+            enable: method("action.enable", tab),
+            disable: method("action.disable", tab),
+            isEnabled: method("action.isEnabled", tab)
+        };
+        if (!action.default_popup) listen("action", event => fire(clicks, event.payload));
+    }
 
     listen("installed", event => {
         dispatchEvent(new Event("install"));

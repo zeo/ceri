@@ -67,7 +67,7 @@ impl ContentScripts for Scripts {
     }
 
     fn has_storage(&self, id: &str) -> bool {
-        matches!(id, "settings" | "both")
+        matches!(id, "settings" | "both" | "areas" | "legacy")
     }
 
     fn messaging(&self, id: &str) -> bool {
@@ -86,11 +86,78 @@ impl ContentScripts for Scripts {
         }
         assert_eq!(url.origin(), "https://example.test");
         assert_eq!(revision, self.revision());
+        if matches!(id, "areas" | "legacy") {
+            return Some(Rc::new(AreaRouter {
+                watching: Cell::new(false),
+                changed,
+            }));
+        }
         Some(Rc::new(Router {
             count: Cell::new(0),
             watching: Cell::new(false),
             changed,
         }))
+    }
+}
+
+struct AreaRouter {
+    watching: Cell<bool>,
+    changed: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+impl CommandRouter for AreaRouter {
+    fn event(&self, _: &str, name: &str, payload: &str) {
+        assert_eq!(name, "changed");
+        let watch: bool = serde_json::from_str(payload).unwrap();
+        assert_ne!(self.watching.replace(watch), watch);
+    }
+
+    fn invoke(&self, call: CommandCall, reply: CommandReply) {
+        use serde_json::json;
+        let arg: serde_json::Value = serde_json::from_str(&call.payload).unwrap();
+        let (area, method) = match call.command.strip_prefix("sync.") {
+            Some(method) => ("sync", method),
+            None => ("local", call.command.as_str()),
+        };
+        let value = match method {
+            "set" => {
+                assert!(self.watching.get());
+                let changes = json!({
+                    "area": {"newValue": arg["area"]},
+                    "changes": {"newValue": arg["changes"]},
+                });
+                let payload = if call.window == "legacy" {
+                    changes
+                } else {
+                    json!({"area": area, "changes": changes})
+                };
+                (self.changed)(payload.to_string());
+                json!(null)
+            }
+            "get" => {
+                assert_eq!(arg, "name");
+                json!({"name": area})
+            }
+            "getKeys" => {
+                assert!(arg.is_null());
+                json!(["name"])
+            }
+            "getBytesInUse" => {
+                assert_eq!(arg, json!(["name"]));
+                json!(area.len() + 6)
+            }
+            "remove" => {
+                assert_eq!(arg, "name");
+                json!(null)
+            }
+            "clear" => {
+                assert!(arg.is_null());
+                reply.send(Err(format!("{area} is read-only").into()));
+                return;
+            }
+            other => panic!("unexpected storage command {other}"),
+        };
+        reply.send(Ok(value.to_string()));
     }
 }
 
@@ -967,6 +1034,89 @@ fn local_storage_supports_promises_callbacks_and_deferred_change_listeners() {
              [data.during, data.set, data.returned, data.callback, data.promise, data.first, data.changes].join('|')"
         ).unwrap(),
         "0|undefined|undefined|1|2|1|local:0>1;local:1>2;"
+    );
+}
+
+#[test]
+fn storage_commands_and_limits_are_specific_to_the_area() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![script(
+            "areas",
+            ScriptTiming::Idle,
+            "const data = document.body.dataset;
+             const {local, sync} = chrome.storage;
+             data.limits = [local.QUOTA_BYTES, sync.QUOTA_BYTES, sync.QUOTA_BYTES_PER_ITEM,
+                 sync.MAX_ITEMS, sync.MAX_WRITE_OPERATIONS_PER_MINUTE, sync.MAX_WRITE_OPERATIONS_PER_HOUR,
+                 sync.MAX_SUSTAINED_WRITE_OPERATIONS_PER_MINUTE].join();
+             async function read(area) {
+                 const items = await area.get('name');
+                 const keys = await area.getKeys();
+                 const bytes = await area.getBytesInUse(keys);
+                 const removed = await area.remove('name');
+                 data[items.name] = [keys, bytes, typeof removed].join();
+             }
+             read(local);
+             read(sync);
+             sync.clear(() => {
+                 data.callback = chrome.runtime.lastError.message;
+                 Promise.resolve().then(() => data.after = typeof chrome.runtime.lastError);
+             });
+             sync.clear().catch(error => data.promise = error.message);",
+        )]
+    });
+    for _ in 0..5 {
+        browser.pump().unwrap();
+    }
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "const d = document.body.dataset;
+             [d.limits, d.local, d.sync, d.callback, d.after, d.promise].join('|')"
+            )
+            .unwrap(),
+        "10485760,102400,8192,512,120,1800,1000000|name,11,undefined|name,10,undefined|sync is read-only|undefined|sync is read-only"
+    );
+}
+
+#[test]
+fn area_change_events_handle_wrapped_and_legacy_storage_keys() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![
+            script(
+                "areas",
+                ScriptTiming::Idle,
+                "const data = document.body.dataset;
+                 const {local, sync, onChanged} = chrome.storage;
+                 data.all = data.sync = data.local = '';
+                 function synced(delta) {
+                     data.sync += delta.changes.newValue;
+                     sync.onChanged.removeListener(synced);
+                 }
+                 sync.onChanged.addListener(synced);
+                 sync.set({area: 'local', changes: 'a'});
+                 local.onChanged.addListener(delta => data.local += delta.changes.newValue);
+                 onChanged.addListener((delta, area) => data.all += area + ':' + delta.area.newValue + ';');
+                 local.set({area: 'sync', changes: 'b'});
+                 sync.set({area: 'local', changes: 'c'});",
+            ),
+            script(
+                "legacy",
+                ScriptTiming::Idle,
+                "chrome.storage.onChanged.addListener((delta, area) => {
+                     document.body.dataset.legacy = [area, delta.area.newValue, delta.changes.newValue].join();
+                 });
+                 chrome.storage.local.set({area: 'sync', changes: 'd'});",
+            ),
+        ]
+    });
+    browser.pump().unwrap();
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "const d = document.body.dataset; [d.all, d.sync, d.local, d.legacy].join('|')"
+            )
+            .unwrap(),
+        "sync:local;local:sync;sync:local;|a|b|local,sync,d"
     );
 }
 

@@ -158,17 +158,35 @@ impl ExtensionWorker {
         let storage = manifest["permissions"]
             .as_array()
             .is_some_and(|permissions| permissions.iter().any(|name| name == "storage"));
+        let mut commands = if storage {
+            super::content::storage_commands()
+        } else {
+            Vec::new()
+        };
+        commands.push("commands.getAll".to_string());
+        if manifest["action"].is_object() {
+            commands.extend(
+                [
+                    "action.setBadgeText",
+                    "action.getBadgeText",
+                    "action.setBadgeBackgroundColor",
+                    "action.getBadgeBackgroundColor",
+                    "action.setBadgeTextColor",
+                    "action.getBadgeTextColor",
+                    "action.setTitle",
+                    "action.getTitle",
+                    "action.enable",
+                    "action.disable",
+                    "action.isEnabled",
+                ]
+                .map(str::to_string),
+            );
+        }
         let origin = url.origin().to_string();
         let capabilities = Capabilities::default().grant(Grant {
             windows: vec![id.to_string()],
             origins: vec![origin.clone()],
-            commands: if storage {
-                ["get", "getKeys", "getBytesInUse", "set", "remove", "clear"]
-                    .map(str::to_string)
-                    .into()
-            } else {
-                Vec::new()
-            },
+            commands,
         });
         runtime.set_host_bridge(HostBridge::new(router, capabilities, id), origin, None);
         runtime.install_extension_runtime(id, manifest)?;
@@ -189,7 +207,10 @@ impl ExtensionWorker {
     }
 
     pub fn dispatch(&mut self, name: &str, payload: &str) -> Result<(), ScriptError> {
-        if !matches!(name, "message" | "changed" | "installed" | "startup") {
+        if !matches!(
+            name,
+            "message" | "changed" | "installed" | "startup" | "command" | "action"
+        ) {
             return Err(runtime_error("unknown extension worker event"));
         }
         self.runtime.set_step_limit(Some(EXTENSION_STEPS));
