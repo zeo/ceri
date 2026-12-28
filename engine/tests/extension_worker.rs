@@ -35,6 +35,21 @@ impl CommandRouter for Host {
                 assert_eq!(call.payload, r#""theme""#);
                 reply.send(Ok(r#"{"theme":"amber"}"#.into()));
             }
+            "permissions.getAll" => {
+                assert_eq!(call.payload, "null");
+                reply.send(Ok(
+                    json!({"origins": ["https://example.org/*"], "permissions": []}).to_string(),
+                ));
+            }
+            "permissions.contains" | "permissions.remove" | "permissions.request" => {
+                let details: Value = serde_json::from_str(&call.payload).unwrap();
+                assert_eq!(details, json!({"origins": ["https://example.org/*"]}));
+                if call.command == "permissions.request" {
+                    reply.send(Err("User gesture required".into()));
+                } else {
+                    reply.send(Ok("true".into()));
+                }
+            }
             "commands.getAll" => {
                 assert_eq!(call.payload, "null");
                 self.command_reads.set(self.command_reads.get() + 1);
@@ -585,4 +600,56 @@ fn returning_true_keeps_a_message_open_for_a_timer() {
         worker.pump().unwrap();
     }
     assert_eq!(host.responses.take(), [json!({"id": 1, "value": "ready"})]);
+}
+
+#[test]
+fn permissions_use_host_answers_and_dispatch_changes_without_storage() {
+    let (mut worker, host) = classic(
+        "const api = chrome.permissions;
+         const changes = [];
+         function added(value) { changes.push(value); api.onAdded.removeListener(added); }
+         api.onAdded.addListener(added);
+         api.onRemoved.addListener(({origins}) => changes.push(origins));
+         chrome.runtime.onMessage.addListener((message, sender, reply) => {
+             const origins = ['https://example.org/*'];
+             if (message === 'request') {
+                 api.request({origins}, () => reply(chrome.runtime.lastError.message));
+                 return true;
+             }
+             let invalid = 0;
+             for (const bad of [null, [], {permissions: [1]}, {origins: 'bad'}, {unexpected: []}]) {
+                 try { api.contains(bad); } catch (e) { if (e instanceof TypeError) invalid++; }
+             }
+             const check = api.contains({origins});
+             const remove = api.remove({origins});
+             origins[0] = 'https://other.example/*';
+             return Promise.all([api.getAll(), check, remove, changes, invalid,
+                 api.onAdded.hasListeners(), typeof chrome.runtime.lastError]);
+         });",
+    );
+    let origin = "https://example.org/*";
+    let access = json!({"origins": [origin], "permissions": []});
+    for name in [
+        "permissions.added",
+        "permissions.added",
+        "permissions.removed",
+    ] {
+        worker.dispatch(name, &access.to_string()).unwrap();
+    }
+    message(&mut worker, 1, "request");
+    message(&mut worker, 2, "query");
+    let responses = host.responses.borrow();
+    assert_eq!(responses[0]["value"], "User gesture required");
+    assert_eq!(
+        responses[1]["value"],
+        json!([
+            access,
+            true,
+            true,
+            [access, [origin]],
+            5,
+            false,
+            "undefined"
+        ])
+    );
 }

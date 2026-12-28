@@ -455,7 +455,7 @@ pub use presenter::{
 };
 pub use script::{
     ExtensionWorker, HostBridge, HostRuntimeInfo, LEAVE_QUESTION, ScriptError, ScriptRuntime,
-    TimeZone, seed_local_storage,
+    TimeZone, fetch_for_extension, seed_local_storage,
 };
 pub use sound::{AudioChunk, AudioInfo, AudioReader};
 pub use video::{

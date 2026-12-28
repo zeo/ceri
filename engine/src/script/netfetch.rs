@@ -54,6 +54,7 @@ impl Sending {
             &self.request,
             self.redirect,
             self.web.as_mut(),
+            None,
         );
         let ended = Instant::now();
         crate::netlog::record(sent, &self.request, Some(self.kind), || match &resolved {
@@ -75,12 +76,16 @@ impl Sending {
 
 pub(super) type Exchanges = Vec<crate::netlog::Exchange>;
 
-// a fetch that a thread of the engine's own has out
+enum Incoming {
+    Web(ahead::Incoming<(Answered, Exchanges)>),
+    Extension(Receiver<crate::bridge::CommandResult>, Instant),
+}
+
 pub(super) struct ApartFetch {
     id: u32,
     asked: Asked,
     asker: Asker,
-    incoming: ahead::Incoming<(Answered, Exchanges)>,
+    incoming: Incoming,
     promise: PromiseHandle,
     signal: Option<AbortSignalHandle>,
 }
@@ -161,6 +166,46 @@ impl ScriptRuntime {
             return self.rejected_promise("Failed to fetch");
         };
         incoming.kept = asked.policy.keepalive;
+        self.track_fetch(Incoming::Web(incoming), asked, asker, signal)
+    }
+
+    pub(super) fn fetch_from_extension(
+        &mut self,
+        asked: Asked,
+        asker: Asker,
+        signal: Option<AbortSignalHandle>,
+    ) -> PromiseHandle {
+        let Some(bridge) = self
+            .bridge
+            .as_ref()
+            .filter(|bridge| bridge.permits("network.fetch"))
+        else {
+            return self.rejected_promise("Failed to fetch");
+        };
+        let id = self.next_fetch_id.get();
+        let Some(payload) = (self.apart.len() < 32)
+            .then(|| extension_fetch::encode(&asked, id))
+            .flatten()
+        else {
+            return self.rejected_promise("Extension request limit exceeded");
+        };
+        let (sender, receiver) = channel();
+        let incoming = Incoming::Extension(receiver, Instant::now());
+        bridge.send(
+            "network.fetch",
+            payload,
+            crate::CommandReply::new(id.into(), sender),
+        );
+        self.track_fetch(incoming, asked, asker, signal)
+    }
+
+    fn track_fetch(
+        &mut self,
+        incoming: Incoming,
+        asked: Asked,
+        asker: Asker,
+        signal: Option<AbortSignalHandle>,
+    ) -> PromiseHandle {
         let promise = Self::pending_promise();
         let id = self.next_fetch_id.get();
         self.next_fetch_id.set(id.wrapping_add(1));
@@ -184,20 +229,55 @@ impl ScriptRuntime {
         let mut settled = 0;
         let mut index = 0;
         while let Some(fetch) = self.apart.get(index) {
-            let Some(answer) = fetch.incoming.poll() else {
-                index += 1;
-                continue;
-            };
-            let fetch = self.apart.remove(index);
-            settled += 1;
-            let outcome = match answer {
-                Ok((answered, exchanges)) => {
-                    crate::netlog::adopt(exchanges);
-                    self.conclude_fetch(fetch.asked, answered)
+            let (asker, promise, outcome) = match &fetch.incoming {
+                Incoming::Web(incoming) => {
+                    let Some(answer) = incoming.poll() else {
+                        index += 1;
+                        continue;
+                    };
+                    let fetch = self.apart.remove(index);
+                    let outcome = match answer {
+                        Ok((answered, exchanges)) => {
+                            crate::netlog::adopt(exchanges);
+                            self.conclude_fetch(fetch.asked, answered)
+                        }
+                        Err(()) => Err("Failed to fetch".to_string()),
+                    };
+                    (fetch.asker, fetch.promise, outcome)
                 }
-                Err(()) => Err("Failed to fetch".to_string()),
+                Incoming::Extension(incoming, started) => {
+                    let reply = match incoming.try_recv() {
+                        Err(TryRecvError::Empty) => {
+                            index += 1;
+                            continue;
+                        }
+                        Ok((_, Ok(text))) => extension_fetch::decode(&text),
+                        _ => None,
+                    };
+                    let mut load = Load::begun(
+                        *started,
+                        fetch.asked.url.to_string(),
+                        initiator_of(fetch.asked.kind),
+                    );
+                    let fetch = self.apart.remove(index);
+                    load.answered = Instant::now();
+                    load.ended = load.answered;
+                    if let Some(response) = &reply {
+                        load.status = response.status;
+                        load.size = response.body.len();
+                        load.mime_type = response.mime.clone();
+                        load.readable = response.status != 0;
+                        load.timed = response.kind == "basic";
+                    }
+                    self.note_load(load);
+                    let outcome = reply
+                        .map(cors::Filtered::value)
+                        .ok_or_else(|| "Failed to fetch".to_string());
+                    (fetch.asker, fetch.promise, outcome)
+                }
             };
-            match fetch.asker {
+            settled += 1;
+            match asker {
                 Asker::Page => {
                     let outcome = match outcome {
                         Ok(response) => PromiseOutcome::Fulfilled(response),
@@ -205,7 +285,7 @@ impl ScriptRuntime {
                             PromiseOutcome::Rejected(self.make_error("TypeError", &reason))
                         }
                     };
-                    self.settle_promise(&fetch.promise, outcome);
+                    self.settle_promise(&promise, outcome);
                 }
                 Asker::Xhr(id, generation) => self.xhr_answered(id, generation, outcome.ok()),
                 Asker::Media(node, generation) => {
@@ -225,6 +305,11 @@ impl ScriptRuntime {
         let mut forgotten = None;
         self.apart.retain(|fetch| match fetch.asker {
             Asker::Xhr(asker, generation) if asker == id => {
+                if matches!(fetch.incoming, Incoming::Extension(..))
+                    && let Some(bridge) = &self.bridge
+                {
+                    bridge.abort_extension_fetch(fetch.id);
+                }
                 forgotten = Some(generation);
                 false
             }
@@ -394,6 +479,11 @@ impl ScriptRuntime {
                 return Ok(Value::Undefined);
             };
             let fetch = self.apart.remove(index);
+            if matches!(fetch.incoming, Incoming::Extension(..))
+                && let Some(bridge) = &self.bridge
+            {
+                bridge.abort_extension_fetch(id);
+            }
             let reason = (fetch.signal.as_ref())
                 .and_then(|signal| signal.borrow().reason.clone())
                 .unwrap_or_else(abort_error_value);

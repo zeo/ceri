@@ -45,6 +45,11 @@ impl CommandRouter for Router {
                 self.access.borrow_mut().push(json!([call.command, arg]));
                 reply.send(Ok("null".into()));
             }
+            "permissions.contains" | "permissions.request" => {
+                assert_eq!(arg, json!({"origins": ["https://app.example/*"]}));
+                reply.send(Ok((call.command == "permissions.request").to_string()));
+            }
+            "network.fetch" => reply.send(Err("No network provider".into())),
             name => panic!("unexpected popup command {name}"),
         }
     }
@@ -326,5 +331,35 @@ fn popup_rejects_foreign_fetches_and_navigation_without_losing_its_document() {
             .evaluate_script("document.body.dataset.blocked")
             .unwrap(),
         "true,true,true"
+    );
+}
+
+#[test]
+fn standalone_popups_can_check_and_request_site_access() {
+    let (mut host, _) = open(
+        manifest(),
+        "<body>",
+        "const api = chrome.permissions;
+         api.onAdded.addListener(({origins}) => document.body.dataset.added = origins.join());
+         async function grant() {
+             const origins = ['https://app.example/*'];
+             return await api.contains({origins}) || api.request({origins});
+         }
+         grant().then(value => document.body.dataset.ok = value);",
+    );
+    host.emit_event(
+        "permissions.added",
+        r#"{"origins":["https://app.example/*"]}"#,
+    )
+    .unwrap();
+    host.browser_mut().pump().unwrap();
+    assert_eq!(
+        host.browser_mut()
+            .evaluate_script(
+                "const result = document.body.dataset;
+             [result.ok, result.added, typeof window.ceri, typeof chrome.storage].join('|')"
+            )
+            .unwrap(),
+        "true|https://app.example/*|undefined|undefined"
     );
 }

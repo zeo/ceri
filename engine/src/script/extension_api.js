@@ -1,11 +1,6 @@
 (function(invoke, listen, emit) {
     "use strict";
     const runtime = chrome.runtime;
-    const messages = new Set();
-    const installed = new Set();
-    const startup = new Set();
-    const commands = new Set();
-
     function event(listeners) {
         return {
             addListener(fn) {
@@ -63,6 +58,43 @@
             );
         };
     }
+
+    function permissions(input) {
+        if (!input || typeof input !== "object" || Array.isArray(input)) return;
+        const payload = Object.create(null);
+        for (const key of Object.keys(input)) {
+            if (key !== "origins" && key !== "permissions") return;
+            const values = input[key];
+            if (values == null) continue;
+            if (!Array.isArray(values)) return;
+            const copy = [];
+            for (const value of values) {
+                if (typeof value !== "string") return;
+                copy.push(value);
+            }
+            payload[key] = Object.setPrototypeOf(copy, null);
+        }
+        return payload;
+    }
+
+    const added = new Set();
+    const removed = new Set();
+    chrome.permissions = {
+        getAll: method("permissions.getAll"),
+        contains: method("permissions.contains", permissions),
+        request: method("permissions.request", permissions),
+        remove: method("permissions.remove", permissions),
+        onAdded: event(added),
+        onRemoved: event(removed)
+    };
+    listen("permissions.added", event => fire(added, event.payload));
+    listen("permissions.removed", event => fire(removed, event.payload));
+
+    if (typeof document !== "undefined") return;
+    const messages = new Set();
+    const installed = new Set();
+    const startup = new Set();
+    const commands = new Set();
 
     runtime.onMessage = event(messages);
     runtime.onInstalled = event(installed);

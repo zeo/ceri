@@ -6433,7 +6433,7 @@ impl Browser {
         let mut policies = Policies::default();
         policies.set_self_origin(url.origin());
         if let Some(page) = &self.extension_page {
-            policies.add("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; worker-src 'none'");
+            policies.add("default-src 'self'; connect-src 'self' http: https:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; worker-src 'none'");
             if let Some(policy) =
                 page.manifest["content_security_policy"]["extension_pages"].as_str()
             {

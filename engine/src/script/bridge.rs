@@ -70,6 +70,12 @@ impl BridgeState {
             .permits(&self.bridge.window, &self.origin, command)
     }
 
+    pub(super) fn abort_extension_fetch(&self, id: u32) {
+        self.bridge
+            .router
+            .event(&self.bridge.window, "network.abort", &id.to_string());
+    }
+
     // a call the engine makes for the page, answered through reply
     pub(super) fn send(&self, command: &str, payload: String, reply: CommandReply) {
         let call = CommandCall {

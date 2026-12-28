@@ -527,9 +527,10 @@ impl WebFetch {
         &mut self,
         request: ResourceRequest,
         provider: Option<&dyn ResourceProvider>,
+        permitted: bool,
     ) -> Result<ResourceRequest, ScriptError> {
         let url = request.url().clone();
-        self.crossed |= url.origin() != self.page;
+        self.crossed |= !permitted && url.origin() != self.page;
         if self.crossed && self.mode == "same-origin" {
             return Err(runtime_error(format!(
                 "Fetch API cannot load {url}. Request mode is \"same-origin\" but the URL's \
@@ -538,7 +539,18 @@ impl WebFetch {
             )));
         }
         let mut headers = request.headers().clone();
-        headers.retain(|name, _| !is_forbidden_header(name));
+        headers.retain(|name, value| {
+            !is_forbidden_header(name)
+                && !(matches!(
+                    name.as_str(),
+                    "x-http-method" | "x-http-method-override" | "x-method-override"
+                ) && value.split(',').any(|method| {
+                    matches!(
+                        method.trim().to_ascii_uppercase().as_str(),
+                        "CONNECT" | "TRACE" | "TRACK"
+                    )
+                }))
+        });
         if self.crossed && self.mode == "cors" {
             self.preflight(&request, &headers, provider)?;
         }
@@ -552,9 +564,15 @@ impl WebFetch {
         };
         ResourceRequest::new(url, request.method(), headers, request.body().to_vec())
             .map(|sent| {
-                sent.with_cache_mode(request.cache_mode().clone())
+                let sent = sent
+                    .with_cache_mode(request.cache_mode().clone())
                     .with_credentials(credentials)
-                    .referred_by(request.referral().clone())
+                    .referred_by(request.referral().clone());
+                if self.crossed && self.page.starts_with("chrome-extension://") {
+                    sent.framed_by(vec![self.page.clone()])
+                } else {
+                    sent
+                }
             })
             .map_err(|error| runtime_error(error.to_string()))
     }
@@ -720,31 +738,23 @@ impl WebFetch {
         .map_err(|error| runtime_error(error.to_string()))
     }
 
-    // what the page sees of the final response
-    pub(super) fn filter(&self, resolved: ResolvedRuntimeResponse, manual: bool) -> ResponseData {
-        let response = &resolved.response;
+    pub(super) fn filter(&self, resolved: ResolvedRuntimeResponse, manual: bool) -> Filtered {
+        let response = resolved.response;
         let redirect = manual && crate::navigation::is_http_redirect(response.status());
-        let opaque = redirect || (self.crossed && self.mode == "no-cors");
-        if opaque {
-            return response_data(
-                match redirect {
-                    true => resolved.url.to_string(),
-                    false => String::new(),
+        if redirect || (self.crossed && self.mode == "no-cors") {
+            return Filtered {
+                url: if redirect {
+                    resolved.url.to_string()
+                } else {
+                    String::new()
                 },
-                0,
-                String::new(),
-                String::new(),
-                headers_handle(BTreeMap::new(), false),
-                Vec::new(),
-                ResponseMetadata {
-                    redirected: false,
-                    response_type: match redirect {
-                        true => "opaqueredirect",
-                        false => "opaque",
-                    }
-                    .to_string(),
-                },
-            );
+                status: 0,
+                mime: String::new(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                redirected: false,
+                kind: if redirect { "opaqueredirect" } else { "opaque" }.into(),
+            };
         }
         let exposed = header(response.headers(), "access-control-expose-headers");
         let mut headers = response.headers().clone();
@@ -767,18 +777,43 @@ impl WebFetch {
                             || item.eq_ignore_ascii_case(&name)
                     }))
         });
-        response_data(
-            resolved.url.to_string(),
-            response.status(),
+        Filtered {
+            url: resolved.url.to_string(),
+            status: response.status(),
+            mime: response.mime_type().to_string(),
+            headers,
+            body: response.into_body(),
+            redirected: resolved.redirected,
+            kind: if self.crossed { "cors" } else { "basic" }.into(),
+        }
+    }
+}
+
+// only the fields readable by script may cross a process boundary
+pub(super) struct Filtered {
+    pub(super) url: String,
+    pub(super) status: u16,
+    pub(super) mime: String,
+    pub(super) headers: BTreeMap<String, String>,
+    pub(super) body: Vec<u8>,
+    pub(super) redirected: bool,
+    pub(super) kind: String,
+}
+
+impl Filtered {
+    pub(super) fn value(self) -> Value {
+        Value::Response(Rc::new(response_data(
+            self.url,
+            self.status,
             String::new(),
-            response.mime_type().to_string(),
-            headers_handle(headers, false),
-            response.body().to_vec(),
+            self.mime,
+            headers_handle(self.headers, false),
+            self.body,
             ResponseMetadata {
-                redirected: resolved.redirected,
-                response_type: if self.crossed { "cors" } else { "basic" }.to_string(),
+                redirected: self.redirected,
+                response_type: self.kind,
             },
-        )
+        )))
     }
 }
 

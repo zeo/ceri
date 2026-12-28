@@ -27,6 +27,7 @@ mod console;
 mod content;
 mod cookies;
 mod crypto_keys;
+mod extension_fetch;
 pub(crate) use ast::ImportKind;
 pub(crate) mod cors;
 mod cssom;
@@ -202,6 +203,7 @@ pub(crate) use content::extension_address;
 pub(crate) use custom::valid_custom_element_name;
 pub use dates::TimeZone;
 pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
+pub use extension_fetch::fetch_for_extension;
 pub(crate) use frame_views::FramePaint;
 pub(crate) use frames::{Delegation, ForeignLoad};
 pub(crate) use geometry::LayoutInputs;
@@ -2230,7 +2232,7 @@ pub(crate) fn page_request(
         ..Default::default()
     };
     cors::WebFetch::new(page.to_string(), &policy, cors::Preflights::default())
-        .prepare(request, None)
+        .prepare(request, None, false)
         .ok()
 }
 
@@ -2265,6 +2267,7 @@ fn resolve_runtime_request(
             request,
             FetchRedirectMode::Follow,
             web,
+            None,
         );
         crate::netlog::record(sent, request, None, || match &resolved {
             Ok(Some(resolved)) => Ok(crate::netlog::Reply::resource(
@@ -2314,13 +2317,24 @@ fn resolve_runtime_response_with_redirects(
     request: &ResourceRequest,
     redirect_mode: FetchRedirectMode,
     mut web: Option<&mut cors::WebFetch>,
+    access: Option<&extension_fetch::Access<'_>>,
 ) -> Result<Option<ResolvedRuntimeResponse>, ScriptError> {
     let _profile = crate::profile::scope(FETCH_IN_PLACE);
     let mut request = request.clone();
     let mut redirected = false;
     for _ in 0..=MAX_FETCH_REDIRECTS {
+        let permitted = match access {
+            Some(check) => check(request.url()).map_err(runtime_error)?,
+            None => false,
+        };
         if let Some(web) = web.as_deref_mut() {
-            request = web.prepare(request, provider)?;
+            request = web.prepare(request, provider, permitted)?;
+        }
+        // a preflight can outlive its caller
+        if let Some(check) = access
+            && !permitted
+        {
+            check(request.url()).map_err(runtime_error)?;
         }
         let response = if request.method() == "GET"
             && let Some(resource) = resources.resource_at(request.url()).cloned()
@@ -2333,6 +2347,12 @@ fn resolve_runtime_response_with_redirects(
                 .map(|response| response.flatten())
                 .map_err(|error| runtime_error(error.to_string()))?
         };
+        if let Some(check) = access
+            && !check(request.url()).map_err(runtime_error)?
+            && permitted
+        {
+            return Err(runtime_error("Host permission revoked"));
+        }
         if let Some(web) = web.as_deref() {
             web.check(request.url(), response.as_ref())?;
         }
@@ -11163,8 +11183,7 @@ impl ScriptRuntime {
                     let held = held_address(&reference);
                     let url = match held {
                         Some(_) => base_url.clone(),
-                        None => base_url
-                            .resolve(&reference)
+                        None => extension_fetch::resolve(&base_url, &reference)
                             .map_err(|error| runtime_error(error.to_string()))?,
                     };
                     (
@@ -14316,9 +14335,6 @@ impl ScriptRuntime {
         cors: bool,
         asker: Option<netfetch::Asker>,
     ) -> PromiseHandle {
-        if self.extension_scripts.is_some() {
-            return self.rejected_promise("Network access is unavailable in extension workers");
-        }
         let input = arguments
             .first()
             .cloned()
@@ -14337,7 +14353,7 @@ impl ScriptRuntime {
                     return self.rejected_promise("fetch is unavailable without a document URL");
                 };
                 held = held_address(&reference);
-                match base_url.resolve(&reference) {
+                match extension_fetch::resolve(&base_url, &reference) {
                     _ if held.is_some() => (base_url.clone(), None),
                     Ok(url) => (url, None),
                     // every origin of the open web resolves, so what does not is no address
@@ -14432,6 +14448,21 @@ impl ScriptRuntime {
         };
         if let Some(target) = external {
             return self.fetch_external(target, &request, kind, options.signal.clone());
+        }
+        if self.extension_page || self.extension_scripts.is_some() {
+            if destination != Directive::Connect || !url.is_web() || self.script_frame().is_some() {
+                return self.rejected_promise("Failed to fetch");
+            }
+            let Some(asker @ (netfetch::Asker::Page | netfetch::Asker::Xhr(..))) = asker else {
+                return self.rejected_promise("Failed to fetch");
+            };
+            let asked = netfetch::Asked {
+                url,
+                request,
+                policy: options.policy,
+                kind,
+            };
+            return self.fetch_from_extension(asked, asker, options.signal);
         }
         if self.resources.is_none() && self.resource_provider.is_none() {
             return self.rejected_promise("fetch is unavailable without a resource bundle");
@@ -14544,7 +14575,7 @@ impl ScriptRuntime {
         }
         if let Some(web) = &web {
             let manual = matches!(policy.redirect, FetchRedirectMode::Manual);
-            return Ok(Value::Response(Rc::new(web.filter(response, manual))));
+            return Ok(web.filter(response, manual).value());
         }
         let cross_origin = self.web_mode
             && self

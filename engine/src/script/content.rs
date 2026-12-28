@@ -39,6 +39,17 @@ fn file_range(value: &str, len: usize) -> Option<std::ops::Range<usize>> {
     (start < end).then_some(start..end)
 }
 
+pub(super) fn extension_commands() -> [String; 5] {
+    [
+        "network.fetch",
+        "permissions.getAll",
+        "permissions.contains",
+        "permissions.request",
+        "permissions.remove",
+    ]
+    .map(str::to_string)
+}
+
 pub(super) fn storage_commands() -> Vec<String> {
     ["get", "getKeys", "getBytesInUse", "set", "remove", "clear"]
         .into_iter()
@@ -143,13 +154,16 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         let connected = router.is_some() && messaging;
         if let Some(router) = router
-            && (storage || messaging)
+            && (storage || messaging || self.extension_page)
         {
             let mut commands = if storage {
                 storage_commands()
             } else {
                 Vec::new()
             };
+            if self.extension_page {
+                commands.extend(extension_commands());
+            }
             if messaging {
                 commands.push("sendMessage".to_string());
             }
@@ -164,6 +178,9 @@ impl ScriptRuntime {
                 origin,
                 self.socket_waker(),
             );
+            if self.extension_page {
+                self.install_extension_api(include_str!("extension_api.js"), true)?;
+            }
             if storage {
                 self.install_extension_api(include_str!("content_storage.js"), true)?;
             }
