@@ -224,7 +224,7 @@ impl Browser {
         }
         self.windows.closing |= self.hear_windows();
         if std::mem::take(&mut self.windows.closing)
-            && self.windows.by_script
+            && (self.windows.by_script || self.extension_page.is_some())
             && let Some(opener) = &self.link_opener
         {
             opener.close_window();

@@ -1,0 +1,287 @@
+use ceri_engine::{
+    Browser, CommandCall, CommandReply, CommandRouter, EngineHost, ExtensionWorker,
+    NavigationStatus, Size, png_from_rgba,
+};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ENTRY: &str = "ui/popup.html";
+const SIZE: Size = Size {
+    width: 80.0,
+    height: 64.0,
+};
+const WORKER: &str = "
+    chrome.runtime.onMessage.addListener((message, sender) => {
+        return Promise.resolve({count: message.count + 1, source: sender.url});
+    });";
+
+#[derive(Default)]
+struct Router {
+    request: RefCell<Option<(Value, CommandReply)>>,
+    response: RefCell<Option<Value>>,
+    subscriptions: RefCell<Vec<bool>>,
+}
+
+impl CommandRouter for Router {
+    fn invoke(&self, call: CommandCall, reply: CommandReply) {
+        assert_eq!(call.window, ID);
+        assert_eq!(call.origin, format!("chrome-extension://{ID}"));
+        let arg: Value = serde_json::from_str(&call.payload).unwrap();
+        match call.command.as_str() {
+            "sendMessage" => assert!(self.request.replace(Some((arg, reply))).is_none()),
+            "get" | "sync.get" => {
+                assert_eq!(arg, "theme");
+                let color = if call.command == "get" { "red" } else { "blue" };
+                reply.send(Ok(json!({"theme": color}).to_string()));
+            }
+            name => panic!("unexpected popup command {name}"),
+        }
+    }
+
+    fn event(&self, window: &str, name: &str, payload: &str) {
+        assert_eq!(window, ID);
+        match name {
+            "changed" => self
+                .subscriptions
+                .borrow_mut()
+                .push(serde_json::from_str(payload).unwrap()),
+            "response" => {
+                let response = serde_json::from_str(payload).unwrap();
+                assert!(self.response.replace(Some(response)).is_none());
+            }
+            _ => panic!("unexpected popup event {name}"),
+        }
+    }
+}
+
+fn manifest() -> Value {
+    json!({
+        "name": "Palette",
+        "version": "1",
+        "manifest_version": 3,
+        "action": {"default_popup": ENTRY}
+    })
+}
+
+fn open(manifest: Value, html: &str, source: &str) -> (EngineHost, Rc<Router>) {
+    let files = [
+        (
+            ENTRY.into(),
+            format!("{html}<script src='popup.js'></script>").into_bytes(),
+        ),
+        ("ui/popup.js".into(), source.as_bytes().to_vec()),
+        ("blocked.js".into(), b"window.foreignRan = true;".to_vec()),
+        ("worker.js".into(), WORKER.as_bytes().to_vec()),
+        (
+            "style.css".into(),
+            b"body{margin:0}img{display:block;width:12px;height:12px}".to_vec(),
+        ),
+        ("icon.png".into(), png_from_rgba(1, 1, &[10, 70, 180, 255])),
+        ("theme.json".into(), br#"{"color":"blue"}"#.to_vec()),
+    ]
+    .into();
+    let router = Rc::new(Router::default());
+    let browser = Browser::extension_page(ID, manifest, ENTRY, files, router.clone()).unwrap();
+    let mut host = EngineHost::new(browser, SIZE);
+    assert_eq!(
+        host.navigate(&format!("chrome-extension://{ID}/{ENTRY}"))
+            .unwrap(),
+        NavigationStatus::Loaded
+    );
+    host.browser_mut().advance_time(16).unwrap();
+    host.browser_mut().pump().unwrap();
+    (host, router)
+}
+
+#[test]
+fn popup_loads_its_private_assets_relative_to_its_extension_origin() {
+    let (mut host, _) = open(
+        manifest(),
+        "<link rel='stylesheet' href='../style.css'><body><img src='../icon.png'>",
+        "const info = chrome.runtime.getManifest();
+         info.name = 'Edited';
+         const data = document.body.dataset;
+         data.name = chrome.runtime.getManifest().name;
+         data.id = chrome.runtime.id;
+         data.icon = chrome.runtime.getURL('icon.png');
+         fetch(chrome.runtime.getURL('theme.json'), {mode: 'same-origin'})
+             .then(r => r.json()).then(theme => data.direct = theme.color);
+         fetch('../theme.json').then(r => r.json()).then(theme => data.color = theme.color);",
+    );
+    let origin = format!("chrome-extension://{ID}");
+    assert_eq!(
+        host.browser_mut()
+            .evaluate_script(
+                "const img = document.querySelector('img');
+                 [location.origin, location.href, data.id, data.name, data.color, data.direct,
+                  data.icon, img.currentSrc, img.naturalWidth, img.offsetWidth].join('|')"
+            )
+            .unwrap(),
+        format!(
+            "{origin}|{origin}/{ENTRY}|{ID}|Palette|blue|blue|{origin}/icon.png|{origin}/icon.png|1|12"
+        )
+    );
+    let canvas = host.browser().paint(SIZE).unwrap();
+    let pixel = ((6 * canvas.width() + 6) * 4) as usize;
+    assert_eq!(&canvas.rgba_pixels()[pixel..pixel + 4], &[10, 70, 180, 255]);
+}
+
+#[test]
+fn popup_image_policy_applies_to_packaged_images_and_backgrounds() {
+    for (policy, width, color) in [
+        ("img-src 'self'", "1", [10, 70, 180, 255]),
+        ("img-src 'none'", "0", [255, 255, 255, 255]),
+    ] {
+        let mut settings = manifest();
+        settings["content_security_policy"] = json!({"extension_pages": policy});
+        let (mut host, _) = open(
+            settings,
+            "<style>body{margin:0}div{width:12px;height:12px;background:white}</style>
+             <div></div><img src='../icon.png'>",
+            "document.querySelector('div').style.backgroundImage =
+                 'url(' + chrome.runtime.getURL('icon.png?background') + ')';",
+        );
+        assert_eq!(
+            host.browser_mut()
+                .evaluate_script("document.querySelector('img').naturalWidth")
+                .unwrap(),
+            width,
+            "{policy}"
+        );
+        let canvas = host.browser().paint(SIZE).unwrap();
+        let pixel = ((6 * canvas.width() + 6) * 4) as usize;
+        assert_eq!(&canvas.rgba_pixels()[pixel..pixel + 4], &color, "{policy}");
+    }
+}
+
+#[test]
+fn popup_storage_checks_permissions_and_routes_changes_by_area() {
+    let mut enabled = manifest();
+    enabled["permissions"] = json!(["storage"]);
+    let (mut host, router) = open(
+        enabled,
+        "<body>",
+        "const data = document.body.dataset;
+         chrome.storage.local.get('theme', result => data.local = result.theme);
+         chrome.storage.sync.get('theme').then(result => data.sync = result.theme);
+         function changed(delta, area) {
+             data.change = area + ':' + delta.theme.newValue;
+             chrome.storage.onChanged.removeListener(changed);
+         }
+         chrome.storage.onChanged.addListener(changed);
+         chrome.runtime.sendMessage('ping').catch(() => data.worker = 'absent');",
+    );
+    let browser = host.browser_mut();
+    browser
+        .emit_event(
+            "changed",
+            r#"{"area":"sync","changes":{"theme":{"newValue":"green"}}}"#,
+        )
+        .unwrap();
+    assert_eq!(router.subscriptions.take(), [true, false]);
+    assert!(router.request.borrow().is_none());
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "[data.local, data.sync, data.change, data.worker, typeof window.ceri].join()"
+            )
+            .unwrap(),
+        "red,blue,sync:green,absent,undefined"
+    );
+}
+
+#[test]
+fn popup_messaging_reaches_its_worker_without_storage_access() {
+    let mut enabled = manifest();
+    enabled["background"] = json!({"service_worker": "worker.js"});
+    let (mut host, router) = open(
+        enabled.clone(),
+        "<body>",
+        "chrome.runtime.sendMessage({count: 6}).then(answer => {
+             document.body.dataset.reply = answer.count + ':' + answer.source;
+         });",
+    );
+    let (message, reply) = router.request.take().expect("popup message");
+    let mut worker = ExtensionWorker::new(
+        ID,
+        &enabled,
+        "worker.js",
+        false,
+        [("worker.js".into(), WORKER.into())].into(),
+        router.clone(),
+    )
+    .unwrap();
+    let url = format!("chrome-extension://{ID}/{ENTRY}");
+    let request = json!({"id": 1, "message": message, "sender": {"id": ID, "url": url}});
+    worker.dispatch("message", &request.to_string()).unwrap();
+    worker.pump().unwrap();
+    let response = router.response.take().expect("worker reply");
+    assert_eq!(response["id"], 1);
+    reply.send(Ok(response.to_string()));
+    host.browser_mut().pump().unwrap();
+    assert_eq!(
+        host.browser_mut()
+            .evaluate_script(
+                "[document.body.dataset.reply, typeof chrome.storage, typeof window.ceri].join('|')"
+            )
+            .unwrap(),
+        format!("7:{url}|undefined|undefined")
+    );
+}
+
+#[test]
+fn packaged_scripts_cannot_run_inline_code_or_start_other_workers() {
+    let (mut host, _) = open(
+        manifest(),
+        r#"<body>
+            <script>window.inlineRan = true</script>
+            <script src="https://example.invalid/blocked.js"></script>
+            <script src="chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/blocked.js"></script>
+            <script src="data:text/javascript,window.foreignRan=true"></script>
+            <button onclick="window.handlerRan = true">Click</button>
+            <a href="javascript:window.linkRan=true">Link</a>"#,
+        "document.querySelector('button').click();
+         document.querySelector('a').click();
+         const blocked = fn => { try { fn(); return false; } catch { return true; } };
+         document.body.dataset.denied = [blocked(() => eval('1')), blocked(() => new Function('')),
+             blocked(() => new Worker('../worker.js'))].join();",
+    );
+    assert_eq!(
+        host.browser_mut().evaluate_script(
+            "const leaks = ['inlineRan', 'handlerRan', 'linkRan', 'foreignRan', 'ceri']
+                .filter(name => typeof window[name] !== 'undefined');
+             [document.body.dataset.denied, leaks.join(), typeof chrome.action, typeof chrome.commands].join('|')"
+        ).unwrap(),
+        "true,true,true||undefined|undefined"
+    );
+}
+
+#[test]
+fn popup_rejects_foreign_fetches_and_navigation_without_losing_its_document() {
+    let (mut host, _) = open(
+        manifest(),
+        "<body>",
+        "const addresses = ['file:///private/theme.json', 'https://example.invalid/theme.json',
+             'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/theme.json'];
+         Promise.all(addresses.map(url => fetch(url).then(() => false, () => true)))
+             .then(results => document.body.dataset.blocked = results.join());",
+    );
+    let browser = host.browser_mut();
+    let page = browser.document().unwrap();
+    for target in [
+        "file:///private/popup.html",
+        "https://example.invalid/",
+        "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/ui/popup.html",
+    ] {
+        assert!(browser.navigate(target).is_err(), "{target}");
+        assert!(Rc::ptr_eq(&page, &browser.document().unwrap()));
+    }
+    assert_eq!(
+        browser
+            .evaluate_script("document.body.dataset.blocked")
+            .unwrap(),
+        "true,true,true"
+    );
+}

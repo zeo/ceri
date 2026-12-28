@@ -124,7 +124,7 @@ impl AppUrl {
         })
     }
 
-    pub(crate) fn extension_script(id: &str, path: &str) -> Option<Self> {
+    pub fn extension_script(id: &str, path: &str) -> Option<Self> {
         if id.len() != 32
             || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte))
             || path.contains(['\\', '\0'])
@@ -295,7 +295,9 @@ impl AppUrl {
 
     pub fn with_path(&self, path: &str) -> Result<Self, NavigationError> {
         let path = if path.is_empty() { "/" } else { path };
-        if self.is_local() {
+        if self.scheme() == "chrome-extension" {
+            self.resolve(path)
+        } else if self.is_local() {
             Self::parse_local(&format!("{LOCAL_ORIGIN}{path}"))
         } else if self.custom_origin.is_some() {
             Self::parse_web(&format!("{}{path}", self.origin()))
@@ -308,11 +310,12 @@ impl AppUrl {
         if self.custom_origin.is_some() {
             let trimmed = reference.trim();
             let local = self.is_local();
-            if trimmed.starts_with("//") && !local {
+            let extension = self.scheme() == "chrome-extension";
+            if trimmed.starts_with("//") && !local && !extension {
                 let candidate = format!("{}:{trimmed}", self.scheme());
                 return Self::parse_web(&candidate);
             }
-            if has_http_scheme_prefix(trimmed) {
+            if !extension && has_http_scheme_prefix(trimmed) {
                 return Self::parse_web(trimmed);
             }
             let base_str = self.to_string();
@@ -320,6 +323,27 @@ impl AppUrl {
                 .ok_or(NavigationError::InvalidUrl(base_str))?;
             let resolved = crate::weburl::Url::parse(trimmed, Some(&base_web))
                 .ok_or_else(|| NavigationError::InvalidUrl(reference.to_string()))?;
+            if extension {
+                if resolved.scheme() != "chrome-extension"
+                    || resolved.hostname() != self.host()
+                    || !resolved.username().is_empty()
+                    || !resolved.password().is_empty()
+                    || resolved.port().is_some()
+                {
+                    return Err(NavigationError::WrongOrigin);
+                }
+                return Ok(Self {
+                    files: false,
+                    custom_origin: self.custom_origin.clone(),
+                    path: resolved.pathname(),
+                    query: resolved.query().unwrap_or_default().to_string(),
+                    fragment: resolved
+                        .hash()
+                        .strip_prefix('#')
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+            }
             if local && resolved.scheme() == "file" {
                 return Self::parse_local(&resolved.to_string());
             }
@@ -2159,7 +2183,43 @@ pub trait ContentScripts: Send + Sync {
     }
 }
 
+struct ExtensionPage {
+    entry: AppUrl,
+    manifest: serde_json::Value,
+    files: BTreeMap<String, Vec<u8>>,
+    router: Rc<dyn crate::CommandRouter>,
+}
+
+impl ResourceProvider for ExtensionPage {
+    fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+        if url.origin() != self.entry.origin() {
+            return Err(NavigationError::WrongOrigin);
+        }
+        let path = url
+            .path()
+            .strip_prefix('/')
+            .ok_or(NavigationError::WrongOrigin)?;
+        let path = String::from_utf8(crate::weburl::percent_decode(path))
+            .map_err(|_| NavigationError::InvalidPercentEncoding)?;
+        Ok(self
+            .files
+            .get(&path)
+            .map(|body| Resource::new(mime_type_for(Path::new(&path)), body.clone())))
+    }
+
+    fn provide_request(
+        &self,
+        request: &ResourceRequest,
+    ) -> Result<Option<Resource>, NavigationError> {
+        if !matches!(request.method(), "GET" | "HEAD") {
+            return Err(NavigationError::WrongOrigin);
+        }
+        self.provide(request.url())
+    }
+}
+
 pub struct Browser {
+    extension_page: Option<Rc<ExtensionPage>>,
     content_scripts: Option<Arc<dyn ContentScripts>>,
     resources: ResourceBundle,
     resource_provider: Option<Rc<dyn ResourceProvider>>,
@@ -2590,7 +2650,7 @@ impl Browser {
         });
         runtime.show_address();
         let handed = (self.link_opener.as_ref()).is_some_and(|opener| opener.opens_windows());
-        runtime.hand_back_windows(self.web_mode && handed);
+        runtime.hand_back_windows(self.extension_page.is_none() && self.web_mode && handed);
         runtime
     }
 
@@ -2703,6 +2763,7 @@ impl Browser {
         crate::settle_allocator();
         Self {
             resources,
+            extension_page: None,
             resource_provider: None,
             file_picker: None,
             clipboard_provider: None,
@@ -2780,6 +2841,35 @@ impl Browser {
             last_full_layout: Cell::new(None),
             painted: Rc::default(),
         }
+    }
+
+    pub fn extension_page(
+        id: &str,
+        manifest: serde_json::Value,
+        entry: &str,
+        files: BTreeMap<String, Vec<u8>>,
+        router: Rc<dyn crate::CommandRouter>,
+    ) -> Result<Self, String> {
+        let url = AppUrl::extension_script(id, entry).ok_or("invalid extension page address")?;
+        if !files.contains_key(entry) || mime_type_for(Path::new(entry)) != "text/html" {
+            return Err("extension page must name a packaged HTML file".into());
+        }
+        if files
+            .keys()
+            .any(|path| AppUrl::extension_script(id, path).is_none())
+        {
+            return Err("invalid extension package path".into());
+        }
+        let page = Rc::new(ExtensionPage {
+            entry: url,
+            manifest,
+            files,
+            router,
+        });
+        let mut browser = Self::with_resource_provider(ResourceBundle::default(), page.clone())
+            .with_web_mode(true);
+        browser.extension_page = Some(page);
+        Ok(browser)
     }
 
     pub fn with_resource_provider(
@@ -3668,7 +3758,9 @@ impl Browser {
     }
 
     pub fn navigate(&mut self, input: &str) -> Result<NavigationStatus, NavigationError> {
-        let url = if self.web_mode {
+        let url = if let Some(page) = &self.extension_page {
+            page.entry.resolve(input)?
+        } else if self.web_mode {
             match AppUrl::parse_web(input) {
                 Err(NavigationError::InsecureScheme) if self.local_files => {
                     AppUrl::parse_local(input)?
@@ -3743,6 +3835,11 @@ impl Browser {
         redirect_depth: usize,
     ) -> Result<NavigationStatus, NavigationError> {
         let requested_url = request.url().clone();
+        if let Some(page) = &self.extension_page
+            && (requested_url.origin() != page.entry.origin() || request.method() != "GET")
+        {
+            return Err(NavigationError::WrongOrigin);
+        }
         if requested_url.is_files() {
             return Err(NavigationError::WrongOrigin);
         }
@@ -3897,6 +3994,12 @@ impl Browser {
         runtime.content_revision = revision;
         let inspecting = crate::devtools_serving() || self.inspection.attached();
         self.configure_page_runtime(&mut runtime, url.origin(), true, true, inspecting);
+        if let Some(page) = &self.extension_page {
+            runtime.enter_extension_page();
+            runtime
+                .install_extension_page(page.entry.host(), &page.manifest, page.router.clone())
+                .map_err(script_error)?;
+        }
         runtime.set_last_modified(response.last_modified.as_deref());
         runtime.set_referrer(
             commit.state_mut().referrer(),
@@ -6325,6 +6428,14 @@ impl Browser {
     ) -> Rc<Policies> {
         let mut policies = Policies::default();
         policies.set_self_origin(url.origin());
+        if let Some(page) = &self.extension_page {
+            policies.add("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; worker-src 'none'");
+            if let Some(policy) =
+                page.manifest["content_security_policy"]["extension_pages"].as_str()
+            {
+                policies.add(policy);
+            }
+        }
         if let Some(policy) = header {
             policies.add(policy);
         }
@@ -7389,6 +7500,11 @@ impl Browser {
             return Err(NavigationError::NavigationLoop);
         }
         match request {
+            NavigationRequest::Open { .. } | NavigationRequest::Save(_)
+                if self.extension_page.is_some() =>
+            {
+                Ok(NavigationStatus::Loaded)
+            }
             NavigationRequest::Navigate {
                 reference,
                 replace_history,

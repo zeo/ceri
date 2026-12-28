@@ -2229,6 +2229,9 @@ impl ScriptRuntime {
     }
 
     fn enter_nested_run(&mut self) {
+        if self.extension_page && self.nested_runs == 0 {
+            self.set_step_limit(Some(super::workers::EXTENSION_STEPS));
+        }
         self.nested_runs += 1;
         self.young_floors.truncate(self.nested_runs - 1);
         self.young_floors

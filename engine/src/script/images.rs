@@ -91,7 +91,7 @@ fn decode_failure() -> Value {
 
 impl ScriptRuntime {
     pub(crate) fn stale_extension_image(&self, url: &str, owner: Option<(NodeId, bool)>) -> bool {
-        if !is_extension_url(url) {
+        if !is_extension_url(url) || self.is_extension_page() {
             return false;
         }
         if let Some((node, background)) = owner {
@@ -115,6 +115,17 @@ impl ScriptRuntime {
     pub(crate) fn extension_picture(&self, url: &str) -> Option<Option<Arc<Image>>> {
         if !is_extension_url(url) {
             return None;
+        }
+        if self.is_extension_page() {
+            let policies = self.content_security_policy();
+            let check = policies.url(
+                crate::csp::Directive::Img,
+                url,
+                crate::csp::Initiator::default(),
+            );
+            if !policies.permits(check) {
+                return Some(None);
+            }
         }
         let decoded = self
             .extension_resource(url)

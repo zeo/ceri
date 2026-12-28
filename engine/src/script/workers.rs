@@ -107,7 +107,8 @@ impl ModuleSourceLoader for ExtensionScripts {
     }
 }
 
-const EXTENSION_STEPS: u64 = 5_000_000;
+pub(super) const EXTENSION_STEPS: u64 = 5_000_000;
+pub(super) const EXTENSION_MICROTASKS: usize = 10_000;
 
 pub struct ExtensionWorker {
     runtime: ScriptRuntime,
@@ -153,7 +154,7 @@ impl ExtensionWorker {
         runtime.follow_real_time();
         runtime.enter_worker_globals(String::new());
         runtime.set_step_limit(Some(EXTENSION_STEPS));
-        runtime.microtask_limit = 10_000;
+        runtime.microtask_limit = EXTENSION_MICROTASKS;
 
         let storage = manifest["permissions"]
             .as_array()
@@ -708,8 +709,8 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
         new_target: Value,
     ) -> Result<Value, ScriptError> {
-        if self.extension_scripts.is_some() {
-            return Err(self.type_error("Extension workers cannot create workers"));
+        if self.extension_page || self.extension_scripts.is_some() {
+            return Err(self.type_error("Extension scripts cannot create workers"));
         }
         let Some(reference) = arguments.first() else {
             return Err(self.type_error(

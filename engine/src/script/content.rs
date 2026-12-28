@@ -98,11 +98,47 @@ impl ContentWorld {
             }
         });
         let router = provider.storage(&self.id, &runtime.location.borrow(), revision, changed);
-        let messaging = router.is_some() && provider.messaging(&self.id);
-        if let Some(router) = router {
-            let storage = provider.has_storage(&self.id);
+        let storage = router.is_some() && provider.has_storage(&self.id);
+        if storage {
+            self.changes = Some(queue);
+        }
+        runtime.install_extension_client(&self.id, router, storage, provider.messaging(&self.id))
+    }
+}
+
+impl ScriptRuntime {
+    pub(crate) fn install_extension_page(
+        &mut self,
+        id: &str,
+        manifest: &serde_json::Value,
+        router: Rc<dyn crate::CommandRouter>,
+    ) -> Result<(), ScriptError> {
+        let origin = format!("chrome-extension://{id}");
+        if !self.is_extension() || self.location.borrow().origin() != origin {
+            return Err(runtime_error("invalid extension page origin"));
+        }
+        self.install_extension_runtime(id, manifest)?;
+        let storage = manifest["permissions"]
+            .as_array()
+            .is_some_and(|permissions| permissions.iter().any(|name| name == "storage"));
+        let messaging = manifest["background"]["service_worker"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty());
+        self.install_extension_client(id, Some(router), storage, messaging)
+    }
+
+    fn install_extension_client(
+        &mut self,
+        id: &str,
+        router: Option<Rc<dyn crate::CommandRouter>>,
+        storage: bool,
+        messaging: bool,
+    ) -> Result<(), ScriptError> {
+        let connected = router.is_some() && messaging;
+        if let Some(router) = router
+            && (storage || messaging)
+        {
             let mut commands = if storage {
-                self.changes = Some(queue);
                 storage_commands()
             } else {
                 Vec::new()
@@ -110,26 +146,24 @@ impl ContentWorld {
             if messaging {
                 commands.push("sendMessage".to_string());
             }
-            let origin = runtime.location.borrow().origin().to_owned();
+            let origin = self.location.borrow().origin().to_owned();
             let capabilities = Capabilities::default().grant(Grant {
-                windows: vec![self.id.clone()],
+                windows: vec![id.to_string()],
                 origins: vec![origin.clone()],
                 commands,
             });
-            runtime.set_host_bridge(
-                HostBridge::new(router, capabilities, &self.id),
+            self.set_host_bridge(
+                HostBridge::new(router, capabilities, id),
                 origin,
-                runtime.socket_waker(),
+                self.socket_waker(),
             );
             if storage {
-                runtime.install_extension_api(include_str!("content_storage.js"), true)?;
+                self.install_extension_api(include_str!("content_storage.js"), true)?;
             }
         }
-        runtime.install_extension_api(include_str!("content_messaging.js"), messaging)
+        self.install_extension_api(include_str!("content_messaging.js"), connected)
     }
-}
 
-impl ScriptRuntime {
     pub(crate) fn install_extension_runtime(
         &mut self,
         id: &str,
@@ -176,6 +210,13 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn extension_resource(&self, address: &str) -> Option<crate::Resource> {
+        if self.is_extension_page() {
+            let url = self.location.borrow().resolve(address).ok()?;
+            if url.origin() != self.location.borrow().origin() {
+                return None;
+            }
+            return self.resource_provider.as_ref()?.provide(&url).ok()?;
+        }
         self.content_provider.as_ref()?.resource(
             &self.location.borrow(),
             self.content_revision,
@@ -188,7 +229,9 @@ impl ScriptRuntime {
         mut address: String,
         options: &FetchOptions,
     ) -> PromiseHandle {
-        if (options.policy.mode == "same-origin" && !self.is_content_script)
+        if (options.policy.mode == "same-origin"
+            && !self.is_content_script
+            && !self.is_extension_page())
             || (matches!(options.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
                 && !options.body.is_empty())
         {

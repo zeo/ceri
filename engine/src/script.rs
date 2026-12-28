@@ -1911,6 +1911,7 @@ pub struct ScriptRuntime {
     pub(crate) content_provider: Option<Arc<dyn crate::ContentScripts>>,
     pub(crate) content_revision: u64,
     is_content_script: bool,
+    extension_page: bool,
     content_journal: Option<Rc<RefCell<Vec<crate::dom::MutationEntry>>>>,
     content_insertions: Vec<(NodeId, crate::dom::ScriptSource)>,
     content_images: Vec<NodeId>,
@@ -3467,6 +3468,7 @@ impl ScriptRuntime {
             content_provider: None,
             content_revision: 0,
             is_content_script: false,
+            extension_page: false,
             content_journal: None,
             content_insertions: Vec::new(),
             content_images: Vec::new(),
@@ -4756,7 +4758,33 @@ impl ScriptRuntime {
     }
 
     fn is_extension(&self) -> bool {
-        self.is_content_script || self.extension_scripts.is_some()
+        self.is_content_script || self.extension_page || self.extension_scripts.is_some()
+    }
+
+    fn is_extension_page(&self) -> bool {
+        self.extension_page
+    }
+
+    fn hidden_in_extension_page(name: &str) -> bool {
+        filesystem::is_picker(name)
+            || matches!(
+                name,
+                "WebAssembly"
+                    | "Worker"
+                    | "SharedWorker"
+                    | "WebSocket"
+                    | "EventSource"
+                    | "BroadcastChannel"
+            )
+    }
+
+    pub(crate) fn enter_extension_page(&mut self) {
+        self.extension_page = true;
+        self.microtask_limit = workers::EXTENSION_MICROTASKS;
+        self.global
+            .borrow_mut()
+            .values
+            .retain(|name, _| !Self::hidden_in_extension_page(name));
     }
 
     pub(crate) fn set_web_mode(&mut self, enabled: bool) {
@@ -7175,6 +7203,9 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn window_member_value(&self, property: &str) -> Result<Value, ScriptError> {
         match property {
+            _ if self.extension_page && Self::hidden_in_extension_page(property) => {
+                Err(runtime_error(format!("window has no property {property}")))
+            }
             _ if self.worker_sender.is_some()
                 && (workers::is_window_member(property)
                     || self.extension_scripts.is_some()
@@ -14159,7 +14190,9 @@ impl ScriptRuntime {
             if self.observers_turn == Some(0) {
                 self.observers_turn = None;
                 observer_turns += 1;
-                if self.is_content_script && observer_turns > self.microtask_limit.min(1024) {
+                if (self.is_content_script || self.extension_page)
+                    && observer_turns > self.microtask_limit.min(1024)
+                {
                     self.stop_content_observers();
                     break;
                 }
@@ -14330,8 +14363,8 @@ impl ScriptRuntime {
         {
             return self.rejected_promise("Failed to fetch");
         }
-        // the host authorizes package reads against the manifest and never sends them to the network
-        if !package {
+        // the host authorizes page and content script package reads against the manifest
+        if !package || self.extension_page {
             let check =
                 self.content_security_policy()
                     .url(destination, &target, Initiator::default());
@@ -19839,6 +19872,7 @@ impl ScriptRuntime {
             content_provider: _,
             content_revision: _,
             is_content_script: _,
+            extension_page: _,
             content_journal: _,
             content_insertions: _,
             content_images: _,
