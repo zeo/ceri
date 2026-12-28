@@ -1,4 +1,4 @@
-use ceri_engine::{Browser, HostRuntimeInfo, NavigationStatus, ResourceBundle};
+use ceri_engine::{Browser, HostRuntimeInfo, NavigationStatus, ResourceBundle, Size};
 use std::path::{Path, PathBuf};
 
 fn continuity_resources(root: &Path) -> ResourceBundle {
@@ -6,6 +6,7 @@ fn continuity_resources(root: &Path) -> ResourceBundle {
     for (path, mime_type) in [
         ("/web/index.html", "text/html; charset=utf-8"),
         ("/web/styles.css", "text/css; charset=utf-8"),
+        ("/web/favicon.png", "image/png"),
         ("/web/main.js", "text/javascript; charset=utf-8"),
         ("/web/recovery.json", "application/json"),
         ("/sdk/index.js", "text/javascript; charset=utf-8"),
@@ -83,7 +84,7 @@ fn loads_the_packaged_continuity_page_without_a_recovery_document() {
             .borrow()
             .element_text_content(runtime_detail)
             .as_deref(),
-        Some("ready; session lab-sess")
+        Some("Session lab-sess is ready")
     );
     let runtime_line = document
         .borrow()
@@ -111,7 +112,7 @@ fn loads_the_packaged_continuity_page_without_a_recovery_document() {
 }
 
 #[test]
-fn keeps_the_cef_fallback_when_the_custom_host_is_absent() {
+fn explains_how_to_connect_when_the_desktop_host_is_absent() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("repository root")
@@ -153,6 +154,57 @@ fn keeps_the_cef_fallback_when_the_custom_host_is_absent() {
             .borrow()
             .element_text_content(runtime_detail)
             .as_deref(),
-        Some("bridge-unavailable: The Ceri host bridge is unavailable in this document")
+        Some("Open this page in the Ceri desktop app.")
     );
+}
+
+#[test]
+fn the_check_report_fits_the_window_and_runs_again_after_a_failed_check() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut browser = continuity_browser(
+        root,
+        Some(HostRuntimeInfo::new("Ceri", "degraded", "test-session")),
+    );
+    let desktop = Size {
+        width: 1120.0,
+        height: 720.0,
+    };
+    browser.set_viewport(desktop, 1.0);
+    browser
+        .navigate("https://app.ceri.invalid/web/index.html")
+        .unwrap();
+    let state = r#"[
+        document.documentElement.dataset.outcome,
+        document.querySelector('#score').textContent,
+        document.querySelector('[data-check="runtime"]').dataset.state,
+        document.querySelector('[data-check="storage"] .check__detail').textContent,
+        document.querySelector('#run-check').disabled
+    ].join('|')"#;
+    assert_eq!(
+        browser.evaluate_script(state).unwrap(),
+        "attention|3 / 4|fail|Saved and verified run 1|false"
+    );
+    let bounds = r#"[
+        document.documentElement.scrollWidth <= innerWidth,
+        document.querySelector('header').getBoundingClientRect().top >= 0,
+        document.querySelector('#run-check').getBoundingClientRect().bottom <= innerHeight,
+        document.querySelector('#score').getClientRects().length === 1,
+    ].every(Boolean)"#;
+    assert_eq!(browser.evaluate_script(bounds).unwrap(), "true");
+    browser.set_viewport(
+        Size {
+            width: 320.0,
+            height: 800.0,
+        },
+        1.0,
+    );
+    browser
+        .evaluate_script("document.querySelector('#run-check').click()")
+        .unwrap();
+    browser.pump().unwrap();
+    assert_eq!(
+        browser.evaluate_script(state).unwrap(),
+        "attention|3 / 4|fail|Saved and verified run 2|false"
+    );
+    assert_eq!(browser.evaluate_script(bounds).unwrap(), "true");
 }
