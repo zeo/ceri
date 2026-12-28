@@ -5203,9 +5203,16 @@ impl ScriptRuntime {
         let url = base_url.resolve(trimmed).map_err(|e| e.to_string())?;
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
-        let resource = resolve_runtime_resource(&resources, provider.as_deref(), &url)
-            .map_err(|e| e.message)?
-            .ok_or_else(|| format!("worklet module {} was not found", url.path()))?;
+        let (_, resource) = super::load_as_page(
+            &resources,
+            provider.as_deref(),
+            &ResourceRequest::get(url.clone()),
+            self.cors_page().as_deref(),
+            "cors",
+            "same-origin",
+        )
+        .map_err(|e| e.message)?
+        .ok_or_else(|| format!("worklet module {} was not found", url.path()))?;
         if resource.body().len() > super::workers::MAX_WORKER_SOURCE_BYTES {
             return Err(format!(
                 "worklet module exceeds {}",
@@ -6491,8 +6498,8 @@ mod tests {
         assert_eq!(runtime.logs(), ["0.25,0.75", "0.25,0"]);
     }
 
-    #[test]
-    fn captured_media_elements_play_through_the_graph() {
+    // a second at half of full volume
+    fn tone() -> Vec<u8> {
         let samples = 48_000u32;
         let mut wav =
             b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data"
@@ -6501,6 +6508,76 @@ mod tests {
         for _ in 0..samples {
             wav.extend(16384i16.to_le_bytes());
         }
+        wav
+    }
+
+    #[test]
+    fn a_context_hears_another_origins_file_only_with_leave_to_read_it() {
+        struct Tones;
+        impl crate::navigation::ResourceProvider for Tones {
+            fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let shared = (request.url().path() == "/shared.wav")
+                    .then(|| ("access-control-allow-origin".to_string(), "*".to_string()));
+                let headers = shared.into_iter().collect();
+                ResourceResponse::new(200, "audio/wav", headers, tone()).map(Some)
+            }
+        }
+        let loudest = |source: &str| {
+            let document = Rc::new(RefCell::new(
+                Document::parse_markup("<p>audio</p>").unwrap(),
+            ));
+            let base = AppUrl::parse_web("https://page.test/").unwrap();
+            let mut runtime =
+                ScriptRuntime::with_resources(document, ResourceBundle::default(), base);
+            runtime.set_web_mode(true);
+            runtime.resource_provider = Some(Rc::new(Tones));
+            let device = Rc::new(Pulled::default());
+            runtime.set_audio(Some(device.clone()), None);
+            runtime
+                .execute(&format!(
+                    "const context = new AudioContext();
+                    const element = new Audio();
+                    {source}
+                    context.createMediaElementSource(element).connect(context.destination);
+                    element.play();"
+                ))
+                .unwrap();
+            let mut loudest = 0.0f32;
+            for _ in 0..400 {
+                runtime.pump().unwrap();
+                runtime.advance_time(1).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let render = device.0.borrow().clone().unwrap();
+                let mut out = vec![0.0; 64];
+                render.render(&mut out, 2);
+                loudest = out
+                    .iter()
+                    .fold(loudest, |most, sample| most.max(sample.abs()));
+            }
+            runtime
+                .execute("console.log(element.currentTime > 0);")
+                .unwrap();
+            assert_eq!(runtime.logs().last().unwrap(), "true", "{source}");
+            loudest
+        };
+        let own = loudest("element.src = '/tone.wav';");
+        assert!(own > 0.4, "{own}");
+        assert_eq!(loudest("element.src = 'https://other.test/tone.wav';"), 0.0);
+        let shared = "element.crossOrigin = 'anonymous';
+            element.src = 'https://other.test/shared.wav';";
+        assert!(loudest(shared) > 0.4);
+    }
+
+    #[test]
+    fn captured_media_elements_play_through_the_graph() {
+        let wav = tone();
         let mut resources = ResourceBundle::default();
         resources.insert("/tone.wav", "audio/wav", wav).unwrap();
         let document = Rc::new(RefCell::new(

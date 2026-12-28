@@ -392,6 +392,8 @@ struct MediaElement {
     sound: Option<Sound>,
     // the audio context its sound plays through in place of the speakers
     capture: Option<Capture>,
+    // its file came from another origin without leave to be read, so a context hears silence
+    unreadable: bool,
     info: Option<MediaInfo>,
     network: u8,
     ready: u8,
@@ -451,6 +453,7 @@ impl MediaElement {
             track: None,
             sound: None,
             capture: None,
+            unreadable: false,
             info: None,
             network: NETWORK_EMPTY,
             ready: HAVE_NOTHING,
@@ -850,7 +853,8 @@ impl MediaElement {
     fn follow_sound(&mut self, now: u64, muted: bool, audio: &AudioState) {
         let time = self.current_time(now);
         let clock = self.anchor.map(|anchor| (self.position, anchor, self.rate));
-        let gain = if muted { 0.0 } else { self.volume as f32 };
+        let silent = muted || self.unreadable && self.capture.is_some();
+        let gain = if silent { 0.0 } else { self.volume as f32 };
         if let Some(live) = &mut self.live {
             let capture = &self.capture;
             live.follow(self.anchor.is_some(), gain, |rate, render| {
@@ -1823,6 +1827,7 @@ impl ScriptRuntime {
                     if matches!(answer.borrow().outcome, PromiseOutcome::Pending) {
                         return Ok(Value::Undefined);
                     }
+                    self.note_media_origin(node, generation, &answer.borrow().outcome);
                     media_answer(&answer.borrow().outcome, None)
                 }
             },
@@ -1834,6 +1839,7 @@ impl ScriptRuntime {
 
     // the answer to a load that was sent on another thread, unless a newer one replaced it
     pub(super) fn media_answered(&mut self, node: NodeId, generation: u64, answer: PromiseOutcome) {
+        self.note_media_origin(node, generation, &answer);
         let Some(element) = self
             .media
             .elements
@@ -1847,6 +1853,26 @@ impl ScriptRuntime {
             return;
         }
         self.open_media(node, generation, media_answer(&answer, None));
+    }
+
+    // an element plays another origin's file without cors, but script may only read what the
+    // file's server lets this origin read
+    fn note_media_origin(&mut self, node: NodeId, generation: u64, outcome: &PromiseOutcome) {
+        let PromiseOutcome::Fulfilled(Value::Response(response)) = outcome else {
+            return;
+        };
+        if !self.web_mode || response.response_type == "basic" {
+            return;
+        }
+        let credentials = (self.document.borrow().attribute(node, "crossorigin"))
+            .map(|mode| mode.eq_ignore_ascii_case("use-credentials"));
+        let readable =
+            credentials.is_some_and(|credentials| self.cors_allows(response, credentials));
+        if let Some(element) = self.media.elements.get_mut(&node)
+            && element.generation == generation
+        {
+            element.unreadable |= !readable;
+        }
     }
 
     fn open_media(&mut self, node: NodeId, generation: u64, source: Option<(String, MediaSource)>) {
@@ -2023,6 +2049,7 @@ impl ScriptRuntime {
         element.track = None;
         element.sound = None;
         element.source = None;
+        element.unreadable = false;
         element.hls = None;
         element.loading_playlist = None;
         element.sound_deferred = false;
@@ -3790,6 +3817,27 @@ mod tests {
             &*provider.paths.lock().unwrap(),
             &["/list", "/init", "/one", "/two", "/three"]
         );
+    }
+
+    #[test]
+    fn a_playlists_parts_from_another_origin_make_its_sound_unreadable() {
+        for (host, unreadable) in [("media.test", false), ("other.test", true)] {
+            let (mut rt, node, _) = playlist_page();
+            let playlist = format!(
+                "#EXTM3U\n#EXT-X-MAP:URI=\"https://{host}/init\"\n#EXTINF:0.4,\n\
+                 https://{host}/one\n#EXT-X-ENDLIST"
+            );
+            rt.open_playlist(
+                node,
+                "https://media.test/list".into(),
+                MediaBytes::Static(playlist.leak().as_bytes()),
+                true,
+            );
+            finish_requests(&mut rt);
+            let element = &rt.media.elements[&node];
+            assert_eq!(element.window().unwrap().buffered, &[(0.0, 0.4)]);
+            assert_eq!(element.unreadable, unreadable, "{host}");
+        }
     }
 
     #[test]

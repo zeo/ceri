@@ -4313,7 +4313,9 @@ impl ScriptRuntime {
             return false;
         }
         let location = self.location.borrow();
-        let base = crate::weburl::Url::parse(&location.to_string(), None);
+        // against the base the element loaded it from, which <base href> can move elsewhere
+        let base = self.node_base(node).unwrap_or_else(|| location.clone());
+        let base = crate::weburl::Url::parse(&base.to_string(), None);
         let Some(url) = crate::weburl::Url::parse(source, base.as_ref()) else {
             return false;
         };
@@ -5364,6 +5366,22 @@ mod tests {
             document.text_content(node("status")),
             "before:read pixels:SecurityError url:SecurityError blob:SecurityError reset:read"
         );
+    }
+
+    #[test]
+    fn a_base_elsewhere_does_not_hide_where_a_picture_came_from() {
+        let document = crate::dom::Document::parse(
+            r#"<html><head><base href="https://files.ceri.invalid/"></head><body>
+            <img id="moved" src="a.png"><img id="own" src="https://app.ceri.invalid/a.png">
+            </body></html>"#,
+        )
+        .expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.base_url = Some(AppUrl::parse("https://app.ceri.invalid/").expect("url"));
+        let node = |id: &str| document.borrow().find_element_by_id(id).expect(id);
+        assert!(runtime.taints_canvas(node("moved")));
+        assert!(!runtime.taints_canvas(node("own")));
     }
 
     #[test]

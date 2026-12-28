@@ -1201,6 +1201,8 @@ impl ScriptRuntime {
     }
 
     pub(super) fn answer_playlist(&mut self, node: NodeId, load: Loading, answer: &PromiseOutcome) {
+        let generation = self.media.elements[&node].generation;
+        self.note_media_origin(node, generation, answer);
         load.respond(media_answer(answer, load.range.as_ref()));
         self.poll_playlist(node, load);
     }
@@ -1237,6 +1239,8 @@ impl ScriptRuntime {
                         Some(Box::new(load));
                     return;
                 }
+                let generation = self.media.elements[&node].generation;
+                self.note_media_origin(node, generation, &answer.outcome);
                 load.respond(media_answer(&answer.outcome, range));
             }
         }
