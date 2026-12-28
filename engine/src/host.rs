@@ -175,13 +175,16 @@ pub enum InputEvent {
     AdvanceTime(u64),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputResult {
     pub handled: bool,
     pub tasks_run: usize,
     pub frame_requested: bool,
     // the pointer shape after a pointer move, for the host to show
     pub cursor: Option<crate::css::Cursor>,
+    // the address of the link under the pointer after a pointer move. it comes from the document
+    // and not from the page's scripts, so a page can't show the user another one
+    pub link: Option<String>,
     // a press on an app-region drag area, which the window answers instead of the page
     pub region: Option<RegionPress>,
     // viewport-clamped css rect [x, y, w, h] of the focused text control for os ime candidate popups
@@ -2789,6 +2792,7 @@ impl EngineHost {
                     handled: dispatched || dragged || extended,
                     frame_requested: dragged || extended,
                     cursor: Some(self.browser.cursor()),
+                    link: self.browser.hovered_link(),
                     ..InputResult::default()
                 }
             }
@@ -8321,6 +8325,31 @@ b
             copied(&mut host, &clipboard),
             "one two three four\nfn a() {\n\tlet  b;\n\n}\nfive\n\nsix seven"
         );
+    }
+
+    #[test]
+    fn a_pointer_move_names_the_real_link_whatever_the_page_replaces() {
+        let (mut host, _) = prose_host(
+            "<base href='https://site.test/dir/'><style>body { margin: 0 } a, p { display: block; height: 20px; margin: 0 }</style>\
+             <a href='one?a=1'><b>one</b></a><a>no address</a><a href='https://other.test/'>two</a><p>text</p>\
+             <script>\
+               const claimed = document.createElement('a');\
+               claimed.href = 'https://claimed.test/';\
+               document.elementFromPoint = () => claimed;\
+               Element.prototype.closest = () => claimed;\
+               Object.defineProperty(HTMLAnchorElement.prototype, 'href', { get: () => claimed.href });\
+             </script>",
+            300.0,
+            200.0,
+        );
+        let mut link_at = |y| {
+            let moved = InputEvent::PointerMove { x: 5.0, y };
+            host.input(moved).unwrap().link
+        };
+        assert_eq!(link_at(10.0).as_deref(), Some("https://site.test/dir/one?a=1"));
+        assert_eq!(link_at(30.0), None);
+        assert_eq!(link_at(50.0).as_deref(), Some("https://other.test/"));
+        assert_eq!(link_at(70.0), None);
     }
 
     #[test]

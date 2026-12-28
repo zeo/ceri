@@ -27,6 +27,10 @@ fn merge_input(first: InputResult, second: InputResult) -> InputResult {
         handled: first.handled || second.handled,
         tasks_run: first.tasks_run + second.tasks_run,
         frame_requested: first.frame_requested || second.frame_requested,
+        link: match second.cursor {
+            Some(_) => second.link,
+            None => first.link,
+        },
         cursor: second.cursor.or(first.cursor),
         region: second.region.or(first.region),
         ime_cursor_area: second.ime_cursor_area.or(first.ime_cursor_area),

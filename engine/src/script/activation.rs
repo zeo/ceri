@@ -58,6 +58,21 @@ impl ScriptRuntime {
         .unwrap_or(false)
     }
 
+    // the address of the link a node is in
+    pub(crate) fn link_around(&self, node: NodeId) -> Option<String> {
+        let (link, href) = {
+            let document = self.document.borrow();
+            std::iter::once(node)
+                .chain(document.event_ancestors(node))
+                .find_map(|node| {
+                    let element = document.element(node).filter(|el| el.name == "a")?;
+                    Some((node, element.attr("href")?.to_string()))
+                })?
+        };
+        let url = self.resolve_node_url(link, &href);
+        Some(url.map_or(href, |url| url.to_string()))
+    }
+
     // a space pressed on a button, checkbox or radio button clicks it when it is let go
     pub(super) fn hold_space(&mut self, node: NodeId) {
         let pressable = self.is_button(node)

@@ -5247,6 +5247,15 @@ impl Browser {
         self.cursor
     }
 
+    // the address of the link the pointer is over
+    pub(crate) fn hovered_link(&self) -> Option<String> {
+        let over = match self.hovered_in_frame {
+            Some((_, node)) => node,
+            None => self.hovered_node?,
+        };
+        self.page.as_ref()?.runtime.link_around(over)
+    }
+
     pub(crate) fn hit_test_element(
         &mut self,
         viewport: Size,
