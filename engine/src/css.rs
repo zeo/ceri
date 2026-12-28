@@ -2725,6 +2725,7 @@ struct CascadeStyleKey {
     default_tag: u8,
     // the ratio of an outer svg's viewBox, by its bits
     drawn_ratio: Option<u32>,
+    natural: Option<crate::image::Natural>,
     hidden: bool,
     color_scheme: ColorScheme,
     reduced_motion: bool,
@@ -2745,6 +2746,14 @@ impl CascadeStyleKey {
         std::mem::discriminant(&self.default_display).hash(&mut hasher);
         self.default_tag.hash(&mut hasher);
         self.drawn_ratio.hash(&mut hasher);
+        if let Some(natural) = self.natural {
+            let bits = |value: f32| (value + 0.0).to_bits();
+            natural
+                .size
+                .map(|(w, h)| (bits(w), bits(h)))
+                .hash(&mut hasher);
+            natural.ratio.map(bits).hash(&mut hasher);
+        }
         self.hidden.hash(&mut hasher);
         (self.parent.0 + 0.0).to_bits().hash(&mut hasher);
         let color = self.parent.1;
@@ -14149,17 +14158,18 @@ impl Stylesheet {
         let own_custom_properties = context.pseudo.and_then(|_| {
             with_own_custom_properties(&cascaded, custom_map, context.state.custom_properties.id())
         });
+        let natural = own
+            .filter(|_| matches!(name, "img" | "canvas" | "video"))
+            .and_then(|node| context.state.image_sizes.get(&node).copied());
+        // a missing picture can read the element's own alternative text
         let eligible = context.state.forced_colors.is_none()
+            && !natural.is_some_and(|size| size.failed)
             && !self.reads_inherited_motion(&context, &cascaded, custom_map)
             && !(own.is_some_and(|node| self.may_replace_content(context.document, node))
                 && cascaded.get("content").is_some())
             && own.is_none_or(|node| {
-                let sized_media = !context.state.image_sizes.is_empty()
-                    && matches!(name, "img" | "canvas" | "video")
-                    && context.state.image_sizes.contains_key(&node);
-                !sized_media
-                    && (context.state.script_animations.is_empty()
-                        || !context.state.script_animations.contains_key(&node))
+                (context.state.script_animations.is_empty()
+                    || !context.state.script_animations.contains_key(&node))
                     && !has_node_transition(context.state, node)
             });
         // whether the style moves with the parent's is known once it has been worked out
@@ -14183,6 +14193,7 @@ impl Stylesheet {
                     .filter(|element| name == "svg" && element.namespace == Namespace::Svg)
                     .and_then(drawn_ratio)
                     .map(f32::to_bits),
+                natural,
                 hidden,
                 color_scheme: context.state.color_scheme,
                 reduced_motion: context.state.reduced_motion,
@@ -18192,21 +18203,18 @@ impl Stylesheet {
         let inline = (pseudo.is_none() && !document.style_blocked(node))
             .then(|| element.attr("style"))
             .flatten();
-        let has_hints = pseudo.is_none()
-            && ((element.namespace == Namespace::Svg
-                && presentation_hints(element).next().is_some())
-                || (element.namespace == Namespace::Html
-                    && !html_hints(document, node, element).is_empty()));
-        if !is_shadow_participant(document, node) && !has_hints {
+        let target = CascadeTarget {
+            element,
+            document,
+            node,
+            pseudo,
+            state,
+            host_only: false,
+        };
+        let shadow = is_shadow_participant(document, node);
+        let hints = if shadow { Vec::new() } else { target.hints() };
+        if !shadow && hints.is_empty() {
             return with_user_agent_sheet(|ua| {
-                let target = CascadeTarget {
-                    element,
-                    document,
-                    node,
-                    pseudo,
-                    state,
-                    host_only: false,
-                };
                 let ancestors = ancestor_bloom(document, node);
                 let mut matched = MATCHED_SCRATCH.with(|buf| {
                     let mut buf = buf.borrow_mut();
@@ -18319,7 +18327,7 @@ impl Stylesheet {
             });
         }
         with_user_agent_sheet(|ua| {
-            if is_shadow_participant(document, node) {
+            if shadow {
                 self.with_borrowed_shadow_cascade(
                     ua,
                     element,
@@ -18333,7 +18341,7 @@ impl Stylesheet {
                     },
                 )
             } else {
-                self.with_borrowed_cascade(ua, element, document, node, pseudo, state, |values| {
+                self.with_borrowed_cascade(ua, target, hints, |values| {
                     let mut cascades = self.cascades.borrow_mut();
                     share_borrowed_cascade(&mut cascades.shared, values)
                 })
@@ -18372,7 +18380,15 @@ impl Stylesheet {
                     },
                 )
             } else {
-                self.with_borrowed_cascade(ua, element, document, node, pseudo, state, |values| {
+                let target = CascadeTarget {
+                    element,
+                    document,
+                    node,
+                    pseudo,
+                    state,
+                    host_only: false,
+                };
+                self.with_borrowed_cascade(ua, target, target.hints(), |values| {
                     values
                         .into_iter()
                         .map(|(property, (rank, order, value))| {
@@ -18689,40 +18705,33 @@ impl Stylesheet {
         trees
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn with_borrowed_cascade<R>(
         &self,
         ua: &Stylesheet,
-        element: &Element,
-        document: &Document,
-        node: NodeId,
-        pseudo: Option<PseudoElement>,
-        state: &StyleState,
+        target: CascadeTarget<'_>,
+        hints: Hints<'_>,
         read: impl FnOnce(BorrowedCascade<'_>) -> R,
     ) -> R {
-        let mut values = BorrowedCascade::default();
-        // the user agent's rules go in first and lose to any author rule for a property
-        let target = CascadeTarget {
+        let CascadeTarget {
             element,
             document,
             node,
             pseudo,
-            state,
-            host_only: false,
-        };
+            ..
+        } = target;
+        let mut values = BorrowedCascade::default();
+        // the user agent's rules go in first and lose to any author rule for a property
         let ancestors = ancestor_bloom(document, node);
         ua.collect_declarations_with_bloom(target, ancestors, &mut values);
         self.collect_declarations_with_bloom(target, ancestors, &mut values);
         // presentation attributes beat the user agent's rules and lose to every author rule
-        if pseudo.is_none() {
-            let author = Specificity(1 << LAYER_SHIFT, 0, 0);
-            for (property, value) in attribute_hints(document, node, element) {
-                if values
-                    .get(property)
-                    .is_none_or(|current| current.0 < author)
-                {
-                    values.insert(Cow::Borrowed(property), (PRESENTATION_HINT, 0, value));
-                }
+        let author = Specificity(1 << LAYER_SHIFT, 0, 0);
+        for (property, value) in hints {
+            if values
+                .get(property)
+                .is_none_or(|current| current.0 < author)
+            {
+                values.insert(Cow::Borrowed(property), (PRESENTATION_HINT, 0, value));
             }
         }
         if let Some(inline) = element
@@ -30955,6 +30964,16 @@ struct CascadeTarget<'b> {
     state: &'b StyleState,
     // only rules that name the shadow host, as a shadow tree's own sheet styles its host
     host_only: bool,
+}
+
+impl<'a> CascadeTarget<'a> {
+    fn hints(self) -> Hints<'a> {
+        if self.pseudo.is_none() {
+            attribute_hints(self.document, self.node, self.element)
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 thread_local! {
@@ -44508,6 +44527,38 @@ mod tests {
             .resolve(0.0, style.font_size.resolve(0.0, 16.0).unwrap_or(16.0))
             .expect("line-height resolves");
         assert!((resolved - 28.0).abs() < 0.01, "got {resolved}");
+    }
+
+    #[test]
+    fn pictures_share_styles_only_when_their_natural_dimensions_match() {
+        use crate::image::Natural;
+
+        let document = Document::parse_markup(
+            "<main><img id=a width=32 height=32 alt=one><img id=b width=32 height=32></main>",
+        )
+        .unwrap();
+        let [a, b] = ["a", "b"].map(|id| document.find_element_by_id(id).unwrap());
+        let sheet = Stylesheet::parse("").unwrap();
+        let style = |node, natural| {
+            let mut state = StyleState::default();
+            state.image_sizes.make_mut().insert(node, natural);
+            let _memo = memoize_styles();
+            sheet.style_for_rc(document_context(&document, node, &state))
+        };
+        let wide = Natural::of((20, 10));
+        let first = style(a, wide);
+        assert_eq!(first.aspect_ratio, Some(2.0));
+        assert!(Rc::ptr_eq(&first, &style(b, wide)));
+        assert_eq!(style(b, Natural::of((40, 20))).natural, Some((40.0, 20.0)));
+        let ratio = |ratio| Natural {
+            ratio: Some(ratio),
+            ..Natural::default()
+        };
+        assert_eq!(style(a, ratio(0.5)).aspect_ratio, Some(0.5));
+        assert_eq!(style(b, ratio(3.0)).aspect_ratio, Some(3.0));
+        assert!(style(a, Natural::FAILED).alt_box.is_some());
+        assert!(style(b, Natural::FAILED).alt_box.is_none());
+        assert!(Rc::ptr_eq(&first, &style(a, wide)));
     }
 
     #[test]
