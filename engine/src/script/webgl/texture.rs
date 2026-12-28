@@ -1571,21 +1571,25 @@ impl Layout {
         } else {
             height
         } as usize;
-        let image = row * rows;
-        let start = self.skip_images as usize * image
-            + self.skip_rows as usize * row
-            + self.skip_pixels as usize * pixel;
+        let image = row.saturating_mul(rows);
+        let start = (self.skip_images as usize)
+            .saturating_mul(image)
+            .saturating_add((self.skip_rows as usize).saturating_mul(row))
+            .saturating_add(self.skip_pixels as usize * pixel);
         (row, image, start)
     }
 
     // the bytes an upload of this size reads: whole rows, but the last row only as far as
-    // its last pixel
+    // its last pixel. past what a number holds it stays at the most, which no view has
     pub(crate) fn needed(&self, width: u32, height: u32, depth: u32, pixel: usize) -> usize {
         if width == 0 || height == 0 || depth == 0 {
             return 0;
         }
         let (row, image, start) = self.strides(width, height, pixel);
-        start + (depth as usize - 1) * image + (height as usize - 1) * row + width as usize * pixel
+        start
+            .saturating_add((depth as usize - 1).saturating_mul(image))
+            .saturating_add((height as usize - 1).saturating_mul(row))
+            .saturating_add(width as usize * pixel)
     }
 }
 

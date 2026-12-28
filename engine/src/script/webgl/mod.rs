@@ -1330,6 +1330,28 @@ mod tests {
     }
 
     #[test]
+    fn pixel_sizes_past_what_a_number_holds_do_not_fit_a_view() {
+        assert_eq!(
+            seen(
+                r##"
+                const gl = canvas.getContext("webgl2");
+                const view = new Uint8Array(64);
+                const most = 2147483647;
+                gl.readPixels(0, 0, most, most, gl.RGBA, gl.UNSIGNED_BYTE, view);
+                seen.push(gl.getError());
+                gl.bindTexture(gl.TEXTURE_3D, gl.createTexture());
+                gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 1 << 30);
+                gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 1 << 30);
+                gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 1 << 30);
+                gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, view);
+                seen.push(gl.getError());
+                "##
+            ),
+            "1282 1282"
+        );
+    }
+
+    #[test]
     fn a_canvas_past_the_limits_gets_a_smaller_drawing_buffer() {
         assert_eq!(
             seen(
