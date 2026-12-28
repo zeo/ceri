@@ -2031,7 +2031,7 @@ pub struct ScriptRuntime {
     host_muted: bool,
     clock: u64,
     next_task_id: u64,
-    tasks: Vec<ScheduledTask>,
+    tasks: TaskQueue,
     microtasks: VecDeque<Microtask>,
     // how many of them run before the mutation observers hear of what changed, once it did
     observers_turn: Option<usize>,
@@ -3068,6 +3068,68 @@ struct ScheduledTask {
     kind: TaskKind,
 }
 
+#[derive(Default)]
+struct TaskQueue {
+    pending: Vec<ScheduledTask>,
+    ordered: usize,
+    timeouts: usize,
+}
+
+impl std::ops::Deref for TaskQueue {
+    type Target = [ScheduledTask];
+
+    fn deref(&self) -> &[ScheduledTask] {
+        &self.pending
+    }
+}
+
+impl TaskQueue {
+    fn push(&mut self, task: ScheduledTask) {
+        self.timeouts += usize::from(matches!(task.kind, TaskKind::Timeout));
+        self.pending.push(task);
+    }
+
+    fn remove(&mut self, index: usize) -> ScheduledTask {
+        let task = self.pending.remove(index);
+        self.ordered -= usize::from(index < self.ordered);
+        self.timeouts -= usize::from(matches!(task.kind, TaskKind::Timeout));
+        task
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&ScheduledTask) -> bool) {
+        let ordered = self.ordered;
+        let mut index = 0;
+        self.pending.retain(|task| {
+            let kept = keep(task);
+            if !kept {
+                self.ordered -= usize::from(index < ordered);
+                self.timeouts -= usize::from(matches!(task.kind, TaskKind::Timeout));
+            }
+            index += 1;
+            kept
+        });
+    }
+
+    fn last_mut(&mut self) -> Option<&mut ScheduledTask> {
+        self.ordered = self.ordered.min(self.pending.len().saturating_sub(1));
+        self.pending.last_mut()
+    }
+
+    // a single picture can answer thousands of elements at once. keep ordinary callbacks
+    // in reverse deadline order so only the last competes with new tasks and other kinds
+    fn first_candidate(&mut self) -> usize {
+        if self.timeouts - self.ordered >= 64.max(self.ordered / 8) {
+            self.pending.sort_by_key(|task| {
+                std::cmp::Reverse(
+                    matches!(task.kind, TaskKind::Timeout).then_some((task.due, task.id)),
+                )
+            });
+            self.ordered = self.timeouts;
+        }
+        self.ordered.saturating_sub(1)
+    }
+}
+
 const MAX_TASKS_PER_ADVANCE: usize = 10_000;
 // how long the tasks of a live page run before its window has a turn
 const TURN: std::time::Duration = std::time::Duration::from_millis(50);
@@ -3485,7 +3547,7 @@ impl ScriptRuntime {
             host_muted: false,
             clock: 0,
             next_task_id: 1,
-            tasks: Vec::new(),
+            tasks: TaskQueue::default(),
             microtasks: VecDeque::new(),
             observers_turn: None,
             microtask_limit: MAX_MICROTASKS_PER_DRAIN,
@@ -14660,13 +14722,15 @@ impl ScriptRuntime {
 
     // the animation frames asked for from next_frame on wait for the frame after this one
     fn next_due_task(
-        &self,
+        &mut self,
         until: u64,
         next_frame: Option<u64>,
         next_idle: Option<u64>,
     ) -> Option<usize> {
+        let start = self.tasks.first_candidate();
+        let candidates = &self.tasks[start..];
         let ready = || {
-            (self.tasks.iter().enumerate())
+            (candidates.iter().enumerate())
                 .filter(|(_, task)| task.due <= until && self.runs(task))
                 .filter(|(_, task)| match task.kind {
                     TaskKind::AnimationFrame => next_frame.is_none_or(|first| task.id < first),
@@ -14675,8 +14739,11 @@ impl ScriptRuntime {
                 })
         };
         let (index, first) = ready().min_by_key(|(_, task)| (task.due, task.id))?;
-        if !(self.tasks.iter()).any(|task| matches!(task.kind, TaskKind::Posted(_))) {
-            return Some(index);
+        if !candidates
+            .iter()
+            .any(|task| matches!(task.kind, TaskKind::Posted(_)))
+        {
+            return Some(start + index);
         }
         // of what is due by then a posted task's priority counts before its age
         let now = first.due.max(self.clock);
@@ -14686,7 +14753,7 @@ impl ScriptRuntime {
                 TaskKind::Posted(posting) => (posting.rank(), task.due, true, task.id),
                 _ => (3, task.due, false, task.id),
             })
-            .map(|(index, _)| index)
+            .map(|(index, _)| start + index)
     }
 
     pub(super) fn is_svg(&self, node: NodeId) -> bool {
@@ -19821,7 +19888,7 @@ impl ScriptRuntime {
         if let Some(posting) = &self.posting {
             posting.trace(tracer);
         }
-        for task in &self.tasks {
+        for task in self.tasks.iter() {
             if let TaskKind::Posted(posting) = &task.kind {
                 posting.trace(tracer);
             }
@@ -27519,6 +27586,50 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some("two")
+        );
+    }
+
+    #[test]
+    fn image_deliveries_share_a_turn_with_timers_added_and_canceled_from_script() {
+        let markup = r#"<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'/%3E">"#.repeat(256);
+        let mut runtime = ScriptRuntime::with_resources(
+            document(&markup),
+            ResourceBundle::default(),
+            AppUrl::parse("https://app.ceri.invalid/").unwrap(),
+        );
+        runtime.begin_loading();
+        runtime.load_document_images();
+        runtime
+            .execute(
+                r#"
+                const order = [];
+                const images = Array.from(document.images);
+                let delivered = 0;
+                document.addEventListener("load", event => {
+                    if (event.target !== images[delivered]) order.push("out of order");
+                    if (++delivered === 1) {
+                        clearTimeout(cancel);
+                        queueMicrotask(() => order.push("microtask"));
+                        scheduler.postTask(() => order.push("urgent"), { priority: "user-blocking" });
+                        setTimeout(() => order.push("new"), 0);
+                    }
+                    if (delivered === 2) order.push("second");
+                }, true);
+                const cancel = setTimeout(() => order.push("canceled"), 0);
+                const interval = setInterval(() => order.push("tick"), 3);
+                setTimeout(() => clearInterval(interval), 5);
+                setTimeout(() => order.push("existing"), 0);
+                window.onload = () => order.push("loaded " + delivered);
+                "#,
+            )
+            .unwrap();
+        runtime.finish_parsing().unwrap();
+        runtime.schedule_page_load().unwrap();
+        runtime.advance_time(10).unwrap();
+        runtime.execute("console.log(order.join())").unwrap();
+        assert_eq!(
+            runtime.logs(),
+            ["microtask,urgent,second,existing,loaded 256,new,tick"]
         );
     }
 
