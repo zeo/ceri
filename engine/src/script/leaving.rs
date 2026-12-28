@@ -38,7 +38,7 @@ impl ScriptRuntime {
         let document = self.document.borrow();
         let title = document.title_of(document.root()).unwrap_or_default();
         drop(document);
-        dialogs.confirm(&title, LEAVE_QUESTION)
+        dialogs.confirm_leave(&title)
     }
 
     // whether the page can stand still while another is shown and go on from there: nothing of

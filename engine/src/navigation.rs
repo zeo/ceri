@@ -1318,6 +1318,10 @@ pub trait ScriptDialogs {
 
     fn confirm(&self, title: &str, message: &str) -> bool;
 
+    fn confirm_leave(&self, title: &str) -> bool {
+        self.confirm(title, crate::LEAVE_QUESTION)
+    }
+
     // the text entered, none when the prompt is dismissed
     fn prompt(&self, title: &str, message: &str, default: &str) -> Option<String>;
 
