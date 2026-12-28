@@ -6373,6 +6373,7 @@ mod platform {
         const MAX_DECODE_ERRORS_CONSECUTIVE: usize = 64;
         const AVERROR_EAGAIN: c_int = -11;
         const AVERROR_EINVAL: i64 = -22;
+        const AVERROR_STREAM_NOT_FOUND: c_int = -i32::from_le_bytes([0xf8, b'S', b'T', b'R']);
         const AVERROR_EOF: c_int = -((b'E' as c_int)
             | ((b'O' as c_int) << 8)
             | ((b'F' as c_int) << 16)
@@ -9012,15 +9013,11 @@ mod platform {
         unsafe impl Send for Demuxer {}
 
         impl Demuxer {
-            fn open(source: &MediaSource, media_type: c_int) -> Result<Self, String> {
-                Self::open_with_vaapi(source, media_type, media_type == AVMEDIA_TYPE_VIDEO)
-            }
-
-            fn open_with_vaapi(
+            fn open(
                 source: &MediaSource,
                 media_type: c_int,
                 try_vaapi: bool,
-            ) -> Result<Self, String> {
+            ) -> Result<Option<Self>, String> {
                 let ff = api()?;
                 let mut demux = Self {
                     ff,
@@ -9110,6 +9107,9 @@ mod platform {
                     let mut decoder = std::ptr::null();
                     let index =
                         (ff.av_find_best_stream)(demux.fmt, media_type, -1, -1, &mut decoder, 0);
+                    if index == AVERROR_STREAM_NOT_FOUND {
+                        return Ok(None);
+                    }
                     if index < 0 || decoder.is_null() {
                         return Err(
                             "the media has no matching stream ffmpeg can decode".to_string()
@@ -9231,7 +9231,7 @@ mod platform {
                         return Err("ffmpeg could not allocate packet or frame".to_string());
                     }
                 }
-                Ok(demux)
+                Ok(Some(demux))
             }
 
             fn stream(&self) -> *mut AvStream {
@@ -9531,7 +9531,8 @@ mod platform {
             }
 
             fn open_mode(source: &MediaSource, try_vaapi: bool) -> Result<Self, String> {
-                let demux = Demuxer::open_with_vaapi(source, AVMEDIA_TYPE_VIDEO, try_vaapi)?;
+                let demux = Demuxer::open(source, AVMEDIA_TYPE_VIDEO, try_vaapi)?
+                    .ok_or("the media has no video stream")?;
                 let mut reader = Self {
                     info: MediaInfo {
                         duration: demux.duration,
@@ -9919,8 +9920,10 @@ mod platform {
         unsafe impl Send for Audio {}
 
         impl Audio {
-            pub(in crate::video) fn open(source: &MediaSource) -> Result<Self, String> {
-                let demux = Demuxer::open(source, AVMEDIA_TYPE_AUDIO)?;
+            pub(in crate::video) fn open(source: &MediaSource) -> Result<Option<Self>, String> {
+                let Some(demux) = Demuxer::open(source, AVMEDIA_TYPE_AUDIO, false)? else {
+                    return Ok(None);
+                };
                 let mut reader = Self {
                     info: AudioInfo {
                         rate: 0,
@@ -9938,7 +9941,7 @@ mod platform {
                     .decode_next(true)?
                     .ok_or_else(|| "the media has no audio samples".to_string())?;
                 reader.pending = Some(first);
-                Ok(reader)
+                Ok(Some(reader))
             }
 
             fn reset_resampler(&mut self) {
@@ -10193,7 +10196,9 @@ mod platform {
             {
                 if ffmpeg::available() {
                     match ffmpeg::Audio::open(source) {
-                        Ok(audio) => return Ok(Self(SoundKind::Ffmpeg(audio))),
+                        Ok(Some(audio)) => return Ok(Self(SoundKind::Ffmpeg(audio))),
+                        // a second decoder can help with an unknown codec, never an absent track
+                        Ok(None) => return Err("the media has no audio stream".to_string()),
                         Err(ff_err) => {
                             return GstSound::open(source)
                                 .map(|gst| Self(SoundKind::Gstreamer(gst)))
@@ -13515,7 +13520,8 @@ clip.mp4
 
         // mp4 aac audio decode, tone onset, loudness, and seek
         let mut sound = ffmpeg::Audio::open(&MediaSource::File(path("voiced.mp4")))
-            .expect("voiced.mp4 audio should open via ffmpeg");
+            .expect("voiced.mp4 audio should open via ffmpeg")
+            .expect("voiced.mp4 has an audio stream");
         let ainfo = sound.info();
         assert_eq!((ainfo.rate, ainfo.channels), (48_000, 1));
         assert!((ainfo.duration - 1.0).abs() < 0.05, "{}", ainfo.duration);
@@ -13542,7 +13548,20 @@ clip.mp4
             })
             .is_err()
         );
-        assert!(ffmpeg::Audio::open(&MediaSource::File(path("reel.mp4"))).is_err());
+        assert!(
+            ffmpeg::Audio::open(&MediaSource::File(path("reel.mp4")))
+                .unwrap()
+                .is_none()
+        );
+        let silent = MediaSource::Bytes {
+            body: ceri_engine::MediaBytes::Static(include_bytes!("../tests/fixtures/reel.webm")),
+            mime_type: "video/webm".to_string(),
+        };
+        assert!(ffmpeg::Audio::open(&silent).unwrap().is_none());
+        assert_eq!(
+            DesktopVideo.open_audio(&silent).err().as_deref(),
+            Some("the media has no audio stream")
+        );
 
         // end-to-end html <video> element playback and seek via DesktopVideo + DesktopAudio
         let mut resources = ceri_engine::ResourceBundle::default();
