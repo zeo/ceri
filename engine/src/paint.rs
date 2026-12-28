@@ -4,6 +4,7 @@ use crate::css::{
     LayerImage, MaskBox, MaskMode, ObjectFit, Overflow, Position, PseudoElement, Radial,
     RadialSize, Style,
 };
+use crate::hashing::{HashMap, HashSet};
 use crate::image::Image;
 use crate::layout::{
     BoxBorder, ControlPaint, CornerRadii, ImageLayer, LayoutBox, LayoutDocument, PaintDiff,
@@ -8681,34 +8682,15 @@ pub(crate) fn damage(
     // a layer draws over its node's box wherever it sits in the list, and a box that came,
     // went or moved is in the changed area already, so what is left is a node whose picture
     // is new, changed or gone
-    let old_layers = old.images.iter().chain(old_canvases).collect::<Vec<_>>();
-    let new_layers = new.images.iter().chain(new_canvases).collect::<Vec<_>>();
-    let same = |a: &ImageLayer, b: &ImageLayer| a.node == b.node && a.background == b.background;
-    let mut redrawn = Vec::new();
+    let mut redrawn = changed_layers(
+        old_canvases.iter().chain(&old.images),
+        new_canvases.iter().chain(&new.images),
+        planes,
+    );
     if old.prose_selections != new.prose_selections {
         let carets = old.prose_selections.iter().chain(&new.prose_selections);
         redrawn.extend(carets.filter_map(|span| span.caret).map(|(host, _)| host));
     }
-    for after in &new_layers {
-        let shown = planes.iter().any(|plane| {
-            plane.node == after.node && plane.size == (after.image.width, after.image.height)
-        });
-        let kept = old_layers.iter().any(|before| {
-            same(before, after) && std::sync::Arc::ptr_eq(&before.image, &after.image)
-        });
-        let captioned = old_layers
-            .iter()
-            .any(|before| same(before, after) && before.captions == after.captions);
-        if (!kept && !shown) || !captioned {
-            redrawn.push(after.node);
-        }
-    }
-    redrawn.extend(
-        old_layers
-            .iter()
-            .filter(|before| !new_layers.iter().any(|after| same(before, after)))
-            .map(|before| before.node),
-    );
     if !redrawn.is_empty()
         && !node_area_clipped(&new.root, (0.0, 0.0), &redrawn, viewport_clip, &mut area)
     {
@@ -8722,6 +8704,57 @@ pub(crate) fn damage(
         rects if rects.is_empty() => Damage::Nothing,
         rects => Damage::Areas(rects),
     }
+}
+
+fn changed_layers<'a>(
+    before: impl Iterator<Item = &'a ImageLayer> + Clone,
+    after: impl Iterator<Item = &'a ImageLayer> + Clone,
+    planes: &[Plane],
+) -> HashSet<crate::dom::NodeId> {
+    if before.clone().next().is_none() {
+        return after.map(|layer| layer.node).collect();
+    }
+    if after.clone().next().is_none() {
+        return before.map(|layer| layer.node).collect();
+    }
+    let key = |layer: &ImageLayer| (layer.node, layer.background);
+    let identity = |layer: &'a ImageLayer| {
+        (
+            key(layer),
+            std::sync::Arc::as_ptr(&layer.image),
+            layer.captions.as_deref(),
+        )
+    };
+    if before.clone().map(identity).eq(after.clone().map(identity)) {
+        return HashSet::default();
+    }
+
+    // paint takes the first match, so an animation frame hides the image placed by layout
+    let mut previous = HashMap::with_capacity_and_hasher(before.size_hint().0, Default::default());
+    for layer in before {
+        previous.entry(key(layer)).or_insert(layer);
+    }
+    let shown: HashSet<_> = planes
+        .iter()
+        .map(|plane| (plane.node, plane.size))
+        .collect();
+    let mut seen = HashSet::with_capacity_and_hasher(after.size_hint().0, Default::default());
+    let mut redrawn = HashSet::default();
+    for layer in after {
+        if !seen.insert(key(layer)) {
+            continue;
+        }
+        let size = (layer.image.width, layer.image.height);
+        if previous.remove(&key(layer)).is_none_or(|old| {
+            old.captions != layer.captions
+                || (!std::sync::Arc::ptr_eq(&old.image, &layer.image)
+                    && (layer.background.is_some() || !shown.contains(&(layer.node, size))))
+        }) {
+            redrawn.insert(layer.node);
+        }
+    }
+    redrawn.extend(previous.keys().map(|&(node, _)| node));
+    redrawn
 }
 
 // the boxes on screen that draw from the pixels beneath them, through a backdrop filter or a
@@ -8905,7 +8938,8 @@ fn node_area(
         width: 2.0e9,
         height: 2.0e9,
     };
-    let ok = node_area_clipped(layout_box, ancestor_offset, nodes, huge, area);
+    let nodes = nodes.iter().copied().collect();
+    let ok = node_area_clipped(layout_box, ancestor_offset, &nodes, huge, area);
     area.compact();
     ok
 }
@@ -8913,7 +8947,7 @@ fn node_area(
 fn node_area_clipped(
     layout_box: &LayoutBox,
     ancestor_offset: (f32, f32),
-    nodes: &[crate::dom::NodeId],
+    nodes: &HashSet<crate::dom::NodeId>,
     clip: Rect,
     area: &mut Region,
 ) -> bool {
@@ -8931,11 +8965,7 @@ fn node_area_clipped(
     {
         return true;
     }
-    let matched = if nodes.len() == 1 {
-        layout_box.node == nodes[0]
-    } else {
-        nodes.contains(&layout_box.node)
-    };
+    let matched = nodes.contains(&layout_box.node);
     if matched {
         let Some(box_ink) = ink(layout_box, ancestor_offset) else {
             return false;
@@ -8989,7 +9019,7 @@ fn node_area_clipped(
         .all(|child| node_area_clipped(child, offset, nodes, child_clip, area))
 }
 
-fn has_node(layout_box: &LayoutBox, nodes: &[crate::dom::NodeId]) -> bool {
+fn has_node(layout_box: &LayoutBox, nodes: &HashSet<crate::dom::NodeId>) -> bool {
     nodes.contains(&layout_box.node)
         || layout_box
             .children
@@ -18349,6 +18379,84 @@ mod tests {
         }
         assert!(region.rects.len() <= Region::LIMIT);
     }
+
+    #[test]
+    fn large_reordered_picture_sets_damage_only_changed_nodes() {
+        let image = std::sync::Arc::new(Image::new(1, 1));
+        let layer = |id| ImageLayer {
+            node: NodeId::from_raw(id),
+            background: None,
+            image: image.clone(),
+            captions: None,
+        };
+        let before: Vec<_> = (0u64..12_000)
+            .filter(|id| !id.is_multiple_of(3))
+            .map(layer)
+            .collect();
+        assert!(changed_layers(before.iter(), before.iter(), &[]).is_empty());
+        assert!(changed_layers(before.iter(), before.iter().rev(), &[]).is_empty());
+        let mut after: Vec<_> = (0u64..12_000)
+            .rev()
+            .filter(|id| !id.is_multiple_of(2))
+            .map(layer)
+            .collect();
+        after[0].image = std::sync::Arc::new(Image::new(1, 1));
+        let expected = (0u64..12_000)
+            .filter(|&id| id == 11_999 || id.is_multiple_of(3) != id.is_multiple_of(2))
+            .map(NodeId::from_raw)
+            .collect::<HashSet<_>>();
+        assert_eq!(changed_layers(before.iter(), after.iter(), &[]), expected);
+    }
+
+    #[test]
+    fn the_first_layer_for_a_node_supplies_both_image_and_caption() {
+        let node = NodeId::from_raw(1);
+        let first = ImageLayer {
+            node,
+            background: None,
+            image: std::sync::Arc::new(Image::new(2, 2)),
+            captions: None,
+        };
+        let second = ImageLayer {
+            image: std::sync::Arc::new(Image::new(2, 2)),
+            captions: Some(vec!["line".to_string()].into()),
+            ..first.clone()
+        };
+        let mut after = ImageLayer {
+            captions: second.captions.clone(),
+            ..first.clone()
+        };
+        let before = [first, second];
+        let changes = |layer: &ImageLayer, planes: &[Plane]| {
+            changed_layers(before.iter(), std::iter::once(layer), planes)
+        };
+        assert!(changes(&after, &[]).contains(&node));
+        assert!(changes(&before[0], &[]).is_empty());
+        assert!(changed_layers(before.iter(), before.iter().rev(), &[]).contains(&node));
+        after.captions = None;
+        after.image = std::sync::Arc::new(Image::new(2, 2));
+        let shown = [Plane {
+            node,
+            size: (2, 2),
+            bounds: [0, 0, 2, 2],
+            origin: (0.0, 0.0),
+            scale: (1.0, 1.0),
+        }];
+        assert!(changes(&after, &[]).contains(&node));
+        assert!(changes(&after, &shown).is_empty());
+        after.captions = Some(vec!["new line".to_string()].into());
+        assert!(changes(&after, &shown).contains(&node));
+        after.captions = None;
+        after.background = crate::image::intern_image_source("test.png");
+        let background = ImageLayer {
+            background: after.background,
+            ..before[0].clone()
+        };
+        let old = [&before[0], &background];
+        let new = [&before[0], &after];
+        assert!(changed_layers(old.into_iter(), new.into_iter(), &shown).contains(&node));
+    }
+
     // canvases that trade places in the layer list, one drawn anew and one gone, repaint
     // their own boxes only
     #[test]
@@ -18361,7 +18469,7 @@ mod tests {
             "html, body { margin: 0; background: #123 } canvas { display: block; margin: 4px }",
         )
         .expect("stylesheet should parse");
-        let layout = crate::layout::layout(
+        let mut layout = crate::layout::layout(
             &document,
             &stylesheet,
             Size {
@@ -18387,7 +18495,8 @@ mod tests {
         };
         let (red, blue, green) = (filled(220), filled(30), filled(120));
         let before = [layer("a", &red), layer("b", &blue), layer("c", &green)];
-        let after = [layer("b", &blue), layer("a", &green)];
+        layout.images.push(layer("a", &green));
+        let after = [layer("b", &blue)];
         let Damage::Areas(areas) = damage((&layout, &before), (&layout, &after), &[]) else {
             panic!("a reordered layer list should damage areas");
         };
