@@ -214,8 +214,33 @@ mod tests {
         height: 200.0,
     };
 
+    struct Work(Arc<AtomicBool>);
+
+    impl crate::navigation::ScriptDialogs for Work {
+        fn alert(&self, _: &str, _: &str) {}
+
+        // stay in the script until a turn has either finished scrolling or left the wheel for the page
+        fn confirm(&self, _: &str, _: &str) -> bool {
+            self.0.store(true, Ordering::Release);
+            TURN.with_borrow(|turn| {
+                let turn = turn.as_ref().expect("a turn during the script");
+                turn.held.borrow().scroll.is_none()
+                    && turn
+                        .queued
+                        .borrow()
+                        .iter()
+                        .any(|command| matches!(command, EngineWorkerCommand::Input { .. }))
+            })
+        }
+
+        fn prompt(&self, _: &str, _: &str, _: &str) -> Option<String> {
+            None
+        }
+    }
+
     struct Window {
         worker: EngineWorker,
+        busy: Arc<AtomicBool>,
         frames: Vec<Frame>,
         before_input: Option<usize>,
         answers: Vec<String>,
@@ -225,7 +250,9 @@ mod tests {
         fn open(page: &str) -> Self {
             let mut resources = ResourceBundle::default();
             resources.insert("/", "text/html", page).expect("a page");
-            let page = move || Ok(Browser::new(resources));
+            let busy = Arc::new(AtomicBool::new(false));
+            let work = Work(busy.clone());
+            let page = move || Ok(Browser::new(resources).with_script_dialogs(Rc::new(work)));
             let mut worker =
                 EngineWorker::spawn_live(VIEW, page, Arc::new(|| {})).expect("a worker");
             worker
@@ -234,6 +261,7 @@ mod tests {
             worker.render().expect("render");
             let mut window = Self {
                 worker,
+                busy,
                 frames: Vec::new(),
                 before_input: None,
                 answers: Vec::new(),
@@ -294,12 +322,12 @@ mod tests {
         // a timer can repaint the same pixels before the worker answers the wheel
         fn scroll_a_busy_page(&mut self) -> Vec<Frame> {
             self.ask("setTimeout(work, 1); ''");
-            thread::sleep(Duration::from_millis(100));
-            self.look();
+            self.look_until(|window| window.busy.load(Ordering::Acquire));
             let before = self.frames.pop().expect("initial frame");
             self.frames.clear();
             self.before_input = None;
             self.wheel(100.0);
+            self.worker.render().expect("first scroll frame");
             self.look_until(|window| window.before_input.is_some());
             let count = self.before_input.expect("wheel answered");
             self.frames
@@ -316,7 +344,7 @@ mod tests {
             .expect("three channels")
     }
 
-    // a hundred rows, each of its own colour, under a bar that stays; its work takes 800 ms
+    // a hundred rows, each of its own colour, under a bar that stays
     fn rows(rest: &str) -> String {
         format!(
             "<style>body {{ margin: 0 }} p {{ height: 20px; margin: 0 }}
@@ -330,9 +358,8 @@ mod tests {
              const log = [];
              onscroll = () => log.push('scroll');
              function work() {{
-                 const until = performance.now() + 800;
                  const from = scrollY;
-                 while (performance.now() < until) bar.offsetWidth;
+                 while (!confirm('finished')) bar.offsetWidth;
                  log.push('moved ' + (scrollY - from));
              }}
              {rest}</script>"
@@ -358,6 +385,7 @@ mod tests {
             window.ask("[log[0], [...log].sort().at(-1), scrollY].join()"),
             "moved 0,wheel,100"
         );
+        window.look_until(|window| !window.frames.is_empty());
         let last = window.frames.last().expect("a frame");
         assert_eq!(row_color(last, 35), [5, 200, 100]);
         window.worker.shutdown();

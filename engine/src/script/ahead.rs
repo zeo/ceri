@@ -354,6 +354,7 @@ mod tests {
         out: usize,
         most: usize,
         asked: Vec<String>,
+        batch: Option<(usize, Arc<Condvar>)>,
         hold_delayed: Option<Arc<Condvar>>,
     }
 
@@ -372,6 +373,10 @@ mod tests {
                 seen: Arc::default(),
                 shares: true,
             }
+        }
+
+        fn batch(&self, count: usize) {
+            self.seen.lock().unwrap().batch = Some((count, Arc::default()));
         }
 
         fn asked(&self, part: &str) -> usize {
@@ -421,6 +426,24 @@ mod tests {
                 seen.most = seen.most.max(seen.out);
                 seen.asked.push(format!("{} {url}", request.method()));
                 if wait.is_some()
+                    && let Some((count, ready)) = seen.batch.clone()
+                {
+                    if seen.out == count {
+                        seen.batch = None;
+                        ready.notify_all();
+                    } else {
+                        (seen, _) = ready
+                            .wait_timeout_while(seen, Duration::from_secs(5), |s| s.batch.is_some())
+                            .unwrap();
+                        if seen.batch.is_some() {
+                            seen.out -= 1;
+                            return Err(NavigationError::ResourceProvider(format!(
+                                "expected {count} concurrent requests for {path}"
+                            )));
+                        }
+                    }
+                }
+                if wait.is_some_and(|ms| ms > 0)
                     && let Some(released) = seen.hold_delayed.clone()
                 {
                     let (mut seen, _) = released
@@ -703,10 +726,11 @@ mod tests {
     #[test]
     fn added_style_imports_overlap_without_losing_valid_sheets_after_a_failure() {
         let site = Site::new("<head></head><body>page");
+        site.batch(3);
         let mut browser = site.open();
         let result = browser.evaluate_script(
             r#"const style = document.createElement('style');
-               style.textContent = "@import '/failed?ms=100'; @import '/note?ms=100'; @import '/a.css?ms=100';";
+               style.textContent = "@import '/failed?ms=0'; @import '/note?ms=0'; @import '/a.css?ms=0';";
                document.head.append(style);
                getComputedStyle(document.body).marginLeft"#,
         ).unwrap();
@@ -1247,14 +1271,20 @@ mod tests {
                 script.src = src;
                 document.body.append(script);
             };
-            add('/slow.js?ms=300', true); add('/quick.js?ms=20', true);
-            add('/free.js?ms=100', false); add('/last.js?ms=200', false);
+            add('/slow.js?ms=1', true); add('/quick.js?ms=0', true);
+            add('/free.js?ms=0', false); add('/last.js?ms=1', false);
             </script></body>",
         );
-        let started = Instant::now();
+        site.batch(4);
+        site.seen.lock().unwrap().hold_delayed = Some(Arc::default());
         let mut browser = site.open();
+        assert_eq!(settle(&mut browser, "log.includes('free')"), "free");
+        {
+            let mut seen = site.seen.lock().unwrap();
+            assert_eq!(seen.most, 4);
+            seen.hold_delayed.take().unwrap().notify_all();
+        }
         let log = settle(&mut browser, "log.includes('loaded')");
-        assert!(started.elapsed() < Duration::from_millis(600));
         let parts: Vec<&str> = log.split('|').collect();
         assert_eq!(parts.len(), 5, "{log}");
         assert_eq!(parts.last(), Some(&"loaded"), "{log}");
