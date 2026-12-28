@@ -46,6 +46,7 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
         "tabs.get",
         "tabs.getCurrent",
         "tabs.reload",
+        "tabs.sendMessage",
         "permissions.getAll",
         "permissions.contains",
         "permissions.request",
@@ -97,23 +98,42 @@ pub(super) fn storage_commands() -> Vec<String> {
 }
 
 #[derive(Default)]
-pub(super) struct StorageChanges {
-    messages: Vec<String>,
+pub(super) struct ContentEvents {
+    resting: bool,
+    messages: Vec<(&'static str, String)>,
     bytes: usize,
     overflow: bool,
 }
 
 impl ContentWorld {
+    pub(super) fn set_active(&self, active: bool) {
+        if let Some(channel) = &self.channel {
+            if let Some(events) = &self.events {
+                let mut batch = events.lock().unwrap();
+                batch.resting = !active;
+                if !active {
+                    batch.messages.retain(|(name, _)| *name != "message");
+                    batch.bytes = batch
+                        .messages
+                        .iter()
+                        .map(|(_, payload)| payload.len())
+                        .sum();
+                }
+            }
+            channel.set_active(active);
+        }
+    }
+
     pub(super) fn pump(&mut self) -> Result<usize, ScriptError> {
         let mut processed = self.runtime.pump()?;
-        if let Some(changes) = &self.changes {
+        if let Some(events) = &self.events {
             // take one batch so listener writes wait for the next turn
-            let batch = std::mem::take(&mut *changes.lock().unwrap());
+            let batch = std::mem::take(&mut *events.lock().unwrap());
             if batch.overflow {
-                self.runtime.report("Extension storage change queue full");
+                self.runtime.report("Extension event queue full");
             }
-            for payload in batch.messages {
-                processed += self.runtime.dispatch_host_event("changed", &payload)?;
+            for (name, payload) in batch.messages {
+                processed += self.runtime.dispatch_host_event(name, &payload)?;
             }
         }
         Ok(processed)
@@ -123,34 +143,55 @@ impl ContentWorld {
         &mut self,
         provider: &dyn ContentScripts,
         revision: u64,
+        document_id: &str,
     ) -> Result<(), ScriptError> {
         let runtime = &mut self.runtime;
-        let queue = Arc::new(Mutex::new(StorageChanges::default()));
+        let queue = Arc::new(Mutex::new(ContentEvents::default()));
         let weak = Arc::downgrade(&queue);
         let wake = runtime.socket_waker();
-        let changed = Arc::new(move |payload: String| {
+        let enqueue = move |name: &'static str, payload: String| {
             let Some(queue) = weak.upgrade() else {
-                return;
+                return false;
             };
             let mut batch = queue.lock().unwrap();
+            if batch.resting && name == "message" {
+                return false;
+            }
             let empty = batch.messages.is_empty() && !batch.overflow;
-            if batch.messages.len() >= 1024
-                || batch.bytes + payload.len() > crate::bridge::STORAGE_QUEUE_BYTES
-            {
-                batch.overflow = true;
-            } else {
+            let accepted = batch.messages.len() < 1024
+                && batch.bytes + payload.len() <= crate::bridge::STORAGE_QUEUE_BYTES;
+            if accepted {
                 batch.bytes += payload.len();
-                batch.messages.push(payload);
+                batch.messages.push((name, payload));
+            } else {
+                batch.overflow = true;
             }
             drop(batch);
             if empty && let Some(wake) = &wake {
                 wake();
             }
+            accepted
+        };
+        let change = enqueue.clone();
+        let changed = Arc::new(move |payload| {
+            change("changed", payload);
         });
-        let router = provider.storage(&self.id, &runtime.location.borrow(), revision, changed);
+        let client = crate::ContentScriptClient {
+            document_id: document_id.to_owned(),
+            changed: changed.clone(),
+            message: Arc::new(move |payload| enqueue("message", payload.to_string())),
+        };
+        let router: Option<Rc<dyn crate::CommandRouter>> = {
+            let url = runtime.location.borrow();
+            self.channel = provider.open_channel(&self.id, &url, revision, client);
+            match &self.channel {
+                Some(channel) => Some(channel.clone()),
+                None => provider.storage(&self.id, &url, revision, changed),
+            }
+        };
         let storage = router.is_some() && provider.has_storage(&self.id);
-        if storage {
-            self.changes = Some(queue);
+        if router.is_some() {
+            self.events = Some(queue);
         }
         runtime.install_extension_client(
             &self.id,
@@ -191,10 +232,8 @@ impl ScriptRuntime {
         messaging: bool,
         page: Option<&serde_json::Value>,
     ) -> Result<(), ScriptError> {
-        let connected = router.is_some() && messaging;
-        if let Some(router) = router
-            && (storage || messaging || page.is_some())
-        {
+        let connected = router.is_some();
+        if let Some(router) = router {
             let mut commands = if storage {
                 storage_commands()
             } else {
@@ -224,7 +263,10 @@ impl ScriptRuntime {
                 self.install_extension_api(include_str!("content_storage.js"), true)?;
             }
         }
-        self.install_extension_api(include_str!("content_messaging.js"), connected)?;
+        if page.is_none() {
+            self.install_extension_api(include_str!("message_listener.js"), connected)?;
+        }
+        self.install_extension_api(include_str!("content_messaging.js"), connected && messaging)?;
         self.install_browser_namespace()
     }
 
@@ -350,6 +392,7 @@ impl ScriptRuntime {
         provider: &dyn ContentScripts,
         make_world: impl Fn() -> Box<Self>,
     ) {
+        let mut document_id = None;
         for script in scripts {
             if script.js.is_empty() {
                 continue;
@@ -368,12 +411,19 @@ impl ScriptRuntime {
                 let mut world = ContentWorld {
                     id: script.extension_id.clone(),
                     runtime,
-                    changes: None,
+                    events: None,
+                    channel: None,
                 };
                 if let Err(error) = world
                     .runtime
                     .install_extension_runtime(&world.id, &script.manifest)
-                    .and_then(|_| world.install_apis(provider, self.content_revision))
+                    .and_then(|_| {
+                        world.install_apis(
+                            provider,
+                            self.content_revision,
+                            document_id.get_or_insert_with(random_uuid),
+                        )
+                    })
                 {
                     self.report(format!(
                         "Could not initialize extension {}: {error}",

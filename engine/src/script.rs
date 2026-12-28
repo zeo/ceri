@@ -1704,7 +1704,8 @@ type CheckedControls = (
 struct ContentWorld {
     id: String,
     runtime: Box<ScriptRuntime>,
-    changes: Option<Arc<Mutex<content::StorageChanges>>>,
+    events: Option<Arc<Mutex<content::ContentEvents>>>,
+    channel: Option<Rc<dyn crate::ContentScriptChannel>>,
 }
 
 pub struct ScriptRuntime {
@@ -2809,18 +2810,19 @@ pub(crate) struct HistoryState {
     referrer: String,
 }
 
+fn random_uuid() -> String {
+    let mut bytes = [0; 16];
+    fill_random(&mut bytes).expect("system random source");
+    uuid_v4(bytes)
+}
+
 impl Default for HistoryState {
     fn default() -> Self {
-        let uuid = || {
-            let mut bytes = [0; 16];
-            fill_random(&mut bytes).expect("system random source");
-            uuid_v4(bytes)
-        };
         Self {
             classic: CloneValue::Null,
             navigation: CloneValue::Undefined,
-            key: uuid(),
-            id: uuid(),
+            key: random_uuid(),
+            id: random_uuid(),
             referrer: String::new(),
         }
     }

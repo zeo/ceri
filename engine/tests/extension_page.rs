@@ -31,7 +31,9 @@ impl CommandRouter for Router {
         assert_eq!(call.origin, format!("chrome-extension://{ID}"));
         let arg: Value = serde_json::from_str(&call.payload).unwrap();
         match call.command.as_str() {
-            "sendMessage" => assert!(self.request.replace(Some((arg, reply))).is_none()),
+            "sendMessage" | "tabs.sendMessage" => {
+                assert!(self.request.replace(Some((arg, reply))).is_none())
+            }
             "get" | "sync.get" | "session.get" => {
                 assert_eq!(arg, "theme");
                 let color = match call.command.as_str() {
@@ -384,6 +386,27 @@ fn popups_can_query_the_active_tab_but_have_no_tab_of_their_own() {
             .evaluate_script("[d.active,d.current,browser.tabs === chrome.tabs].join()")
             .unwrap(),
         "7,undefined,true"
+    );
+}
+
+#[test]
+fn popup_messages_can_reach_a_tab_without_a_background_worker() {
+    let (mut host, router) = open(
+        manifest(),
+        "<body>",
+        "browser.tabs.sendMessage(9, 'theme', {frameId:0}, value => {
+             document.body.dataset.reply = value;
+         });",
+    );
+    let (message, reply) = router.request.take().expect("tab message");
+    assert_eq!(message, json!({"tabId":9, "message":"theme", "frameId":0}));
+    reply.send(Ok(json!({"value":"dark"}).to_string()));
+    host.browser_mut().pump().unwrap();
+    assert_eq!(
+        host.browser_mut()
+            .evaluate_script("document.body.dataset.reply")
+            .unwrap(),
+        "dark"
     );
 }
 

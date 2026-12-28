@@ -178,6 +178,7 @@ impl ExtensionWorker {
             runtime.install_extension_api(include_str!("content_storage.js"), true)?;
         }
         runtime.install_extension_api(include_str!("extension_api.js"), true)?;
+        runtime.install_extension_api(include_str!("message_listener.js"), true)?;
         runtime.install_browser_namespace()?;
         if module {
             runtime.execute_module_graph(source, url, None, &mut scripts.clone())?;

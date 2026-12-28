@@ -196,6 +196,32 @@
         return payload;
     }
 
+    function sendTabMessage(...args) {
+        const callback = typeof args[args.length - 1] === "function" ? args.pop() : null;
+        const [id, message, options] = args;
+        const invalid = () => { throw new TypeError("Invalid arguments for tabs.sendMessage"); };
+        if (args.length < 2 || args.length > 3 || tabIdentifier(id) === undefined) invalid();
+        const payload = Object.create(null);
+        payload.tabId = id;
+        payload.message = message ?? null;
+        if (options != null) {
+            if (typeof options !== "object" || Array.isArray(options)) invalid();
+            for (const key of Object.keys(options)) {
+                if (key !== "frameId" && key !== "documentId") invalid();
+                const value = options[key];
+                if (value == null) continue;
+                if (key === "frameId" ? tabIdentifier(value) === undefined : typeof value !== "string") invalid();
+                payload[key] = value;
+            }
+        }
+        const result = invoke("tabs.sendMessage", payload);
+        if (!callback) return result.then(reply => reply.value);
+        result.then(reply => {
+            if (Object.hasOwn(reply, "value")) callback(reply.value);
+            else fail("tabs.sendMessage", callback, new Error("The message port closed before a response was received."));
+        }, error => fail("tabs.sendMessage", callback, error));
+    }
+
     chrome.tabs = {
         TAB_ID_NONE: -1,
         TAB_INDEX_NONE: -1,
@@ -203,7 +229,8 @@
         query: method("tabs.query", tabQuery),
         get: method("tabs.get", tabIdentifier),
         getCurrent: method("tabs.getCurrent"),
-        reload: method("tabs.reload", reloadTab, 2)
+        reload: method("tabs.reload", reloadTab, 2),
+        sendMessage: sendTabMessage
     };
 
     const tabEvents = new Map();
@@ -285,12 +312,10 @@
     }
 
     if (typeof document !== "undefined") return;
-    const messages = new Set();
     const installed = new Set();
     const startup = new Set();
     const commands = new Set();
 
-    runtime.onMessage = event(messages);
     runtime.onInstalled = event(installed);
     runtime.onStartup = event(startup);
 
@@ -306,51 +331,4 @@
         dispatchEvent(new Event("activate"));
     });
     listen("startup", () => fire(startup));
-
-    listen("message", event => {
-        const {id, message, sender} = event.payload;
-        let done = false;
-        let pending = false;
-        function finish(response) {
-            if (done) return;
-            emit("response", response);
-            done = true;
-        }
-        function respond(value) {
-            if (done) return;
-            try {
-                if (typeof value === "function" || typeof value === "symbol") {
-                    throw new TypeError("Could not serialize message");
-                }
-                finish({id, value: value ?? null});
-            } catch (error) {
-                finish({id, error: "Could not serialize message"});
-            }
-        }
-        function reject(error, fallback) {
-            const reason = error instanceof Error && error.message;
-            finish({id, error: typeof reason === "string" && reason ? reason : fallback});
-        }
-        if (!messages.size) {
-            finish({id, error: "Could not establish connection. Receiving end does not exist."});
-            return;
-        }
-        for (const fn of [...messages]) {
-            let open = true;
-            try {
-                const result = fn(message, sender, value => {
-                    if (open) respond(value);
-                });
-                open = result === true;
-                if (open) pending = true;
-                if (result instanceof Promise) {
-                    pending = true;
-                    result.then(respond, error => reject(error, "A runtime.onMessage listener's promise rejected without an Error"));
-                }
-            } catch (error) {
-                reject(error, "A runtime.onMessage listener threw an exception");
-            }
-        }
-        if (!pending) finish({id});
-    });
 })

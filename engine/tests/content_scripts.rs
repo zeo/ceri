@@ -893,6 +893,137 @@ fn revoked_package_images_cannot_load_from_cache_or_after_reload() {
 }
 
 #[test]
+fn isolated_scripts_receive_messages_only_for_their_live_document() {
+    use ceri_engine::{ContentScriptChannel, ContentScriptClient};
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Mail {
+        clients: Mutex<Vec<ContentScriptClient>>,
+        replies: Arc<Mutex<Vec<Value>>>,
+    }
+
+    struct Answers(Arc<Mutex<Vec<Value>>>);
+
+    impl CommandRouter for Answers {
+        fn invoke(&self, call: CommandCall, _: CommandReply) {
+            panic!("unexpected command {}", call.command);
+        }
+
+        fn event(&self, extension: &str, name: &str, payload: &str) {
+            assert_eq!(extension, PACKAGE);
+            assert_eq!(name, "response");
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(payload).unwrap());
+        }
+    }
+
+    impl ContentScriptChannel for Answers {
+        fn set_active(&self, active: bool) {
+            self.0.lock().unwrap().push(json!({"active": active}));
+        }
+    }
+
+    impl ContentScripts for Mail {
+        fn revision(&self) -> u64 {
+            1
+        }
+
+        fn for_page(&self, _: &AppUrl) -> (u64, Vec<ContentScript>) {
+            (
+                1,
+                vec![script(
+                    PACKAGE,
+                    ScriptTiming::Start,
+                    r#"
+                const listen = browser.runtime.onMessage;
+                function receiver(request, sender, reply) {
+                    if (request === 'read') {
+                        reply([sender.id, typeof chrome.tabs, typeof chrome.storage, typeof window.ceri]);
+                        reply('too late');
+                    } else if (request === 'delay') {
+                        setTimeout(() => reply('later'), 5);
+                        return true;
+                    } else if (request === 'async') {
+                        return Promise.resolve('from promise');
+                    } else if (request === 'stop') {
+                        listen.removeListener(receiver);
+                    }
+                }
+                listen.addListener(receiver);
+            "#,
+                )],
+            )
+        }
+
+        fn has_storage(&self, _: &str) -> bool {
+            false
+        }
+
+        fn open_channel(
+            &self,
+            _: &str,
+            _: &AppUrl,
+            _: u64,
+            client: ContentScriptClient,
+        ) -> Option<Rc<dyn ContentScriptChannel>> {
+            self.clients.lock().unwrap().push(client);
+            Some(Rc::new(Answers(self.replies.clone())))
+        }
+    }
+
+    let mail = Arc::new(Mail::default());
+    let mut browser =
+        Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Site("<body>")))
+            .with_web_mode(true)
+            .with_content_scripts(mail.clone());
+    browser.navigate("https://example.test/").unwrap();
+    browser.advance_time(16).unwrap();
+    let first = mail.clients.lock().unwrap().pop().unwrap();
+    let send =
+        |id, message| (first.message)(json!({"id":id,"message":message,"sender":{"id":PACKAGE}}));
+    assert!(send(1, "read") && send(2, "delay") && send(3, "async"));
+    browser.pump().unwrap();
+    browser.advance_time(40).unwrap();
+    let mut got = std::mem::take(&mut *mail.replies.lock().unwrap());
+    got.sort_by_key(|event| event["id"].as_u64());
+    assert_eq!(
+        got,
+        [
+            json!({"id":1,"value":[PACKAGE,"undefined","undefined","undefined"]}),
+            json!({"id":2,"value":"later"}),
+            json!({"id":3,"value":"from promise"}),
+        ]
+    );
+    assert!(send(4, "stop") && send(5, "absent"));
+    browser.pump().unwrap();
+    let more = std::mem::take(&mut *mail.replies.lock().unwrap());
+    assert_eq!(more[0], json!({"id":4}));
+    assert!(more[1]["error"].as_str().unwrap().contains("Receiving end"));
+    browser.reload().unwrap();
+    let second = mail.clients.lock().unwrap().pop().unwrap();
+    assert_ne!(first.document_id, second.document_id);
+    assert_eq!(second.document_id.len(), 36);
+    assert!(!send(6, "read"));
+    browser.advance_time(16).unwrap();
+    assert!((second.message)(json!({"id":6,"message":"async"})));
+    browser.navigate("https://example.test/next").unwrap();
+    browser.advance_time(16).unwrap();
+    assert!(!(second.message)(json!({"id":7,"message":"read"})));
+    assert!(browser.back().unwrap());
+    assert!((second.message)(json!({"id":8,"message":"async"})));
+    browser.pump().unwrap();
+    let events = mail.replies.lock().unwrap();
+    assert!(!events.iter().any(|message| message["id"] == 6));
+    assert!(events.contains(&json!({"active":false})));
+    assert!(events.contains(&json!({"active":true})));
+    assert!(events.contains(&json!({"id":8,"value":"from promise"})));
+}
+
+#[test]
 fn messaging_shares_the_extension_router_without_granting_storage() {
     let (mut browser, _) = open("<body></body>", |_| {
         vec![

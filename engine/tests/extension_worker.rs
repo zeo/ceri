@@ -37,6 +37,19 @@ impl CommandRouter for Host {
                 assert_eq!(call.payload, r#""theme""#);
                 reply.send(Ok(r#"{"theme":"amber"}"#.into()));
             }
+            "tabs.sendMessage" => {
+                let args: Value = serde_json::from_str(&call.payload).unwrap();
+                if args["tabId"] == 99 {
+                    reply.send(Err("No receiver".into()));
+                } else {
+                    let result = match &args["message"] {
+                        Value::Object(_) => json!({"value":args}),
+                        Value::String(s) if s == "none" => json!({}),
+                        value => json!({"value":value}),
+                    };
+                    reply.send(Ok(result.to_string()));
+                }
+            }
             "tabs.reload" => {
                 let args: Value = serde_json::from_str(&call.payload).unwrap();
                 self.reloads.borrow_mut().push(args.clone());
@@ -478,6 +491,38 @@ fn tab_lookups_reject_invalid_filters_before_dispatch() {
     );
     message(&mut worker, 1, "invalid");
     assert_eq!(host.responses.take(), [json!({"id": 1, "value": true})]);
+}
+
+#[test]
+fn tab_messages_preserve_routing_options_and_distinguish_null_from_no_response() {
+    let (mut worker, host) = classic(
+        "const send = chrome.tabs.sendMessage;
+         chrome.runtime.onMessage.addListener(async () => {
+             const invalid = [
+                () => send(1), () => send(-1, {}), () => send(1, {}, []),
+                () => send(1, {}, {frameId:'0'}), () => send(1, {}, {documentId:2}),
+                () => send(1, true, {extra:true}), () => send(1, true, null, null, null)
+             ];
+             const valid = invalid.every(fn => {
+                 try { fn(); } catch (error) { return error instanceof TypeError; }
+                 return false;
+             });
+             const sent = await browser.tabs.sendMessage(4, {count:3}, {frameId:0,documentId:'page'});
+             const explicit = await send(4, null);
+             const missing = await send(4, 'none');
+             const callback = await new Promise(resolve => send(4, false, {}, resolve));
+             const error = await new Promise(resolve => send(99,'missing',()=>{
+                 resolve(chrome.runtime.lastError.message);
+             }));
+             return [valid, sent, explicit === null, missing === undefined, callback, error, !chrome.runtime.lastError];
+         });",
+    );
+    message(&mut worker, 3, "read");
+    let payload = json!({"tabId":4,"message":{"count":3},"frameId":0,"documentId":"page"});
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":3, "value":[true, payload, true, true, false, "No receiver", true]})]
+    );
 }
 
 #[test]

@@ -2162,6 +2162,16 @@ pub struct ContentScript {
     pub main_world: bool,
 }
 
+pub trait ContentScriptChannel: crate::CommandRouter {
+    fn set_active(&self, active: bool);
+}
+
+pub struct ContentScriptClient {
+    pub document_id: String,
+    pub changed: Arc<dyn Fn(String) + Send + Sync>,
+    pub message: Arc<dyn Fn(serde_json::Value) -> bool + Send + Sync>,
+}
+
 pub trait ContentScripts: Send + Sync {
     fn for_page(&self, url: &AppUrl) -> (u64, Vec<ContentScript>);
     fn revision(&self) -> u64;
@@ -2176,6 +2186,16 @@ pub trait ContentScripts: Send + Sync {
 
     fn messaging(&self, _id: &str) -> bool {
         false
+    }
+
+    fn open_channel(
+        &self,
+        _id: &str,
+        _url: &AppUrl,
+        _revision: u64,
+        _client: ContentScriptClient,
+    ) -> Option<Rc<dyn ContentScriptChannel>> {
+        None
     }
 
     fn storage(

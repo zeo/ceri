@@ -67,6 +67,9 @@ impl ScriptRuntime {
         let _heap = heap::enter(self.heap_id);
         self.left = false;
         self.rests = false;
+        for world in &self.content_worlds {
+            world.set_active(true);
+        }
         self.pending_navigation = None;
         let mut windows = vec![(ListenerTarget::Window, self.document_node())];
         for (owner, window, root) in self.open_frames() {
@@ -103,6 +106,9 @@ impl ScriptRuntime {
         }
         self.script_dialogs = dialogs;
         if rests {
+            for world in &self.content_worlds {
+                world.set_active(false);
+            }
             self.hold_media();
         }
     }
