@@ -24,6 +24,12 @@ struct DecodedCallback {
     context: *mut c_void,
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanFalse: Id;
+    static kCFBooleanTrue: Id;
+}
+
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
     fn VTIsHardwareDecodeSupported(codec: u32) -> u8;
@@ -435,7 +441,8 @@ extern "C" fn decoded(
 
 fn specification(key: Id, acceleration: HardwareAcceleration) -> Id {
     match acceleration {
-        HardwareAcceleration::PreferSoftware => dictionary(&[(key, number(0.0))]),
+        // the specification takes a cfboolean, not a numeric zero
+        HardwareAcceleration::PreferSoftware => dictionary(&[(key, unsafe { kCFBooleanFalse })]),
         _ => null_mut(),
     }
 }
@@ -881,6 +888,10 @@ pub(in super::super) fn open_video_encoder(
     if MediaCodec::from_rfc6381(&config.codec) != Some(MediaCodec::H264) {
         return Err(format!("unsupported video encoder codec: {}", config.codec));
     }
+    Ok(Box::new(encoder_session(config)?))
+}
+
+fn encoder_session(config: &VideoEncoderConfig) -> Result<Encoder, String> {
     let output: Box<Samples> = Box::default();
     let mut session = null_mut();
     // SAFETY: the output is boxed and dropped after the session
@@ -925,10 +936,17 @@ pub(in super::super) fn open_video_encoder(
         encoder.set(kVTCompressionPropertyKey_ProfileLevel, profile)?;
         encoder.set(
             kVTCompressionPropertyKey_RealTime,
-            number(f64::from(u8::from(config.latency_mode_realtime))),
+            if config.latency_mode_realtime {
+                kCFBooleanTrue
+            } else {
+                kCFBooleanFalse
+            },
         )?;
         // packets go out in the order their frames came in
-        encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, number(0.0))?;
+        encoder.set(
+            kVTCompressionPropertyKey_AllowFrameReordering,
+            kCFBooleanFalse,
+        )?;
         if let Some(rate) = config.framerate {
             encoder.set(kVTCompressionPropertyKey_ExpectedFrameRate, number(rate))?;
         }
@@ -940,7 +958,7 @@ pub(in super::super) fn open_video_encoder(
         }
         Ok::<(), String>(())
     })?;
-    Ok(Box::new(encoder))
+    Ok(encoder)
 }
 
 impl Encoder {
@@ -1001,6 +1019,35 @@ impl Encoder {
         }
         Ok(pixels)
     }
+
+    fn submit(
+        &mut self,
+        pixels: Id,
+        timestamp_us: i64,
+        duration: u64,
+        key_frame: bool,
+    ) -> Result<Vec<EncodedVideoPacket>, String> {
+        // SAFETY: the session retains the pixels it still needs
+        let status = pool(|| unsafe {
+            let options = match key_frame {
+                true => dictionary(&[(kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue)]),
+                false => null_mut(),
+            };
+            VTCompressionSessionEncodeFrame(
+                self.session,
+                pixels,
+                Time::microseconds(timestamp_us),
+                Time::microseconds(duration as i64),
+                options,
+                null_mut(),
+                null_mut(),
+            )
+        });
+        if status != 0 {
+            return Err(failed("encode a frame", status));
+        }
+        self.packets()
+    }
 }
 
 impl VideoPacketEncoder for Encoder {
@@ -1019,27 +1066,25 @@ impl VideoPacketEncoder for Encoder {
             .filter(|rate| *rate > 0.0)
             .unwrap_or(30.0);
         let duration = duration_us.unwrap_or((1e6 / rate) as u64);
-        // SAFETY: the session retains the pixels it still needs
-        let status = pool(|| unsafe {
-            let options = match options.key_frame {
-                true => dictionary(&[(kVTEncodeFrameOptionKey_ForceKeyFrame, number(1.0))]),
-                false => null_mut(),
-            };
-            VTCompressionSessionEncodeFrame(
-                self.session,
-                pixels,
-                Time::microseconds(timestamp_us),
-                Time::microseconds(duration as i64),
-                options,
-                null_mut(),
-                null_mut(),
-            )
-        });
+        let result = self
+            .submit(pixels, timestamp_us, duration, options.key_frame)
+            .or_else(|error| {
+                if self.config.hardware_acceleration == HardwareAcceleration::PreferSoftware {
+                    return Err(error);
+                }
+                // each submission completes before returning, so only this frame needs replaying
+                let mut config = self.config.clone();
+                config.hardware_acceleration = HardwareAcceleration::PreferSoftware;
+                let mut fallback = encoder_session(&config)
+                    .map_err(|why| format!("{error}, software encoder unavailable: {why}"))?;
+                let packets = fallback
+                    .submit(pixels, timestamp_us, duration, true)
+                    .map_err(|why| format!("{error}, software retry failed: {why}"))?;
+                *self = fallback;
+                Ok(packets)
+            });
         release_cf(pixels);
-        if status != 0 {
-            return Err(failed("encode a frame", status));
-        }
-        self.packets()
+        result
     }
 
     fn flush(&mut self) -> Result<Vec<EncodedVideoPacket>, String> {
@@ -1063,4 +1108,46 @@ impl VideoPacketEncoder for Encoder {
         self.config.bitrate = Some(bitrate);
         Ok(true)
     }
+}
+
+#[test]
+fn an_encoder_failure_replays_the_frame_once_with_fresh_parameter_sets() {
+    let config = VideoEncoderConfig::new("avc1.42e01e", 64, 64);
+    let mut encoder = encoder_session(&config).unwrap();
+    let frame = VideoFrame {
+        time: 0.0,
+        width: 64,
+        height: 64,
+        bgra: [20, 20, 230, 255].repeat(64 * 64),
+        surface: None,
+    };
+    let fail = |encoder: &Encoder| {
+        encoded(
+            (&raw const *encoder.output).cast_mut().cast(),
+            null_mut(),
+            -19092,
+            0,
+            null_mut(),
+        );
+    };
+    fail(&encoder);
+    let packets = encoder
+        .encode(&frame, 33_333, Some(33_333), VideoEncodeOptions::default())
+        .unwrap();
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].chunk.kind, EncodedChunkKind::Key);
+    assert_eq!(packets[0].chunk.timestamp_us, 33_333);
+    assert!(packets[0].decoder_config.is_some());
+    assert_eq!(
+        encoder.config.hardware_acceleration,
+        HardwareAcceleration::PreferSoftware
+    );
+    assert!(encoder.flush().unwrap().is_empty());
+
+    fail(&encoder);
+    assert!(
+        encoder
+            .encode(&frame, 66_666, Some(33_333), VideoEncodeOptions::default())
+            .is_err()
+    );
 }
