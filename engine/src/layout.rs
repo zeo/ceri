@@ -10320,9 +10320,14 @@ pub(crate) fn stacking_context_entries(
     let mut entries = Vec::new();
     let mut order = 0;
     let mut clippers = Vec::new();
+    let flow = stacking_child_clip(layout, clip, visual_offset_for(layout, ancestor_offset));
     collect_stacking_contexts(
         layout,
-        clip,
+        StackingClips {
+            flow,
+            absolute: (flow, 0),
+            fixed: flow,
+        },
         ancestor_offset,
         &mut order,
         &mut clippers,
@@ -10331,9 +10336,17 @@ pub(crate) fn stacking_context_entries(
     entries
 }
 
+// out-of-flow descendants skip overflow between the box and its containing block
+#[derive(Clone, Copy)]
+struct StackingClips {
+    flow: Option<Rect>,
+    absolute: (Option<Rect>, usize),
+    fixed: Option<Rect>,
+}
+
 fn collect_stacking_contexts<'a>(
     layout: &'a LayoutBox,
-    clip: Option<Rect>,
+    clips: StackingClips,
     ancestor_offset: (f32, f32),
     order: &mut usize,
     clippers: &mut Vec<(&'a LayoutBox, (f32, f32))>,
@@ -10343,7 +10356,6 @@ fn collect_stacking_contexts<'a>(
         return;
     }
     let visual_offset = visual_offset_for(layout, ancestor_offset);
-    let child_clip = stacking_child_clip(layout, clip, visual_offset);
     let children = &layout.children;
     let mut in_tree_order = (0..children.len()).collect::<Vec<_>>();
     if children.iter().any(|child| child.paints_before().is_some()) {
@@ -10359,24 +10371,49 @@ fn collect_stacking_contexts<'a>(
         // a positioned box that makes no context of its own still paints with the contexts
         // at level zero, in tree order, over the content in flow; the contexts inside it
         // stay entries of this context
+        let (clip, depth) = match child.position {
+            Position::Fixed => (clips.fixed, 0),
+            Position::Absolute => clips.absolute,
+            _ => (clips.flow, clippers.len()),
+        };
         if child.creates_stacking_context || child.paints_positioned() {
             entries.push(StackingContextEntry {
                 layout: child,
-                clip: child_clip,
-                clippers: clippers.clone(),
+                clip,
+                clippers: clippers[..depth].to_vec(),
                 ancestor_offset: visual_offset,
                 z_index: child.z_index,
                 order: child_order,
             });
         }
         if !child.creates_stacking_context && child.has_stacking_descendant {
-            let clips = child.overflow.clips();
-            if clips {
+            let skipped = (depth < clippers.len()).then(|| clippers.split_off(depth));
+            if child.overflow.clips() {
                 clippers.push((child, visual_offset));
             }
-            collect_stacking_contexts(child, child_clip, visual_offset, order, clippers, entries);
-            if clips {
+            let flow = stacking_child_clip(child, clip, visual_offset_for(child, visual_offset));
+            let absolute = if child.anchoring.contains_absolute() {
+                (flow, clippers.len())
+            } else {
+                clips.absolute
+            };
+            collect_stacking_contexts(
+                child,
+                StackingClips {
+                    flow,
+                    absolute,
+                    ..clips
+                },
+                visual_offset,
+                order,
+                clippers,
+                entries,
+            );
+            if child.overflow.clips() {
                 clippers.pop();
+            }
+            if let Some(skipped) = skipped {
+                clippers.extend(skipped);
             }
         }
     }
@@ -32200,6 +32237,7 @@ fn stack_item(child: &mut Rc<LayoutBox>, style: &Style) {
 
 fn creates_stacking_context(style: &Style) -> bool {
     style.has_transform()
+        || style.translate != (Length::px(0.0), Length::px(0.0))
         || style.transform_style_3d
         || style.perspective.is_some()
         || style.clip_path.is_some()
@@ -43505,6 +43543,75 @@ mod tests {
             assert_eq!((fill.x, fill.y - top), (5.0, 3.0));
             assert_eq!((fill.width, fill.height), (108.0, 58.0));
             assert_eq!((corner.x, corner.y - top), (103.0, 51.0));
+        }
+    }
+
+    #[test]
+    fn overlays_escape_overflow_between_them_and_their_containing_block() {
+        for (position, wrapper, visible) in [
+            ("fixed", "", true),
+            ("fixed", "position:relative", true),
+            ("absolute", "", true),
+            ("absolute", "position:relative", false),
+            ("fixed", "transform:translateX(1px)", false),
+            ("fixed", "transform:translateZ(0)", false),
+            ("fixed", "contain:paint", false),
+            ("fixed", "clip-path:inset(0)", false),
+        ] {
+            let document = Document::parse_markup(&format!(
+                "<style>*{{margin:0}} #wrap{{overflow:hidden;width:16px;height:16px;border-radius:4px;{wrapper}}}
+                 #sheet{{position:{position};left:0;top:0;width:64px;height:64px;z-index:5;background:red}}
+                 </style><div id=wrap><div><div id=sheet></div></div></div>"
+            )).unwrap();
+            let sheet = Stylesheet::parse(&document.style_text()).unwrap();
+            let result = layout(
+                &document,
+                &sheet,
+                Size {
+                    width: 80.0,
+                    height: 80.0,
+                },
+            );
+            let id = document.find_element_by_id("sheet").unwrap();
+            let canvas = result.paint();
+            for (p, expected) in [(8, true), (32, visible)] {
+                let i = ((p * canvas.width() + p) * 4) as usize;
+                let red = canvas.rgba_pixels()[i..i + 4] == [255, 0, 0, 255];
+                let hit = result.hit_test(p as f32, p as f32) == Some(id);
+                assert_eq!(
+                    (red, hit),
+                    (expected, expected),
+                    "{position} {wrapper} at {p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn escaped_absolute_boxes_pass_their_clip_to_positioned_children() {
+        let document = Document::parse_markup(
+            "<style>*{margin:0} #wrap{overflow:hidden;height:0}
+             #sheet{position:absolute;top:0;left:0;width:64px;height:48px;overflow:hidden}
+             #item{position:relative;width:64px;height:80px;background:red}
+             </style><div id=wrap><div id=sheet><div id=item></div></div></div>",
+        )
+        .unwrap();
+        let sheet = Stylesheet::parse(&document.style_text()).unwrap();
+        let result = layout(
+            &document,
+            &sheet,
+            Size {
+                width: 80.0,
+                height: 80.0,
+            },
+        );
+        let id = document.find_element_by_id("item").unwrap();
+        let canvas = result.paint();
+        for (y, expected) in [(16, true), (56, false)] {
+            let i = ((y * canvas.width() + 16) * 4) as usize;
+            let red = canvas.rgba_pixels()[i..i + 4] == [255, 0, 0, 255];
+            let hit = result.hit_test(16.0, y as f32) == Some(id);
+            assert_eq!((red, hit), (expected, expected), "at {y}");
         }
     }
 
