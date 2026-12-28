@@ -47,6 +47,11 @@ pub(super) struct BridgeState {
 }
 
 impl BridgeState {
+    // the app's events are for the pages its grants name, not for whatever else gets shown here
+    pub(super) fn trusts_page(&self) -> bool {
+        (self.bridge.capabilities).reaches(&self.bridge.window, &self.origin)
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         for (promise, _) in self.pending.values() {
             tracer.trace_promise(promise);
@@ -295,6 +300,18 @@ impl ScriptRuntime {
                 self.rejected_promise_value(self.bridge_error(&error)),
             ));
         };
+        if !state.trusts_page() {
+            let error = CommandError::new(
+                "denied",
+                format!(
+                    "listen is not allowed for window {} at {}",
+                    state.bridge.window, state.origin
+                ),
+            );
+            return Ok(Value::Promise(
+                self.rejected_promise_value(self.bridge_error(&error)),
+            ));
+        }
         state.next_id += 1;
         let id = state.next_id;
         state.listeners.push((id, name, callback));
@@ -315,7 +332,7 @@ impl ScriptRuntime {
             .map(Value::string_value)
             .unwrap_or_default();
         let payload = self.payload_text(arguments.get(1))?;
-        let Some(state) = self.bridge.as_ref() else {
+        let Some(state) = self.bridge.as_ref().filter(|state| state.trusts_page()) else {
             return Ok(Value::Promise(self.fulfilled_promise(Value::Undefined)));
         };
         let router = state.bridge.router.clone();
@@ -418,7 +435,15 @@ mod tests {
         let document = Rc::new(RefCell::new(document));
         let mut rt = ScriptRuntime::new(document.clone());
         rt.set_host_bridge(
-            HostBridge::new(Rc::new(NoopRouter), Capabilities::default(), "main"),
+            HostBridge::new(
+                Rc::new(NoopRouter),
+                Capabilities::new(vec![crate::bridge::Grant {
+                    windows: vec!["main".to_string()],
+                    origins: vec!["https://app.ceri.invalid".to_string()],
+                    commands: Vec::new(),
+                }]),
+                "main",
+            ),
             "https://app.ceri.invalid".to_string(),
             None,
         );

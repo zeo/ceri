@@ -201,7 +201,7 @@ pub(crate) use custom::valid_custom_element_name;
 pub use dates::TimeZone;
 pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
 pub(crate) use frame_views::FramePaint;
-pub(crate) use frames::ForeignLoad;
+pub(crate) use frames::{Delegation, ForeignLoad};
 pub(crate) use geometry::LayoutInputs;
 pub(crate) use images::{image_key, image_reference, is_drawn_image};
 pub(crate) use inspector::{Answer, NodeArgument, NodeCall, encoded_body, frame_id, set_frame_id};

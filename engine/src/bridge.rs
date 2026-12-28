@@ -166,6 +166,15 @@ impl Capabilities {
     }
 }
 
+impl Capabilities {
+    // whether any grant names this window at this origin, whatever commands it allows
+    pub fn reaches(&self, window: &str, origin: &str) -> bool {
+        self.grants
+            .iter()
+            .any(|grant| matches_any(&grant.windows, window) && matches_any(&grant.origins, origin))
+    }
+}
+
 fn matches_any<'a>(patterns: impl IntoIterator<Item = &'a String>, value: &str) -> bool {
     patterns.into_iter().any(|pattern| {
         pattern == "*"

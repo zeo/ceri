@@ -51,8 +51,48 @@ pub(crate) struct ForeignLoad {
     pub(crate) page: FramePage,
     pub(crate) referrer: String,
     pub(crate) viewport: crate::layout::Size,
-    // the features the iframe's allow attribute hands to its page
-    pub(crate) allow: Vec<String>,
+    pub(crate) allow: Vec<Delegation>,
+}
+
+// a feature the iframe's allow attribute hands to the pages of these origins, or of every one
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Delegation {
+    pub(crate) feature: String,
+    origins: Option<Vec<String>>,
+}
+
+impl Delegation {
+    pub(crate) fn reaches(&self, origin: &str) -> bool {
+        (self.origins.as_ref())
+            .is_none_or(|origins| origins.iter().any(|allowed| allowed == origin))
+    }
+
+    // a feature named without origins goes to the one the iframe's src names
+    fn parse(allow: &str, own: &str, src: Option<&str>) -> Vec<Self> {
+        allow
+            .split(';')
+            .filter_map(|entry| {
+                let mut words = entry.split_ascii_whitespace();
+                let feature = words.next()?.to_ascii_lowercase();
+                let words: Vec<&str> = words.map(|word| word.trim_matches('\'')).collect();
+                let origins = match words.as_slice() {
+                    [] => Some(src.map(str::to_owned).into_iter().collect()),
+                    words if words.contains(&"*") => None,
+                    words => Some(
+                        words
+                            .iter()
+                            .filter_map(|word| match word.to_ascii_lowercase().as_str() {
+                                "self" => Some(own.to_owned()),
+                                "src" => src.map(str::to_owned),
+                                _ => crate::weburl::Url::parse(word, None).map(|url| url.origin()),
+                            })
+                            .collect(),
+                    ),
+                };
+                Some(Self { feature, origins })
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -589,15 +629,20 @@ impl ScriptRuntime {
         referrer: String,
     ) -> Result<(), ScriptError> {
         let viewport = self.frame_viewport(owner);
+        let src =
+            (self.frame_source(owner).request).map(|request| request.url().origin().to_string());
         let allow = {
             let document = self.document.borrow();
-            let mut allow: Vec<String> = (document.attribute(owner, "allow").unwrap_or_default())
-                .split(';')
-                .filter_map(|feature| feature.split_ascii_whitespace().next())
-                .map(str::to_ascii_lowercase)
-                .collect();
-            if document.attribute(owner, "allowfullscreen").is_some() {
-                allow.push("fullscreen".into());
+            let own = self.location.borrow().origin().to_string();
+            let written = document.attribute(owner, "allow").unwrap_or_default();
+            let mut allow = Delegation::parse(written, &own, src.as_deref());
+            if document.attribute(owner, "allowfullscreen").is_some()
+                && !allow.iter().any(|it| it.feature == "fullscreen")
+            {
+                allow.push(Delegation {
+                    feature: "fullscreen".into(),
+                    origins: None,
+                });
             }
             allow
         };

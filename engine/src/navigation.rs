@@ -2463,7 +2463,9 @@ impl Drop for Browser {
 
 impl Browser {
     fn storage_for_origin(&self, origin: &str) -> (StorageHandle, StorageHandle) {
-        if !self.web_mode {
+        // the app's own pages share one store, and a page of any other origin in the app's
+        // window gets its own, cookies included
+        if !self.web_mode && [APP_ORIGIN, FILES_ORIGIN].contains(&origin) {
             return (self.local_storage.clone(), self.session_storage.clone());
         }
         let origin = &self.storage_key(origin);
@@ -2539,24 +2541,29 @@ impl Browser {
     fn configure_page_runtime(
         &self,
         runtime: &mut ScriptRuntime,
+        origin: &str,
         attach_bridge: bool,
         start_hidden: bool,
         inspecting: bool,
     ) {
         runtime.set_file_picker(self.file_picker.clone());
         runtime.set_clipboard_provider(self.clipboard_provider.clone());
-        if !self.lends_clipboard() {
+        if !self.lends("clipboard-read", origin) {
             runtime.withhold_clipboard();
         }
         runtime.set_script_dialogs(self.script_dialogs.clone());
         runtime.set_audio(self.audio_device.clone(), self.waker.clone());
         #[cfg(feature = "media")]
-        runtime.set_microphones(self.microphones.clone());
+        runtime.set_microphones(
+            (self.microphones.clone()).filter(|_| self.lends("microphone", origin)),
+        );
         runtime.set_host_muted(self.muted);
         runtime.allow_pointer_lock(self.pointer_lock);
         runtime.allow_picture_in_picture(self.picture_in_picture);
-        runtime.set_screen_wake(self.screen_wake.clone());
-        runtime.set_gamepads(self.gamepads.clone());
+        runtime.set_screen_wake(
+            (self.screen_wake.clone()).filter(|_| self.lends("screen-wake-lock", origin)),
+        );
+        runtime.set_gamepads((self.gamepads.clone()).filter(|_| self.lends("gamepad", origin)));
         runtime.set_media_controls(self.media_controls.clone());
         runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
         runtime.set_media_encoder(self.media_encoder.clone());
@@ -2565,7 +2572,7 @@ impl Browser {
             && !self.web_mode
             && let Some(bridge) = &self.host_bridge
         {
-            runtime.set_host_bridge(bridge.clone(), APP_ORIGIN.to_string(), self.waker.clone());
+            runtime.set_host_bridge(bridge.clone(), origin.to_string(), self.waker.clone());
         }
         if let Some(time_zone) = &self.time_zone {
             runtime.set_time_zone(time_zone.clone());
@@ -3827,7 +3834,7 @@ impl Browser {
         let mut runtime =
             self.alloc_page_runtime(document.clone(), url.clone(), response.head.take());
         let inspecting = crate::devtools_serving() || self.inspection.attached();
-        self.configure_page_runtime(&mut runtime, true, true, inspecting);
+        self.configure_page_runtime(&mut runtime, url.origin(), true, true, inspecting);
         runtime.set_last_modified(response.last_modified.as_deref());
         runtime.set_referrer(
             commit.state_mut().referrer(),
@@ -7922,7 +7929,7 @@ impl Browser {
             runtime.set_link(self.windows.link.clone());
         }
         self.note_loaded();
-        self.configure_page_runtime(&mut runtime, false, false, false);
+        self.configure_page_runtime(&mut runtime, url.origin(), false, false, false);
         runtime.set_layout_inputs(layout_inputs.clone());
         self.drop_page();
         self.page = Some(Page {
@@ -11334,6 +11341,9 @@ mod tests {
             r#"<p id="out">idle</p><script>
                 let note;
                 try { new Function("return 1"); note = "ran"; } catch (error) { note = error.name; }
+                for (const run of [() => eval("1"), () => (0, eval)("1"), () => eval(2)]) {
+                    try { note += "," + run(); } catch (error) { note += "," + error.name; }
+                }
                 document.getElementById("out").textContent = note;
             </script>"#,
         ))
@@ -11341,14 +11351,15 @@ mod tests {
         browser
             .navigate("https://app.ceri.invalid/")
             .expect("page should load");
-        assert_eq!(element_text(&browser, "out"), "EvalError");
+        assert_eq!(
+            element_text(&browser, "out"),
+            "EvalError,EvalError,EvalError,2"
+        );
         assert_eq!(
             browser.console_logs(),
-            [
-                "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed \
+            ["Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed \
               source of script in the following Content Security Policy directive: \
-              \"default-src 'self'\"."
-            ]
+              \"default-src 'self'\"."; 3]
         );
     }
 
@@ -13379,6 +13390,77 @@ r.join('|')"#
         assert!(body.contains("Content-Disposition: form-data; name=\"q\""));
         assert!(body.contains("\r\n\r\nrust browser\r\n"));
         assert!(body.ends_with("------ceri-form-data-boundary--\r\n"));
+    }
+
+    #[test]
+    fn a_script_opens_the_file_picker_only_on_the_users_behalf() {
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let picker = Rc::new(StaticFilePicker {
+            requests: requests.clone(),
+            selection: None,
+        });
+        let mut browser = Browser::new(bundle(
+            r#"<input id="file" type="file">
+            <button id="ask" onclick="document.getElementById('file').click()">ask</button>
+            <script>document.getElementById("file").click();</script>"#,
+        ))
+        .with_file_picker(picker);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(requests.borrow().len(), 0);
+        assert!(browser.click_id("ask").expect("click should dispatch"));
+        assert_eq!(requests.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_policy_holds_for_import_maps_and_fonts_that_script_adds() {
+        let run = |policy: &str| {
+            let mut resources = bundle(
+                r#"<p id="out"></p><script nonce="abc">
+                    const map = document.createElement("script");
+                    map.type = "importmap";
+                    map.textContent = '{"imports":{"thing":"/mapped.js"}}';
+                    document.head.append(map);
+                    const notes = [];
+                    const note = (text) => {
+                        notes.push(text);
+                        document.getElementById("out").textContent = notes.sort().join();
+                    };
+                    import("thing").then((thing) => note(thing.default), () => note("unmapped"));
+                    new FontFace("Face", "url(/fonts/ceri-test.woff2)").load()
+                        .then(() => note("font"), (error) => note(error.name));
+                </script>"#,
+            );
+            resources
+                .insert(
+                    "/mapped.js",
+                    "text/javascript",
+                    b"export default 'mapped';".to_vec(),
+                )
+                .expect("script should be accepted");
+            let font = std::fs::read(format!(
+                "{}/tests/fixtures/fonts/ceri-test.woff2",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .expect("fixture font should exist");
+            resources
+                .insert("/fonts/ceri-test.woff2", "font/woff2", font)
+                .expect("font should be accepted");
+            let mut browser = Browser::new(resources).with_content_security_policy(policy);
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            for _ in 0..5 {
+                browser.advance_time(1).expect("tasks should run");
+            }
+            element_text(&browser, "out")
+        };
+        assert_eq!(run("script-src 'self' 'unsafe-inline'"), "font,mapped");
+        assert_eq!(
+            run("script-src 'self' 'nonce-abc'; font-src 'none'"),
+            "NetworkError,unmapped"
+        );
     }
 
     #[test]
@@ -24374,6 +24456,85 @@ A</div>
         assert!(status(&browser).ends_with("slow:42|tick:7|"));
         browser.click_id("stop").expect("unlisten runs");
         assert_eq!(browser.emit_event("tick", "{\"n\":8}").expect("emit"), 0);
+    }
+
+    #[test]
+    fn a_page_of_another_origin_gets_neither_the_apps_bridge_nor_its_storage() {
+        use crate::bridge::{Capabilities, CommandCall, CommandReply, CommandRouter, Grant};
+
+        struct Origins;
+        impl CommandRouter for Origins {
+            fn invoke(&self, call: CommandCall, reply: CommandReply) {
+                reply.send(Ok(format!("\"{}\"", call.origin)));
+            }
+        }
+
+        struct Pages;
+        impl ResourceProvider for Pages {
+            fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(Some(Resource::new("text/html", Self::HTML)))
+            }
+
+            fn provide_external(
+                &self,
+                _: &ExternalRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                ResourceResponse::new(200, "text/html", BTreeMap::new(), Self::HTML.as_bytes())
+                    .map(Some)
+            }
+        }
+        impl Pages {
+            const HTML: &str = r#"<p id="out"></p><script>
+                const notes = [document.cookie, localStorage.getItem("key")];
+                document.cookie = "who=" + location.hostname;
+                localStorage.setItem("key", location.hostname);
+                const note = (text) => {
+                    notes.push(text);
+                    document.getElementById("out").textContent = notes.join("|");
+                };
+                ceri.listen("tick", () => note("heard")).then(() => note("listens"), (e) => note(e.code));
+                ceri.invoke("where").then(note, (e) => note(e.code));
+            </script>"#;
+        }
+
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Pages))
+                .with_host_bridge(crate::script::HostBridge::new(
+                    Rc::new(Origins),
+                    Capabilities::new(vec![Grant {
+                        windows: vec!["*".to_string()],
+                        origins: vec![APP_ORIGIN.to_string()],
+                        commands: vec!["*".to_string()],
+                    }]),
+                    "main",
+                ));
+        let mut visit = |url: &str| {
+            let commit = HistoryCommit::Push {
+                state: HistoryState::default(),
+            };
+            let url = AppUrl::parse(url).or_else(|_| AppUrl::parse_web(url));
+            browser
+                .navigate_url(url.expect("url"), commit, 0)
+                .expect("page should load");
+            browser.pump().expect("pump");
+            let heard = browser.emit_event("tick", "{}").expect("emit");
+            (element_text(&browser, "out"), heard)
+        };
+        let app = "https://app.ceri.invalid/";
+        let other = "https://notes.ceri.invalid/";
+        assert_eq!(
+            visit(app),
+            ("||listens|https://app.ceri.invalid|heard".into(), 1)
+        );
+        assert_eq!(visit(other), ("||denied|denied".into(), 0));
+        assert_eq!(
+            visit(app).0,
+            "who=app.ceri.invalid|app.ceri.invalid|listens|https://app.ceri.invalid|heard"
+        );
+        assert_eq!(
+            visit(other).0,
+            "who=notes.ceri.invalid|notes.ceri.invalid|denied|denied"
+        );
     }
 
     #[test]

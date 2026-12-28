@@ -12,7 +12,7 @@ use crate::host::{EngineHost, InputEvent, InputResult, PointerButton};
 use crate::image::Image;
 use crate::layout::Size;
 use crate::script::remote::WindowLink;
-use crate::script::{ForeignLoad, HistoryState};
+use crate::script::{Delegation, ForeignLoad, HistoryState};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -21,8 +21,8 @@ pub(super) struct Embedding {
     pub(super) link: Rc<WindowLink>,
     // the origin of the outermost page, which storage and cookies are kept apart by
     site: String,
-    clipboard: bool,
-    fullscreen: bool,
+    // what the iframe hands over, which each page that comes for the frame is held to
+    allow: Vec<Delegation>,
     // the first page, which came before the browser did
     first: Option<(LoadedResource, DocumentResponse)>,
     // a page of the origin around the frame, which goes back to it
@@ -216,8 +216,18 @@ impl Browser {
         self.embedding.as_mut()?.first.take()
     }
 
-    pub(super) fn lends_clipboard(&self) -> bool {
-        self.embedding.as_ref().is_none_or(|it| it.clipboard)
+    // whether a page of `origin` has `feature` here: a page of its own does, and one in a frame
+    // does while the page around it hands the feature to that origin
+    pub(super) fn lends(&self, feature: &str, origin: &str) -> bool {
+        self.embedding.as_ref().is_none_or(|it| {
+            (it.allow.iter())
+                .find(|delegation| delegation.feature == feature)
+                .is_some_and(|delegation| delegation.reaches(origin))
+        })
+    }
+
+    fn lends_here(&self, feature: &str) -> bool {
+        (self.current_url()).is_some_and(|url| self.lends(feature, url.origin()))
     }
 
     pub(super) fn note_loaded(&mut self) {
@@ -263,9 +273,10 @@ impl Browser {
             page,
             referrer,
             viewport,
-            allow,
+            mut allow,
         } = load;
-        let allows = |feature: &str| allow.iter().any(|allowed| allowed == feature);
+        // a frame can't hand on what it doesn't have itself
+        allow.retain(|delegation| self.embedding.is_none() || self.lends_here(&delegation.feature));
         let mut child = Browser::new(self.resources.clone());
         let site = match &self.embedding {
             Some(embedding) => embedding.site.clone(),
@@ -286,15 +297,11 @@ impl Browser {
         child.media_decoder = self.media_decoder.clone();
         child.media_encoder = self.media_encoder.clone();
         #[cfg(feature = "media")]
-        if allows("microphone") {
+        {
             child.microphones = self.microphones.clone();
         }
-        if allows("gamepad") {
-            child.gamepads = self.gamepads.clone();
-        }
-        if allows("screen-wake-lock") {
-            child.screen_wake = self.screen_wake.clone();
-        }
+        child.gamepads = self.gamepads.clone();
+        child.screen_wake = self.screen_wake.clone();
         if link.sandbox().popups {
             child.link_opener = self.link_opener.clone();
         }
@@ -325,8 +332,7 @@ impl Browser {
         child.embedding = Some(Embedding {
             link,
             site,
-            clipboard: allows("clipboard-read"),
-            fullscreen: allows("fullscreen"),
+            allow,
             first: Some((
                 LoadedResource {
                     url: page.url,
@@ -435,8 +441,7 @@ impl Browser {
             let holds = page.runtime.fullscreen_node() == Some(owner);
             if wants && !frame.fullscreen {
                 changed = true;
-                let allowed = (frame.browser().embedding.as_ref()).is_some_and(|it| it.fullscreen);
-                if allowed {
+                if frame.browser().lends_here("fullscreen") {
                     page.runtime
                         .fill_with_frame(owner)
                         .map_err(super::script_error)?;
@@ -1112,6 +1117,60 @@ mod tests {
             read(&mut host, "heard.sort().join('|')"),
             "/closed NotAllowedError|/closed read NotAllowedError|/closed text NotAllowedError|\
              /closed true|/closed write NotAllowedError|/shared secret|/shared true"
+        );
+    }
+
+    #[test]
+    fn a_feature_handed_to_a_frame_stays_with_the_origin_it_was_handed_to() {
+        struct Shared;
+        impl crate::navigation::ClipboardProvider for Shared {
+            fn read_text(&self) -> Result<String, NavigationError> {
+                Ok("secret".into())
+            }
+
+            fn write_text(&self, _: &str) -> Result<(), NavigationError> {
+                Ok(())
+            }
+        }
+        const TELL: &str = r#"<script>
+            const say = text => parent.postMessage(origin + location.pathname + " " + text, "*");
+            navigator.clipboard.readText().then(say, e => say(e.name)).then(() => {
+                if (location.pathname === "/leaves") location.href = "https://third.test/after";
+            });
+        </script>"#;
+        let web = Rc::new(Web {
+            pages: [
+                (
+                    "https://page.test/",
+                    html(
+                        r#"<script>const heard = []; onmessage = e => heard.push(e.data);</script>
+                        <iframe allow="clipboard-read" src="https://other.test/leaves"></iframe>
+                        <iframe allow="clipboard-read 'none'" src="https://other.test/none"></iframe>
+                        <iframe allow="clipboard-read https://third.test" src="https://other.test/named"></iframe>
+                        <iframe allow="clipboard-read *" src="https://other.test/any"></iframe>"#,
+                    ),
+                ),
+                ("https://other.test/leaves", html(TELL)),
+                ("https://other.test/none", html(TELL)),
+                ("https://other.test/named", html(TELL)),
+                ("https://other.test/any", html(TELL)),
+                ("https://third.test/after", html(TELL)),
+            ]
+            .into(),
+            asked: RefCell::default(),
+        });
+        let browser = Browser::with_resource_provider(ResourceBundle::default(), web)
+            .with_web_mode(true)
+            .with_clipboard_provider(Rc::new(Shared));
+        let mut host = EngineHost::new(browser, VIEW);
+        host.navigate("https://page.test/").expect("page");
+        settle(&mut host);
+        settle(&mut host);
+        assert_eq!(
+            read(&mut host, "heard.sort().join('|')"),
+            "https://other.test/any secret|https://other.test/leaves secret|\
+             https://other.test/named NotAllowedError|https://other.test/none NotAllowedError|\
+             https://third.test/after NotAllowedError"
         );
     }
 
