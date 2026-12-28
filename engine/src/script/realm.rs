@@ -4190,6 +4190,11 @@ impl ScriptRuntime {
         value: &Value,
         key: &str,
     ) -> Result<Option<Property>, ScriptError> {
+        if let Value::Element(handle) = value
+            && let Some(option) = self.option_property(handle.id, key)
+        {
+            return Ok(Some(Property::data(option)));
+        }
         if let Some(object) = self.wrapper_object(value) {
             return self.own_property_of(&Value::Object(object), key);
         }
@@ -4382,6 +4387,12 @@ impl ScriptRuntime {
                 .into_iter()
                 .find(|(item_key, _)| item_key == key)
                 .map(|(_, item)| Property::data(Value::String(item.into()))),
+            Value::ClassList(_) | Value::TokenList(_) => array_index(key)
+                .and_then(|index| self.token_items(value).into_iter().nth(index as usize))
+                .map(|token| Property {
+                    writable: false,
+                    ..Property::data(token)
+                }),
             Value::NodeList(list) => {
                 let indexed = match array_index(key) {
                     Some(index) => self
@@ -4438,7 +4449,8 @@ impl ScriptRuntime {
         value: &Value,
     ) -> Result<Vec<String>, ScriptError> {
         if let Some(object) = self.wrapper_object(value) {
-            return self.all_own_property_keys(&Value::Object(object));
+            let keys = self.all_own_property_keys(&Value::Object(object))?;
+            return Ok(self.option_keys(value, keys));
         }
         if self.has_proxies
             && let Value::Object(object) = value
@@ -4485,7 +4497,12 @@ impl ScriptRuntime {
         symbols: bool,
     ) -> Result<Vec<String>, ScriptError> {
         if let Some(object) = self.wrapper_object(value) {
-            return self.own_property_keys(&Value::Object(object), symbols);
+            let keys = self.own_property_keys(&Value::Object(object), symbols)?;
+            return Ok(if symbols {
+                keys
+            } else {
+                self.option_keys(value, keys)
+            });
         }
         if self.has_proxies
             && let Value::Object(object) = value
@@ -4640,6 +4657,11 @@ impl ScriptRuntime {
                     )
                     .collect()
             }
+            Value::ClassList(_) | Value::TokenList(_) if !symbols => {
+                (0..self.token_items(value).len())
+                    .map(|index| index.to_string())
+                    .collect()
+            }
             Value::NodeList(list) if !symbols => {
                 let nodes = self.list_nodes(list);
                 let mut keys: Vec<String> =
@@ -4788,9 +4810,6 @@ impl ScriptRuntime {
         key: String,
         descriptor: &Value,
     ) -> Result<(), ScriptError> {
-        if let Some(object) = self.wrapper_object(target) {
-            return self.define_property_value(&Value::Object(object), key, descriptor);
-        }
         if self.has_proxies
             && let Value::Object(object) = target
             && let Some(proxy) = super::reflect::proxy_of(object)
@@ -4813,6 +4832,20 @@ impl ScriptRuntime {
         mut property: Property,
         present: [bool; 6],
     ) -> Result<(), ScriptError> {
+        if matches!(target, Value::ClassList(_) | Value::TokenList(_))
+            && array_index(&key).is_some()
+        {
+            return Err(self.type_error(format!("Cannot redefine token list index '{key}'")));
+        }
+        if let Value::Element(handle) = target
+            && let Some(index) = array_index(&key)
+            && self.is_select(handle.id)
+        {
+            if let Slot::Data(value) = property.slot {
+                return self.set_option_at(handle.id, index, value);
+            }
+            return Err(self.type_error(format!("Cannot redefine option '{key}'")));
+        }
         let object = match target {
             Value::Object(object) => object.clone(),
             Value::TypedArray(array) => match super::typed::canonical_numeric_index(&key) {
@@ -5128,9 +5161,7 @@ impl ScriptRuntime {
             parsed.push((key, descriptor, property, present));
         }
         for (key, descriptor, property, present) in parsed {
-            if let Some(object) = self.wrapper_object(target) {
-                self.apply_property_descriptor(&Value::Object(object), key, property, present)?;
-            } else if self.has_proxies
+            if self.has_proxies
                 && let Value::Object(object) = target
                 && let Some(proxy) = super::reflect::proxy_of(object)
             {

@@ -3054,17 +3054,11 @@ impl Document {
         std::iter::successors(self.event_parent(id), |&above| self.event_parent(above))
     }
 
-    // the slot inside a shadow tree that a light child of its host renders in
-    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
-        let host = self.parent(node)?;
-        let root = self.shadow_root(host)?;
-        let name = self
-            .element(node)
-            .and_then(|element| element.attr("slot"))
-            .unwrap_or_default();
-        if self.is_text(node) && self.text(node).is_some_and(|text| text.trim().is_empty()) {
-            return None;
-        }
+    pub(crate) fn is_slottable(&self, node: NodeId) -> bool {
+        self.is_element(node) || self.is_text(node)
+    }
+
+    pub(crate) fn slot_named(&self, root: NodeId, name: &str) -> Option<NodeId> {
         self.descendants(root).find(|&candidate| {
             self.element(candidate).is_some_and(|element| {
                 element.name == "slot" && element.attr("name").unwrap_or_default() == name
@@ -3072,17 +3066,48 @@ impl Document {
         })
     }
 
-    // the light children of the host that a slot shows
+    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        let root = self.shadow_root(self.parent(node)?)?;
+        if !self.is_slottable(node) {
+            return None;
+        }
+        self.slot_named(root, self.attribute(node, "slot").unwrap_or_default())
+    }
+
     pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
         let root = self.tree_root(slot);
         let Some((host, _)) = self.shadow_host(root) else {
             return Vec::new();
         };
+        let name = self.attribute(slot, "name").unwrap_or_default();
+        if self.slot_named(root, name) != Some(slot) {
+            return Vec::new();
+        }
         self.children(host)
             .iter()
             .copied()
-            .filter(|&child| self.assigned_slot(child) == Some(slot))
+            .filter(|&child| {
+                self.is_slottable(child)
+                    && self.attribute(child, "slot").unwrap_or_default() == name
+            })
             .collect()
+    }
+
+    pub(crate) fn flattened_slot_nodes(&self, slot: NodeId) -> Vec<NodeId> {
+        if self.shadow_host(self.tree_root(slot)).is_none() {
+            return Vec::new();
+        }
+        let mut nodes = Vec::new();
+        let mut pending = vec![slot];
+        while let Some(node) = pending.pop() {
+            if self.elements_named(node, "slot") && self.shadow_host(self.tree_root(node)).is_some()
+            {
+                pending.extend(self.flat_children(node).iter().rev().copied());
+            } else if self.is_slottable(node) {
+                nodes.push(node);
+            }
+        }
+        nodes
     }
 
     // the children a box is built from: a host shows its shadow tree, and a slot shows the

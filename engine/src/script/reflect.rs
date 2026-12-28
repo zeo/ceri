@@ -921,6 +921,21 @@ impl ScriptRuntime {
                     }
                     _ => {
                         let (property, present) = self.descriptor_from(&descriptor)?;
+                        // chromium reports success for reflective writes while keeping indices read-only
+                        if matches!(first, Value::ClassList(_) | Value::TokenList(_))
+                            && super::object::array_index(&key).is_some()
+                        {
+                            return Ok(Value::Bool(true));
+                        }
+                        if let Value::Element(handle) = &first
+                            && let Some(index) = super::object::array_index(&key)
+                            && self.is_select(handle.id)
+                        {
+                            if let Slot::Data(value) = property.slot {
+                                self.set_option_at(handle.id, index, value)?;
+                            }
+                            return Ok(Value::Bool(true));
+                        }
                         if let Value::Object(object) = &first {
                             let deferred_key = match &object.borrow().class {
                                 ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),
@@ -998,6 +1013,11 @@ impl ScriptRuntime {
                     ));
                 }
                 let outcome = match &first {
+                    Value::ClassList(_) | Value::TokenList(_)
+                        if super::object::array_index(&key).is_some() =>
+                    {
+                        Ok(())
+                    }
                     Value::Object(object) => {
                         self.ordinary_set(object.clone(), &key, value, &receiver, true)
                     }

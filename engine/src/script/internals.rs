@@ -216,6 +216,9 @@ impl ScriptRuntime {
     // the form a form-associated custom element, fieldset, object or output belongs to: the
     // one its form attribute names, or else the nearest form around it
     pub(super) fn listed_form_owner(&self, node: NodeId) -> Option<NodeId> {
+        if self.upgrading(node) {
+            return None;
+        }
         let document = self.document.borrow();
         let element = document.element(node)?;
         if let Some(id) = element.attr("form") {
@@ -281,7 +284,7 @@ impl ScriptRuntime {
             .custom_states
             .keys()
             .copied()
-            .filter(|&node| self.is_form_associated(node))
+            .filter(|&node| self.is_form_associated(node) && !self.upgrading(node))
             .collect::<Vec<_>>();
         nodes.sort_by_key(|&node| (!document.is_connected(node), node));
         nodes
@@ -294,15 +297,31 @@ impl ScriptRuntime {
             return Ok(());
         }
         for node in self.form_associated_elements() {
-            let now = (self.listed_form_owner(node), self.is_disabled(node));
-            let before = self.form_reported.insert(node, now).unwrap_or_default();
-            if now.0 != before.0 {
-                let form = now.0.map_or(Value::Null, |form| self.node_value(form));
-                self.form_callback(node, 0, vec![form])?;
-            }
-            if now.1 != before.1 {
-                self.form_callback(node, 1, vec![Value::Bool(now.1)])?;
-            }
+            let before = self.form_reported.get(&node).copied().unwrap_or_default();
+            let now = self.record_form_state(node);
+            self.notify_form_changes(node, before, now)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_form_state(&mut self, node: NodeId) -> (Option<NodeId>, bool) {
+        let state = (self.listed_form_owner(node), self.is_disabled(node));
+        self.form_reported.insert(node, state);
+        state
+    }
+
+    pub(super) fn notify_form_changes(
+        &mut self,
+        node: NodeId,
+        before: (Option<NodeId>, bool),
+        now: (Option<NodeId>, bool),
+    ) -> Result<(), ScriptError> {
+        if now.0 != before.0 {
+            let form = now.0.map_or(Value::Null, |form| self.node_value(form));
+            self.form_callback(node, 0, vec![form])?;
+        }
+        if now.1 != before.1 {
+            self.form_callback(node, 1, vec![Value::Bool(now.1)])?;
         }
         Ok(())
     }
@@ -700,6 +719,51 @@ mod tests {
 #[cfg(test)]
 mod callback_tests {
     use super::*;
+
+    #[test]
+    fn upgrading_a_form_control_waits_for_the_constructor_before_association() {
+        let document = Document::parse(
+            r#"<form id="f"><fieldset disabled><x-price value="42"></x-price></fieldset></form>"#,
+        )
+        .unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        let read = runtime
+            .evaluate_script(
+                r#"const log = [];
+                const other = document.createElement("form");
+                other.id = "g";
+                other.innerHTML = "<x-price value='1'></x-price>";
+                customElements.define("x-price", class extends HTMLElement {
+                    static formAssociated = true;
+                    static observedAttributes = ["value"];
+                    constructor() {
+                        super();
+                        this.inner = this.attachInternals();
+                        const input = document.createElement("input");
+                        input.required = true;
+                        log.push(this.inner.form === null);
+                        this.ready = true;
+                    }
+                    attributeChangedCallback(name, old, value) {
+                        this.title = value;
+                        log.push("value " + value);
+                    }
+                    connectedCallback() {
+                        this.title = this.inner.form.id;
+                        log.push("connected " + this.title);
+                    }
+                    formAssociatedCallback(form) { log.push("form " + form.id + " " + this.ready); }
+                    formDisabledCallback(disabled) { log.push("disabled " + disabled); }
+                });
+                customElements.upgrade(other);
+                log.join("|")"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(
+            read,
+            "true|value 42|connected f|form f true|disabled true|true|value 1|form g true"
+        );
+    }
 
     #[test]
     fn form_associated_elements_hear_of_their_form_disabling_and_reset() {

@@ -56,9 +56,8 @@ impl Slots {
             Mutation::ChildList { added, removed, .. } => {
                 if let Some(root) = document.shadow_root(target) {
                     for &node in removed.iter().chain(added) {
-                        if is_slottable(document, node)
-                            && let Some(slot) =
-                                slot_named(document, root, slot_name(document, node))
+                        if document.is_slottable(node)
+                            && let Some(slot) = document.slot_named(root, slot_name(document, node))
                         {
                             self.signal(slot);
                         }
@@ -103,7 +102,7 @@ impl Slots {
                 let new = renamed.unwrap_or_default();
                 if old != new {
                     for name in [old, new] {
-                        if let Some(slot) = slot_named(document, root, name) {
+                        if let Some(slot) = document.slot_named(root, name) {
                             self.signal(slot);
                         }
                     }
@@ -125,23 +124,8 @@ fn is_slot(document: &Document, node: NodeId) -> bool {
         .is_some_and(|element| element.name == "slot")
 }
 
-// the nodes Document::assigned_nodes counts, which leaves blank text out
-fn is_slottable(document: &Document, node: NodeId) -> bool {
-    document.element(node).is_some()
-        || (document.is_text(node)
-            && document
-                .text(node)
-                .is_some_and(|text| !text.trim().is_empty()))
-}
-
 fn slot_name(document: &Document, node: NodeId) -> &str {
     document.attribute(node, "slot").unwrap_or_default()
-}
-
-fn slot_named(document: &Document, root: NodeId, name: &str) -> Option<NodeId> {
-    document.descendants(root).find(|&node| {
-        is_slot(document, node) && document.attribute(node, "name").unwrap_or_default() == name
-    })
 }
 
 fn slots_under(document: &Document, nodes: &[NodeId]) -> Vec<NodeId> {
@@ -167,7 +151,7 @@ fn assignments(document: &Document, root: NodeId) -> Vec<(NodeId, Vec<NodeId>)> 
         }
     }
     for &child in document.children(host) {
-        if is_slottable(document, child)
+        if document.is_slottable(child)
             && let Some(&at) = named.get(slot_name(document, child))
         {
             slots[at].1.push(child);
@@ -289,6 +273,39 @@ impl ScriptRuntime {
             .try_for_each(|slot| self.dispatch_event(slot, "slotchange").map(drop));
         self.temp_roots.truncate(root_base);
         fired
+    }
+
+    pub(super) fn slot_contents(
+        &mut self,
+        slot: NodeId,
+        method: &str,
+        options: &Value,
+    ) -> Result<Value, ScriptError> {
+        let flatten = match options.resolve() {
+            Value::Undefined | Value::Null => false,
+            value if is_primitive(&value) => {
+                return Err(self.type_error(format!(
+                    "Failed to execute '{method}' on 'HTMLSlotElement': Expected AssignedNodesOptions."
+                )));
+            }
+            value => self.get_property(&value, "flatten")?.truthy(),
+        };
+        let document = self.document.borrow();
+        let mut nodes = if flatten {
+            document.flattened_slot_nodes(slot)
+        } else {
+            document.assigned_nodes(slot)
+        };
+        if method == "assignedElements" {
+            nodes.retain(|&node| document.is_element(node));
+        }
+        drop(document);
+        Ok(Self::new_array(
+            nodes
+                .into_iter()
+                .map(|node| self.node_value(node))
+                .collect(),
+        ))
     }
 
     // the options of attachShadow, whose members are read in the order of their names
@@ -548,6 +565,40 @@ mod tests {
             runtime.evaluate_script(step).expect("a step runs");
         }
         runtime.logs().to_vec()
+    }
+
+    #[test]
+    fn nested_slots_forward_assigned_nodes_and_fallbacks_on_request() {
+        let document =
+            Document::parse("<div id=h><b id=a></b> <b id=b></b><!--note--></div>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        let read = runtime.evaluate_script(r#"
+            const h = document.getElementById("h"), root = h.attachShadow({mode:"open"});
+            root.innerHTML = '<div><slot id="outer"></slot></div><slot id="tail"><i id="fallback"></i></slot>';
+            const nested = root.querySelector("div").attachShadow({mode:"closed"});
+            nested.innerHTML = '<slot>empty</slot>';
+            const inner = nested.querySelector("slot"), outer = root.querySelector("slot");
+            const nodes = el => el.assignedNodes({flatten:true}).map(n => n.id || n.data).join(",");
+            const elements = el => el.assignedElements({flatten:true}).map(n => n.id).join(",");
+            const seen = [inner.assignedElements()[0] === outer, outer.assignedSlot === null,
+                nodes(inner), elements(inner), nodes(root.querySelector('#tail'))];
+            h.innerHTML = "<!--hidden-->";
+            outer.innerHTML = '<slot name="alt">x<u id="under"></u></slot>';
+            seen.push(nodes(inner), elements(inner));
+            h.innerHTML = '<i slot="alt" id="z"></i>';
+            seen.push(nodes(inner), elements(inner));
+            h.innerHTML = '<slot id="light"><i></i></slot>';
+            seen.push(nodes(inner), elements(inner), h.firstChild.assignedNodes({flatten:true}).length);
+            let count = 0;
+            seen.push(inner.assignedElements({get flatten(){ count++; return true; }}).length,
+                count, inner.assignedElements(null).length);
+            try { inner.assignedNodes(3); } catch (e) { seen.push(e.name); }
+            seen.join("|");
+        "#).unwrap();
+        assert_eq!(
+            read,
+            "true|true|a, ,b|a,b|fallback|x,under|under|z|z|light|light|0|1|1|1|TypeError"
+        );
     }
 
     #[test]

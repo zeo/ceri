@@ -3673,14 +3673,8 @@ impl ScriptRuntime {
                 self.set_option_count(node, count)?;
                 Value::Undefined
             }
-            ("length", Access::Get) if self.document.borrow().options(node).is_some() => {
-                Value::Number(
-                    self.document
-                        .borrow()
-                        .options(node)
-                        .unwrap_or_default()
-                        .len() as f64,
-                )
+            ("length", Access::Get) if let Some(options) = self.indexed_options(node) => {
+                Value::Number(options.len() as f64)
             }
             ("length", Access::Get) if self.document.borrow().form_controls(node).is_some() => {
                 Value::Number(self.form_listed(node, true).unwrap_or_default().len() as f64)
@@ -4962,25 +4956,17 @@ impl ScriptRuntime {
                 self.optional_node(open)
             }
             ("assignedSlot", Access::Get) => {
-                let slot = self.document.borrow().assigned_slot(node);
+                let document = self.document.borrow();
+                let slot = document.assigned_slot(node).filter(|&slot| {
+                    document
+                        .shadow_host(document.tree_root(slot))
+                        .is_some_and(|(_, open)| open)
+                });
+                drop(document);
                 self.optional_node(slot)
             }
             ("assignedNodes", Access::Call) | ("assignedElements", Access::Call) => {
-                let document = self.document.borrow();
-                let nodes = document
-                    .assigned_nodes(node)
-                    .into_iter()
-                    .filter(|&assigned| {
-                        member.name() == "assignedNodes" || document.element(assigned).is_some()
-                    })
-                    .collect::<Vec<_>>();
-                drop(document);
-                Self::new_array(
-                    nodes
-                        .into_iter()
-                        .map(|node| self.node_value(node))
-                        .collect(),
-                )
+                self.slot_contents(node, member.name(), first)?
             }
             ("activeElement", Access::Get) => {
                 // with nothing focused the body is a document's active element

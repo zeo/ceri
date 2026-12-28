@@ -1744,6 +1744,7 @@ pub struct ScriptRuntime {
     dirty_checked_controls: BTreeSet<NodeId>,
     indeterminate: BTreeSet<NodeId>,
     option_selected: HashMap<NodeId, bool>,
+    indexed_options: RefCell<Option<select::OptionList>>,
     dirty_options: BTreeSet<NodeId>,
     dirty_controls: BTreeSet<NodeId>,
     last_user_edit: BTreeSet<NodeId>,
@@ -3378,6 +3379,7 @@ impl ScriptRuntime {
             dirty_checked_controls: BTreeSet::new(),
             indeterminate: BTreeSet::new(),
             option_selected: HashMap::default(),
+            indexed_options: RefCell::default(),
             dirty_options: BTreeSet::new(),
             dirty_controls: BTreeSet::new(),
             last_user_edit: BTreeSet::new(),
@@ -8719,7 +8721,7 @@ impl ScriptRuntime {
                 .element(form)
                 .is_some_and(|element| element.name == "form")
         {
-            return self.form_named_control(form, name);
+            return self.control_property(form, name);
         }
         if name.is_empty() {
             return None;
@@ -8759,19 +8761,13 @@ impl ScriptRuntime {
         self.with_xml(|view| query.nodes(view))
     }
 
-    // a form's control by its id or name, which reads as a member of the form, or every one
-    // that shares it
-    fn form_named_control(&self, form: NodeId, name: &str) -> Option<Value> {
-        if name.is_empty()
-            || self
-                .document
-                .borrow()
-                .element(form)
-                .is_none_or(|element| element.name != "form")
-        {
-            return None;
+    fn control_property(&self, node: NodeId, name: &str) -> Option<Value> {
+        match self.document.borrow().element(node)?.name.as_str() {
+            "select" => return self.option_property(node, name),
+            "form" if !name.is_empty() => {}
+            _ => return None,
         }
-        let query = LiveQuery::FormNamed(form, name.to_string());
+        let query = LiveQuery::FormNamed(node, name.to_string());
         let found = self.query_nodes(&query);
         match found.as_slice() {
             [] => None,
@@ -13709,7 +13705,7 @@ impl ScriptRuntime {
                     }
                     Some(index) => {
                         let index = operations::to_uint32_number(index.number()?) as usize;
-                        self.options_of(select.id).get(index).copied()
+                        self.indexed_options(select.id).and_then(|list| list.get(index).copied())
                     }
                 };
                 // an option inside a group goes in beside it
@@ -13726,9 +13722,9 @@ impl ScriptRuntime {
                     .transpose()?
                     .unwrap_or(0.0);
                 Ok(self
-                    .options_of(select.id)
-                    .get(operations::to_uint32_number(index) as usize)
-                    .map_or(Value::Null, |option| self.node_value(*option)))
+                    .indexed_options(select.id)
+                    .and_then(|list| list.get(operations::to_uint32_number(index) as usize).copied())
+                    .map_or(Value::Null, |option| self.node_value(option)))
             }
             // with an index it takes that option out, without one the select itself
             Builtin::SelectRemove(select) => {
@@ -13736,7 +13732,7 @@ impl ScriptRuntime {
                     None => Some(select.id),
                     Some(index) => {
                         let index = operations::to_uint32_number(index.number()?) as usize;
-                        self.options_of(select.id).get(index).copied()
+                        self.indexed_options(select.id).and_then(|list| list.get(index).copied())
                     }
                 };
                 if let Some(node) = node {
@@ -14939,10 +14935,12 @@ impl ScriptRuntime {
             "values" | "@@iterator" => Ok(Value::builtin(Builtin::TokenListWalk(Box::new((
                 handle, kind, "values",
             ))))),
-            _ => property
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| self.token_list_values(&handle, attr).into_iter().nth(index))
+            _ => object::array_index(property)
+                .and_then(|index| {
+                    self.token_list_values(&handle, attr)
+                        .into_iter()
+                        .nth(index as usize)
+                })
                 .ok_or_else(|| runtime_error(format!("DOMTokenList has no property {property}"))),
         }
     }
@@ -14963,6 +14961,14 @@ impl ScriptRuntime {
             }
         };
         own.borrow_mut().insert(property.to_string(), value);
+    }
+
+    fn token_items(&self, value: &Value) -> Vec<Value> {
+        match value {
+            Value::ClassList(handle) => self.token_list_values(handle, "class"),
+            Value::TokenList(list) => self.token_list_values(&list.0, list.1.attr_name()),
+            _ => unreachable!(),
+        }
     }
 
     // the element's unique tokens in order for a whitespace-delimited attribute
@@ -19659,6 +19665,7 @@ impl ScriptRuntime {
             dirty_checked_controls: _,
             indeterminate: _,
             option_selected: _,
+            indexed_options: _,
             dirty_options: _,
             dirty_controls: _,
             last_user_edit: _,
@@ -22836,6 +22843,42 @@ mod tests {
             Some(
                 "false|two|two|b key,seen|1|true|true|3|9|true|false|||function|true|0\
                  |b key,seen,getItem,setItem,removeItem,clear,key,length|{\"b key\":\"two\",\"seen\":\"1\"}|function|kept"
+            )
+        );
+    }
+
+    #[test]
+    fn token_lists_enumerate_live_read_only_indices_before_added_properties() {
+        let document = document(
+            r#"<a id="classes" class="selected selected active" rel="noreferrer noopener" part="top right"></a>"#,
+        );
+        let mut runtime = ScriptRuntime::new(document);
+        let seen = runtime.evaluate_script(r#"
+            const a = document.getElementById("classes"), g = a.classList;
+            const seen = [Object.keys(g), Object.values(g), Object.entries(g), Object.getOwnPropertyNames(g),
+                0 in g, 2 in g, g['01'], Object.hasOwn(g, "0"), g[1] === g.item(1)];
+            const d = Object.getOwnPropertyDescriptor(g, "1");
+            seen.push(d.value, d.writable, d.enumerable, d.configurable);
+            g.add("basic");
+            g.custom = "value";
+            g["04"] = "X";
+            g[Symbol()] = 5;
+            seen.push(Object.values(g), Object.getOwnPropertySymbols(g).length,
+                Object.getOwnPropertyNames(g), g[1], Reflect.deleteProperty(g, "1"));
+            g[1] = "changed";
+            seen.push(g[1], Reflect.set(g, "10", "gap"), g[10], Reflect.defineProperty(g, "0", {value:"other"}));
+            try { Object.defineProperty(g, "1", {value:"other"}); } catch (e) { seen.push(e.name); }
+            g.remove("active");
+            seen.push(Object.values(g), Object.values(a.relList), Object.values(a.part), g[1],
+                Object.getOwnPropertyDescriptor(g, "custom").value);
+            seen.join("|");
+        "#).unwrap();
+        assert_eq!(
+            seen,
+            concat!(
+                "0,1|selected,active|0,selected,1,active|0,1|true|false||true|true|active|false|true|true|",
+                "selected,active,basic,value,X|1|0,1,2,custom,04|active|false|active|true||true|TypeError|",
+                "selected,basic,value,X|noreferrer,noopener|top,right|basic|value"
             )
         );
     }

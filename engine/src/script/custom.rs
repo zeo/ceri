@@ -14,6 +14,11 @@ pub(crate) enum RegistryMethod {
     Upgrade,
 }
 
+struct Upgrade {
+    node: NodeId,
+    constructed: bool,
+}
+
 pub(super) struct Definition {
     // the document whose registry has it, and an empty name once that is gone
     root: NodeId,
@@ -23,7 +28,7 @@ pub(super) struct Definition {
     connected: Value,
     disconnected: Value,
     attribute_changed: Value,
-    construction_stack: Vec<Option<NodeId>>,
+    construction_stack: Vec<Upgrade>,
     form_associated: bool,
     // formAssociatedCallback, formDisabledCallback and formResetCallback
     form_callbacks: [Value; 3],
@@ -161,6 +166,15 @@ impl ScriptRuntime {
             |definition| definition.form_callbacks[which].clone(),
             arguments,
         )
+    }
+
+    pub(super) fn upgrading(&self, node: NodeId) -> bool {
+        self.custom_definition_of(node).is_some_and(|index| {
+            self.custom_definitions[index]
+                .construction_stack
+                .iter()
+                .any(|upgrade| upgrade.node == node)
+        })
     }
 
     pub(super) fn is_form_associated(&self, node: NodeId) -> bool {
@@ -383,20 +397,12 @@ impl ScriptRuntime {
             )));
         };
         let prototype = self.prototype_from_constructor(new_target)?;
-        let node = match self.custom_definitions[index]
-            .construction_stack
-            .last()
-            .copied()
-        {
-            Some(Some(node)) => {
-                // later super() calls for the same upgrade find the marker and fail
-                *self.custom_definitions[index]
-                    .construction_stack
-                    .last_mut()
-                    .expect("checked above") = None;
-                node
+        let node = match self.custom_definitions[index].construction_stack.last_mut() {
+            Some(upgrade) if !upgrade.constructed => {
+                upgrade.constructed = true;
+                upgrade.node
             }
-            Some(None) => {
+            Some(_) => {
                 return Err(self.throw_value(dom_exception(
                     "InvalidStateError",
                     "This element has already been constructed.",
@@ -469,7 +475,10 @@ impl ScriptRuntime {
         let constructor = self.custom_definitions[index].constructor.clone();
         self.custom_definitions[index]
             .construction_stack
-            .push(Some(node));
+            .push(Upgrade {
+                node,
+                constructed: false,
+            });
         let constructed = self.construct(constructor.clone(), Vec::new(), Some(constructor));
         self.custom_definitions[index].construction_stack.pop();
         if let Err(error) = constructed {
@@ -480,6 +489,10 @@ impl ScriptRuntime {
         }
         self.custom_states.insert(node, index);
         self.custom_version += 1;
+        // record the owner before callbacks can change the tree or trigger more reactions
+        let association = self.custom_definitions[index]
+            .form_associated
+            .then(|| self.record_form_state(node));
         let attributes = self
             .document
             .borrow()
@@ -497,6 +510,9 @@ impl ScriptRuntime {
         }
         if self.connected_to_document(node) {
             self.lifecycle(node, |definition| definition.connected.clone(), Vec::new())?;
+        }
+        if let Some(state) = association {
+            self.notify_form_changes(node, (None, false), state)?;
         }
         Ok(())
     }
@@ -543,7 +559,7 @@ impl ScriptRuntime {
             return Ok(());
         };
         let callback = callback(&self.custom_definitions[index]);
-        if matches!(callback, Value::Undefined) {
+        if matches!(callback, Value::Undefined) || self.upgrading(node) {
             return Ok(());
         }
         let element = self.node_value(node);

@@ -6,6 +6,12 @@ use super::*;
 use crate::css::{ColorScheme, Display, SystemColors};
 use crate::layout::{list_rows, option_label};
 
+pub(super) struct OptionList {
+    select: NodeId,
+    version: u64,
+    options: Rc<[NodeId]>,
+}
+
 const PAGE_STEPS: usize = 3;
 const TYPING_PAUSE_MILLISECONDS: u64 = 1000;
 // the html standard's limit on the options a script can ask for by a count or an index
@@ -105,6 +111,41 @@ impl ScriptRuntime {
     pub(super) fn is_select(&self, node: NodeId) -> bool {
         self.with_element(node, |element| element.name == "select")
             .unwrap_or(false)
+    }
+
+    // keep the last list so iterating select[i] does not walk its tree for every index
+    pub(super) fn indexed_options(&self, select: NodeId) -> Option<Rc<[NodeId]>> {
+        let document = self.document.borrow();
+        let version = document.version();
+        let mut last = self.indexed_options.borrow_mut();
+        if let Some(list) = last.as_ref()
+            && list.select == select
+            && list.version == version
+        {
+            return Some(list.options.clone());
+        }
+        let options: Rc<[NodeId]> = document.options(select)?.into();
+        *last = Some(OptionList {
+            select,
+            version,
+            options: options.clone(),
+        });
+        Some(options)
+    }
+
+    pub(super) fn option_property(&self, node: NodeId, key: &str) -> Option<Value> {
+        let index = array_index(key)? as usize;
+        let option = *self.indexed_options(node)?.get(index)?;
+        Some(self.node_value(option))
+    }
+
+    pub(super) fn option_keys(&self, value: &Value, mut keys: Vec<String>) -> Vec<String> {
+        if let Value::Element(handle) = value
+            && let Some(options) = self.indexed_options(handle.id)
+        {
+            keys.splice(..0, (0..options.len()).map(|index| index.to_string()));
+        }
+        keys
     }
 
     fn list_box_rows(&self, select: NodeId) -> Option<usize> {
@@ -743,6 +784,66 @@ mod tests {
     }
 
     const SELECT: &str = "<select id=s><option id=o1 value=x>X<option name=o2 value=y>Y</select>";
+
+    #[test]
+    fn a_select_mirrors_its_live_options_by_index() {
+        let seen = answer(
+            r#"<select id=s aria-label="Language"><optgroup label="A"><option id=en>English<option selected name=nl>Dutch</optgroup><option value=fr>French</select>"#,
+            r#"
+            const s = document.getElementById("s");
+            const seen = [s[s.selectedIndex].innerText, s[1] === s.options[1],
+                s[0] === s.item(0), s.en, s["01"], 0 in s, 3 in s, Object.hasOwn(s, 1)];
+            const d = Object.getOwnPropertyDescriptor(s, "1");
+            seen.push(d.value === s[1], d.enumerable, d.writable, d.configurable);
+            s.status = "ready";
+            s["02"] = 7;
+            seen.push(Object.keys(s), Object.getOwnPropertyNames(s), Reflect.ownKeys(s),
+                Object.values(s).map(v => v.value ?? v), Reflect.deleteProperty(s, "1"), s.length);
+            s[1] = new Option("German", "de");
+            s[0] = null;
+            seen.push(s[0].value, 2 in s);
+            s[3] = new Option("Portuguese", "pt");
+            seen.push(s.length, s[2].value, s[3].value);
+            Object.defineProperty(s, "1", {value: new Option("Dutch", "nl")});
+            seen.push(s[1].value, s[1] === s.options[1]);
+            s.length = 1;
+            seen.push(s.length, 1 in s, s[1] === undefined, Object.keys(s));
+            seen.join("|");
+            "#,
+        );
+        assert_eq!(
+            seen,
+            concat!(
+                "Dutch|true|true|||true|false|true|true|true|true|true|",
+                "0,1,2,status,02|0,1,2,status,02|0,1,2,status,02|English,Dutch,fr,ready,7|",
+                "false|3|de|false|4||pt|nl|true|1|false|true|0,status,02"
+            )
+        );
+    }
+
+    #[test]
+    fn option_indices_follow_the_tree_and_use_the_same_setter_as_options() {
+        let seen = answer(
+            SELECT,
+            r#"
+            const s = document.getElementById("s");
+            const seen = [s.length, s[1].value];
+            s.insertBefore(s[1], s[0]);
+            seen.push(s.item(0) === s[0], s[0].value);
+            const other = document.createElement("select");
+            other.append(s[1]);
+            seen.push(s.length, other[0].value, 1 in s);
+            seen.push(Reflect.defineProperty(s, 0, {get(){}}), s[0].value);
+            try { Reflect.defineProperty(s, 0, {value: 1}); } catch (e) { seen.push(e.name); }
+            Object.defineProperties(s, {0: {value: other[0]}});
+            seen.push(other.length, s[0].value);
+            Object.defineProperty(s, 0, {});
+            seen.push(s.length, Object.keys(s).length);
+            seen.join("|");
+            "#,
+        );
+        assert_eq!(seen, "2|y|true|y|1|x|false|true|y|TypeError|0|x|0|0");
+    }
 
     #[test]
     fn options_are_one_live_list_that_scripts_can_change() {

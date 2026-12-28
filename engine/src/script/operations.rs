@@ -1324,7 +1324,7 @@ impl ScriptRuntime {
             | Value::AbortSignal(_)
             | Value::Promise(_) => {
                 if let Value::Element(handle) = value
-                    && let Some(control) = self.form_named_control(handle.id, key)
+                    && let Some(control) = self.control_property(handle.id, key)
                 {
                     return Ok(control);
                 }
@@ -1564,7 +1564,7 @@ impl ScriptRuntime {
             | Value::AbortSignal(_)
             | Value::Promise(_) => {
                 if let Value::Element(handle) = value
-                    && let Some(control) = self.form_named_control(handle.id, key)
+                    && let Some(control) = self.control_property(handle.id, key)
                 {
                     return Ok(GetOutcome::Value(control));
                 }
@@ -1836,6 +1836,12 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         match target {
             Value::Object(object) => self.ordinary_set(object.clone(), key, value, target, strict),
+            Value::ClassList(_) | Value::TokenList(_) if array_index(key).is_some() => {
+                if strict {
+                    return Err(self.type_error(format!("Cannot set token list index '{key}'")));
+                }
+                Ok(())
+            }
             Value::Element(handle) if array_index(key).is_some() && self.is_select(handle.id) => {
                 let index = array_index(key).expect("checked above");
                 self.set_option_at(handle.id, index, value)
@@ -2722,6 +2728,25 @@ impl ScriptRuntime {
         key: &str,
         strict: bool,
     ) -> Result<bool, ScriptError> {
+        if matches!(target, Value::ClassList(_) | Value::TokenList(_))
+            && let Some(index) = array_index(key)
+        {
+            if index as usize >= self.token_items(target).len() {
+                return Ok(true);
+            }
+            if strict {
+                return Err(self.type_error(format!("Cannot delete token list index '{key}'")));
+            }
+            return Ok(false);
+        }
+        if let Value::Element(handle) = target
+            && self.option_property(handle.id, key).is_some()
+        {
+            if strict {
+                return Err(self.type_error(format!("Cannot delete option '{key}'")));
+            }
+            return Ok(false);
+        }
         if let Some(object) = self.wrapper_object(target) {
             return self.delete_property(&Value::Object(object), key, strict);
         }
@@ -2908,7 +2933,7 @@ impl ScriptRuntime {
 
     pub(super) fn has_property(&mut self, target: &Value, key: &str) -> Result<bool, ScriptError> {
         if let Value::Element(handle) = target
-            && self.form_named_control(handle.id, key).is_some()
+            && self.control_property(handle.id, key).is_some()
         {
             return Ok(true);
         }
@@ -3285,6 +3310,29 @@ impl ScriptRuntime {
         with_values: bool,
         include_symbols: bool,
     ) -> Result<Vec<(String, Value)>, ScriptError> {
+        if let Value::Element(handle) = source
+            && let Some(options) = self.indexed_options(handle.id)
+        {
+            let mut entries: Vec<_> = options
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, id)| {
+                    let value = if with_values {
+                        self.node_value(id)
+                    } else {
+                        Value::Undefined
+                    };
+                    (index.to_string(), value)
+                })
+                .collect();
+            entries.extend(self.enumerable_own_properties(
+                &Value::Object(handle.object.clone()),
+                with_values,
+                include_symbols,
+            )?);
+            return Ok(entries);
+        }
         if let Some(object) = self.wrapper_object(source) {
             return self.enumerable_own_properties(
                 &Value::Object(object),
@@ -3476,6 +3524,12 @@ impl ScriptRuntime {
                 .into_iter()
                 .map(|(key, item)| (key, Value::String(item.into())))
                 .collect()),
+            Value::ClassList(_) | Value::TokenList(_) => Ok(self
+                .token_items(source)
+                .into_iter()
+                .enumerate()
+                .map(|(index, token)| (index.to_string(), token))
+                .collect()),
             Value::Style(handle) => Ok(self.style_entries(handle)),
             other => enumerable_object_properties(other.clone()),
         }
@@ -3561,7 +3615,8 @@ impl ScriptRuntime {
 
     pub(super) fn for_in_keys(&mut self, value: &Value) -> Result<Vec<String>, ScriptError> {
         if let Some(object) = self.wrapper_object(value) {
-            return self.for_in_keys(&Value::Object(object));
+            let keys = self.for_in_keys(&Value::Object(object))?;
+            return Ok(self.option_keys(value, keys));
         }
         if self.has_proxies
             && let Value::Object(object) = value
