@@ -37,6 +37,14 @@ impl CommandRouter for Host {
                 assert_eq!(call.payload, r#""theme""#);
                 reply.send(Ok(r#"{"theme":"amber"}"#.into()));
             }
+            "runtime.setUninstallURL" => {
+                let url: String = serde_json::from_str(&call.payload).unwrap();
+                match url.as_str() {
+                    "" | "https://example.test/bye" => reply.send(Ok("null".into())),
+                    "file:///local" => reply.send(Err("Invalid URL".into())),
+                    _ => panic!("unexpected uninstall URL {url}"),
+                }
+            }
             "scripting.registerContentScripts" => {
                 let scripts: Value = serde_json::from_str(&call.payload).unwrap();
                 assert_eq!(
@@ -522,6 +530,43 @@ fn toolbar_actions_deliver_the_clicked_tab_unless_a_popup_owns_the_click() {
         message(&mut worker, 1, "clicks");
         assert_eq!(host.responses.take(), [json!({"id": 1, "value": expected})]);
     }
+}
+
+#[test]
+fn unpacked_workers_read_their_own_grants_and_register_a_removal_page() {
+    let code = r#"
+        chrome.runtime.onMessage.addListener(async () => {
+            const self = await browser.management.getSelf();
+            const other = await new Promise(resolve => chrome.management.getSelf(resolve));
+            const set = chrome.runtime.setUninstallURL;
+            const registered = await set('https://example.test/bye');
+            const cleared = await new Promise(resolve => set('', (...args) => resolve(args.length)));
+            const error = await new Promise(resolve => set('file:///local',
+                () => resolve(chrome.runtime.lastError.message)));
+            const rejected = await set('file:///local').catch(e => e.message);
+            const invalid = [undefined, 3, null, 'x'.repeat(1024)].every(v => {
+                try { set(v); return false; } catch (e) { return e instanceof TypeError; }
+            });
+            return [self.id, self.installType, self.name, self.shortName, self.version, self.enabled,
+                self.optionsUrl, self.hostPermissions, self.permissions, self !== other, other.id === self.id,
+                registered === undefined, cleared, error, rejected, !chrome.runtime.lastError, invalid];
+        });
+    "#;
+    let (mut worker, host) = start(
+        &[("worker.js", code)],
+        false,
+        json!({"short_name":"Ink", "options_ui":{"page":"options.html"}}),
+    )
+    .unwrap();
+    message(&mut worker, 1, "read");
+    assert_eq!(
+        host.responses.take(),
+        [
+            json!({"id":1, "value":[ID,"development","Colors","Ink","2",true,
+            format!("chrome-extension://{ID}/options.html"), ["https://example.org/*"],[],
+            true,true,true,0,"Invalid URL","Invalid URL",true,true]})
+        ]
+    );
 }
 
 #[test]

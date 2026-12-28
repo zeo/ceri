@@ -100,7 +100,40 @@
     listen("permissions.added", event => fire(added, event.payload));
     listen("permissions.removed", event => fire(removed, event.payload));
 
+    runtime.setUninstallURL = method("runtime.setUninstallURL", url =>
+        typeof url === "string" && url.length <= 1023 ? url : undefined
+    );
+
     const manifest = runtime.getManifest();
+    chrome.management = {
+        getSelf(...args) {
+            const callback = args[0];
+            if (args.length > 1 || (callback != null && typeof callback !== "function")) {
+                throw new TypeError("Invalid arguments for management.getSelf");
+            }
+            const result = chrome.permissions.getAll().then(access => ({
+                id: runtime.id,
+                name: manifest.name,
+                shortName: manifest.short_name || manifest.name,
+                version: manifest.version,
+                versionName: manifest.version_name || "",
+                description: manifest.description || "",
+                homepageUrl: manifest.homepage_url || "",
+                optionsUrl: manifest.options_ui?.page || manifest.options_page
+                    ? runtime.getURL(manifest.options_ui?.page || manifest.options_page) : "",
+                type: "extension",
+                installType: "development",
+                enabled: true,
+                mayDisable: true,
+                isApp: false,
+                offlineEnabled: manifest.offline_enabled === true,
+                permissions: access.permissions,
+                hostPermissions: access.origins
+            }));
+            if (!callback) return result;
+            result.then(callback, error => fail("management.getSelf", callback, error));
+        }
+    };
     if (manifest.manifest_version === 3 && manifest.permissions?.includes("scripting")) {
         function scripts(input) {
             if (!Array.isArray(input)) return;
