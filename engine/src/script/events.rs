@@ -2027,7 +2027,12 @@ impl ScriptRuntime {
     }
 
     // only plain data crosses heaps. nodes and the event itself get this world's wrappers
-    fn project_event(&mut self, source: &EventRecord, path: &[ListenerTarget]) -> Rc<EventRecord> {
+    fn project_event(
+        &mut self,
+        source: &EventRecord,
+        path: &[ListenerTarget],
+        detail: Option<&CloneValue>,
+    ) -> Rc<EventRecord> {
         let meta = source.meta.borrow();
         let mut event = self.new_event(
             source.interface,
@@ -2041,6 +2046,12 @@ impl ScriptRuntime {
             .expect("a new event is unshared")
             .time_stamp = source.time_stamp;
         for (name, value) in source.fields.borrow().iter() {
+            if name == "detail"
+                && let Some(data) = detail
+            {
+                event.set_field(name, data.clone().into_value().unwrap_or(Value::Null));
+                continue;
+            }
             if source.trusted && source.interface == "PopStateEvent" && name == "state" {
                 event.set_field(name, self.history.borrow().state.clone());
                 continue;
@@ -2126,6 +2137,7 @@ impl ScriptRuntime {
                 ListenerTarget::Object(_) => false,
             }
         {
+            let mut detail = None;
             for (index, world) in self.content_worlds.iter_mut().enumerate() {
                 let runtime = &mut world.runtime;
                 let _heap = super::heap::enter(runtime.heap_id);
@@ -2139,7 +2151,17 @@ impl ScriptRuntime {
                 }) {
                     continue;
                 }
-                let copy = runtime.project_event(event, &path);
+                // snapshot once on the page heap, then give each listening world its own copy
+                if detail.is_none() && event.interface == "CustomEvent" {
+                    let _page = super::heap::enter(self.heap_id);
+                    let context = CloneContext {
+                        target: CloneTarget::ExtensionEvent,
+                        ..CloneContext::new(MAX_CLONE_BYTES)
+                    };
+                    let value = event.field("detail").unwrap_or(Value::Null);
+                    detail = Some(clone_in(&value, context).unwrap_or(CloneValue::Null));
+                }
+                let copy = runtime.project_event(event, &path, detail.as_ref());
                 let base = runtime.temp_roots.len();
                 runtime.temp_roots.push(Value::Event(copy.clone()));
                 projected.push((index, copy, base));

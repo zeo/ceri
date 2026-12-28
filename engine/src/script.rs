@@ -15414,6 +15414,13 @@ enum CloneKey {
     Error(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloneTarget {
+    Message,
+    Storage,
+    ExtensionEvent,
+}
+
 struct CloneContext {
     max_bytes: usize,
     bytes: usize,
@@ -15421,8 +15428,7 @@ struct CloneContext {
     seen: HashMap<CloneKey, usize>,
     table: Vec<CloneValue>,
     has_shared_or_cycle: bool,
-    // a clone bound for storage outlives the memory a SharedArrayBuffer shares
-    for_storage: bool,
+    target: CloneTarget,
     // ports and offscreen canvases the transfer list hands over, the only ones a clone may
     // hold
     ports: Vec<u32>,
@@ -15438,7 +15444,7 @@ impl CloneContext {
             seen: HashMap::default(),
             table: Vec::new(),
             has_shared_or_cycle: false,
-            for_storage: false,
+            target: CloneTarget::Message,
             ports: Vec::new(),
             canvases: Vec::new(),
         }
@@ -15447,6 +15453,9 @@ impl CloneContext {
     fn visit(&mut self, depth: usize) -> Result<(), ScriptError> {
         if depth > MAX_CLONE_DEPTH {
             return Err(data_clone_error("maximum nesting depth exceeded"));
+        }
+        if self.target == CloneTarget::ExtensionEvent {
+            self.account_bytes(std::mem::size_of::<CloneValue>())?;
         }
         self.nodes = self.nodes.saturating_add(1);
         if self.nodes > MAX_CLONE_NODES {
@@ -15703,7 +15712,7 @@ fn clone_for_storage(value: &Value) -> Result<CloneValue, ScriptError> {
     clone_in(
         value,
         CloneContext {
-            for_storage: true,
+            target: CloneTarget::Storage,
             ..CloneContext::new(MAX_IDB_VALUE_BYTES)
         },
     )
@@ -15768,6 +15777,11 @@ fn clone_object_value(
                 } else {
                     CloneValue::Object
                 })?
+        }
+        ObjectClass::FileSystem(_) | ObjectClass::CryptoKey(_) | ObjectClass::Transfer(_)
+            if context.target == CloneTarget::ExtensionEvent =>
+        {
+            return Err(data_clone_error("event detail must contain only data"));
         }
         other => clone_object_class(object, other, context, depth)?,
     };
@@ -15901,7 +15915,7 @@ fn clone_object_class(
             }
         }
         ObjectClass::Wasm(wasm) => match wasm_api::clone_wasm_object(&wasm) {
-            Some(_) if context.for_storage => {
+            Some(_) if context.target != CloneTarget::Message => {
                 return Err(data_clone_error("a WebAssembly object cannot be stored"));
             }
             Some(cloned) => cloned,
@@ -15970,7 +15984,7 @@ fn clone_binary_or_error_value(
             };
             let buffer = bytes.borrow();
             context.table[id] = match &buffer.shared {
-                Some(_) if context.for_storage => {
+                Some(_) if context.target != CloneTarget::Message => {
                     return Err(data_clone_error("A SharedArrayBuffer cannot be stored"));
                 }
                 Some(view) => CloneValue::SharedBytes {

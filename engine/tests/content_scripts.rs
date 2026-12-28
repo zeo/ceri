@@ -479,6 +479,89 @@ fn an_isolated_timer_can_navigate_the_tab_and_cannot_rewrite_another_origin() {
 }
 
 #[test]
+fn custom_events_on_a_detached_node_deliver_independent_data_to_the_listener() {
+    let (mut browser, _) = open("<p>page</p>", |_| {
+        vec![
+            ContentScript {
+                main_world: true,
+                ..script(
+                    "first",
+                    ScriptTiming::Start,
+                    "const port = document.createElement('span');
+                     port.id = 'events'; document.documentElement.append(port);
+                     Object.prototype.world = 'page';",
+                )
+            },
+            script(
+                "first",
+                ScriptTiming::Start,
+                "const port = document.getElementById('events');
+                 port.remove();
+                 Object.prototype.world = 'first';
+                 port.addEventListener('request', e => {
+                     const data = e.detail;
+                     port.dataset.first = [e.target === port, e.isTrusted, data.world,
+                         data.args.join('/'), data.self === data, data.link === data.args].join();
+                     data.args[0] = 'updated';
+                     e.preventDefault();
+                 });
+                 port.addEventListener('request', e => port.dataset.next = e.detail.args[0]);",
+            ),
+        ]
+    });
+    let result = browser.evaluate_script(
+        "const data = {args:['open', 3]}; data.self = data; data.link = data.args;
+         const accepted = port.dispatchEvent(new CustomEvent('request', {detail:data, cancelable:true}));
+         [accepted, port.dataset.first, port.dataset.next, data.world, data.args[0]].join('|')",
+    ).unwrap();
+    assert_eq!(
+        result,
+        "false|true,false,first,open/3,true,true|updated|page|open"
+    );
+}
+
+#[test]
+fn event_details_do_not_pass_page_objects_or_references_between_extensions() {
+    let (mut browser, _) = open("<p>page</p>", |_| {
+        vec![
+            script(
+                "one",
+                ScriptTiming::Start,
+                "window.addEventListener('data', e => {
+                     if (e.detail) e.detail.text = 'changed';
+                 });",
+            ),
+            script(
+                "two",
+                ScriptTiming::Start,
+                "window.addEventListener('data', e => {
+                     const data = e.detail;
+                     document.body.dataset.seen = data === null ? 'null' :
+                        [data.text, Object.hasOwn(data, '__proto__'), data.inherited].join();
+                 });",
+            ),
+        ]
+    });
+    let result = browser
+        .evaluate_script(
+            r#"function send(detail) {
+              document.body.dataset.seen = 'missing';
+              dispatchEvent(new CustomEvent('data', {detail}));
+              return document.body.dataset.seen;
+           }
+           const data = JSON.parse('{"text":"sent","__proto__":{"inherited":"no"}}');
+           [send(data), data.text, send(document.body), send({callback(){}}),
+            send({node: document}), send({buffer: new SharedArrayBuffer(1)}),
+            send(new Proxy({}, {})), send({text:'again'})].join('|')"#,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        "sent,true,|sent|null|null|null|null|null|again,false,"
+    );
+}
+
+#[test]
 fn click_listeners_share_cancellation_and_get_local_event_and_node_wrappers() {
     let (mut browser, _) = open(
         r#"<input type=checkbox id=box onclick="document.body.dataset.calls += 'i'">
