@@ -29975,19 +29975,8 @@ fn numeric_grammar_accepts(property: &str, lower: &str, unitless: bool) -> Optio
             }
             _ => false,
         },
-        "z-index" => {
-            lower == "auto"
-                || single_number().is_some_and(|number| number.fract() == 0.0)
-                || (tokens.len() == 1
-                    && tokens[0].as_bytes().contains(&b'(')
-                    && math::eval_integer(tokens[0]).is_some())
-        }
-        "order" => {
-            single_number().is_some_and(|number| number.fract() == 0.0)
-                || (tokens.len() == 1
-                    && tokens[0].as_bytes().contains(&b'(')
-                    && math::eval_integer(tokens[0]).is_some())
-        }
+        "z-index" => lower == "auto" || math::eval_integer(lower).is_some(),
+        "order" => math::eval_integer(lower).is_some(),
         "flex-grow" | "flex-shrink" => single_number().is_some_and(|number| number >= 0.0),
         "line-height" => {
             lower == "normal"
@@ -39923,16 +39912,20 @@ pub(crate) mod math {
         if let Ok(v) = trimmed.parse::<i32>() {
             return Some(v);
         }
+        let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+        if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) {
+            return Some(if trimmed.starts_with('-') {
+                i32::MIN
+            } else {
+                i32::MAX
+            });
+        }
         let typed = parse_top_math_fn(trimmed, false)?;
         if typed.kind != ValueKind::Number {
             return None;
         }
-        let v = typed.node.as_const()?;
-        if !v.is_finite() {
-            return None;
-        }
-        let rounded = eval_round(RoundMode::Nearest, v, 1.0);
-        Some(rounded.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+        // the integer cast clamps infinities to the endpoints and maps nan to zero
+        Some(eval_round(RoundMode::Nearest, typed.node.as_const()?, 1.0) as i32)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -44127,6 +44120,43 @@ mod tests {
                 Selector::parse(invalid).is_err(),
                 "expected invalid selector: {invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn integer_properties_clamp_css_math_results_after_rounding() {
+        for (text, value) in [
+            ("calc(infinity)", i32::MAX),
+            ("calc(-infinity)", i32::MIN),
+            ("calc(1 / 0)", i32::MAX),
+            ("calc(0 / 0)", 0),
+            ("calc(infinity - infinity)", 0),
+            ("calc(NaN)", 0),
+            ("calc(1.5)", 2),
+            ("calc(-1.5)", -1),
+            ("calc(2.5 * 4)", 10),
+            ("calc(-2.51)", -3),
+            ("2147483648", i32::MAX),
+            ("-2147483649", i32::MIN),
+            ("+9999999999999999999999", i32::MAX),
+        ] {
+            assert!(supports_declaration("z-index", text), "{text}");
+            assert!(supports_declaration("order", text), "{text}");
+            assert_eq!(parse_z_index(text), Some(value), "{text}");
+        }
+        for text in [
+            "1e40",
+            "1.5",
+            "infinity",
+            "NaN",
+            "calc(2px)",
+            "++1",
+            "+",
+            "1_0",
+        ] {
+            assert!(!supports_declaration("z-index", text), "{text}");
+            assert!(!supports_declaration("order", text), "{text}");
+            assert_eq!(parse_z_index(text), None, "{text}");
         }
     }
 
