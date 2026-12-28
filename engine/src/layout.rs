@@ -864,6 +864,8 @@ struct InlineBreak {
 }
 
 struct InlineLine {
+    // widest run that fit and narrowest that forced a break, across all the lines
+    widths: std::ops::Range<f32>,
     y: f32,
     used: f32,
     height: f32,
@@ -1072,6 +1074,10 @@ struct InlineDecoration {
     // how far relative positioning, its own and that of the inline elements around it, moves
     // its boxes and what they hold
     carried: (f32, f32),
+}
+
+fn line_slack() -> f32 {
+    1.0 / 64.0 / crate::font::device_scale()
 }
 
 impl InlineLine {
@@ -1291,8 +1297,27 @@ impl InlineLine {
 
     // a line measured piece by piece lands a rounding error past the width the same text
     // measured whole, so overflow starts one layout unit (1/64 device px) beyond the line
-    fn overflows(&self, width: f32, content_width: f32) -> bool {
-        width > self.available(content_width) + 1.0 / 64.0 / crate::font::device_scale()
+    fn overflows(&mut self, width: f32, content_width: f32) -> bool {
+        let breaks = width > self.available(content_width) + line_slack();
+        if breaks {
+            self.widths.end = self.widths.end.min(width);
+        } else {
+            self.widths.start = self.widths.start.max(width);
+        }
+        breaks
+    }
+
+    fn keep_widths(&mut self, align: TextAlign) {
+        if self.left != 0.0
+            || self.right != 0.0
+            || !matches!(
+                align,
+                TextAlign::Start | TextAlign::Left | TextAlign::WebkitLeft
+            )
+        {
+            self.widths.end = 0.0;
+        }
+        self.widths.start = self.widths.start.max(self.used);
     }
 
     // a fresh line narrows to the floats beside it
@@ -5808,6 +5833,7 @@ fn layout_document_children(
         }
         if style.float != Float::None {
             let mut line = InlineLine {
+                widths: 0.0..f32::INFINITY,
                 y: cursor_y,
                 used: 0.0,
                 height: 0.0,
@@ -11181,12 +11207,17 @@ impl BoxInputs {
 
     // the same but for where the box and its containing block are
     fn matches_elsewhere(&self, query: &Self) -> bool {
-        (self.heights.0 == query.heights.0 || self.heights.0 == Some(ANY_DIM))
-            && self.heights.1 == query.heights.1
-            && self.heights.2 == query.heights.2
-            && self.open_height == query.open_height
+        self.heights.1 == query.heights.1
             && (self.numbers[2] == ANY_DIM
                 || self.numbers[2] == query.numbers[2] && self.percent_width == query.percent_width)
+            && self.container_env == query.container_env
+            && self.matches_other_inputs(query)
+    }
+
+    fn matches_other_inputs(&self, query: &Self) -> bool {
+        (self.heights.0 == query.heights.0 || self.heights.0 == Some(ANY_DIM))
+            && self.heights.2 == query.heights.2
+            && self.open_height == query.open_height
             && self.numbers[3..7] == query.numbers[3..7]
             && (self.numbers[9] == ANY_DIM || self.numbers[9..] == query.numbers[9..])
             && self.list_ordinal == query.list_ordinal
@@ -11196,7 +11227,6 @@ impl BoxInputs {
             && self.mode == query.mode
             && self.zero_font == query.zero_font
             && self.environment == query.environment
-            && self.container_env == query.container_env
             && self.among_floats == query.among_floats
             && self.shared_border == query.shared_border
     }
@@ -11429,6 +11459,7 @@ struct KeptTableRow {
 #[derive(Clone)]
 struct KeptBox {
     style: Rc<Style>,
+    line: Option<LineFit>,
     layout: Option<Rc<LayoutBox>>,
     origin: Option<Origin>,
     // none for a box laid out away from any float area
@@ -12177,6 +12208,96 @@ fn layout_element(input: ElementLayoutInput<'_, '_>) -> Option<LayoutBox> {
     layout_element_rc(input).map(Rc::unwrap_or_clone)
 }
 
+// a block of text whose line breaks and run positions stay put over a range of widths
+#[derive(Clone, Default)]
+struct LineFit {
+    widths: std::ops::Range<f32>,
+    inner: f32,
+    extras: f32,
+}
+
+impl LineFit {
+    fn can_stretch(input: &ElementLayoutInput<'_, '_>, style: &Style) -> bool {
+        input.context.mode == LayoutMode::Flow
+            && matches!(style.display, Display::Block | Display::Inline)
+            && style.margin.left != Length::Auto
+            && style.margin.right != Length::Auto
+            && style.width == Length::Auto
+            && style.content_size[0] == ContentSize::None
+            && style.min_content_size[0] == ContentSize::None
+            && style.position == Position::Static
+            && style.float == Float::None
+            && !style.writing_mode.is_vertical()
+            && !input.parent.text.rtl
+            && !input.parent.text.text_align.moves_blocks()
+            && style.aspect_ratio.is_none()
+            && style.container_type.is_none()
+            && style.text_indent == Length::px(0.0)
+            && !style.has_transform()
+            && !style.translate.0.has_percent()
+            && style.clip_path.is_none()
+            && style.clip.is_none()
+            && style.filter.is_none()
+            && style.backdrop_filter.is_none()
+            && style.scroll_snap.is_none()
+    }
+
+    fn width(&self, inputs: &BoxInputs) -> Option<f32> {
+        let content = match inputs.heights.1 {
+            Some(width) => f32::from_bits(width),
+            None => f32::from_bits(inputs.numbers[2]) - self.extras,
+        };
+        (content >= self.widths.start && content + line_slack() < self.widths.end)
+            .then_some(content + self.inner)
+    }
+}
+
+fn take_resized_text(
+    entries: &mut [Kept<BoxInputs, KeptBox>],
+    inputs: &BoxInputs,
+    pass: u64,
+    can_change_container: bool,
+    clear: impl Fn(&KeptBox) -> bool,
+    stands: impl Fn(&Kept<BoxInputs, KeptBox>) -> bool,
+) -> Option<usize> {
+    let (at, width) = entries.iter().enumerate().rev().find_map(|(at, entry)| {
+        let fit = entry.answer.line.as_ref()?;
+        let width = fit.width(inputs)?;
+        let old = &entry.inputs;
+        (entry.pass != pass
+            && old.heights.1.is_some() == inputs.heights.1.is_some()
+            && old.matches_other_inputs(inputs)
+            && (old.container_env == inputs.container_env
+                || can_change_container
+                    && crate::css::container_units_unused(old.container_env)
+                    && crate::css::container_units_unused(inputs.container_env))
+            && clear(&entry.answer)
+            && stands(entry))
+        .then_some((at, width))
+    })?;
+    let entry = &mut entries[at];
+    let origin = entry.answer.origin.as_ref()?;
+    let mut layout = LayoutBox::clone(&origin.layout);
+    layout.rect.width = width;
+    layout.scroll_content.width = width;
+    layout.radii = box_radii(&entry.answer.style, layout.rect, layout.font_size);
+    let resized = Origin {
+        layout: Rc::new(layout),
+        spot: origin.spot,
+    };
+    entry.answer.layout = Some(resized.moved_to(inputs.spot())?);
+    entry.answer.origin = Some(resized);
+    entry.inputs.numbers[..2].copy_from_slice(&inputs.numbers[..2]);
+    entry.inputs.numbers[7..9].copy_from_slice(&inputs.numbers[7..9]);
+    if entry.inputs.numbers[2] != ANY_DIM {
+        entry.inputs.numbers[2] = inputs.numbers[2];
+        entry.inputs.percent_width = inputs.percent_width;
+    }
+    entry.inputs.container_env = inputs.container_env;
+    entry.inputs.heights.1 = inputs.heights.1;
+    Some(at)
+}
+
 // finds an answer that holds but for where the box is, and puts it there; one this pass has
 // used stays beside the moved one, as a container may measure in one place and lay out in another
 fn take_moved_box(
@@ -12292,7 +12413,17 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
                     crate::profile::count("kept: answer written since");
                     return None;
                 }
-                None => take_moved_box(entries, &inputs, pass, clear, stands)?,
+                None => take_moved_box(entries, &inputs, pass, clear, stands).or_else(|| {
+                    take_resized_text(
+                        entries,
+                        &inputs,
+                        pass,
+                        !input.context.stylesheet.has_container_queries()
+                            && !document.has_shadow_roots(),
+                        clear,
+                        stands,
+                    )
+                })?,
             };
             let entry = &mut entries[at];
             let earlier = entry.pass != pass;
@@ -12382,7 +12513,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     if !reads_height {
         inputs.heights.0 = Some(ANY_DIM);
     }
-    let reads_width = [
+    let reads_percent_width = [
         style.margin.top,
         style.margin.right,
         style.margin.bottom,
@@ -12395,7 +12526,8 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         style.max_width,
     ]
     .into_iter()
-    .any(Length::has_percent)
+    .any(Length::has_percent);
+    let reads_width = reads_percent_width
         || relative && (style.inset.left.has_percent() || style.inset.right.has_percent())
         || (input.context.mode == LayoutMode::Flow
             && (input.parent.text.rtl
@@ -12414,7 +12546,25 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             area.looked.replace(f32::INFINITY),
         )
     });
-    let layout = layout_element_fresh_with_style(input, &style).map(Rc::new);
+    let mut line =
+        (!reads_percent_width && LineFit::can_stretch(&input, &style)).then(LineFit::default);
+    let layout = layout_element_fresh_with_style(input, &style, line.as_mut()).map(Rc::new);
+    let line = line.filter(|fit| {
+        layout.as_ref().is_some_and(|layout| {
+            layout.rect.width == layout.scroll_content.width
+                && Some(layout.rect.width) == fit.width(&inputs)
+                && !layout.text.is_empty()
+                && layout.shadows.is_empty()
+                && layout.masks.is_empty()
+                && !layout.has_anchor_data
+                && !layout.has_motion_path
+                && !layout.has_sticky
+                && !layout.is_document()
+                && !layout.from_right
+                && layout.scroll_offset == (0.0, 0.0)
+                && layout.children.iter().all(|c| c.inline)
+        })
+    });
     // a box that met a float of the area around it is laid out each time
     let mut met_float = false;
     let kept_floats = around.map(|(area, before, looked_before)| {
@@ -12468,6 +12618,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
                 inputs,
                 answer: KeptBox {
                     style,
+                    line,
                     layout: layout.clone(),
                     origin,
                     floats: kept_floats,
@@ -12502,7 +12653,7 @@ fn layout_element_fresh(mut input: ElementLayoutInput<'_, '_>) -> Option<LayoutB
         input.context.style_state,
         style,
     );
-    layout_element_fresh_with_style(input, &style)
+    layout_element_fresh_with_style(input, &style, None)
 }
 
 // the overflow an element that may give its own to the viewport was styled with
@@ -12584,13 +12735,14 @@ fn viewport_propagated_style(
 fn layout_element_fresh_with_style(
     input: ElementLayoutInput<'_, '_>,
     style: &Style,
+    fit: Option<&mut LineFit>,
 ) -> Option<LayoutBox> {
     if crate::stack::is_low() {
         return None;
     }
     let edge_base = input.percent_width.unwrap_or(input.containing_width);
     let generated = input.node.generated.is_some();
-    let mut layout = lay_out_styled_element(input, style)?;
+    let mut layout = lay_out_styled_element(input, style, fit)?;
     if !generated {
         layout.anchor_style = Some(ScrollAnchorStyle::of(style));
     }
@@ -12603,7 +12755,11 @@ fn layout_element_fresh_with_style(
     Some(layout)
 }
 
-fn lay_out_styled_element(input: ElementLayoutInput<'_, '_>, style: &Style) -> Option<LayoutBox> {
+fn lay_out_styled_element(
+    input: ElementLayoutInput<'_, '_>,
+    style: &Style,
+    fit: Option<&mut LineFit>,
+) -> Option<LayoutBox> {
     let _profile = crate::profile::scope("layout: element");
     if style.display == Display::None {
         return None;
@@ -12629,6 +12785,9 @@ fn lay_out_styled_element(input: ElementLayoutInput<'_, '_>, style: &Style) -> O
     if !holds_gutter && !axes.iter().any(|axis| axis.scrolls()) {
         let bars = ScrollbarRoom::default();
         if !may_clamp_scroll {
+            if style.clamped_lines().is_none() {
+                return layout_element_with_clamp(input, style, bars, None, None, fit);
+            }
             return layout_element_with_bars(input, style, bars, None);
         }
         let layout = layout_element_with_bars(input.clone(), style, bars, None)?;
@@ -12872,17 +13031,18 @@ fn layout_element_with_bars(
     scroll_override: Option<(f32, f32)>,
 ) -> Option<LayoutBox> {
     let Some(lines) = style.clamped_lines() else {
-        return layout_element_with_clamp(input, style, bars, scroll_override, None);
+        return layout_element_with_clamp(input, style, bars, scroll_override, None, None);
     };
     // the last line shown ends in an ellipsis only where something comes after it
     let clamp = LineClamp::new(lines, false);
     let whole = Some(clamp.clone());
-    let layout = layout_element_with_clamp(input.clone(), style, bars, scroll_override, whole)?;
+    let layout =
+        layout_element_with_clamp(input.clone(), style, bars, scroll_override, whole, None)?;
     if !clamp.followed.get() {
         return Some(layout);
     }
     let cut = Some(LineClamp::new(lines, true));
-    layout_element_with_clamp(input, style, bars, scroll_override, cut)
+    layout_element_with_clamp(input, style, bars, scroll_override, cut, None)
 }
 
 fn layout_element_with_clamp(
@@ -12891,6 +13051,7 @@ fn layout_element_with_clamp(
     bars: ScrollbarRoom,
     scroll_override: Option<(f32, f32)>,
     own_clamp: Option<Rc<LineClamp>>,
+    fit: Option<&mut LineFit>,
 ) -> Option<LayoutBox> {
     let ElementLayoutInput {
         node,
@@ -13668,6 +13829,7 @@ fn layout_element_with_clamp(
         && content_width > 0.0)
         .then(|| Box::new(BalanceBuffer::new(style.text_wrap_style, style.text_align)));
     let mut line = InlineLine {
+        widths: 0.0..f32::INFINITY,
         trailing_space: false,
         trailing_space_level: u8::from(style.rtl),
         trailing_space_wraps: false,
@@ -14359,6 +14521,29 @@ fn layout_element_with_clamp(
         content_width,
         style.text_align.last_line(style.text_align_last),
     );
+    if let Some(fit) = fit
+        && !text.is_empty()
+        && !line.rtl
+        && line.balance.is_none()
+        && !has_in_flow_block
+        && children.is_empty()
+        && positioned.is_empty()
+        && control.is_none()
+        && control_value.is_none()
+        && min_width == 0.0
+        && max_width == f32::INFINITY
+        && line.decorations.iter().all(|d| {
+            d.style.position == Position::Static
+                && !d.style.margin.has_percent()
+                && !d.style.padding.has_percent()
+        })
+    {
+        *fit = LineFit {
+            widths: line.widths.clone(),
+            inner: horizontal_inner,
+            extras: horizontal_extras,
+        };
+    }
     children.extend(line.placed.drain(..).map(Rc::new));
     // an item without a line of its own is still as tall as its marker
     if style.display == Display::ListItem
@@ -15576,6 +15761,7 @@ fn layout_text_item(
             ))
         });
     let mut line = InlineLine {
+        widths: 0.0..f32::INFINITY,
         y: 0.0,
         used: 0.0,
         height: context.line_height,
@@ -16473,9 +16659,16 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         items.sort_by_key(|item| item.style.order);
     }
 
-    // lays an item out with a content-box main size and, when known, a cross size
-    // an element item at the content sizes decided for it, or as tall as its content is where
-    // the height it asks for is put aside
+    // keep the leaves once the row recurs at the same font size, so resizing can reuse its lines
+    let keep_leaves = !row
+        || KEPT.with(|kept| {
+            let kept = kept.borrow();
+            kept.boxes
+                .get(&(node.node, None))
+                .and_then(|entries| entries.iter().max_by_key(|entry| entry.pass))
+                .and_then(|entry| entry.answer.layout.as_deref())
+                .is_some_and(|previous| previous.font_size == font_size)
+        });
     let lay_out_element = |item: &FlexItem<'_>, size_override, own_height: bool| {
         let input = ElementLayoutInput {
             node: item.source.subject().expect("element source"),
@@ -16501,9 +16694,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             pre_style: Some((item.style.clone(), item.style_momentary)),
         };
         if own_height {
-            // the row already keeps its text leaves. keeping a second copy at the
-            // origin would force a deep clone to move each leaf into place
-            if row
+            // a new row already keeps its text leaves and can move them into place without a clone
+            if !keep_leaves
                 && input.size_override.0.is_some()
                 && input.node.generated.is_none()
                 && matches!(item.style.display, Display::Inline | Display::Block)
@@ -22508,6 +22700,7 @@ fn layout_multicol_element(
     let mut inline_text: Vec<TextRun> = Vec::new();
     let ellipsis = style.text_overflow_ellipsis && style.overflow_axes()[0].clips();
     let mut inline_line = InlineLine {
+        widths: 0.0..f32::INFINITY,
         trailing_space: false,
         trailing_space_level: u8::from(style.rtl),
         trailing_space_wraps: false,
@@ -36932,6 +37125,7 @@ fn flush_line_inner(
     if !line.has_content() {
         return 0.0;
     }
+    line.keep_widths(align);
     let available = line.available(content_width);
     let clamp = line.clamp();
     let truncated = line.ellipsis && line.used > available + 0.5;
@@ -39278,7 +39472,7 @@ fn layout_foreign_object_subtree(
         context,
         pre_style: None,
     };
-    let mut laid_out = layout_element_fresh_with_style(input, &container_style)?;
+    let mut laid_out = layout_element_fresh_with_style(input, &container_style, None)?;
     flush_child_shifts(&mut laid_out, (0.0, 0.0));
     Some(Rc::new(laid_out))
 }
@@ -40652,6 +40846,174 @@ mod tests {
             assert_eq!(width(&document), beside);
             document.set_style_property(node, "height", "10px".to_string());
             assert_eq!(width(&document), whole);
+        }
+    }
+
+    #[test]
+    fn a_single_line_survives_width_changes_only_while_it_fits() {
+        let mut document = Document::parse_markup(
+            r#"<style>
+                #list { width: 460px }
+                #item { padding: 3px 12px; border: 1px solid; border-radius: 30% }
+                .right { text-align: right }
+                .by-width span { padding-left: 5% }
+                .wrap { display: flex; flex-direction: column }
+                .wrap div { white-space: pre }
+            </style>
+            <main id="list"><div id="item">Old Street <span>to the</span> city centre</div>
+            <div class="right"><span>on the right</span></div>
+            <div class="by-width">start <span>middle</span> end</div>
+            <div class="wrap"><div>the <b>next</b> train</div></div></main>"#,
+        )
+        .unwrap();
+        let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        let state = StyleState::default();
+        let list = document.find_element_by_id("list").unwrap();
+        let item = document.find_element_by_id("item").unwrap();
+        let first = layout_with_state(&document, &stylesheet, viewport, &state);
+        let line = |layout: &LayoutDocument| {
+            find_node_box(&layout.root, item).unwrap().children[0].clone()
+        };
+        let original = line(&first);
+        for width in [520.5, 401.25, 72.0, 390.0, 320.0, 0.0, 560.0] {
+            document.set_style_property(list, "width", format!("{width}px"));
+            let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+            let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+            assert!(same_after_move(&fresh.root, &kept.root), "{width}");
+            if width == 520.5 || width == 401.25 {
+                assert!(Rc::ptr_eq(&original, &line(&kept)), "{width}");
+            }
+        }
+    }
+
+    #[test]
+    fn changing_inline_space_matches_layout_from_scratch() {
+        for rules in [
+            "",
+            "main { display: flex; flex-direction: column }",
+            "main { display: grid; grid-template-columns: minmax(0, 1fr) }",
+            "main { container-type: inline-size }",
+        ] {
+            let mut document = Document::parse_markup(&format!(
+                r#"<style>
+                main {{ width: 400px }} {rules}
+                div {{ margin: 0; line-height: 20px; font-size: 15px }}
+                .first::before {{ content: 'next ' }}
+                .edge span {{ padding: 2%; margin-left: 1% }}
+                .move span {{ position: relative; left: 10% }}
+                .tight {{ text-overflow: ellipsis; white-space: nowrap; overflow: hidden }}
+                .grow span {{ font-size: 5cqi }}
+                @container (width < 380px) {{ .query span {{ display: block }} }}
+                </style><main id="box">
+                <div class="first" style="border-radius: 50%; padding: 2px 6px">train</div>
+                <div style="text-align: center">a b</div>
+                <div style="text-align-last: justify">b c</div>
+                <div style="text-indent: 10%">c d</div>
+                <div style="direction: rtl">d e</div>
+                <div class="edge">a <span>b</span></div>
+                <div class="move">b <span>c</span></div>
+                <div class="tight">Old Street to <b>Bay Central</b></div>
+                <div class="grow">e <span>f</span></div>
+                <div class="query">f <span>g</span></div>
+                <div style="aspect-ratio: 4">g h</div>
+                <div style="clip-path: circle(50%)">h i</div>
+                <div style="transform: translateX(10%)">i j</div>
+                <div style="max-width: 90%">j k</div>
+                <div>k <span style="display:inline-block; width:20%">l</span></div>
+                <div>m <span style="position:absolute;left:25%">n</span></div>
+                <div>o <span style="float:right">p</span></div>
+                <div style="padding-left: 8%; box-sizing: border-box">q r</div>
+                <div style="position:relative">s <b>t</b></div>
+                <div style="display:flex"><span style="flex:1">a very long phrase in a row</span></div>
+                </main>"#
+            )).unwrap();
+            let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+            let viewport = Size {
+                width: 640.0,
+                height: 900.0,
+            };
+            let state = StyleState::default();
+            let parent = document.find_element_by_id("box").unwrap();
+            layout_with_state(&document, &stylesheet, viewport, &state);
+            for width in [331.75, 481.0, 23.0, 460.0, 127.125, 70.0, 94.0, 540.0] {
+                document.set_style_property(parent, "width", format!("{width}px"));
+                let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+                let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+                assert!(same_after_move(&fresh.root, &kept.root), "{rules} {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reused_line_tracks_container_units_in_text_and_inline_styles() {
+        for style in [
+            "",
+            "font-size:4cqi",
+            "padding-inline-start:5cqw",
+            "word-spacing:2cqi",
+        ] {
+            let mut document = Document::parse_markup(&format!(
+                r#"<style>main {{ container-type:inline-size; width:451.5px }}</style>
+                <main id="box"><div>the <span style="{style}">next train</span></div>
+                <div style="{style}">runs every hour</div></main>"#
+            ))
+            .unwrap();
+            let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+            let viewport = Size {
+                width: 800.0,
+                height: 600.0,
+            };
+            let state = StyleState::default();
+            let parent = document.find_element_by_id("box").unwrap();
+            layout_with_state(&document, &stylesheet, viewport, &state);
+            for width in [382.25, 571.0, 490.0, 201.0] {
+                document.set_style_property(parent, "width", format!("{width}px"));
+                let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+                let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+                assert!(same_after_move(&fresh.root, &kept.root), "{style} {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_reflows_at_the_breaks_seen_while_laying_out_a_paragraph() {
+        let mut document = Document::parse_markup(
+            r#"<style>main { width: 250px } p { font: 16px/24px monospace; margin:0 }</style>
+            <main id="box"><p id="prose">Trip to <b>Old Street</b> from Bay Central. The last train
+            of the night will not stop at all stations.</p>
+            <p style="text-align:justify">First stop after the station. A new line begins.</p>
+            <p style="white-space:pre-wrap">The next train is coming.
+            Stop at <i>Bay Central</i>.</p>
+            <p style="word-break:break-all">internationalization and extra-long-unbroken-words</p>
+            <p style="overflow-wrap:anywhere">a long word: internationalization</p></main>"#,
+        )
+        .unwrap();
+        let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        let state = StyleState::default();
+        let parent = document.find_element_by_id("box").unwrap();
+        let prose = document.find_element_by_id("prose").unwrap();
+        let original = layout_with_state(&document, &stylesheet, viewport, &state);
+        let before = find_node_box(&original.root, prose).unwrap();
+        assert!(before.rect.height > 24.0);
+        for width in [
+            250.01, 251.5, 245.25, 300.0, 266.0, 487.0, 63.0, 77.0, 80.125, 704.0,
+        ] {
+            document.set_style_property(parent, "width", format!("{width}px"));
+            let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+            let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+            assert!(same_after_move(&fresh.root, &kept.root), "{width}");
+            if width == 250.01 {
+                let after = find_node_box(&kept.root, prose).unwrap();
+                assert!(Rc::ptr_eq(&before.children[0], &after.children[0]));
+            }
         }
     }
 
@@ -44854,7 +45216,8 @@ mod tests {
 
     #[test]
     fn a_line_overflows_only_past_a_layout_unit_beyond_its_width() {
-        let line = InlineLine {
+        let mut line = InlineLine {
+            widths: 0.0..f32::INFINITY,
             y: 0.0,
             used: 0.0,
             height: 0.0,

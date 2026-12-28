@@ -2516,7 +2516,8 @@ pub(crate) struct ContainerQueryEnv {
 
 #[derive(Default)]
 struct ContainerEnvTable {
-    entries: Vec<ContainerQueryEnv>,
+    // once a length used these dimensions, layouts made under them must keep checking them
+    entries: Vec<(ContainerQueryEnv, bool)>,
     index: HashMap<[u32; 8], u32>,
 }
 
@@ -2547,24 +2548,35 @@ fn intern_container_env(env: ContainerQueryEnv) -> u32 {
             return id;
         }
         let id = (table.entries.len() + 1) as u32;
-        table.entries.push(env);
+        table.entries.push((env, false));
         table.index.insert(key, id);
         id
     })
 }
 
-fn get_container_env(id: u32) -> ContainerQueryEnv {
+fn get_container_env(id: u32, resolve_length: bool) -> ContainerQueryEnv {
     if id == 0 {
         return ContainerQueryEnv::default();
     }
     CONTAINER_ENVS.with(|table| {
-        table
-            .borrow()
-            .entries
-            .get(id as usize - 1)
-            .copied()
-            .unwrap_or_default()
+        let mut table = table.borrow_mut();
+        let Some((env, read)) = table.entries.get_mut(id as usize - 1) else {
+            return ContainerQueryEnv::default();
+        };
+        *read |= resolve_length;
+        *env
     })
+}
+
+pub(crate) fn container_units_unused(id: u32) -> bool {
+    id != 0
+        && CONTAINER_ENVS.with(|table| {
+            table
+                .borrow()
+                .entries
+                .get(id as usize - 1)
+                .is_some_and(|(_, read)| !read)
+        })
 }
 
 thread_local! {
@@ -2593,7 +2605,7 @@ fn active_container_axes(environment: LayoutEnvironment) -> (f32, f32, f32, f32)
     if env_id == 0 {
         return (vw, vh, vw, vh);
     }
-    let cenv = get_container_env(env_id);
+    let cenv = get_container_env(env_id, true);
     (
         cenv.width.unwrap_or(vw),
         cenv.height.unwrap_or(vh),
@@ -2609,7 +2621,7 @@ pub(crate) fn push_container_environment(
     height: Option<f32>,
 ) -> ActiveContainerEnvironment {
     let previous = container_environment_id();
-    let mut cenv = get_container_env(previous);
+    let mut cenv = get_container_env(previous, false);
     if !vertical {
         cenv.width = Some(width.max(0.0));
         cenv.inline = Some(width.max(0.0));
