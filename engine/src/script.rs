@@ -1699,6 +1699,7 @@ type CheckedControls = (
 struct ContentWorld {
     id: String,
     runtime: Box<ScriptRuntime>,
+    changes: Option<Arc<Mutex<content::StorageChanges>>>,
 }
 
 pub struct ScriptRuntime {
@@ -8360,7 +8361,7 @@ impl ScriptRuntime {
             + self.pump_media()
             + self.settle_async_waits();
         for world in &mut self.content_worlds {
-            match world.runtime.pump() {
+            match world.pump() {
                 Ok(count) => processed += count,
                 Err(error) => world.runtime.report(error.to_string()),
             }

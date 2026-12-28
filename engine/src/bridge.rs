@@ -2,6 +2,7 @@
 // decides which window and origin may call what
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 
 // wakes a sleeping thread that has new work, callable from any thread
@@ -68,11 +69,14 @@ impl From<&str> for CommandError {
 // a call's id and its answer
 pub type CommandResult = (u64, Result<String, CommandError>);
 
+pub(crate) const STORAGE_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
 // answers one call with JSON text, at once or later from another thread
 pub struct CommandReply {
     id: u64,
     sender: Sender<CommandResult>,
     waker: Option<Waker>,
+    pub(crate) storage_bytes: Option<Arc<AtomicUsize>>,
 }
 
 impl CommandReply {
@@ -81,6 +85,7 @@ impl CommandReply {
             id,
             sender,
             waker: None,
+            storage_bytes: None,
         }
     }
 
@@ -90,7 +95,19 @@ impl CommandReply {
         self
     }
 
-    pub fn send(self, result: Result<String, CommandError>) {
+    pub fn send(self, mut result: Result<String, CommandError>) {
+        // a frozen page can accumulate large reads even from tiny requests
+        if let (Some(bytes), Ok(text)) = (&self.storage_bytes, &result)
+            && bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n + text.len() <= STORAGE_QUEUE_BYTES).then_some(n + text.len())
+                })
+                .is_err()
+        {
+            result = Err(CommandError::failed(
+                "Extension storage response queue full",
+            ));
+        }
         // a page that navigated away no longer waits for the answer
         if self.sender.send((self.id, result)).is_ok()
             && let Some(waker) = &self.waker

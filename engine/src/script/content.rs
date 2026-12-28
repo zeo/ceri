@@ -1,10 +1,95 @@
 use super::*;
-use crate::{ContentScript, ScriptTiming};
+use crate::{Capabilities, ContentScript, ContentScripts, Grant, ScriptTiming};
+
+#[derive(Default)]
+pub(super) struct StorageChanges {
+    messages: Vec<String>,
+    bytes: usize,
+    overflow: bool,
+}
+
+impl ContentWorld {
+    pub(super) fn pump(&mut self) -> Result<usize, ScriptError> {
+        let mut processed = self.runtime.pump()?;
+        if let Some(changes) = &self.changes {
+            // take one batch so listener writes wait for the next turn
+            let batch = std::mem::take(&mut *changes.lock().unwrap());
+            if batch.overflow {
+                self.runtime.report("Extension storage change queue full");
+            }
+            for payload in batch.messages {
+                processed += self.runtime.dispatch_host_event("changed", &payload)?;
+            }
+        }
+        Ok(processed)
+    }
+
+    fn install_storage(
+        &mut self,
+        provider: &dyn ContentScripts,
+        revision: u64,
+    ) -> Result<(), ScriptError> {
+        let runtime = &mut self.runtime;
+        let queue = Arc::new(Mutex::new(StorageChanges::default()));
+        let weak = Arc::downgrade(&queue);
+        let wake = runtime.socket_waker();
+        let changed = Arc::new(move |payload: String| {
+            let Some(queue) = weak.upgrade() else {
+                return;
+            };
+            let mut batch = queue.lock().unwrap();
+            let empty = batch.messages.is_empty() && !batch.overflow;
+            if batch.messages.len() >= 1024
+                || batch.bytes + payload.len() > crate::bridge::STORAGE_QUEUE_BYTES
+            {
+                batch.overflow = true;
+            } else {
+                batch.bytes += payload.len();
+                batch.messages.push(payload);
+            }
+            drop(batch);
+            if empty && let Some(wake) = &wake {
+                wake();
+            }
+        });
+        let Some(router) =
+            provider.storage(&self.id, &runtime.location.borrow(), revision, changed)
+        else {
+            return Ok(());
+        };
+        self.changes = Some(queue);
+        let origin = runtime.location.borrow().origin().to_owned();
+        let capabilities = Capabilities::default().grant(Grant {
+            windows: vec![self.id.clone()],
+            origins: vec![origin.clone()],
+            commands: ["get", "getKeys", "getBytesInUse", "set", "remove", "clear"]
+                .map(str::to_string)
+                .into(),
+        });
+        runtime.set_host_bridge(
+            HostBridge::new(router, capabilities, &self.id),
+            origin,
+            runtime.socket_waker(),
+        );
+        let _heap = heap::enter(runtime.heap_id);
+        let install = runtime.eval_script_value(include_str!("content_storage.js"))?;
+        runtime.call(
+            install,
+            vec![
+                Value::builtin(Builtin::CeriInvoke),
+                Value::builtin(Builtin::CeriListen),
+                Value::builtin(Builtin::CeriEmit),
+            ],
+        )?;
+        Ok(())
+    }
+}
 
 impl ScriptRuntime {
     pub(crate) fn install_content_scripts(
         &mut self,
         scripts: Vec<ContentScript>,
+        provider: &dyn ContentScripts,
         make_world: impl Fn() -> Box<Self>,
     ) {
         for script in scripts {
@@ -36,11 +121,23 @@ impl ScriptRuntime {
                     serde_json::Value::String(id.clone()),
                     serde_json::Value::String(script.manifest.to_string())
                 );
-                if let Err(error) = runtime.execute(&setup) {
-                    self.report(format!("Could not initialize extension {id}: {error}"));
+                let mut world = ContentWorld {
+                    id,
+                    runtime,
+                    changes: None,
+                };
+                if let Err(error) = world
+                    .runtime
+                    .execute(&setup)
+                    .and_then(|_| world.install_storage(provider, self.content_revision))
+                {
+                    self.report(format!(
+                        "Could not initialize extension {}: {error}",
+                        world.id
+                    ));
                     continue;
                 }
-                self.content_worlds.push(ContentWorld { id, runtime });
+                self.content_worlds.push(world);
             }
             self.content_scripts.push(script);
         }

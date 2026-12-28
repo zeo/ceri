@@ -2084,6 +2084,16 @@ pub struct ContentScript {
 pub trait ContentScripts: Send + Sync {
     fn for_page(&self, url: &AppUrl) -> (u64, Vec<ContentScript>);
     fn revision(&self) -> u64;
+
+    fn storage(
+        &self,
+        _id: &str,
+        _url: &AppUrl,
+        _revision: u64,
+        _changed: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Option<Rc<dyn crate::CommandRouter>> {
+        None
+    }
 }
 
 pub struct Browser {
@@ -3798,8 +3808,10 @@ impl Browser {
         self.leave_page_for_another(&around);
         runtime.begin_loading();
         runtime.content_revision = revision;
-        if !extensions.is_empty() {
-            runtime.install_content_scripts(extensions, || {
+        if !extensions.is_empty()
+            && let Some(provider) = self.content_scripts.as_deref()
+        {
+            runtime.install_content_scripts(extensions, provider, || {
                 let mut world = self.new_runtime(document.clone(), url.clone(), None);
                 world.set_web_mode(self.web_mode);
                 world.show_address();

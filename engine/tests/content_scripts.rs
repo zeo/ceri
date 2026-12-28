@@ -1,7 +1,8 @@
 use ceri_engine::{
-    AppUrl, Browser, ContentScript, ContentScripts, NavigationError, NavigationStatus, Resource,
-    ResourceBundle, ResourceProvider, ScriptTiming,
+    AppUrl, Browser, CommandCall, CommandReply, CommandRouter, ContentScript, ContentScripts,
+    NavigationError, NavigationStatus, Resource, ResourceBundle, ResourceProvider, ScriptTiming,
 };
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +38,67 @@ impl ContentScripts for Scripts {
 
     fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
+    }
+
+    fn storage(
+        &self,
+        id: &str,
+        url: &AppUrl,
+        revision: u64,
+        changed: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Option<Rc<dyn CommandRouter>> {
+        if id != "settings" {
+            return None;
+        }
+        assert_eq!(url.origin(), "https://example.test");
+        assert_eq!(revision, self.revision());
+        Some(Rc::new(Storage {
+            count: Cell::new(0),
+            watching: Cell::new(false),
+            changed,
+        }))
+    }
+}
+
+struct Storage {
+    count: Cell<u64>,
+    watching: Cell<bool>,
+    changed: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+impl CommandRouter for Storage {
+    fn event(&self, window: &str, name: &str, payload: &str) {
+        assert_eq!((window, name), ("settings", "changed"));
+        let watch: bool = serde_json::from_str(payload).unwrap();
+        assert_ne!(self.watching.replace(watch), watch);
+    }
+
+    fn invoke(&self, call: CommandCall, reply: CommandReply) {
+        assert_eq!(call.window, "settings");
+        assert_eq!(call.origin, "https://example.test");
+        let arg: serde_json::Value = serde_json::from_str(&call.payload).unwrap();
+        match call.command.as_str() {
+            "set" => {
+                let count = arg["count"].as_u64().unwrap();
+                let old = self.count.replace(count);
+                let change = serde_json::json!({"count": {"oldValue": old, "newValue": count}});
+                if self.watching.get() {
+                    (self.changed)(change.to_string());
+                }
+                reply.send(Ok("null".into()));
+            }
+            "get" => {
+                assert_eq!(arg, "count");
+                reply.send(Ok(
+                    serde_json::json!({"count": self.count.get()}).to_string()
+                ));
+            }
+            "clear" => {
+                assert!(arg.is_null());
+                reply.send(Err("storage is read-only".into()));
+            }
+            other => panic!("unexpected storage command {other}"),
+        }
     }
 }
 
@@ -414,6 +476,110 @@ fn runtime_metadata_only_reaches_its_isolated_world() {
     assert_eq!(
         browser.evaluate_script("[document.body.dataset.first, document.body.dataset.second, typeof window.chrome, typeof window.descriptor].join('|')").unwrap(),
         "first,first,changed,chrome-extension://first/ui/icon.svg|second|undefined|undefined"
+    );
+}
+
+#[test]
+fn storage_is_only_exposed_to_the_authorized_isolated_world() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![
+            script(
+                "settings",
+                ScriptTiming::Idle,
+                "document.body.dataset.allowed = [typeof chrome.storage.local.get, typeof window.ceri].join();",
+            ),
+            script(
+                "other",
+                ScriptTiming::Idle,
+                "document.body.dataset.other = [typeof chrome.storage, typeof window.ceri].join();",
+            ),
+            ContentScript {
+                main_world: true,
+                ..script(
+                    "settings",
+                    ScriptTiming::Idle,
+                    "document.body.dataset.main = [typeof window.chrome, typeof window.ceri].join();",
+                )
+            },
+        ]
+    });
+    assert_eq!(
+        browser.evaluate_script(
+            "const data = document.body.dataset;
+             [data.allowed, data.other, data.main, typeof window.chrome, typeof window.ceri].join('|')"
+        ).unwrap(),
+        "function,undefined|undefined,undefined|undefined,undefined|undefined|undefined"
+    );
+}
+
+#[test]
+fn local_storage_supports_promises_callbacks_and_deferred_change_listeners() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![script(
+            "settings",
+            ScriptTiming::Idle,
+            "const data = document.body.dataset;
+             const local = chrome.storage.local;
+             data.changes = '';
+             chrome.storage.onChanged.addListener((delta, area) => {
+                 data.changes += area + ':' + delta.count.oldValue + '>' + delta.count.newValue + ';';
+             });
+             function once(delta) {
+                 data.first = delta.count.newValue;
+                 local.onChanged.removeListener(once);
+             }
+             local.onChanged.addListener(once);
+             local.set({count: 1}).then(result => {
+                 data.set = typeof result;
+                 const returned = local.get('count', items => {
+                     data.callback = items.count;
+                     local.set({count: 2}, () => {
+                         local.get('count').then(items => data.promise = items.count);
+                     });
+                 });
+                 data.returned = typeof returned;
+             });
+             data.during = data.changes.length;",
+        )]
+    });
+    for _ in 0..5 {
+        browser.pump().unwrap();
+    }
+    assert_eq!(
+        browser.evaluate_script(
+            "const data = document.body.dataset;
+             [data.during, data.set, data.returned, data.callback, data.promise, data.first, data.changes].join('|')"
+        ).unwrap(),
+        "0|undefined|undefined|1|2|1|local:0>1;local:1>2;"
+    );
+}
+
+#[test]
+fn storage_errors_reject_promises_and_scope_last_error_to_the_callback() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![script(
+            "settings",
+            ScriptTiming::Idle,
+            "const data = document.body.dataset;
+             const local = chrome.storage.local;
+             local.clear(() => {
+                 data.callback = chrome.runtime.lastError.message;
+                 Promise.resolve().then(() => data.after = typeof chrome.runtime.lastError);
+             });
+             local.clear().catch(error => {
+                 data.promise = error.message + ':' + typeof chrome.runtime.lastError;
+             });",
+        )]
+    });
+    browser.pump().unwrap();
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "const data = document.body.dataset;
+             [data.callback, data.after, data.promise].join('|')"
+            )
+            .unwrap(),
+        "storage is read-only|undefined|storage is read-only:undefined"
     );
 }
 

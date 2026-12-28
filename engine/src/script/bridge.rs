@@ -39,7 +39,8 @@ pub(super) struct BridgeState {
     waker: Option<Waker>,
     sender: Sender<CommandResult>,
     receiver: Receiver<CommandResult>,
-    pending: HashMap<u64, PromiseHandle>,
+    pending: HashMap<u64, (PromiseHandle, usize)>,
+    storage_bytes: Option<Arc<std::sync::atomic::AtomicUsize>>,
     next_id: u64,
     listeners: Vec<(u64, String, Value)>,
     object: RefCell<Option<Value>>,
@@ -47,7 +48,7 @@ pub(super) struct BridgeState {
 
 impl BridgeState {
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
-        for promise in self.pending.values() {
+        for (promise, _) in self.pending.values() {
             tracer.trace_promise(promise);
         }
         for (_, _, listener) in &self.listeners {
@@ -95,6 +96,7 @@ impl ScriptRuntime {
             sender,
             receiver,
             pending: HashMap::default(),
+            storage_bytes: self.is_content_script.then(Arc::default),
             next_id: 0,
             listeners: Vec::new(),
             object: RefCell::new(None),
@@ -103,6 +105,9 @@ impl ScriptRuntime {
 
     // one object for the page's lifetime, so window.ceri === window.ceri
     pub(super) fn ceri_object(&self) -> Value {
+        if self.is_content_script {
+            return Value::Undefined;
+        }
         let Some(state) = self.bridge.as_ref() else {
             return Value::Undefined;
         };
@@ -147,6 +152,9 @@ impl ScriptRuntime {
 
     // invoke(command, arguments, { headers }) as Tauri's invoke takes them
     fn invoke_request(&mut self, arguments: &[Value]) -> Result<Request, ScriptError> {
+        if self.is_content_script {
+            return Ok((self.payload_text(arguments.get(1))?, None, Vec::new()));
+        }
         let body = match arguments.get(1).map(Value::resolve) {
             Some(Value::Bytes(bytes)) => Some(bytes.borrow().to_vec()),
             Some(Value::TypedArray(array)) => Some(uint8_array_bytes(&array.borrow())),
@@ -209,10 +217,19 @@ impl ScriptRuntime {
                 self.rejected_promise_value(self.bridge_error(&error)),
             ));
         }
+        if self.is_content_script
+            && (state.pending.len() >= 128
+                || payload.len() + state.pending.values().map(|(_, size)| size).sum::<usize>()
+                    > crate::bridge::STORAGE_QUEUE_BYTES)
+        {
+            return Ok(Value::Promise(
+                self.rejected_promise("Too many pending extension storage requests"),
+            ));
+        }
         state.next_id += 1;
         let id = state.next_id;
         let promise = Self::pending_promise();
-        state.pending.insert(id, promise.clone());
+        state.pending.insert(id, (promise.clone(), payload.len()));
         let call = CommandCall {
             window: state.bridge.window.clone(),
             origin: state.origin.clone(),
@@ -221,7 +238,8 @@ impl ScriptRuntime {
             body,
             headers,
         };
-        let reply = CommandReply::new(id, state.sender.clone()).with_waker(state.waker.clone());
+        let mut reply = CommandReply::new(id, state.sender.clone()).with_waker(state.waker.clone());
+        reply.storage_bytes = state.storage_bytes.clone();
         let router = state.bridge.router.clone();
         router.invoke(call, reply);
         self.settle_command_replies()?;
@@ -238,7 +256,10 @@ impl ScriptRuntime {
             let Ok((id, result)) = state.receiver.try_recv() else {
                 return Ok(settled);
             };
-            let Some(promise) = state.pending.remove(&id) else {
+            if let (Some(bytes), Ok(text)) = (&state.storage_bytes, &result) {
+                bytes.fetch_sub(text.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            let Some((promise, _)) = state.pending.remove(&id) else {
                 continue;
             };
             settled += 1;
