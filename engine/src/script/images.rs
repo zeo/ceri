@@ -11,13 +11,10 @@ pub(crate) type ImageCache = RefCell<HashMap<String, Option<Arc<Image>>>>;
 
 const MAX_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
-fn cached_image_bytes(entry: &Option<Arc<Image>>) -> usize {
-    entry.as_ref().map_or(0, |image| {
-        image
-            .pixels
-            .len()
-            .saturating_mul(std::mem::size_of::<crate::css::Color>())
-    })
+// what an entry takes up, its key included, which for a data: url is the whole picture
+fn cached_image_bytes(key: &str, entry: &Option<Arc<Image>>) -> usize {
+    let pixels = entry.as_ref().map_or(0, |image| image.pixels.len());
+    key.len() + pixels * std::mem::size_of::<crate::css::Color>()
 }
 
 #[derive(Default)]
@@ -60,6 +57,11 @@ impl ImageLoad {
     }
 }
 
+fn is_data_url(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+}
+
 // the key layout and script both cache a decoded image reference under
 pub(crate) fn image_key(base: &AppUrl, reference: &str) -> Option<String> {
     let reference = reference.trim();
@@ -84,7 +86,10 @@ impl ScriptRuntime {
     pub(crate) fn cache_image(&self, key: String, image: Option<Arc<Image>>) {
         let mut cache = self.images.borrow_mut();
         cache.insert(key, image);
-        let total = cache.values().map(cached_image_bytes).sum::<usize>();
+        let total = cache
+            .iter()
+            .map(|(key, entry)| cached_image_bytes(key, entry))
+            .sum::<usize>();
         let over = total.saturating_sub(MAX_IMAGE_CACHE_BYTES);
         if over > 0 {
             self.drop_unused_images(&mut cache, over);
@@ -110,13 +115,16 @@ impl ScriptRuntime {
         let before = cache.len();
         cache.retain(|url, entry| {
             let used = live.contains(url.as_str())
-                || entry
-                    .as_ref()
-                    .is_none_or(|image| Arc::strong_count(image) > 1);
+                || match entry {
+                    Some(image) => Arc::strong_count(image) > 1,
+                    // that a picture failed is kept so it is not fetched again, which one in
+                    // its own url never is
+                    None => !is_data_url(url),
+                };
             if used || wanted == 0 {
                 return true;
             }
-            wanted = wanted.saturating_sub(cached_image_bytes(entry));
+            wanted = wanted.saturating_sub(cached_image_bytes(url, entry));
             false
         });
         if cache.len() < before {
@@ -1036,5 +1044,23 @@ mod tests {
                 .iter()
                 .all(|key| cache.contains_key(*key))
         );
+    }
+
+    #[test]
+    fn pictures_that_failed_do_not_keep_their_data_urls() {
+        let document = Document::parse_markup("<p>x</p>").expect("document should parse");
+        let runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime.cache_image("https://site.test/broken.png".to_string(), None);
+        for index in 0..5 {
+            let url = format!(
+                "data:image/png,{index}{}",
+                "x".repeat(MAX_IMAGE_CACHE_BYTES / 4)
+            );
+            runtime.cache_image(url, None);
+        }
+        let cache = runtime.image_cache().borrow();
+        assert!(cache.contains_key("https://site.test/broken.png"));
+        assert!(cache.keys().map(String::len).sum::<usize>() <= MAX_IMAGE_CACHE_BYTES);
+        assert!(cache.len() > 1);
     }
 }
