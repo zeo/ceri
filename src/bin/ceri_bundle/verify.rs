@@ -1341,6 +1341,15 @@ fn verify_setup_exe_bytes(
     if !detached_verified && !embedded_verified && !manifest_verified {
         return Err("setup executable carries no verifiable ed25519 signature".to_string());
     }
+    // the signatures inside cover what the setup carries, not the program that unpacks it, nor
+    // with the manifest alone its uninstaller and the names it installs under
+    if !detached_verified {
+        return Err(
+            "a setup executable is only verified by the detached signature beside it, which is \
+             missing"
+                .to_string(),
+        );
+    }
     Ok(VerifyReport {
         kind: ArtifactKind::WindowsSetup,
         artifact_sha256: sign::hex_encode(&sign::sha256(exe_bytes)),
@@ -2333,6 +2342,10 @@ mod tests {
             build_signed_test_setup(app, exe_name, Some(seed)),
         )
         .unwrap();
+        let unsigned = verify_artifact_path(&setup_path, Some(pk_path), None).unwrap_err();
+        assert!(unsigned.contains("detached signature"), "{unsigned}");
+        sign::sign_artifact_detached(&setup_path, "dev.ceri.verify", "1.2.3", Some(mtime), seed)
+            .unwrap();
 
         let zip_path = root.join("demo-1.2.3.zip");
         let zip_bytes = archive::build_deterministic_zip(&archive_entries, mtime).unwrap();
@@ -2528,6 +2541,8 @@ mod tests {
             build_signed_test_setup(app, exe_name, Some(seed)),
         )
         .unwrap();
+        sign::sign_artifact_detached(&setup_path, "dev.ceri.verify", "1.2.3", Some(mtime), seed)
+            .unwrap();
 
         let mut zip_entries = BTreeMap::new();
         let mut raw_entries = BTreeMap::new();

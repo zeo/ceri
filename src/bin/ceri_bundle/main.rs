@@ -777,7 +777,7 @@ fn validate_resource_entries(
                 "resource destination {normalized_dest} collides with main executable"
             ));
         }
-        if sign::is_signature_metadata_file(&normalized_dest) {
+        if sign::is_signature_metadata_file(&lower) {
             return Err(format!(
                 "resource destination {normalized_dest} is reserved for manifest signatures"
             ));

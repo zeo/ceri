@@ -113,9 +113,7 @@ pub(super) struct VerifiedManifest {
 }
 
 pub(super) fn is_signature_metadata_file(relative: &str) -> bool {
-    relative.eq_ignore_ascii_case(MANIFEST_FILENAME)
-        || relative.eq_ignore_ascii_case(SIGNATURE_FILENAME)
-        || relative.eq_ignore_ascii_case(SBOM_FILENAME)
+    [MANIFEST_FILENAME, SIGNATURE_FILENAME, SBOM_FILENAME].contains(&relative)
 }
 
 // codesign rewrites the main mach-o after the manifest is sealed into the bundle, so the manifest
