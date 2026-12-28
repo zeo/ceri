@@ -2614,6 +2614,31 @@ fn inherits_between(parent: &ParentStyle, container: &ParentStyle) -> Inherits {
     })
 }
 
+// flow blocks keep the unmodified style their parent saw, even when they have to move
+fn kept_block_style(el: Subject<'_>, parent: &ParentStyle) -> Option<Rc<Style>> {
+    let node = el.own()?;
+    KEPT.with_borrow(|kept| {
+        let (pass, _) = kept.pass?;
+        let entry = kept.boxes.get(&(node, None))?.first()?;
+        let inputs = &entry.inputs;
+        if entry.pass == pass
+            || !inputs.among_floats
+            || inputs.numbers[3] != parent.font_size.to_bits()
+            || inputs.color != parent.color
+            || inputs.weight != parent.weight
+            || inputs.text != parent.text
+            || inputs.zero_font != crate::css::zero_font()
+            || inputs.environment != crate::css::layout_environment()
+            || inputs.container_env != crate::css::container_environment_id()
+            || !kept.writes.spare(el.document, node, entry.stamp)
+        {
+            return None;
+        }
+        crate::profile::count("kept: block style taken");
+        Some(entry.answer.style.clone())
+    })
+}
+
 fn for_each_display_child<'a>(
     node: Subject<'a>,
     generated: &'a [Option<String>; 2],
@@ -2627,7 +2652,16 @@ fn for_each_display_child<'a>(
         Child::Text(text_node, value) => visit(Child::Text(text_node, value), None, parent),
         Child::Element(el) => {
             let before_style = crate::css::moment_reports();
-            let el_style = stylesheet.style_for_rc(el.style_context(parent, state));
+            let fresh = || stylesheet.style_for_rc(el.style_context(parent, state));
+            let el_style = match kept_block_style(el, parent) {
+                Some(style) => {
+                    if cfg!(feature = "recheck") {
+                        assert_eq!(*style, *fresh(), "a kept block style changed");
+                    }
+                    style
+                }
+                None => fresh(),
+            };
             let el_momentary = crate::css::moment_reports() != before_style;
             if el_style.display == Display::None {
                 return;
@@ -41336,7 +41370,13 @@ mod tests {
         layout_with_state(&document, &stylesheet, viewport, &state);
         let before = KEPT.with(|kept| kept.borrow().boxes.get(&(b, None)).map(|kept| kept[0].pass));
         document.set_attribute(a, "class", "row hot".to_string());
+        crate::profile::enable(true);
         let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+        let reused = crate::profile::phases()
+            .iter()
+            .any(|(name, ..)| *name == "kept: block style taken");
+        crate::profile::enable(false);
+        assert!(reused, "the other row keeps its computed style");
         assert!(kept.root == layout_afresh(&document, &stylesheet, viewport, &state).root);
         let taken = KEPT.with(|kept| kept.borrow().boxes.get(&(b, None)).map(|kept| kept[0].pass));
         assert!(
