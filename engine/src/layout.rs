@@ -24121,7 +24121,7 @@ fn clamp_subgrid_placement(
         GridLine::Line(number) => Some(span_limit as i32 + 1 + number),
         GridLine::Named(name, nth) => Some(find_named_line(
             lines,
-            &crate::grid::name(name),
+            &crate::grid::line_name(name),
             suffix,
             nth,
         )),
@@ -31122,7 +31122,9 @@ fn grid_line(side: GridLine, lines: &ExplicitTracks, suffix: &str) -> Option<i32
     let line = match side {
         GridLine::Line(number) if number > 0 => number - 1,
         GridLine::Line(number) => lines.tracks.len() as i32 + 1 + number,
-        GridLine::Named(name, nth) => find_named_line(lines, &crate::grid::name(name), suffix, nth),
+        GridLine::Named(name, nth) => {
+            find_named_line(lines, &crate::grid::line_name(name), suffix, nth)
+        }
         GridLine::Auto | GridLine::Span(_) => return None,
     };
     Some(line.clamp(-GRID_LINE_LIMIT, GRID_LINE_LIMIT))

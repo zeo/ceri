@@ -3,6 +3,7 @@
 
 use crate::css::{Length, parse_length, starts_with_ignore_case};
 use crate::hashing::HashMap;
+use crate::intern::Table;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -139,35 +140,28 @@ pub(crate) struct AreaMap {
     pub(crate) columns: usize,
 }
 
-#[derive(Default)]
-struct Interned {
-    track_lists: Vec<Rc<TrackList>>,
-    track_keys: HashMap<String, u32>,
-    area_maps: Vec<Rc<AreaMap>>,
-    area_keys: HashMap<String, u32>,
-    names: Vec<Rc<str>>,
-    name_keys: HashMap<String, u32>,
-}
-
 thread_local! {
-    static INTERNED: RefCell<Interned> = RefCell::new(Interned::default());
+    // a style's id is one past the table's, as zero stands for none
+    static TRACK_LISTS: RefCell<Table<TrackList>> = RefCell::new(Table::new());
+    static AREA_MAPS: RefCell<Table<AreaMap>> = RefCell::new(Table::new());
+    static LINE_NAMES: RefCell<Table<str>> = RefCell::new(Table::new());
+    static CONTAINER_NAMES: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::default());
 }
 
 impl Tracks {
     pub(crate) const NONE: Self = Self(0);
 
     pub(crate) fn list(self) -> Rc<TrackList> {
-        if self.0 == 0 {
-            return Rc::new(TrackList::default());
-        }
-        INTERNED.with(|interned| interned.borrow().track_lists[self.0 as usize - 1].clone())
+        self.known().unwrap_or_default()
+    }
+
+    fn known(self) -> Option<Rc<TrackList>> {
+        let id = self.0.checked_sub(1)?;
+        TRACK_LISTS.with(|lists| lists.borrow().get(id))
     }
 
     pub(crate) fn is_subgrid(self) -> bool {
-        if self.0 == 0 {
-            return false;
-        }
-        INTERNED.with(|interned| interned.borrow().track_lists[self.0 as usize - 1].subgrid)
+        self.known().is_some_and(|list| list.subgrid)
     }
 
     pub(crate) fn parse_auto(value: &str) -> Option<Self> {
@@ -176,22 +170,16 @@ impl Tracks {
     }
 
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        let key = value.trim().to_string();
+        let key = value.trim();
         if key.eq_ignore_ascii_case("none") {
             return Some(Self::NONE);
         }
-        if let Some(id) = INTERNED.with(|interned| interned.borrow().track_keys.get(&key).copied())
-        {
-            return Some(Self(id));
+        if let Some(id) = TRACK_LISTS.with(|lists| lists.borrow().find(key)) {
+            return Some(Self(id.wrapping_add(1)));
         }
-        let list = parse_track_list(&key)?;
-        Some(INTERNED.with(|interned| {
-            let mut interned = interned.borrow_mut();
-            interned.track_lists.push(Rc::new(list));
-            let id = interned.track_lists.len() as u32;
-            interned.track_keys.insert(key, id);
-            Self(id)
-        }))
+        let list = Rc::new(parse_track_list(key)?);
+        let id = TRACK_LISTS.with(|lists| lists.borrow_mut().insert(key, list));
+        Some(Self(id.wrapping_add(1)))
     }
 }
 
@@ -199,20 +187,20 @@ impl Areas {
     pub(crate) const NONE: Self = Self(0);
 
     pub(crate) fn map(self) -> Rc<AreaMap> {
-        if self.0 == 0 {
-            return Rc::new(AreaMap::default());
-        }
-        INTERNED.with(|interned| interned.borrow().area_maps[self.0 as usize - 1].clone())
+        self.0
+            .checked_sub(1)
+            .and_then(|id| AREA_MAPS.with(|maps| maps.borrow().get(id)))
+            .unwrap_or_default()
     }
 
     // grid-template-areas: quoted rows of names, with dots for empty cells
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        let key = value.trim().to_string();
+        let key = value.trim();
         if key.eq_ignore_ascii_case("none") {
             return Some(Self::NONE);
         }
-        if let Some(id) = INTERNED.with(|interned| interned.borrow().area_keys.get(&key).copied()) {
-            return Some(Self(id));
+        if let Some(id) = AREA_MAPS.with(|maps| maps.borrow().find(key)) {
+            return Some(Self(id.wrapping_add(1)));
         }
         let rows = key
             .split(['"', '\''])
@@ -250,31 +238,29 @@ impl Areas {
             rows: rows.len(),
             columns,
         };
-        Some(INTERNED.with(|interned| {
-            let mut interned = interned.borrow_mut();
-            interned.area_maps.push(Rc::new(map));
-            let id = interned.area_maps.len() as u32;
-            interned.area_keys.insert(key, id);
-            Self(id)
-        }))
+        let id = AREA_MAPS.with(|maps| maps.borrow_mut().insert(key, Rc::new(map)));
+        Some(Self(id.wrapping_add(1)))
     }
 }
 
+// a container's name, whose id parsed sheets keep, so it always stands for the same name
 pub(crate) fn intern_name(name: &str) -> u32 {
-    INTERNED.with(|interned| {
-        let mut interned = interned.borrow_mut();
-        if let Some(id) = interned.name_keys.get(name) {
+    CONTAINER_NAMES.with(|names| {
+        let mut names = names.borrow_mut();
+        if let Some(id) = names.get(name) {
             return *id;
         }
-        interned.names.push(name.into());
-        let id = interned.names.len() as u32 - 1;
-        interned.name_keys.insert(name.to_string(), id);
+        let id = names.len() as u32;
+        names.insert(name.to_string(), id);
         id
     })
 }
 
-pub(crate) fn name(id: u32) -> Rc<str> {
-    INTERNED.with(|interned| interned.borrow().names[id as usize].clone())
+// the name of a line a style places an item at
+pub(crate) fn line_name(id: u32) -> Rc<str> {
+    LINE_NAMES
+        .with(|names| names.borrow().get(id))
+        .unwrap_or_else(|| "".into())
 }
 
 // one side of an item's placement
@@ -320,7 +306,7 @@ pub(crate) fn parse_line(value: &str) -> Option<GridLine> {
         if let Some(value) = crate::css::math::eval_integer(word) {
             number = Some(value);
         } else {
-            named = Some(intern_name(word));
+            named = Some(LINE_NAMES.with(|names| names.borrow_mut().insert(word, Rc::from(*word))));
         }
     }
     Some(match (span, named, number) {
@@ -657,6 +643,43 @@ mod tests {
             .expect("unspaced repeat should parse")
             .list();
         assert_eq!(list.tracks.len(), 3);
+    }
+
+    #[test]
+    fn letters_past_ascii_are_not_cut_in_two() {
+        for value in [
+            "aaaaaa\u{e9}",
+            "subgrid aaaaaa\u{e9}",
+            "subgrid\u{e9}",
+            "repea\u{20ac}(2, 1px)",
+        ] {
+            assert_eq!(Tracks::parse(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn values_made_without_end_give_way_and_names_stay_apart() {
+        let first = Tracks::parse("1.5px").expect("a track");
+        let area = Areas::parse("'a'").expect("an area");
+        let line = |name: &str| match parse_line(name) {
+            Some(GridLine::Named(id, _)) => id,
+            other => panic!("{other:?}"),
+        };
+        let start = line("start");
+        assert_eq!(&*line_name(start), "start");
+        let container = intern_name("start");
+        for index in 0..5000 {
+            Tracks::parse(&format!("{index}px")).expect("a track");
+            Areas::parse(&format!("'a{index}'")).expect("an area");
+            line(&format!("line{index}"));
+        }
+        assert_eq!(*first.list(), TrackList::default());
+        assert_eq!(*area.map(), AreaMap::default());
+        assert_eq!(&*line_name(start), "");
+        assert_eq!(&*line_name(line("start")), "start");
+        assert_eq!(intern_name("start"), container);
+        let last = Tracks::parse("4999px").expect("a track").list();
+        assert_eq!(last.tracks.len(), 1);
     }
 
     #[test]
