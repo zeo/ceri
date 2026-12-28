@@ -42,7 +42,14 @@ fn file_range(value: &str, len: usize) -> Option<std::ops::Range<usize>> {
 pub(super) fn storage_commands() -> Vec<String> {
     ["get", "getKeys", "getBytesInUse", "set", "remove", "clear"]
         .into_iter()
-        .flat_map(|name| [name.to_string(), format!("sync.{name}")])
+        .flat_map(|name| {
+            [
+                name.to_string(),
+                format!("sync.{name}"),
+                format!("session.{name}"),
+            ]
+        })
+        .chain(["local", "sync", "session"].map(|area| format!("{area}.setAccessLevel")))
         .collect()
 }
 

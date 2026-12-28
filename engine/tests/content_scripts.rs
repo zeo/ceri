@@ -115,9 +115,9 @@ impl CommandRouter for AreaRouter {
     fn invoke(&self, call: CommandCall, reply: CommandReply) {
         use serde_json::json;
         let arg: serde_json::Value = serde_json::from_str(&call.payload).unwrap();
-        let (area, method) = match call.command.strip_prefix("sync.") {
-            Some(method) => ("sync", method),
-            None => ("local", call.command.as_str()),
+        let (area, method) = match call.command.split_once('.') {
+            Some((area @ ("sync" | "session"), method)) => (area, method),
+            _ => ("local", call.command.as_str()),
         };
         let value = match method {
             "set" => {
@@ -152,8 +152,11 @@ impl CommandRouter for AreaRouter {
             }
             "clear" => {
                 assert!(arg.is_null());
-                reply.send(Err(format!("{area} is read-only").into()));
-                return;
+                if area != "session" {
+                    reply.send(Err(format!("{area} is read-only").into()));
+                    return;
+                }
+                json!(null)
             }
             other => panic!("unexpected storage command {other}"),
         };
@@ -206,6 +209,9 @@ impl CommandRouter for Router {
             "clear" => {
                 assert!(arg.is_null());
                 reply.send(Err("storage is read-only".into()));
+            }
+            "session.get" | "session.setAccessLevel" => {
+                reply.send(Err("Requires a trusted context".into()));
             }
             other => panic!("unexpected storage command {other}"),
         }
@@ -969,7 +975,8 @@ fn storage_is_only_exposed_to_the_authorized_isolated_world() {
             script(
                 "settings",
                 ScriptTiming::Idle,
-                "document.body.dataset.allowed = [typeof chrome.storage.local.get, typeof window.ceri].join();",
+                "document.body.dataset.allowed = [typeof chrome.storage.local.get,
+                     typeof chrome.storage.session.get, typeof window.ceri].join();",
             ),
             script(
                 "other",
@@ -991,7 +998,7 @@ fn storage_is_only_exposed_to_the_authorized_isolated_world() {
             "const data = document.body.dataset;
              [data.allowed, data.other, data.main, typeof window.chrome, typeof window.ceri].join('|')"
         ).unwrap(),
-        "function,undefined|undefined,undefined|undefined,undefined|undefined|undefined"
+        "function,function,undefined|undefined,undefined|undefined,undefined|undefined|undefined"
     );
 }
 
@@ -1044,8 +1051,8 @@ fn storage_commands_and_limits_are_specific_to_the_area() {
             "areas",
             ScriptTiming::Idle,
             "const data = document.body.dataset;
-             const {local, sync} = chrome.storage;
-             data.limits = [local.QUOTA_BYTES, sync.QUOTA_BYTES, sync.QUOTA_BYTES_PER_ITEM,
+             const {local, sync, session} = chrome.storage;
+             data.limits = [local.QUOTA_BYTES, session.QUOTA_BYTES, sync.QUOTA_BYTES, sync.QUOTA_BYTES_PER_ITEM,
                  sync.MAX_ITEMS, sync.MAX_WRITE_OPERATIONS_PER_MINUTE, sync.MAX_WRITE_OPERATIONS_PER_HOUR,
                  sync.MAX_SUSTAINED_WRITE_OPERATIONS_PER_MINUTE].join();
              async function read(area) {
@@ -1057,6 +1064,8 @@ fn storage_commands_and_limits_are_specific_to_the_area() {
              }
              read(local);
              read(sync);
+             read(session);
+             session.clear().then(result => data.cleared = typeof result);
              sync.clear(() => {
                  data.callback = chrome.runtime.lastError.message;
                  Promise.resolve().then(() => data.after = typeof chrome.runtime.lastError);
@@ -1071,10 +1080,71 @@ fn storage_commands_and_limits_are_specific_to_the_area() {
         browser
             .evaluate_script(
                 "const d = document.body.dataset;
-             [d.limits, d.local, d.sync, d.callback, d.after, d.promise].join('|')"
+                 [d.limits, d.local, d.sync, d.session, d.cleared, d.callback, d.after, d.promise].join('|')"
             )
             .unwrap(),
-        "10485760,102400,8192,512,120,1800,1000000|name,11,undefined|name,10,undefined|sync is read-only|undefined|sync is read-only"
+        concat!(
+            "10485760,10485760,102400,8192,512,120,1800,1000000|",
+            "name,11,undefined|name,10,undefined|name,13,undefined|undefined|",
+            "sync is read-only|undefined|sync is read-only"
+        )
+    );
+}
+
+#[test]
+fn session_changes_reach_the_area_before_the_generic_listener() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![script(
+            "areas",
+            ScriptTiming::Idle,
+            "const data = document.body.dataset;
+             const {session, onChanged} = chrome.storage;
+             data.order = '';
+             function first(delta) {
+                 data.order += 'area:' + delta.changes.newValue;
+                 delta.changes.newValue = 'edited';
+                 session.onChanged.removeListener(first);
+             }
+             onChanged.addListener((delta, area) => data.order += ',' + area + ':' + delta.changes.newValue);
+             session.onChanged.addListener(first);
+             session.set({area: 'session', changes: 'a'}, () => data.saved = 'yes');
+             session.set({area: 'session', changes: 'b'});",
+        )]
+    });
+    browser.pump().unwrap();
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "const data = document.body.dataset; [data.saved, data.order].join('|')"
+            )
+            .unwrap(),
+        "yes|area:a,session:a,session:b"
+    );
+}
+
+#[test]
+fn a_content_script_cannot_override_a_denied_session_read() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![script(
+            "settings",
+            ScriptTiming::Idle,
+            "const data = document.body.dataset;
+             const session = chrome.storage.session;
+             session.get('theme', () => {
+                 data.error = chrome.runtime.lastError.message;
+                 Promise.resolve().then(() => data.after = typeof chrome.runtime.lastError);
+             });
+             session.get('theme').catch(e => data.rejected = e.message);
+             session.setAccessLevel({accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS'})
+                 .catch(e => data.denied = e.message);",
+        )]
+    });
+    browser.pump().unwrap();
+    assert_eq!(
+        browser.evaluate_script(
+            "const d = document.body.dataset; [d.error, d.after, d.rejected, d.denied].join('|')"
+        ).unwrap(),
+        "Requires a trusted context|undefined|Requires a trusted context|Requires a trusted context"
     );
 }
 

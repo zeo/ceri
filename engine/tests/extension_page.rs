@@ -22,6 +22,7 @@ struct Router {
     request: RefCell<Option<(Value, CommandReply)>>,
     response: RefCell<Option<Value>>,
     subscriptions: RefCell<Vec<bool>>,
+    access: RefCell<Vec<Value>>,
 }
 
 impl CommandRouter for Router {
@@ -31,10 +32,18 @@ impl CommandRouter for Router {
         let arg: Value = serde_json::from_str(&call.payload).unwrap();
         match call.command.as_str() {
             "sendMessage" => assert!(self.request.replace(Some((arg, reply))).is_none()),
-            "get" | "sync.get" => {
+            "get" | "sync.get" | "session.get" => {
                 assert_eq!(arg, "theme");
-                let color = if call.command == "get" { "red" } else { "blue" };
+                let color = match call.command.as_str() {
+                    "get" => "red",
+                    "sync.get" => "blue",
+                    _ => "gold",
+                };
                 reply.send(Ok(json!({"theme": color}).to_string()));
+            }
+            "local.setAccessLevel" | "sync.setAccessLevel" | "session.setAccessLevel" => {
+                self.access.borrow_mut().push(json!([call.command, arg]));
+                reply.send(Ok("null".into()));
             }
             name => panic!("unexpected popup command {name}"),
         }
@@ -166,6 +175,7 @@ fn popup_storage_checks_permissions_and_routes_changes_by_area() {
         "const data = document.body.dataset;
          chrome.storage.local.get('theme', result => data.local = result.theme);
          chrome.storage.sync.get('theme').then(result => data.sync = result.theme);
+         chrome.storage.session.get('theme').then(result => data.session = result.theme);
          function changed(delta, area) {
              data.change = area + ':' + delta.theme.newValue;
              chrome.storage.onChanged.removeListener(changed);
@@ -185,10 +195,43 @@ fn popup_storage_checks_permissions_and_routes_changes_by_area() {
     assert_eq!(
         browser
             .evaluate_script(
-                "[data.local, data.sync, data.change, data.worker, typeof window.ceri].join()"
+                "[data.local, data.sync, data.session, data.change, data.worker, typeof window.ceri].join()"
             )
             .unwrap(),
-        "red,blue,sync:green,absent,undefined"
+        "red,blue,gold,sync:green,absent,undefined"
+    );
+}
+
+#[test]
+fn popup_routes_access_levels_by_area_and_rejects_invalid_values_before_dispatch() {
+    let mut enabled = manifest();
+    enabled["permissions"] = json!(["storage"]);
+    let (mut host, router) = open(
+        enabled,
+        "<body>",
+        "const data = document.body.dataset;
+         const {local, sync, session, AccessLevel} = chrome.storage;
+         const restricted = {accessLevel: AccessLevel.TRUSTED_CONTEXTS};
+         const shared = {accessLevel: AccessLevel.TRUSTED_AND_UNTRUSTED_CONTEXTS};
+         local.setAccessLevel(restricted).then(result => data.local = typeof result);
+         sync.setAccessLevel(restricted, function() { data.sync = arguments.length; });
+         session.setAccessLevel(shared).then(result => data.session = typeof result);
+         try { session.setAccessLevel({accessLevel: 'PUBLIC'}); }
+         catch (error) { data.invalid = error.name; }",
+    );
+    assert_eq!(
+        Value::Array(router.access.take()),
+        json!([
+            ["local.setAccessLevel", {"accessLevel": "TRUSTED_CONTEXTS"}],
+            ["sync.setAccessLevel", {"accessLevel": "TRUSTED_CONTEXTS"}],
+            ["session.setAccessLevel", {"accessLevel": "TRUSTED_AND_UNTRUSTED_CONTEXTS"}]
+        ])
+    );
+    assert_eq!(
+        host.browser_mut()
+            .evaluate_script("[data.local, data.sync, data.session, data.invalid].join()")
+            .unwrap(),
+        "undefined,0,undefined,TypeError"
     );
 }
 
