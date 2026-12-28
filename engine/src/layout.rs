@@ -1720,6 +1720,53 @@ fn resolve_contain_intrinsic(
         .map(|value| value.max(0.0))
 }
 
+fn contained_size(style: &Style, axis: usize, font_size: f32) -> f32 {
+    if let Some(size) = style.contain_intrinsic_axes()[axis]
+        .length
+        .resolve(0.0, font_size)
+    {
+        return size.max(0.0);
+    }
+    if !matches!(style.display, Display::Grid | Display::InlineGrid) {
+        return 0.0;
+    }
+    // an empty grid still has its explicit tracks and gaps
+    let areas = style.grid_template_areas.map();
+    let (template, auto, count, gap) = if (axis == 0) != style.writing_mode.is_vertical() {
+        (
+            style.grid_template_columns,
+            style.grid_auto_columns,
+            areas.columns,
+            style.gap,
+        )
+    } else {
+        (
+            style.grid_template_rows,
+            style.grid_auto_rows,
+            areas.rows,
+            style.row_gap,
+        )
+    };
+    let gap = gap.resolve(0.0, font_size).unwrap_or(0.0).max(0.0);
+    let mut tracks = explicit_grid_tracks(&template.list(), None, gap, font_size);
+    if tracks.tracks.len() < count {
+        tracks.pad_to(count, &implicit_track_sizes(auto));
+    }
+    let sizes = size_grid_tracks(
+        GridAxis {
+            tracks: &tracks.tracks,
+            collapsed: &tracks.fit,
+            available: None,
+            gap,
+            font_size,
+            stretch: false,
+        },
+        &[],
+        &mut |_, _| unreachable!(),
+    );
+    grid_tracks_total(&sizes, &tracks.fit, gap)
+}
+
 fn is_composed_inclusive_ancestor(
     document: &Document,
     ancestor: NodeId,
@@ -2842,8 +2889,8 @@ struct InlineElementInput<'a> {
 struct FlexLayoutInput<'a> {
     // the container's own content height when it is definite
     content_height: Option<f32>,
-    // a flexed height of its own that is no base for percentages inside
-    open_height: bool,
+    // percentages can resolve against a preferred ratio before the final height is known
+    percent_height: Option<f32>,
     // min-height and max-height of the content box, which bound an auto height
     height_bounds: (f32, f32),
     explicit_width: Option<f32>,
@@ -12923,7 +12970,16 @@ fn layout_element_with_clamp(
     } else {
         resolve_insets(style.inset, position_block, font_size)
     };
-    let control_size = control_content_size(node, style, font_size, style_state);
+    let [contain_width, contain_height] = style.size_containment();
+    let mut control_size = control_content_size(node, style, font_size, style_state);
+    if contain_width
+        && (control_size.0.is_some() || node.replaced(style) || style.writing_mode.is_vertical())
+    {
+        control_size.0 = Some(contained_size(style, 0, font_size));
+    }
+    if contain_height {
+        control_size.1 = None;
+    }
     // an out-of-flow box with both block insets set stretches between them
     let explicit_height = resolve_height(style.height, containing_height, font_size)
         .map(inner_height)
@@ -13219,11 +13275,25 @@ fn layout_element_with_clamp(
         }
         height => (height, min_height),
     };
+    let explicit_height = size_override.1.or(explicit_height);
+    let content_minimum = style.aspect_ratio.is_some()
+        && explicit_height.is_none()
+        && style.min_height == Length::Auto
+        && style.min_content_size[1] == ContentSize::None
+        && !contain_height
+        && !node.replaced(style)
+        && matches!(style.overflow_axes()[1], Overflow::Visible | Overflow::Clip);
+    let explicit_height = explicit_height
+        .or_else(|| style.ratio_height(content_width, (horizontal_inner, vertical_inner)));
+    // an intrinsic fallback is still an auto height for percentage children
+    let open_height = open_height || (contain_height && explicit_height.is_none());
     let explicit_height = match size_override.1 {
         Some(height) if style.display == Display::TableCell => Some(height),
-        height => height
-            .or(explicit_height)
-            .or_else(|| style.ratio_height(content_width, (horizontal_inner, vertical_inner)))
+        _ => explicit_height
+            .or_else(|| {
+                (contain_height && !skip_contents)
+                    .then(|| contained_size(style, 1, font_size) + bars.height)
+            })
             .map(|height| height.min(max_height).max(min_height)),
     };
     // a box shorter than its scrollbar keeps its height and cuts the bar
@@ -13236,7 +13306,11 @@ fn layout_element_with_clamp(
     let gutter = bars.width;
     let vertical_inner = vertical_inner + bars.height;
     let explicit_height = explicit_height.map(|height| (height - bars.height).max(0.0));
-    let min_height = (min_height - bars.height).max(0.0);
+    let min_height = if content_minimum {
+        explicit_height.unwrap_or(0.0)
+    } else {
+        (min_height - bars.height).max(0.0)
+    };
     let max_height = (max_height - bars.height).max(0.0);
     let border = ResolvedEdges {
         bottom: border.bottom + bars.height,
@@ -13533,11 +13607,11 @@ fn layout_element_with_clamp(
             stylesheet,
             style_state,
             (
-                explicit_height,
+                explicit_height.filter(|_| !content_minimum),
                 min_height,
                 max_height,
                 containing_height,
-                open_height,
+                explicit_height.filter(|_| !open_height),
             ),
             (explicit_width, min_width, max_width),
             (parent.opacity, &parent.text),
@@ -14370,6 +14444,7 @@ fn layout_element_with_clamp(
         flow_height -= over + under;
     }
     let content_height = explicit_height
+        .filter(|_| !content_minimum)
         .unwrap_or_else(|| {
             (line.y - content_y)
                 .max(0.0)
@@ -14710,12 +14785,12 @@ fn layout_special_display_element(
     style: &Style,
     stylesheet: &Stylesheet,
     style_state: &StyleState,
-    (explicit_height, min_height, max_height, containing_height, open_height): (
+    (explicit_height, min_height, max_height, containing_height, percent_height): (
         Option<f32>,
         f32,
         f32,
         Option<f32>,
-        bool,
+        Option<f32>,
     ),
     (explicit_width, min_width, max_width): (Option<f32>, f32, f32),
     (parent_opacity, parent_text): (f32, &SharedText),
@@ -14734,7 +14809,7 @@ fn layout_special_display_element(
     if matches!(style.display, Display::Flex | Display::InlineFlex) {
         return layout_flex_element(FlexLayoutInput {
             content_height: explicit_height,
-            open_height,
+            percent_height,
             height_bounds: (min_height, max_height),
             explicit_width,
             width_bounds: (min_width, max_width),
@@ -16105,7 +16180,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let _profile = crate::profile::scope("layout: flex");
     let FlexLayoutInput {
         content_height,
-        open_height,
+        percent_height,
         height_bounds,
         explicit_width,
         width_bounds,
@@ -16203,6 +16278,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     .max(0.0);
     let available_main = if row { available_width } else { content_height };
     let available_cross = if row { content_height } else { available_width };
+    let percent_main = if row { available_width } else { percent_height };
 
     // the items, element children and runs of text, in order-modified document order
     let generated = node.generated_content(stylesheet, style_state);
@@ -16407,11 +16483,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             containing_y: 0.0,
             // item percentages resolve against the flex container, never its own solved box
             containing_width: available_width.unwrap_or(content_width),
-            containing_height: if row {
-                available_cross
-            } else {
-                available_main.filter(|_| !open_height)
-            },
+            containing_height: percent_height,
             percent_width: None,
             size_override,
             open_height: item.open_main,
@@ -16589,9 +16661,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         // zero percent of a size still to be found is no size either
         let resolve_main = |length: Length| {
             if length.has_percent() || matches!(length, Length::Percent(_)) {
-                available_main
-                    .filter(|_| row || !open_height)
-                    .and_then(|basis| length.resolve(basis, item.font_size))
+                percent_main.and_then(|basis| length.resolve(basis, item.font_size))
             } else {
                 length.resolve(0.0, item.font_size)
             }
@@ -16644,17 +16714,15 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         // a percentage of a height still to be found is as good as no basis, and the item
         // starts from its content
         let basis_is_open =
-            available_main.is_none() && matches!(item.style.flex_basis, Length::Percent(_));
+            percent_main.is_none() && matches!(item.style.flex_basis, Length::Percent(_));
         let basis = if basis_is_open {
             None
         } else {
             resolve_main(item.style.flex_basis).or_else(|| resolve_main(main_property))
         };
         // a height that follows from the width through a ratio is definite
-        item.open_main = !row
-            && (available_main.is_none() || open_height)
-            && basis.is_none()
-            && item.style.aspect_ratio.is_none();
+        item.open_main =
+            !row && percent_main.is_none() && basis.is_none() && item.style.aspect_ratio.is_none();
         let mut min_bounded_by_base = false;
         item.base = match basis {
             Some(size) => to_content(size),
@@ -16666,7 +16734,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 && item.style.natural.is_none()
                 && item.style.aspect_ratio.is_some()
                 && item.style.stretches(0)
-                && resolve_height(item.style.height, available_cross, item.font_size).is_none()
+                && resolve_height(item.style.height, percent_height, item.font_size).is_none()
                 && !(available_cross.is_some() && fills_container(item))
                 && item
                     .source
@@ -16674,7 +16742,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     .is_some_and(|node| node.replaced(&item.style)) =>
             {
                 let ratio = item.style.aspect_ratio.unwrap_or(1.0);
-                let most = resolve_height(item.style.max_height, available_cross, item.font_size)
+                let most = resolve_height(item.style.max_height, percent_height, item.font_size)
                     .map_or(f32::INFINITY, |height| height * ratio);
                 available_main.map_or(0.0, |main| {
                     (main - item.main_margins(row) - item.main_inner(row))
@@ -16867,7 +16935,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             continue;
         }
         let explicit_cross = if row {
-            resolve_height(item.style.height, available_cross, item.font_size)
+            resolve_height(item.style.height, percent_height, item.font_size)
         } else {
             item.style
                 .width
@@ -30164,60 +30232,42 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             .unwrap_or(0.0);
         return extras + beside_bar(intrinsic);
     }
-    let aspect_ratio_width = style
-        .aspect_ratio
-        .filter(|ratio| *ratio > 0.0)
-        .and_then(|_| {
-            // against no height at all, too, as the same box may come to have one around it
-            if style.height.has_percent() {
-                PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
-            }
-            let resolved_height = if let Some(ch) = containing_height {
-                style.height.resolve(ch, font_size)
-            } else {
-                (!style.height.has_percent())
-                    .then(|| style.height.resolve(0.0, font_size))
-                    .flatten()
-            }?;
-            let vertical_inner = padding.top
-                + padding.bottom
-                + style.border[0].used_width()
-                + style.border[2].used_width();
-            let height_content = if style.box_sizing == crate::css::BoxSizing::BorderBox {
-                (resolved_height - vertical_inner).max(0.0)
-            } else {
-                resolved_height.max(0.0)
-            };
-            style.ratio_width(height_content, (inner, vertical_inner))
-        });
-    if node.replaced(&style)
+    let from_height = |length: Length| {
+        style.aspect_ratio?;
+        if length.has_percent() {
+            PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
+        }
+        let height = resolve_height(length, containing_height, font_size)?;
+        let down = padding.top
+            + padding.bottom
+            + style.border[0].used_width()
+            + style.border[2].used_width();
+        let content = match style.box_sizing {
+            crate::css::BoxSizing::BorderBox => height - down,
+            _ => height,
+        };
+        style.ratio_width(content.max(0.0), (inner, down))
+    };
+    let aspect_ratio_width = from_height(style.height);
+    let contain_width = style.size_containment()[0];
+    if (contain_width || node.replaced(&style))
         && let Some(width) = aspect_ratio_width
     {
         return extras + bounded(width);
+    }
+    let constrained = |width: f32| {
+        let most = from_height(style.max_height).unwrap_or(f32::INFINITY);
+        let least = from_height(style.min_height).unwrap_or(0.0);
+        width.min(most).max(least)
+    };
+    if contain_width {
+        return extras + beside_bar(constrained(contained_size(&style, 0, font_size)));
     }
     if let (Some(width), _) = control_content_size(node, &style, font_size, style_state) {
         if style.natural.is_none() {
             return extras + width;
         }
-        let limit = |length: Length| {
-            if length.has_percent() {
-                PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
-            }
-            let inner_height = padding.top
-                + padding.bottom
-                + style.border[0].used_width()
-                + style.border[2].used_width();
-            let vertical_inner = match style.box_sizing {
-                crate::css::BoxSizing::BorderBox => inner_height,
-                _ => 0.0,
-            };
-            resolve_height(length, containing_height, font_size).and_then(|height| {
-                style.ratio_width((height - vertical_inner).max(0.0), (inner, inner_height))
-            })
-        };
-        let most = limit(style.max_height).unwrap_or(f32::INFINITY);
-        let least = limit(style.min_height).unwrap_or(0.0);
-        return extras + bounded(width.min(most).max(least));
+        return extras + bounded(constrained(width));
     }
     if style.display == Display::Ruby {
         return extras
@@ -36233,17 +36283,18 @@ fn append_atomic(
         .unwrap_or(parent.font_size)
         .max(0.0);
     // an auto width shrinks to the content, as inline-block sizing requires
-    let containing_width =
-        if style.width == crate::css::Length::Auto && style.aspect_ratio.is_none() {
-            shrink_to_fit(
-                node,
-                (stylesheet, style_state),
-                &parent,
-                context.content_width,
-            )
-        } else {
-            context.content_width
-        };
+    let containing_width = if style.width == crate::css::Length::Auto
+        && (style.aspect_ratio.is_none() || style.size_containment()[0])
+    {
+        shrink_to_fit(
+            node,
+            (stylesheet, style_state),
+            &parent,
+            context.content_width,
+        )
+    } else {
+        context.content_width
+    };
     let use_flow_origin = style.content_visibility == ContentVisibility::Auto;
     let atomic_input = ElementLayoutInput {
         node,
@@ -37847,7 +37898,9 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
     };
     let (content_x, content_width) = (context.content_x, context.content_width);
     // an auto width shrinks to fit, as for inline-blocks
-    let containing_width = if style.width == Length::Auto && style.aspect_ratio.is_none() {
+    let containing_width = if style.width == Length::Auto
+        && (style.aspect_ratio.is_none() || style.size_containment()[0])
+    {
         shrink_to_fit(node, (stylesheet, style_state), &parent, content_width)
     } else {
         content_width

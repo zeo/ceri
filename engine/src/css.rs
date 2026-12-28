@@ -8710,6 +8710,31 @@ impl Style {
         self.masks.is_some_and(LayerList::has_active_layers) || self.svg.mask_url() != 0
     }
 
+    pub(crate) fn size_containment(&self) -> [bool; 2] {
+        let flags = self.contain.0;
+        if (self.container_type.is_none()
+            && flags & (Containment::SIZE | Containment::INLINE_SIZE) == 0)
+            || matches!(
+                self.display,
+                Display::None
+                    | Display::Contents
+                    | Display::Table
+                    | Display::InlineTable
+                    | Display::Ruby
+                    | Display::RubyBase
+                    | Display::RubyText
+                    | Display::RubyBaseContainer
+                    | Display::RubyTextContainer
+            )
+            || (self.display.is_table_part() && self.display != Display::TableCaption)
+        {
+            return [false; 2];
+        }
+        let both = self.container_type == Some(true) || flags & Containment::SIZE != 0;
+        let vertical = self.writing_mode.is_vertical();
+        [both || !vertical, both || vertical]
+    }
+
     pub(crate) fn contain_intrinsic_axes(&self) -> [ContainIntrinsic; 2] {
         self.contain_intrinsic
             .map(ContainIntrinsicSize::axes)
@@ -14920,6 +14945,7 @@ impl Stylesheet {
             let natural = natural.unwrap_or(crate::image::Natural::of((0, 0)));
             if let Some(ratio) = natural.ratio
                 && (style.aspect_ratio_auto || style.aspect_ratio.is_none())
+                && style.size_containment() == [false; 2]
             {
                 style.aspect_ratio = Some(ratio);
             }
@@ -14954,6 +14980,7 @@ impl Stylesheet {
             let natural = natural.unwrap_or(crate::image::Natural::of((0, 0)));
             if let Some(ratio) = natural.ratio
                 && (style.aspect_ratio_auto || style.aspect_ratio.is_none())
+                && style.size_containment() == [false; 2]
             {
                 style.aspect_ratio = Some(ratio);
             }
@@ -14972,7 +14999,9 @@ impl Stylesheet {
             && element.namespace == Namespace::Svg
         {
             if let Some(ratio) = drawn_ratio(element) {
-                style.aspect_ratio.get_or_insert(ratio);
+                if style.size_containment() == [false; 2] {
+                    style.aspect_ratio.get_or_insert(ratio);
+                }
             } else {
                 style.natural = Some((300.0 * zoom, 150.0 * zoom));
             }

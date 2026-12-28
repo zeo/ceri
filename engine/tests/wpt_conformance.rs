@@ -11824,6 +11824,128 @@ mod container_queries_l3_style_and_cq_units {
     }
 
     #[test]
+    fn inline_size_containment_limits_flex_contributions_without_clipping_contents() {
+        assert_script_pass(
+            r#"<!doctype html><style>
+                section { display:flex; width:1152px }
+                header { width:66.6667%; flex:1 0 auto; max-width:592px }
+                main { flex-grow:1 }
+                article { display:flex; width:100% }
+                aside { width:100%; max-width:640px }
+                pre { display:flex; width:100%; margin:0; container-type:inline-size }
+                span { width:800px; height:10px; flex:none }
+            </style>
+            <section><header></header><main><article><aside><pre><span></span></pre></aside></article></main></section>
+            <p id="out"></p><script>
+                const panel = document.querySelector("pre");
+                const width = () => document.querySelector("main").offsetWidth;
+                const sizes = [width(), panel.firstChild.offsetWidth];
+                panel.style.containIntrinsicWidth = "588px";
+                sizes.push(width());
+                panel.style.containerType = "normal";
+                sizes.push(width());
+                document.getElementById("out").textContent =
+                    sizes.join() === "560,800,588,640" ? "PASS" : sizes.join();
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn size_containment_respects_axes_intrinsic_sizes_and_explicit_dimensions() {
+        assert_script_pass(
+            r#"<!doctype html><style>
+                * { box-sizing:border-box }
+                main { width:400px }
+                main > div { display:inline-block; padding:8px; vertical-align:top }
+                i { display:block; width:217px; height:53px }
+            </style><main></main><p id="out"></p><script>
+                const sizes = [];
+                for (const style of [
+                    "contain:inline-size",
+                    "container-type:size; contain-intrinsic-size:42px 32px",
+                    "writing-mode:vertical-rl; container-type:inline-size; contain-intrinsic-inline-size:80px",
+                    "writing-mode:vertical-rl; contain:size; contain-intrinsic-size:55px 38px",
+                    "display:inline-flex; contain:strict; min-height:44px",
+                    "display:inline-grid; grid-template-columns:75px; contain:size; contain-intrinsic-size:24px 23px",
+                    "display:inline-grid; contain:size; width:120px",
+                    "display:block; contain:size; aspect-ratio:2",
+                    "display:table; contain:size",
+                    "contain:content"
+                ]) {
+                    const box = document.createElement("div");
+                    box.style.cssText = style;
+                    box.appendChild(document.createElement("i"));
+                    document.querySelector("main").appendChild(box);
+                    sizes.push(box.offsetWidth + "x" + box.offsetHeight);
+                }
+                document.getElementById("out").textContent =
+                    sizes.join() === "16x69,58x48,233x96,71x54,16x44,40x39,120x16,400x200,233x69,233x69"
+                    ? "PASS" : sizes.join();
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn preferred_ratios_defer_to_content_unless_the_minimum_is_overridden() {
+        assert_script_pass(
+            r#"<!doctype html><style>
+                section { width:100px; aspect-ratio:2; contain:inline-size }
+                section > div { height:80px }
+            </style><p id="out"></p><script>
+                const heights = [];
+                for (const style of [
+                    "", "display:flex", "display:grid", "overflow:clip", "overflow:hidden",
+                    "min-height:0", "max-height:70px", "contain:size", "contain:none"
+                ]) {
+                    const box = document.createElement("section");
+                    box.style.cssText = style;
+                    box.appendChild(document.createElement("div"));
+                    document.body.appendChild(box);
+                    heights.push(box.offsetHeight);
+                }
+                document.getElementById("out").textContent =
+                    heights.join() === "80,80,80,80,50,50,70,50,80" ? "PASS" : heights.join();
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn percentages_in_flex_items_distinguish_preferred_and_intrinsic_heights() {
+        assert_script_pass(
+            r#"<!doctype html><style>
+                section { display:flex; width:100px; aspect-ratio:2 }
+                section > div { height:50% }
+            </style><p id="out"></p><script>
+                const heights = [];
+                for (const style of [
+                    "", "flex-direction:column", "aspect-ratio:auto; contain:size; contain-intrinsic-height:50px"
+                ]) {
+                    const box = document.createElement("section");
+                    box.style.cssText = style;
+                    box.appendChild(document.createElement("div"));
+                    document.body.appendChild(box);
+                    heights.push(box.offsetHeight, box.firstChild.offsetHeight);
+                }
+                document.getElementById("out").textContent =
+                    heights.join() === "50,25,50,25,50,0" ? "PASS" : heights.join();
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn contained_images_lose_natural_ratios_and_keep_css_ratios() {
+        assert_script_pass(
+            r#"<!doctype html><style>canvas { contain:size; width:120px }</style>
+            <canvas></canvas><canvas style="contain:inline-size"></canvas>
+            <canvas style="aspect-ratio:auto 3"></canvas><canvas style="contain-intrinsic-height:40px"></canvas>
+            <p id="out"></p><script>
+                const heights = [...document.querySelectorAll("canvas")].map(e => e.offsetHeight).join();
+                document.getElementById("out").textContent = heights === "0,150,40,40" ? "PASS" : heights;
+            </script>"#,
+        );
+    }
+
+    #[test]
     fn cq_units_size_vs_inline_size_nested_fallback_and_viewport_fallback() {
         let html = r#"<!doctype html><html><head><style>
             * { margin: 0; padding: 0; box-sizing: border-box; }
