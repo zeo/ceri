@@ -1324,11 +1324,16 @@ fn resolved_colors_in(property: &str, value: &str, color: crate::Color) -> Optio
             let mut rest = recolored.as_str();
             while let Some(at) = rest.find("drop-shadow(") {
                 let open = at + "drop-shadow".len();
-                let close = open + closing_paren(&rest[open..]);
                 out.push_str(&rest[..=open]);
-                out.push_str(&color_first(&rest[open + 1..close - 1], None, 3));
+                rest = &rest[open..];
+                // the end of the value closes what it leaves open
+                let (shadow, after) = match closing_paren(rest) {
+                    Some(close) => (&rest[1..close - 1], &rest[close..]),
+                    None => (&rest[1..], ""),
+                };
+                out.push_str(&color_first(shadow, None, 3));
                 out.push(')');
-                rest = &rest[close..];
+                rest = after;
             }
             out.push_str(rest);
             out
@@ -1367,7 +1372,7 @@ fn color_first(shadow: &str, current: Option<String>, lengths: usize) -> String 
 }
 
 // the index just past the parenthesis that closes the one a text starts with
-fn closing_paren(text: &str) -> usize {
+fn closing_paren(text: &str) -> Option<usize> {
     let mut depth = 0_usize;
     for (index, byte) in text.bytes().enumerate() {
         match byte {
@@ -1375,13 +1380,13 @@ fn closing_paren(text: &str) -> usize {
             b')' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return index + 1;
+                    return Some(index + 1);
                 }
             }
             _ => {}
         }
     }
-    text.len()
+    None
 }
 
 // the named, hex, rgb, hsl and hwb colors of a value in rgb() form, currentcolor among them; urls
@@ -1407,7 +1412,7 @@ fn legacy_colors_resolved(value: &str, current: crate::Color) -> String {
                     name.to_ascii_lowercase().as_str(),
                     "rgb" | "rgba" | "hsl" | "hsla" | "hwb"
                 ) {
-                    let close = end + closing_paren(&rest[end..]);
+                    let close = closing_paren(&rest[end..]).map_or(rest.len(), |close| end + close);
                     out.push_str(
                         &color_of(&rest[..close]).unwrap_or_else(|| rest[..close].to_string()),
                     );
@@ -1418,7 +1423,7 @@ fn legacy_colors_resolved(value: &str, current: crate::Color) -> String {
                     out.push_str(&rest[..=end]);
                     rest = &rest[end + 1..];
                 } else {
-                    let close = end + closing_paren(&rest[end..]);
+                    let close = closing_paren(&rest[end..]).map_or(rest.len(), |close| end + close);
                     out.push_str(&rest[..close]);
                     rest = &rest[close..];
                 }
@@ -6248,7 +6253,7 @@ fn computed_pseudo_element(name: &str) -> Result<Option<crate::css::PseudoElemen
 
 #[cfg(test)]
 mod tests {
-    use super::{css_number, range_parts};
+    use super::{css_number, range_parts, resolved_colors_in};
     use crate::css::Stylesheet;
     use crate::dom::{Boundary, Document, LiveRange};
     use crate::script::{LayoutInputs, ScriptRuntime};
@@ -6312,6 +6317,26 @@ mod tests {
             }
         }
         assert!(looked > 500);
+    }
+
+    #[test]
+    fn a_shadow_left_open_is_closed_by_the_end_of_its_value() {
+        let resolved =
+            |value: &str| resolved_colors_in("filter", value, crate::Color::BLACK).unwrap();
+        for (value, expected) in [
+            (
+                "drop-shadow(1px 2px red)",
+                "drop-shadow(rgb(255, 0, 0) 1px 2px 0px)",
+            ),
+            (
+                "drop-shadow(1px 2px red",
+                "drop-shadow(rgb(255, 0, 0) 1px 2px 0px)",
+            ),
+            ("url(x) drop-shadow(", "url(x) drop-shadow(0px 0px 0px)"),
+            ("drop-shadow(\u{e9}", "drop-shadow(\u{e9} 0px 0px 0px)"),
+        ] {
+            assert_eq!(resolved(value), expected, "{value}");
+        }
     }
 
     #[test]
