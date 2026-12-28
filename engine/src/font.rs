@@ -2950,16 +2950,26 @@ impl FontSet {
                 faces.push(entry);
             }
         };
-        for family in families
+        let names = font_stack_names(stack);
+        let requested = families
             .as_deref()
             .unwrap_or(&[])
             .iter()
-            .map(String::as_str)
-            // a stack that names nothing installed ends at the standard font, a serif
-            .chain(["serif"])
-        {
-            for entry in self.web_faces_for(family, style) {
-                push(entry);
+            .zip(names.as_deref().unwrap_or(&[]))
+            .map(|(family, name)| (family.as_str(), name.as_str()));
+        // a stack that names nothing installed ends at the standard font, a serif
+        for (family, name) in requested.chain([("serif", "serif")]) {
+            let generic = GENERIC_FAMILIES.contains(&family);
+            // a quoted generic is a literal family name, never the platform's generic
+            if !generic || name.starts_with('"') {
+                let web = self.web_faces_for(family, style);
+                // a web family shadows the installed name even when its resource fails
+                if generic || !web.is_empty() {
+                    for entry in web {
+                        push(entry);
+                    }
+                    continue;
+                }
             }
             if let Some(face) = self
                 .source
@@ -4289,6 +4299,59 @@ pub(crate) mod tests {
             key: key.to_string(),
             coming: Rc::new(|| false),
             loader: Rc::new(loader),
+        }
+    }
+
+    #[test]
+    fn web_families_hide_installed_names_even_when_missing_or_out_of_range() {
+        struct Installed(Rc<FontFace>);
+        impl FontSource for Installed {
+            fn face(&self, family: &str, _: FontStyle) -> Option<Rc<FontFace>> {
+                assert_ne!(family, "bundled");
+                (family == "next").then(|| self.0.clone())
+            }
+        }
+
+        let face = Rc::new(FontFace::parse(synthetic_font()).unwrap());
+        for ranges in [vec![], vec![(0x400, 0x4ff)]] {
+            let fonts = FontSet::from_source(Rc::new(Installed(face.clone())));
+            fonts.add_lazy_web_face(
+                "Bundled",
+                weights(400, 400),
+                ranges,
+                in_place("missing", || None),
+                &LoadedFaces::default(),
+            );
+            let stack = intern_font_stack("Bundled, Next");
+            let chosen = fonts.primary(stack, FontStyle::NORMAL).unwrap();
+            assert!(Rc::ptr_eq(&chosen, &face));
+        }
+    }
+
+    #[test]
+    fn quoted_web_families_leave_generic_and_default_fonts_alone() {
+        let installed = Rc::new(FontFace::parse(synthetic_font()).unwrap());
+        let web = Rc::new(FontFace::parse(synthetic_font()).unwrap());
+        let fonts = FontSet::from_source(Rc::new(SingleFaceSource {
+            regular: installed.clone(),
+            bold: None,
+        }));
+        fonts.add_web_face("sans-serif", weights(400, 400), vec![], web.clone());
+        fonts.add_lazy_web_face(
+            "serif",
+            weights(400, 400),
+            vec![],
+            in_place("broken", || None),
+            &LoadedFaces::default(),
+        );
+        let pick = |name| {
+            fonts
+                .primary(intern_font_stack(name), FontStyle::NORMAL)
+                .unwrap()
+        };
+        assert!(Rc::ptr_eq(&pick("'sans-serif'"), &web));
+        for name in ["sans-serif", "serif", ""] {
+            assert!(Rc::ptr_eq(&pick(name), &installed));
         }
     }
 

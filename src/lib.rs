@@ -79,7 +79,7 @@ pub use ceri_engine::{
 };
 #[cfg(feature = "media")]
 pub use custom::with_desktop_media;
-pub use custom::{App, AppHandle, run};
+pub use custom::{App, AppHandle, run, system_font_set};
 pub use dialog::{FileDialog, FileFilter, MessageButtons, MessageDialog, MessageLevel};
 pub use files::FileScope;
 pub use print::PdfPrintProvider;
