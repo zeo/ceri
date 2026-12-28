@@ -555,6 +555,7 @@ pub(super) fn system_milliseconds() -> f64 {
 pub(super) struct PageTime {
     pub(super) reached: u64,
     since: std::time::Instant,
+    live_origin: Option<std::time::Instant>,
     // a window moves the clock by the time that has gone, where a host that steps it decides
     // what time it is
     pub(super) live: bool,
@@ -569,10 +570,16 @@ impl PageTime {
         Self {
             reached: 0,
             since: std::time::Instant::now(),
+            live_origin: None,
             live: false,
             ahead: 0.0,
             read: std::cell::Cell::new(0.0),
         }
+    }
+
+    pub(super) fn follow_real_time(&mut self) {
+        self.live = true;
+        self.live_origin.get_or_insert(self.since);
     }
 
     // where the clock gets to from `clock` by a step of some milliseconds
@@ -580,7 +587,10 @@ impl PageTime {
         let mut target = clock.saturating_add(milliseconds);
         self.reached = clock;
         if live {
-            // a window leaves out what loading took, which script may have seen go by
+            // a worker can skip ticks before first paint without a script reading the time
+            if let Some(origin) = self.live_origin {
+                target = target.max(origin.elapsed().as_millis() as u64);
+            }
             target = target.max(self.read.get() as u64);
             self.reached = target;
         } else {
@@ -1033,6 +1043,20 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_live_page_counts_time_between_unobserved_ticks() {
+        let delay = std::time::Duration::from_millis(300);
+        let mut page = PageTime::new();
+        page.since -= delay;
+        page.follow_real_time();
+        assert!(page.step(0, 10, true) >= 300);
+
+        let mut driven = PageTime::new();
+        driven.since -= delay;
+        assert_eq!(driven.step(0, 10, true), 10);
+        assert_eq!(driven.step(10, 5, false), 15);
+    }
 
     #[test]
     fn civil_dates_round_trip_across_eras() {

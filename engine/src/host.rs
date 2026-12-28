@@ -1680,6 +1680,7 @@ fn run_live_engine_worker(
             }
         }
         let skip_pre_tick = fresh
+            && !host.browser.waiting_for_style()
             && ((host.is_dirty() && nav_at.elapsed() < frame_wait && command.is_none())
                 || command
                     .as_ref()

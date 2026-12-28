@@ -689,6 +689,58 @@ mod tests {
     }
 
     #[test]
+    fn reading_a_page_waiting_for_css_keeps_its_live_clock_and_timers_running() {
+        use crate::{EngineWorker, EngineWorkerEvent, Size};
+
+        let site = Site::new(
+            r#"<script>
+                 const start = performance.now(), date = Date.now();
+                 let ticks = 0;
+                 const timer = setInterval(() => ticks++, 35);
+                 onload = () => {
+                   clearInterval(timer);
+                   const elapsed = performance.now() - start;
+                   document.title = [ticks, Math.round(elapsed), Date.now() - date].join();
+                 };
+               </script><link rel=stylesheet href="/a.css?ms=400"><body>news"#,
+        );
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 240.0,
+                height: 160.0,
+            },
+            move || {
+                Ok(
+                    Browser::with_resource_provider(Default::default(), Rc::new(site))
+                        .with_web_mode(true),
+                )
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        worker.navigate("https://site.test/").unwrap();
+        let began = Instant::now();
+        let result = 'load: loop {
+            assert!(began.elapsed() < Duration::from_secs(10), "no load event");
+            worker.evaluate("document.title").unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            for event in worker.poll() {
+                if let EngineWorkerEvent::Evaluated {
+                    result: Ok(title), ..
+                } = event
+                    && title.contains(',')
+                {
+                    break 'load title;
+                }
+            }
+        };
+        worker.shutdown();
+        let times: Vec<u64> = result.split(',').map(|s| s.parse().unwrap()).collect();
+        assert!(times[1].abs_diff(times[2]) < 30, "{result}");
+        assert!(times[0] >= 3, "{result}");
+    }
+
+    #[test]
     fn slow_sheets_hold_load_while_dom_content_loaded_and_timers_run() {
         for (sheet, callback, final_margin) in [
             (
