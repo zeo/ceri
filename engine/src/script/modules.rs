@@ -160,8 +160,135 @@ impl ModuleMap {
     }
 }
 
+struct ModuleRequest {
+    id: Option<u64>,
+    url: String,
+    from: (AppUrl, &'static str),
+    reference: String,
+}
+
+type FetchedScripts = HashMap<String, (AppUrl, ModuleCode)>;
+
+// only compiled code crosses parser turns, so no partly linked bindings are visible to scripts
+pub(crate) struct ModuleDownloads {
+    root: Result<ModuleCode, ScriptError>,
+    key: String,
+    url: AppUrl,
+    pending: Vec<ModuleRequest>,
+    requested: HashSet<String>,
+    fetched: FetchedScripts,
+}
+
+impl ModuleRequest {
+    fn waiting(&self, runtime: &ScriptRuntime) -> bool {
+        self.id.is_some_and(|id| runtime.request_pending(id))
+    }
+}
+
+impl ModuleDownloads {
+    pub(crate) fn waiting(&self, runtime: &ScriptRuntime) -> bool {
+        !self.pending.is_empty() && self.pending.iter().all(|request| request.waiting(runtime))
+    }
+
+    fn dependencies(
+        runtime: &ScriptRuntime,
+        loader: &impl ModuleSourceLoader,
+        module: &ModuleCode,
+        url: &AppUrl,
+        root: &str,
+        requested: &mut HashSet<String>,
+    ) -> Vec<ModuleRequest> {
+        let mut pending = Vec::new();
+        for (specifier, kind, _) in &module.requested {
+            if *kind != ast::ImportKind::Script {
+                continue;
+            }
+            let mapped = runtime.import_map.resolve(specifier, url);
+            let target = mapped.as_deref().unwrap_or(specifier);
+            let Ok(asked) = url.resolve(target) else {
+                continue;
+            };
+            let request = asked.to_string();
+            let loaded = runtime.resolved_module_urls.get(&request).unwrap_or(&asked);
+            let key = loaded.to_string();
+            if asked.is_web()
+                && key != root
+                && !runtime.modules.cache.contains_key(&key)
+                && requested.insert(request.clone())
+            {
+                pending.push(ModuleRequest {
+                    id: loader.read_ahead(url, target),
+                    url: request,
+                    from: (url.clone(), runtime.client(None).1),
+                    reference: target.to_owned(),
+                });
+            }
+        }
+        pending
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        runtime: &mut ScriptRuntime,
+        loader: &mut ModuleLoader<'_>,
+        can_yield: bool,
+    ) -> bool {
+        let _heap = heap::enter(runtime.heap_id);
+        let mut i = 0;
+        while i < self.pending.len() {
+            let item = &self.pending[i];
+            if runtime.modules.cache.contains_key(&item.url)
+                || runtime
+                    .resolved_module_urls
+                    .get(&item.url)
+                    .is_some_and(|url| runtime.modules.cache.contains_key(&url.to_string()))
+            {
+                self.pending.swap_remove(i);
+                continue;
+            }
+            if can_yield && item.waiting(runtime) {
+                i += 1;
+                continue;
+            }
+            let request = self.pending.swap_remove(i);
+            let result = loader
+                .load_requested_script(&request.from, &request.reference)
+                .and_then(|(url, source)| Ok((url, compiler::compile_module_cached(&source)?)));
+            let (url, module) = match result {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.root = Err(error);
+                    return true;
+                }
+            };
+            runtime
+                .resolved_module_urls
+                .insert(request.url, url.clone());
+            let key = url.to_string();
+            if key == self.key
+                || self.fetched.contains_key(&key)
+                || runtime.modules.cache.contains_key(&key)
+            {
+                continue;
+            }
+            self.requested.insert(key.clone());
+            self.pending.extend(Self::dependencies(
+                runtime,
+                loader,
+                &module,
+                &url,
+                &self.key,
+                &mut self.requested,
+            ));
+            self.fetched.insert(key, (url, module));
+        }
+        self.pending.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ModuleGraph {
+    fetched: Option<FetchedScripts>,
     records: HashMap<String, ModuleRecord>,
     // a shared import can be reached through another module before its first importer reads it
     pending_scripts: HashMap<String, (AppUrl, String)>,
@@ -196,6 +323,14 @@ impl ScriptRuntime {
     ) -> Result<ModuleNamespace, ScriptError> {
         let (namespace, promises) =
             self.load_and_start_module_graph(source, url, key, loader, false)?;
+        self.finish_module_graph(namespace, promises)
+    }
+
+    fn finish_module_graph(
+        &mut self,
+        namespace: ModuleNamespace,
+        promises: Vec<PromiseHandle>,
+    ) -> Result<ModuleNamespace, ScriptError> {
         for promise in &promises {
             promise.borrow_mut().handled = true;
         }
@@ -238,53 +373,135 @@ impl ScriptRuntime {
     ) -> Result<(ModuleNamespace, Vec<PromiseHandle>), ScriptError> {
         let key = key.unwrap_or_else(|| url.to_string());
         if !self.modules.cache.contains_key(&key) {
-            let mut graph = ModuleGraph::default();
-            self.instantiate(&mut graph, source, url, key.clone(), loader)?;
-            self.link(&mut graph)?;
-            let keys = graph.order.clone();
-            for current in &keys {
-                let mut namespace = graph.namespaces.remove(current).unwrap_or_else(|| {
-                    ModuleNamespace::with_key(current.as_str(), BTreeMap::new())
-                });
-                if let Some(record) = graph.records.get(current) {
-                    namespace.module_source = record.module_source.clone();
-                }
-                self.modules.cache.insert(current.clone(), namespace);
-            }
-            for current in &keys {
-                if let Some(record) = graph.records.remove(current)
-                    && !record.evaluated
-                    && let (Some(module), Some(scope)) = (record.module, record.scope)
-                {
-                    let deps = record
-                        .dependencies
-                        .into_iter()
-                        .map(|(_, _, deferred, dep_key)| (dep_key, deferred))
-                        .collect();
-                    self.modules.cyclic.insert(
-                        current.clone(),
-                        CyclicModule {
-                            url: record.url,
-                            code: module.code,
-                            scope,
-                            dependencies: deps,
-                            has_tla: module.has_tla,
-                            status: ModuleStatus::Linked,
-                            dfs_index: None,
-                            dfs_ancestor_index: None,
-                            cycle_root: None,
-                            async_eval_order: None,
-                            pending_async_deps: 0,
-                            async_parent_modules: Vec::new(),
-                            top_level_capability: None,
-                            evaluation_error: None,
-                        },
-                    );
-                }
-            }
+            let module = compiler::compile_module_cached(source)?;
+            self.install_graph(ModuleGraph::default(), module, url, &key, loader)?;
         }
         let promises = self.start_cached_module_evaluation(&key, defer_phase);
         Ok((self.modules.cache[&key].clone(), promises))
+    }
+
+    fn install_graph(
+        &mut self,
+        mut graph: ModuleGraph,
+        module: ModuleCode,
+        url: AppUrl,
+        key: &str,
+        loader: &mut impl ModuleSourceLoader,
+    ) -> Result<(), ScriptError> {
+        self.instantiate(&mut graph, module, url, key.to_owned(), loader)?;
+        self.link(&mut graph)?;
+        let keys = graph.order.clone();
+        for current in &keys {
+            let mut namespace = graph
+                .namespaces
+                .remove(current)
+                .unwrap_or_else(|| ModuleNamespace::with_key(current.as_str(), BTreeMap::new()));
+            if let Some(record) = graph.records.get(current) {
+                namespace.module_source = record.module_source.clone();
+            }
+            self.modules.cache.insert(current.clone(), namespace);
+        }
+        for current in &keys {
+            if let Some(record) = graph.records.remove(current)
+                && !record.evaluated
+                && let (Some(module), Some(scope)) = (record.module, record.scope)
+            {
+                let deps = record
+                    .dependencies
+                    .into_iter()
+                    .map(|(_, _, deferred, dep_key)| (dep_key, deferred))
+                    .collect();
+                self.modules.cyclic.insert(
+                    current.clone(),
+                    CyclicModule {
+                        url: record.url,
+                        code: module.code,
+                        scope,
+                        dependencies: deps,
+                        has_tla: module.has_tla,
+                        status: ModuleStatus::Linked,
+                        dfs_index: None,
+                        dfs_ancestor_index: None,
+                        cycle_root: None,
+                        async_eval_order: None,
+                        pending_async_deps: 0,
+                        async_parent_modules: Vec::new(),
+                        top_level_capability: None,
+                        evaluation_error: None,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_page_module(
+        &mut self,
+        source: &str,
+        url: AppUrl,
+        key: Option<String>,
+        loader: &mut ModuleLoader<'_>,
+        pending: Option<&mut Option<Box<ModuleDownloads>>>,
+    ) -> Result<(), ScriptError> {
+        let Some(pending) = pending else {
+            return self.execute_module_reporting(source, url, key, loader);
+        };
+        let _heap = heap::enter(self.heap_id);
+        let key = key.unwrap_or_else(|| url.to_string());
+        if self.modules.cache.contains_key(&key) {
+            return self.execute_module_reporting(source, url, Some(key), loader);
+        }
+        let root = compiler::compile_module_cached(source);
+        let mut downloads = Box::new(ModuleDownloads {
+            root,
+            key,
+            url,
+            requested: HashSet::default(),
+            fetched: HashMap::default(),
+            pending: Vec::new(),
+        });
+        if let Ok(module) = &downloads.root {
+            downloads.pending = ModuleDownloads::dependencies(
+                self,
+                loader,
+                module,
+                &downloads.url,
+                &downloads.key,
+                &mut downloads.requested,
+            );
+        }
+        if downloads.pending.is_empty() {
+            return self.execute_downloaded_module(*downloads, loader);
+        }
+        *pending = Some(downloads);
+        Ok(())
+    }
+
+    pub(crate) fn execute_downloaded_module(
+        &mut self,
+        downloads: ModuleDownloads,
+        loader: &mut impl ModuleSourceLoader,
+    ) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let ModuleDownloads {
+            key,
+            url,
+            root,
+            fetched,
+            ..
+        } = downloads;
+        let outcome = (|| {
+            if !self.modules.cache.contains_key(&key) {
+                let graph = ModuleGraph {
+                    fetched: Some(fetched),
+                    ..ModuleGraph::default()
+                };
+                self.install_graph(graph, root?, url, &key, loader)?;
+            }
+            let promises = self.start_cached_module_evaluation(&key, false);
+            self.finish_module_graph(self.modules.cache[&key].clone(), promises)
+        })();
+        self.report_module_result(outcome)
     }
 
     pub(super) fn start_cached_module_evaluation(
@@ -991,12 +1208,11 @@ impl ScriptRuntime {
     fn instantiate<L: ModuleSourceLoader>(
         &mut self,
         graph: &mut ModuleGraph,
-        source: &str,
+        mut module: ModuleCode,
         url: AppUrl,
         key: String,
         loader: &mut L,
     ) -> Result<(), ScriptError> {
-        let mut module = compiler::compile_module_cached(source)?;
         module.code.set_url(&Rc::new(url.clone()));
         self.register_script(&module.code, &key, true);
         let scope = vm::Scope::new(module.code.layout.clone(), None);
@@ -1066,26 +1282,28 @@ impl ScriptRuntime {
                 module_source: None,
             },
         );
-        for (specifier, kind, _) in &requested {
-            if *kind != ast::ImportKind::Script {
-                continue;
-            }
-            let mapped = self.import_map.resolve(specifier, &url);
-            let target = mapped.as_deref().unwrap_or(specifier);
-            let Ok(asked) = url.resolve(target) else {
-                continue;
-            };
-            let request = asked.to_string();
-            let loaded = self.resolved_module_urls.get(&request);
-            let key = module_cache_key(loaded.unwrap_or(&asked), kind);
-            if !graph.records.contains_key(&key)
-                && !self.modules.cache.contains_key(&key)
-                && !graph.pending_scripts.contains_key(&request)
-                && loader.read_ahead(&url, target)
-            {
-                graph
-                    .pending_scripts
-                    .insert(request, (url.clone(), target.to_owned()));
+        if graph.fetched.is_none() {
+            for (specifier, kind, _) in &requested {
+                if *kind != ast::ImportKind::Script {
+                    continue;
+                }
+                let mapped = self.import_map.resolve(specifier, &url);
+                let target = mapped.as_deref().unwrap_or(specifier);
+                let Ok(asked) = url.resolve(target) else {
+                    continue;
+                };
+                let request = asked.to_string();
+                let loaded = self.resolved_module_urls.get(&request);
+                let key = module_cache_key(loaded.unwrap_or(&asked), kind);
+                if !graph.records.contains_key(&key)
+                    && !self.modules.cache.contains_key(&key)
+                    && !graph.pending_scripts.contains_key(&request)
+                    && loader.read_ahead(&url, target).is_some()
+                {
+                    graph
+                        .pending_scripts
+                        .insert(request, (url.clone(), target.to_owned()));
+                }
             }
         }
         for (specifier, kind, deferred) in requested {
@@ -1123,17 +1341,24 @@ impl ScriptRuntime {
             let mapped = self.import_map.resolve(&specifier, &url);
             let target_ref = mapped.as_deref().unwrap_or(&specifier);
             let candidate_url = url.resolve(target_ref).ok();
-            let cached_dependency = candidate_url.as_ref().and_then(|resolved_req| {
-                let final_url = self
+            let known = candidate_url.as_ref().map(|requested| {
+                let url = self
                     .resolved_module_urls
-                    .get(&resolved_req.to_string())
-                    .unwrap_or(resolved_req);
-                let dep = module_cache_key(final_url, &kind);
-                (graph.records.contains_key(&dep) || self.modules.cache.contains_key(&dep))
-                    .then_some(dep)
+                    .get(&requested.to_string())
+                    .unwrap_or(requested);
+                module_cache_key(url, &kind)
             });
-            let dependency = if let Some(existing) = cached_dependency {
-                existing
+            let dependency = if let Some(dep) = &known
+                && (graph.records.contains_key(dep) || self.modules.cache.contains_key(dep))
+            {
+                dep.clone()
+            } else if kind == ast::ImportKind::Script
+                && let Some(dep) = known
+                && let Some((url, module)) =
+                    graph.fetched.as_mut().and_then(|ready| ready.remove(&dep))
+            {
+                self.instantiate(graph, module, url, dep.clone(), loader)?;
+                dep
             } else {
                 let pending = candidate_url
                     .as_ref()
@@ -1160,7 +1385,7 @@ impl ScriptRuntime {
                         })?;
                         self.instantiate(
                             graph,
-                            &dependency_source,
+                            compiler::compile_module_cached(&dependency_source)?,
                             dependency_url,
                             dep.clone(),
                             loader,

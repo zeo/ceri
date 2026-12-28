@@ -126,6 +126,7 @@ mod microphone;
 #[path = "script/off/microphone.rs"]
 mod microphone;
 mod modules;
+pub(crate) use modules::ModuleDownloads;
 mod nist_curves;
 mod notifications;
 mod numbers;
@@ -2151,8 +2152,8 @@ pub struct ScriptRuntime {
 
 pub(crate) trait ModuleSourceLoader {
     // sends for a module that load_module will be asked for
-    fn read_ahead(&self, _referrer: &AppUrl, _reference: &str) -> bool {
-        false
+    fn read_ahead(&self, _referrer: &AppUrl, _reference: &str) -> Option<u64> {
+        None
     }
 
     fn load_module(
@@ -4907,6 +4908,13 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let outcome = self.execute_module_graph(source, url, key, loader);
+        self.report_module_result(outcome)
+    }
+
+    fn report_module_result(
+        &mut self,
+        outcome: Result<ModuleNamespace, ScriptError>,
+    ) -> Result<(), ScriptError> {
         self.clear_script_origin();
         if let Err(error) = outcome {
             self.report_exception(error);

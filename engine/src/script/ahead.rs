@@ -346,7 +346,7 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     #[derive(Default)]
@@ -354,6 +354,7 @@ mod tests {
         out: usize,
         most: usize,
         asked: Vec<String>,
+        hold_delayed: Option<Arc<Condvar>>,
     }
 
     // a site whose every answer but the page's takes as long as its address says
@@ -413,13 +414,28 @@ mod tests {
         ) -> Result<Option<ResourceResponse>, NavigationError> {
             let url = request.url().to_string();
             let path = request.url().path().to_string();
+            let wait = url.split("ms=").nth(1).and_then(|ms| ms.parse().ok());
             {
                 let mut seen = self.seen.lock().unwrap();
                 seen.out += 1;
                 seen.most = seen.most.max(seen.out);
                 seen.asked.push(format!("{} {url}", request.method()));
+                if wait.is_some()
+                    && let Some(released) = seen.hold_delayed.clone()
+                {
+                    let (mut seen, _) = released
+                        .wait_timeout_while(seen, Duration::from_secs(5), |s| {
+                            s.hold_delayed.is_some()
+                        })
+                        .unwrap();
+                    if seen.hold_delayed.is_some() {
+                        seen.out -= 1;
+                        return Err(NavigationError::ResourceProvider(format!(
+                            "still waiting for {path}"
+                        )));
+                    }
+                }
             }
-            let wait = url.split("ms=").nth(1).and_then(|ms| ms.parse().ok());
             std::thread::sleep(Duration::from_millis(wait.unwrap_or(0)));
             self.seen.lock().unwrap().out -= 1;
             let mut headers = BTreeMap::new();
@@ -433,6 +449,10 @@ mod tests {
             }
             let (status, mime_type, body) = match path.as_str() {
                 "/" => (200, "text/html", self.page.clone()),
+                "/graph/alias.js" => {
+                    headers.insert("location".to_string(), "/graph/shared.js".to_string());
+                    (302, "text/plain", String::new())
+                }
                 "/moved" => {
                     headers.insert("location".to_string(), "/data".to_string());
                     (302, "text/plain", String::new())
@@ -485,6 +505,17 @@ mod tests {
     fn script(name: &str) -> String {
         match name {
             "measure" => "measure();".into(),
+            "graph/root" => "import './slow.js?ms=1'; import './fast.js'; log.push('root');".into(),
+            "graph/slow" => "import './shared.js'; log.push('slow');".into(),
+            "graph/fast" => {
+                "import './leaf.js?ms=1'; import './shared.js'; log.push('fast');".into()
+            }
+            "graph/shared" => "log.push('shared');".into(),
+            "graph/leaf" => "log.push('leaf');".into(),
+            "graph/blocked" => {
+                "import 'https://other.test/refused.js'; import './slow.js?ms=1'; log.push('blocked');".into()
+            }
+            "graph/failed" => "import '/failed'; import './slow.js?ms=1'; log.push('failed');".into(),
             "shared" => {
                 "import './branch.js'; import './leaf.js?ms=60'; log.push('shared');".into()
             }
@@ -517,8 +548,6 @@ mod tests {
 
     #[test]
     fn a_streamed_head_starts_only_allowed_requests_and_reuses_their_answers() {
-        use std::sync::Condvar;
-
         #[derive(Clone, Default)]
         struct Stream(Arc<(Mutex<Vec<ResourceRequest>>, Condvar)>);
 
@@ -1233,6 +1262,118 @@ mod tests {
         assert!(pos("slow") < pos("quick"), "{log}");
         assert!(pos("free") < pos("last"), "{log}");
         assert_eq!(site.asked(".js"), 4, "each file is asked for once");
+    }
+
+    #[test]
+    fn a_deferred_module_loads_nested_imports_while_its_first_dependency_waits() {
+        let site = Site::new(
+            r#"<meta name="referrer" content="origin"><script>
+              window.log = [];
+              document.addEventListener('DOMContentLoaded', () => log.push('ready'));
+              addEventListener('load', () => log.push('loaded'));
+            </script>
+            <script type="module" src="/graph/root.js" onload="log.push('root load')"></script>
+            <body>story"#,
+        );
+        // keep both delayed requests open until the page has run a timer
+        site.seen.lock().unwrap().hold_delayed = Some(Arc::default());
+        let mut browser = site.draw_early();
+        let started = Instant::now();
+        while site.asked("slow.js") == 0 || site.asked("leaf.js") == 0 {
+            assert!(
+                browser.is_unfinished() && started.elapsed() < Duration::from_secs(5),
+                "expected both branches in flight: {:?}",
+                site.seen.lock().unwrap().asked
+            );
+            browser.finish_page(Some(Duration::MAX)).unwrap();
+            browser.pump().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        browser
+            .evaluate_script(
+                "setTimeout(() => {
+                document.querySelector('meta').content = 'no-referrer';
+                log.push('timer:' + document.readyState);
+            }, 1)",
+            )
+            .unwrap();
+        browser.advance_time(16).unwrap();
+        assert_eq!(
+            browser.evaluate_script("log.join('|')").unwrap(),
+            "timer:interactive"
+        );
+        {
+            let mut seen = site.seen.lock().unwrap();
+            assert!(seen.most >= 2 && seen.out >= 2, "{:?}", seen.asked);
+            seen.hold_delayed.take().unwrap().notify_all();
+        }
+        browser.finish_page(None).unwrap();
+        assert_eq!(
+            settle(&mut browser, "log.includes('loaded')"),
+            "timer:interactive|shared|slow|leaf|fast|root|root load|ready|loaded"
+        );
+        for path in ["root.js", "slow.js", "fast.js", "leaf.js", "shared.js"] {
+            assert_eq!(site.asked(path), 1, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_failed_import_does_not_hold_the_next_deferred_script_behind_an_unrelated_download() {
+        for name in ["blocked", "failed"] {
+            let site = Site::new(&format!(
+                r#"<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-inline'">
+                <script>window.log = []; addEventListener('load', () => log.push('loaded'));</script>
+                <script type="module" src="/graph/{name}.js" onerror="log.push('error')"></script>
+                <script defer src="/after.js"></script>"#,
+            ));
+            site.seen.lock().unwrap().hold_delayed = Some(Arc::default());
+            let mut browser = site.draw_early();
+            let started = Instant::now();
+            while browser.is_unfinished() {
+                assert!(started.elapsed() < Duration::from_secs(3));
+                browser.finish_page(Some(Duration::MAX)).unwrap();
+                browser.pump().unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            site.seen
+                .lock()
+                .unwrap()
+                .hold_delayed
+                .take()
+                .unwrap()
+                .notify_all();
+            assert_eq!(
+                settle(&mut browser, "log.includes('loaded')"),
+                "error|after|loaded"
+            );
+            assert_eq!(site.asked("refused.js"), 0);
+        }
+    }
+
+    #[test]
+    fn a_redirected_module_reached_through_an_earlier_branch_runs_once() {
+        let site = Site::new(
+            "<script>window.log = [];</script>
+             <script type=module>
+                import '/graph/slow.js?ms=130';
+                import '/graph/alias.js';
+                log.push('root');
+             </script>",
+        );
+        let mut browser = site.draw_early();
+        let started = Instant::now();
+        while browser.is_unfinished() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            browser.finish_page(Some(Duration::MAX)).unwrap();
+            browser.pump().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            browser.evaluate_script("log.join('|')").unwrap(),
+            "shared|slow|root"
+        );
+        assert_eq!(site.asked("alias.js"), 1);
+        assert_eq!(site.asked("shared.js"), 1);
     }
 
     #[test]

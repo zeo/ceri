@@ -11,8 +11,8 @@ use crate::paint::Canvas;
 use crate::script::cors::ElementLoad;
 use crate::script::{
     Arrival, EntryRecord, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers, LayoutInputs,
-    Load, LoadLog, ModuleSourceLoader, NavigationRequest, Referring, ScriptRuntime, StorageData,
-    StorageHandle, ViewportMetrics, runtime_error,
+    Load, LoadLog, ModuleDownloads, ModuleSourceLoader, NavigationRequest, Referring,
+    ScriptRuntime, StorageData, StorageHandle, ViewportMetrics, runtime_error,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -1954,10 +1954,12 @@ fn script_behind_content(document: &Document, scripts: &[NodeId]) -> Option<usiz
 
 enum ParserWait {
     Script(u64),
+    Modules,
     Sheets { version: u64, requests: Vec<u64> },
 }
 
 struct PageScripts {
+    modules: Option<Box<ModuleDownloads>>,
     all: Vec<PageScript>,
     client: Option<(AppUrl, &'static str)>,
     // how many of them run before the parser is done, the rest after
@@ -3010,12 +3012,16 @@ impl Browser {
 
     pub(crate) fn waiting_for_resource(&self) -> bool {
         self.page.as_ref().is_some_and(|page| {
-            match page
-                .unfinished
-                .as_ref()
-                .and_then(|rest| rest.waiting.as_ref())
-            {
+            let Some(rest) = &page.unfinished else {
+                return false;
+            };
+            match &rest.waiting {
                 Some(ParserWait::Script(id)) => page.runtime.request_pending(*id),
+                Some(ParserWait::Modules) => rest
+                    .scripts
+                    .modules
+                    .as_ref()
+                    .is_some_and(|modules| modules.waiting(&page.runtime)),
                 Some(ParserWait::Sheets { version, requests }) => {
                     *version == page.document.borrow().version()
                         && requests.iter().all(|&id| page.runtime.request_pending(id))
@@ -3112,14 +3118,11 @@ impl Browser {
             } else {
                 rest.next + 1
             };
-            self.execute_scripts(
-                &rest.url,
-                rest.html.as_deref(),
-                &rest.scripts,
-                rest.next..end,
-                &rest.policies,
-                runtime,
-            );
+            self.execute_scripts(rest, rest.next..end, runtime, time.is_some());
+            if rest.scripts.modules.is_some() {
+                rest.waiting = Some(ParserWait::Modules);
+                return false;
+            }
             rest.next = end;
             runtime.fire_sheet_events(&mut arrived);
             if time.is_some_and(|limit| started.elapsed() >= limit) {
@@ -4195,6 +4198,7 @@ impl Browser {
             });
         }
         let scripts = PageScripts {
+            modules: None,
             all: script_sources,
             client: script_client,
             blocking: blocking_scripts,
@@ -7838,14 +7842,15 @@ impl Browser {
     // script was written
     fn execute_scripts(
         &self,
-        page: &AppUrl,
-        html: Option<&str>,
-        scripts: &PageScripts,
-        // which of them to run now
+        rest: &mut Unfinished,
         run: std::ops::Range<usize>,
-        policies: &Policies,
         runtime: &mut ScriptRuntime,
+        can_yield: bool,
     ) {
+        let page = &rest.url;
+        let html = rest.html.as_deref();
+        let scripts = &mut rest.scripts;
+        let policies = &rest.policies;
         let base = &{
             let document = runtime.document();
             let document = document.borrow();
@@ -7859,6 +7864,11 @@ impl Browser {
             page: self.web_origin(page),
             failed: false,
         };
+        if let Some(downloads) = &mut scripts.modules
+            && !downloads.poll(runtime, &mut module_loader, can_yield)
+        {
+            return;
+        }
         let blocking = scripts.blocking;
         for index in run {
             let PageScript {
@@ -7897,6 +7907,7 @@ impl Browser {
                 nonce: nonce.as_deref(),
                 parser_inserted: true,
             };
+            let places_before = scripts.places.get();
             if let Some(html) = html {
                 let origin = match source {
                     ScriptSource::Inline(text) | ScriptSource::InlineModule(text) => {
@@ -7924,15 +7935,30 @@ impl Browser {
             }
             let classic = matches!(source, ScriptSource::Inline(_) | ScriptSource::External(_));
             runtime.set_current_script(classic.then_some(*node));
-            module_loader.failed = false;
+            if scripts.modules.is_none() {
+                module_loader.failed = false;
+            }
             if index < blocking {
                 runtime.begin_markup_script(*node);
             }
-            let loaded =
-                Self::run_page_script(base, source, element, asks, &mut module_loader, runtime);
+            let deferred =
+                scripts.modules.is_some() || (can_yield && *order == ScriptOrder::Deferred);
+            let loaded = Self::run_page_script(
+                base,
+                source,
+                element,
+                asks,
+                &mut module_loader,
+                runtime,
+                deferred.then_some(&mut scripts.modules),
+            );
             runtime.set_current_script(None);
             runtime.clear_script_origin();
             runtime.end_markup_script();
+            if scripts.modules.is_some() {
+                scripts.places.set(places_before);
+                return;
+            }
             if matches!(
                 source,
                 ScriptSource::External(_) | ScriptSource::ExternalModule(_)
@@ -7952,8 +7978,11 @@ impl Browser {
         asks: ElementLoad,
         module_loader: &mut ModuleLoader,
         runtime: &mut ScriptRuntime,
+        pending: Option<&mut Option<Box<ModuleDownloads>>>,
     ) -> bool {
-        match Self::execute_script(base, source, element, asks, module_loader, runtime) {
+        let result =
+            Self::execute_script(base, source, element, asks, module_loader, runtime, pending);
+        match result {
             Ok(ran) => ran && !module_loader.failed,
             Err(error) => {
                 runtime.report(format!("script failed to load: {error}"));
@@ -7970,7 +7999,14 @@ impl Browser {
         asks: ElementLoad,
         module_loader: &mut ModuleLoader,
         runtime: &mut ScriptRuntime,
+        mut pending: Option<&mut Option<Box<ModuleDownloads>>>,
     ) -> Result<bool, NavigationError> {
+        if let Some(downloads) = pending.as_deref_mut().and_then(Option::take) {
+            return runtime
+                .execute_downloaded_module(*downloads, module_loader)
+                .map(|()| true)
+                .map_err(|error| NavigationError::Script(error.to_string()));
+        }
         let policies = module_loader.policies;
         let check = match source {
             ScriptSource::Inline(text)
@@ -8033,7 +8069,7 @@ impl Browser {
             }
             ScriptSource::InlineModule(source) => {
                 let key = runtime.inline_module_key();
-                runtime.execute_module_reporting(source, base.clone(), Some(key), module_loader)
+                runtime.run_page_module(source, base.clone(), Some(key), module_loader, pending)
             }
             ScriptSource::ExternalModule(reference) => {
                 let (loaded_url, key, resource) = if let Some((mime_type, body)) =
@@ -8055,7 +8091,7 @@ impl Browser {
                 }
                 let source = String::from_utf8(resource.body)
                     .map_err(|_| NavigationError::InvalidUtf8(loaded_url.path().to_string()))?;
-                runtime.execute_module_reporting(&source, loaded_url, key, module_loader)
+                runtime.run_page_module(&source, loaded_url, key, module_loader, pending)
             }
         };
         ran.map(|()| true)
@@ -8255,6 +8291,7 @@ impl AsyncScript {
             self.asks.clone(),
             &mut loader,
             runtime,
+            None,
         );
         runtime.set_current_script(None);
         runtime.clear_script_origin();
@@ -8389,11 +8426,26 @@ pub(crate) struct ModuleLoader<'a> {
 }
 
 impl ModuleLoader<'_> {
+    pub(crate) fn load_requested_script(
+        &mut self,
+        client: &(AppUrl, &'static str),
+        reference: &str,
+    ) -> Result<(AppUrl, String), crate::script::ScriptError> {
+        let asks = ElementLoad::default().module().requested_by(client);
+        let loaded = self.load(&client.0, reference, &ImportKind::Script, asks);
+        self.failed |= loaded.is_err();
+        let (url, bytes) = loaded?;
+        let source = String::from_utf8(bytes)
+            .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
+        Ok((url, source))
+    }
+
     fn load(
         &self,
         referrer: &AppUrl,
         reference: &str,
         kind: &ImportKind,
+        asks: ElementLoad,
     ) -> Result<(AppUrl, Vec<u8>), crate::script::ScriptError> {
         if let ImportKind::Unsupported(other) = kind {
             return Err(runtime_error(format!(
@@ -8409,7 +8461,7 @@ impl ModuleLoader<'_> {
             self.provider,
             self.page.as_deref(),
             &url,
-            &ElementLoad::default().module().imported_by(referrer),
+            &asks,
             Some("Script"),
         )
         .map_err(|error| match error {
@@ -8435,7 +8487,7 @@ impl ModuleLoader<'_> {
 }
 
 impl ModuleSourceLoader for ModuleLoader<'_> {
-    fn read_ahead(&self, referrer: &AppUrl, reference: &str) -> bool {
+    fn read_ahead(&self, referrer: &AppUrl, reference: &str) -> Option<u64> {
         if let Ok(url) = referrer.resolve(reference)
             && url.is_web()
             && let check = self.policies.url(
@@ -8446,9 +8498,9 @@ impl ModuleSourceLoader for ModuleLoader<'_> {
             && check.is_ok()
         {
             let asks = ElementLoad::default().module().imported_by(referrer);
-            return read_element_ahead(self.provider, self.page.as_deref(), &url, &asks).is_some();
+            return read_element_ahead(self.provider, self.page.as_deref(), &url, &asks);
         }
-        false
+        None
     }
 
     fn load_module(
@@ -8456,10 +8508,7 @@ impl ModuleSourceLoader for ModuleLoader<'_> {
         referrer: &AppUrl,
         reference: &str,
     ) -> Result<(AppUrl, String), crate::script::ScriptError> {
-        let (url, bytes) = self.load_module_bytes(referrer, reference, &ImportKind::Script)?;
-        let source = String::from_utf8(bytes)
-            .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
-        Ok((url, source))
+        self.load_requested_script(&(referrer.clone(), ""), reference)
     }
 
     fn load_module_bytes(
@@ -8468,7 +8517,12 @@ impl ModuleSourceLoader for ModuleLoader<'_> {
         reference: &str,
         kind: &ImportKind,
     ) -> Result<(AppUrl, Vec<u8>), crate::script::ScriptError> {
-        let loaded = self.load(referrer, reference, kind);
+        let loaded = self.load(
+            referrer,
+            reference,
+            kind,
+            ElementLoad::default().module().imported_by(referrer),
+        );
         self.failed |= loaded.is_err();
         loaded
     }
