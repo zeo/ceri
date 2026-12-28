@@ -618,6 +618,186 @@ mod css_cascade_and_selectors {
     use super::*;
 
     #[test]
+    fn supports_all_and_rejects_non_keyword_resets() {
+        assert_script_pass(
+            r#"<!doctype html><style>
+                @layer base { main { width:210px } }
+                @supports not (all:revert-layer) { main { width:105px } }
+                div { width:73px; all:bogus }
+                span { direction:rtl; unicode-bidi:isolate; --token:one; all:initial }
+            </style><main><div></div><span></span></main>
+            <p id="out"></p><script>
+                const css = getComputedStyle(document.querySelector("span"));
+                const values = [CSS.supports("all", "revert-layer"), CSS.supports("(all: initial)"),
+                    CSS.supports("all", "bogus"), document.querySelector("main").offsetWidth,
+                    document.querySelector("div").offsetWidth, css.direction,
+                    css.unicodeBidi, css.getPropertyValue("--token").trim()].join();
+                document.getElementById("out").textContent =
+                    values === "true,true,false,210,73,rtl,isolate,one" ? "PASS" : values;
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn layer_rollback_discards_a_whole_layer_and_repeats_until_a_value_wins() {
+        assert_script_pass(
+            r#"<!doctype html><style>
+                @layer base, theme, app;
+                @layer base { div { width:110px; height:12px; --gap:11px; margin:4px 6px } }
+                @layer theme {
+                    div { width:220px; --gap:22px; margin:10px 12px }
+                    .same { width:Revert-Layer; margin-left:revert-layer }
+                }
+                @layer app {
+                    div { width:330px; height:30px; --gap:33px }
+                    .same, .chain { width:revert-layer; --gap:revert-layer }
+                    .reset { all:revert-layer; height:44px }
+                }
+                div { width:revert-layer }
+            </style><div class="same"></div><div class="chain"></div><div class="reset"></div>
+            <p id="out"></p><script>
+                const result = () => [...document.querySelectorAll("div")].map(e => {
+                    const css = getComputedStyle(e);
+                    return [e.offsetWidth, e.offsetHeight, css.getPropertyValue("--gap").trim(), css.marginLeft].join();
+                }).join("|");
+                const a = result();
+                document.querySelector("div").className = "chain";
+                const b = result();
+                document.getElementById("out").textContent =
+                    a === "110,30,22px,6px|220,30,22px,12px|220,44,33px,12px" &&
+                    b === "220,30,22px,12px|220,30,22px,12px|220,44,33px,12px" ? "PASS" : a + " " + b;
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn component_rules_roll_back_within_the_tree_that_matched_them() {
+        assert_script_pass(
+            r#"<!doctype html><style>
+                @layer base { x-panel::part(body) {display:block;width:113px;padding:1px 5px} }
+                @layer theme { x-panel::part(body) {width:154px;width:revert-layer;padding-left:revert-layer} }
+            </style>
+            <x-panel><section>Slotted</section></x-panel><p id="out"></p>
+            <script>
+                const host = document.querySelector("x-panel");
+                const root = host.attachShadow({mode:"open"});
+                root.innerHTML = '<style>' +
+                    '@layer base { :host{display:block;width:318px} div{width:91px} ::slotted(section){width:136px;padding:3px 4px} }' +
+                    '@layer theme { :host{width:356px;width:revert-layer} div{width:var(--measure,revert-layer)}' +
+                    ' ::slotted(section){width:135px;width:revert-layer;padding-left:revert-layer} }</style>' +
+                    '<div>Own</div><div part="body">Part</div><slot></slot>';
+                const read = () => [host,root.querySelector("div"),root.querySelector("[part]"),
+                    document.querySelector("section")].map(node => node.offsetWidth).join();
+                const before = read();
+                host.style.setProperty("--measure", "143px");
+                const after = read();
+                host.style.removeProperty("--measure");
+                const again = read();
+                document.getElementById("out").textContent =
+                    before === "318,91,123,144" && after === "318,143,123,144" && again === before
+                        ? "PASS" : [before,after,again].join("/");
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn variable_rollbacks_follow_ancestor_changes_and_keep_independent_layers() {
+        assert_script_pass(
+            r#"<!doctype html><style>
+                @layer base, theme, app;
+                @layer base {
+                    .wide {width:215px}
+                    .narrow {width:115px}
+                    section {height:29px; margin:4px 5px}
+                    section::before {content:'x';display:inline-block;width:64px}
+                }
+                @layer theme {
+                    section {width:var(--preferred,revert-layer);margin:12px}
+                }
+                @layer app {
+                    section {width:var(--size,var(--other,revert-layer));margin-left:var(--offset,revert-layer)}
+                    section::before {width:var(--size,revert-layer)}
+                    .reset {all:var(--reset,revert-layer)}
+                    .sides {margin:var(--sides,revert-layer)}
+                }
+            </style><main><section class="wide"></section><section class="narrow" style="width:var(--size,revert-layer)"></section>
+                <section class="wide reset"></section><section class="narrow sides"></section></main>
+            <p id="out"></p><script>
+                const root = document.querySelector("main");
+                function check(expected) {
+                    const nodes = Array.from(root.children);
+                    const values = nodes.map(n => [n.offsetWidth,getComputedStyle(n).marginLeft].join("/"));
+                    values.push(getComputedStyle(nodes[0],"::before").width, nodes[2].offsetHeight);
+                    if (values.join() !== expected) throw new Error(values.join());
+                }
+                try {
+                    check("215/12px,115/12px,215/12px,115/12px,64px,29");
+                    root.style.cssText = "--size:146px;--preferred:135px;--sides:14px 20px;--offset:22px";
+                    check("146/22px,146/22px,135/12px,146/20px,146px,29");
+                    root.style.cssText = "--preferred:128px";
+                    check("128/12px,128/12px,128/12px,128/12px,64px,29");
+                    root.removeAttribute("style");
+                    check("215/12px,115/12px,215/12px,115/12px,64px,29");
+                    document.getElementById("out").textContent = "PASS";
+                } catch (e) { document.getElementById("out").textContent = String(e) }
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn variable_revert_restores_custom_properties_and_the_user_agent_style() {
+        assert_script_pass(
+            r#"<!doctype html><style>
+                @layer base { main {--length:123px;} }
+                @layer app {
+                    main {--length:var(--none,revert-layer);width:var(--length)}
+                    span {--absent:var(--none,revert);display:block;display:var(--none,revert)}
+                }
+            </style><main><span></span></main>
+            <p id="out"></p><script>
+                const main = document.querySelector("main");
+                const span = getComputedStyle(document.querySelector("span"));
+                const values = [getComputedStyle(main).getPropertyValue("--length").trim(),
+                    main.offsetWidth, span.display, span.getPropertyValue("--absent").trim()].join();
+                document.getElementById("out").textContent = values === "123px,123,inline," ? "PASS" : values;
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn important_layer_rollback_and_inline_styles_use_distinct_boundaries() {
+        assert_script_pass(
+            r#"<!doctype html><style>
+                main { width:500px }
+                @layer one {
+                    div { width:110px }
+                    .first { width:revert-layer!important }
+                }
+                @layer two {
+                    .second { width:revert-layer!important }
+                    .inline { width:220px!important }
+                }
+                @layer three { div { width:330px } .second, .first { width:77px!important } }
+                div { width:310px; height:39px }
+                .reset { width:revert-layer!important }
+                .inline { width:90px!important }
+                article { display:flex; all:revert-layer }
+            </style><main>
+                <div class="first"></div><div class="second"></div>
+                <div class="inline" style="width:revert-layer!important"></div>
+                <div class="reset" style="width:72px"></div>
+                <div style="width:90px; all:revert-layer; height:19px"></div>
+                <div style="width:91px; width:revert-layer"></div>
+                <article></article>
+            </main><p id="out"></p><script>
+                const sizes = [...document.querySelectorAll("main>*")].map(e => e.offsetWidth+"x"+e.offsetHeight).join();
+                document.getElementById("out").textContent =
+                    sizes === "500x39,110x39,220x39,330x39,310x19,310x39,500x0" ? "PASS" : sizes;
+            </script>"#,
+        );
+    }
+
+    #[test]
     fn cascade_layers_important_reversal_and_unlayered_precedence() {
         assert_script_pass(
             r#"<style>

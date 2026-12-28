@@ -9117,6 +9117,8 @@ pub struct Stylesheet {
     has_generated_content: bool,
     has_css_counters: bool,
     has_attr_functions: bool,
+    has_rollback: bool,
+    has_variable_rollback: bool,
     has_replacing_content: bool,
     has_registered_properties: bool,
     has_scroll_timelines: bool,
@@ -11938,6 +11940,12 @@ impl Stylesheet {
                 matches!(declaration.property.as_str(), "direction" | "unicode-bidi")
             })
         });
+        let has_rollback = rules.iter().any(|rule| rule.rolls_back);
+        let has_variable_rollback = rules.iter().any(|rule| {
+            rule.declarations
+                .iter()
+                .any(|decl| variable_rollback(&decl.value))
+        });
         let has_css_counters = rules_use_css_counters(&rules);
         let has_attr_functions = rules.iter().any(|rule| {
             rule.declarations.iter().any(|declaration| {
@@ -11992,6 +12000,8 @@ impl Stylesheet {
             has_generated_content,
             has_css_counters,
             has_attr_functions,
+            has_rollback,
+            has_variable_rollback,
             has_replacing_content,
             has_registered_properties,
             has_scroll_timelines,
@@ -13233,7 +13243,7 @@ impl Stylesheet {
                 .registered_property(document, name)
                 .and_then(|reg| reg.initial_value.clone());
         }
-        if has_regs {
+        if has_regs || self.has_variable_rollback {
             let mut probe_state = state.clone();
             self.populate_custom_properties(document, &mut probe_state);
             let map = inherited_custom_properties(&probe_state, document, node)?;
@@ -13727,7 +13737,10 @@ impl Stylesheet {
             || document.element(node).is_some_and(|element| {
                 self.may_declare_custom_property(document, node, element, state)
             });
-        let cascaded = check.then(|| self.cascaded_values(document, node, None, state));
+        let cascaded = check.then(|| {
+            let memo_live = STYLE_MEMO.with(|memo| memo.borrow().is_some());
+            self.cascaded_values_with_memo(document, node, None, state, memo_live, Some(inherited))
+        });
         if container_queries_asked() != asked || check && self.kept_cascade_asked_container(node) {
             custom.sized_by_containers.insert(node);
         }
@@ -13806,7 +13819,10 @@ impl Stylesheet {
             || document.element(node).is_some_and(|element| {
                 self.may_declare_custom_property(document, node, element, state)
             });
-        let cascaded = check.then(|| self.cascaded_values(document, node, None, state));
+        let cascaded = check.then(|| {
+            let memo_live = STYLE_MEMO.with(|memo| memo.borrow().is_some());
+            self.cascaded_values_with_memo(document, node, None, state, memo_live, Some(inherited))
+        });
         if container_queries_asked() != asked || check && self.kept_cascade_asked_container(node) {
             custom.sized_by_containers.insert(node);
         }
@@ -14179,6 +14195,7 @@ impl Stylesheet {
             context.pseudo,
             context.state,
             true,
+            None,
         );
         let custom_map = inherited_custom_map(context.state, context.document, context.node);
         let custom_properties = custom_map.map(|map| &**map);
@@ -14621,6 +14638,7 @@ impl Stylesheet {
         // all resets every declaration beneath it, so only those that outrank it remain
         if let Some(index) = all_index {
             let (_, rank, order, _, value) = values.swap_remove(index);
+            let bidi = (style.rtl, style.unicode_bidi);
             apply_all_reset(
                 &mut style,
                 value,
@@ -14629,9 +14647,10 @@ impl Stylesheet {
                 parent_weight,
                 parent_text_value,
             );
+            (style.rtl, style.unicode_bidi) = bidi;
             scheme_scope.sync(style.color_scheme.resolve(state.color_scheme));
-            values.retain(|&(_, other_rank, other_order, _, _)| {
-                (other_rank, other_order) > (rank, order)
+            values.retain(|&(_, other_rank, other_order, property, _)| {
+                !affected_by_all(property) || (other_rank, other_order) > (rank, order)
             });
             // resolve canvastext after any color-scheme that outranks the reset
             if css_wide_keyword(value) == Some("initial") {
@@ -15866,30 +15885,19 @@ impl Stylesheet {
         matched.into_iter().map(|(_, rule)| rule).collect()
     }
 
-    // the winning declaration of each property among the rules that match, borrowed from
-    // this sheet
     fn borrowed_declarations<'a>(
         &'a self,
-        element: &Element,
-        document: &Document,
-        node: NodeId,
-        pseudo: Option<PseudoElement>,
-        state: &StyleState,
-        host_only: bool,
-    ) -> HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)> {
-        let mut values = HashMap::default();
-        self.collect_declarations(
-            CascadeTarget {
-                element,
-                document,
-                node,
-                pseudo,
-                state,
-                host_only,
-            },
-            &mut values,
+        target: CascadeTarget<'_>,
+        variables: Option<CustomPropsRef<'_>>,
+    ) -> BorrowedCascade<'a> {
+        let mut matched = Vec::new();
+        self.collect_matched_rules(
+            target,
+            ancestor_bloom(target.document, target.node),
+            true,
+            &mut matched,
         );
-        values
+        self.matched_declarations(self, &matched, Vec::new(), None, variables)
     }
 
     fn collect_matched_rules(
@@ -16041,152 +16049,106 @@ impl Stylesheet {
         });
     }
 
-    // adds the declarations of matching rules, keeping whichever wins the cascade
-    fn collect_declarations<'a>(
-        &'a self,
-        target: CascadeTarget<'_>,
-        values: &mut HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>,
-    ) {
-        let ancestors = ancestor_bloom(target.document, target.node);
-        self.collect_declarations_with_bloom(target, ancestors, values);
+    fn matched_rule<'a>(&'a self, ua: &'a Self, key: &MatchedRuleKey) -> &'a Rule {
+        let sheet = if key.author { self } else { ua };
+        &sheet.rules[key.rule as usize]
     }
 
-    fn collect_declarations_with_bloom<'a>(
+    fn needs_rollback(&self, ua: &Self, matched: &[MatchedRuleKey], inline: Option<&str>) -> bool {
+        inline.is_some_and(|text| contains_ascii_ci(text, b"revert"))
+            || (self.has_rollback || ua.has_rollback)
+                && matched
+                    .iter()
+                    .any(|key| self.matched_rule(ua, key).rolls_back)
+    }
+
+    fn matched_declarations<'a>(
         &'a self,
-        target: CascadeTarget<'_>,
-        ancestors: u128,
-        values: &mut HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>,
-    ) {
-        let CascadeTarget {
-            element,
-            document,
-            node,
-            pseudo,
-            state,
-            host_only,
-        } = target;
-        let is_root = is_root_element(document, node, state);
-        let elem_bloom = element.class_bloom();
-        let active_flags = active_state_flags(state);
-        if let Some(buckets) = self.indexes.index.buckets(pseudo) {
-            buckets.for_each_candidate(element, is_root, |entry| {
-                if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
-                    return;
-                }
-                let Some(rule) = self.rules.get(entry.rule as usize) else {
-                    return;
-                };
-                let selector = &rule.selectors[entry.selector_index()];
-                if host_only && !selector.names_host() {
-                    return;
-                }
-                if !rule.applies(self, document, node, state) {
-                    return;
-                }
-                let proximity = if rule.scopes == 0 {
-                    let ok = if pseudo.is_none() {
-                        selector.matches_part_element(
-                            selector.parts.len() - 1,
-                            element,
-                            document,
-                            node,
-                            state,
-                        )
-                    } else {
-                        selector.matches_checked_element(element, document, node, pseudo, state)
-                    };
-                    if !ok {
-                        return;
-                    }
-                    0
-                } else {
-                    let Some(hops) = match_scoped_rule(
-                        &self.scope_chains[rule.scopes as usize - 1],
-                        selector,
-                        document,
-                        node,
-                        pseudo,
-                        state,
-                    ) else {
-                        return;
-                    };
-                    scope_proximity_bits(hops)
-                };
-                let specificity = selector.specificity();
-                push_rule_declarations(rule, specificity, proximity, values);
-            });
+        ua: &'a Self,
+        matched: &[MatchedRuleKey],
+        hints: Hints<'a>,
+        inline: Option<&str>,
+        variables: Option<CustomPropsRef<'_>>,
+    ) -> BorrowedCascade<'a> {
+        if variables.is_some() || self.needs_rollback(ua, matched, inline) {
+            return self.layered_declarations(ua, matched, hints, inline, variables);
         }
-        if self.indexes.index.has_fallback_pseudos
-            && let Some(buckets) = self.indexes.index.wildcard_buckets(pseudo)
-        {
-            self.collect_declarations_in_buckets(
-                buckets,
-                target,
-                is_root,
-                elem_bloom,
-                ancestors,
-                active_flags,
-                values,
+        let mut values = HashMap::with_capacity_and_hasher(matched.len() * 4, Default::default());
+        for key in matched {
+            push_rule_declarations(
+                self.matched_rule(ua, key),
+                key.specificity,
+                key.proximity,
+                &mut values,
             );
         }
+        // presentation attributes beat the user agent's rules and lose to every author rule
+        let author = Specificity(1 << LAYER_SHIFT, 0, 0);
+        for (property, value) in hints {
+            if values
+                .get(property)
+                .is_none_or(|current| current.0 < author)
+            {
+                values.insert(Cow::Borrowed(property), (PRESENTATION_HINT, 0, value));
+            }
+        }
+        if let Some(inline) = inline {
+            for (position, declaration) in parse_declarations_lossy(&without_comments(inline))
+                .into_iter()
+                .enumerate()
+            {
+                let specificity = if declaration.important {
+                    Specificity::INLINE_IMPORTANT
+                } else {
+                    Specificity::INLINE
+                };
+                let replace = values
+                    .get(declaration.property.as_str())
+                    .is_none_or(|current| specificity >= current.0);
+                if replace {
+                    values.insert(
+                        Cow::Owned(declaration.property),
+                        (
+                            specificity,
+                            INLINE_ORDER + position,
+                            Cow::Owned(declaration.value),
+                        ),
+                    );
+                }
+            }
+        }
+        values
     }
 
     #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn collect_declarations_in_buckets<'a>(
+    fn layered_declarations<'a>(
         &'a self,
-        buckets: &BucketSet,
-        target: CascadeTarget<'_>,
-        is_root: bool,
-        elem_bloom: u64,
-        ancestors: u128,
-        active_flags: u8,
-        values: &mut HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>,
-    ) {
-        let CascadeTarget {
-            element,
-            document,
-            node,
-            pseudo,
-            state,
-            host_only,
-        } = target;
-        buckets.for_each_candidate(element, is_root, |entry| {
-            if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
-                return;
+        ua: &'a Self,
+        matched: &[MatchedRuleKey],
+        hints: Hints<'a>,
+        inline: Option<&str>,
+        variables: Option<CustomPropsRef<'_>>,
+    ) -> BorrowedCascade<'a> {
+        let mut layers = LayeredDeclarations::default();
+        for key in matched {
+            let rule = self.matched_rule(ua, key);
+            for (position, decl) in rule.declarations.iter().enumerate() {
+                let rank = key.specificity.ranked(decl.important, rule.layer);
+                let order = key.proximity | (rule.order << 16) | position;
+                layers.add(Cow::Borrowed(decl), rank, order, variables);
             }
-            let Some(rule) = self.rules.get(entry.rule as usize) else {
-                return;
-            };
-            let selector = &rule.selectors[entry.selector_index()];
-            if host_only && !selector.names_host() {
-                return;
-            }
-            if !rule.applies(self, document, node, state) {
-                return;
-            }
-            let proximity = if rule.scopes == 0 {
-                if !selector.matches_checked_element(element, document, node, pseudo, state) {
-                    return;
-                }
-                0
-            } else {
-                let Some(hops) = match_scoped_rule(
-                    &self.scope_chains[rule.scopes as usize - 1],
-                    selector,
-                    document,
-                    node,
-                    pseudo,
-                    state,
-                ) else {
-                    return;
-                };
-                scope_proximity_bits(hops)
-            };
-            let specificity = selector.specificity();
-            push_rule_declarations(rule, specificity, proximity, values);
-        });
+        }
+        for (property, value) in hints {
+            layers
+                .entries
+                .entry(Cow::Borrowed(property))
+                .or_default()
+                .push((PRESENTATION_HINT, 0, value));
+        }
+        if let Some(text) = inline {
+            layers.inline(text, variables);
+        }
+        layers.finish()
     }
 
     pub(crate) fn set_tree_links(&mut self, links: Vec<(NodeId, String)>) {
@@ -16566,8 +16528,14 @@ impl Stylesheet {
         let prev_only = VT_ONLY_CHILD.with(|flag| flag.replace(only_child));
         let mut vt_state = state.clone();
         vt_state.clock = elapsed_ms;
-        let cascaded =
-            self.cascaded_values_with_memo(document, root_node, Some(pseudo), &vt_state, false);
+        let cascaded = self.cascaded_values_with_memo(
+            document,
+            root_node,
+            Some(pseudo),
+            &vt_state,
+            false,
+            None,
+        );
         let mut builder = AnimationBuilder::default();
         let mut has_explicit_duration = false;
         let mut has_explicit_delay = false;
@@ -18072,7 +18040,7 @@ impl Stylesheet {
         state: &StyleState,
     ) -> Rc<Cascade> {
         let memo_live = STYLE_MEMO.with(|memo| memo.borrow().is_some());
-        self.cascaded_values_with_memo(document, node, pseudo, state, memo_live)
+        self.cascaded_values_with_memo(document, node, pseudo, state, memo_live, None)
     }
 
     fn kept_cascade_asked_container(&self, node: NodeId) -> bool {
@@ -18126,12 +18094,9 @@ impl Stylesheet {
         pseudo: Option<PseudoElement>,
         state: &StyleState,
         memo_live: bool,
+        inherited: Option<&CustomMap>,
     ) -> Rc<Cascade> {
         let cascade = || Rc::new(self.cascade(document, node, pseudo, state));
-        if !memo_live {
-            crate::profile::count("style: cascade unkept, outside a style pass");
-            return cascade();
-        }
         let inline = if pseudo.is_none() {
             document
                 .element(node)
@@ -18140,9 +18105,34 @@ impl Stylesheet {
         } else {
             None
         };
+        let in_shadows = is_shadow_participant(document, node);
+        // a variable may start or stop falling back without any selector changing
+        let resolve = |values: Rc<Cascade>| {
+            if (self.has_variable_rollback
+                || in_shadows
+                || inline
+                    .is_some_and(|text| text.len() >= 16 && contains_ascii_ci(text, b"revert")))
+                && values.values().any(|(_, _, v)| variable_rollback(v))
+                && let Some(element) = document.element(node)
+            {
+                let target = CascadeTarget {
+                    element,
+                    document,
+                    node,
+                    pseudo,
+                    state,
+                    host_only: false,
+                };
+                return self.variable_cascade(target, inherited, &values);
+            }
+            values
+        };
+        if !memo_live {
+            crate::profile::count("style: cascade unkept, outside a style pass");
+            return resolve(cascade());
+        }
         let pseudo_key = pseudo_cache_key(pseudo);
         let key = (node, pseudo_key);
-        let in_shadows = is_shadow_participant(document, node);
         let cached = {
             let mut cascades = self.cascades.borrow_mut();
             let pass = STYLE_PASS.with(std::cell::Cell::get);
@@ -18235,7 +18225,7 @@ impl Stylesheet {
             if cfg!(feature = "recheck") {
                 assert_eq!(values, cascade(), "a kept cascade went stale");
             }
-            return values;
+            return resolve(values);
         }
         let asked = container_queries_asked();
         let values = self.cascade_shared(document, node, pseudo, state);
@@ -18251,7 +18241,51 @@ impl Stylesheet {
             false => &mut cascades.entries,
         };
         entries.insert(key, (inline.map(str::to_string), values.clone()));
-        values
+        drop(cascades);
+        resolve(values)
+    }
+
+    #[cold]
+    fn variable_cascade(
+        &self,
+        target: CascadeTarget<'_>,
+        inherited: Option<&CustomMap>,
+        values: &Cascade,
+    ) -> Rc<Cascade> {
+        let base =
+            inherited.or_else(|| inherited_custom_map(target.state, target.document, target.node));
+        let own = if let Some(parent) = inherited {
+            custom_map(parent, &declared_custom_properties(Some(values)))
+        } else if target.pseudo.is_some() {
+            with_own_custom_properties(values, base, target.state.custom_properties.id())
+        } else {
+            None
+        };
+        let properties = CustomPropsRef::Props(
+            own.as_deref()
+                .or_else(|| base.map(|v| &**v))
+                .unwrap_or(&EMPTY_PROPS),
+        );
+        self.share_matched_cascade(target, target.hints(), Some(properties))
+    }
+
+    fn share_matched_cascade(
+        &self,
+        target: CascadeTarget<'_>,
+        hints: Hints<'_>,
+        variables: Option<CustomPropsRef<'_>>,
+    ) -> Rc<Cascade> {
+        with_user_agent_sheet(|ua| {
+            if is_shadow_participant(target.document, target.node) {
+                self.with_borrowed_shadow_cascade(ua, target, variables, |values| {
+                    share_shadow_cascade(&mut self.cascades.borrow_mut().shared, values)
+                })
+            } else {
+                self.with_borrowed_cascade(ua, target, hints, variables, |values| {
+                    share_borrowed_cascade(&mut self.cascades.borrow_mut().shared, values)
+                })
+            }
+        })
     }
 
     fn cascade_shared(
@@ -18291,6 +18325,11 @@ impl Stylesheet {
                 });
                 ua.collect_matched_rules(target, ancestors, false, &mut matched);
                 self.collect_matched_rules(target, ancestors, true, &mut matched);
+                if inline.is_some() && self.needs_rollback(ua, &matched, inline) {
+                    let values = self.layered_declarations(ua, &matched, Vec::new(), inline, None);
+                    MATCHED_SCRATCH.with(|buf| *buf.borrow_mut() = matched);
+                    return share_borrowed_cascade(&mut self.cascades.borrow_mut().shared, values);
+                }
                 use std::hash::{Hash, Hasher};
                 let mut hasher = crate::hashing::Fast::default();
                 matched.as_slice().hash(&mut hasher);
@@ -18322,23 +18361,8 @@ impl Stylesheet {
                         found
                     }
                     None => {
-                        let mut values: BorrowedCascade<'_> = HashMap::with_capacity_and_hasher(
-                            matched.len() * 4,
-                            Default::default(),
-                        );
-                        for key in &matched {
-                            let rule = if key.author {
-                                &self.rules[key.rule as usize]
-                            } else {
-                                &ua.rules[key.rule as usize]
-                            };
-                            push_rule_declarations(
-                                rule,
-                                key.specificity,
-                                key.proximity,
-                                &mut values,
-                            );
-                        }
+                        let values =
+                            self.matched_declarations(ua, &matched, Vec::new(), None, None);
                         let mut cascades = self.cascades.borrow_mut();
                         let cascade = share_borrowed_cascade(&mut cascades.shared, values);
                         if cascades.rule_sets.len() >= 16_384 {
@@ -18393,27 +18417,7 @@ impl Stylesheet {
                 }
             });
         }
-        with_user_agent_sheet(|ua| {
-            if shadow {
-                self.with_borrowed_shadow_cascade(
-                    ua,
-                    element,
-                    document,
-                    node,
-                    pseudo,
-                    state,
-                    |values| {
-                        let mut cascades = self.cascades.borrow_mut();
-                        share_shadow_cascade(&mut cascades.shared, values)
-                    },
-                )
-            } else {
-                self.with_borrowed_cascade(ua, target, hints, |values| {
-                    let mut cascades = self.cascades.borrow_mut();
-                    share_borrowed_cascade(&mut cascades.shared, values)
-                })
-            }
-        })
+        self.share_matched_cascade(target, hints, None)
     }
 
     fn cascade(
@@ -18428,34 +18432,26 @@ impl Stylesheet {
         let Some(element) = document.element(node) else {
             return HashMap::default();
         };
+        let target = CascadeTarget {
+            element,
+            document,
+            node,
+            pseudo,
+            state,
+            host_only: false,
+        };
         with_user_agent_sheet(|ua| {
             if is_shadow_participant(document, node) {
-                self.with_borrowed_shadow_cascade(
-                    ua,
-                    element,
-                    document,
-                    node,
-                    pseudo,
-                    state,
-                    |values| {
-                        values
-                            .into_iter()
-                            .map(|(property, (_, rank, order, value))| {
-                                (property.into_owned(), (rank, order, value.into_owned()))
-                            })
-                            .collect()
-                    },
-                )
+                self.with_borrowed_shadow_cascade(ua, target, None, |values| {
+                    values
+                        .into_iter()
+                        .map(|(property, (_, rank, order, value))| {
+                            (property.into_owned(), (rank, order, value.into_owned()))
+                        })
+                        .collect()
+                })
             } else {
-                let target = CascadeTarget {
-                    element,
-                    document,
-                    node,
-                    pseudo,
-                    state,
-                    host_only: false,
-                };
-                self.with_borrowed_cascade(ua, target, target.hints(), |values| {
+                self.with_borrowed_cascade(ua, target, target.hints(), None, |values| {
                     values
                         .into_iter()
                         .map(|(property, (rank, order, value))| {
@@ -18467,17 +18463,20 @@ impl Stylesheet {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn collect_slotted_declarations<'a>(
+    fn slotted_declarations<'a>(
         &'a self,
-        document: &Document,
-        nodes: (NodeId, NodeId),
-        pseudo: Option<PseudoElement>,
-        state: &StyleState,
-        depth: u32,
-        out: &mut ShadowCascade<'a>,
-    ) {
-        let (slotted, slot) = nodes;
+        target: CascadeTarget<'_>,
+        slot: NodeId,
+        variables: Option<CustomPropsRef<'_>>,
+    ) -> BorrowedCascade<'a> {
+        let CascadeTarget {
+            document,
+            node: slotted,
+            pseudo,
+            state,
+            ..
+        } = target;
+        let mut matched = Vec::new();
         for &(rule_idx, sel_idx) in &self.slotted_selectors {
             let Some(rule) = self.rules.get(rule_idx as usize) else {
                 continue;
@@ -18503,32 +18502,31 @@ impl Stylesheet {
                 };
                 scope_proximity_bits(hops)
             };
-            let specificity = selector.specificity();
-            for (position, declaration) in rule.declarations.iter().enumerate() {
-                insert_shadow_declaration(
-                    out,
-                    Cow::Borrowed(&declaration.property),
-                    depth,
-                    specificity.ranked(declaration.important, rule.layer),
-                    proximity | (rule.order << 16) | position,
-                    Cow::Borrowed(&declaration.value),
-                );
-            }
+            matched.push(MatchedRuleKey {
+                author: true,
+                rule: rule_idx,
+                specificity: selector.specificity(),
+                proximity,
+            });
         }
+        self.matched_declarations(self, &matched, Vec::new(), None, variables)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn collect_part_declarations<'a>(
+    fn part_declarations<'a>(
         &'a self,
-        document: &Document,
-        part_node: NodeId,
+        target: CascadeTarget<'_>,
         host: NodeId,
         exposed_parts: &[&str],
-        pseudo: Option<PseudoElement>,
-        state: &StyleState,
-        depth: u32,
-        out: &mut ShadowCascade<'a>,
-    ) {
+        variables: Option<CustomPropsRef<'_>>,
+    ) -> BorrowedCascade<'a> {
+        let CascadeTarget {
+            document,
+            node: part_node,
+            pseudo,
+            state,
+            ..
+        } = target;
+        let mut matched = Vec::new();
         for &(rule_idx, sel_idx) in &self.part_selectors {
             let Some(rule) = self.rules.get(rule_idx as usize) else {
                 continue;
@@ -18570,31 +18568,30 @@ impl Stylesheet {
                 };
                 scope_proximity_bits(hops)
             };
-            let specificity = selector.specificity();
-            for (position, declaration) in rule.declarations.iter().enumerate() {
-                insert_shadow_declaration(
-                    out,
-                    Cow::Borrowed(&declaration.property),
-                    depth,
-                    specificity.ranked(declaration.important, rule.layer),
-                    proximity | (rule.order << 16) | position,
-                    Cow::Borrowed(&declaration.value),
-                );
-            }
+            matched.push(MatchedRuleKey {
+                author: true,
+                rule: rule_idx,
+                specificity: selector.specificity(),
+                proximity,
+            });
         }
+        self.matched_declarations(self, &matched, Vec::new(), None, variables)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn with_borrowed_shadow_cascade<R>(
         &self,
         ua: &Stylesheet,
-        element: &Element,
-        document: &Document,
-        node: NodeId,
-        pseudo: Option<PseudoElement>,
-        state: &StyleState,
+        target: CascadeTarget<'_>,
+        variables: Option<CustomPropsRef<'_>>,
         read: impl FnOnce(ShadowCascade<'_>) -> R,
     ) -> R {
+        let CascadeTarget {
+            element,
+            document,
+            node,
+            pseudo,
+            ..
+        } = target;
         let root = document.tree_root(node);
         let node_depth = document.shadow_depth(node);
         let in_shadow = document.shadow_host(root).is_some();
@@ -18606,70 +18603,36 @@ impl Stylesheet {
         let slots = self.slots_with_rules(document, node);
         let parts = self.trees_naming_part(document, node, element);
         let mut scoped = ShadowCascade::default();
-        // user agent rules sit below every author declaration regardless of shadow depth
-        for (property, (spec, order, value)) in
-            ua.borrowed_declarations(element, document, node, pseudo, state, false)
+        merge_shadow_declarations(&mut scoped, 0, ua.borrowed_declarations(target, None));
+        if let Some(sheet) = tree_sheet
+            .as_deref()
+            .or_else(|| (!in_shadow).then_some(self))
         {
-            insert_shadow_declaration(&mut scoped, property, 0, spec, order, value);
+            merge_shadow_declarations(
+                &mut scoped,
+                node_depth,
+                sheet.borrowed_declarations(target, variables),
+            );
         }
-        if in_shadow {
-            if let Some(sheet) = &tree_sheet {
-                for (property, (spec, order, value)) in
-                    sheet.borrowed_declarations(element, document, node, pseudo, state, false)
-                {
-                    insert_shadow_declaration(
-                        &mut scoped,
-                        property,
-                        node_depth,
-                        spec,
-                        order,
-                        value,
-                    );
-                }
-            }
-        } else {
-            for (property, (spec, order, value)) in
-                self.borrowed_declarations(element, document, node, pseudo, state, false)
-            {
-                insert_shadow_declaration(&mut scoped, property, 0, spec, order, value);
-            }
-        }
-        // :host rules inside a host's shadow root belong to the inner shadow context
         if let Some(sheet) = &host_sheet {
-            for (property, (spec, order, value)) in
-                sheet.borrowed_declarations(element, document, node, pseudo, state, true)
-            {
-                insert_shadow_declaration(
-                    &mut scoped,
-                    property,
-                    node_depth + 1,
-                    spec,
-                    order,
-                    value,
-                );
-            }
+            let host = CascadeTarget {
+                host_only: true,
+                ..target
+            };
+            merge_shadow_declarations(
+                &mut scoped,
+                node_depth + 1,
+                sheet.borrowed_declarations(host, variables),
+            );
         }
         for (slot, sheet) in &slots {
-            sheet.collect_slotted_declarations(
-                document,
-                (node, *slot),
-                pseudo,
-                state,
-                document.shadow_depth(*slot),
-                &mut scoped,
-            );
+            let declarations = sheet.slotted_declarations(target, *slot, variables);
+            merge_shadow_declarations(&mut scoped, document.shadow_depth(*slot), declarations);
         }
         for (host, exposed, sheet) in &parts {
-            sheet.as_deref().unwrap_or(self).collect_part_declarations(
-                document,
-                node,
-                *host,
-                exposed,
-                pseudo,
-                state,
-                document.shadow_depth(*host),
-                &mut scoped,
-            );
+            let sheet = sheet.as_deref().unwrap_or(self);
+            let declarations = sheet.part_declarations(target, *host, exposed, variables);
+            merge_shadow_declarations(&mut scoped, document.shadow_depth(*host), declarations);
         }
         // presentation attributes beat user agent rules and lose to author rules
         if pseudo.is_none() {
@@ -18690,6 +18653,12 @@ impl Stylesheet {
             .attr("style")
             .filter(|_| pseudo.is_none() && !document.style_blocked(node))
         {
+            if contains_ascii_ci(inline, b"revert") {
+                let mut layers = LayeredDeclarations::default();
+                layers.inline(inline, variables);
+                merge_shadow_declarations(&mut scoped, node_depth, layers.finish());
+                return read(scoped);
+            }
             for (position, declaration) in parse_declarations_lossy(&without_comments(inline))
                 .into_iter()
                 .enumerate()
@@ -18777,6 +18746,7 @@ impl Stylesheet {
         ua: &Stylesheet,
         target: CascadeTarget<'_>,
         hints: Hints<'_>,
+        variables: Option<CustomPropsRef<'_>>,
         read: impl FnOnce(BorrowedCascade<'_>) -> R,
     ) -> R {
         let CascadeTarget {
@@ -18786,55 +18756,171 @@ impl Stylesheet {
             pseudo,
             ..
         } = target;
-        let mut values = BorrowedCascade::default();
-        // the user agent's rules go in first and lose to any author rule for a property
-        let ancestors = ancestor_bloom(document, node);
-        ua.collect_declarations_with_bloom(target, ancestors, &mut values);
-        self.collect_declarations_with_bloom(target, ancestors, &mut values);
-        // presentation attributes beat the user agent's rules and lose to every author rule
-        let author = Specificity(1 << LAYER_SHIFT, 0, 0);
-        for (property, value) in hints {
-            if values
-                .get(property)
-                .is_none_or(|current| current.0 < author)
-            {
-                values.insert(Cow::Borrowed(property), (PRESENTATION_HINT, 0, value));
-            }
-        }
-        if let Some(inline) = element
+        let inline = element
             .attr("style")
-            .filter(|_| pseudo.is_none() && !document.style_blocked(node))
-        {
-            for (position, declaration) in parse_declarations_lossy(&without_comments(inline))
-                .into_iter()
-                .enumerate()
-            {
-                let specificity = if declaration.important {
-                    Specificity::INLINE_IMPORTANT
-                } else {
-                    Specificity::INLINE
-                };
-                let replace = values
-                    .get(declaration.property.as_str())
-                    .is_none_or(|current| specificity >= current.0);
-                if replace {
-                    values.insert(
-                        Cow::Owned(declaration.property),
-                        (
-                            specificity,
-                            INLINE_ORDER + position,
-                            Cow::Owned(declaration.value),
-                        ),
-                    );
-                }
-            }
-        }
-        read(values)
+            .filter(|_| pseudo.is_none() && !document.style_blocked(node));
+        let ancestors = ancestor_bloom(document, node);
+        let mut matched = Vec::new();
+        ua.collect_matched_rules(target, ancestors, false, &mut matched);
+        self.collect_matched_rules(target, ancestors, true, &mut matched);
+        read(self.matched_declarations(ua, &matched, hints, inline, variables))
     }
 }
 
 // where a style attribute's declarations start, each later one above the last
 const INLINE_ORDER: usize = 1 << (usize::BITS - 2);
+
+type RankedValue<'a> = (Specificity, usize, Cow<'a, str>);
+
+#[derive(Default)]
+struct LayeredDeclarations<'a> {
+    entries: HashMap<Cow<'a, str>, Vec<RankedValue<'a>>>,
+}
+
+fn variable_rollback(value: &str) -> bool {
+    value.len() >= 14
+        && value
+            .trim_start()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("var("))
+        && contains_ascii_ci(value, b"revert")
+}
+
+fn affected_by_all(property: &str) -> bool {
+    !matches!(property, "direction" | "unicode-bidi") && !property.starts_with("--")
+}
+
+impl<'a> LayeredDeclarations<'a> {
+    fn add(
+        &mut self,
+        mut decl: Cow<'a, Declaration>,
+        rank: Specificity,
+        order: usize,
+        variables: Option<CustomPropsRef<'_>>,
+    ) {
+        if let Some(properties) = variables
+            && (!decl.property.starts_with("--") || variable_rollback(&decl.value))
+            && find_var_function(&decl.value).is_some()
+            && let Some(value) = resolve_custom_value(&decl.value, properties)
+        {
+            let value = value.into_owned();
+            decl.to_mut().value = value;
+        }
+        if let Some(parts) = rollback_parts(&decl) {
+            for (property, value) in parts {
+                self.entries
+                    .entry(Cow::Borrowed(property))
+                    .or_default()
+                    .push((rank, order, Cow::Owned(value)));
+            }
+        } else {
+            let (property, value) = match decl {
+                Cow::Borrowed(d) => (
+                    Cow::Borrowed(d.property.as_str()),
+                    Cow::Borrowed(d.value.as_str()),
+                ),
+                Cow::Owned(d) => (Cow::Owned(d.property), Cow::Owned(d.value)),
+            };
+            self.entries
+                .entry(property)
+                .or_default()
+                .push((rank, order, value));
+        }
+    }
+
+    fn inline(&mut self, text: &str, variables: Option<CustomPropsRef<'_>>) {
+        for (position, decl) in parse_declarations_lossy(&without_comments(text))
+            .into_iter()
+            .enumerate()
+        {
+            let rank = if decl.important {
+                Specificity::INLINE_IMPORTANT
+            } else {
+                Specificity::INLINE
+            };
+            self.add(Cow::Owned(decl), rank, INLINE_ORDER + position, variables);
+        }
+    }
+
+    fn finish(mut self) -> BorrowedCascade<'a> {
+        for entries in self.entries.values_mut() {
+            entries.sort_unstable_by_key(|(rank, order, _)| std::cmp::Reverse((*rank, *order)));
+        }
+        let all = self.entries.remove("all").unwrap_or_default();
+        let mut values = BorrowedCascade::default();
+        if let Some(reset) = layer_winner(&all, &[]) {
+            values.insert(Cow::Borrowed("all"), reset);
+        }
+        for (property, entries) in self.entries {
+            let resets = if affected_by_all(&property) {
+                &all[..]
+            } else {
+                &[]
+            };
+            if let Some(winner) = layer_winner(&entries, resets) {
+                values.insert(property, winner);
+            }
+        }
+        values
+    }
+}
+
+fn rollback_parts(decl: &Declaration) -> Option<Vec<(&'static str, String)>> {
+    let property = crate::properties::find(&decl.property)?;
+    if !property.is_shorthand() {
+        return None;
+    }
+    property
+        .longhands()
+        .map(|name| Some((name, decl.part(name)?)))
+        .collect()
+}
+
+// merge the property's own declarations with resets in descending cascade order
+fn layer_winner<'a, 'b>(
+    mut entries: &'b [RankedValue<'a>],
+    mut resets: &'b [RankedValue<'a>],
+) -> Option<RankedValue<'a>> {
+    let mut ceiling = u32::MAX;
+    let mut skip_inline = false;
+    let mut rollback_rank = None;
+    while !entries.is_empty() || !resets.is_empty() {
+        let reset = match (entries.first(), resets.first()) {
+            (Some((a, i, _)), Some((b, j, _))) => (b, j) > (a, i),
+            (None, _) => true,
+            _ => false,
+        };
+        let next = if reset { &mut resets } else { &mut entries };
+        let ((rank, order, value), rest) = next.split_first()?;
+        *next = rest;
+        let inline = rank.0 & Specificity::INLINE.0 != 0;
+        if rank.0 >= ceiling || (skip_inline && inline) {
+            continue;
+        }
+        match css_wide_keyword(value) {
+            Some("revert") => ceiling = PRESENTATION_HINT.0,
+            Some("revert-layer") if inline => skip_inline = true,
+            Some("revert-layer") => {
+                // rollback crosses all tiers between this layer's important and normal declarations
+                let layer = (rank.0 >> LAYER_SHIFT) & UNLAYERED;
+                ceiling = if rank.is_important() {
+                    UNLAYERED - layer
+                } else {
+                    layer
+                } << LAYER_SHIFT;
+            }
+            _ if reset && rollback_rank.is_none() => return None,
+            _ => {
+                let (rank, order) = rollback_rank.unwrap_or((*rank, *order));
+                return Some((rank, order, value.clone()));
+            }
+        }
+        if !reset {
+            rollback_rank.get_or_insert((*rank, *order));
+        }
+    }
+    None
+}
 
 fn push_rule_declarations<'a>(
     rule: &'a Rule,
@@ -18920,6 +19006,16 @@ fn shadow_declaration_wins(
         };
     }
     (c_spec, c_order) >= (e_spec, e_order)
+}
+
+fn merge_shadow_declarations<'a>(
+    scoped: &mut ShadowCascade<'a>,
+    depth: u32,
+    values: BorrowedCascade<'a>,
+) {
+    for (property, (rank, order, value)) in values {
+        insert_shadow_declaration(scoped, property, depth, rank, order, value);
+    }
 }
 
 fn insert_shadow_declaration<'a>(
@@ -19442,6 +19538,7 @@ struct Rule {
     // the rule's rank among cascade layers, with unlayered rules above every layer
     layer: u32,
     starting_style: bool,
+    rolls_back: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19986,6 +20083,13 @@ pub(crate) struct Declaration {
 }
 
 impl Declaration {
+    fn rolls_back(&self) -> bool {
+        matches!(
+            css_wide_keyword(&self.value),
+            Some("revert-layer" | "revert")
+        )
+    }
+
     // what this gives one of the longhands its property sets, where the engine can tell
     pub(crate) fn part(&self, longhand: &str) -> Option<String> {
         let value = &self.value;
@@ -28067,6 +28171,7 @@ fn parse_scope_body(
             selectors: Selector::parse_list(":where(:scope)")
                 .unwrap_or_default()
                 .into(),
+            rolls_back: decls.iter().any(Declaration::rolls_back),
             declarations: std::mem::take(decls).into(),
             header: header_span.clone(),
             block: sink.span(body),
@@ -28185,6 +28290,7 @@ fn parse_rule_body(
         let order = sink.sheet.take_order();
         let rule = Rule {
             selectors: selectors.clone(),
+            rolls_back: decls.iter().any(Declaration::rolls_back),
             declarations: std::mem::take(decls).into(),
             header: header.clone(),
             block: sink.span(body),
@@ -29158,6 +29264,7 @@ fn stretched_size(style: &Style, axis: usize) -> Option<Length> {
 // the properties this engine applies, for @supports
 const SUPPORTED_PROPERTIES: &[&str] = &[
     "accent-color",
+    "all",
     "app-region",
     "scrollbar-color",
     "scrollbar-width",
@@ -30258,6 +30365,7 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         return accepted;
     }
     match property {
+        "all" => false,
         "display" => Display::parse(&lower).is_some(),
         "-webkit-line-clamp" => parse_line_clamp(value).is_some(),
         "position" => matches!(
