@@ -33610,6 +33610,9 @@ fn raw_scroll_extent(
         bottom = bottom.max(layout.rect.y + border.top + padding.top + flow_height + end.1);
     }
     let drawn = |far: f32, bottom: f32, reach: Rect| {
+        if reach.width <= 0.0 || reach.height <= 0.0 {
+            return (far, bottom);
+        }
         let far = if from_right {
             far.min(reach.x)
         } else {
@@ -33626,11 +33629,17 @@ fn raw_scroll_extent(
         }
         (far, bottom) = drawn(far, bottom, overflow_reach(child, shift, from_right));
         if scrolls && child.position != Position::Absolute && !child.inline {
-            let (rect, margin, offset) = (child.rect, child.margin, child.visual_offset);
-            let left = rect.x + shift.0 + offset.0 - margin.left;
-            let right = rect.right() + shift.0 + offset.0 + margin.right;
+            let (rect, margin) = (child.rect, child.margin);
+            let left = rect.x + shift.0 - margin.left;
+            let right = rect.right() + shift.0 + margin.right;
             far = further(far, (left, right));
-            bottom = bottom.max(rect.bottom() + shift.1 + offset.1 + margin.bottom + end.1);
+            let edge = if child.is_self_collapsing() {
+                // the flow already includes this margin joined with both neighbors
+                layout.rect.y + border.top + padding.top + flow_height
+            } else {
+                rect.bottom() + shift.1 + margin.bottom
+            };
+            bottom = bottom.max(edge + end.1);
         }
     }
     if contains_absolute {
@@ -40858,7 +40867,8 @@ mod tests {
                 false,
             ),
             ("", "height:100px", "", false, false),
-            ("", "height:200px", "width:500px", true, true),
+            ("", "height:200px", "width:500px", true, false),
+            ("", "height:200px", "width:500px;height:1px", true, true),
             (
                 "height:40px;overflow:hidden",
                 "height:200px",
@@ -43974,6 +43984,98 @@ mod tests {
             .map(|prose| prose.run.text.trim().to_string())
             .collect::<Vec<_>>();
         assert_eq!(selectable, ["free"]);
+    }
+
+    #[test]
+    fn empty_border_boxes_do_not_expand_the_scrollable_area_of_an_ancestor() {
+        let cases = [
+            ("width:180px;height:0", "", 100.0, 50.0),
+            ("width:0;height:140px", "", 100.0, 50.0),
+            (
+                "display:flex;width:100%;padding:0 30px",
+                "<i style='position:absolute;width:60px;height:60px'></i>",
+                100.0,
+                60.0,
+            ),
+            ("width:100%;padding:0 30px;height:1px", "", 160.0, 50.0),
+            (
+                "width:180px;height:0",
+                "<div style='height:10px;width:40px'></div>",
+                180.0,
+                50.0,
+            ),
+            (
+                "position:absolute;left:100px;top:110px;width:180px;height:0",
+                "",
+                100.0,
+                50.0,
+            ),
+        ];
+        for (style, contents, width, height) in cases {
+            let html = format!(
+                "<style>#clip {{overflow:hidden;width:100px;height:50px}}</style>\
+                <div id=clip><div style='position:relative;height:50px'>\
+                <div style='{style}'>{contents}</div></div></div>"
+            );
+            let document = Document::parse_markup(&html).unwrap();
+            let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+            let result = layout(
+                &document,
+                &stylesheet,
+                Size {
+                    width: 400.0,
+                    height: 400.0,
+                },
+            );
+            assert_eq!(
+                result.root.children[0].scroll_content,
+                Size { width, height },
+                "{style}"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_padding_follows_the_normal_flow_before_relative_offsets() {
+        for (style, width, height) in [
+            ("width:180px;height:0;margin:90px 0 120px", 190.0, 130.0),
+            ("width:180px;height:0;margin-top:100px", 190.0, 110.0),
+            (
+                "width:180px;height:20px;position:relative;left:-80px",
+                190.0,
+                60.0,
+            ),
+            (
+                "width:30px;height:10px;position:relative;left:120px;margin-right:15px",
+                155.0,
+                60.0,
+            ),
+            (
+                "position:relative;top:80px;height:20px;margin-bottom:12px",
+                110.0,
+                105.0,
+            ),
+        ] {
+            let html = format!(
+                "<style>#clip {{overflow:hidden;width:100px;height:50px;padding:5px}}</style>\
+                <div id=clip><div style='{style}'></div></div>"
+            );
+            let document = Document::parse_markup(&html).unwrap();
+            let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+            let result = layout(
+                &document,
+                &stylesheet,
+                Size {
+                    width: 400.0,
+                    height: 400.0,
+                },
+            );
+            assert_eq!(
+                result.root.children[0].scroll_content,
+                Size { width, height },
+                "{style}"
+            );
+        }
     }
 
     #[test]
