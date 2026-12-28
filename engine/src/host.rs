@@ -10048,6 +10048,7 @@ b
         EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker")
     }
 
+    #[track_caller]
     fn wait_for<T>(worker: &mut EngineWorker, pick: impl Fn(EngineWorkerEvent) -> Option<T>) -> T {
         let started = Instant::now();
         loop {
@@ -10312,7 +10313,6 @@ b
         let mut worker = font_worker(site);
         let blocked = arrives.lock().unwrap();
         worker.navigate("https://font.test/").expect("navigate");
-        worker.render().expect("render");
         let picture = |event| match event {
             EngineWorkerEvent::Frame {
                 result: Ok(Some(frame)),
@@ -10320,7 +10320,6 @@ b
             } => Some(frame.canvas.rgba_pixels().to_vec()),
             _ => None,
         };
-        let before = wait_for(&mut worker, picture);
         let initial = font_script(&mut worker, "log.join()");
         let pending = font_script(
                 &mut worker,
@@ -10328,6 +10327,9 @@ b
                  document.fonts.load('20px Slow', 'A').then(fs => group = fs.length === 1 && fs[0] === face);
                  [face.status, document.fonts.status, single, group].join()",
         );
+        // evaluating a script also requests a repaint, so draw after both reads
+        worker.render().expect("render");
+        let before = wait_for(&mut worker, picture);
         drop(blocked);
         assert_eq!(initial, "36,loading,loading");
         assert_eq!(pending, "loading,loading,,");
@@ -10335,6 +10337,8 @@ b
         wait_for(&mut worker, |event| {
             matches!(event, EngineWorkerEvent::Invalidated).then_some(())
         });
+        worker.render().expect("render");
+        assert!(wait_for(&mut worker, picture) != before);
         let log = loop {
             let log = font_script(&mut worker, "log.join()");
             if log.contains("load,") {
@@ -10347,8 +10351,6 @@ b
             font_script(&mut worker, "[face.status, single, group].join()"),
             "loaded,true,true"
         );
-        worker.render().expect("render");
-        assert!(wait_for(&mut worker, picture) != before);
         worker.shutdown();
     }
 
