@@ -45,6 +45,7 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
         "tabs.query",
         "tabs.get",
         "tabs.getCurrent",
+        "tabs.reload",
         "permissions.getAll",
         "permissions.contains",
         "permissions.request",

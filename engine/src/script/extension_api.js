@@ -1,13 +1,17 @@
 (function(invoke, listen, emit) {
     "use strict";
     const runtime = chrome.runtime;
-    function event(listeners) {
+    function event(listeners, watch) {
         return {
             addListener(fn) {
                 if (typeof fn !== "function") throw new TypeError("Expected a listener function");
+                const first = listeners.size === 0;
                 listeners.add(fn);
+                if (first && watch) watch();
             },
-            removeListener(fn) { listeners.delete(fn); },
+            removeListener(fn) {
+                if (listeners.delete(fn) && !listeners.size && watch) watch();
+            },
             hasListener(fn) { return listeners.has(fn); },
             hasListeners() { return listeners.size !== 0; }
         };
@@ -170,14 +174,56 @@
         if (Number.isInteger(id) && id >= 0 && id <= 0x7fffffff) return id;
     }
 
+    function reloadTab(id, options) {
+        if (typeof id === "object" && id !== null && options === undefined) {
+            options = id;
+            id = undefined;
+        }
+        const payload = Object.create(null);
+        if (id != null) {
+            if (tabIdentifier(id) === undefined) return;
+            payload.tabId = id;
+        }
+        if (options != null) {
+            if (typeof options !== "object" || Array.isArray(options)) return;
+            if (Object.keys(options).some(key => key !== "bypassCache")) return;
+            const bypass = options.bypassCache;
+            if (bypass != null) {
+                if (typeof bypass !== "boolean") return;
+                payload.bypassCache = bypass;
+            }
+        }
+        return payload;
+    }
+
     chrome.tabs = {
         TAB_ID_NONE: -1,
         TAB_INDEX_NONE: -1,
         SPLIT_VIEW_ID_NONE: -1,
         query: method("tabs.query", tabQuery),
         get: method("tabs.get", tabIdentifier),
-        getCurrent: method("tabs.getCurrent")
+        getCurrent: method("tabs.getCurrent"),
+        reload: method("tabs.reload", reloadTab, 2)
     };
+
+    const tabEvents = new Map();
+    function watchTabs() {
+        const names = [];
+        for (const [name, listeners] of tabEvents) {
+            if (listeners.size) names.push(name);
+        }
+        emit("tabs.watch", names);
+    }
+    for (const name of ["onCreated", "onUpdated", "onMoved", "onActivated", "onHighlighted", "onRemoved"]) {
+        const listeners = new Set();
+        tabEvents.set(name, listeners);
+        chrome.tabs[name] = event(listeners, watchTabs);
+    }
+    listen("tabs", event => {
+        const [name, ...args] = event.payload;
+        const listeners = tabEvents.get(name);
+        if (listeners) fire(listeners, ...args);
+    });
 
     const action = manifest.action;
     if (action && typeof action === "object" && !Array.isArray(action)) {

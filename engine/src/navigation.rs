@@ -4274,6 +4274,12 @@ impl Browser {
         self.current_url.as_ref()
     }
 
+    pub(crate) fn page_loading(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|page| !page.runtime.has_loaded())
+    }
+
     pub fn current_url_string(&self) -> Option<String> {
         self.current_url.as_ref().map(ToString::to_string)
     }

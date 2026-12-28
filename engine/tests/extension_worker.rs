@@ -19,6 +19,8 @@ struct Host {
     subscriptions: RefCell<Vec<bool>>,
     read: RefCell<Option<CommandReply>>,
     command_reads: Cell<usize>,
+    tab_events: RefCell<Vec<Value>>,
+    reloads: RefCell<Vec<Value>>,
     actions: RefCell<Vec<Value>>,
 }
 
@@ -34,6 +36,15 @@ impl CommandRouter for Host {
             "sync.get" => {
                 assert_eq!(call.payload, r#""theme""#);
                 reply.send(Ok(r#"{"theme":"amber"}"#.into()));
+            }
+            "tabs.reload" => {
+                let args: Value = serde_json::from_str(&call.payload).unwrap();
+                self.reloads.borrow_mut().push(args.clone());
+                if args["tabId"] == 404 {
+                    reply.send(Err("Unknown tab".into()));
+                } else {
+                    reply.send(Ok("null".into()));
+                }
             }
             "tabs.query" => {
                 let query: Value = serde_json::from_str(&call.payload).unwrap();
@@ -119,6 +130,10 @@ impl CommandRouter for Host {
         match name {
             "response" => self
                 .responses
+                .borrow_mut()
+                .push(serde_json::from_str(payload).unwrap()),
+            "tabs.watch" => self
+                .tab_events
                 .borrow_mut()
                 .push(serde_json::from_str(payload).unwrap()),
             "changed" => self
@@ -450,7 +465,10 @@ fn tab_lookups_reject_invalid_filters_before_dispatch() {
                  () => tabs.query({url: ['https://example.test/*', 8]}),
                  () => tabs.query({index: 0.5}), () => tabs.query({groupId: -2}),
                  () => tabs.getCurrent(0), () => tabs.get(), () => tabs.get(-1),
-                 () => tabs.get(2147483648), () => tabs.get(2, 3)
+                 () => tabs.get(2147483648), () => tabs.get(2, 3),
+                 () => tabs.reload('12'), () => tabs.reload(-1),
+                 () => tabs.reload({bypassCache: 'yes'}), () => tabs.reload(1, []),
+                 () => tabs.reload({extra: true}), () => tabs.reload(0, true)
              ];
              reply(invalid.every(fn => {
                  try { fn(); } catch (error) { return error instanceof TypeError; }
@@ -460,6 +478,86 @@ fn tab_lookups_reject_invalid_filters_before_dispatch() {
     );
     message(&mut worker, 1, "invalid");
     assert_eq!(host.responses.take(), [json!({"id": 1, "value": true})]);
+}
+
+#[test]
+fn tabs_reload_uses_the_selected_tab_unless_given_an_id() {
+    let (mut worker, host) = classic(
+        "const tabs = browser.tabs;
+         chrome.runtime.onMessage.addListener(async () => {
+             const value = await tabs.reload();
+             const count = await new Promise(done => chrome.tabs.reload(23, (...args) => done(args.length)));
+             await tabs.reload({bypassCache:true});
+             await tabs.reload(undefined, {bypassCache:false});
+             await tabs.reload(23, {bypassCache:true});
+             const missing = await new Promise(done => tabs.reload(404, () => {
+                 done(chrome.runtime.lastError.message);
+             }));
+             return [typeof value, count, missing, !chrome.runtime.lastError];
+         });",
+    );
+    message(&mut worker, 1, "reload");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":1, "value":["undefined", 0, "Unknown tab", true]})]
+    );
+    assert_eq!(
+        host.reloads.take(),
+        [
+            json!({}),
+            json!({"tabId":23}),
+            json!({"bypassCache":true}),
+            json!({"bypassCache":false}),
+            json!({"tabId":23,"bypassCache":true}),
+            json!({"tabId":404}),
+        ]
+    );
+}
+
+#[test]
+fn tab_events_keep_their_arguments_and_track_only_listened_to_events() {
+    let (mut worker, host) = classic(
+        "const log = [];
+         const tabs = browser.tabs;
+         const update = (id, info, tab) => log.push([id, info.status, tab.title]);
+         const extra = () => log.push('removed');
+         tabs.onUpdated.addListener(update);
+         tabs.onUpdated.addListener(update);
+         tabs.onUpdated.addListener(extra);
+         tabs.onUpdated.removeListener(extra);
+         const activate = info => log.push(info.tabId);
+         tabs.onActivated.addListener(activate);
+         chrome.runtime.onMessage.addListener(async () => {
+             chrome.tabs.onUpdated.removeListener(update);
+             chrome.tabs.onActivated.removeListener(activate);
+             return [tabs.onUpdated.hasListeners(), log.slice()];
+         });",
+    );
+    let update = r#"["onUpdated",23,{"status":"complete"},{"id":23,"title":"Read"}]"#;
+    worker.dispatch("tabs", update).unwrap();
+    worker
+        .dispatch("tabs", r#"["onActivated",{"tabId":23,"windowId":1}]"#)
+        .unwrap();
+    message(&mut worker, 1, "stop");
+    worker.dispatch("tabs", update).unwrap();
+    message(&mut worker, 2, "read");
+    let expected = json!([false, [[23, "complete", "Read"], 23]]);
+    assert_eq!(
+        host.responses.take(),
+        [
+            json!({"id":1, "value":expected}),
+            json!({"id":2, "value":expected})
+        ]
+    );
+    assert_eq!(
+        host.tab_events.take(),
+        [
+            json!(["onUpdated"]),
+            json!(["onUpdated", "onActivated"]),
+            json!(["onActivated"]),
+            json!([]),
+        ]
+    );
 }
 
 #[test]

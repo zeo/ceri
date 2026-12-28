@@ -201,6 +201,7 @@ impl ExtensionWorker {
                 | "command"
                 | "action"
                 | "action.settings"
+                | "tabs"
                 | "permissions.added"
                 | "permissions.removed"
                 | "alarm"

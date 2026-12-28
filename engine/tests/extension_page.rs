@@ -49,6 +49,10 @@ impl CommandRouter for Router {
                 assert_eq!(arg, json!({"origins": ["https://app.example/*"]}));
                 reply.send(Ok((call.command == "permissions.request").to_string()));
             }
+            "tabs.reload" => {
+                assert_eq!(arg, json!({"tabId":7,"bypassCache":true}));
+                reply.send(Ok("null".into()));
+            }
             "tabs.query" => {
                 assert_eq!(arg, json!({"active":true,"lastFocusedWindow":true}));
                 reply.send(Ok(json!([{"id":7}]).to_string()));
@@ -84,6 +88,10 @@ impl CommandRouter for Router {
     fn event(&self, window: &str, name: &str, payload: &str) {
         assert_eq!(window, ID);
         match name {
+            "tabs.watch" => {
+                let names: Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(names, json!(["onUpdated"]));
+            }
             "changed" => self
                 .subscriptions
                 .borrow_mut()
@@ -376,6 +384,29 @@ fn popups_can_query_the_active_tab_but_have_no_tab_of_their_own() {
             .evaluate_script("[d.active,d.current,browser.tabs === chrome.tabs].join()")
             .unwrap(),
         "7,undefined,true"
+    );
+}
+
+#[test]
+fn popups_can_reload_a_tab_and_follow_its_changes() {
+    let (mut host, _) = open(
+        manifest(),
+        "<body>",
+        "const d = document.body.dataset;
+         chrome.tabs.onUpdated.addListener((id, change, tab) => d.page = [id, change.title, tab.url].join());
+         browser.tabs.reload(7, {bypassCache:true}).then(() => d.sent = true);",
+    );
+    host.emit_event(
+        "tabs",
+        r#"["onUpdated",7,{"title":"Notes"},{"url":"https://site.test/"}]"#,
+    )
+    .unwrap();
+    host.browser_mut().pump().unwrap();
+    assert_eq!(
+        host.browser_mut()
+            .evaluate_script("[d.sent, d.page].join()")
+            .unwrap(),
+        "true,7,Notes,https://site.test/"
     );
 }
 

@@ -813,6 +813,8 @@ pub enum EngineWorkerEvent {
         id: u64,
         result: Result<String, String>,
     },
+    // the document may still be loading after its first frame
+    PageLoading(bool),
     NavigationChanged {
         url: String,
         title: Option<String>,
@@ -1327,6 +1329,7 @@ fn normalize_scale(scale: f32) -> f32 {
 }
 
 struct NavTracker {
+    loading: bool,
     url: String,
     title: Option<String>,
     can_back: bool,
@@ -1336,6 +1339,7 @@ struct NavTracker {
 impl NavTracker {
     fn capture(host: &EngineHost) -> Self {
         Self {
+            loading: host.browser.page_loading(),
             url: host.browser.current_url_string().unwrap_or_default(),
             title: host.browser.title(),
             can_back: host.browser.can_go_back(),
@@ -1343,23 +1347,27 @@ impl NavTracker {
         }
     }
 
-    fn changed(&mut self, host: &EngineHost, force: bool) -> Option<EngineWorkerEvent> {
+    fn changes(
+        &mut self,
+        host: &EngineHost,
+        force: bool,
+    ) -> impl Iterator<Item = EngineWorkerEvent> {
         let next = Self::capture(host);
         let differs = next.url != self.url
             || next.title != self.title
             || next.can_back != self.can_back
             || next.can_forward != self.can_forward;
-        if !force && !differs {
-            return None;
-        }
+        let loading = (force || self.loading != next.loading)
+            .then_some(EngineWorkerEvent::PageLoading(next.loading));
         *self = next;
-        Some(EngineWorkerEvent::NavigationChanged {
+        let nav = (force || differs).then(|| EngineWorkerEvent::NavigationChanged {
             url: self.url.clone(),
             title: self.title.clone(),
             can_back: self.can_back,
             can_forward: self.can_forward,
             scroll: host.browser.document_scroll_offset(),
-        })
+        });
+        nav.into_iter().chain(loading)
     }
 }
 
@@ -1395,8 +1403,9 @@ fn run_engine_worker(
             break;
         }
         if (host.browser.is_web_mode() || is_nav_cmd)
-            && let Some(nav_event) = nav.changed(host, is_nav_cmd)
-            && events.send(nav_event).is_err()
+            && nav
+                .changes(host, is_nav_cmd)
+                .any(|event| events.send(event).is_err())
         {
             break;
         }
@@ -1857,9 +1866,7 @@ fn run_live_engine_worker(
                 break;
             }
         }
-        if let Some(nav_event) = nav.changed(host, is_nav_cmd)
-            && !send(nav_event)
-        {
+        if nav.changes(host, is_nav_cmd).any(|event| !send(event)) {
             break;
         }
         if let Some(frame) = host.take_picture_in_picture()
@@ -10304,6 +10311,28 @@ b
             _ => None,
         })
         .expect("the log")
+    }
+
+    #[test]
+    fn a_worker_reports_the_end_of_loading_after_the_page_is_shown() {
+        let site = FontSite::default();
+        let arrives = site.0.clone();
+        let mut worker = font_worker(site);
+        let blocked = arrives.lock().unwrap();
+        let state = |event| match event {
+            EngineWorkerEvent::PageLoading(loading) => Some(loading),
+            _ => None,
+        };
+        worker.navigate("https://font.test/").unwrap();
+        assert!(wait_for(&mut worker, state));
+        assert_eq!(
+            font_script(&mut worker, "document.readyState"),
+            "interactive"
+        );
+        drop(blocked);
+        assert!(!wait_for(&mut worker, state));
+        assert_eq!(font_script(&mut worker, "document.readyState"), "complete");
+        worker.shutdown();
     }
 
     #[test]
