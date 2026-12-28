@@ -10243,24 +10243,22 @@ b
     }
 
     // a page whose font takes a while
-    #[derive(Clone, Copy)]
-    struct FontSite;
+    #[derive(Clone, Default)]
+    struct FontSite(Arc<Mutex<usize>>);
 
     impl ResourceProvider for FontSite {
         fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
             let (kind, body) = match url.path() {
-                "/slow.woff2" => {
-                    thread::sleep(Duration::from_millis(700));
-                    let font = concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/tests/fixtures/fonts/ceri-test.woff2"
-                    );
-                    ("font/woff2", std::fs::read(font).expect("the font"))
+                "/slow.woff2" | "/other.woff2" => {
+                    *self.0.lock().unwrap() += 1;
+                    let font = include_bytes!("../tests/fixtures/fonts/ceri-test.woff2");
+                    ("font/woff2", font.to_vec())
                 }
+                "/script" => ("text/html", b"<body></body>".to_vec()),
                 "/" => (
                     "text/html",
                     b"<style>
-                    @font-face { font-family: Slow; src: url(/slow.woff2) }
+                    @font-face { font-family: Slow; font-display: swap; src: url(/slow.woff2) }
                     @font-face { font-family: Slow; font-weight: 700; src: url(/slow.woff2) }
                     </style><body style='margin: 0; background: rgb(255, 0, 0)'>
                     <span id=text style='font: 20px Slow'>A A</span>
@@ -10269,6 +10267,9 @@ b
                     const log = [];
                     addEventListener('load', () => log.push('load', width()));
                     log.push(width(), document.fonts.status);
+                    const face = Array.from(document.fonts)[0];
+                    log.push(face.status);
+                    let single, group;
                     document.fonts.ready.then(() => log.push('ready', width()));
                     </script>"
                         .to_vec(),
@@ -10279,22 +10280,37 @@ b
         }
 
         fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
-            Some(Arc::new(*self))
+            Some(Arc::new(self.clone()))
         }
     }
 
-    #[test]
-    fn text_is_drawn_while_its_font_is_on_its_way() {
-        let page = || {
+    fn font_worker(site: FontSite) -> EngineWorker {
+        let page = move || {
             let resources = ResourceBundle::default();
-            Ok(Browser::with_resource_provider(resources, Rc::new(FontSite)).with_web_mode(true))
+            Ok(Browser::with_resource_provider(resources, Rc::new(site)).with_web_mode(true))
         };
         let view = Size {
             width: 100.0,
             height: 100.0,
         };
-        let mut worker = EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker");
-        let started = Instant::now();
+        EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker")
+    }
+
+    fn font_script(worker: &mut EngineWorker, script: &str) -> String {
+        worker.evaluate(script).expect("evaluate");
+        wait_for(worker, |event| match event {
+            EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("the log")
+    }
+
+    #[test]
+    fn text_is_drawn_while_its_font_is_on_its_way() {
+        let site = FontSite::default();
+        let arrives = site.0.clone();
+        let mut worker = font_worker(site);
+        let blocked = arrives.lock().unwrap();
         worker.navigate("https://font.test/").expect("navigate");
         worker.render().expect("render");
         let picture = |event| match event {
@@ -10304,35 +10320,73 @@ b
             } => Some(frame.canvas.rgba_pixels().to_vec()),
             _ => None,
         };
-        // the news that the page changed can come together with its first picture
-        let (mut before, mut changed) = (None, false);
-        while !changed {
-            assert!(started.elapsed() < Duration::from_secs(20), "no answer");
-            for event in worker.poll() {
-                if before.is_none() {
-                    before = picture(event);
-                    assert!(before.is_none() || started.elapsed() < Duration::from_millis(600));
-                } else {
-                    changed |= matches!(event, EngineWorkerEvent::Invalidated);
-                }
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
+        let before = wait_for(&mut worker, picture);
+        let initial = font_script(&mut worker, "log.join()");
+        let pending = font_script(
+                &mut worker,
+                "face.load().then(f => single = f === face);
+                 document.fonts.load('20px Slow', 'A').then(fs => group = fs.length === 1 && fs[0] === face);
+                 [face.status, document.fonts.status, single, group].join()",
+        );
+        drop(blocked);
+        assert_eq!(initial, "36,loading,loading");
+        assert_eq!(pending, "loading,loading,,");
+        let started = Instant::now();
+        wait_for(&mut worker, |event| {
+            matches!(event, EngineWorkerEvent::Invalidated).then_some(())
+        });
         let log = loop {
-            worker.evaluate("log.join()").expect("evaluate");
-            let log = wait_for(&mut worker, |event| match event {
-                EngineWorkerEvent::Evaluated { result, .. } => Some(result),
-                _ => None,
-            });
-            let log = log.expect("the log");
+            let log = font_script(&mut worker, "log.join()");
             if log.contains("load,") {
                 break log;
             }
             assert!(started.elapsed() < Duration::from_secs(20), "{log}");
         };
-        assert_eq!(log, "36,loading,ready,30,load,30");
+        assert_eq!(log, "36,loading,loading,ready,30,load,30");
+        assert_eq!(
+            font_script(&mut worker, "[face.status, single, group].join()"),
+            "loaded,true,true"
+        );
         worker.render().expect("render");
-        assert!(Some(wait_for(&mut worker, picture)) != before);
+        assert!(wait_for(&mut worker, picture) != before);
+        worker.shutdown();
+    }
+
+    #[test]
+    fn script_fonts_can_finish_after_leaving_the_set_and_try_the_next_source() {
+        let site = FontSite::default();
+        let arrives = site.0.clone();
+        let mut worker = font_worker(site);
+        let blocked = arrives.lock().unwrap();
+        worker.navigate("https://font.test/script").unwrap();
+        let pending = font_script(
+            &mut worker,
+            "const set = document.fonts;
+             const face = new FontFace('Chosen', 'url(/slow.woff2)');
+             const other = new FontFace('Other', 'url(/slow.woff2)', {sizeAdjust:'125%'});
+             const spare = new FontFace('Spare', 'url(/missing), url(/other.woff2)');
+             const chosen = [];
+             set.add(face);
+             const first = face.status;
+             set.load('20px Chosen', 'A').then(pair => chosen.push(pair[0] === face));
+             const same = face.loaded === face.load();
+             set.delete(face);
+             other.load().then(f => chosen.push(f === other));
+             spare.load().then(f => chosen.push(f === spare));
+             [first, same, set.size, face.status, spare.status].join()",
+        );
+        drop(blocked);
+        assert_eq!(pending, "unloaded,true,0,loading,loading");
+        let started = Instant::now();
+        loop {
+            let state = font_script(&mut worker, "[face.status, spare.status, ...chosen].join()");
+            if state == "loaded,loaded,true,true,true" {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "{state}");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(*arrives.lock().unwrap(), 2);
         worker.shutdown();
     }
 

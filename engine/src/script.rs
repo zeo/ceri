@@ -2095,6 +2095,8 @@ pub struct ScriptRuntime {
     font_set: RefCell<Option<object::ObjectHandle>>,
     font_set_faces: RefCell<Vec<object::ObjectHandle>>,
     font_sheet_faces: RefCell<Vec<(crate::css::FontFaceRule, object::ObjectHandle)>>,
+    // a load promise can outlive the face's membership in document.fonts
+    font_requests: Vec<(object::ObjectHandle, crate::font::FaceSource)>,
     // what the last look at resized and visible elements took, which bounds how often they
     // are looked at while tasks keep coming
     observers_took: std::time::Duration,
@@ -3614,6 +3616,7 @@ impl ScriptRuntime {
             font_set: RefCell::new(None),
             font_set_faces: RefCell::new(Vec::new()),
             font_sheet_faces: RefCell::new(Vec::new()),
+            font_requests: Vec::new(),
             observers_took: std::time::Duration::ZERO,
             fonts_ready: None,
             sheet_objects: RefCell::new(HashMap::default()),
@@ -19864,6 +19867,7 @@ impl ScriptRuntime {
             font_set: _,
             font_set_faces: _,
             font_sheet_faces: _,
+            font_requests: _,
             observers_took: _,
             fonts_ready: _,
             sheet_objects: _,
@@ -20172,6 +20176,9 @@ impl ScriptRuntime {
         }
         for (_, obj) in self.font_sheet_faces.borrow().iter() {
             tracer.mark_object(obj.clone());
+        }
+        for (face, _) in &self.font_requests {
+            tracer.mark_object(face.clone());
         }
         if let Some(ready) = &self.fonts_ready {
             tracer.trace_promise(ready);

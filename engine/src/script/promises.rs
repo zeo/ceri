@@ -32,6 +32,19 @@ pub(super) struct Aggregate {
     combinator: Combinator,
 }
 
+impl Aggregate {
+    fn new(combinator: Combinator, resolve: &Value, reject: &Value) -> Rc<Self> {
+        Rc::new(Self {
+            keys: RefCell::new(Vec::new()),
+            values: RefCell::new(Vec::new()),
+            remaining: Cell::new(1),
+            resolve: resolve.clone(),
+            reject: reject.clone(),
+            combinator,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum PromiseFunction {
     Combinator(Combinator),
@@ -324,14 +337,7 @@ impl ScriptRuntime {
             return Err(self.type_error("Promise resolve is not a function"));
         }
         let iterator = self.get_iterator(iterable)?;
-        let state = Rc::new(Aggregate {
-            keys: RefCell::new(Vec::new()),
-            values: RefCell::new(Vec::new()),
-            remaining: Cell::new(1),
-            resolve: resolve.clone(),
-            reject: reject.clone(),
-            combinator,
-        });
+        let state = Aggregate::new(combinator, resolve, reject);
         let mut count = 0;
         while let Some(item) = self.iterator_step(&iterator)? {
             count += 1;
@@ -371,14 +377,7 @@ impl ScriptRuntime {
             return Err(self.type_error("Promise keyed combinator requires an object"));
         }
         let all_keys = self.all_own_property_keys(&promises)?;
-        let state = Rc::new(Aggregate {
-            keys: RefCell::new(Vec::new()),
-            values: RefCell::new(Vec::new()),
-            remaining: Cell::new(1),
-            resolve: resolve.clone(),
-            reject: reject.clone(),
-            combinator,
-        });
+        let state = Aggregate::new(combinator, resolve, reject);
         for key in all_keys {
             let Some(property) = self.own_property_of(&promises, &key)? else {
                 continue;
@@ -389,30 +388,8 @@ impl ScriptRuntime {
             let item = self.get_property(&promises, &key)?;
             let next =
                 self.call_function(promise_resolve.clone(), constructor.clone(), vec![item])?;
-            let index = {
-                state.keys.borrow_mut().push(key);
-                let mut values = state.values.borrow_mut();
-                values.push(Value::Undefined);
-                values.len() - 1
-            };
-            let called = Rc::new(Cell::new(false));
-            let element = |rejected| {
-                self.promise_closure(
-                    PromiseFunction::Element {
-                        state: state.clone(),
-                        index,
-                        rejected,
-                        called: called.clone(),
-                    },
-                    1,
-                )
-            };
-            let (fulfilled, rejected) = match combinator {
-                Combinator::AllKeyed => (element(false), reject.clone()),
-                Combinator::AllSettledKeyed => (element(false), element(true)),
-                _ => unreachable!("keyed combinator only"),
-            };
-            state.remaining.set(state.remaining.get() + 1);
+            state.keys.borrow_mut().push(key);
+            let (fulfilled, rejected) = self.aggregate_reactions(&state);
             self.invoke_then(next, vec![fulfilled, rejected])?;
         }
         state.remaining.set(state.remaining.get() - 1);
@@ -428,9 +405,14 @@ impl ScriptRuntime {
         item: Value,
     ) -> Result<(), ScriptError> {
         let next = self.call_function(promise_resolve.clone(), constructor.clone(), vec![item])?;
-        let (resolve, reject) = (state.resolve.clone(), state.reject.clone());
+        let (fulfilled, rejected) = self.aggregate_reactions(state);
+        self.invoke_then(next, vec![fulfilled, rejected])
+            .map(|_| ())
+    }
+
+    fn aggregate_reactions(&self, state: &Rc<Aggregate>) -> (Value, Value) {
         if state.combinator == Combinator::Race {
-            return self.invoke_then(next, vec![resolve, reject]).map(|_| ());
+            return (state.resolve.clone(), state.reject.clone());
         }
         let index = {
             let mut values = state.values.borrow_mut();
@@ -449,14 +431,29 @@ impl ScriptRuntime {
                 1,
             )
         };
-        let (fulfilled, rejected) = match state.combinator {
-            Combinator::All => (element(false), reject),
-            Combinator::AllSettled => (element(false), element(true)),
-            _ => (resolve, element(true)),
-        };
         state.remaining.set(state.remaining.get() + 1);
-        self.invoke_then(next, vec![fulfilled, rejected])
-            .map(|_| ())
+        match state.combinator {
+            Combinator::All | Combinator::AllKeyed => (element(false), state.reject.clone()),
+            Combinator::AllSettled | Combinator::AllSettledKeyed => (element(false), element(true)),
+            _ => (state.resolve.clone(), element(true)),
+        }
+    }
+
+    // native operations wait on the promises themselves, even if a page replaces then or resolve
+    pub(super) fn wait_for_promises(
+        &mut self,
+        promises: impl IntoIterator<Item = PromiseHandle>,
+    ) -> Result<Value, ScriptError> {
+        let promise = Self::pending_promise();
+        let (resolve, reject) = self.resolving_functions(&promise);
+        let state = Aggregate::new(Combinator::All, &resolve, &reject);
+        for item in promises {
+            let (fulfilled, rejected) = self.aggregate_reactions(&state);
+            self.promise_then(item, Some(&fulfilled), Some(&rejected))?;
+        }
+        state.remaining.set(state.remaining.get() - 1);
+        self.settle_aggregate(&state)?;
+        Ok(Value::Promise(promise))
     }
 
     pub(super) fn call_promise_function(

@@ -989,13 +989,13 @@ pub struct ViewTransitionSession {
     pub new_captures: HashMap<String, ViewTransitionCapture>,
 }
 
-// a face a FontFace object loaded and document.fonts holds
+// a face script added to document.fonts
 #[derive(Clone)]
 pub(crate) struct ScriptFont {
     pub(crate) family: String,
-    pub(crate) weights: Option<(u16, u16)>,
-    pub(crate) italic: bool,
-    pub(crate) face: Rc<crate::font::FontFace>,
+    pub(crate) used_for: crate::font::FaceRange,
+    pub(crate) ranges: Vec<(u32, u32)>,
+    pub(crate) face: crate::font::FaceSource,
 }
 
 impl fmt::Debug for ScriptFont {

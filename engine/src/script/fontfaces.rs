@@ -5,9 +5,9 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_obj
 use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::*;
-use crate::css::FontFaceSource;
+use crate::font::{FaceSource, FaceStatus as Status};
 use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FontMember {
@@ -48,14 +48,6 @@ const DESCRIPTORS: [(&str, &str, &str); 12] = [
 ];
 type Descriptors = [String; DESCRIPTORS.len()];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
-    Unloaded,
-    Loading,
-    Loaded,
-    Error,
-}
-
 enum Source {
     Bytes(Vec<u8>),
     // a css src value: sources in order of preference
@@ -69,7 +61,7 @@ pub(super) struct FaceState {
     source: Source,
     status: Cell<Status>,
     loaded: PromiseHandle,
-    face: RefCell<Option<Rc<crate::font::FontFace>>>,
+    face: RefCell<Option<FaceSource>>,
 }
 
 impl FaceState {
@@ -250,7 +242,7 @@ impl ScriptRuntime {
         Value::Object(set)
     }
 
-    // hands the loaded faces in document.fonts to the page's fonts
+    // a face can be selected by layout before its bytes have arrived
     fn publish_fonts(&mut self) {
         let fonts = self
             .font_set_faces
@@ -262,9 +254,13 @@ impl ScriptRuntime {
                 let descriptors = state.descriptors.borrow();
                 Some(crate::dom::ScriptFont {
                     family: descriptors[0].clone(),
-                    weights: weights(&descriptors[2]),
-                    italic: matches!(descriptors[1].as_str(), "italic" | "oblique")
-                        || descriptors[1].starts_with("oblique"),
+                    used_for: crate::font::FaceRange {
+                        weights: weights(&descriptors[2]),
+                        stretch: crate::css::parse_font_stretch(&descriptors[3]).map(|v| (v, v)),
+                        italic: matches!(descriptors[1].as_str(), "italic" | "oblique")
+                            || descriptors[1].starts_with("oblique"),
+                    },
+                    ranges: crate::css::parse_unicode_ranges(&descriptors[4]),
                     face,
                 })
             })
@@ -313,9 +309,20 @@ impl ScriptRuntime {
             .iter()
             .map(|(_, face)| face.clone())
             .collect();
-        for (index, face) in faces.iter().enumerate() {
-            if let Some(loaded) = fonts.sheet_face_loaded(index) {
-                self.settle_face(face, loaded);
+        for (index, object) in faces.iter().enumerate() {
+            if let Some(face) = fonts.sheet_face(index)
+                && let Some(state) = Self::face_state(&Value::Object(object.clone()))
+            {
+                *state.face.borrow_mut() = Some(face.clone());
+                self.set_face_status(object, face.status());
+            }
+        }
+        let added = self.font_set_faces.borrow().clone();
+        for object in added {
+            if let Some(state) = Self::face_state(&Value::Object(object.clone()))
+                && let Some(face) = state.face.borrow().as_ref()
+            {
+                self.set_face_status(&object, face.status());
             }
         }
         faces
@@ -334,19 +341,26 @@ impl ScriptRuntime {
         ))
     }
 
-    fn settle_face(&mut self, object: &ObjectHandle, loaded: bool) {
+    fn set_face_status(&mut self, object: &ObjectHandle, status: Status) {
         let face = Value::Object(object.clone());
         let Some(state) = Self::face_state(&face) else {
             return;
         };
-        if matches!(state.status.get(), Status::Loaded | Status::Error) {
+        let previous = state.status.get();
+        if previous == status
+            || status == Status::Unloaded
+            || matches!(previous, Status::Loaded | Status::Error)
+        {
             return;
         }
-        if loaded {
-            state.status.set(Status::Loaded);
+        state.status.set(status);
+        if status == Status::Loading {
+            if let Some(source) = state.face.borrow().clone() {
+                self.font_requests.push((object.clone(), source));
+            }
+        } else if status == Status::Loaded {
             self.settle_promise(&state.loaded, PromiseOutcome::Fulfilled(face));
-        } else {
-            state.status.set(Status::Error);
+        } else if status == Status::Error {
             state.loaded.borrow_mut().handled = true;
             let error = dom_exception("NetworkError", "A network error occurred.");
             self.settle_promise(&state.loaded, PromiseOutcome::Rejected(error));
@@ -357,35 +371,66 @@ impl ScriptRuntime {
         (self.layout_inputs.as_ref()).is_some_and(|inputs| inputs.borrow().fonts.awaits_web_faces())
     }
 
-    // sends for a face the page's text needs. the first ones hold the page's thread for a moment,
-    // as a face that is close by would otherwise have the text drawn twice
-    pub(crate) fn web_font_sender(&self) -> crate::font::WebFontSender {
-        const HOLD: Duration = Duration::from_millis(100);
+    pub(crate) fn web_font_fetcher(&self) -> crate::font::WebFontFetcher {
+        let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
-        let ahead = self.ahead.clone();
-        let until = Cell::new(None);
+        let page = self.cors_page();
         Rc::new(move |url| {
-            let Some(provider) = &provider else {
-                return false;
+            let url = if page.is_some() {
+                AppUrl::parse_web(url).ok()?
+            } else {
+                AppUrl::parse(url).ok()?
             };
-            let Ok(url) = AppUrl::parse_web(url) else {
-                return false;
-            };
-            let Some(id) = provider.read_ahead(&ResourceRequest::get(url), true) else {
-                return false;
-            };
-            let until = until.get().unwrap_or_else(|| {
-                let end = Instant::now() + HOLD;
-                until.set(Some(end));
-                end
-            });
-            while ahead.is_coming(id) {
-                if Instant::now() >= until {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(1));
+            let started = Instant::now();
+            let found = load_as_page(
+                &resources,
+                provider.as_deref(),
+                &ResourceRequest::get(url.clone()),
+                page.as_deref(),
+                "cors",
+                "same-origin",
+            )
+            .map(|found| found.map(|(_, resource)| resource));
+            resources.note_found(
+                started,
+                page.as_deref(),
+                &url,
+                "css",
+                found.as_ref().map(Option::as_ref),
+            );
+            Some(found.ok()??.into_parts().1)
+        })
+    }
+
+    pub(crate) fn web_font_sender(&self) -> crate::font::WebFontSender {
+        use crate::font::WebFontRequest;
+        use std::rc::Weak;
+
+        let provider = self.resource_provider.clone();
+        let page = self.cors_page();
+        let ahead = self.ahead.clone();
+        let requests = RefCell::new(HashMap::<u64, Weak<WebFontRequest>>::default());
+        Rc::new(move |url| {
+            let url = AppUrl::parse_web(url).ok()?;
+            let request = page_request(
+                ResourceRequest::get(url),
+                page.as_deref()?,
+                "cors",
+                "same-origin",
+            )?;
+            let id = provider.as_ref()?.read_ahead(&request, true)?;
+            let mut requests = requests.borrow_mut();
+            if let Some(sent) = requests.get(&id).and_then(Weak::upgrade) {
+                return Some(sent);
             }
-            false
+            requests.retain(|_, old| old.strong_count() > 0);
+            let ahead = ahead.clone();
+            let sent = Rc::new(WebFontRequest {
+                pending: Box::new(move || ahead.is_coming(id)),
+                body: Default::default(),
+            });
+            requests.insert(id, Rc::downgrade(&sent));
+            Some(sent)
         })
     }
 
@@ -393,9 +438,20 @@ impl ScriptRuntime {
     pub(crate) fn settle_web_faces(&mut self, wait: bool) -> bool {
         let _heap = heap::enter(self.heap_id);
         let fonts = self.canvas_fonts();
-        if !fonts.settle_web_faces(wait) {
+        let requests = self.font_requests.iter().map(|(_, source)| source);
+        if !fonts.settle_web_faces(wait, requests) {
             return false;
         }
+        let mut requests = std::mem::take(&mut self.font_requests);
+        requests.retain(|(object, source)| {
+            let status = source.status();
+            if status == Status::Loading {
+                return true;
+            }
+            self.set_face_status(object, status);
+            false
+        });
+        self.font_requests = requests;
         self.invalidate_sizes();
         self.sheet_faces();
         if !fonts.awaits_web_faces() {
@@ -408,6 +464,44 @@ impl ScriptRuntime {
         true
     }
 
+    fn prepare_face(&mut self, state: &FaceState) -> Option<FaceSource> {
+        if let Some(source) = state.face.borrow().clone() {
+            return Some(source);
+        }
+        let adjust = adjustment(&state.descriptors.borrow());
+        let face = match &state.source {
+            Source::Sheet => return None,
+            Source::Bytes(bytes) => crate::font::FontFace::parse(bytes.clone())
+                .map(|font| FaceSource::Ready(Rc::new(font.adjusted(adjust))))
+                .unwrap_or(FaceSource::Failed),
+            Source::Listed(source) => {
+                let base = self.base_url.clone();
+                let sources = crate::navigation::font_sources(
+                    &crate::css::parse_font_sources(source),
+                    base.as_ref(),
+                    |url| {
+                        let check = self.content_security_policy().url(
+                            Directive::Font,
+                            url,
+                            Initiator::default(),
+                        );
+                        self.permits(check)
+                    },
+                );
+                let fonts = self.canvas_fonts();
+                let fetch = fonts
+                    .web_font_fetcher()
+                    .unwrap_or_else(|| self.web_font_fetcher());
+                let origin = base.as_ref().map_or("", AppUrl::origin);
+                FaceSource::lazy(crate::navigation::web_font_source(
+                    &fonts, sources, adjust, origin, fetch,
+                ))
+            }
+        };
+        *state.face.borrow_mut() = Some(face.clone());
+        Some(face)
+    }
+
     fn load_face(&mut self, object: &ObjectHandle) {
         let Some(state) = Self::face_state(&Value::Object(object.clone())) else {
             return;
@@ -415,73 +509,11 @@ impl ScriptRuntime {
         if state.status.get() != Status::Unloaded {
             return;
         }
-        state.status.set(Status::Loading);
-        let parsed = match &state.source {
-            Source::Sheet => {
-                let faces = self.sheet_faces();
-                let index = faces
-                    .iter()
-                    .position(|face| ObjectHandle::ptr_eq(face, object));
-                let loaded = index.is_some_and(|index| self.canvas_fonts().load_sheet_face(index));
-                return self.settle_face(object, loaded);
-            }
-            Source::Bytes(bytes) => crate::font::FontFace::parse(bytes.clone()).ok(),
-            Source::Listed(source) => {
-                let resources = self.resources.clone().unwrap_or_default();
-                let provider = self.resource_provider.clone();
-                let page = self.cors_page();
-                let base = self.base_url.clone();
-                let installed = self.canvas_fonts().source();
-                crate::css::parse_font_sources(source)
-                    .into_iter()
-                    .find_map(|source| {
-                        let bytes = match source {
-                            FontFaceSource::Local(name) => {
-                                installed.as_ref()?.local(&name)?.data().to_vec()
-                            }
-                            FontFaceSource::Url(url) => match crate::image::decode_data_url(&url) {
-                                Some((_, bytes)) => bytes,
-                                None => {
-                                    let url = base.as_ref()?.resolve(&url).ok()?;
-                                    let check = self.content_security_policy().url(
-                                        Directive::Font,
-                                        &url.to_string(),
-                                        Initiator::default(),
-                                    );
-                                    if !self.permits(check) {
-                                        return None;
-                                    }
-                                    let started = Instant::now();
-                                    let found = load_as_page(
-                                        &resources,
-                                        provider.as_deref(),
-                                        &ResourceRequest::get(url.clone()),
-                                        page.as_deref(),
-                                        "cors",
-                                        "same-origin",
-                                    )
-                                    .map(|found| found.map(|(_, resource)| resource));
-                                    let seen = found.as_ref().map(Option::as_ref);
-                                    resources.note_found(
-                                        started,
-                                        page.as_deref(),
-                                        &url,
-                                        "css",
-                                        seen,
-                                    );
-                                    found.ok()??.body().to_vec()
-                                }
-                            },
-                        };
-                        crate::font::FontFace::parse(bytes).ok()
-                    })
-            }
-        };
-        let face =
-            parsed.map(|face| Rc::new(face.adjusted(adjustment(&state.descriptors.borrow()))));
-        let loaded = face.is_some();
-        *state.face.borrow_mut() = face;
-        self.settle_face(object, loaded);
+        let status = self.prepare_face(&state).map_or(Status::Error, |source| {
+            source.resolve();
+            source.status()
+        });
+        self.set_face_status(object, status);
     }
 
     pub(super) fn construct_font_face(
@@ -580,11 +612,7 @@ impl ScriptRuntime {
                         Value::Promise(state.loaded.clone())
                     }
                     _ => {
-                        let unloaded = state.status.get() == Status::Unloaded;
                         self.load_face(object);
-                        if in_set && unloaded {
-                            self.publish_fonts();
-                        }
                         Value::Promise(state.loaded.clone())
                     }
                 });
@@ -603,12 +631,12 @@ impl ScriptRuntime {
                 let Value::Object(face) = &first else {
                     return Err(self.type_error("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'."));
                 };
-                if Self::face_state(&first).is_none() {
+                let Some(state) = Self::face_state(&first) else {
                     return Err(self.type_error("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'."));
-                }
+                };
                 if position(&sheet, &first).is_none() && position(&added, &first).is_none() {
+                    self.prepare_face(&state);
                     self.font_set_faces.borrow_mut().push(face.clone());
-                    self.load_face(face);
                     self.publish_fonts();
                 }
                 Ok(this)
@@ -683,38 +711,28 @@ impl ScriptRuntime {
                 };
                 let families = crate::font::font_stack_families(stack).unwrap_or_default();
                 let fonts = self.canvas_fonts();
-                let mut matching: Vec<ObjectHandle> = families
+                let mut entries = sheet;
+                entries.extend(added);
+                let matching: Vec<ObjectHandle> = families
                     .iter()
                     .flat_map(|family| fonts.faces_for_text(family, style, &text))
-                    .filter_map(|index| sheet.get(index).cloned())
+                    .filter_map(|index| entries.get(index).cloned())
                     .collect();
-                matching.extend(added.into_iter().filter(|face| {
-                    Self::face_state(&Value::Object(face.clone())).is_some_and(|state| {
-                        families.contains(&state.descriptors.borrow()[0].to_lowercase())
-                    })
-                }));
-                let status = |face: &ObjectHandle| {
-                    Self::face_state(&Value::Object(face.clone())).map(|state| state.status.get())
-                };
                 if member == M::Check {
-                    let loaded = |face| status(face) == Some(Status::Loaded);
-                    return Ok(Value::Bool(matching.iter().all(loaded)));
+                    let loaded = matching.iter().all(|face| {
+                        Self::face_state(&Value::Object(face.clone()))
+                            .is_some_and(|state| state.status.get() == Status::Loaded)
+                    });
+                    return Ok(Value::Bool(loaded));
                 }
-                for face in &matching {
-                    self.load_face(face);
+                let mut promises = Vec::with_capacity(matching.len());
+                for face in matching {
+                    self.load_face(&face);
+                    if let Some(state) = Self::face_state(&Value::Object(face)) {
+                        promises.push(state.loaded.clone());
+                    }
                 }
-                let failed = matching
-                    .iter()
-                    .any(|face| status(face) == Some(Status::Error));
-                Ok(Value::Promise(if failed {
-                    self.rejected_promise_value(dom_exception(
-                        "NetworkError",
-                        "A network error occurred.",
-                    ))
-                } else {
-                    let faces = matching.into_iter().map(Value::Object).collect();
-                    self.fulfilled_promise(Self::new_array(faces))
-                }))
+                self.wait_for_promises(promises)
             }
             _ => Err(self.type_error("Illegal invocation")),
         }

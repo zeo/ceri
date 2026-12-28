@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 
 use crate::color_glyph::ColorGlyph;
 
@@ -1869,19 +1870,42 @@ impl FontSource for SingleFaceSource {
 
 pub(crate) type WebFontFetcher = Rc<dyn Fn(&str) -> Option<Vec<u8>>>;
 
-// sends for the bytes of a url and answers whether they are still on their way
-pub(crate) type WebFontSender = Rc<dyn Fn(&str) -> bool>;
+pub(crate) type WebFontSender = Rc<dyn Fn(&str) -> Option<Rc<WebFontRequest>>>;
+
+// faces may share a download while applying different metric overrides
+pub(crate) struct WebFontRequest {
+    pub(crate) pending: Box<dyn Fn() -> bool>,
+    pub(crate) body: std::cell::OnceCell<Option<Vec<u8>>>,
+}
+
+impl WebFontRequest {
+    pub(crate) fn read(self: Rc<Self>, fetch: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+        match Rc::try_unwrap(self) {
+            Ok(last) => last.body.into_inner().unwrap_or_else(fetch),
+            Err(shared) => shared.body.get_or_init(fetch).clone(),
+        }
+    }
+}
+
+type WebFontLoader = dyn Fn(Option<&WebFontSender>) -> Poll<Option<Rc<FontFace>>>;
 
 // where the bytes of an @font-face rule come from
 pub(crate) struct WebFontSource {
     // tells the face apart from others, so a sheet that is read again keeps the ones it loaded
     pub(crate) key: String,
-    // sends for the bytes and answers whether they are still on their way
-    pub(crate) coming: Rc<dyn Fn() -> bool>,
-    pub(crate) loader: Rc<dyn Fn() -> Option<Rc<FontFace>>>,
+    pub(crate) sender: Option<WebFontSender>,
+    pub(crate) loader: Box<WebFontLoader>,
 }
 
-struct LazyWebFace {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FaceStatus {
+    Unloaded,
+    Loading,
+    Loaded,
+    Error,
+}
+
+pub(crate) struct LazyWebFace {
     source: WebFontSource,
     // text is set without the face until its bytes are here
     waiting: Cell<bool>,
@@ -1889,39 +1913,68 @@ struct LazyWebFace {
 }
 
 impl LazyWebFace {
-    fn resolve(&self) -> Option<Rc<FontFace>> {
-        if let Some(loaded) = self.loaded.get() {
-            return loaded.clone();
+    fn poll(&self, wait: bool) -> bool {
+        let sender = self.source.sender.as_ref().filter(|_| !wait);
+        match (self.source.loader)(sender) {
+            Poll::Pending => {
+                self.waiting.set(true);
+                false
+            }
+            Poll::Ready(face) => {
+                self.waiting.set(false);
+                self.loaded.get_or_init(|| face);
+                true
+            }
         }
-        if self.waiting.get() || (self.source.coming)() {
-            self.waiting.set(true);
-            return None;
-        }
-        self.load()
-    }
-
-    fn load(&self) -> Option<Rc<FontFace>> {
-        self.waiting.set(false);
-        self.loaded.get_or_init(|| (self.source.loader)()).clone()
     }
 }
 
 #[derive(Clone)]
-enum FaceSource {
+pub(crate) enum FaceSource {
+    Failed,
     Ready(Rc<FontFace>),
     Lazy(Rc<LazyWebFace>),
 }
 
 impl FaceSource {
-    fn resolve(&self) -> Option<Rc<FontFace>> {
+    pub(crate) fn lazy(source: WebFontSource) -> Self {
+        Self::Lazy(Rc::new(LazyWebFace {
+            source,
+            waiting: Cell::new(false),
+            loaded: std::cell::OnceCell::new(),
+        }))
+    }
+
+    pub(crate) fn status(&self) -> FaceStatus {
+        let face = match self {
+            Self::Ready(_) => return FaceStatus::Loaded,
+            Self::Failed => return FaceStatus::Error,
+            Self::Lazy(face) => face,
+        };
+        match face.loaded.get() {
+            Some(Some(_)) => FaceStatus::Loaded,
+            Some(None) => FaceStatus::Error,
+            None if face.waiting.get() => FaceStatus::Loading,
+            None => FaceStatus::Unloaded,
+        }
+    }
+
+    pub(crate) fn resolve(&self) -> Option<Rc<FontFace>> {
         match self {
+            Self::Failed => None,
             Self::Ready(face) => Some(face.clone()),
-            Self::Lazy(lazy) => lazy.resolve(),
+            Self::Lazy(face) => {
+                if face.loaded.get().is_none() && !face.waiting.get() {
+                    face.poll(false);
+                }
+                face.loaded.get()?.clone()
+            }
         }
     }
 
     fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Failed, Self::Failed) => true,
             (Self::Ready(left), Self::Ready(right)) => Rc::ptr_eq(left, right),
             (Self::Lazy(left), Self::Lazy(right)) => Rc::ptr_eq(left, right),
             _ => false,
@@ -1980,6 +2033,7 @@ impl WebFace {
     // only then one from the other side
     fn distance(&self, style: FontStyle) -> (bool, u16, bool, u16) {
         let face = match &self.source {
+            FaceSource::Failed => None,
             FaceSource::Ready(face) => Some(face),
             FaceSource::Lazy(lazy) => lazy.loaded.get().and_then(|loaded| loaded.as_ref()),
         };
@@ -2170,32 +2224,33 @@ impl FontSet {
         self.web_font_sender.borrow().clone()
     }
 
-    fn waiting_faces(&self) -> Vec<Rc<LazyWebFace>> {
+    // whether text is set without a face whose bytes are on their way
+    pub(crate) fn awaits_web_faces(&self) -> bool {
         self.web_faces
             .borrow()
             .iter()
-            .filter_map(|web| match &web.source {
-                FaceSource::Lazy(lazy) if lazy.waiting.get() => Some(lazy.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    // whether text is set without a face whose bytes are on their way
-    pub(crate) fn awaits_web_faces(&self) -> bool {
-        !self.waiting_faces().is_empty()
+            .any(|web| matches!(&web.source, FaceSource::Lazy(face) if face.waiting.get()))
     }
 
     // takes the faces whose bytes have come, or waits for all of them, and answers whether text
     // has to be set again
-    pub(crate) fn settle_web_faces(&self, wait: bool) -> bool {
+    pub(crate) fn settle_web_faces<'a>(
+        &self,
+        wait: bool,
+        other: impl Iterator<Item = &'a FaceSource>,
+    ) -> bool {
         let mut settled = false;
-        for face in self.waiting_faces() {
-            if wait || !(face.source.coming)() {
-                face.load();
-                settled = true;
+        let mut poll = |source: &FaceSource| {
+            if let FaceSource::Lazy(face) = source
+                && face.waiting.get()
+            {
+                settled |= face.poll(wait);
             }
+        };
+        for web in self.web_faces.borrow().iter() {
+            poll(&web.source);
         }
+        other.for_each(poll);
         if settled {
             self.forget_answers();
         }
@@ -2302,7 +2357,7 @@ impl FontSet {
             let faces = self.web_faces.borrow();
             let named = faces.iter().filter_map(|web| match &web.source {
                 FaceSource::Lazy(face) => Some(face),
-                FaceSource::Ready(_) => None,
+                FaceSource::Ready(_) | FaceSource::Failed => None,
             });
             loaded
                 .0
@@ -2311,17 +2366,11 @@ impl FontSet {
                 .find(|face| face.source.key == source.key)
                 .cloned()
         };
-        let face = known.unwrap_or_else(|| {
-            Rc::new(LazyWebFace {
-                source,
-                waiting: Cell::new(false),
-                loaded: std::cell::OnceCell::new(),
-            })
-        });
-        self.push_web_face(family, used_for, ranges, FaceSource::Lazy(face));
+        let source = known.map_or_else(|| FaceSource::lazy(source), FaceSource::Lazy);
+        self.push_web_face(family, used_for, ranges, source);
     }
 
-    fn push_web_face(
+    pub(crate) fn push_web_face(
         &self,
         family: &str,
         used_for: FaceRange,
@@ -2337,17 +2386,23 @@ impl FontSet {
         self.forget_answers();
     }
 
-    // answers with the faces that had loaded, for the rules that name them again
+    // a sheet edit keeps outstanding requests tied to this page's sender
     pub(crate) fn clear_web_faces(&self) -> LoadedFaces {
         let faces = self.replace_web_faces(Vec::new());
+        let sender = self.web_font_sender.borrow();
         LoadedFaces(
             faces
                 .into_iter()
-                .filter_map(|web| match web.source {
-                    FaceSource::Lazy(lazy) if matches!(lazy.loaded.get(), Some(Some(_))) => {
-                        Some(lazy)
-                    }
-                    _ => None,
+                .filter_map(|web| {
+                    let FaceSource::Lazy(face) = web.source else {
+                        return None;
+                    };
+                    let pending = face.waiting.get()
+                        && sender
+                            .as_ref()
+                            .zip(face.source.sender.as_ref())
+                            .is_some_and(|(a, b)| Rc::ptr_eq(a, b));
+                    (pending || matches!(face.loaded.get(), Some(Some(_)))).then_some(face)
                 })
                 .collect(),
         )
@@ -3003,33 +3058,11 @@ impl FontSet {
         faces
     }
 
-    // an @font-face rule's face by the rule's place in the sheet: none while nothing has asked
-    // for it, then whether it loaded
-    pub(crate) fn sheet_face_loaded(&self, index: usize) -> Option<bool> {
-        match &self.web_faces.borrow().get(index)?.source {
-            FaceSource::Ready(_) => Some(true),
-            FaceSource::Lazy(lazy) => lazy.loaded.get().map(Option::is_some),
-        }
-    }
-
-    pub(crate) fn load_sheet_face(&self, index: usize) -> bool {
-        let source = self
-            .web_faces
+    pub(crate) fn sheet_face(&self, index: usize) -> Option<FaceSource> {
+        self.web_faces
             .borrow()
             .get(index)
-            .map(|web| web.source.clone());
-        match source {
-            // a script that asks for a face gets it in place
-            Some(FaceSource::Lazy(face)) => {
-                let waited = face.waiting.get();
-                let loaded = face.load().is_some();
-                if waited {
-                    self.forget_answers();
-                }
-                loaded
-            }
-            source => source.is_some(),
-        }
+            .map(|web| web.source.clone())
     }
 
     // the places of the web faces that set a text in a style: of a family's faces nearest to
@@ -4331,8 +4364,8 @@ pub(crate) mod tests {
     fn in_place(key: &str, loader: impl Fn() -> Option<Rc<FontFace>> + 'static) -> WebFontSource {
         WebFontSource {
             key: key.to_string(),
-            coming: Rc::new(|| false),
-            loader: Rc::new(loader),
+            sender: None,
+            loader: Box::new(move |_| Poll::Ready(loader())),
         }
     }
 
