@@ -22,6 +22,7 @@ unsafe impl Sync for Native {}
 
 type Entry = extern "sysv64-unwind" fn(*mut Lanes, *mut Machine);
 
+const MOST_SLOTS: usize = i32::MAX as usize / size_of::<Lanes>();
 const NO_MASK: usize = usize::MAX;
 const MEMORY: u8 = RBX;
 const MACHINE: u8 = R12;
@@ -46,9 +47,10 @@ extern "sysv64-unwind" fn call_function(
 }
 
 impl Native {
-    // none where the processor lacks an instruction it needs or gives no memory for code
+    // none where the processor lacks an instruction it needs or gives no memory for code, or
+    // where a slot is further into memory than an instruction can name
     pub(crate) fn new(program: &Program, outputs: &Slots) -> Option<Native> {
-        if !std::is_x86_feature_detected!("sse4.1") {
+        if program.slots > MOST_SLOTS || !std::is_x86_feature_detected!("sse4.1") {
             return None;
         }
         let mut emitter = Emitter::new(program.labels);
@@ -139,7 +141,10 @@ struct Emitter {
     clock: u64,
 }
 
+// where a slot is from the start of memory. instructions take this as a signed word, so one
+// too far would name memory before the machine's
 fn at(slot: usize) -> i32 {
+    assert!(slot < MOST_SLOTS, "a program's slots are within reach");
     (slot * size_of::<Lanes>()) as i32
 }
 
@@ -475,5 +480,25 @@ impl Emitter {
         self.vector(prefix, opcode, register, right);
         last.into_iter().for_each(|byte| self.asm.emit(byte));
         register
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_an_instruction_cannot_name_are_left_to_the_interpreter() {
+        assert_eq!(at(MOST_SLOTS - 1), i32::MAX - 31);
+        // twice as far as a signed word reaches, where the offset would wrap to zero
+        let far = 1 << 28;
+        let program = Program {
+            once: Vec::new(),
+            steps: vec![Step::Word(Word::Copy, far, [0, 0, 0])],
+            labels: 0,
+            slots: far + 1,
+            discarded: None,
+        };
+        assert!(Native::new(&program, &Slots::new(far + 1)).is_none());
     }
 }
