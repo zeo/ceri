@@ -1546,12 +1546,12 @@ fn run_live_engine_worker(
             host.browser.rest();
             reserved = false;
         }
-        let waiting_for_script = unfinished && host.browser.waiting_for_script();
+        let waiting_for_resource = unfinished && host.browser.waiting_for_resource();
         let wait = wait
             .into_iter()
             .chain(quiet.filter(|quiet| !quiet.is_zero()))
             .chain((woken && frame_hold.is_none()).then_some(Duration::ZERO))
-            .chain((unfinished && !waiting_for_script).then(|| {
+            .chain((unfinished && !waiting_for_resource).then(|| {
                 undrawn.map_or(Duration::ZERO, |since| {
                     SCRIPTS_WITHIN.saturating_sub(since.elapsed())
                 })
@@ -1631,7 +1631,7 @@ fn run_live_engine_worker(
                 | EngineWorkerCommand::Shutdown,
             ) => false,
             Some(EngineWorkerCommand::PrintPdf { .. }) => true,
-            _ if waiting_for_script => false,
+            _ if waiting_for_resource => false,
             Some(EngineWorkerCommand::Evaluate { .. } | EngineWorkerCommand::QueryDom { .. }) => {
                 true
             }
@@ -1803,10 +1803,10 @@ fn run_live_engine_worker(
             fresh = true;
             failed_at = None;
         }
-        if host.browser.is_unfinished() != unfinished {
-            unfinished = !unfinished;
+        if is_nav_cmd || host.browser.is_unfinished() != unfinished {
+            unfinished = host.browser.is_unfinished();
             turn_ended = None;
-            undrawn = unfinished.then(Instant::now);
+            undrawn = (unfinished && !host.browser.waiting_for_style()).then(Instant::now);
         }
         host.browser.flush_inspector();
         if let Some(event) = event {
@@ -3367,7 +3367,7 @@ impl EngineHost {
 
     // whether a render would produce a new frame
     pub fn is_dirty(&self) -> bool {
-        self.dirty && self.visible
+        self.dirty && self.visible && !self.browser.waiting_for_style()
     }
 
     pub(crate) fn pump_workers(&mut self) -> Result<(), NavigationError> {

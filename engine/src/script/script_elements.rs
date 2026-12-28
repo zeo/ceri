@@ -539,7 +539,7 @@ impl ScriptRuntime {
     // error once the page's scripts have had their turn, and its preload links after them
     pub(crate) fn announce_parsed_links(&mut self, links: Vec<(NodeId, bool)>) {
         for (node, loaded) in links {
-            self.schedule_native_task(Native::ParsedLink(node, loaded));
+            self.announce_parsed_link(node, loaded);
         }
         let preloads: Vec<NodeId> = {
             let document = self.document.borrow();
@@ -558,6 +558,26 @@ impl ScriptRuntime {
         for node in preloads {
             self.prepare_link(node);
         }
+    }
+
+    pub(crate) fn fire_sheet_events(&mut self, links: &mut Vec<(NodeId, bool)>) {
+        if links.is_empty() {
+            return;
+        }
+        let _heap = heap::enter(self.heap_id);
+        for (node, loaded) in links.drain(..) {
+            if self.connected_to_document(node)
+                && let Err(error) = self
+                    .run_parsed_link(node, loaded)
+                    .and_then(|_| self.drain_microtasks())
+            {
+                self.report(error.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn announce_parsed_link(&mut self, node: NodeId, loaded: bool) {
+        self.schedule_native_task(Native::ParsedLink(node, loaded));
     }
 
     pub(super) fn run_parsed_link(

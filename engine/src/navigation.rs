@@ -1859,15 +1859,16 @@ struct LoadedResource {
     resource: Resource,
 }
 
-// the scripts of a page that run once it is parsed, for a page that is drawn before them
+// parsing can yield while a sheet or script is on its way
 struct Unfinished {
     url: AppUrl,
     base: AppUrl,
     policies: Rc<Policies>,
     scripts: PageScripts,
-    // the first of the scripts that has yet to run
+    // once the scripts are done only the load event can still be waiting
     next: usize,
-    waiting: Option<u64>,
+    content_announced: bool,
+    waiting: Option<ParserWait>,
     // the page's source, for a debugger
     html: Option<String>,
 }
@@ -1899,6 +1900,11 @@ fn script_behind_content(document: &Document, scripts: &[NodeId]) -> Option<usiz
         }
     }
     None
+}
+
+enum ParserWait {
+    Script(u64),
+    Sheets { version: u64, requests: Vec<u64> },
 }
 
 struct PageScripts {
@@ -2831,17 +2837,37 @@ impl Browser {
         self.draws_early = true;
     }
 
-    // whether the page has scripts left to run, and its load events after them
+    pub(crate) fn waiting_for_style(&self) -> bool {
+        self.page.as_ref().is_some_and(|page| {
+            page.unfinished.is_some()
+                && page
+                    .layout_inputs
+                    .borrow()
+                    .unparsed_sheets
+                    .as_ref()
+                    .is_some_and(|sheets| sheets.pending.values().any(|sheet| sheet.blocking))
+        })
+    }
+
+    // whether the page has scripts or load events left to run
     pub(crate) fn is_unfinished(&self) -> bool {
         (self.page.as_ref()).is_some_and(|page| page.unfinished.is_some())
     }
 
-    pub(crate) fn waiting_for_script(&self) -> bool {
+    pub(crate) fn waiting_for_resource(&self) -> bool {
         self.page.as_ref().is_some_and(|page| {
-            page.unfinished
+            match page
+                .unfinished
                 .as_ref()
-                .and_then(|rest| rest.waiting)
-                .is_some_and(|id| page.runtime.request_pending(id))
+                .and_then(|rest| rest.waiting.as_ref())
+            {
+                Some(ParserWait::Script(id)) => page.runtime.request_pending(*id),
+                Some(ParserWait::Sheets { version, requests }) => {
+                    *version == page.document.borrow().version()
+                        && requests.iter().all(|&id| page.runtime.request_pending(id))
+                }
+                None => false,
+            }
         })
     }
 
@@ -2857,38 +2883,13 @@ impl Browser {
         if let Some(mut rest) = page.unfinished.take() {
             let started = std::time::Instant::now();
             let runtime = &mut page.runtime;
-            let html = rest.html.as_deref();
             let count = rest.scripts.all.len();
-            rest.waiting = None;
-            while rest.next < count {
-                let script = &rest.scripts.all[rest.next];
-                if time.is_some()
-                    && script.order == ScriptOrder::Deferred
-                    && let Some(id) = script.request
-                    && runtime.request_pending(id)
-                {
-                    if rest.next == rest.scripts.blocking
-                        && let Err(error) = runtime.become_interactive()
-                    {
-                        runtime.report(format!("page load events failed: {error}"));
-                    }
-                    rest.waiting = Some(id);
-                    break;
-                }
-                let run = rest.next..rest.next + 1;
-                self.execute_scripts(&rest.url, html, &rest.scripts, run, &rest.policies, runtime);
-                rest.next += 1;
-                if time.is_some_and(|time| started.elapsed() >= time) {
-                    break;
-                }
-            }
-            if rest.next < count {
+            if !self.advance_parsing(&mut rest, &page.layout_inputs, runtime, count, time) {
                 page.unfinished = Some(rest);
                 self.page = Some(page);
                 self.process_pending_navigation()?;
                 return Ok(true);
             }
-            self.end_parsing(&rest.url, &rest.base, &page.layout_inputs, runtime);
             if let Err(error) = runtime.apply_autofocus() {
                 runtime.report(error.to_string());
             }
@@ -2903,19 +2904,183 @@ impl Browser {
         Ok(true)
     }
 
-    fn end_parsing(
+    fn advance_parsing(
         &self,
-        url: &AppUrl,
-        base: &AppUrl,
-        layout_inputs: &RefCell<LayoutInputs>,
+        rest: &mut Unfinished,
+        inputs: &RefCell<LayoutInputs>,
         runtime: &mut ScriptRuntime,
-    ) {
-        self.read_parsed_sheets(url, base, layout_inputs, runtime);
-        layout_inputs.borrow_mut().unparsed_sheets = None;
-        if let Err(error) = runtime.finish_parsing() {
+        until: usize,
+        time: Option<std::time::Duration>,
+    ) -> bool {
+        let started = std::time::Instant::now();
+        let count = rest.scripts.all.len();
+        rest.waiting = None;
+        let pending = || {
+            inputs
+                .borrow()
+                .unparsed_sheets
+                .as_ref()
+                .is_some_and(|sheets| !sheets.pending.is_empty())
+        };
+        let mut arrived = Vec::new();
+        while rest.next < until {
+            let script = &rest.scripts.all[rest.next];
+            if rest.next == rest.scripts.blocking
+                && let Err(error) = runtime.become_interactive()
+            {
+                runtime.report(format!("page load events failed: {error}"));
+            }
+            if script.order != ScriptOrder::Async
+                && pending()
+                && let Some(wait) = self.settle_sheets(
+                    rest,
+                    inputs,
+                    runtime,
+                    time.is_some(),
+                    (script.order == ScriptOrder::Blocking).then_some(&mut arrived),
+                )
+            {
+                runtime.fire_sheet_events(&mut arrived);
+                rest.waiting = Some(wait);
+                return false;
+            }
+            if time.is_some()
+                && script.order == ScriptOrder::Deferred
+                && let Some(id) = script.request
+                && runtime.request_pending(id)
+            {
+                rest.waiting = Some(ParserWait::Script(id));
+                return false;
+            }
+            let batch = time.is_none() || time == Some(std::time::Duration::MAX);
+            let end = if batch && !pending() && rest.next < rest.scripts.blocking {
+                until.min(rest.scripts.blocking)
+            } else {
+                rest.next + 1
+            };
+            self.execute_scripts(
+                &rest.url,
+                rest.html.as_deref(),
+                &rest.scripts,
+                rest.next..end,
+                &rest.policies,
+                runtime,
+            );
+            rest.next = end;
+            runtime.fire_sheet_events(&mut arrived);
+            if time.is_some_and(|limit| started.elapsed() >= limit) {
+                break;
+            }
+        }
+        if !rest.content_announced {
+            self.read_parsed_sheets(&rest.url, &rest.base, inputs, runtime);
+            if rest.next < count {
+                if pending() {
+                    rest.waiting = self.settle_sheets(rest, inputs, runtime, true, None);
+                }
+                return false;
+            }
+            // later sheets may already have arrived while a parser script waited
+            if pending() {
+                let loading = rest.next == rest.scripts.blocking;
+                self.settle_sheets(rest, inputs, runtime, true, loading.then_some(&mut arrived));
+                runtime.fire_sheet_events(&mut arrived);
+            }
+            rest.content_announced = true;
+            if let Err(error) = runtime.finish_parsing() {
+                runtime.report(format!("page load events failed: {error}"));
+            }
+        }
+        if pending()
+            && let Some(wait) = self.settle_sheets(rest, inputs, runtime, time.is_some(), None)
+        {
+            rest.waiting = Some(wait);
+            return false;
+        }
+        inputs.borrow_mut().unparsed_sheets = None;
+        if let Err(error) = runtime.schedule_page_load() {
             runtime.report(format!("page load events failed: {error}"));
         }
         runtime.run_content_scripts(ScriptTiming::Idle);
+        true
+    }
+
+    // a classic script waits for sheets the parser has reached, a deferred one sees them all
+    fn settle_sheets(
+        &self,
+        rest: &Unfinished,
+        inputs: &RefCell<LayoutInputs>,
+        runtime: &mut ScriptRuntime,
+        can_yield: bool,
+        mut arrived: Option<&mut Vec<(NodeId, bool)>>,
+    ) -> Option<ParserWait> {
+        let document = runtime.document();
+        let visible = {
+            let document = document.borrow();
+            let mut inputs = inputs.borrow_mut();
+            let parser = inputs.unparsed_sheets.as_mut()?;
+            for sheet in parser.pending.values_mut() {
+                sheet.blocking = false;
+            }
+            if !parser
+                .pending
+                .keys()
+                .any(|&node| document.is_connected(node))
+            {
+                return None;
+            }
+            sheet_entries(&document)
+                .filter(|(node, source)| parser.waits_for(*node, source))
+                .collect::<Vec<_>>()
+        };
+        let provider = runtime.resource_provider();
+        let mut load = self.sheet_loader(provider.as_deref(), &rest.url);
+        if let SheetLoader::Page { client, .. } = &mut load {
+            *client = rest.scripts.client.as_ref();
+        }
+        let mut waiting = Vec::new();
+        let mut changed = false;
+        for (node, source) in visible {
+            let blocking = source.5
+                && source.3.is_none()
+                && source
+                    .2
+                    .as_deref()
+                    .is_none_or(|media| runtime.media_matches(media, None));
+            let mut inputs = inputs.borrow_mut();
+            let parser = inputs.unparsed_sheets.as_mut()?;
+            let active = blocking || rest.content_announced;
+            let sheet = parser.pending.get_mut(&node)?;
+            let text = match sheet.poll(rest, &load, runtime, can_yield || !active) {
+                std::ops::ControlFlow::Break(id) => {
+                    sheet.blocking = blocking;
+                    if active {
+                        waiting.push(id);
+                    }
+                    continue;
+                }
+                std::ops::ControlFlow::Continue(text) => text,
+            };
+            parser.pending.remove(&node);
+            if matches!(source.1, StylesheetSource::External(_)) {
+                if let Some(links) = &mut arrived {
+                    links.push((node, text.is_some()));
+                } else {
+                    runtime.announce_parsed_link(node, text.is_some());
+                }
+            }
+            parser.known.push((source, text.unwrap_or_default()));
+            inputs.sheets_version = u64::MAX;
+            changed = true;
+        }
+        if changed {
+            self.read_parsed_sheets(&rest.url, &rest.base, inputs, runtime);
+            runtime.report_refusals();
+        }
+        (!waiting.is_empty()).then(|| ParserWait::Sheets {
+            version: document.borrow().version(),
+            requests: waiting,
+        })
     }
 
     // takes in the sheets that scripts have changed or the parser came to since
@@ -3283,11 +3448,16 @@ impl Browser {
 
     // media query lists answer again after the viewport or a preference changed
     fn evaluate_media_queries(&mut self) {
-        if let Some(page) = self.page.as_mut()
-            && let Err(error) = page.runtime.evaluate_media_queries()
-        {
-            page.runtime
-                .report(format!("media query change listener failed: {error}"));
+        if let Some(page) = self.page.as_mut() {
+            if let Some(rest) = &mut page.unfinished
+                && matches!(rest.waiting, Some(ParserWait::Sheets { .. }))
+            {
+                rest.waiting = None;
+            }
+            if let Err(error) = page.runtime.evaluate_media_queries() {
+                page.runtime
+                    .report(format!("media query change listener failed: {error}"));
+            }
         }
     }
 
@@ -3376,6 +3546,7 @@ impl Browser {
             resources: &self.resources,
             provider,
             origin: self.web_mode.then(|| page.origin()),
+            client: None,
         }
     }
 
@@ -3493,7 +3664,7 @@ impl Browser {
                 self.web_origin(url).as_deref(),
                 &base,
                 &document,
-                &sheet_sources(&document),
+                &sheet_entries(&document).collect::<Vec<_>>(),
                 &mut page_scripts(&document).0,
                 16,
             );
@@ -3642,11 +3813,10 @@ impl Browser {
                 .map(sealed_sheet)
                 .collect();
         }
-        let (stylesheet_sources, sheet_nodes, (mut script_sources, blocking_scripts)) = {
+        let (stylesheet_sources, (mut script_sources, blocking_scripts)) = {
             let document = document.borrow();
             (
-                sheet_sources(&document),
-                document.stylesheet_elements(),
+                sheet_entries(&document).collect::<Vec<_>>(),
                 page_scripts(&document),
             )
         };
@@ -3670,7 +3840,7 @@ impl Browser {
             let document = document.borrow();
             document_base(&url, &document, document.root())
         };
-        read_page_ahead(
+        let requests = read_page_ahead(
             provider.as_deref(),
             self.web_origin(&url).as_deref(),
             &base,
@@ -3679,25 +3849,51 @@ impl Browser {
             &mut script_sources,
             usize::MAX,
         );
-        let script_client = script_sources
-            .iter()
-            .any(|script| script.request.is_some())
-            .then(|| runtime.client(None));
+        let script_client = (script_sources.iter().any(|script| script.request.is_some())
+            || requests.iter().any(|ids| !ids.is_empty()))
+        .then(|| runtime.client(None));
         if streamed {
             runtime.finish_head_reads();
         }
         if stylesheet_sources
             .iter()
-            .any(|(_, source, ..)| matches!(source, StylesheetSource::External(_)))
+            .any(|(_, (_, source, ..))| matches!(source, StylesheetSource::External(_)))
         {
             runtime.start_eager_images();
         }
         let mut failed_sheets = Vec::new();
         let mut parsed_links = Vec::new();
+        let mut parser = ParserSheets {
+            user_css: self.user_stylesheet.clone(),
+            ..Default::default()
+        };
         let sheets = stylesheet_sources
             .into_iter()
-            .zip(sheet_nodes)
-            .map(|(source, (node, _))| {
+            .zip(requests)
+            .filter_map(|((node, source), requests)| {
+                // a synchronous load cannot run anything before its first blocking script
+                if self.web_mode
+                    && (!requests.is_empty()
+                        || (!parser.pending.is_empty()
+                            && matches!(source.1, StylesheetSource::External(_))))
+                    && (self.draws_early
+                        || blocking_scripts == 0
+                        || document
+                            .borrow()
+                            .tree_order(script_sources[0].node, node)
+                            .is_lt())
+                {
+                    parser.pending.insert(
+                        node,
+                        PendingSheet {
+                            source,
+                            requests,
+                            blocking: false,
+                            imports: None,
+                        },
+                    );
+                    return None;
+                }
                 let text = load_sheet(&load, &base, &source, &policies).unwrap_or_else(|error| {
                     failed_sheets.push(format!("stylesheet failed to load: {error}"));
                     None
@@ -3705,7 +3901,7 @@ impl Browser {
                 if matches!(source.1, StylesheetSource::External(_)) {
                     parsed_links.push((node, text.is_some()));
                 }
-                (source, text.unwrap_or_default())
+                Some((source, text.unwrap_or_default()))
             })
             .collect::<Vec<_>>();
         runtime.set_arrival(Arrival {
@@ -3792,14 +3988,13 @@ impl Browser {
             script_behind_content(&document.borrow(), &blocking_nodes).unwrap_or(blocking_scripts)
         });
         runtime.hold_unparsed(&blocking_nodes);
-        layout_inputs.borrow_mut().unparsed_sheets = Some(Vec::new());
+        layout_inputs.borrow_mut().unparsed_sheets = Some(parser);
         runtime.load_document_frames();
         if let HistoryCommit::Traverse { state, .. } = &commit {
             runtime
                 .set_history_state(state)
                 .map_err(|error| NavigationError::Script(error.to_string()))?;
         }
-        let html = inspecting.then_some(source.as_str());
         if inspecting {
             self.announce_document(&url, &mut runtime);
         }
@@ -3834,22 +4029,29 @@ impl Browser {
             blocking: blocking_scripts,
             places: Cell::default(),
         };
-        let early = early.filter(|&next| next < scripts.all.len());
-        let run = 0..early.unwrap_or(scripts.all.len());
-        self.execute_scripts(&url, html, &scripts, run, &policies, &mut runtime);
-        match early {
-            Some(next) => {
-                self.read_parsed_sheets(&url, &base, &layout_inputs, &runtime);
-                // a sheet the parser has yet to come to is not to be fetched again then
-                if next == scripts.blocking {
-                    layout_inputs.borrow_mut().unparsed_sheets = None;
-                }
-            }
-            None => self.end_parsing(&url, &base, &layout_inputs, &mut runtime),
-        }
-        if early.is_none()
-            && let Err(error) = runtime.apply_autofocus()
-        {
+        let until = early
+            .filter(|&next| {
+                next < scripts.blocking
+                    || layout_inputs
+                        .borrow()
+                        .unparsed_sheets
+                        .as_ref()
+                        .is_none_or(|parser| parser.pending.is_empty())
+            })
+            .unwrap_or(scripts.all.len());
+        let mut rest = Unfinished {
+            url: url.clone(),
+            base,
+            policies,
+            next: 0,
+            scripts,
+            content_announced: false,
+            waiting: None,
+            html: inspecting.then_some(source),
+        };
+        let time = (self.draws_early && self.web_mode).then_some(std::time::Duration::MAX);
+        let done = self.advance_parsing(&mut rest, &layout_inputs, &mut runtime, until, time);
+        if done && let Err(error) = runtime.apply_autofocus() {
             let error = NavigationError::Script(error.to_string());
             let status = recovery_status(&error);
             self.install_error_page(&url, status, &error.to_string());
@@ -3871,15 +4073,7 @@ impl Browser {
             )
         }));
         self.put_page_away(around);
-        let unfinished = early.map(|next| Unfinished {
-            url: url.clone(),
-            base,
-            policies,
-            next,
-            scripts,
-            waiting: None,
-            html: inspecting.then_some(source),
-        });
+        let unfinished = (!done).then_some(rest);
         self.page = Some(Page {
             storable: !response.no_store,
             unfinished,
@@ -3964,6 +4158,9 @@ impl Browser {
         }
         if let Some(page) = &self.page {
             let mut inputs = page.layout_inputs.borrow_mut();
+            if let Some(parser) = &mut inputs.unparsed_sheets {
+                parser.user_css.clone_from(&self.user_stylesheet);
+            }
             let (parsed, _) = page_sheet(
                 &inputs.sheets,
                 &page.document.borrow().content_css,
@@ -7476,11 +7673,6 @@ impl Browser {
                 runtime.parse_on();
                 continue;
             }
-            if index == blocking
-                && let Err(error) = runtime.become_interactive()
-            {
-                runtime.report(format!("page load events failed: {error}"));
-            }
             let mut asks = ElementLoad::of(&runtime.document().borrow(), *node);
             // history and referrer changes after a request leave its headers alone
             if request.is_some()
@@ -7921,16 +8113,12 @@ fn read_page_ahead(
     page: Option<&str>,
     base: &AppUrl,
     document: &Document,
-    sheets: &[SheetSource],
+    sheets: &[(NodeId, SheetSource)],
     scripts: &mut [PageScript],
     mut remaining: usize,
-) {
+) -> Vec<Vec<u64>> {
     let policies = document.content_security_policy();
-    let mut read = |directive, reference: &str, nonce: &Option<String>, asks: &ElementLoad| {
-        let element = Initiator {
-            nonce: nonce.as_deref(),
-            parser_inserted: true,
-        };
+    let mut read = |directive, reference: &str, element: Initiator<'_>, asks: &ElementLoad| {
         if remaining > 0
             && let Ok(url) = base.resolve(reference)
             && url.is_web()
@@ -7942,26 +8130,52 @@ fn read_page_ahead(
         }
         None
     };
-    for (nonce, source, _, _, asks, _) in sheets {
-        if let StylesheetSource::External(reference) = source {
-            read(Directive::StyleElem, reference, nonce, asks);
+    let mut requests = Vec::with_capacity(sheets.len());
+    for (_, (nonce, source, _, _, asks, _)) in sheets {
+        let mut ids = Vec::new();
+        let element = Initiator {
+            nonce: nonce.as_deref(),
+            parser_inserted: true,
+        };
+        match source {
+            StylesheetSource::External(reference) => {
+                ids.extend(read(Directive::StyleElem, reference, element, asks));
+            }
+            StylesheetSource::Inline(text)
+                if page.is_some()
+                    && text.contains('@')
+                    && policies.inline(Directive::StyleElem, text, element).is_ok() =>
+            {
+                for import in crate::css::leading_imports(text).0 {
+                    ids.extend(read(
+                        Directive::StyleElem,
+                        &import.url,
+                        Initiator::default(),
+                        asks,
+                    ));
+                }
+            }
+            _ => {}
         }
+        requests.push(ids);
     }
     for script in scripts {
         let asks = || ElementLoad::of(document, script.node);
+        let element = Initiator {
+            nonce: script.nonce.as_deref(),
+            parser_inserted: true,
+        };
         script.request = match &script.source {
             ScriptSource::External(reference) => {
-                read(Directive::ScriptElem, reference, &script.nonce, &asks())
+                read(Directive::ScriptElem, reference, element, &asks())
             }
-            ScriptSource::ExternalModule(reference) => read(
-                Directive::ScriptElem,
-                reference,
-                &script.nonce,
-                &asks().module(),
-            ),
+            ScriptSource::ExternalModule(reference) => {
+                read(Directive::ScriptElem, reference, element, &asks().module())
+            }
             _ => None,
         };
     }
+    requests
 }
 
 pub(crate) struct ModuleLoader<'a> {
@@ -8091,6 +8305,7 @@ pub(crate) enum SheetLoader<'a> {
         resources: &'a ResourceBundle,
         provider: Option<&'a dyn ResourceProvider>,
         origin: Option<&'a str>,
+        client: Option<&'a (AppUrl, &'static str)>,
     },
     Sealed,
 }
@@ -8105,11 +8320,20 @@ impl SheetLoader<'_> {
             resources,
             provider,
             origin,
+            client,
         } = self
         else {
             return Err(NavigationError::Refused(url.to_string()));
         };
-        load_for_element(resources, *provider, *origin, url, asks, None)
+        let original = client.map(|client| asks.clone().requested_by(client));
+        load_for_element(
+            resources,
+            *provider,
+            *origin,
+            url,
+            original.as_ref().unwrap_or(asks),
+            None,
+        )
     }
 
     fn external(
@@ -8148,26 +8372,99 @@ pub(crate) type SheetSource = (
     bool,
 );
 
+#[derive(Default)]
+pub(crate) struct ParserSheets {
+    known: Vec<(SheetSource, String)>,
+    pending: BTreeMap<NodeId, PendingSheet>,
+    user_css: Option<String>,
+}
+
+struct PendingSheet {
+    source: SheetSource,
+    requests: Vec<u64>,
+    blocking: bool,
+    imports: Option<SheetImports>,
+}
+
+impl PendingSheet {
+    fn poll(
+        &mut self,
+        rest: &Unfinished,
+        load: &SheetLoader<'_>,
+        runtime: &mut ScriptRuntime,
+        can_yield: bool,
+    ) -> std::ops::ControlFlow<u64, Option<String>> {
+        use std::ops::ControlFlow::{Break, Continue};
+        loop {
+            if can_yield
+                && let Some(&id) = self
+                    .requests
+                    .iter()
+                    .find(|&&id| runtime.request_pending(id))
+            {
+                return Break(id);
+            }
+            self.requests.clear();
+            if let Some(mut imports) = self.imports.take() {
+                imports.advance(load, &rest.policies, 0, &[], &mut self.requests);
+                if self.requests.is_empty() {
+                    return Continue(Some(imports.finish()));
+                }
+                self.imports = Some(imports);
+            } else {
+                let imports = match begin_sheet(load, &rest.base, &self.source, &rest.policies) {
+                    Ok(Some(imports)) => imports,
+                    Ok(None) => return Continue(None),
+                    Err(error) => {
+                        runtime.report(format!("stylesheet failed to load: {error}"));
+                        return Continue(None);
+                    }
+                };
+                imports.start(load, &mut self.requests);
+                self.imports = Some(imports);
+            }
+        }
+    }
+}
+
+impl ParserSheets {
+    fn waits_for(&self, node: NodeId, source: &SheetSource) -> bool {
+        self.pending.get(&node).is_some_and(|sheet| {
+            sheet.source.0 == source.0 && sheet.source.1 == source.1 && sheet.source.4 == source.4
+        })
+    }
+
+    pub(crate) fn pending_link(&self, node: NodeId, href: &str) -> bool {
+        self.pending.get(&node).is_some_and(
+            |sheet| matches!(&sheet.source.1, StylesheetSource::External(link) if link == href),
+        )
+    }
+}
+
 // the stylesheet elements a document has, with their nonces and media, in tree order
 pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
+    sheet_entries(document).map(|(_, source)| source).collect()
+}
+
+fn sheet_entries(document: &Document) -> impl Iterator<Item = (NodeId, SheetSource)> + '_ {
     let sheets = document.stylesheet_elements();
     document.prepare_stylesheet_set(&sheets);
-    sheets
-        .into_iter()
-        .map(|(node, source)| {
-            // rules a script wrote into a link's sheet stand in for what the link loaded
-            let source = match (&source, document.cssom_rules(node)) {
-                (StylesheetSource::External(_), Some(rules)) => {
-                    StylesheetSource::Cssom(rules.join("\n"))
-                }
-                _ => source,
-            };
-            let root = document.tree_root(node);
-            let scoped = document.shadow_host(root).is_some().then_some(root);
-            let asks = match source {
-                StylesheetSource::External(_) => ElementLoad::of(document, node),
-                _ => ElementLoad::default(),
-            };
+    sheets.into_iter().map(|(node, source)| {
+        // rules a script wrote into a link's sheet stand in for what the link loaded
+        let source = match (&source, document.cssom_rules(node)) {
+            (StylesheetSource::External(_), Some(rules)) => {
+                StylesheetSource::Cssom(rules.join("\n"))
+            }
+            _ => source,
+        };
+        let root = document.tree_root(node);
+        let scoped = document.shadow_host(root).is_some().then_some(root);
+        let asks = match source {
+            StylesheetSource::External(_) => ElementLoad::of(document, node),
+            _ => ElementLoad::default(),
+        };
+        (
+            node,
             (
                 document.attribute(node, "nonce").map(str::to_string),
                 source,
@@ -8175,9 +8472,9 @@ pub(crate) fn sheet_sources(document: &Document) -> Vec<SheetSource> {
                 scoped,
                 asks,
                 !document.sheet_disabled_in_set(node),
-            )
-        })
-        .collect()
+            ),
+        )
+    })
 }
 
 // a sheet's text with whatever it leaves open closed, so that joined to the others in one
@@ -8263,20 +8560,47 @@ pub(crate) fn document_base(url: &AppUrl, document: &Document, root: NodeId) -> 
 fn load_sheet(
     load: &SheetLoader<'_>,
     base: &AppUrl,
-    (nonce, source, _, _, asks, _): &SheetSource,
+    source: &SheetSource,
     policies: &Policies,
 ) -> Result<Option<String>, NavigationError> {
+    let Some(mut sheet) = begin_sheet(load, base, source, policies)? else {
+        return Ok(None);
+    };
+    let mut requests = Vec::new();
+    if sheet.pending.len() > 1 {
+        sheet.start(load, &mut requests);
+        requests.clear();
+    }
+    loop {
+        sheet.advance(load, policies, 0, &[], &mut requests);
+        if requests.is_empty() {
+            break;
+        }
+        requests.clear();
+    }
+    Ok(Some(sheet.finish()))
+}
+
+fn begin_sheet(
+    load: &SheetLoader<'_>,
+    base: &AppUrl,
+    (nonce, source, _, _, asks, _): &SheetSource,
+    policies: &Policies,
+) -> Result<Option<SheetImports>, NavigationError> {
     let element = Initiator {
         nonce: nonce.as_deref(),
         parser_inserted: true,
     };
     let text = match source {
-        StylesheetSource::Cssom(text) => text.clone(),
+        StylesheetSource::Cssom(text) => SheetImports {
+            rest: text.clone(),
+            ..Default::default()
+        },
         StylesheetSource::Inline(source) => {
             if !policies.permits(policies.inline(Directive::StyleElem, source, element)) {
                 return Ok(None);
             }
-            SheetImports::read(load, source.clone(), base, &[], policies)
+            SheetImports::parse(source.clone(), base, 0, &[], policies)
         }
         StylesheetSource::External(reference) => {
             let url = base.resolve(reference)?;
@@ -8284,10 +8608,10 @@ fn load_sheet(
                 return Ok(None);
             }
             let (url, text) = load.external(&url, asks)?;
-            SheetImports::read(load, text, &url, &[&url], policies)
+            SheetImports::parse(text, &url, 0, &[&url], policies)
         }
     };
-    Ok(Some(sealed_sheet(text)))
+    Ok(Some(text))
 }
 
 // a byte offset in a document as the devtools protocol's zero-based line and UTF-16 column
@@ -8388,27 +8712,16 @@ fn origin_storage_key(origin: &str) -> String {
     format!("{slug}_{hash:016x}")
 }
 
+#[derive(Default)]
 struct SheetImports {
+    url: Option<AppUrl>,
     statements: String,
     pending: Vec<(crate::css::StyleImport, AppUrl)>,
+    children: Vec<(crate::css::StyleImport, SheetImports)>,
     rest: String,
 }
 
 impl SheetImports {
-    fn read(
-        load: &SheetLoader<'_>,
-        text: String,
-        base: &AppUrl,
-        ancestors: &[&AppUrl],
-        policies: &Policies,
-    ) -> String {
-        let sheet = Self::parse(text, base, 0, ancestors, policies);
-        if sheet.pending.len() > 1 {
-            sheet.start(load);
-        }
-        sheet.expand(load, 0, ancestors, policies)
-    }
-
     fn circular(ancestors: &[&AppUrl], url: &AppUrl) -> bool {
         ancestors.iter().any(|parent| {
             parent.origin() == url.origin()
@@ -8428,9 +8741,8 @@ impl SheetImports {
         let (imports, statements, rest) = crate::css::leading_imports(&text);
         if imports.is_empty() {
             return Self {
-                statements: String::new(),
-                pending: Vec::new(),
                 rest: text,
+                ..Default::default()
             };
         }
         let mut pending = Vec::new();
@@ -8451,69 +8763,85 @@ impl SheetImports {
             }
         }
         Self {
+            url: ancestors.last().map(|url| (*url).clone()),
             statements,
             pending,
             rest,
+            children: Vec::new(),
         }
     }
 
-    fn start(&self, load: &SheetLoader<'_>) {
+    fn start(&self, load: &SheetLoader<'_>, requests: &mut Vec<u64>) {
         if let SheetLoader::Page {
-            provider, origin, ..
+            provider,
+            origin,
+            client,
+            ..
         } = load
         {
+            let asks = client
+                .map(|client| ElementLoad::default().requested_by(client))
+                .unwrap_or_default();
             for (_, url) in &self.pending {
                 if url.is_web() {
-                    read_element_ahead(*provider, *origin, url, &ElementLoad::default());
+                    requests.extend(read_element_ahead(*provider, *origin, url, &asks));
                 }
             }
         }
     }
 
-    fn expand(
-        self,
+    // start a whole level of imports together and leave the page free while they load
+    fn advance(
+        &mut self,
         load: &SheetLoader<'_>,
+        policies: &Policies,
         depth: usize,
         ancestors: &[&AppUrl],
-        policies: &Policies,
-    ) -> String {
-        if self.pending.is_empty() && self.statements.is_empty() {
-            return self.rest;
+        requests: &mut Vec<u64>,
+    ) {
+        if self.pending.is_empty() && self.children.is_empty() {
+            return;
         }
-        // start each branch's child requests before waiting for any of the children
-        let siblings = self.pending.len() > 1;
-        let mut children = Vec::with_capacity(self.pending.len());
-        for (import, url) in self.pending {
+        let mut chain = ancestors.to_vec();
+        chain.extend(self.url.as_ref());
+        let before = requests.len();
+        for (import, url) in self.pending.drain(..) {
             let Ok((url, body)) = load.external(&url, &ElementLoad::default()) else {
                 continue;
             };
-            if Self::circular(ancestors, &url) {
+            if Self::circular(&chain, &url) {
                 continue;
             }
-            let mut chain = ancestors.to_vec();
-            chain.push(&url);
-            let child = Self::parse(body, &url, depth + 1, &chain, policies);
-            if siblings || child.pending.len() > 1 {
-                child.start(load);
-            }
-            children.push((import, url, child));
+            let mut parents = chain.clone();
+            parents.push(&url);
+            let child = Self::parse(body, &url, depth + 1, &parents, policies);
+            child.start(load, requests);
+            self.children.push((import, child));
         }
-        let mut expanded = self.statements;
-        for (import, url, child) in children {
-            expanded.push_str(&import.open);
-            if child.pending.is_empty() {
-                expanded.push_str(&child.statements);
-                expanded.push_str(&child.rest);
-            } else {
-                let mut chain = ancestors.to_vec();
-                chain.push(&url);
-                expanded.push_str(&child.expand(load, depth + 1, &chain, policies));
+        if requests.len() == before {
+            for (_, child) in &mut self.children {
+                child.advance(load, policies, depth + 1, &chain, requests);
             }
-            expanded.push_str(&import.close);
-            expanded.push('\n');
         }
-        expanded.push_str(&self.rest);
-        expanded
+    }
+
+    fn finish(self) -> String {
+        if self.children.is_empty() && self.statements.is_empty() {
+            return sealed_sheet(self.rest);
+        }
+        let mut expanded = String::new();
+        self.append(&mut expanded);
+        sealed_sheet(expanded)
+    }
+
+    fn append(self, text: &mut String) {
+        text.push_str(&self.statements);
+        for (import, child) in self.children {
+            text.push_str(&import.open);
+            child.append(text);
+            text.push_str(&import.close);
+        }
+        text.push_str(&self.rest);
     }
 }
 
@@ -8689,8 +9017,16 @@ pub(crate) fn refresh_stylesheet(
     if inputs.borrow().sheets_version == document.version() {
         return;
     }
-    let sources = sheet_sources(document);
     let mut inputs = inputs.borrow_mut();
+    let sources = sheet_entries(document)
+        .filter_map(|(node, source)| {
+            let waiting = inputs
+                .unparsed_sheets
+                .as_ref()
+                .is_some_and(|parser| parser.waits_for(node, &source));
+            (!waiting).then_some(source)
+        })
+        .collect::<Vec<_>>();
     inputs.sheets_version = document.version();
     let fonts_changed = document.script_fonts().1 != inputs.fonts_stamp;
     if inputs.sheets.len() == sources.len()
@@ -8712,10 +9048,12 @@ pub(crate) fn refresh_stylesheet(
     let policies = document.content_security_policy().clone();
     let mut sheets = Vec::with_capacity(sources.len());
     for source in sources {
-        let mut known = inputs
-            .sheets
-            .iter()
-            .chain(inputs.unparsed_sheets.iter().flatten());
+        let mut known = inputs.sheets.iter().chain(
+            inputs
+                .unparsed_sheets
+                .iter()
+                .flat_map(|parser| &parser.known),
+        );
         let text = match known.find(|(old, _)| {
             old.0 == source.0
                 && old.1 == source.1
@@ -8735,7 +9073,11 @@ pub(crate) fn refresh_stylesheet(
         };
         sheets.push((source, text));
     }
-    let (stylesheet, dropped) = page_sheet(&sheets, &document.content_css, None);
+    let user_css = inputs
+        .unparsed_sheets
+        .as_ref()
+        .and_then(|parser| parser.user_css.as_deref());
+    let (stylesheet, dropped) = page_sheet(&sheets, &document.content_css, user_css);
     inputs.notes.extend(
         dropped
             .into_iter()
@@ -8748,7 +9090,11 @@ pub(crate) fn refresh_stylesheet(
     inputs.stylesheet = Rc::new(stylesheet);
     let before = std::mem::replace(&mut inputs.sheets, sheets);
     if let Some(unparsed) = &mut inputs.unparsed_sheets {
-        unparsed.extend(before);
+        for entry in before {
+            if !unparsed.known.iter().any(|(source, _)| source == &entry.0) {
+                unparsed.known.push(entry);
+            }
+        }
     }
 }
 

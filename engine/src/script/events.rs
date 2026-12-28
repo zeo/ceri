@@ -1580,6 +1580,11 @@ impl ScriptRuntime {
         self.drain_microtasks()?;
         self.load_times.content_end = self.load_times.content_start.max(self.clock as f64);
         self.note_load_times();
+        Ok(())
+    }
+
+    pub(crate) fn schedule_page_load(&mut self) -> Result<(), ScriptError> {
+        let _heap = super::heap::enter(self.heap_id);
         // with nothing due there is nothing for the end of loading to come after
         if !self.tasks.iter().any(|task| task.due <= self.clock) {
             self.finish_loading()?;

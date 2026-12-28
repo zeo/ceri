@@ -378,6 +378,15 @@ mod tests {
             seen.asked.iter().filter(|url| url.contains(part)).count()
         }
 
+        fn draw_early(&self) -> Browser {
+            let mut browser =
+                Browser::with_resource_provider(Default::default(), Rc::new(self.clone()))
+                    .with_web_mode(true);
+            browser.draw_early();
+            browser.navigate("https://site.test/").unwrap();
+            browser
+        }
+
         fn open(&self) -> Browser {
             let resources = ResourceBundle::default();
             let mut browser = Browser::with_resource_provider(resources, Rc::new(self.clone()))
@@ -475,6 +484,7 @@ mod tests {
 
     fn script(name: &str) -> String {
         match name {
+            "measure" => "measure();".into(),
             "shared" => {
                 "import './branch.js'; import './leaf.js?ms=60'; log.push('shared');".into()
             }
@@ -679,6 +689,215 @@ mod tests {
     }
 
     #[test]
+    fn slow_sheets_hold_load_while_dom_content_loaded_and_timers_run() {
+        for (sheet, callback, final_margin) in [
+            (
+                r#"<link rel=stylesheet href="/a.css?ms=350" onload="log.push('sheet:' + margin())">"#,
+                "sheet:7px|",
+                "7px",
+            ),
+            ("<style>@import '/a.css?ms=350';</style>", "", "7px"),
+            (
+                r#"<link rel=stylesheet href="/failed?ms=350" onerror="log.push('error')">"#,
+                "error|",
+                "3px",
+            ),
+        ] {
+            let site = Site::new(&format!(
+                r#"<style>body {{ margin-left: 3px }}</style>
+                   <script>
+                     window.log = ['script'];
+                     function margin() {{ return getComputedStyle(document.body).marginLeft; }}
+                     document.addEventListener('DOMContentLoaded', () => {{
+                       log.push(document.readyState + ':' + margin());
+                       setTimeout(() => log.push('timer:' + margin()), 1);
+                     }});
+                     onload = () => log.push(document.readyState + ':' + margin());
+                   </script>{sheet}<body>story"#
+            ));
+            let mut browser = site.draw_early();
+            browser.finish_page(Some(Duration::MAX)).unwrap();
+            assert!(browser.is_unfinished(), "{sheet}");
+            assert!(browser.waiting_for_style());
+            assert!(browser.waiting_for_resource());
+            if sheet.starts_with("<link") {
+                assert_eq!(
+                    browser
+                        .evaluate_script("document.querySelector('link').sheet === null")
+                        .unwrap(),
+                    "true"
+                );
+            }
+            assert_eq!(
+                settle(&mut browser, "log.length >= 3"),
+                "script|interactive:3px|timer:3px",
+                "{sheet}"
+            );
+            browser.finish_page(None).unwrap();
+            assert_eq!(
+                settle(&mut browser, "document.readyState === 'complete'"),
+                format!("script|interactive:3px|timer:3px|{callback}complete:{final_margin}"),
+                "{sheet}"
+            );
+            assert_eq!(site.asked("ms=350"), 1);
+        }
+    }
+
+    #[test]
+    fn parser_blocking_and_deferred_scripts_wait_for_their_sheets() {
+        let link = "<link rel=stylesheet href='/a.css?ms=80'>";
+        for markup in [
+            format!("{link}<body><script>measure()</script>"),
+            format!("<script defer src='/measure.js'></script>{link}<body>"),
+            format!("<script type=module>measure()</script>{link}<body>"),
+        ] {
+            let site = Site::new(&format!(
+                r#"<script>
+                     window.log = [];
+                     function measure() {{ log.push(getComputedStyle(document.body).marginLeft); }}
+                     document.addEventListener('DOMContentLoaded', () => log.push('ready'));
+                   </script>{markup}story"#
+            ));
+            let mut browser = site.draw_early();
+            browser.finish_page(None).unwrap();
+            assert_eq!(
+                settle(&mut browser, "document.readyState === 'complete'"),
+                "7px|ready",
+                "{markup}"
+            );
+            assert_eq!(site.asked("a.css"), 1);
+        }
+    }
+
+    #[test]
+    fn removing_a_pending_parser_link_discards_its_sheet_and_event() {
+        let site = Site::new(
+            r#"<style>body { margin-left: 3px }</style>
+               <script>window.log = []; onload = () => log.push('loaded');</script>
+               <link id=late rel=stylesheet href="/a.css?ms=300" onload="log.push('late')">
+               <body>story"#,
+        );
+        let mut browser = site.draw_early();
+        browser.finish_page(Some(Duration::MAX)).unwrap();
+        browser
+            .evaluate_script("document.getElementById('late').remove()")
+            .unwrap();
+        assert!(!browser.waiting_for_resource());
+        browser.finish_page(Some(Duration::MAX)).unwrap();
+        assert!(!browser.waiting_for_style());
+        assert!(!browser.is_unfinished());
+        assert_eq!(settle(&mut browser, "log.includes('loaded')"), "loaded");
+        assert_eq!(
+            browser
+                .evaluate_script("getComputedStyle(document.body).marginLeft")
+                .unwrap(),
+            "3px"
+        );
+    }
+
+    #[test]
+    fn a_print_sheet_waits_for_load_without_blocking_a_screen_script_or_paint() {
+        let site = Site::new(
+            r#"<link rel=stylesheet media=print href="/a.css?ms=350" onload="log.push('sheet')">
+                <body><script>window.log = ['script'];
+                document.addEventListener('DOMContentLoaded', () => log.push('ready'));
+                onload = () => log.push('loaded');</script>"#,
+        );
+        let mut browser = site.draw_early();
+        assert!(!browser.waiting_for_style());
+        assert!(browser.waiting_for_resource());
+        assert_eq!(
+            browser.evaluate_script("log.join('|')").unwrap(),
+            "script|ready"
+        );
+        browser.finish_page(None).unwrap();
+        assert_eq!(
+            settle(&mut browser, "log.includes('loaded')"),
+            "script|ready|sheet|loaded"
+        );
+    }
+
+    #[test]
+    fn a_sheet_beyond_the_first_body_script_leaves_the_first_frame_visible() {
+        let site = Site::new(
+            r#"<body>news<script>document.title = 'ran'</script>
+            <link rel=stylesheet href="/a.css?ms=350">"#,
+        );
+        let mut browser = site.draw_early();
+        assert!(browser.is_unfinished());
+        assert!(!browser.waiting_for_style());
+        assert_ne!(browser.evaluate_script("document.title").unwrap(), "ran");
+        browser.finish_page(Some(Duration::MAX)).unwrap();
+        assert!(browser.waiting_for_style());
+        assert_eq!(browser.evaluate_script("document.title").unwrap(), "ran");
+        browser.finish_page(None).unwrap();
+        assert!(!browser.waiting_for_style());
+    }
+
+    #[test]
+    fn stylesheet_redirects_and_imports_leave_time_for_timers_after_history_changes() {
+        let site = Site::new(
+            r#"<meta http-equiv="Content-Security-Policy" content="style-src 'self'">
+            <script>window.log = [];
+            history.replaceState(null, '', '/other');
+            document.addEventListener('DOMContentLoaded', () => log.push('ready'));
+            onload = () => log.push('loaded');</script>
+            <link rel=stylesheet href="/theme.css" onload="log.push(getComputedStyle(document.body).marginLeft)">
+            <body>news"#,
+        );
+        let mut browser = site.draw_early();
+        let started = Instant::now();
+        while site.asked("first.css") == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            browser.finish_page(Some(Duration::MAX)).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(browser.waiting_for_style());
+        browser
+            .evaluate_script("setTimeout(() => log.push('tick'), 1)")
+            .unwrap();
+        assert_eq!(settle(&mut browser, "log.includes('tick')"), "ready|tick");
+        browser.finish_page(None).unwrap();
+        assert_eq!(
+            settle(&mut browser, "log.includes('loaded')"),
+            "ready|tick|23px|loaded"
+        );
+        for name in [
+            "test/theme.css",
+            "assets/theme.css",
+            "first.css",
+            "last.css",
+        ] {
+            assert_eq!(site.asked(name), 1, "{name}");
+        }
+        assert_eq!(site.asked("blocked.css"), 0);
+    }
+
+    #[test]
+    fn a_later_sheet_that_arrived_during_a_blocking_script_is_ready_before_dom_content_loaded() {
+        let site = Site::new(
+            r#"<script>
+                window.log = [];
+                function note(name) { log.push(name + ':' + getComputedStyle(document.body).marginLeft); }
+                document.addEventListener('DOMContentLoaded', () => note('ready'));
+                onload = () => note('load');
+            </script>
+            <link rel=stylesheet href="/a.css?ms=300" onload="note('first')">
+            <body><script>note('script')</script>
+            <link rel=stylesheet href="/children/right.css" onload="note('second')">"#,
+        );
+        let mut browser = site.draw_early();
+        assert!(browser.waiting_for_style());
+        browser.finish_page(None).unwrap();
+        assert_eq!(
+            settle(&mut browser, "document.readyState === 'complete'"),
+            "script:7px|first:7px|second:31px|ready:31px|load:31px"
+        );
+        assert_eq!(site.asked("a.css"), 1);
+        assert_eq!(site.asked("right.css"), 1);
+    }
+
+    #[test]
     fn slow_async_scripts_hold_load_but_not_defer_or_dom_content_loaded() {
         for kind in ["", "type=module"] {
             let site = Site::new(&format!(
@@ -721,11 +940,7 @@ mod tests {
                 <script defer src="/first.js?ms=400"></script>
                 <script defer src="/second.js"></script><body>story"#
             ));
-            let mut browser =
-                Browser::with_resource_provider(Default::default(), Rc::new(site.clone()))
-                    .with_web_mode(true);
-            browser.draw_early();
-            browser.navigate("https://site.test/").unwrap();
+            let mut browser = site.draw_early();
             browser.finish_page(Some(Duration::from_secs(2))).unwrap();
             assert!(browser.is_unfinished());
             assert_eq!(

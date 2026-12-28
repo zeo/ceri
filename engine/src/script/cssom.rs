@@ -447,6 +447,13 @@ impl ScriptRuntime {
         if !self.owns_style_sheet(node) {
             return Value::Null;
         }
+        if let Some(inputs) = &self.layout_inputs
+            && let Some(parser) = &inputs.borrow().unparsed_sheets
+            && let Some(href) = self.document.borrow().attribute(node, "href")
+            && parser.pending_link(node, href)
+        {
+            return Value::Null;
+        }
         if let Some(sheet) = self.sheet_objects.borrow().get(&node) {
             return Value::Object(sheet.clone());
         }

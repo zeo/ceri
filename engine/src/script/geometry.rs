@@ -24,7 +24,7 @@ pub(crate) struct LayoutInputs {
     pub(crate) sheets: Vec<(crate::navigation::SheetSource, String)>,
     pub(crate) sheets_version: u64,
     // while the page's scripts run, the sheets known before the parser got to them
-    pub(crate) unparsed_sheets: Option<Vec<(crate::navigation::SheetSource, String)>>,
+    pub(crate) unparsed_sheets: Option<crate::navigation::ParserSheets>,
     // what rebuilding the sheet dropped or failed to load, for the page's log
     pub(crate) notes: Vec<String>,
     pub(crate) fonts: Rc<FontSet>,
@@ -2072,6 +2072,7 @@ impl ScriptRuntime {
             resources,
             provider,
             origin: page.as_deref(),
+            client: None,
         };
         let base = self
             .document_base()
@@ -4742,7 +4743,7 @@ impl ScriptRuntime {
         Value::Object(object)
     }
 
-    pub(super) fn media_matches(&self, query: &str, frame: Option<NodeId>) -> bool {
+    pub(crate) fn media_matches(&self, query: &str, frame: Option<NodeId>) -> bool {
         let viewport = self.viewport_of(frame);
         let extras = self
             .layout_inputs
