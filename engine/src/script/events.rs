@@ -1791,6 +1791,29 @@ impl ScriptRuntime {
             .collect()
     }
 
+    // an image load stops at the document and only reaches ancestors during capture
+    pub(super) fn observes_image_load(&self, node: NodeId) -> bool {
+        let document = self.document.borrow();
+        if !self.content_worlds.is_empty()
+            || document.has_shadow_roots()
+            || self.frame_of_node(node).is_some()
+            || self.has_handler(ListenerTarget::Node(node), "load")
+        {
+            return true;
+        }
+        std::iter::once(node)
+            .chain(document.event_ancestors(node))
+            .any(|item| {
+                self.event_listeners
+                    .get(&ListenerTarget::Node(item))
+                    .is_some_and(|listeners| {
+                        listeners.iter().any(|listener| {
+                            listener.event == "load" && (item == node || listener.capture)
+                        })
+                    })
+            })
+    }
+
     // whether script added a listener to the target, its on* handlers aside
     pub(super) fn has_listeners(&self, target: ListenerTarget) -> bool {
         self.event_listeners

@@ -1979,8 +1979,12 @@ impl Page {
     fn held_picture(&self, base: &AppUrl, reference: &str) -> Option<Option<Arc<Image>>> {
         const LIMIT: usize = 4096;
         let cache = self.runtime.image_cache().borrow();
+        let reference = reference.trim();
+        if let Some(image) = cache.get(reference) {
+            return Some(image.clone());
+        }
         if (reference.get(..5)).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")) {
-            return cache.get(reference.trim_end()).cloned();
+            return None;
         }
         let (found_for, keys) = &mut *self.picture_keys.borrow_mut();
         if found_for.as_ref() != Some(base) || keys.len() >= LIMIT {
@@ -6461,26 +6465,27 @@ impl Browser {
             let mut pictures = BTreeMap::new();
             if let Some(base) = self.current_url.as_ref() {
                 let _profile = crate::profile::scope("frame: images");
-                let keys_base = page.runtime.document_base().unwrap_or_else(|| base.clone());
-                let shown = (lists[4].iter())
-                    .filter(|&&node| !page.runtime.image_deferred(node))
-                    .map(|&node| {
-                        let source = (page.runtime.chosen_image_source(node))
-                            .or_else(|| crate::script::image_reference(&document, node));
-                        let held = source.map(|(source, _)| page.held_picture(&keys_base, source));
-                        (node, source, held)
-                    })
-                    .collect::<Vec<_>>();
-                for (node, source, held) in shown {
-                    let (source, density) = source.unzip();
-                    let image = match held {
-                        Some(Some(held)) => held,
-                        _ if page.runtime.image_coming(node) => None,
-                        _ => source.and_then(|source| {
-                            let policy = crate::script::asked_policy(&document, node);
-                            self.image_for(page, base, source, policy)?
-                        }),
-                    };
+                let base = page.runtime.document_base().unwrap_or_else(|| base.clone());
+                let policies = document.content_security_policy();
+                for &node in &lists[4] {
+                    if page.runtime.image_deferred(node) {
+                        continue;
+                    }
+                    let (source, density) = page
+                        .runtime
+                        .chosen_image_source(node)
+                        .or_else(|| crate::script::image_reference(&document, node))
+                        .unzip();
+                    let image = source.and_then(|source| {
+                        if let Some(held) = page.held_picture(&base, source) {
+                            return held;
+                        }
+                        if page.runtime.image_coming(node) {
+                            return None;
+                        }
+                        let policy = crate::script::asked_policy(&document, node);
+                        self.image_under(page, &base, policies, source, policy)?
+                    });
                     if crate::script::is_drawn_image(&document, node) {
                         if let Some(image) = image {
                             pictures.insert(node, crate::image::Picture(image));
@@ -7130,11 +7135,14 @@ impl Browser {
             }
             return;
         }
+        let base = page.runtime.document_base().unwrap_or_else(|| base.clone());
+        let policies = document.content_security_policy();
         let mut images = Vec::with_capacity(sources.len());
         for (element, background) in sources {
             let node = element.node;
+            let source = background.and_then(crate::image::image_source_url);
             let reference = match background {
-                Some(source) => crate::image::image_source_url(source).map(|url| url.to_string()),
+                Some(_) => source.as_deref(),
                 None if page.runtime.image_deferred(node) || page.runtime.image_coming(node) => {
                     None
                 }
@@ -7142,16 +7150,19 @@ impl Browser {
                     .runtime
                     .chosen_image_source(node)
                     .map(|(reference, _)| reference)
-                    .or_else(|| document.attribute(node, "src"))
-                    .map(str::to_string),
+                    .or_else(|| document.attribute(node, "src")),
             };
-            let policy = match background {
-                Some(_) => "",
-                None => crate::script::asked_policy(document, node),
+            let Some(reference) = reference else {
+                continue;
             };
-            let Some(image) =
-                reference.and_then(|reference| self.image_for(page, base, &reference, policy)?)
-            else {
+            let image = page.held_picture(&base, reference).or_else(|| {
+                let policy = match background {
+                    Some(_) => "",
+                    None => crate::script::asked_policy(document, node),
+                };
+                self.image_under(page, &base, policies, reference, policy)
+            });
+            let Some(Some(image)) = image else {
                 continue;
             };
             images.push(ImageLayer {
@@ -17895,6 +17906,60 @@ bb</pre>
             NavigationStatus::Loaded
         );
         assert_eq!(browser.current_url().unwrap().path(), "/dashboard");
+    }
+
+    #[test]
+    fn changing_the_base_preserves_the_picture_already_selected() {
+        let mut resources = bundle(
+            r#"<base href="/one/page.html"><style>img { display: block }</style>
+            <img id="first" src="icon.svg"><img id="next">"#,
+        );
+        for (path, width, color) in [("/one/icon.svg", 12, "red"), ("/two/icon.svg", 18, "blue")] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="6"><rect width="{width}" height="6" fill="{color}"/></svg>"#
+            );
+            resources
+                .insert(path, "image/svg+xml", svg.into_bytes())
+                .unwrap();
+        }
+        let mut browser = Browser::new(resources);
+        let view = Size {
+            width: 80.0,
+            height: 40.0,
+        };
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(0).unwrap();
+        assert_eq!(
+            pixel_at(&browser.paint(view).unwrap(), 4, 3),
+            [255, 0, 0, 255]
+        );
+        browser
+            .evaluate_script(
+                r#"document.querySelector("base").setAttribute("href", "/two/page.html");
+            document.getElementById("next").src = "icon.svg";"#,
+            )
+            .unwrap();
+        browser.advance_time(0).unwrap();
+        assert_eq!(
+            browser.evaluate_script(
+                r#"Array.from(document.images, i => i.currentSrc + " " + i.naturalWidth).join(",")"#
+            ).unwrap(),
+            "https://app.ceri.invalid/one/icon.svg 12,https://app.ceri.invalid/two/icon.svg 18"
+        );
+        let layout = browser.layout(view).unwrap();
+        let image = find_box(&layout.root, "img").unwrap();
+        assert_eq!(image.rect.width, 12.0);
+        let painted = browser.paint(view).unwrap();
+        assert_eq!(pixel_at(&painted, 4, 3), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&painted, 4, 9), [0, 0, 255, 255]);
+        browser
+            .evaluate_script(r#"document.getElementById("first").src = "icon.svg""#)
+            .unwrap();
+        browser.advance_time(0).unwrap();
+        assert_eq!(
+            pixel_at(&browser.paint(view).unwrap(), 4, 3),
+            [0, 0, 255, 255]
+        );
     }
 
     #[test]

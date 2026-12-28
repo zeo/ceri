@@ -536,6 +536,9 @@ impl ScriptRuntime {
             };
             self.settle_promise(&waiter, outcome);
         }
+        if loaded && !self.observes_image_load(node) {
+            return Ok(Value::Undefined);
+        }
         let event_type = if loaded { "load" } else { "error" };
         let event = self.new_event("Event", event_type.to_string(), false, false, false, true);
         self.dispatch(&event, events::ListenerTarget::Node(node))?;
@@ -909,11 +912,10 @@ impl ScriptRuntime {
 
     // what layout draws for an img: the source chosen for it and the density it is drawn at
     pub(crate) fn chosen_image_source(&self, node: NodeId) -> Option<(&str, f32)> {
-        self.image_loads
-            .get(&node)?
-            .chosen
-            .as_ref()
-            .map(|(reference, density)| (reference.as_str(), *density))
+        let load = self.image_loads.get(&node)?;
+        let (reference, density) = load.chosen.as_ref()?;
+        // a later change to the document base does not replace the current request
+        Some((load.url().unwrap_or(reference), *density))
     }
 
     // chooses again for every img once the viewport or a source it reads changes
@@ -1016,6 +1018,86 @@ fn is_image(document: &Document, node: NodeId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const IMAGE: &str = r#"<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'/%3E">"#;
+
+    fn loading(markup: &str) -> ScriptRuntime {
+        let mut runtime = ScriptRuntime::with_resources(
+            Rc::new(RefCell::new(Document::parse(markup).unwrap())),
+            ResourceBundle::default(),
+            AppUrl::parse("https://app.ceri.invalid/").unwrap(),
+        );
+        runtime.begin_loading();
+        runtime.load_document_images();
+        runtime
+    }
+
+    #[test]
+    fn unobserved_image_loads_need_no_node_wrappers() {
+        let mut runtime = loading(&IMAGE.repeat(256));
+        runtime
+            .execute(
+                r#"
+                window.addEventListener("load", () => console.log("window"), true);
+                document.addEventListener("load", () => console.log("bubbled"));
+                "#,
+            )
+            .unwrap();
+        runtime.finish_parsing().unwrap();
+        runtime.schedule_page_load().unwrap();
+        runtime.advance_time(0).unwrap();
+        assert_eq!(runtime.logs(), ["window"]);
+        assert_eq!(runtime.image_loads.len(), 256);
+        let handles = runtime.node_handles.borrow();
+        for (node, load) in &runtime.image_loads {
+            assert_eq!(load.natural, Some((32, 32)));
+            assert!(!handles.contains_key(node));
+        }
+    }
+
+    #[test]
+    fn each_image_checks_for_listeners_after_the_previous_decode() {
+        let mut runtime = loading(&format!(
+            "{IMAGE}{IMAGE}{IMAGE}{IMAGE}<section>{IMAGE}</section><img src=''>"
+        ));
+        runtime
+            .execute(
+                r#"
+                const images = document.images;
+                images[0].decode().then(() => {
+                    console.log("decoded");
+                    images[1].onload = () => console.log("property");
+                    images[2].setAttribute("onload", "console.log('attribute')");
+                    images[3].addEventListener("load", () => console.log("target"));
+                    document.querySelector("section").addEventListener("load", () => console.log("capture"), true);
+                });
+                window.addEventListener("error", () => console.log("error"), true);
+                "#,
+            )
+            .unwrap();
+        runtime.advance_time(0).unwrap();
+        assert_eq!(
+            runtime.logs().join(","),
+            "decoded,property,attribute,target,capture,error"
+        );
+    }
+
+    #[test]
+    fn isolated_capture_listeners_see_image_loads_the_page_ignores() {
+        let mut runtime = loading(IMAGE);
+        let mut world = Box::new(ScriptRuntime::new(runtime.document()));
+        world.is_content_script = true;
+        world
+            .execute(r#"document.addEventListener("load", () => console.log("image"), true)"#)
+            .unwrap();
+        runtime.content_worlds.push(ContentWorld {
+            id: "reader".into(),
+            runtime: world,
+            changes: None,
+        });
+        runtime.advance_time(0).unwrap();
+        assert_eq!(runtime.content_worlds[0].runtime.logs(), ["image"]);
+    }
 
     #[test]
     fn a_full_picture_cache_drops_only_what_nothing_uses() {
