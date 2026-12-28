@@ -72,6 +72,10 @@ impl Module {
     }
 }
 
+// how deep a shader may nest macros, statements and expressions, which is as deep as browsers
+// let it
+const MOST_NESTING: usize = 256;
+
 // how many turns of its loops a shader may take in one run
 const TURNS: u64 = 1 << 22;
 
@@ -369,6 +373,173 @@ mod tests {
         assert!(fail("void f() {}").contains("'main'"));
         assert!(fail("#if 1\nvoid main() {}").contains("unterminated"));
         assert!(compile("#define SCALE(x) (x * 2.0)\nprecision mediump float; void main() { gl_FragColor = vec4(SCALE(0.5)); }", Stage::Fragment, &[]).is_ok());
+    }
+
+    // compiles on a stack like the engine's, as the deepest shaders let through need it
+    fn refusal(source: String) -> Option<String> {
+        std::thread::Builder::new()
+            .stack_size(crate::host::ENGINE_STACK)
+            .spawn(move || compile(&source, Stage::Fragment, &[]).err())
+            .expect("a thread")
+            .join()
+            .expect("the compiler does not panic")
+    }
+
+    #[test]
+    fn recursion_is_an_error() {
+        let fail = |source: &str| refusal(source.into()).unwrap_or_default();
+        assert_eq!(
+            fail("float f(float x) {\n return f(x); }\nvoid main() { f(1.0); }"),
+            "ERROR: 0:1: 'f' : recursive function call\n"
+        );
+        assert!(fail("void main() { main(); }").contains("recursive"));
+        assert!(
+            fail("void a(); void b() { a(); } void a() { b(); } void main() { }")
+                .contains("recursive")
+        );
+        assert_eq!(
+            refusal(
+                "float a(float x); float b(float x) { return a(x) + a(x); } float a(float x) { return x; } void main() { b(1.0); }".into()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn calls_that_multiply_or_go_too_deep_are_refused() {
+        let chain = |count: usize, body: &dyn Fn(usize) -> String| {
+            let functions: String = (1..count)
+                .map(|index| format!("void f{index}() {{ {} }}\n", body(index - 1)))
+                .collect();
+            format!(
+                "void f0() {{ discard; }}\n{functions}void main() {{ f{}(); }}",
+                count - 1
+            )
+        };
+        assert_eq!(refusal(chain(100, &|callee| format!("f{callee}();"))), None);
+        let twice = chain(64, &|callee| format!("f{callee}(); f{callee}();"));
+        assert!(refusal(twice).unwrap_or_default().contains("too complex"));
+        let deep = chain(3_000, &|callee| format!("f{callee}();"));
+        assert!(refusal(deep).unwrap_or_default().contains("too complex"));
+    }
+
+    #[test]
+    fn nesting_has_a_limit_like_browsers() {
+        let nest = |open: &str, inner: &str, close: &str, count: usize| {
+            format!("{}{inner}{}", open.repeat(count), close.repeat(count))
+        };
+        let main = |body: String| format!("void main() {{ {body} }}");
+        let value = |value: String| main(format!("float x = 0.0; x = {value};"));
+        let shapes: [&dyn Fn(usize) -> String; 14] = [
+            &|count| main(nest("{", "", "}", count)),
+            &|count| main(nest("if (true) ", ";", "", count)),
+            &|count| main(nest("if (true) {} else ", ";", "", count)),
+            &|count| main(nest("for (;false;) ", ";", "", count)),
+            &|count| value(nest("(", "1.0", ")", count)),
+            &|count| value(nest("- ", "1.0", "", count)),
+            &|count| value(nest("x = ", "1.0", "", count)),
+            &|count| value(nest("true ? 1.0 : ", "1.0", "", count)),
+            &|count| value(nest("sin(", "1.0", ")", count)),
+            &|count| value(nest("1.0 + ", "1.0", "", count)),
+            &|count| main(format!("vec2 v; v{};", ".xy".repeat(count))),
+            &|count| {
+                format!(
+                    "#if {}\n#endif\n{}",
+                    nest("(", "1", ")", count),
+                    main("".into())
+                )
+            },
+            &|count| {
+                format!(
+                    "#if {}\n#endif\n{}",
+                    nest("- ", "1", "", count),
+                    main("".into())
+                )
+            },
+            &|count| {
+                let macros: String = (0..count)
+                    .map(|index| format!("#define M{index} M{}\n", index + 1))
+                    .collect();
+                format!("{macros}#define M{count} 1.0\n{}", value("M0".into()))
+            },
+        ];
+        for (index, shape) in shapes.iter().enumerate() {
+            assert_eq!(refusal(shape(100)), None, "shape {index}");
+            assert!(refusal(shape(3_000)).is_some(), "shape {index}");
+        }
+        assert!(
+            refusal(value(nest("F(", "1.0", ")", 3_000)).replacen(
+                "void",
+                "#define F(x) x\nvoid",
+                1
+            ))
+            .is_some()
+        );
+        // every level near the limit, each made of a long chain
+        let chains = value(nest("(", "1.0", &format!("{})", " + 1.0".repeat(200)), 200));
+        assert!(refusal(chains).unwrap_or_default().contains("too complex"));
+        let deepest = value(nest("sin(1.0 + 1.0 * -", "1.0", ")", 60));
+        assert_eq!(refusal(nest("{", "", "}", 0) + &deepest), None);
+    }
+
+    #[test]
+    fn macros_that_multiply_are_refused() {
+        let macros: String = (1..40)
+            .map(|index| format!("#define M{index} M{0} M{0}\n", index - 1))
+            .collect();
+        let source = format!("#define M0 ;\n{macros}void main() {{ M39 }}");
+        assert!(
+            refusal(source)
+                .unwrap_or_default()
+                .contains("too many tokens")
+        );
+        assert!(refusal("#if (1 << 63) / -1\n#endif\nvoid main() {}".into()).is_none());
+    }
+
+    #[test]
+    fn a_shader_has_only_so_much_memory() {
+        let too_large = [
+            "void main() { float x[2147483647]; }",
+            "uniform vec4 x[1073741824]; void main() {}",
+            "void f(float x[2147483647]) {} void main() {}",
+            "struct S { mat4 m[2147483647]; }; void main() {}",
+            "struct A { vec4 a[1024]; }; struct B { A b[1024]; }; struct C { B c[1024]; }; void main() {}",
+            "void main() { float a[600000]; float b[600000]; }",
+            "#version 300 es\nuniform B { highp vec4 x[2147483647]; }; void main() {}",
+            "#version 300 es\nvoid main() { highp float x[2147483647][2147483647]; }",
+            "struct S { void v; }; uniform S s[2147483647]; void main() {}",
+        ];
+        for source in too_large {
+            assert!(refusal(source.into()).is_some(), "{source}");
+        }
+        let copies = "a = b; ".repeat(100);
+        assert!(
+            refusal(format!(
+                "void main() {{ struct S {{ float x[100000]; }} a, b; {copies} }}"
+            ))
+            .is_some()
+        );
+        assert_eq!(
+            refusal("uniform vec4 bones[4096]; void main() { gl_FragColor = bones[4095]; }".into()),
+            None
+        );
+    }
+
+    #[test]
+    fn structures_nest_as_deep_as_webgl_allows() {
+        let nested = |count: usize| {
+            let structures: String = (1..count)
+                .map(|index| format!("struct S{index} {{ S{} s; }};\n", index - 1))
+                .collect();
+            format!("struct S0 {{ float x; }};\n{structures}void main() {{}}")
+        };
+        assert_eq!(refusal(nested(4)), None);
+        assert!(
+            refusal(nested(5))
+                .unwrap_or_default()
+                .contains("nested too deeply")
+        );
+        assert!(refusal("struct A { struct B { float x; } b; }; void main() {}".into()).is_some());
     }
 
     #[test]

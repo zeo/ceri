@@ -1,6 +1,7 @@
 // the GLSL ES grammar: declarations, functions, statements and expressions as an AST, with
 // type names told from identifiers by the built-in type words and the structs declared so far
 
+use super::MOST_NESTING;
 use super::lex::{Tok, Token};
 use crate::hashing::HashSet;
 
@@ -106,6 +107,34 @@ pub(crate) struct Qualifiers {
 pub(crate) struct Expr {
     pub(crate) kind: ExprKind,
     pub(crate) line: u32,
+    // how many expressions deep it is, itself included
+    depth: usize,
+}
+
+impl ExprKind {
+    fn depth(&self) -> usize {
+        let deepest = match self {
+            ExprKind::Ident(_) | ExprKind::Int(..) | ExprKind::Float(_) | ExprKind::Bool(_) => 0,
+            ExprKind::Unary(_, inner)
+            | ExprKind::Postfix(_, inner)
+            | ExprKind::Field(inner, _)
+            | ExprKind::Length(inner) => inner.depth,
+            ExprKind::Binary(_, left, right)
+            | ExprKind::Assign(_, left, right)
+            | ExprKind::Index(left, right)
+            | ExprKind::Comma(left, right) => left.depth.max(right.depth),
+            ExprKind::Ternary(test, then, otherwise) => {
+                test.depth.max(then.depth).max(otherwise.depth)
+            }
+            ExprKind::Call(_, size, arguments) => arguments
+                .iter()
+                .chain(size.iter().flatten().map(|size| &**size))
+                .map(|argument| argument.depth)
+                .max()
+                .unwrap_or(0),
+        };
+        deepest + 1
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +234,8 @@ pub(crate) struct Parser {
     tokens: Vec<Token>,
     at: usize,
     structs: HashSet<String>,
+    // how many statements and expressions the parser is inside
+    depth: usize,
 }
 
 type Parsed<T> = Result<T, String>;
@@ -215,7 +246,27 @@ impl Parser {
             tokens,
             at: 0,
             structs: HashSet::default(),
+            depth: 0,
         }
+    }
+
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<T> {
+        if self.depth == MOST_NESTING {
+            return self.fail("too deeply nested");
+        }
+        self.depth += 1;
+        let parsed = parse(self);
+        self.depth -= 1;
+        parsed
+    }
+
+    // a chain of operators makes a deep expression without the parser nesting
+    fn expr(&self, kind: ExprKind, line: u32) -> Parsed<Expr> {
+        let depth = kind.depth();
+        if depth > MOST_NESTING {
+            return self.fail("expression too complex");
+        }
+        Ok(Expr { kind, line, depth })
     }
 
     fn line(&self) -> u32 {
@@ -354,6 +405,9 @@ impl Parser {
             let mut fields = Vec::new();
             while !self.eat("}") {
                 self.qualifiers()?;
+                if self.word() == Some("struct") {
+                    return self.fail("embedded struct definitions are not allowed");
+                }
                 let ty = self.type_spec()?;
                 let type_array = self
                     .array_suffix()?
@@ -401,7 +455,7 @@ impl Parser {
         if self.eat("]") {
             return Ok(Some(None));
         }
-        let size = self.conditional()?;
+        let size = self.nested(Self::conditional)?;
         self.expect("]")?;
         Ok(Some(Some(size)))
     }
@@ -634,6 +688,10 @@ impl Parser {
     }
 
     fn statement(&mut self) -> Parsed<Stmt> {
+        self.nested(Self::unnested_statement)
+    }
+
+    fn unnested_statement(&mut self) -> Parsed<Stmt> {
         let line = self.line();
         if self.is_punct("{") {
             return Ok(Stmt::Block(self.compound()?));
@@ -787,15 +845,16 @@ impl Parser {
             let line = self.line();
             self.at += 1;
             let right = self.assignment()?;
-            left = Expr {
-                kind: ExprKind::Comma(Box::new(left), Box::new(right)),
-                line,
-            };
+            left = self.expr(ExprKind::Comma(Box::new(left), Box::new(right)), line)?;
         }
         Ok(left)
     }
 
     fn assignment(&mut self) -> Parsed<Expr> {
+        self.nested(Self::unnested_assignment)
+    }
+
+    fn unnested_assignment(&mut self) -> Parsed<Expr> {
         let left = self.conditional()?;
         if let Some(Tok::Punct(op)) = self.peek()
             && matches!(
@@ -807,10 +866,7 @@ impl Parser {
             let line = self.line();
             self.at += 1;
             let right = self.assignment()?;
-            return Ok(Expr {
-                kind: ExprKind::Assign(op, Box::new(left), Box::new(right)),
-                line,
-            });
+            return self.expr(ExprKind::Assign(op, Box::new(left), Box::new(right)), line);
         }
         Ok(left)
     }
@@ -823,10 +879,10 @@ impl Parser {
             let then = self.expression()?;
             self.expect(":")?;
             let otherwise = self.assignment()?;
-            return Ok(Expr {
-                kind: ExprKind::Ternary(Box::new(condition), Box::new(then), Box::new(otherwise)),
+            return self.expr(
+                ExprKind::Ternary(Box::new(condition), Box::new(then), Box::new(otherwise)),
                 line,
-            });
+            );
         }
         Ok(condition)
     }
@@ -858,10 +914,7 @@ impl Parser {
             let line = self.line();
             self.at += 1;
             let right = self.binary(precedence + 1)?;
-            left = Expr {
-                kind: ExprKind::Binary(op, Box::new(left), Box::new(right)),
-                line,
-            };
+            left = self.expr(ExprKind::Binary(op, Box::new(left), Box::new(right)), line)?;
         }
     }
 
@@ -872,11 +925,8 @@ impl Parser {
             let op = *op;
             let line = self.line();
             self.at += 1;
-            let operand = self.unary()?;
-            return Ok(Expr {
-                kind: ExprKind::Unary(op, Box::new(operand)),
-                line,
-            });
+            let operand = self.nested(Self::unary)?;
+            return self.expr(ExprKind::Unary(op, Box::new(operand)), line);
         }
         self.postfix()
     }
@@ -888,10 +938,7 @@ impl Parser {
             if self.eat("[") {
                 let index = self.expression()?;
                 self.expect("]")?;
-                value = Expr {
-                    kind: ExprKind::Index(Box::new(value), Box::new(index)),
-                    line,
-                };
+                value = self.expr(ExprKind::Index(Box::new(value), Box::new(index)), line)?;
             } else if self.eat(".") {
                 let Some(Tok::Ident(field)) = self.peek().cloned() else {
                     return self.fail("expected a field name");
@@ -900,25 +947,16 @@ impl Parser {
                 if field == "length" && self.is_punct("(") {
                     self.at += 1;
                     self.expect(")")?;
-                    value = Expr {
-                        kind: ExprKind::Length(Box::new(value)),
-                        line,
-                    };
+                    value = self.expr(ExprKind::Length(Box::new(value)), line)?;
                 } else {
-                    value = Expr {
-                        kind: ExprKind::Field(Box::new(value), field),
-                        line,
-                    };
+                    value = self.expr(ExprKind::Field(Box::new(value), field), line)?;
                 }
             } else if let Some(Tok::Punct(op)) = self.peek()
                 && matches!(*op, "++" | "--")
             {
                 let op = *op;
                 self.at += 1;
-                value = Expr {
-                    kind: ExprKind::Postfix(op, Box::new(value)),
-                    line,
-                };
+                value = self.expr(ExprKind::Postfix(op, Box::new(value)), line)?;
             } else {
                 return Ok(value);
             }
@@ -984,6 +1022,6 @@ impl Parser {
             }
             Tok::Punct(other) => return self.fail(&format!("unexpected '{other}'")),
         };
-        Ok(Expr { kind, line })
+        self.expr(kind, line)
     }
 }

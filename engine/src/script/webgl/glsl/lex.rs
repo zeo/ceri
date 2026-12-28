@@ -2,6 +2,7 @@
 // directives choose lines and define object-like and function-like macros, and the lines
 // kept become tokens with macros expanded
 
+use super::MOST_NESTING;
 use crate::hashing::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,6 +216,7 @@ pub(crate) fn preprocess(
     macros.insert("GL_ES".into(), number(1));
     macros.insert("GL_FRAGMENT_PRECISION_HIGH".into(), number(1));
     macros.insert("__VERSION__".into(), number(100));
+    let mut expansion = Expansion::default();
     let mut output = Vec::new();
     // tokens read since the macros last changed, which expand with the macros of that place
     let mut pending = Vec::new();
@@ -240,7 +242,9 @@ pub(crate) fn preprocess(
                         && match name {
                             "ifdef" => macros.contains_key(rest),
                             "ifndef" => !macros.contains_key(rest),
-                            _ => evaluate_condition(rest, &macros, line_number)? != 0,
+                            _ => {
+                                evaluate_condition(rest, &macros, &mut expansion, line_number)? != 0
+                            }
                         };
                     stack.push((value, value));
                 }
@@ -252,7 +256,7 @@ pub(crate) fn preprocess(
                     };
                     let value = parent_live
                         && !top.1
-                        && evaluate_condition(rest, &macros, line_number)? != 0;
+                        && evaluate_condition(rest, &macros, &mut expansion, line_number)? != 0;
                     top.0 = value;
                     top.1 |= value;
                 }
@@ -312,7 +316,7 @@ pub(crate) fn preprocess(
                     output.extend(expand(
                         std::mem::take(&mut pending),
                         &macros,
-                        &mut Vec::new(),
+                        &mut expansion,
                     )?);
                     macros.insert(name.to_string(), Macro { parameters, body });
                 }
@@ -320,7 +324,7 @@ pub(crate) fn preprocess(
                     output.extend(expand(
                         std::mem::take(&mut pending),
                         &macros,
-                        &mut Vec::new(),
+                        &mut expansion,
                     )?);
                     macros.remove(rest);
                 }
@@ -357,7 +361,7 @@ pub(crate) fn preprocess(
     if !stack.is_empty() {
         return Err("unterminated #if".into());
     }
-    output.extend(expand(pending, &macros, &mut Vec::new())?);
+    output.extend(expand(pending, &macros, &mut expansion)?);
     Ok(Preprocessed {
         tokens: output,
         version,
@@ -365,13 +369,30 @@ pub(crate) fn preprocess(
     })
 }
 
-// macros expanded in a token list; active holds the macros being expanded, which do not expand
-// again inside themselves
+// more tokens than the macros of any real shader make, which only macros naming others several
+// times over could reach
+const MOST_EXPANDED: usize = 1 << 20;
+
+#[derive(Default)]
+struct Expansion {
+    // the macros being expanded, which do not expand again inside themselves
+    active: Vec<String>,
+    depth: usize,
+    // the tokens macros have made so far
+    made: usize,
+}
+
+// macros expanded in a token list
 fn expand(
     tokens: Vec<Token>,
     macros: &HashMap<String, Macro>,
-    active: &mut Vec<String>,
+    expansion: &mut Expansion,
 ) -> Result<Vec<Token>, String> {
+    if expansion.depth > MOST_NESTING {
+        let line = tokens.first().map_or(0, |token| token.line);
+        return Err(format!("{line}: macros are nested too deeply"));
+    }
+    expansion.depth += 1;
     let mut output = Vec::with_capacity(tokens.len());
     let mut index = 0;
     while index < tokens.len() {
@@ -397,7 +418,10 @@ fn expand(
             index += 1;
             continue;
         }
-        let Some(definition) = macros.get(name).filter(|_| !active.contains(name)) else {
+        let Some(definition) = macros
+            .get(name)
+            .filter(|_| !expansion.active.contains(name))
+        else {
             output.push(token.clone());
             index += 1;
             continue;
@@ -449,35 +473,44 @@ fn expand(
                 }
                 let arguments: Vec<Vec<Token>> = arguments
                     .into_iter()
-                    .map(|argument| expand(argument, macros, active))
+                    .map(|argument| expand(argument, macros, expansion))
                     .collect::<Result<_, _>>()?;
                 index = at + 1;
-                definition
-                    .body
-                    .iter()
-                    .flat_map(|token| match &token.tok {
+                let mut body = Vec::new();
+                for token in &definition.body {
+                    let argument = match &token.tok {
                         Tok::Ident(word) => {
-                            match parameters.iter().position(|parameter| parameter == word) {
-                                Some(position) => arguments[position].clone(),
-                                None => vec![token.clone()],
-                            }
+                            parameters.iter().position(|parameter| parameter == word)
                         }
-                        _ => vec![token.clone()],
-                    })
-                    .collect()
+                        _ => None,
+                    };
+                    match argument {
+                        Some(position) => body.extend_from_slice(&arguments[position]),
+                        None => body.push(token.clone()),
+                    }
+                    if body.len() > MOST_EXPANDED {
+                        break;
+                    }
+                }
+                body
             }
         };
-        active.push(name.clone());
+        expansion.made += body.len();
+        if expansion.made > MOST_EXPANDED {
+            return Err(format!("{line}: macros expand to too many tokens"));
+        }
+        expansion.active.push(name.clone());
         let expanded = expand(
             body.into_iter()
                 .map(|token| Token { line, ..token })
                 .collect(),
             macros,
-            active,
+            expansion,
         )?;
-        active.pop();
+        expansion.active.pop();
         output.extend(expanded);
     }
+    expansion.depth -= 1;
     Ok(output)
 }
 
@@ -485,6 +518,7 @@ fn expand(
 fn evaluate_condition(
     text: &str,
     macros: &HashMap<String, Macro>,
+    expansion: &mut Expansion,
     line: u32,
 ) -> Result<i64, String> {
     let raw = tokens_of(text, line)?;
@@ -510,10 +544,11 @@ fn evaluate_condition(
         resolved.push(raw[index].clone());
         index += 1;
     }
-    let expanded = expand(resolved, macros, &mut Vec::new())?;
+    let expanded = expand(resolved, macros, expansion)?;
     let mut parser = Condition {
         tokens: &expanded,
         at: 0,
+        depth: 0,
         line,
     };
     let value = parser.binary(0)?;
@@ -526,17 +561,23 @@ fn evaluate_condition(
 struct Condition<'a> {
     tokens: &'a [Token],
     at: usize,
+    // how many operands the one being read is inside
+    depth: usize,
     line: u32,
 }
 
 impl Condition<'_> {
     fn unary(&mut self) -> Result<i64, String> {
+        if self.depth == MOST_NESTING {
+            return Err(format!("{}: #if expression too complex", self.line));
+        }
+        self.depth += 1;
         let token = self
             .tokens
             .get(self.at)
             .ok_or_else(|| format!("{}: malformed #if expression", self.line))?;
         self.at += 1;
-        Ok(match &token.tok {
+        let value = match &token.tok {
             Tok::Int(value, _) => i64::from(*value),
             Tok::Bool(value) => i64::from(*value),
             Tok::Ident(_) => 0,
@@ -548,12 +589,14 @@ impl Condition<'_> {
                 self.at += 1;
                 value
             }
-            Tok::Punct("-") => -self.unary()?,
+            Tok::Punct("-") => self.unary()?.wrapping_neg(),
             Tok::Punct("+") => self.unary()?,
             Tok::Punct("!") => i64::from(self.unary()? == 0),
             Tok::Punct("~") => !self.unary()?,
             _ => return Err(format!("{}: malformed #if expression", self.line)),
-        })
+        };
+        self.depth -= 1;
+        Ok(value)
     }
 
     fn binary(&mut self, minimum: u8) -> Result<i64, String> {
@@ -599,9 +642,9 @@ impl Condition<'_> {
                 "-" => left.wrapping_sub(right),
                 "*" => left.wrapping_mul(right),
                 "/" if right == 0 => return Err(format!("{}: division by zero in #if", self.line)),
-                "/" => left / right,
+                "/" => left.wrapping_div(right),
                 "%" if right == 0 => return Err(format!("{}: division by zero in #if", self.line)),
-                _ => left % right,
+                _ => left.wrapping_rem(right),
             };
         }
     }

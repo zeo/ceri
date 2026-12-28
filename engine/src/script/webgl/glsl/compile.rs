@@ -25,6 +25,8 @@ pub(crate) enum Base {
 #[derive(Debug)]
 pub(crate) struct StructTy {
     pub(crate) name: String,
+    // how many structures deep it is, itself included
+    pub(crate) nesting: usize,
     pub(crate) fields: Vec<(String, Ty)>,
 }
 
@@ -66,6 +68,14 @@ impl Ty {
             Ty::Sampler(..) => 1,
             Ty::Struct(def) => def.fields.iter().map(|(_, ty)| ty.slots()).sum(),
             Ty::Array(element, length) => element.slots() * length,
+        }
+    }
+
+    fn nesting(&self) -> usize {
+        match self {
+            Ty::Struct(def) => def.nesting,
+            Ty::Array(element, _) => element.nesting(),
+            _ => 0,
         }
     }
 
@@ -253,7 +263,8 @@ struct Function {
     parameters: Vec<(Ty, Storage, usize)>,
     returns: Ty,
     return_slot: usize,
-    body: Arc<OnceLock<Op>>,
+    // its place in the compiler's `calls` and `bodies`
+    index: usize,
 }
 
 // a compiled expression: its type, where its value is, the code that puts it there, and
@@ -282,6 +293,14 @@ pub(crate) struct Compiler {
     pub(crate) initial: Vec<u32>,
     scopes: Vec<HashMap<String, Var>>,
     functions: HashMap<String, Vec<Arc<Function>>>,
+    // per function: its name and line, the functions it calls, and its body once defined
+    declared: Vec<(String, u32)>,
+    calls: Vec<Vec<usize>>,
+    bodies: Vec<Option<Op>>,
+    // the function being compiled
+    inside: Option<usize>,
+    // words copied by code that takes no slots for them
+    copied: usize,
     structs: Vec<HashMap<String, Arc<StructTy>>>,
     returns: Option<(Ty, usize)>,
     loops: usize,
@@ -297,6 +316,12 @@ pub(crate) struct Compiler {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
+
+// the words all of a shader's variables and values may take, many times what the uniform
+// limits let a real one use
+const MOST_SLOTS: usize = 1 << 20;
+// how deep WebGL lets structures hold one another
+const MOST_STRUCT_NESTING: usize = 4;
 
 impl Value {
     // the value with work to do before its own
@@ -333,6 +358,46 @@ fn convert(word: u32, from: Base, to: Base) -> u32 {
 impl Compiler {
     pub(crate) fn fail<T>(&self, message: impl Into<String>) -> Result<T> {
         Err(format!("ERROR: 0:{}: {}", self.line, message.into()))
+    }
+
+    // fails once the shader needs more memory than a real one would. no type is larger than
+    // the limit, so checking after each variable and expression keeps the total near it
+    fn check_memory(&self) -> Result<()> {
+        if self.initial.len() / LANES > MOST_SLOTS || self.copied > code::MOST_STEPS {
+            return self.fail("shader needs too much memory");
+        }
+        Ok(())
+    }
+
+    fn array_of(&self, element: Ty, length: usize) -> Result<Ty> {
+        if matches!(element, Ty::Void) {
+            return self.fail("illegal use of type 'void'");
+        }
+        if element
+            .slots()
+            .checked_mul(length)
+            .is_none_or(|slots| slots > MOST_SLOTS)
+        {
+            return self.fail(format!(
+                "'{}[{length}]' : array is too large",
+                element.name()
+            ));
+        }
+        Ok(Ty::Array(Box::new(element), length))
+    }
+
+    fn structure(&self, name: String, fields: Vec<(String, Ty)>) -> Result<Arc<StructTy>> {
+        if fields.iter().any(|(_, ty)| matches!(ty, Ty::Void)) {
+            return self.fail("illegal use of type 'void'");
+        }
+        if fields.iter().map(|(_, ty)| ty.slots()).sum::<usize>() > MOST_SLOTS {
+            return self.fail(format!("'{name}' : structure is too large"));
+        }
+        Ok(Arc::new(StructTy {
+            name,
+            nesting: 1 + fields.iter().map(|(_, ty)| ty.nesting()).max().unwrap_or(0),
+            fields,
+        }))
     }
 
     pub(crate) fn allocate(&mut self, count: usize) -> usize {
@@ -444,7 +509,9 @@ impl Compiler {
             return Some(words.take(value.ty.slots()).map(|lanes| lanes[0]).collect());
         };
         let (ones, zero) = (self.word(u32::MAX), self.word(0));
-        let program = code::lower(code, self.initial.len() / LANES, ones, zero)?;
+        // no call of the shader's own functions is constant
+        let functions = code::Functions::default();
+        let program = code::lower(code, &functions, self.initial.len() / LANES, ones, zero)?;
         let textures = super::exec::NoTextures;
         let mut machine = Machine {
             memory: memory(&self.initial, program.slots),
@@ -515,10 +582,12 @@ impl Compiler {
                 for (ty, type_array, name, array) in &def.fields {
                     let mut ty = self.resolve_type(ty)?;
                     if let Some(size) = type_array {
-                        ty = Ty::Array(Box::new(ty), self.array_size(size)?);
+                        let length = self.array_size(size)?;
+                        ty = self.array_of(ty, length)?;
                     }
                     if let Some(size) = array {
-                        ty = Ty::Array(Box::new(ty), self.array_size(size)?);
+                        let length = self.array_size(size)?;
+                        ty = self.array_of(ty, length)?;
                     }
                     if fields
                         .iter()
@@ -532,10 +601,10 @@ impl Compiler {
                     .name
                     .clone()
                     .unwrap_or_else(|| format!("__anonymous{}", self.initial.len()));
-                let made = Arc::new(StructTy {
-                    name: name.clone(),
-                    fields,
-                });
+                let made = self.structure(name.clone(), fields)?;
+                if made.nesting > MOST_STRUCT_NESTING {
+                    return self.fail(format!("'{name}' : structures are nested too deeply"));
+                }
                 if def.name.is_some() {
                     self.structs
                         .last_mut()
@@ -850,6 +919,12 @@ impl Compiler {
     }
 
     pub(crate) fn expression(&mut self, expr: &Expr) -> Result<Value> {
+        let value = self.operation(expr)?;
+        self.check_memory()?;
+        Ok(value)
+    }
+
+    fn operation(&mut self, expr: &Expr) -> Result<Value> {
         self.line = expr.line;
         match &expr.kind {
             ExprKind::Int(value, unsigned) => {
@@ -1072,6 +1147,7 @@ impl Compiler {
             ));
         }
         let source = self.expression(source)?;
+        self.copied += place.ty.slots();
         let value = if op == "=" {
             if place.ty != source.ty {
                 return self.fail(format!(
@@ -1599,7 +1675,7 @@ impl Compiler {
                     Some(size) => self.array_size(size)?,
                     None => values.len(),
                 };
-                ty = Ty::Array(Box::new(ty), length);
+                ty = self.array_of(ty, length)?;
             }
             return self.construct(ty, values);
         }
@@ -1643,6 +1719,7 @@ impl Compiler {
         for (((ty, storage, slot), value), place) in
             function.parameters.iter().zip(values).zip(places)
         {
+            self.copied += ty.slots();
             ops.extend(value.code);
             if *storage != Storage::Out {
                 copies_in
@@ -1653,7 +1730,10 @@ impl Compiler {
             }
         }
         ops.extend(copies_in);
-        ops.push(Op::User(function.body.clone()));
+        if let Some(caller) = self.inside {
+            self.calls[caller].push(function.index);
+        }
+        ops.push(Op::User(function.index));
         ops.extend(copies_out);
         ops.extend((0..size).map(|index| copy(function.return_slot + index, out + index)));
         Value {
@@ -1833,7 +1913,7 @@ impl Compiler {
                     Some(size) => self.array_size(size)?,
                     None => return self.fail("unsized array declaration"),
                 };
-                ty = Ty::Array(Box::new(ty), length);
+                ty = self.array_of(ty, length)?;
             }
             let init = match &variable.init {
                 Some(init) => Some(self.expression(init)?),
@@ -1850,7 +1930,7 @@ impl Compiler {
                         _ => return self.fail("unsized array declaration"),
                     },
                 };
-                ty = Ty::Array(Box::new(ty), length);
+                ty = self.array_of(ty, length)?;
             }
             if matches!(ty, Ty::Void) {
                 return self.fail(format!("'{}' : illegal use of type 'void'", variable.name));
@@ -1859,6 +1939,7 @@ impl Compiler {
                 return self.fail(format!("'{}' : samplers must be uniform", variable.name));
             }
             let slot = self.allocate(ty.slots());
+            self.check_memory()?;
             let constant = storage == Storage::Const;
             if let Some(init) = init {
                 if init.ty != ty {
@@ -2146,7 +2227,8 @@ impl Compiler {
         {
             let mut ty = self.resolve_type(ty)?;
             if let Some(size) = array {
-                ty = Ty::Array(Box::new(ty), self.array_size(size)?);
+                let length = self.array_size(size)?;
+                ty = self.array_of(ty, length)?;
             }
             parameters.push((ty, *storage));
         }
@@ -2180,14 +2262,19 @@ impl Compiler {
                 let mut slotted = Vec::new();
                 for (ty, storage) in &parameters {
                     let slot = self.allocate(ty.slots());
+                    self.check_memory()?;
                     slotted.push((ty.clone(), *storage, slot));
                 }
                 let return_slot = self.allocate(returns.slots());
+                self.check_memory()?;
+                self.declared.push((function.name.clone(), function.line));
+                self.calls.push(Vec::new());
+                self.bodies.push(None);
                 let made = Arc::new(Function {
                     parameters: slotted,
                     returns: returns.clone(),
                     return_slot,
-                    body: Arc::new(OnceLock::new()),
+                    index: self.bodies.len() - 1,
                 });
                 self.functions
                     .entry(function.name.clone())
@@ -2199,7 +2286,7 @@ impl Compiler {
         let Some(body) = &function.body else {
             return Ok(());
         };
-        if declared.body.get().is_some() {
+        if self.bodies[declared.index].is_some() {
             return self.fail(format!("'{}' : function already has a body", function.name));
         }
         self.scopes.push(HashMap::default());
@@ -2224,7 +2311,9 @@ impl Compiler {
             }
         }
         self.returns = Some((returns, declared.return_slot));
+        self.inside = Some(declared.index);
         let code = self.statements(body)?;
+        self.inside = None;
         self.returns = None;
         self.scopes.pop();
         self.structs.pop();
@@ -2232,8 +2321,41 @@ impl Compiler {
             Some(code) => code,
             None => Op::Steps(Vec::new()),
         };
-        let _ = declared.body.set(code);
+        self.bodies[declared.index] = Some(code);
         Ok(())
+    }
+
+    // every function after those it calls, or a failure where one leads back to itself
+    fn call_order(&mut self) -> Result<Vec<usize>> {
+        let mut callers = vec![Vec::new(); self.calls.len()];
+        for (caller, callees) in self.calls.iter().enumerate() {
+            callees
+                .iter()
+                .for_each(|&callee| callers[callee].push(caller));
+        }
+        let mut waiting: Vec<usize> = self.calls.iter().map(Vec::len).collect();
+        let mut order: Vec<usize> = (0..waiting.len()).filter(|&at| waiting[at] == 0).collect();
+        let mut next = 0;
+        while let Some(&callee) = order.get(next) {
+            next += 1;
+            for &caller in &callers[callee] {
+                waiting[caller] -= 1;
+                if waiting[caller] == 0 {
+                    order.push(caller);
+                }
+            }
+        }
+        // each function left calls another left, so following them ends up on a cycle
+        let left = |callees: &[usize]| callees.iter().copied().find(|&at| waiting[at] > 0);
+        if let Some(mut at) = (0..waiting.len()).find(|&at| waiting[at] > 0) {
+            for _ in 0..waiting.len() {
+                at = left(&self.calls[at]).unwrap_or(at);
+            }
+            let (name, line) = self.declared[at].clone();
+            self.line = line;
+            return self.fail(format!("'{name}' : recursive function call"));
+        }
+        Ok(order)
     }
 
     fn builtin_variables(&mut self) {
@@ -2336,6 +2458,11 @@ pub(crate) fn compile(source: &str, stage: Stage, extensions_allowed: &[&str]) -
         initial: Vec::new(),
         scopes: vec![HashMap::default()],
         functions: HashMap::default(),
+        declared: Vec::new(),
+        calls: Vec::new(),
+        bodies: Vec::new(),
+        inside: None,
+        copied: 0,
         structs: vec![HashMap::default()],
         returns: None,
         loops: 0,
@@ -2389,14 +2516,19 @@ pub(crate) fn compile(source: &str, stage: Stage, extensions_allowed: &[&str]) -
         .functions
         .get("main")
         .and_then(|overloads| overloads.first().cloned())
-        .filter(|main| main.body.get().is_some());
+        .filter(|main| compiler.bodies[main.index].is_some());
     let Some(main) = main else {
         return Err("ERROR: 0:0: 'main' : function not defined\n".into());
     };
     let (ones, zero) = (compiler.word(u32::MAX), compiler.word(0));
-    global_code.push(Op::User(main.body.clone()));
+    let order = compiler
+        .call_order()
+        .map_err(|message| format!("{message}\n"))?;
+    let functions = code::Functions::new(std::mem::take(&mut compiler.bodies), &order);
+    global_code.push(Op::User(main.index));
     let slots = compiler.initial.len() / LANES;
-    let Some(mut program) = code::lower(&Op::All(global_code), slots, ones, zero) else {
+    let Some(mut program) = code::lower(&Op::All(global_code), &functions, slots, ones, zero)
+    else {
         return Err("ERROR: 0:0: 'main' : shader too complex\n".into());
     };
     let mut kept = code::Slots::new(program.slots);
@@ -2451,18 +2583,16 @@ impl Compiler {
         for (ty, name, array) in &block.members {
             let mut ty = self.resolve_type(ty)?;
             if let Some(size) = array {
-                ty = Ty::Array(Box::new(ty), self.array_size(size)?);
+                let length = self.array_size(size)?;
+                ty = self.array_of(ty, length)?;
             }
             fields.push((name.clone(), ty));
         }
         match &block.instance {
             Some((instance, _)) => {
-                let def = Arc::new(StructTy {
-                    name: block.name.clone(),
-                    fields,
-                });
-                let ty = Ty::Struct(def);
+                let ty = Ty::Struct(self.structure(block.name.clone(), fields)?);
                 let slot = self.allocate(ty.slots());
+                self.check_memory()?;
                 self.uniforms.push(Interface {
                     name: instance.clone(),
                     ty: ty.clone(),
@@ -2486,6 +2616,7 @@ impl Compiler {
             None => {
                 for (name, ty) in fields {
                     let slot = self.allocate(ty.slots());
+                    self.check_memory()?;
                     self.uniforms.push(Interface {
                         name: name.clone(),
                         ty: ty.clone(),

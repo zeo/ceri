@@ -3,7 +3,7 @@
 // interpreter here or be turned into machine code
 
 use super::exec::{ALL, LANES, Lanes, Machine};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 // one operation on all four lanes of a slot; comparisons give a mask of whole words
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -170,7 +170,8 @@ pub(crate) enum Op {
         labels: Vec<(Option<usize>, usize)>,
         bodies: Vec<Option<Op>>,
     },
-    User(Arc<OnceLock<Op>>),
+    // a call of one of the shader's functions, by its place among them
+    User(usize),
     Break,
     Continue,
     Discard,
@@ -215,19 +216,40 @@ impl Leaves {
     }
 }
 
-fn leaves<'a>(ops: impl IntoIterator<Item = &'a Op>) -> Leaves {
-    ops.into_iter()
-        .fold(Leaves::default(), |found, op| found.with(op.leaves()))
+// the bodies of a shader's functions and whether calling each may discard
+#[derive(Default)]
+pub(crate) struct Functions {
+    bodies: Vec<Option<Op>>,
+    discards: Vec<bool>,
+}
+
+impl Functions {
+    // `order` names every function after those it calls
+    pub(crate) fn new(bodies: Vec<Option<Op>>, order: &[usize]) -> Functions {
+        let mut functions = Functions {
+            discards: vec![false; bodies.len()],
+            bodies,
+        };
+        for &index in order {
+            functions.discards[index] = functions.leaves(&functions.bodies[index]).discards;
+        }
+        functions
+    }
+
+    fn leaves<'a>(&self, ops: impl IntoIterator<Item = &'a Op>) -> Leaves {
+        ops.into_iter()
+            .fold(Leaves::default(), |found, op| found.with(op.leaves(self)))
+    }
 }
 
 impl Op {
-    fn leaves(&self) -> Leaves {
+    fn leaves(&self, functions: &Functions) -> Leaves {
         match self {
             Op::Word(..) | Op::Call(..) | Op::Host(_) | Op::Store { .. } => Leaves::default(),
-            Op::All(ops) | Op::Steps(ops) => leaves(ops),
+            Op::All(ops) | Op::Steps(ops) => functions.leaves(ops),
             Op::If {
                 then, otherwise, ..
-            } => leaves(then.as_deref().into_iter().chain(otherwise.as_deref())),
+            } => functions.leaves(then.as_deref().into_iter().chain(otherwise.as_deref())),
             Op::Loop {
                 test, step, body, ..
             } => {
@@ -235,7 +257,7 @@ impl Op {
                 Leaves {
                     breaks: false,
                     continues: false,
-                    ..leaves(
+                    ..functions.leaves(
                         test.into_iter()
                             .chain(step.as_deref())
                             .chain(body.as_deref()),
@@ -244,10 +266,10 @@ impl Op {
             }
             Op::Switch { bodies, .. } => Leaves {
                 breaks: false,
-                ..leaves(bodies.iter().flatten())
+                ..functions.leaves(bodies.iter().flatten())
             },
-            Op::User(body) => Leaves {
-                discards: body.get().is_some_and(|body| body.leaves().discards),
+            Op::User(function) => Leaves {
+                discards: functions.discards[*function],
                 ..Leaves::default()
             },
             Op::Break => Leaves {
@@ -346,7 +368,11 @@ pub(crate) struct Program {
     pub(crate) discarded: Option<usize>,
 }
 
-struct Lowering {
+struct Lowering<'a> {
+    functions: &'a Functions,
+    // how many operations the one being laid out is inside
+    depth: usize,
+    too_deep: bool,
     steps: Vec<Step>,
     slots: usize,
     labels: usize,
@@ -361,12 +387,25 @@ struct Lowering {
 }
 
 // more steps than any real shader takes, which only functions calling functions could reach
-const MOST_STEPS: usize = 1 << 20;
+pub(crate) const MOST_STEPS: usize = 1 << 20;
+// functions that call functions nest further than the shader's text does
+const MOST_DEPTH: usize = 4096;
+// the memory liveness may take, in bits: a set of all the slots for each block
+const MOST_LIVENESS: usize = 1 << 31;
 
 // lays a shader out flat, or gives nothing for one whose calls multiply out of hand. the slot
 // `ones` holds all bits set and `zero` none
-pub(crate) fn lower(op: &Op, slots: usize, ones: usize, zero: usize) -> Option<Program> {
+pub(crate) fn lower(
+    op: &Op,
+    functions: &Functions,
+    slots: usize,
+    ones: usize,
+    zero: usize,
+) -> Option<Program> {
     let mut lowering = Lowering {
+        functions,
+        depth: 0,
+        too_deep: false,
         steps: Vec::new(),
         slots,
         labels: 0,
@@ -378,23 +417,27 @@ pub(crate) fn lower(op: &Op, slots: usize, ones: usize, zero: usize) -> Option<P
         returned: None,
     };
     let mut live = None;
-    if op.leaves().discards {
+    if op.leaves(functions).discards {
         let slot = lowering.slot();
         lowering.copy(zero, slot);
         lowering.discarded = Some(slot);
         live = Some(lowering.variable(ones));
     }
     lowering.op(op, live);
-    (lowering.steps.len() < MOST_STEPS).then_some(Program {
+    if lowering.too_deep || lowering.steps.len() >= MOST_STEPS {
+        return None;
+    }
+    let program = Program {
         once: Vec::new(),
         steps: lowering.steps,
         labels: lowering.labels,
         slots: lowering.slots,
         discarded: lowering.discarded,
-    })
+    };
+    (program.blocks().len().saturating_mul(program.slots) <= MOST_LIVENESS).then_some(program)
 }
 
-impl Lowering {
+impl Lowering<'_> {
     fn slot(&mut self) -> usize {
         self.slots += 1;
         self.slots - 1
@@ -436,6 +479,11 @@ impl Lowering {
         if self.steps.len() >= MOST_STEPS {
             return;
         }
+        if self.depth == MOST_DEPTH {
+            self.too_deep = true;
+            return;
+        }
+        self.depth += 1;
         match op {
             Op::Word(word, to, from) => self.steps.push(Step::Word(*word, *to, *from)),
             Op::Call(function, to, from) => self.steps.push(Step::Call(*function, *to, *from)),
@@ -470,8 +518,9 @@ impl Lowering {
                 labels,
                 bodies,
             } => self.switch(*selector, labels, bodies, live),
-            Op::User(body) => {
-                if let Some(body) = body.get() {
+            Op::User(function) => {
+                let functions = self.functions;
+                if let Some(body) = &functions.bodies[*function] {
                     self.user(body, live);
                 }
             }
@@ -488,6 +537,7 @@ impl Lowering {
                 self.leave(live, self.returned);
             }
         }
+        self.depth -= 1;
     }
 
     fn steps_of(&mut self, ops: &[Op], live: Option<usize>) {
@@ -499,7 +549,7 @@ impl Lowering {
             }
             if let Some(live) = live
                 && index + 1 < ops.len()
-                && op.leaves().any()
+                && op.leaves(self.functions).any()
             {
                 self.steps.push(Step::Unless(live, end));
             }
@@ -519,7 +569,10 @@ impl Lowering {
         otherwise: Option<&Op>,
         live: Option<usize>,
     ) {
-        let leaving = leaves(then.into_iter().chain(otherwise)).any();
+        let leaving = self
+            .functions
+            .leaves(then.into_iter().chain(otherwise))
+            .any();
         let failing = self.failing(test);
         let from = live.unwrap_or(self.ones);
         let chosen = self.word(Word::Without, failing, from);
@@ -549,7 +602,7 @@ impl Lowering {
         test_after: bool,
         live: Option<usize>,
     ) {
-        let inside = leaves(body);
+        let inside = self.functions.leaves(body);
         // the lanes that come out of the loop, needed only when others never do
         let out = (inside.returns || inside.discards).then(|| self.variable(self.zero));
         let active = self.variable(live.unwrap_or(self.ones));
@@ -628,7 +681,7 @@ impl Lowering {
                 entering.push((*start, rest));
             }
         }
-        let inside = leaves(bodies.iter().flatten());
+        let inside = self.functions.leaves(bodies.iter().flatten());
         // lanes that no case takes, that break, or that run off the end stay live
         let others = (inside.continues || inside.returns || inside.discards).then(|| {
             let taken = labels.iter().any(|(value, _)| value.is_none());
@@ -682,7 +735,7 @@ impl Lowering {
                 _ => before = ops,
             }
         }
-        let early = leaves(before);
+        let early = self.functions.leaves(before);
         if early.returns {
             let returned = self.variable(self.zero);
             self.returned = Some(returned);
