@@ -17168,7 +17168,8 @@ impl Stylesheet {
                         .or_insert_with(|| document.last_written_around(candidate)),
                 };
                 let before = kept.of(candidate, index, above);
-                let turnable = before == Some(None) && anchor.from_above;
+                // only a search confined to one changed branch can miss a later branch
+                let turnable = since.is_some() && before == Some(None) && anchor.from_above;
                 let found = match (before, since) {
                     (Some(Some(found)), _)
                         if relative.holds_for(found, document, candidate, state) =>
@@ -17188,7 +17189,10 @@ impl Stylesheet {
                                 .find(|&node| relative.holds_for(node, document, candidate, state))
                         }
                     }
-                    _ => relative.found_from_anchor(document, candidate, state),
+                    _ => {
+                        crate::profile::count("style: full :has() search");
+                        relative.found_from_anchor(document, candidate, state)
+                    }
                 };
                 asked.insert(key, found.is_some() || !turnable);
                 kept.note(candidate, index, found, now);
@@ -43569,6 +43573,43 @@ mod tests {
         assert_eq!(style(button, &state).background, Color::opaque(0, 128, 0));
         state.unchecked.make_mut().insert(input);
         assert_eq!(style(input, &state).color, Color::BLACK);
+    }
+
+    #[test]
+    fn one_full_has_search_covers_every_changed_mark_but_a_branch_miss_does_not() {
+        let mut document =
+            Document::parse("<main id=list><input id=a><input id=b><input id=c></main>").unwrap();
+        let [list, a, b, c] =
+            ["list", "a", "b", "c"].map(|id| document.find_element_by_id(id).unwrap());
+        let sheet = Stylesheet::parse(
+            "main:has(.hit.ready) { color: red } main:has(:disabled) { color: blue }",
+        )
+        .unwrap();
+        let mut state = StyleState::default();
+        let mut answers = HasAnswers::default();
+        sheet.seed_has_answers(&mut answers, &document, &state);
+        let last = sheet.known_marks(&document, &state);
+        state.disabled.make_mut().extend([a, b, c]);
+        let next = sheet.known_marks(&document, &state);
+        crate::profile::enable(true);
+        let (roots, _) = sheet
+            .restyled_by_marks_with_paint(&document, &last, &next, &mut answers, &state)
+            .unwrap();
+        let searches = crate::profile::phases()
+            .into_iter()
+            .find(|phase| phase.0 == "style: full :has() search")
+            .map_or(0, |phase| phase.3);
+        crate::profile::enable(false);
+        assert!(roots.contains(&list));
+        assert_eq!(searches, 2);
+
+        let since = document.change_stamp();
+        document.set_attribute(a, "class", "hit".to_string());
+        document.set_attribute(c, "class", "hit ready".to_string());
+        let roots = sheet
+            .has_reach_since(&document, &[a, c], since, &mut answers, &state)
+            .unwrap();
+        assert!(roots.contains(&list));
     }
 
     #[test]
