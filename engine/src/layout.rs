@@ -40921,6 +40921,138 @@ mod tests {
         }
     }
 
+    // a kept line must match a fresh layout just either side of the width where a word wraps
+    #[test]
+    fn reused_lines_match_fresh_layout_around_each_wrap_point() {
+        let mut reused = 0;
+        for text in [
+            "Trip to <b>Old Street</b> from Bay Central. The last train of the night",
+            "the <span style='display:inline-block'>next train to old street</span> runs late",
+            "extra&shy;ordinary inter&shy;nation&shy;al&shy;ization of the time&shy;table",
+            "東京から大阪までの新幹線はとても速いです",
+        ] {
+            let mut document = Document::parse_markup(&format!(
+                r#"<style>main {{ width: 300px }} div {{ margin: 0 }}</style>
+                <main id="box"><div id="text">{text}</div></main>"#
+            ))
+            .unwrap();
+            let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+            let viewport = Size {
+                width: 800.0,
+                height: 600.0,
+            };
+            let state = StyleState::default();
+            let parent = document.find_element_by_id("box").unwrap();
+            let target = document.find_element_by_id("text").unwrap();
+            let height_at = |document: &mut Document, width: f32| {
+                document.set_style_property(parent, "width", format!("{width}px"));
+                let layout = layout_afresh(document, &stylesheet, viewport, &state);
+                find_node_box(&layout.root, target).unwrap().rect.height
+            };
+            // the widths where the text gains a line, each to within 1/1024 px
+            let mut wraps = Vec::new();
+            let mut below = height_at(&mut document, 120.0);
+            for step in 1..=140 {
+                let width = 120.0 + step as f32 * 2.0;
+                let height = height_at(&mut document, width);
+                if height != below {
+                    let (mut low, mut high) = (width - 2.0, width);
+                    for _ in 0..11 {
+                        let mid = (low + high) / 2.0;
+                        if height_at(&mut document, mid) == below {
+                            low = mid;
+                        } else {
+                            high = mid;
+                        }
+                    }
+                    wraps.push(high);
+                }
+                below = height;
+            }
+            assert!(!wraps.is_empty(), "{text}");
+            let first_line = |layout: &LayoutDocument| {
+                find_node_box(&layout.root, target).and_then(|text| text.children.first().cloned())
+            };
+            for &wrap in &wraps {
+                for from in [wrap - 5.0, wrap + 5.0] {
+                    for offset in [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0] {
+                        let width = wrap + offset / 64.0;
+                        document.set_style_property(parent, "width", format!("{from}px"));
+                        let before = layout_with_state(&document, &stylesheet, viewport, &state);
+                        document.set_style_property(parent, "width", format!("{width}px"));
+                        let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+                        let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+                        assert!(
+                            same_after_move(&fresh.root, &kept.root),
+                            "{text}: from {from} to {width}"
+                        );
+                        if let (Some(before), Some(kept)) = (first_line(&before), first_line(&kept))
+                        {
+                            reused += usize::from(Rc::ptr_eq(&before, &kept));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(reused > 0);
+    }
+
+    // a kept line must match a fresh layout when the box around it changes how much room it gives
+    #[test]
+    fn reused_lines_match_fresh_layout_when_their_container_changes() {
+        let mut document = Document::parse_markup(
+            r#"<style>main { width: 300px } div { margin: 0 }</style>
+            <main id="box"><div id="text">Trip to <b>Old Street</b> from Bay Central</div>
+            <div>the <span style="display:inline-block">next train</span> runs
+            <span style="padding: 0 7px; border: 2px solid">late tonight</span></div></main>"#,
+        )
+        .unwrap();
+        let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        let state = StyleState::default();
+        let parent = document.find_element_by_id("box").unwrap();
+        let target = document.find_element_by_id("text").unwrap();
+        let first_line = |layout: &LayoutDocument| {
+            find_node_box(&layout.root, target).and_then(|text| text.children.first().cloned())
+        };
+        let mut before = layout_with_state(&document, &stylesheet, viewport, &state);
+        let mut reused = 0;
+        for (property, value) in [
+            ("padding-left", "13px"),
+            ("border-right", "9px solid"),
+            ("box-sizing", "border-box"),
+            ("padding-right", "21.5px"),
+            ("box-sizing", "content-box"),
+            ("display", "flex"),
+            ("flex-direction", "column"),
+            ("display", "grid"),
+            ("display", "block"),
+            ("padding-left", "40%"),
+            ("container-type", "inline-size"),
+            ("padding-left", "0"),
+            ("container-type", "normal"),
+        ] {
+            document.set_style_property(parent, property, value.to_string());
+            for width in [300.0, 300.5, 299.75, 307.0, 269.0, 360.0, 300.0] {
+                document.set_style_property(parent, "width", format!("{width}px"));
+                let kept = layout_with_state(&document, &stylesheet, viewport, &state);
+                let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+                assert!(
+                    same_after_move(&fresh.root, &kept.root),
+                    "{property}: {value} at {width}"
+                );
+                if let (Some(before), Some(kept)) = (first_line(&before), first_line(&kept)) {
+                    reused += usize::from(Rc::ptr_eq(&before, &kept));
+                }
+                before = kept;
+            }
+        }
+        assert!(reused > 0);
+    }
+
     #[test]
     fn a_single_line_survives_width_changes_only_while_it_fits() {
         let mut document = Document::parse_markup(
