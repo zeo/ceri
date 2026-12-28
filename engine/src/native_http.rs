@@ -93,14 +93,15 @@ impl NativeHttpProvider {
     }
 }
 
-// a single bounded https call for hosts that mediate outside requests themselves
+// a single bounded https call for hosts that mediate outside requests themselves. a redirect is
+// handed back instead of followed, so an origin the host allows can't lead to one it doesn't
 pub fn request_external(
     request: &crate::navigation::ExternalRequest,
 ) -> Result<ResourceResponse, NavigationError> {
     let agent = Agent::config_builder()
         .https_only(true)
         .http_status_as_error(false)
-        .max_redirects(4)
+        .max_redirects(0)
         .timeout_global(Some(DEFAULT_TIMEOUT))
         .tls_config(
             TlsConfig::builder()
