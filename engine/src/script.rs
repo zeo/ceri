@@ -208,6 +208,7 @@ pub(crate) use images::{image_key, image_reference, is_drawn_image};
 pub(crate) use inspector::{Answer, NodeArgument, NodeCall, encoded_body, frame_id, set_frame_id};
 pub(crate) use interfaces::content_editable_state;
 pub(crate) use websocket::accept_key;
+pub use workers::ExtensionWorker;
 
 use crate::Color;
 use crate::csp::{Directive, Initiator, Policies};
@@ -2130,6 +2131,7 @@ pub struct ScriptRuntime {
     worker_calls: Option<workers::ProviderCalls>,
     // set in a worker's own runtime
     worker_sender: Option<workers::ParentLink>,
+    extension_scripts: Option<workers::ExtensionScripts>,
     worker_scope: Option<workers::WorkerScope>,
     worker_script_type: Option<workers::WorkerScriptType>,
     // close() was called: the running task finishes and no other starts
@@ -3618,6 +3620,7 @@ impl ScriptRuntime {
             workers: HashMap::default(),
             worker_calls: None,
             worker_sender: None,
+            extension_scripts: None,
             worker_scope: None,
             worker_script_type: None,
             worker_closing: false,
@@ -4750,6 +4753,10 @@ impl ScriptRuntime {
     pub(crate) fn cors_page(&self) -> Option<String> {
         self.web_mode
             .then(|| self.location.borrow().origin().to_string())
+    }
+
+    fn is_extension(&self) -> bool {
+        self.is_content_script || self.extension_scripts.is_some()
     }
 
     pub(crate) fn set_web_mode(&mut self, enabled: bool) {
@@ -7168,7 +7175,11 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn window_member_value(&self, property: &str) -> Result<Value, ScriptError> {
         match property {
-            _ if self.worker_sender.is_some() && workers::is_window_member(property) => {
+            _ if self.worker_sender.is_some()
+                && (workers::is_window_member(property)
+                    || self.extension_scripts.is_some()
+                        && workers::hidden_in_extension(property)) =>
+            {
                 Err(runtime_error(format!("window has no property {property}")))
             }
             "document" => Ok(Value::Document),
@@ -7338,7 +7349,10 @@ impl ScriptRuntime {
         {
             return Some(value.clone());
         }
-        if self.worker_sender.is_some() && !workers::is_navigator_member(property) {
+        if self.worker_sender.is_some()
+            && (!workers::is_navigator_member(property)
+                || self.extension_scripts.is_some() && property == "storage")
+        {
             return None;
         }
         Some(match property {
@@ -14261,6 +14275,9 @@ impl ScriptRuntime {
         cors: bool,
         asker: Option<netfetch::Asker>,
     ) -> PromiseHandle {
+        if self.extension_scripts.is_some() {
+            return self.rejected_promise("Network access is unavailable in extension workers");
+        }
         let input = arguments
             .first()
             .cloned()
@@ -19805,6 +19822,7 @@ impl ScriptRuntime {
             workers: _,
             worker_calls: _,
             worker_sender: _,
+            extension_scripts: _,
             worker_scope: _,
             worker_script_type: _,
             worker_closing: _,

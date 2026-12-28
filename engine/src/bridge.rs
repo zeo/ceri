@@ -104,9 +104,7 @@ impl CommandReply {
                 })
                 .is_err()
         {
-            result = Err(CommandError::failed(
-                "Extension storage response queue full",
-            ));
+            result = Err(CommandError::failed("Extension response queue full"));
         }
         // a page that navigated away no longer waits for the answer
         if self.sender.send((self.id, result)).is_ok()

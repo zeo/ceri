@@ -101,7 +101,7 @@ impl ScriptRuntime {
             sender,
             receiver,
             pending: HashMap::default(),
-            storage_bytes: self.is_content_script.then(Arc::default),
+            storage_bytes: self.is_extension().then(Arc::default),
             next_id: 0,
             listeners: Vec::new(),
             object: RefCell::new(None),
@@ -110,7 +110,7 @@ impl ScriptRuntime {
 
     // one object for the page's lifetime, so window.ceri === window.ceri
     pub(super) fn ceri_object(&self) -> Value {
-        if self.is_content_script {
+        if self.is_extension() {
             return Value::Undefined;
         }
         let Some(state) = self.bridge.as_ref() else {
@@ -157,7 +157,7 @@ impl ScriptRuntime {
 
     // invoke(command, arguments, { headers }) as Tauri's invoke takes them
     fn invoke_request(&mut self, arguments: &[Value]) -> Result<Request, ScriptError> {
-        if self.is_content_script {
+        if self.is_extension() {
             return Ok((self.payload_text(arguments.get(1))?, None, Vec::new()));
         }
         let body = match arguments.get(1).map(Value::resolve) {
@@ -222,13 +222,13 @@ impl ScriptRuntime {
                 self.rejected_promise_value(self.bridge_error(&error)),
             ));
         }
-        if self.is_content_script
+        if state.storage_bytes.is_some()
             && (state.pending.len() >= 128
                 || payload.len() + state.pending.values().map(|(_, size)| size).sum::<usize>()
                     > crate::bridge::STORAGE_QUEUE_BYTES)
         {
             return Ok(Value::Promise(
-                self.rejected_promise("Too many pending extension storage requests"),
+                self.rejected_promise("Too many pending extension requests"),
             ));
         }
         state.next_id += 1;
@@ -391,6 +391,9 @@ impl ScriptRuntime {
                 None => self.call(listener, vec![event]),
             };
             if let Err(error) = outcome {
+                if self.extension_scripts.is_some() {
+                    return Err(error);
+                }
                 let thrown = self.take_thrown(error);
                 let message = self.thrown_message(&thrown);
                 self.report(format!("uncaught error in a ceri listener: {message}"));
@@ -408,6 +411,9 @@ impl ScriptRuntime {
                     None => self.call(listener.clone(), vec![event.clone()]),
                 };
                 if let Err(error) = outcome {
+                    if self.extension_scripts.is_some() {
+                        return Err(error);
+                    }
                     let thrown = self.take_thrown(error);
                     let message = self.thrown_message(&thrown);
                     self.report(format!("uncaught error in a ceri listener: {message}"));

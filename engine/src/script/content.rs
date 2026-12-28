@@ -62,7 +62,7 @@ impl ContentWorld {
         Ok(processed)
     }
 
-    fn install_storage(
+    fn install_apis(
         &mut self,
         provider: &dyn ContentScripts,
         revision: u64,
@@ -90,40 +90,86 @@ impl ContentWorld {
                 wake();
             }
         });
-        let Some(router) =
-            provider.storage(&self.id, &runtime.location.borrow(), revision, changed)
-        else {
-            return Ok(());
-        };
-        self.changes = Some(queue);
-        let origin = runtime.location.borrow().origin().to_owned();
-        let capabilities = Capabilities::default().grant(Grant {
-            windows: vec![self.id.clone()],
-            origins: vec![origin.clone()],
-            commands: ["get", "getKeys", "getBytesInUse", "set", "remove", "clear"]
-                .map(str::to_string)
-                .into(),
-        });
-        runtime.set_host_bridge(
-            HostBridge::new(router, capabilities, &self.id),
-            origin,
-            runtime.socket_waker(),
-        );
-        let _heap = heap::enter(runtime.heap_id);
-        let install = runtime.eval_script_value(include_str!("content_storage.js"))?;
-        runtime.call(
-            install,
-            vec![
-                Value::builtin(Builtin::CeriInvoke),
-                Value::builtin(Builtin::CeriListen),
-                Value::builtin(Builtin::CeriEmit),
-            ],
-        )?;
-        Ok(())
+        let router = provider.storage(&self.id, &runtime.location.borrow(), revision, changed);
+        let messaging = router.is_some() && provider.messaging(&self.id);
+        if let Some(router) = router {
+            let storage = provider.has_storage(&self.id);
+            let mut commands = Vec::new();
+            if storage {
+                self.changes = Some(queue);
+                commands.extend(
+                    ["get", "getKeys", "getBytesInUse", "set", "remove", "clear"]
+                        .map(str::to_string),
+                );
+            }
+            if messaging {
+                commands.push("sendMessage".to_string());
+            }
+            let origin = runtime.location.borrow().origin().to_owned();
+            let capabilities = Capabilities::default().grant(Grant {
+                windows: vec![self.id.clone()],
+                origins: vec![origin.clone()],
+                commands,
+            });
+            runtime.set_host_bridge(
+                HostBridge::new(router, capabilities, &self.id),
+                origin,
+                runtime.socket_waker(),
+            );
+            if storage {
+                runtime.install_extension_api(include_str!("content_storage.js"), true)?;
+            }
+        }
+        runtime.install_extension_api(include_str!("content_messaging.js"), messaging)
     }
 }
 
 impl ScriptRuntime {
+    pub(crate) fn install_extension_runtime(
+        &mut self,
+        id: &str,
+        manifest: &serde_json::Value,
+    ) -> Result<(), ScriptError> {
+        let setup = format!(
+            r#"
+            ((id, manifest) => {{
+                globalThis.chrome = {{ runtime: {{
+                    id,
+                    getManifest() {{ return JSON.parse(manifest) }},
+                    getURL(path) {{
+                        if (typeof path !== "string") throw new TypeError("Expected a path");
+                        const base = "chrome-extension://" + id;
+                        return new URL(base + (path.startsWith("/") ? "" : "/") + path).href
+                    }}
+                }} }};
+            }})({},{});
+        "#,
+            serde_json::Value::String(id.to_string()),
+            serde_json::Value::String(manifest.to_string())
+        );
+        self.execute(&setup)
+    }
+
+    pub(crate) fn install_extension_api(
+        &mut self,
+        source: &str,
+        connected: bool,
+    ) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let install = self.eval_script_value(source)?;
+        let arguments = if connected {
+            vec![
+                Value::builtin(Builtin::CeriInvoke),
+                Value::builtin(Builtin::CeriListen),
+                Value::builtin(Builtin::CeriEmit),
+            ]
+        } else {
+            Vec::new()
+        };
+        self.call(install, arguments)?;
+        Ok(())
+    }
+
     pub(crate) fn extension_resource(&self, address: &str) -> Option<crate::Resource> {
         self.content_provider.as_ref()?.resource(
             &self.location.borrow(),
@@ -203,33 +249,15 @@ impl ScriptRuntime {
                 runtime.content_provider = self.content_provider.clone();
                 runtime.content_revision = self.content_revision;
                 runtime.begin_loading();
-                let id = script.extension_id.clone();
-                let setup = format!(
-                    r#"
-                    ((id, manifest) => {{
-                        globalThis.chrome = {{ runtime: {{
-                            id,
-                            getManifest() {{ return JSON.parse(manifest) }},
-                            getURL(path) {{
-                                if (typeof path !== "string") throw new TypeError("Expected a path");
-                                const base = "chrome-extension://" + id;
-                                return new URL(base + (path.startsWith("/") ? "" : "/") + path).href
-                            }}
-                        }} }};
-                    }})({},{});
-                "#,
-                    serde_json::Value::String(id.clone()),
-                    serde_json::Value::String(script.manifest.to_string())
-                );
                 let mut world = ContentWorld {
-                    id,
+                    id: script.extension_id.clone(),
                     runtime,
                     changes: None,
                 };
                 if let Err(error) = world
                     .runtime
-                    .execute(&setup)
-                    .and_then(|_| world.install_storage(provider, self.content_revision))
+                    .install_extension_runtime(&world.id, &script.manifest)
+                    .and_then(|_| world.install_apis(provider, self.content_revision))
                 {
                     self.report(format!(
                         "Could not initialize extension {}: {error}",

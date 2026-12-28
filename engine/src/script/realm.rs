@@ -3788,10 +3788,10 @@ fn argument(arguments: &[Value], index: usize) -> Value {
 
 impl ScriptRuntime {
     fn check_string_compilation(&mut self) -> Result<(), ScriptError> {
-        if self.is_content_script {
+        if self.is_extension() {
             return Err(self.throw_error(
                 "EvalError",
-                "Content scripts cannot compile JavaScript strings",
+                "Extension scripts cannot compile JavaScript strings",
             ));
         }
         Ok(())

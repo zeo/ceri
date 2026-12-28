@@ -66,6 +66,14 @@ impl ContentScripts for Scripts {
         }
     }
 
+    fn has_storage(&self, id: &str) -> bool {
+        matches!(id, "settings" | "both")
+    }
+
+    fn messaging(&self, id: &str) -> bool {
+        matches!(id, "messenger" | "both")
+    }
+
     fn storage(
         &self,
         id: &str,
@@ -73,12 +81,12 @@ impl ContentScripts for Scripts {
         revision: u64,
         changed: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Option<Rc<dyn CommandRouter>> {
-        if id != "settings" {
+        if !self.has_storage(id) && !self.messaging(id) {
             return None;
         }
         assert_eq!(url.origin(), "https://example.test");
         assert_eq!(revision, self.revision());
-        Some(Rc::new(Storage {
+        Some(Rc::new(Router {
             count: Cell::new(0),
             watching: Cell::new(false),
             changed,
@@ -86,23 +94,32 @@ impl ContentScripts for Scripts {
     }
 }
 
-struct Storage {
+struct Router {
     count: Cell<u64>,
     watching: Cell<bool>,
     changed: Arc<dyn Fn(String) + Send + Sync>,
 }
 
-impl CommandRouter for Storage {
+impl CommandRouter for Router {
     fn event(&self, window: &str, name: &str, payload: &str) {
-        assert_eq!((window, name), ("settings", "changed"));
+        assert!(matches!(window, "settings" | "both"));
+        assert_eq!(name, "changed");
         let watch: bool = serde_json::from_str(payload).unwrap();
         assert_ne!(self.watching.replace(watch), watch);
     }
 
     fn invoke(&self, call: CommandCall, reply: CommandReply) {
-        assert_eq!(call.window, "settings");
         assert_eq!(call.origin, "https://example.test");
         let arg: serde_json::Value = serde_json::from_str(&call.payload).unwrap();
+        if call.command == "sendMessage" {
+            assert!(matches!(call.window.as_str(), "messenger" | "both"));
+            let response = serde_json::json!({
+                "value": {"id": call.window, "message": arg, "count": self.count.get()}
+            });
+            reply.send(Ok(response.to_string()));
+            return;
+        }
+        assert!(matches!(call.window.as_str(), "settings" | "both"));
         match call.command.as_str() {
             "set" => {
                 let count = arg["count"].as_u64().unwrap();
@@ -800,6 +817,82 @@ fn revoked_package_images_cannot_load_from_cache_or_after_reload() {
     assert_eq!(browser.reload().unwrap(), NavigationStatus::Loaded);
     browser.advance_time(16).unwrap();
     assert_eq!(browser.evaluate_script(width).unwrap(), "0");
+}
+
+#[test]
+fn messaging_shares_the_extension_router_without_granting_storage() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![
+            script(
+                "messenger",
+                ScriptTiming::Idle,
+                "const data = document.body.dataset;
+                 data.access = [typeof chrome.storage, typeof window.ceri].join();
+                 chrome.runtime.sendMessage({items: ['blue']}).then(reply => {
+                     data.promise = [reply.id, reply.message.items[0], reply.count].join();
+                 });",
+            ),
+            script(
+                "both",
+                ScriptTiming::Idle,
+                "chrome.storage.local.set({count: 7}).then(() => {
+                     chrome.runtime.sendMessage(chrome.runtime.id, 'read', reply => {
+                         document.body.dataset.callback = [reply.id, reply.message, reply.count].join();
+                     });
+                 });",
+            ),
+        ]
+    });
+    browser.pump().unwrap();
+    assert_eq!(
+        browser.evaluate_script(
+            "const data = document.body.dataset;
+             [data.access, data.promise, data.callback, typeof window.chrome, typeof window.ceri].join('|')"
+        ).unwrap(),
+        "undefined,undefined|messenger,blue,0|both,read,7|undefined|undefined"
+    );
+}
+
+#[test]
+fn messages_without_a_receiver_fail_even_when_storage_is_connected() {
+    let (mut browser, _) = open("<body></body>", |_| {
+        vec![
+            script(
+                "settings",
+                ScriptTiming::Idle,
+                "chrome.runtime.sendMessage('test').catch(error => {
+                     document.body.dataset.promise = error.message;
+                 });",
+            ),
+            script(
+                "messenger",
+                ScriptTiming::Idle,
+                "chrome.runtime.sendMessage('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'test').catch(error => {
+                     document.body.dataset.external = error.message;
+                 });",
+            ),
+            script(
+                "other",
+                ScriptTiming::Idle,
+                "const data = document.body.dataset;
+                 chrome.runtime.sendMessage('test', () => {
+                     data.callback = chrome.runtime.lastError.message;
+                     Promise.resolve().then(() => data.after = typeof chrome.runtime.lastError);
+                 });",
+            ),
+        ]
+    });
+    browser.pump().unwrap();
+    let error = "Could not establish connection. Receiving end does not exist.";
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "const data = document.body.dataset;
+             [data.promise, data.external, data.callback, data.after].join('|')"
+            )
+            .unwrap(),
+        format!("{error}|{error}|{error}|undefined")
+    );
 }
 
 #[test]

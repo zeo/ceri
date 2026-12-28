@@ -8,6 +8,7 @@ use super::realm::{Builder, Native};
 use super::*;
 use crate::bridge::Waker;
 use crate::navigation::{ExternalReport, ExternalRequest, SocketConnector};
+use crate::{Capabilities, CommandRouter, Grant};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,197 @@ pub(crate) enum WorkerMember {
 pub(super) enum WorkerScriptType {
     Classic,
     Module,
+}
+
+#[derive(Clone)]
+pub(super) struct ExtensionScripts(Rc<BTreeMap<String, String>>);
+
+impl ExtensionScripts {
+    fn source(&self, path: &str) -> Result<&str, ScriptError> {
+        let source = self
+            .0
+            .get(path)
+            .ok_or_else(|| runtime_error(format!("missing extension script {path}")))?;
+        if source.len() > MAX_WORKER_SOURCE_BYTES {
+            return Err(runtime_error(format!(
+                "extension script {path} exceeds {WORKER_SOURCE_LIMIT}"
+            )));
+        }
+        Ok(source.strip_prefix('\u{feff}').unwrap_or(source))
+    }
+
+    fn resolve(&self, base: &AppUrl, reference: &str) -> Result<(AppUrl, &str), ScriptError> {
+        let invalid = || runtime_error("extension workers may only import packaged scripts");
+        let base_url = crate::weburl::Url::parse(&base.to_string(), None).ok_or_else(invalid)?;
+        let url = crate::weburl::Url::parse(reference, Some(&base_url)).ok_or_else(invalid)?;
+        if url.scheme() != "chrome-extension"
+            || url.hostname() != base.host()
+            || !url.username().is_empty()
+            || !url.password().is_empty()
+            || url.port().is_some()
+        {
+            return Err(invalid());
+        }
+        let path = url.pathname();
+        let path = path.strip_prefix('/').ok_or_else(invalid)?;
+        let path = String::from_utf8(crate::weburl::percent_decode(path)).map_err(|_| invalid())?;
+        let script = AppUrl::extension_script(base.host(), &path).ok_or_else(invalid)?;
+        let hash = url.hash();
+        let script = script.with_query_fragment(
+            url.query().unwrap_or_default(),
+            hash.strip_prefix('#').unwrap_or_default(),
+        );
+        Ok((script, self.source(&path)?))
+    }
+}
+
+impl ModuleSourceLoader for ExtensionScripts {
+    fn load_module(
+        &mut self,
+        referrer: &AppUrl,
+        reference: &str,
+    ) -> Result<(AppUrl, String), ScriptError> {
+        if !reference.starts_with('/')
+            && !reference.starts_with("./")
+            && !reference.starts_with("../")
+            && !reference.starts_with("chrome-extension://")
+        {
+            return Err(runtime_error("expected a packaged module URL"));
+        }
+        let (url, source) = self.resolve(referrer, reference)?;
+        Ok((url, source.to_string()))
+    }
+
+    fn load_module_bytes(
+        &mut self,
+        referrer: &AppUrl,
+        reference: &str,
+        kind: &ast::ImportKind,
+    ) -> Result<(AppUrl, Vec<u8>), ScriptError> {
+        if *kind != ast::ImportKind::Script {
+            return Err(runtime_error(
+                "extension workers may only import JavaScript",
+            ));
+        }
+        let (url, source) = self.load_module(referrer, reference)?;
+        Ok((url, source.into_bytes()))
+    }
+}
+
+const EXTENSION_STEPS: u64 = 5_000_000;
+
+pub struct ExtensionWorker {
+    runtime: ScriptRuntime,
+    events: Receiver<WorkerEvent>,
+}
+
+impl ExtensionWorker {
+    pub fn new(
+        id: &str,
+        manifest: &serde_json::Value,
+        entry: &str,
+        module: bool,
+        sources: BTreeMap<String, String>,
+        router: Rc<dyn CommandRouter>,
+    ) -> Result<Self, ScriptError> {
+        let url = AppUrl::extension_script(id, entry)
+            .ok_or_else(|| runtime_error("invalid extension worker URL"))?;
+        let scripts = ExtensionScripts(Rc::new(sources));
+        let source = scripts.source(entry)?;
+        let document = Document::parse("").map_err(|error| runtime_error(error.to_string()))?;
+        let mut runtime = ScriptRuntime::with_context(
+            Rc::new(RefCell::new(document)),
+            None,
+            None,
+            Some(url.clone()),
+            None,
+            None,
+            None,
+        );
+        let _heap = heap::enter(runtime.heap_id);
+        let (sender, events) = channel();
+        runtime.worker_sender = Some(ParentLink {
+            sender,
+            waker: None,
+        });
+        runtime.extension_scripts = Some(scripts.clone());
+        runtime.worker_script_type = Some(if module {
+            WorkerScriptType::Module
+        } else {
+            WorkerScriptType::Classic
+        });
+        runtime.set_web_mode(true);
+        runtime.follow_real_time();
+        runtime.enter_worker_globals(String::new());
+        runtime.set_step_limit(Some(EXTENSION_STEPS));
+        runtime.microtask_limit = 10_000;
+
+        let storage = manifest["permissions"]
+            .as_array()
+            .is_some_and(|permissions| permissions.iter().any(|name| name == "storage"));
+        let origin = url.origin().to_string();
+        let capabilities = Capabilities::default().grant(Grant {
+            windows: vec![id.to_string()],
+            origins: vec![origin.clone()],
+            commands: if storage {
+                ["get", "getKeys", "getBytesInUse", "set", "remove", "clear"]
+                    .map(str::to_string)
+                    .into()
+            } else {
+                Vec::new()
+            },
+        });
+        runtime.set_host_bridge(HostBridge::new(router, capabilities, id), origin, None);
+        runtime.install_extension_runtime(id, manifest)?;
+        if storage {
+            runtime.install_extension_api(include_str!("content_storage.js"), true)?;
+        }
+        runtime.install_extension_api(include_str!("extension_worker.js"), true)?;
+        if module {
+            runtime.execute_module_graph(source, url, None, &mut scripts.clone())?;
+        } else {
+            runtime.set_script_origin(url.to_string(), 0, 0);
+            runtime.execute(source)?;
+        }
+        runtime.clear_script_origin();
+        let worker = Self { runtime, events };
+        worker.check_errors()?;
+        Ok(worker)
+    }
+
+    pub fn dispatch(&mut self, name: &str, payload: &str) -> Result<(), ScriptError> {
+        if !matches!(name, "message" | "changed" | "installed" | "startup") {
+            return Err(runtime_error("unknown extension worker event"));
+        }
+        self.runtime.set_step_limit(Some(EXTENSION_STEPS));
+        self.runtime.dispatch_host_event(name, payload)?;
+        self.check_errors()
+    }
+
+    pub fn pump(&mut self) -> Result<(), ScriptError> {
+        self.runtime.set_step_limit(Some(EXTENSION_STEPS));
+        self.runtime.advance_tick(0)?;
+        self.runtime.pump()?;
+        self.check_errors()
+    }
+
+    pub fn next_delay(&self) -> Option<Duration> {
+        self.runtime.worker_wait().map(|delay| {
+            delay.saturating_sub(Duration::from_millis(self.runtime.page_time.gone() as u64))
+        })
+    }
+
+    fn check_errors(&self) -> Result<(), ScriptError> {
+        if self.runtime.interrupted {
+            return Err(runtime_error(
+                "extension worker exceeded its instruction limit",
+            ));
+        }
+        if let Ok(WorkerEvent::Error { message, .. }) = self.events.try_recv() {
+            return Err(runtime_error(message));
+        }
+        Ok(())
+    }
 }
 
 enum WorkerCommand {
@@ -297,6 +489,28 @@ pub(super) fn is_window_member(name: &str) -> bool {
     )
 }
 
+pub(super) fn hidden_in_extension(name: &str) -> bool {
+    filesystem::is_picker(name)
+        || matches!(
+            name,
+            "WebAssembly"
+                | "indexedDB"
+                | "caches"
+                | "Worker"
+                | "FileReaderSync"
+                | "XMLHttpRequest"
+                | "XMLHttpRequestEventTarget"
+                | "XMLHttpRequestUpload"
+                | "WebSocket"
+                | "EventSource"
+                | "BroadcastChannel"
+                | "requestAnimationFrame"
+                | "cancelAnimationFrame"
+                | "postMessage"
+                | "close"
+        )
+}
+
 // what a worker's navigator answers
 const NAVIGATOR_MEMBERS: &[&str] = &[
     "language",
@@ -473,6 +687,9 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
         new_target: Value,
     ) -> Result<Value, ScriptError> {
+        if self.extension_scripts.is_some() {
+            return Err(self.type_error("Extension workers cannot create workers"));
+        }
         let Some(reference) = arguments.first() else {
             return Err(self.type_error(
                 "Failed to construct 'Worker': 1 argument required, but only 0 present.",
@@ -719,6 +936,11 @@ impl ScriptRuntime {
             .unwrap_or_else(|| self.location.borrow().clone());
         for argument in arguments {
             let reference = argument.string_value();
+            if let Some(scripts) = self.extension_scripts.clone() {
+                let (url, source) = scripts.resolve(&base_url, &reference)?;
+                self.run_imported(source, &url.to_string())?;
+                continue;
+            }
             if let Some(body) = self.held_script(&reference) {
                 let body = body.ok_or_else(|| {
                     self.throw_value(dom_exception(
@@ -728,7 +950,8 @@ impl ScriptRuntime {
                         ),
                     ))
                 })?;
-                self.run_imported(body, &reference, &reference)?;
+                let source = worker_source(body, &reference)?;
+                self.run_imported(&source, &reference)?;
                 continue;
             }
             let url = base_url
@@ -753,22 +976,17 @@ impl ScriptRuntime {
                     resource.mime_type()
                 )));
             }
-            self.run_imported(resource.body().to_vec(), url.path(), &url.to_string())?;
+            let source = worker_source(resource.body().to_vec(), url.path())?;
+            self.run_imported(&source, &url.to_string())?;
         }
         Ok(Value::Undefined)
     }
 
-    fn run_imported(
-        &mut self,
-        body: Vec<u8>,
-        shown: &str,
-        address: &str,
-    ) -> Result<(), ScriptError> {
-        let source = worker_source(body, shown)?;
+    fn run_imported(&mut self, source: &str, address: &str) -> Result<(), ScriptError> {
         self.set_script_origin(address.to_string(), 0, 0);
-        let outcome = self.execute(&source);
+        let outcome = self.execute(source);
         self.clear_script_origin();
-        outcome.map(drop)
+        outcome
     }
 
     // the script a blob or data URL holds, or none where the URL holds nothing
@@ -803,12 +1021,16 @@ impl ScriptRuntime {
         for name in ["self", "globalThis"] {
             values.insert(name.to_string(), Value::Window);
         }
-        values.insert("name".to_string(), Value::String(name.into()));
-        for (name, builtin) in [
-            ("postMessage", Builtin::WorkerGlobalPostMessage),
-            ("close", Builtin::WorkerGlobalClose),
-        ] {
-            values.insert(name.to_string(), Value::builtin(builtin));
+        if self.extension_scripts.is_some() {
+            values.retain(|name, _| !hidden_in_extension(name));
+        } else {
+            values.insert("name".to_string(), Value::String(name.into()));
+            for (name, builtin) in [
+                ("postMessage", Builtin::WorkerGlobalPostMessage),
+                ("close", Builtin::WorkerGlobalClose),
+            ] {
+                values.insert(name.to_string(), Value::builtin(builtin));
+            }
         }
         if self.worker_script_type == Some(WorkerScriptType::Classic) {
             values.insert(
@@ -839,11 +1061,12 @@ impl ScriptRuntime {
             event_target,
             Native::IllegalConstructor,
         );
-        let global = interface(
-            "DedicatedWorkerGlobalScope",
-            base,
-            Native::IllegalConstructor,
-        );
+        let scope = if self.extension_scripts.is_some() {
+            "ServiceWorkerGlobalScope"
+        } else {
+            "DedicatedWorkerGlobalScope"
+        };
+        let global = interface(scope, base, Native::IllegalConstructor);
         let navigator = interface(
             "WorkerNavigator",
             object.clone(),
@@ -852,6 +1075,9 @@ impl ScriptRuntime {
         let location = interface("WorkerLocation", object.clone(), Native::IllegalConstructor);
         let sync_reader = interface("FileReaderSync", object, Native::SyncReaderConstructor);
         for &name in NAVIGATOR_MEMBERS {
+            if self.extension_scripts.is_some() && name == "storage" {
+                continue;
+            }
             build.getter(&navigator, name, Native::NavigatorGetter(name), None);
         }
         super::filereader::define_sync_reads(&build, &sync_reader);

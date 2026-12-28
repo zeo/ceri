@@ -124,6 +124,26 @@ impl AppUrl {
         })
     }
 
+    pub(crate) fn extension_script(id: &str, path: &str) -> Option<Self> {
+        if id.len() != 32
+            || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte))
+            || path.contains(['\\', '\0'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return None;
+        }
+        let origin = format!("chrome-extension://{id}");
+        let address = format!("{origin}/{}", encode_path(path, false));
+        let url = crate::weburl::Url::parse(&address, None)?;
+        Some(Self {
+            files: false,
+            custom_origin: Some(origin),
+            path: url.pathname(),
+            query: String::new(),
+            fragment: String::new(),
+        })
+    }
+
     pub fn parse_web(input: &str) -> Result<Self, NavigationError> {
         let trimmed = input.trim();
         let parsed = crate::weburl::Url::parse(trimmed, None)
@@ -187,7 +207,9 @@ impl AppUrl {
 
     // an http or https address, whose path is held still escaped
     pub(crate) fn is_web(&self) -> bool {
-        self.custom_origin.is_some() && !self.is_local()
+        self.custom_origin
+            .as_ref()
+            .is_some_and(|origin| origin.starts_with("https://") || origin.starts_with("http://"))
     }
 
     pub fn is_local(&self) -> bool {
@@ -359,7 +381,7 @@ fn has_http_scheme_prefix(input: &str) -> bool {
 
 impl fmt::Display for AppUrl {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let path = match self.is_web() {
+        let path = match self.custom_origin.is_some() && !self.is_local() {
             true => self.path.as_str().into(),
             false => encode_path(&self.path, self.files),
         };
@@ -2116,6 +2138,14 @@ pub trait ContentScripts: Send + Sync {
 
     fn resource(&self, _document: &AppUrl, _revision: u64, _address: &str) -> Option<Resource> {
         None
+    }
+
+    fn has_storage(&self, _id: &str) -> bool {
+        true
+    }
+
+    fn messaging(&self, _id: &str) -> bool {
+        false
     }
 
     fn storage(
