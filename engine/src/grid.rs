@@ -1,7 +1,7 @@
 // the CSS Grid values a style carries: track lists with repeat(), minmax() and line names,
 // template areas, and item placement; lists and areas are interned so Style stays Copy
 
-use crate::css::{Length, parse_length};
+use crate::css::{Length, parse_length, starts_with_ignore_case};
 use crate::hashing::HashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -520,7 +520,7 @@ fn parse_subgrid_track_list(mut rest: &str) -> Option<TrackList> {
             rest = &after_open[close + 1..];
             continue;
         }
-        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("repeat(") {
+        if starts_with_ignore_case(rest, "repeat(") {
             let after_open = &rest[7..];
             let mut depth = 1usize;
             let mut close = None;
@@ -572,8 +572,7 @@ fn parse_subgrid_track_list(mut rest: &str) -> Option<TrackList> {
 
 fn parse_track_list(value: &str) -> Option<TrackList> {
     let trimmed = value.trim();
-    if trimmed.len() >= 7
-        && trimmed[..7].eq_ignore_ascii_case("subgrid")
+    if starts_with_ignore_case(trimmed, "subgrid")
         && trimmed
             .as_bytes()
             .get(7)

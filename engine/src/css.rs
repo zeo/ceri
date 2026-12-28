@@ -24575,11 +24575,18 @@ fn split_top_level_keyword<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
     parts
 }
 
+pub(crate) fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
 fn strip_leading_not(text: &str) -> Option<&str> {
     let trimmed = text.trim();
-    if trimmed.len() >= 4
-        && trimmed[..3].eq_ignore_ascii_case("not")
-        && (trimmed.as_bytes()[3].is_ascii_whitespace() || trimmed.as_bytes()[3] == b'(')
+    if starts_with_ignore_case(trimmed, "not")
+        && trimmed
+            .as_bytes()
+            .get(3)
+            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'(')
     {
         Some(trimmed[3..].trim_start())
     } else {
@@ -24692,7 +24699,7 @@ fn parse_container_expr(text: &str, depth: usize) -> (ContainerExpr, bool) {
         let (e, s) = parse_container_expr(rest, depth + 1);
         return (ContainerExpr::Not(Box::new(e)), s);
     }
-    if trimmed.len() >= 7 && trimmed[..6].eq_ignore_ascii_case("style(") && trimmed.ends_with(')') {
+    if starts_with_ignore_case(trimmed, "style(") && trimmed.len() >= 7 && trimmed.ends_with(')') {
         let body = &trimmed[6..trimmed.len() - 1];
         return (ContainerExpr::Style(parse_style_query_expr(body, 0)), true);
     }
@@ -24741,7 +24748,7 @@ impl ContainerCondition {
                     && !first.eq_ignore_ascii_case("not")
                     && !first.eq_ignore_ascii_case("and")
                     && !first.eq_ignore_ascii_case("or")
-                    && !(first.len() >= 6 && first[..6].eq_ignore_ascii_case("style(")) =>
+                    && !starts_with_ignore_case(first, "style(") =>
             {
                 (Some(crate::grid::intern_name(first)), rest.trim())
             }
@@ -27283,7 +27290,7 @@ pub(crate) fn substitute_anchor_functions(
             i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
         if !prev_is_ident {
             let rest = &expr[i..];
-            if rest.len() >= 12 && rest[..12].eq_ignore_ascii_case("anchor-size(") {
+            if starts_with_ignore_case(rest, "anchor-size(") {
                 let open = i + 11;
                 let close = find_matching_paren(expr, open)?;
                 let inner = &expr[open + 1..close];
@@ -27300,7 +27307,7 @@ pub(crate) fn substitute_anchor_functions(
                 i = close + 1;
                 continue;
             }
-            if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("anchor(") {
+            if starts_with_ignore_case(rest, "anchor(") {
                 if !allow_anchor {
                     return None;
                 }
@@ -27500,8 +27507,7 @@ fn rewrite_anchor_expr(
             i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
         if !prev_is_ident {
             let rest = &expr[i..];
-            if rest.len() >= 12
-                && rest[..12].eq_ignore_ascii_case("anchor-size(")
+            if starts_with_ignore_case(rest, "anchor-size(")
                 && let Some(close) = find_matching_paren(expr, i + 11)
                 && let Some((main, fb)) = split_anchor_args(&expr[i + 12..close])
                 && let Some((name, axis)) = parse_anchor_size_fn_args(main)
@@ -27525,8 +27531,7 @@ fn rewrite_anchor_expr(
                 i = close + 1;
                 continue;
             }
-            if rest.len() >= 7
-                && rest[..7].eq_ignore_ascii_case("anchor(")
+            if starts_with_ignore_case(rest, "anchor(")
                 && let Some(close) = find_matching_paren(expr, i + 6)
                 && let Some((main, fb)) = split_anchor_args(&expr[i + 7..close])
                 && let Some((name, side)) = parse_anchor_fn_args(main)
@@ -27791,8 +27796,7 @@ fn parse_scope_prelude_in_context(
     } else {
         None
     };
-    let end_raw = if rest.len() >= 2
-        && rest[..2].eq_ignore_ascii_case("to")
+    let end_raw = if starts_with_ignore_case(rest, "to")
         && rest
             .as_bytes()
             .get(2)
@@ -33132,7 +33136,7 @@ fn calc_tokens(expression: &str) -> Option<Vec<CalcToken>> {
             _ => {
                 // a nested calc() reads as plain parentheses; other functions are not linear
                 let rest = &expression[index..];
-                if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("calc(") {
+                if starts_with_ignore_case(rest, "calc(") {
                     depth += 1;
                     if depth > 64 {
                         return None;
@@ -41654,6 +41658,32 @@ mod tests {
         assert_eq!(split_css_tokens("'it''s' \"b\""), ["'it'", "'s'", "\"b\""]);
         assert_eq!(split_css_tokens("url('a b') x"), ["url('a b')", "x"]);
         assert_eq!(computed_content("'it''s' \"\\41 b\"", None), "\"itsAb\"");
+    }
+
+    #[test]
+    fn function_names_are_looked_for_past_letters_outside_ascii() {
+        for prelude in ["aaaaa\u{e9} (width > 1px)", "no\u{e9}e", "style\u{e9}(--a)"] {
+            ContainerCondition::parse(prelude);
+        }
+        for prelude in ["t\u{e9}", "(.a) t\u{e9} (.b)"] {
+            let sheet = format!("@scope {prelude} {{ b {{ color: red }} }}");
+            assert!(Stylesheet::parse(&sheet).is_err());
+        }
+        for value in [
+            "aaaaaa\u{e9}(1px)",
+            "calc(1px + cal\u{e9}c(1px))",
+            "anchor\u{e9}(top)",
+            "anchor-size\u{e9}(width)",
+        ] {
+            for property in ["width", "top", "grid-template-columns", "background-image"] {
+                supports_declaration(property, value);
+            }
+            assert!(substitute_anchor_functions(value, true, &mut |_| None).is_some());
+            assert_eq!(
+                rewrite_anchor_expr(value, &|side| side, &|axis| axis),
+                value
+            );
+        }
     }
 
     #[test]

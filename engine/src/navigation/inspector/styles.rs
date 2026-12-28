@@ -567,7 +567,7 @@ fn balanced(text: &str) -> bool {
             Some(open) if byte == open => quote = None,
             Some(_) if byte == b'\\' => index += 1,
             Some(_) => {}
-            None if text[index..].starts_with("/*") => match text[index + 2..].find("*/") {
+            None if bytes[index..].starts_with(b"/*") => match text[index + 2..].find("*/") {
                 Some(end) => index += end + 3,
                 None => return false,
             },
@@ -738,7 +738,7 @@ fn declarations(text: &str, block: Range<usize>) -> Vec<Declaration<'_>> {
             Some(open) if byte == open => quote = None,
             Some(_) if byte == b'\\' => index += 1,
             Some(_) => {}
-            None if body[index..].starts_with("/*") => {
+            None if bytes[index..].starts_with(b"/*") => {
                 let end = body[index + 2..]
                     .find("*/")
                     .map_or(body.len(), |at| index + at + 4);
@@ -864,6 +864,10 @@ mod tests {
             ]
         );
         assert!(declarations("/* a note */ color: red", 0..23)[0].name == "color");
+        let accented = "--a: \u{1F600}/* \u{e9} */; color: red";
+        let found = declarations(accented, 0..accented.len());
+        let names: Vec<_> = found.iter().map(|d| d.name).collect();
+        assert_eq!(names, ["--a", "color"]);
     }
 
     #[test]
@@ -881,5 +885,6 @@ mod tests {
         assert!(balanced("color: red; content: \"}\" /* { */"));
         assert!(!balanced("color: red } a {"));
         assert!(!balanced("color: red /*"));
+        assert!(balanced("--caf\u{e9}: \u{1F600}"));
     }
 }

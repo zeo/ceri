@@ -41,7 +41,7 @@ impl<T> Condition<T> {
 
 // splits on a keyword outside parentheses, such as and, or and commas
 fn split_top_level<'a>(text: &'a str, separator: &str) -> Vec<&'a str> {
-    let lower = text.to_ascii_lowercase();
+    let lower = text.to_ascii_lowercase().into_bytes();
     let mut parts = Vec::new();
     let mut depth = 0_usize;
     let mut start = 0;
@@ -51,7 +51,7 @@ fn split_top_level<'a>(text: &'a str, separator: &str) -> Vec<&'a str> {
         match bytes[index] {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && lower[index..].starts_with(separator) => {
+            _ if depth == 0 && lower[index..].starts_with(separator.as_bytes()) => {
                 parts.push(&text[start..index]);
                 index += separator.len();
                 start = index;
@@ -66,7 +66,7 @@ fn split_top_level<'a>(text: &'a str, separator: &str) -> Vec<&'a str> {
 }
 
 fn split_top_level_keyword<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
-    let lower = text.to_ascii_lowercase();
+    let lower = text.to_ascii_lowercase().into_bytes();
     let bytes = text.as_bytes();
     let mut parts = Vec::new();
     let mut depth = 0_usize;
@@ -76,7 +76,7 @@ fn split_top_level_keyword<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
         match bytes[index] {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && lower[index..].starts_with(keyword) => {
+            _ if depth == 0 && lower[index..].starts_with(keyword.as_bytes()) => {
                 let prev_ok = index > 0
                     && (bytes[index - 1].is_ascii_whitespace() || bytes[index - 1] == b')');
                 let next_ok = bytes
@@ -122,6 +122,9 @@ fn parse_condition<T>(text: &str, leaf: &dyn Fn(&str) -> Option<T>) -> Condition
 }
 
 fn parse_in_parens<T>(text: &str, leaf: &dyn Fn(&str) -> Option<T>) -> Condition<T> {
+    if crate::stack::is_low() {
+        return Condition::Unknown;
+    }
     let text = text.trim();
     if !is_wrapped(text) {
         return leaf(text).map_or(Condition::Unknown, Condition::Leaf);
@@ -671,6 +674,25 @@ pub(crate) fn supports(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditions_take_letters_past_ascii_and_endless_parentheses() {
+        let state = StyleState::default();
+        assert!(!MediaQueryList::parse("a\u{e9}e").matches(&state));
+        assert!(MediaQueryList::parse("\u{e9}, all").matches(&state));
+        assert!(!supports("in\u{e9}e and (display: grid)"));
+        assert!(!supports("\u{20ac} or \u{20ac}"));
+        ContainerQuery::parse("in\u{e9}e and (width > 1px)");
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let deep = format!("{}display: grid{}", "(".repeat(6_000), ")".repeat(6_000));
+                assert!(!supports(&deep));
+            })
+            .expect("a thread")
+            .join()
+            .expect("the condition is given up on");
+    }
 
     #[test]
     fn media_queries_read_types_ranges_negation_and_lists() {
