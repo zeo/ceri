@@ -141,6 +141,7 @@ pub(super) struct Ahead {
 // the referrer is already among the headers
 fn same_request(a: &ResourceRequest, b: &ResourceRequest) -> bool {
     a.url() == b.url()
+        && a.destination() == b.destination()
         && a.method() == b.method()
         && a.headers() == b.headers()
         && a.body() == b.body()
@@ -699,6 +700,16 @@ mod tests {
         ahead.drop_unconfirmed();
         assert!(ahead.take(&original).is_none());
         assert_eq!(ahead.early.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_preload_only_answers_requests_for_the_same_kind_of_resource() {
+        use crate::ResourceDestination as To;
+        let request = ResourceRequest::get(AppUrl::parse_web("https://site.test/shared").unwrap());
+        let script = request.clone().with_destination(To::Script);
+        let style = request.with_destination(To::Style);
+        assert!(super::same_request(&script, &script.clone()));
+        assert!(!super::same_request(&script, &style));
     }
 
     #[test]

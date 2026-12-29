@@ -565,6 +565,7 @@ impl WebFetch {
         ResourceRequest::new(url, request.method(), headers, request.body().to_vec())
             .map(|sent| {
                 let sent = sent
+                    .with_destination(request.destination())
                     .with_cache_mode(request.cache_mode().clone())
                     .with_credentials(credentials)
                     .for_mode(
@@ -629,6 +630,7 @@ impl WebFetch {
         }
         let asked = ResourceRequest::new(url.clone(), "OPTIONS", asked, Vec::new())
             .map_err(|error| runtime_error(error.to_string()))?
+            .with_destination(request.destination())
             .with_credentials(false)
             .for_mode(RequestMode::Cors, true)
             .referred_by(request.referral().clone());

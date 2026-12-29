@@ -612,8 +612,38 @@ pub enum ResourceCacheMode {
     OnlyIfCached,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ResourceDestination {
+    Document,
+    Frame,
+    Script,
+    Style,
+    Image,
+    Font,
+    Media,
+    Fetch,
+    #[default]
+    Other,
+}
+
+impl From<Directive> for ResourceDestination {
+    fn from(directive: Directive) -> Self {
+        match directive {
+            Directive::ScriptElem | Directive::Worker => Self::Script,
+            Directive::StyleElem => Self::Style,
+            Directive::Img => Self::Image,
+            Directive::Font => Self::Font,
+            Directive::Media => Self::Media,
+            Directive::Connect => Self::Fetch,
+            Directive::Frame => Self::Frame,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceRequest {
+    destination: ResourceDestination,
     pub(crate) mode: RequestMode,
     pub(crate) tainted: bool,
     url: AppUrl,
@@ -655,6 +685,7 @@ impl ResourceRequest {
             cache_mode: ResourceCacheMode::Default,
             top_level: false,
             credentials: true,
+            destination: ResourceDestination::Other,
             mode: RequestMode::NoCors,
             tainted: false,
             referral: Referral::default(),
@@ -671,6 +702,7 @@ impl ResourceRequest {
             cache_mode: ResourceCacheMode::Default,
             top_level: false,
             credentials: true,
+            destination: ResourceDestination::Other,
             mode: RequestMode::NoCors,
             tainted: false,
             referral: Referral::default(),
@@ -681,6 +713,19 @@ impl ResourceRequest {
     pub fn with_cache_mode(mut self, cache_mode: ResourceCacheMode) -> Self {
         self.cache_mode = cache_mode;
         self
+    }
+
+    pub fn with_destination(mut self, destination: ResourceDestination) -> Self {
+        self.destination = destination;
+        self
+    }
+
+    pub fn destination(&self) -> ResourceDestination {
+        if self.top_level {
+            ResourceDestination::Document
+        } else {
+            self.destination
+        }
     }
 
     pub fn with_top_level(mut self, top_level: bool) -> Self {
@@ -1846,9 +1891,12 @@ fn load_document(
                 && let Some(provider) = provider
             {
                 let shell_url = url.with_path("/index.html")?;
-                if let Some(LoadedResource { resource, .. }) =
-                    load_provider_request_at(provider, &ResourceRequest::get(shell_url), 0)?
-                {
+                if let Some(LoadedResource { resource, .. }) = load_provider_request_at(
+                    provider,
+                    &ResourceRequest::get(shell_url)
+                        .with_destination(ResourceDestination::Document),
+                    0,
+                )? {
                     return Ok(LoadedResource::new(url.clone(), resource));
                 }
             }
@@ -1878,7 +1926,10 @@ pub(crate) fn load_frame_page(
     let sent = crate::netlog::send();
     let started = std::time::Instant::now();
     let mut served = DocumentResponse::default();
-    let frame = request.clone().for_mode(RequestMode::Frame, false);
+    let frame = request
+        .clone()
+        .with_destination(ResourceDestination::Frame)
+        .for_mode(RequestMode::Frame, false);
     let loaded = load_document(resources, provider, web_mode, &frame, &mut served, None);
     let answer = loaded
         .as_ref()
@@ -4106,7 +4157,9 @@ impl Browser {
             return Ok(NavigationStatus::Loaded);
         }
         if self.embedding.is_some() {
-            request = request.with_top_level(false);
+            request = request
+                .with_top_level(false)
+                .with_destination(ResourceDestination::Frame);
         }
         let mut observation = if let Some(embedding) = &mut self.embedding {
             embedding.observation.take().or_else(|| {
@@ -7785,6 +7838,7 @@ impl Browser {
                 .filter(|url| permitted(&url.to_string()))
                 .and_then(|url| {
                     let request = ResourceRequest::get(url)
+                        .with_destination(ResourceDestination::Image)
                         .referred_by((None, referrer_policy))
                         .accepting(crate::image::ACCEPTED);
                     self.load_picture(page, &request)
@@ -8411,7 +8465,8 @@ impl Browser {
                 module_loader.page.as_deref(),
                 url,
                 asks,
-                Some("Script"),
+                ResourceDestination::Script,
+                "script",
             )
         };
         let ran = match source {
@@ -8572,11 +8627,11 @@ pub(crate) fn load_for_element(
     page: Option<&str>,
     url: &AppUrl,
     asks: &ElementLoad,
-    kind: Option<&'static str>,
+    destination: ResourceDestination,
+    initiator: &'static str,
 ) -> Result<(AppUrl, Resource, bool), NavigationError> {
     let started = std::time::Instant::now();
-    let loaded = fetch_for_element(resources, provider, page, url, asks, kind);
-    let initiator = if kind.is_some() { "script" } else { "link" };
+    let loaded = fetch_for_element(resources, provider, page, url, asks, destination);
     let mut load = Load::begun(started, url.to_string(), initiator);
     load.blocking = asks.blocking();
     let answer = loaded
@@ -8596,9 +8651,11 @@ fn fetch_for_element(
     page: Option<&str>,
     url: &AppUrl,
     asks: &ElementLoad,
-    kind: Option<&'static str>,
+    destination: ResourceDestination,
 ) -> Result<(AppUrl, Resource, bool), NavigationError> {
-    let request = ResourceRequest::get(url.clone()).referred_by(asks.referral().clone());
+    let request = ResourceRequest::get(url.clone())
+        .with_destination(destination)
+        .referred_by(asks.referral().clone());
     match page.zip(asks.request()) {
         Some((page, (mode, credentials))) => {
             if mode == "same-origin" && url.origin() != page {
@@ -8623,6 +8680,7 @@ fn fetch_for_element(
         None => {
             let sent = crate::netlog::send();
             let loaded = find_subresource_in(resources, provider, &request);
+            let kind = (destination == ResourceDestination::Script).then_some("Script");
             crate::netlog::record(sent, &request, kind, || recorded(url, &loaded));
             loaded.map(|loaded| {
                 let opaque =
@@ -8639,9 +8697,12 @@ pub(crate) fn read_element_ahead(
     page: Option<&str>,
     url: &AppUrl,
     asks: &ElementLoad,
+    destination: ResourceDestination,
 ) -> Option<u64> {
     let provider = provider?;
-    let request = ResourceRequest::get(url.clone()).referred_by(asks.referral().clone());
+    let request = ResourceRequest::get(url.clone())
+        .with_destination(destination)
+        .referred_by(asks.referral().clone());
     let request = match page.zip(asks.request()) {
         Some((page, (mode, credentials))) => {
             crate::script::page_request(request, page, mode, credentials)?
@@ -8748,7 +8809,7 @@ fn read_page_ahead(
             && let Ok(url) = base.resolve(reference)
             && url.is_web()
             && policies.url(directive, &url.to_string(), element).is_ok()
-            && let Some(id) = read_element_ahead(provider, page, &url, asks)
+            && let Some(id) = read_element_ahead(provider, page, &url, asks, directive.into())
         {
             remaining -= 1;
             return Some(id);
@@ -8850,7 +8911,8 @@ impl ModuleLoader<'_> {
             self.page.as_deref(),
             &url,
             &asks,
-            Some("Script"),
+            ResourceDestination::Script,
+            "script",
         )
         .map_err(|error| match error {
             NavigationError::ResourceNotFound(path) => {
@@ -8886,7 +8948,13 @@ impl ModuleSourceLoader for ModuleLoader<'_> {
             && check.is_ok()
         {
             let asks = ElementLoad::default().module().imported_by(referrer);
-            return read_element_ahead(self.provider, self.page.as_deref(), &url, &asks);
+            return read_element_ahead(
+                self.provider,
+                self.page.as_deref(),
+                &url,
+                &asks,
+                ResourceDestination::Script,
+            );
         }
         None
     }
@@ -8974,7 +9042,8 @@ impl SheetLoader<'_> {
             *origin,
             url,
             original.as_ref().unwrap_or(asks),
-            None,
+            ResourceDestination::Style,
+            "link",
         )
         .map(|(url, resource, _)| (url, resource))
     }
@@ -9444,7 +9513,13 @@ impl SheetImports {
                 .unwrap_or_default();
             for (_, url) in &self.pending {
                 if url.is_web() {
-                    requests.extend(read_element_ahead(*provider, *origin, url, &asks));
+                    requests.extend(read_element_ahead(
+                        *provider,
+                        *origin,
+                        url,
+                        &asks,
+                        ResourceDestination::Style,
+                    ));
                 }
             }
         }
@@ -31972,6 +32047,94 @@ c</pre>
         assert!(!logs.iter().any(|(lvl, _)| lvl == "error"), "logs={logs:?}");
         let out = browser.evaluate_script("document.getElementById('out').textContent");
         assert_eq!(out.as_deref(), Ok("percent|base64"));
+    }
+
+    #[test]
+    fn request_destinations_survive_redirects_and_do_not_depend_on_the_url() {
+        use ResourceDestination as To;
+
+        #[derive(Clone, Default)]
+        struct Requests(Rc<RefCell<Vec<(String, To)>>>);
+        impl ResourceProvider for Requests {
+            fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+
+            fn provide_response(
+                &self,
+                req: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let path = req.url().path();
+                self.0
+                    .borrow_mut()
+                    .push((path.to_string(), req.destination()));
+                if path == "/redirect" {
+                    return ResourceResponse::new(
+                        302,
+                        "text/plain",
+                        BTreeMap::from([("location".into(), "/script".into())]),
+                        Vec::new(),
+                    )
+                    .map(Some);
+                }
+                let (mime, body) = match path {
+                    "/" => (
+                        "text/html",
+                        r#"<link rel="stylesheet" href="/sheet"><script src="/redirect"></script>
+                        <img src="/shared"><iframe src="/child"></iframe>
+                        <script>
+                            fetch('/shared',{headers:{Accept:'image/png'}});
+                            fetch('https://cdn.example.org/cross');
+                            const xhr = new XMLHttpRequest();
+                            xhr.open('GET','/xhr');
+                            xhr.send();
+                        </script>"#,
+                    ),
+                    "/script" => ("text/javascript", "void 0"),
+                    "/child" => ("text/html", "<img src=/child-image>"),
+                    "/sheet" => ("text/css", "body { background-image:url(/background) }"),
+                    _ => ("text/plain", ""),
+                };
+                ResourceResponse::new(200, mime, BTreeMap::new(), body.as_bytes().to_vec())
+                    .map(Some)
+            }
+        }
+
+        let requests = Requests::default();
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(requests.clone()))
+                .with_web_mode(true);
+        browser.navigate("https://example.org/").unwrap();
+        for _ in 0..8 {
+            browser.advance_time(10).unwrap();
+            if requests.0.borrow().iter().any(|(path, _)| path == "/child") {
+                break;
+            }
+        }
+        browser
+            .paint(Size {
+                width: 640.0,
+                height: 480.0,
+            })
+            .unwrap();
+        let found = requests.0.borrow();
+        for (path, destination) in [
+            ("/", To::Document),
+            ("/sheet", To::Style),
+            ("/redirect", To::Script),
+            ("/script", To::Script),
+            ("/child", To::Frame),
+            ("/shared", To::Image),
+            ("/background", To::Image),
+            ("/shared", To::Fetch),
+            ("/cross", To::Fetch),
+            ("/xhr", To::Fetch),
+        ] {
+            assert!(
+                found.contains(&(path.to_string(), destination)),
+                "{path}: {destination:?} in {found:?}"
+            );
+        }
     }
 
     #[test]

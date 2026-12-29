@@ -385,7 +385,7 @@ impl ScriptRuntime {
             let found = load_as_page(
                 &resources,
                 provider.as_deref(),
-                &ResourceRequest::get(url.clone()),
+                &ResourceRequest::get(url.clone()).with_destination(ResourceDestination::Font),
                 page.as_deref(),
                 "cors",
                 "same-origin",
@@ -413,7 +413,7 @@ impl ScriptRuntime {
         Rc::new(move |url| {
             let url = AppUrl::parse_web(url).ok()?;
             let request = page_request(
-                ResourceRequest::get(url),
+                ResourceRequest::get(url).with_destination(ResourceDestination::Font),
                 page.as_deref()?,
                 "cors",
                 "same-origin",

@@ -1022,6 +1022,7 @@ impl ScriptRuntime {
             self.cors_page().as_deref(),
             &url,
             &cors::ElementLoad::default().module().imported_by(base),
+            ResourceDestination::Script,
         )
     }
 

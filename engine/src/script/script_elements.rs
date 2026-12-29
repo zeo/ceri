@@ -268,6 +268,7 @@ impl ScriptRuntime {
             self.cors_page().as_deref(),
             url,
             asks,
+            directive.into(),
         )
     }
 
@@ -392,7 +393,8 @@ impl ScriptRuntime {
                     page.as_deref(),
                     &url,
                     asks,
-                    Some("Script"),
+                    ResourceDestination::Script,
+                    "script",
                 ),
             };
             let (url, resource, opaque) = match loaded {
@@ -658,7 +660,8 @@ impl ScriptRuntime {
             self.cors_page().as_deref(),
             &url,
             &asks,
-            None,
+            directive.into(),
+            "link",
         ) {
             Ok((_, resource, _)) => {
                 directive != crate::csp::Directive::StyleElem

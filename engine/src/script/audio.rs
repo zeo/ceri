@@ -5217,7 +5217,7 @@ impl ScriptRuntime {
         let (_, resource) = super::load_as_page(
             &resources,
             provider.as_deref(),
-            &ResourceRequest::get(url.clone()),
+            &ResourceRequest::get(url.clone()).with_destination(ResourceDestination::Script),
             self.cors_page().as_deref(),
             "cors",
             "same-origin",

@@ -201,10 +201,15 @@ impl ScriptRuntime {
         let url = AppUrl::parse(url).map_err(|_| not_found())?;
         let empty = ResourceBundle::default();
         let resources = self.resources.as_ref().unwrap_or(&empty);
-        let resource = resolve_runtime_resource(resources, self.resource_provider.as_deref(), &url)
-            .ok()
-            .flatten()
-            .ok_or_else(not_found)?;
+        let resource = resolve_runtime_resource(
+            resources,
+            self.resource_provider.as_deref(),
+            &url,
+            ResourceDestination::Other,
+        )
+        .ok()
+        .flatten()
+        .ok_or_else(not_found)?;
         let (content, base64_encoded) = encoded_body(resource.body(), resource.mime_type());
         Ok(json!({ "content": content, "base64Encoded": base64_encoded }))
     }

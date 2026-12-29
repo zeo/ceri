@@ -134,6 +134,7 @@ impl ScriptRuntime {
             return false;
         };
         let request = request
+            .with_destination(ResourceDestination::Image)
             .referred_by(referral)
             .accepting(crate::image::ACCEPTED);
         let asked = Asked {

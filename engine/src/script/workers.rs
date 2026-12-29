@@ -632,7 +632,9 @@ impl WorkerStart {
         &mut self,
         provider: Option<&dyn ResourceProvider>,
     ) -> Result<(AppUrl, Vec<u8>), ScriptError> {
-        let request = ResourceRequest::get(self.url.clone()).referred_by(self.referral.clone());
+        let request = ResourceRequest::get(self.url.clone())
+            .with_destination(ResourceDestination::Script)
+            .referred_by(self.referral.clone());
         let missing = || runtime_error(format!("worker script {} was not found", self.url.path()));
         let (url, resource) = if let Some(page) = &self.page {
             let mut web = cors::WebFetch::new(
@@ -1062,7 +1064,12 @@ impl ScriptRuntime {
             let resources = self.resources.clone().unwrap_or_default();
             let provider = self.resource_provider.clone();
             let started = Instant::now();
-            let found = resolve_runtime_resource(&resources, provider.as_deref(), &url);
+            let found = resolve_runtime_resource(
+                &resources,
+                provider.as_deref(),
+                &url,
+                ResourceDestination::Script,
+            );
             let seen = found.as_ref().map(Option::as_ref);
             resources.note_found(started, self.cors_page().as_deref(), &url, "script", seen);
             let resource = found?.ok_or_else(|| {

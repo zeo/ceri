@@ -231,8 +231,8 @@ use crate::hashing::{HashMap, HashSet};
 use crate::navigation::isolation::{PagePolicy, RequestMode};
 use crate::navigation::{
     AppUrl, ClipboardProvider, FilePicker, FilePickerRequest, ModuleLoader, NavigationError,
-    Resource, ResourceBundle, ResourceCacheMode, ResourceProvider, ResourceRequest,
-    ResourceResponse, is_http_redirect, is_javascript, is_json, normalize_headers,
+    Resource, ResourceBundle, ResourceCacheMode, ResourceDestination, ResourceProvider,
+    ResourceRequest, ResourceResponse, is_http_redirect, is_javascript, is_json, normalize_headers,
 };
 use crate::shared_bytes::SharedBytes;
 use crate::wasm;
@@ -2306,11 +2306,12 @@ fn resolve_runtime_resource(
     resources: &ResourceBundle,
     provider: Option<&dyn ResourceProvider>,
     url: &AppUrl,
+    destination: ResourceDestination,
 ) -> Result<Option<Resource>, ScriptError> {
     resolve_runtime_request(
         resources,
         provider,
-        &ResourceRequest::get(url.clone()),
+        &ResourceRequest::get(url.clone()).with_destination(destination),
         None,
     )
     .map(|found| found.map(|(_, resource)| resource))
@@ -5236,7 +5237,9 @@ impl ScriptRuntime {
         let loaded = load_as_page(
             &resources,
             provider.as_deref(),
-            &ResourceRequest::get(url.clone()).referred_by((Some(Box::new(base_url)), "")),
+            &ResourceRequest::get(url.clone())
+                .with_destination(ResourceDestination::Script)
+                .referred_by((Some(Box::new(base_url)), "")),
             page.as_deref(),
             "cors",
             "same-origin",
@@ -14591,6 +14594,7 @@ impl ScriptRuntime {
         let request = match ResourceRequest::new(url.clone(), options.method, headers, options.body)
         {
             Ok(request) => request
+                .with_destination(destination.into())
                 .with_cache_mode(options.policy.cache.clone())
                 .referred_by(self.fetch_referral(&options.policy))
                 .accepting(match destination {
