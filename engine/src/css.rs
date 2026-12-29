@@ -9317,9 +9317,77 @@ impl KeyGroup {
 }
 
 #[derive(Clone, Debug, Default)]
+struct CascadeIndex {
+    primary: Rc<RuleIndex>,
+    split: usize,
+    tail: Option<Box<RuleIndex>>,
+}
+
+impl CascadeIndex {
+    fn build(rules: &[Rule], parts: &[Rc<ParsedSheet>]) -> Self {
+        let mut split = rules.len();
+        let mut reused = None;
+        if rules.len() >= 512 && !parts.is_empty() {
+            KEPT_INDEXES.with_borrow(|saved| {
+                for kept in saved.0.iter().rev().take(4) {
+                    let common: usize = kept
+                        .parts
+                        .iter()
+                        .zip(parts)
+                        .take_while(|(a, b)| std::ptr::eq(a.as_ptr(), Rc::as_ptr(b)))
+                        .map(|(_, p)| p.rules.len())
+                        .sum();
+                    if common < 512 || common < rules.len() - rules.len() / 4 {
+                        continue;
+                    }
+                    let prior = &kept.indexes.index;
+                    if prior.split <= common && prior.split >= rules.len() - rules.len() / 4 {
+                        split = prior.split;
+                        reused = Some(prior.primary.clone());
+                        break;
+                    }
+                    split = common;
+                }
+            });
+        }
+        let primary = reused.unwrap_or_else(|| Rc::new(RuleIndex::build(rules, 0..split)));
+        let tail =
+            (split < rules.len()).then(|| Box::new(RuleIndex::build(rules, split..rules.len())));
+        Self {
+            primary,
+            split,
+            tail,
+        }
+    }
+
+    fn rule_candidates(
+        &self,
+        subject: &Element,
+        pseudo: Option<PseudoElement>,
+        is_root: bool,
+    ) -> Vec<usize> {
+        let mut rules = Vec::new();
+        self.for_each_bucket(pseudo, |buckets| {
+            buckets.for_each_candidate(subject, is_root, |entry| rules.push(entry.rule as usize));
+        });
+        rules.sort_unstable();
+        rules.dedup();
+        rules
+    }
+
+    #[inline]
+    fn for_each_bucket(&self, pseudo: Option<PseudoElement>, mut visit: impl FnMut(&BucketSet)) {
+        self.primary.for_each_bucket(pseudo, &mut visit);
+        if let Some(tail) = self.tail.as_ref() {
+            tail.for_each_bucket(pseudo, visit);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct StylesheetIndexes {
     keys: Vec<KeyGroup>,
-    index: RuleIndex,
+    index: CascadeIndex,
     // whether a rule takes on what is painted around the element that holds the one it styles
     inherits_paint: std::cell::OnceCell<bool>,
     // indexed rules that declare a transition or an animation, checked before a full cascade
@@ -10335,12 +10403,9 @@ struct RuleIndex {
 }
 
 impl RuleIndex {
-    fn build(rules: &[Rule]) -> Self {
-        let positions: Vec<usize> = rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| !rule.starting_style)
-            .map(|(index, _)| index)
+    fn build(rules: &[Rule], range: Range<usize>) -> Self {
+        let positions: Vec<usize> = range
+            .filter(|&index| !rules[index].starting_style)
             .collect();
         Self::build_subset(rules, &positions)
     }
@@ -10513,21 +10578,6 @@ impl RuleIndex {
         }
         self.wildcard_buckets(pseudo)
             .is_some_and(|buckets| buckets.any_candidate(subject, is_root, &mut check))
-    }
-
-    fn rule_candidates(
-        &self,
-        subject: &Element,
-        pseudo: Option<PseudoElement>,
-        is_root: bool,
-    ) -> Vec<usize> {
-        let mut rules = Vec::new();
-        self.for_each_bucket(pseudo, |buckets| {
-            buckets.for_each_candidate(subject, is_root, |entry| rules.push(entry.rule as usize));
-        });
-        rules.sort_unstable();
-        rules.dedup();
-        rules
     }
 }
 
@@ -11932,7 +11982,11 @@ fn collect_shadow_selectors(rules: &[Rule]) -> (ShadowSelectors, ShadowSelectors
 
 impl Stylesheet {
     #[cfg_attr(debug_assertions, inline(never))]
-    fn build_indexes(rules: &[Rule], keys: Vec<KeyGroup>) -> Rc<StylesheetIndexes> {
+    fn build_indexes(
+        rules: &[Rule],
+        keys: Vec<KeyGroup>,
+        parts: &[Rc<ParsedSheet>],
+    ) -> Rc<StylesheetIndexes> {
         let positions = |of: fn(&RuleFeatures) -> &[usize]| -> Cow<'_, [usize]> {
             if let [group] = keys.as_slice() {
                 return Cow::Borrowed(of(&group.cache.features));
@@ -11962,7 +12016,7 @@ impl Stylesheet {
             None
         };
         Rc::new(StylesheetIndexes {
-            index: RuleIndex::build(rules),
+            index: CascadeIndex::build(rules, parts),
             inherits_paint: std::cell::OnceCell::new(),
             motion_index: RuleIndex::build_subset(rules, &positions(|f| &f.motion)),
             has_motion,
@@ -11989,7 +12043,7 @@ impl Stylesheet {
     ) -> Self {
         parsed.rank_layers();
         let indexes = known.unwrap_or_else(|| {
-            Self::build_indexes(&parsed.rules, KeyGroup::for_parts(&parsed, parts))
+            Self::build_indexes(&parsed.rules, KeyGroup::for_parts(&parsed, parts), parts)
         });
         let ParsedSheet {
             rules,
@@ -15982,7 +16036,7 @@ impl Stylesheet {
         let is_root = is_root_element(document, node, state);
         let elem_bloom = element.class_bloom();
         let active_flags = active_state_flags(state);
-        if let Some(buckets) = self.indexes.index.buckets(pseudo) {
+        self.indexes.index.for_each_bucket(pseudo, |buckets| {
             buckets.for_each_candidate(element, is_root, |entry| {
                 if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
                     return;
@@ -16032,83 +16086,6 @@ impl Stylesheet {
                     specificity: selector.specificity(),
                     proximity,
                 });
-            });
-        }
-        if self.indexes.index.has_fallback_pseudos
-            && let Some(buckets) = self.indexes.index.wildcard_buckets(pseudo)
-        {
-            self.collect_matched_rules_in_buckets(
-                buckets,
-                target,
-                is_root,
-                elem_bloom,
-                ancestors,
-                active_flags,
-                author,
-                matched,
-            );
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn collect_matched_rules_in_buckets(
-        &self,
-        buckets: &BucketSet,
-        target: CascadeTarget<'_>,
-        is_root: bool,
-        elem_bloom: u64,
-        ancestors: u128,
-        active_flags: u8,
-        author: bool,
-        matched: &mut Vec<MatchedRuleKey>,
-    ) {
-        let CascadeTarget {
-            element,
-            document,
-            node,
-            pseudo,
-            state,
-            host_only,
-        } = target;
-        buckets.for_each_candidate(element, is_root, |entry| {
-            if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
-                return;
-            }
-            let Some(rule) = self.rules.get(entry.rule as usize) else {
-                return;
-            };
-            let selector = &rule.selectors[entry.selector_index()];
-            if host_only && !selector.names_host() {
-                return;
-            }
-            if !rule.applies(self, document, node, state) {
-                return;
-            }
-            let proximity = if rule.scopes == 0 {
-                if !selector.matches_checked_element(element, document, node, pseudo, state) {
-                    return;
-                }
-                0
-            } else {
-                let Some(hops) = match_scoped_rule(
-                    &self.scope_chains[rule.scopes as usize - 1],
-                    selector,
-                    document,
-                    node,
-                    pseudo,
-                    state,
-                ) else {
-                    return;
-                };
-                scope_proximity_bits(hops)
-            };
-            matched.push(MatchedRuleKey {
-                author,
-                rule: entry.rule,
-                specificity: selector.specificity(),
-                proximity,
             });
         });
     }
@@ -25917,7 +25894,7 @@ impl KeptIndexes {
             .retain(|kept| kept.parts.iter().all(|part| part.strong_count() > 0));
         self.0.push_back(KeptIndex {
             parts: parts.iter().map(Rc::downgrade).collect(),
-            rules,
+            rules: rules.max(parts.len()).max(64),
             indexes,
         });
         let mut size = self.0.iter().map(|kept| kept.rules).sum::<usize>();
@@ -43971,6 +43948,40 @@ mod tests {
             assert!(!removed.reads_class("class:middle"));
             assert_eq!(removed.hovers().unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn changing_the_tail_of_a_large_sheet_keeps_the_prefix_and_rule_order() {
+        let document = Document::parse_markup("<p id='a' class='card'></p>").unwrap();
+        let node = document.find_element_by_id("a").unwrap();
+        let state = StyleState::default();
+        let read = |parts: &[&str], expected: f32| {
+            let (sheet, errors) = Stylesheet::parse_parts(parts.iter().copied().map(Cow::Borrowed));
+            assert!(errors.is_empty(), "{errors:?}");
+            let style = sheet.style_for_rc(document_context(&document, node, &state));
+            assert_eq!(style.padding.left.resolve(0.0, 16.0), Some(expected));
+            let count = sheet
+                .matched_rules(&document, node, None, &state)
+                .iter()
+                .filter(|rule| !rule.user_agent)
+                .count();
+            assert_eq!(count, parts.len());
+            sheet.indexes
+        };
+        let base = ".other { padding: 9px }".repeat(512);
+        let prefix = format!("{base} .card {{ padding: 3px }}");
+        let a = read(&[&prefix, ".card { padding: 4px }"], 4.0);
+        let b = read(&[&prefix, "p { padding: 5px }"], 3.0);
+        assert!(b.index.tail.is_some());
+        let c = read(&[&prefix, "p { padding: 5px }", "#a { padding: 6px }"], 6.0);
+        let d = read(&[&prefix], 3.0);
+        assert!(!Rc::ptr_eq(&a.index.primary, &b.index.primary));
+        assert!(Rc::ptr_eq(&b.index.primary, &c.index.primary));
+        assert!(Rc::ptr_eq(&b.index.primary, &d.index.primary));
+        let changed = format!("{base} .card {{ padding: 7px }}");
+        let e = read(&[&changed, "p { padding: 5px }"], 7.0);
+        assert!(!Rc::ptr_eq(&b.index.primary, &e.index.primary));
+        read(&["p { padding: 5px }", &prefix], 3.0);
     }
 
     #[test]
