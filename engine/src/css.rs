@@ -9072,7 +9072,140 @@ impl ClassKeys {
 }
 
 #[derive(Debug, Default)]
+struct RuleFeatures {
+    motion: Vec<usize>,
+    custom: Vec<usize>,
+    content: Vec<usize>,
+    writing: Vec<usize>,
+    containers: Vec<usize>,
+    starting: Vec<usize>,
+    custom_props_read_unversioned: bool,
+    custom_props_reach: SelectorReach,
+    has_container_queries: bool,
+    has_container_units: bool,
+    has_style_container_queries: bool,
+    has_auto_content_visibility: bool,
+    declares_scroll_behavior: bool,
+    has_logical_properties: bool,
+    has_bidi_properties: bool,
+    has_rollback: bool,
+    has_variable_rollback: bool,
+    has_attr_functions: bool,
+    has_replacing_content: bool,
+    has_scroll_timelines: bool,
+    has_css_counters: bool,
+    variable_content: bool,
+    custom_counters: bool,
+}
+
+impl RuleFeatures {
+    fn new(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Self {
+        let mut found = Self {
+            motion: motion_rules(rules),
+            ..Self::default()
+        };
+        for (index, rule) in rules.iter().enumerate() {
+            found.has_rollback |= rule.rolls_back;
+            for condition in &rule.conditions {
+                if let RuleCondition::Container(query) = condition {
+                    found.has_container_queries = true;
+                    found.has_style_container_queries |= query.has_style;
+                }
+            }
+
+            let (mut custom, mut writing, mut container, mut content) =
+                (false, false, false, false);
+            for declaration in rule.declarations.iter() {
+                let name = declaration.property.as_str();
+                let value = declaration.value.as_str();
+                match name {
+                    "container" | "container-name" => container = true,
+                    "content-visibility" => found.has_auto_content_visibility = true,
+                    "scroll-behavior" => found.declares_scroll_behavior = true,
+                    "writing-mode" | "direction" => {
+                        writing = true;
+                        found.has_bidi_properties |= name == "direction";
+                    }
+                    "unicode-bidi" => found.has_bidi_properties = true,
+                    "animation-timeline"
+                    | "scroll-timeline"
+                    | "scroll-timeline-name"
+                    | "view-timeline"
+                    | "view-timeline-name"
+                    | "timeline-scope" => {
+                        found.has_scroll_timelines = true;
+                    }
+                    "counter-reset" | "counter-increment" | "counter-set" => {
+                        found.has_css_counters = true
+                    }
+                    "content" => {
+                        content = true;
+                        found.has_css_counters |= mentions_counter(value);
+                        found.variable_content |= contains_ascii_ci(value, b"var(");
+                        if !found.has_replacing_content && may_be_image(value) {
+                            found.has_replacing_content = rule.selectors.iter().any(|selector| {
+                                selector
+                                    .parts
+                                    .last()
+                                    .is_some_and(|part| part.compound.pseudo_element.is_none())
+                            });
+                        }
+                    }
+                    name if name.starts_with("--") => {
+                        custom = true;
+                        found.custom_counters = found.custom_counters || mentions_counter(value);
+                    }
+                    _ => {}
+                }
+                found.has_container_units =
+                    found.has_container_units || uses_container_units(value);
+                found.has_attr_functions = found.has_attr_functions
+                    || (value.len() >= 5
+                        && value.as_bytes().contains(&b'(')
+                        && contains_ascii_ci(value, b"attr("));
+                found.has_variable_rollback =
+                    found.has_variable_rollback || variable_rollback(value);
+                found.has_logical_properties = found.has_logical_properties
+                    || logical_corner_index(name, WritingMode::HorizontalTb, false).is_some()
+                    || map_logical_single(name, WritingMode::HorizontalTb, false).is_some()
+                    || map_logical_pair(name, WritingMode::HorizontalTb, false).is_some();
+            }
+
+            if rule.starting_style {
+                found.starting.push(index);
+                continue;
+            }
+            if custom {
+                found.custom.push(index);
+                for selector in all_rule_selectors(std::slice::from_ref(rule), scope_chains) {
+                    found.custom_props_read_unversioned |= selector.reads_unversioned();
+                    found.custom_props_reach = found.custom_props_reach.max(selector.reach());
+                }
+            }
+            if writing {
+                found.writing.push(index);
+            }
+            if container {
+                found.containers.push(index);
+            }
+            if content
+                && rule.selectors.iter().any(|selector| {
+                    selector
+                        .parts
+                        .last()
+                        .is_some_and(|part| part.compound.pseudo_element.is_some())
+                })
+            {
+                found.content.push(index);
+            }
+        }
+        found
+    }
+}
+
+#[derive(Debug, Default)]
 struct SelectorKeys {
+    features: RuleFeatures,
     classes: std::cell::OnceCell<ClassKeys>,
     uses: std::cell::OnceCell<HashMap<String, KeyUse>>,
     // the compounds that carry :hover, or none where one sits inside another pseudo-class
@@ -9091,13 +9224,14 @@ struct SelectorKeys {
 }
 
 impl SelectorKeys {
-    fn new(part: &ParsedSheet) -> Self {
+    fn new(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Self {
         let mut keys = Self {
-            hovers: hover_uses(&part.rules, &part.scope_chains),
-            has_anchors: has_anchors(&part.rules, &part.scope_chains),
+            features: RuleFeatures::new(rules, scope_chains),
+            hovers: hover_uses(rules, scope_chains),
+            has_anchors: has_anchors(rules, scope_chains),
             ..Self::default()
         };
-        for selector in all_rule_selectors(&part.rules, &part.scope_chains) {
+        for selector in all_rule_selectors(rules, scope_chains) {
             keys.reads_unversioned = keys.reads_unversioned || selector.reads_unversioned();
             keys.unversioned_above = keys.unversioned_above || selector.reads_unversioned_above();
             keys.asks_around_host = keys.asks_around_host.max(selector.asks_around_host());
@@ -9119,6 +9253,10 @@ struct KeyGroup {
 }
 
 impl KeyGroup {
+    fn width(parts: usize) -> usize {
+        parts.div_ceil(32).next_power_of_two()
+    }
+
     fn for_parts(sheet: &ParsedSheet, parts: &[Rc<ParsedSheet>]) -> Vec<Self> {
         fn take(start: &mut usize, count: usize) -> Range<usize> {
             let from = *start;
@@ -9126,11 +9264,10 @@ impl KeyGroup {
             from..*start
         }
         let (mut rules, mut scopes, mut frames, mut tries) = (0, 0, 0, 0);
-        // hold the shared index before the previous sheet can leave the cache
-        let mut group = |part: &ParsedSheet| {
+        let mut single = |part: &ParsedSheet| {
             let mut last = part.keys.borrow_mut();
             let cache = last.upgrade().unwrap_or_else(|| {
-                let fresh = Rc::new(SelectorKeys::new(part));
+                let fresh = Rc::new(SelectorKeys::new(&part.rules, &part.scope_chains));
                 *last = Rc::downgrade(&fresh);
                 fresh
             });
@@ -9142,12 +9279,40 @@ impl KeyGroup {
                 cache,
             }
         };
-        // limit the number of lookups when a page inserts many tiny style tags
-        if (1..=32).contains(&parts.len()) {
-            parts.iter().map(|part| group(part)).collect()
-        } else {
-            vec![group(sheet)]
+        if parts.is_empty() {
+            return vec![single(sheet)];
         }
+        let width = Self::width(parts.len());
+        if width == 1 {
+            return parts.iter().map(|part| single(part)).collect();
+        }
+        // keep selector lookups bounded without throwing away every unchanged sheet
+        parts
+            .chunks(width)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let range = take(&mut rules, chunk.iter().map(|p| p.rules.len()).sum());
+                let cached = KEPT_INDEXES.with_borrow(|saved| saved.group(i, width, chunk));
+                Self {
+                    cache: cached.unwrap_or_else(|| {
+                        Rc::new(SelectorKeys::new(
+                            &sheet.rules[range.clone()],
+                            &sheet.scope_chains,
+                        ))
+                    }),
+                    rules: range,
+                    scopes: take(
+                        &mut scopes,
+                        chunk.iter().map(|p| p.scope_chains.len()).sum(),
+                    ),
+                    frames: take(&mut frames, chunk.iter().map(|p| p.keyframes.len()).sum()),
+                    tries: take(
+                        &mut tries,
+                        chunk.iter().map(|p| p.position_tries.len()).sum(),
+                    ),
+                }
+            })
+            .collect()
     }
 }
 
@@ -9852,42 +10017,6 @@ fn motion_rules(rules: &[Rule]) -> Vec<usize> {
         .collect()
 }
 
-fn custom_property_rules(rules: &[Rule]) -> Vec<usize> {
-    rules
-        .iter()
-        .enumerate()
-        .filter(|(_, rule)| {
-            !rule.starting_style
-                && rule
-                    .declarations
-                    .iter()
-                    .any(|declaration| declaration.property.starts_with("--"))
-        })
-        .map(|(index, _)| index)
-        .collect()
-}
-
-fn generated_content_rules(rules: &[Rule]) -> Vec<usize> {
-    rules
-        .iter()
-        .enumerate()
-        .filter(|(_, rule)| {
-            !rule.starting_style
-                && rule
-                    .declarations
-                    .iter()
-                    .any(|declaration| declaration.property == "content")
-                && rule.selectors.iter().any(|selector| {
-                    selector
-                        .parts
-                        .last()
-                        .is_some_and(|part| part.compound.pseudo_element.is_some())
-                })
-        })
-        .map(|(index, _)| index)
-        .collect()
-}
-
 fn root_element(document: &Document) -> Option<NodeId> {
     let top = document
         .element_children(document.root())
@@ -10214,16 +10343,6 @@ impl RuleIndex {
             .map(|(index, _)| index)
             .collect();
         Self::build_subset(rules, &positions)
-    }
-
-    fn build_starting(rules: &[Rule]) -> Option<Self> {
-        let positions: Vec<usize> = rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| rule.starting_style)
-            .map(|(index, _)| index)
-            .collect();
-        (!positions.is_empty()).then(|| Self::build_subset(rules, &positions))
     }
 
     fn build_subset(rules: &[Rule], positions: &[usize]) -> Self {
@@ -11813,28 +11932,46 @@ fn collect_shadow_selectors(rules: &[Rule]) -> (ShadowSelectors, ShadowSelectors
 
 impl Stylesheet {
     #[cfg_attr(debug_assertions, inline(never))]
-    fn build_indexes(
-        rules: &[Rule],
-        motion_rules: &[usize],
-        custom_rules: &[usize],
-        content_rules: &[usize],
-        writing_rules: &[usize],
-        container_name_rules: Option<&[usize]>,
-        keys: Vec<KeyGroup>,
-    ) -> Rc<StylesheetIndexes> {
+    fn build_indexes(rules: &[Rule], keys: Vec<KeyGroup>) -> Rc<StylesheetIndexes> {
+        let positions = |of: fn(&RuleFeatures) -> &[usize]| -> Cow<'_, [usize]> {
+            if let [group] = keys.as_slice() {
+                return Cow::Borrowed(of(&group.cache.features));
+            }
+            Cow::Owned(
+                keys.iter()
+                    .flat_map(|group| {
+                        of(&group.cache.features)
+                            .iter()
+                            .map(move |index| group.rules.start + index)
+                    })
+                    .collect(),
+            )
+        };
+        let has_motion = keys
+            .iter()
+            .any(|group| !group.cache.features.motion.is_empty());
+        let optional = |positions: &[usize]| {
+            (!positions.is_empty()).then(|| RuleIndex::build_subset(rules, positions))
+        };
+        let container_name_index = if keys
+            .iter()
+            .any(|group| group.cache.features.has_style_container_queries)
+        {
+            optional(&positions(|f| &f.containers))
+        } else {
+            None
+        };
         Rc::new(StylesheetIndexes {
             index: RuleIndex::build(rules),
             inherits_paint: std::cell::OnceCell::new(),
+            motion_index: RuleIndex::build_subset(rules, &positions(|f| &f.motion)),
+            has_motion,
+            custom_prop_index: RuleIndex::build_subset(rules, &positions(|f| &f.custom)),
+            generated_content_index: RuleIndex::build_subset(rules, &positions(|f| &f.content)),
+            writing_mode_index: RuleIndex::build_subset(rules, &positions(|f| &f.writing)),
+            container_name_index,
+            starting_index: optional(&positions(|f| &f.starting)),
             keys,
-            motion_index: RuleIndex::build_subset(rules, motion_rules),
-            has_motion: !motion_rules.is_empty(),
-            custom_prop_index: RuleIndex::build_subset(rules, custom_rules),
-            generated_content_index: RuleIndex::build_subset(rules, content_rules),
-            writing_mode_index: RuleIndex::build_subset(rules, writing_rules),
-            container_name_index: container_name_rules
-                .filter(|r| !r.is_empty())
-                .map(|r| RuleIndex::build_subset(rules, r)),
-            starting_index: RuleIndex::build_starting(rules),
         })
     }
 
@@ -11851,11 +11988,9 @@ impl Stylesheet {
         parts: &[Rc<ParsedSheet>],
     ) -> Self {
         parsed.rank_layers();
-        let keys = if known.is_none() {
-            KeyGroup::for_parts(&parsed, parts)
-        } else {
-            Vec::new()
-        };
+        let indexes = known.unwrap_or_else(|| {
+            Self::build_indexes(&parsed.rules, KeyGroup::for_parts(&parsed, parts))
+        });
         let ParsedSheet {
             rules,
             keyframes,
@@ -11868,44 +12003,6 @@ impl Stylesheet {
             ..
         } = parsed;
         let (slotted_selectors, part_selectors) = collect_shadow_selectors(&rules);
-        let motion_rules = motion_rules(&rules);
-        let moves = !motion_rules.is_empty();
-        let custom_rules = custom_property_rules(&rules);
-        let has_custom_properties = !custom_rules.is_empty();
-        let custom_props_read_unversioned = custom_rules.iter().any(|&index| {
-            let rule = &rules[index];
-            rule.selectors.iter().any(Selector::reads_unversioned)
-                || rule_scope_slice(rule, &scope_chains).iter().any(|scope| {
-                    scope
-                        .start
-                        .iter()
-                        .flatten()
-                        .chain(scope.end.iter().flatten())
-                        .any(Selector::reads_unversioned)
-                })
-        });
-        let custom_props_reach =
-            custom_rules
-                .iter()
-                .flat_map(|&index| {
-                    let rule = &rules[index];
-                    rule.selectors.iter().chain(
-                        rule_scope_slice(rule, &scope_chains)
-                            .iter()
-                            .flat_map(|scope| {
-                                scope
-                                    .start
-                                    .iter()
-                                    .flatten()
-                                    .chain(scope.end.iter().flatten())
-                            }),
-                    )
-                })
-                .map(Selector::reach)
-                .max()
-                .unwrap_or_default();
-        let content_rules = generated_content_rules(&rules);
-        let has_generated_content = !content_rules.is_empty();
         // a style attribute can name keyframes that no rule does
         let has_animations = !keyframes.is_empty();
         let has_custom_animations = has_animations
@@ -11916,112 +12013,12 @@ impl Stylesheet {
                         .any(|d| d.property.starts_with("--"))
                 })
             });
-        let has_container_queries = rules.iter().any(|rule| {
-            rule.conditions
-                .iter()
-                .any(|condition| matches!(condition, RuleCondition::Container(_)))
-        });
-        let has_container_units = rules.iter().any(|rule| {
-            rule.declarations
-                .iter()
-                .any(|declaration| uses_container_units(&declaration.value))
-        });
-        let has_style_container_queries = rules.iter().any(|rule| {
-            rule.conditions.iter().any(
-                |condition| matches!(condition, RuleCondition::Container(query) if query.has_style),
-            )
-        });
-        let container_name_rules = if has_style_container_queries {
-            let name_rules: Vec<usize> = rules
-                .iter()
-                .enumerate()
-                .filter(|(_, rule)| {
-                    !rule.starting_style
-                        && rule.declarations.iter().any(|declaration| {
-                            matches!(
-                                declaration.property.as_str(),
-                                "container-name" | "container"
-                            )
-                        })
-                })
-                .map(|(index, _)| index)
-                .collect();
-            Some(name_rules)
-        } else {
-            None
-        };
-        let has_auto_content_visibility = rules.iter().any(|rule| {
-            rule.declarations
-                .iter()
-                .any(|declaration| declaration.property == "content-visibility")
-        });
-        let declares_scroll_behavior = rules.iter().any(|rule| {
-            (rule.declarations.iter()).any(|declaration| declaration.property == "scroll-behavior")
-        });
-        let writing_rules: Vec<usize> = rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| {
-                !rule.starting_style
-                    && rule.declarations.iter().any(|declaration| {
-                        declaration.property == "writing-mode"
-                            || declaration.property == "direction"
-                    })
-            })
-            .map(|(index, _)| index)
-            .collect();
-        let indexes = known.unwrap_or_else(|| {
-            Self::build_indexes(
-                &rules,
-                &motion_rules,
-                &custom_rules,
-                &content_rules,
-                &writing_rules,
-                container_name_rules.as_deref(),
-                keys,
-            )
-        });
-        let has_logical_properties = rules.iter().any(|rule| {
-            rule.declarations.iter().any(|declaration| {
-                let p = declaration.property.as_str();
-                logical_corner_index(p, WritingMode::HorizontalTb, false).is_some()
-                    || map_logical_single(p, WritingMode::HorizontalTb, false).is_some()
-                    || map_logical_pair(p, WritingMode::HorizontalTb, false).is_some()
-            })
-        });
-        let has_bidi_properties = rules.iter().any(|rule| {
-            rule.declarations.iter().any(|declaration| {
-                matches!(declaration.property.as_str(), "direction" | "unicode-bidi")
-            })
-        });
-        let has_rollback = rules.iter().any(|rule| rule.rolls_back);
-        let has_variable_rollback = rules.iter().any(|rule| {
-            rule.declarations
-                .iter()
-                .any(|decl| variable_rollback(&decl.value))
-        });
-        let has_css_counters = rules_use_css_counters(&rules);
-        let has_attr_functions = rules.iter().any(|rule| {
-            rule.declarations.iter().any(|declaration| {
-                declaration.value.len() >= 5
-                    && declaration.value.as_bytes().contains(&b'(')
-                    && contains_ascii_ci(&declaration.value, b"attr(")
-            })
-        });
-        let has_replacing_content = rules.iter().any(|rule| {
-            rule.declarations.iter().any(|declaration| {
-                declaration.property == "content" && may_be_image(&declaration.value)
-            }) && rule.selectors.iter().any(|selector| {
-                selector
-                    .parts
-                    .last()
-                    .is_some_and(|part| part.compound.pseudo_element.is_none())
-            })
-        });
         let has_registered_properties = !registered_properties.is_empty();
-        let has_scroll_timelines = rules_use_scroll_timelines(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
         let parts = || indexes.keys.iter().map(|group| &group.cache);
+        let features = || parts().map(|keys| &keys.features);
+        let has_css_counters = features().any(|f| f.has_css_counters)
+            || (features().any(|f| f.variable_content) && features().any(|f| f.custom_counters));
         let reads_unversioned = parts().any(|keys| keys.reads_unversioned);
         let mut reads_marks = [false; MARK_KEYS.len()];
         for keys in parts() {
@@ -12041,34 +12038,37 @@ impl Stylesheet {
                 .max()
                 .unwrap_or_default(),
             reads_marks,
-            custom_props_read_unversioned,
-            custom_props_reach,
+            custom_props_read_unversioned: features().any(|f| f.custom_props_read_unversioned),
+            custom_props_reach: features()
+                .map(|f| f.custom_props_reach)
+                .max()
+                .unwrap_or_default(),
             reach: parts().map(|keys| keys.reach).max().unwrap_or_default(),
             cascades: RefCell::default(),
             rules,
             keyframes,
-            indexes,
             slotted_selectors,
             part_selectors,
-            has_custom_properties,
+            has_custom_properties: features().any(|f| !f.custom.is_empty()),
             has_animations,
-            moves,
+            moves: indexes.has_motion,
             has_custom_animations,
-            has_container_queries,
-            has_container_units,
-            has_style_container_queries,
-            has_auto_content_visibility,
-            declares_scroll_behavior,
-            has_logical_properties,
-            has_bidi_properties,
-            has_generated_content,
+            has_container_queries: features().any(|f| f.has_container_queries),
+            has_container_units: features().any(|f| f.has_container_units),
+            has_style_container_queries: features().any(|f| f.has_style_container_queries),
+            has_auto_content_visibility: features().any(|f| f.has_auto_content_visibility),
+            declares_scroll_behavior: features().any(|f| f.declares_scroll_behavior),
+            has_logical_properties: features().any(|f| f.has_logical_properties),
+            has_bidi_properties: features().any(|f| f.has_bidi_properties),
+            has_generated_content: features().any(|f| !f.content.is_empty()),
             has_css_counters,
-            has_attr_functions,
-            has_rollback,
-            has_variable_rollback,
-            has_replacing_content,
+            has_attr_functions: features().any(|f| f.has_attr_functions),
+            has_rollback: features().any(|f| f.has_rollback),
+            has_variable_rollback: features().any(|f| f.has_variable_rollback),
+            has_replacing_content: features().any(|f| f.has_replacing_content),
             has_registered_properties,
-            has_scroll_timelines,
+            has_scroll_timelines: features().any(|f| f.has_scroll_timelines),
+            indexes,
             registered_properties,
             shadow_sheets: RefCell::default(),
             shadow_sheets_by_root: RefCell::default(),
@@ -17478,9 +17478,6 @@ impl Stylesheet {
         let body_el = document.body();
         with_user_agent_sheet(|ua| {
             // ua stylesheet only defines animations on ::view-transition-* pseudos
-            if self.inherits_paint() || ua.inherits_paint() {
-                return false;
-            }
             let mut accounted = version;
             for (node, changed) in changes {
                 if changed[0] != "[class]"
@@ -17543,7 +17540,7 @@ impl Stylesheet {
                 }
                 accounted += 1;
             }
-            accounted == document.version()
+            accounted == document.version() && !self.inherits_paint() && !ua.inherits_paint()
         })
     }
 
@@ -24101,23 +24098,6 @@ fn parse_transitions(value: &str) -> [Option<Transition>; MAX_TRANSITIONS] {
     transitions
 }
 
-fn rules_use_scroll_timelines(rules: &[Rule]) -> bool {
-    rules.iter().any(|rule| {
-        rule.declarations.iter().any(|decl| {
-            matches!(
-                decl.property.as_str(),
-                "animation-timeline"
-                    | "scroll-timeline"
-                    | "scroll-timeline-name"
-                    | "view-timeline"
-                    | "view-timeline-name"
-                    | "timeline-scope"
-            )
-        })
-    })
-}
-
-// one entry of the animation shorthand and the keyframes it names, if any
 fn parse_animation(value: &str) -> Option<(Option<String>, Animation)> {
     let mut name = None;
     let mut times = Vec::new();
@@ -24407,45 +24387,12 @@ fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn rules_use_css_counters(rules: &[Rule]) -> bool {
-    let mut content_uses_var = false;
-    for rule in rules {
-        for decl in rule.declarations.iter() {
-            if matches!(
-                decl.property.as_str(),
-                "counter-reset" | "counter-increment" | "counter-set"
-            ) {
-                return true;
-            }
-            if decl.property == "content" {
-                let v = decl.value.as_str();
-                if contains_ascii_ci(v, b"counter(")
-                    || contains_ascii_ci(v, b"counters(")
-                    || contains_ascii_ci(v, b"attr(")
-                    || contains_ascii_ci(v, b"open-quote")
-                    || contains_ascii_ci(v, b"close-quote")
-                    || contains_ascii_ci(v, b"no-open-quote")
-                    || contains_ascii_ci(v, b"no-close-quote")
-                {
-                    return true;
-                }
-                if contains_ascii_ci(v, b"var(") {
-                    content_uses_var = true;
-                }
-            }
-        }
-    }
-    content_uses_var
-        && rules.iter().any(|rule| {
-            rule.declarations.iter().any(|decl| {
-                decl.property.starts_with("--")
-                    && (contains_ascii_ci(&decl.value, b"counter(")
-                        || contains_ascii_ci(&decl.value, b"counters(")
-                        || contains_ascii_ci(&decl.value, b"attr(")
-                        || contains_ascii_ci(&decl.value, b"open-quote")
-                        || contains_ascii_ci(&decl.value, b"close-quote"))
-            })
-        })
+fn mentions_counter(value: &str) -> bool {
+    contains_ascii_ci(value, b"counter(")
+        || contains_ascii_ci(value, b"counters(")
+        || contains_ascii_ci(value, b"attr(")
+        || contains_ascii_ci(value, b"open-quote")
+        || contains_ascii_ci(value, b"close-quote")
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -25934,14 +25881,35 @@ struct KeptIndex {
 impl KeptIndexes {
     const RULES: usize = 16_384;
 
+    fn same(saved: &[std::rc::Weak<ParsedSheet>], parts: &[Rc<ParsedSheet>]) -> bool {
+        saved.len() == parts.len()
+            && saved
+                .iter()
+                .zip(parts)
+                .all(|(kept, part)| std::ptr::eq(kept.as_ptr(), Rc::as_ptr(part)))
+    }
+
     fn find(&self, parts: &[Rc<ParsedSheet>]) -> Option<Rc<StylesheetIndexes>> {
-        let alike = |kept: &&KeptIndex| {
-            kept.parts.len() == parts.len()
-                && (kept.parts.iter().zip(parts))
-                    .all(|(kept, part)| std::ptr::eq(kept.as_ptr(), Rc::as_ptr(part)))
-        };
-        let found = self.0.iter().find(alike)?;
+        let found = self
+            .0
+            .iter()
+            .find(|saved| Self::same(&saved.parts, parts))?;
         Some(found.indexes.clone())
+    }
+
+    fn group(
+        &self,
+        index: usize,
+        width: usize,
+        parts: &[Rc<ParsedSheet>],
+    ) -> Option<Rc<SelectorKeys>> {
+        self.0.iter().rev().take(4).find_map(|saved| {
+            if KeyGroup::width(saved.parts.len()) != width {
+                return None;
+            }
+            let chunk = saved.parts.chunks(width).nth(index)?;
+            Self::same(chunk, parts).then(|| saved.indexes.keys[index].cache.clone())
+        })
     }
 
     fn insert(&mut self, parts: &[Rc<ParsedSheet>], rules: usize, indexes: Rc<StylesheetIndexes>) {
@@ -43718,6 +43686,29 @@ mod tests {
     }
 
     #[test]
+    fn only_paint_candidates_need_to_check_inherited_backgrounds() {
+        let mut document = Document::parse(
+            "<html><body><div class=mid><span class=leaf></span></div></body></html>",
+        )
+        .unwrap();
+        let root = document.document_element().unwrap();
+        let version = document.version();
+        let stamp = document.change_stamp();
+        document.set_attribute(root, "class", "on".to_string());
+        let paint_only =
+            |sheet: &Stylesheet| sheet.plain_bg_class_changes_only(&document, stamp, version);
+        let sized = Stylesheet::parse(".on .mid { height: 3px }").unwrap();
+        assert!(!paint_only(&sized));
+        assert!(sized.indexes.inherits_paint.get().is_none());
+
+        let color = ".on .mid { background-color: red }";
+        assert!(paint_only(&Stylesheet::parse(color).unwrap()));
+        let inherited = ".leaf { background-color: inherit }";
+        let (sheet, _) = Stylesheet::parse_parts([color, inherited].map(Cow::Borrowed));
+        assert!(!paint_only(&sheet));
+    }
+
+    #[test]
     fn unused_class_changes_check_nested_selectors_and_attribute_reads() {
         let mut document =
             Document::parse("<html class='kept removed'><body></body></html>").unwrap();
@@ -43886,6 +43877,38 @@ mod tests {
     }
 
     #[test]
+    fn rule_features_combine_across_style_elements() {
+        let read = |parts: &[&str]| {
+            let (sheet, errors) = Stylesheet::parse_parts(parts.iter().copied().map(Cow::Borrowed));
+            assert!(errors.is_empty(), "{errors:?}");
+            sheet
+        };
+        let names = ".shell { container-name: box; --bullet: counter(row); }";
+        let content = "p::before { content: var(--bullet) }";
+        let scoped = "@scope (.shell) { .box { --color: blue; } }";
+        let query = "@container box style(--color: blue) { p { margin-inline: 5px } }";
+        assert!(!read(&[names]).has_css_counters);
+        assert!(!read(&[content]).has_css_counters);
+        for parts in [
+            [names, content, scoped, query],
+            [query, scoped, content, names],
+        ] {
+            let sheet = read(&parts);
+            assert!(sheet.has_css_counters && sheet.has_generated_content);
+            assert!(sheet.has_container_queries && sheet.has_style_container_queries);
+            assert!(sheet.has_logical_properties);
+            assert!(sheet.indexes.container_name_index.is_some());
+            let joined = Stylesheet::parse(&parts.join("\n")).unwrap();
+            assert_eq!(sheet.custom_props_reach, joined.custom_props_reach);
+            assert_eq!(sheet.styled_pseudo_elements, joined.styled_pseudo_elements);
+        }
+        let simpler = read(&[names, scoped]);
+        assert!(!simpler.has_css_counters && !simpler.has_generated_content);
+        assert!(!simpler.has_logical_properties);
+        assert!(simpler.indexes.container_name_index.is_none());
+    }
+
+    #[test]
     fn changing_one_sheet_keeps_the_other_sheets_selector_dependencies() {
         let read = |tail| {
             let parts = [".card { background: red }", tail];
@@ -43908,6 +43931,46 @@ mod tests {
         assert!(last.key_uses("class:frame").any(|u| u.whole));
         assert!(last.key_uses(key).any(|u| !u.painted.is_empty()));
         assert!(last.key_uses(key).any(|u| !u.sized.is_empty()));
+    }
+
+    #[test]
+    fn long_sheet_lists_share_only_unchanged_groups_and_rebase_their_rules() {
+        let parse = |parts: &[&str]| {
+            let (sheet, errors) = Stylesheet::parse_parts(parts.iter().copied().map(Cow::Borrowed));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(sheet.indexes.keys.len() <= 32);
+            sheet
+        };
+        for count in [33, 64, 65, 129] {
+            let mut parts = vec!["i { color: red }"; count];
+            let at = count / 2;
+            parts[at] = "@scope (.middle) { .label:hover { --tone: red; } }";
+            parts[count - 1] = ".last { height: 11px }";
+            let initial = parse(&parts);
+            let old = initial.key_uses("class:label").next().unwrap();
+            assert!(initial.reads_class("class:last"));
+            parts[0] = "@scope (.start) { .box { color: blue } } .early { padding: 2px }";
+            parts[count - 1] = ".fresh { height: 12px }";
+            let changed = parse(&parts);
+            assert!(
+                changed
+                    .key_uses("class:label")
+                    .any(|u| std::ptr::eq(old, u))
+            );
+            assert!(changed.key_uses("class:middle").any(|u| u.whole));
+            assert!(changed.key_uses("class:start").any(|u| u.whole));
+            assert!(changed.reads_class("class:fresh"));
+            assert!(!changed.reads_class("class:last"));
+            assert!(changed.has_custom_properties);
+            assert_eq!(changed.hovers().unwrap().count(), 1);
+            let joined = Stylesheet::parse(&parts.join("\n")).unwrap();
+            assert_eq!(changed.custom_props_reach, joined.custom_props_reach);
+            parts[at] = "p { margin: 0 }";
+            let removed = parse(&parts);
+            assert!(!removed.has_custom_properties);
+            assert!(!removed.reads_class("class:middle"));
+            assert_eq!(removed.hovers().unwrap().count(), 0);
+        }
     }
 
     #[test]
