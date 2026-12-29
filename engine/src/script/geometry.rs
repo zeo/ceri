@@ -2927,7 +2927,7 @@ impl ScriptRuntime {
         let Some((rect, margin)) = placed else {
             return Ok(());
         };
-        let ancestors = self.document.borrow().ancestors(node).collect();
+        let ancestors = self.document.borrow().event_ancestors(node).collect();
         let rect = Rect {
             x: rect.x - margin.left,
             y: rect.y - margin.top,
@@ -2981,7 +2981,7 @@ impl ScriptRuntime {
         {
             rect.x += frame.client.x + frame.border.left + padding.x * frame.zoom;
             rect.y += frame.client.y + frame.border.top + padding.y * frame.zoom;
-            let ancestors = self.document.borrow().ancestors(owner).collect();
+            let ancestors = self.document.borrow().event_ancestors(owner).collect();
             self.scroll_rect_into(rect, ancestors, (block, inline), smooth);
         }
     }

@@ -21646,6 +21646,48 @@ b</code></pre>
     }
 
     #[test]
+    fn scrolling_and_focus_follow_shadow_hosts_and_slots_to_the_viewport() {
+        for (mode, slotted) in [("open", false), ("closed", false), ("open", true)] {
+            let mut browser = Browser::new(bundle(
+                r#"<style>body{margin:0}</style>
+                <div style="height:900px"></div>
+                <div id="outer" style="overflow:auto;height:300px">
+                  <div style="height:500px"></div><div id="host"></div>
+                  <div style="height:1200px"></div>
+                </div><div style="height:1600px"></div>"#,
+            ));
+            browser.set_viewport(
+                Size {
+                    width: 800.0,
+                    height: 600.0,
+                },
+                1.0,
+            );
+            browser.navigate("https://app.ceri.invalid/").unwrap();
+            let positions = browser.evaluate_script(&format!(r#"
+                const outer = document.getElementById('outer'), host = document.getElementById('host');
+                const root = host.attachShadow({{mode:'{mode}'}});
+                root.innerHTML = '<div id="inner" style="overflow:auto;height:160px"><div style="height:600px"></div><slot></slot><div style="height:1200px"></div></div>';
+                const inner = root.querySelector('#inner'), target = document.createElement('div');
+                target.tabIndex=0;
+                target.style.height='20px';
+                if ({slotted}) host.appendChild(target);
+                else inner.insertBefore(target,inner.lastChild);
+                const positions = () => [scrollY,outer.scrollTop,inner.scrollTop,target.getBoundingClientRect().top];
+                target.scrollIntoView();
+                const first = positions();
+                scrollTo(0,0);outer.scrollTop=0;inner.scrollTop=0;
+                target.focus();
+                first.concat(positions()).join(',')
+            "#)).unwrap();
+            assert_eq!(
+                positions, "900,500,600,0,750,430,530,290",
+                "{mode} slotted={slotted}"
+            );
+        }
+    }
+
+    #[test]
     fn scrolling_into_view_keeps_scroll_margin_and_scroll_padding_clear() {
         let mut browser = Browser::new(bundle(
             r##"<style>

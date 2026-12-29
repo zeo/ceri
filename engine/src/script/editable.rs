@@ -2277,7 +2277,7 @@ impl ScriptRuntime {
         let holders = {
             let document = self.document.borrow();
             std::iter::once(node)
-                .chain(document.ancestors(node))
+                .chain(document.event_ancestors(node))
                 .collect()
         };
         self.scroll_rect_into(rect, holders, ("nearest", "nearest"), Some(false));
