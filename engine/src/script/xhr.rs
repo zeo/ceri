@@ -195,7 +195,6 @@ pub(super) struct XhrState {
     // the answer waiting for its task, or what the page now sees
     pending: Option<Result<XhrResponse, ()>>,
     response: Option<XhrResponse>,
-    failed: bool,
     // bumped by open() and abort(), so a stale delivery task does nothing
     generation: u64,
 }
@@ -377,8 +376,15 @@ impl ScriptRuntime {
                 self.xhr_event(id, "loadend", Some((length, true)))?;
             }
             Err(()) => {
-                xhr.failed = true;
                 xhr.response = None;
+                if !asynchronous {
+                    xhr.ready_state = 4;
+                    self.check_interrupt()?;
+                    return Err(self.xhr_failure(
+                        "NetworkError",
+                        "Failed to execute 'send' on 'XMLHttpRequest'.",
+                    ));
+                }
                 self.set_ready_state(id, 4)?;
                 self.xhr_event(id, "error", Some((0, false)))?;
                 self.xhr_event(id, "loadend", Some((0, false)))?;
@@ -503,7 +509,6 @@ impl ScriptRuntime {
                 xhr.sending = false;
                 xhr.response = None;
                 xhr.pending = None;
-                xhr.failed = false;
                 xhr.generation += 1;
                 self.forget_xhr_fetch(id);
                 if state(self) != 1 {
@@ -558,14 +563,7 @@ impl ScriptRuntime {
                         self.schedule_native_task(Native::XhrDeliver(id, generation));
                     }
                 } else {
-                    let answer = answer.unwrap_or(Err(()));
-                    self.finish_xhr(id, answer, false)?;
-                    if self.xhr[&id].failed {
-                        return Err(self.xhr_failure(
-                            "NetworkError",
-                            "Failed to execute 'send' on 'XMLHttpRequest'.",
-                        ));
-                    }
+                    self.finish_xhr(id, answer.unwrap_or(Err(())), false)?;
                 }
                 Value::Undefined
             }

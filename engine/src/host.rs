@@ -1393,12 +1393,19 @@ impl EngineWorker {
             .map_err(|_| "engine worker stopped".to_string())
     }
 
+    pub fn interrupt_handle(&self) -> impl Fn() + Send + 'static {
+        let signal = self.interrupt.clone();
+        move || signal.stop_current()
+    }
+
+    pub fn try_stop_loading(&self) -> Result<(), String> {
+        self.queue(EngineWorkerCommand::StopLoading {
+            request_id: self.next_request(),
+        })
+    }
+
     pub fn stop_loading(&self) {
-        let request_id = self.next_request();
-        if self
-            .queue(EngineWorkerCommand::StopLoading { request_id })
-            .is_err()
-        {
+        if self.try_stop_loading().is_err() {
             self.interrupt.stop_current();
         }
     }

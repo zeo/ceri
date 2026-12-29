@@ -2261,7 +2261,7 @@ impl ScriptRuntime {
         target
     }
 
-    fn check_interrupt(&mut self) -> Result<(), ScriptError> {
+    pub(super) fn check_interrupt(&mut self) -> Result<(), ScriptError> {
         if crate::host::interrupt::stopped() {
             self.interrupted = true;
             return Err(super::runtime_error("script execution interrupted"));

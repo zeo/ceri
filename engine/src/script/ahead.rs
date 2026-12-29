@@ -1236,6 +1236,27 @@ mod tests {
     }
 
     #[test]
+    fn failed_synchronous_xhr_throws_without_dispatching_async_events() {
+        let site = Site::new("<title>errors</title>");
+        let mut browser = site.open();
+        let log = browser
+            .evaluate_script(
+                r#"
+            const events = [];
+            const request = new XMLHttpRequest();
+            request.open("GET", "/failed", false);
+            for (const name of ["readystatechange", "error", "loadend"])
+                request.addEventListener(name, () => events.push(name));
+            try { request.send(); } catch (e) { events.push(e.name); }
+            events.push(request.readyState, request.status, request.responseText);
+            events.join("|")
+        "#,
+            )
+            .unwrap();
+        assert_eq!(log, "NetworkError|4|0|");
+    }
+
+    #[test]
     fn xhr_reports_when_its_answer_comes_and_stays_in_place_when_synchronous() {
         let site = Site::new(
             "<script>const log = [];
