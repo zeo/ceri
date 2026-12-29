@@ -74,6 +74,7 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
             .is_some_and(|permissions| permissions.iter().any(|name| name == "scripting"))
     {
         commands.extend([
+            "scripting.executeScript",
             "scripting.registerContentScripts",
             "scripting.getRegisteredContentScripts",
             "scripting.updateContentScripts",
@@ -119,6 +120,40 @@ pub(super) struct ContentEvents {
     messages: Vec<(&'static str, String)>,
     bytes: usize,
     overflow: bool,
+}
+
+type InjectionCallback = Box<dyn FnOnce(Result<String, String>)>;
+
+pub(super) struct InjectionReply {
+    document: String,
+    callback: RefCell<Option<InjectionCallback>>,
+}
+
+impl InjectionReply {
+    pub(super) fn finish(&self, runtime: &mut ScriptRuntime, value: Value) {
+        let Some(reply) = self.callback.take() else {
+            return;
+        };
+        let result = runtime.json_text(&value).unwrap_or_else(|_| {
+            runtime.pending_exception.take();
+            "null".into()
+        });
+        if result.len() > 1024 * 1024 {
+            return reply(Err("Script result exceeds 1 MiB.".into()));
+        }
+        let document = &self.document;
+        reply(Ok(format!(
+            r#"[{{"frameId":0,"documentId":"{document}","result":{result}}}]"#
+        )));
+    }
+}
+
+impl Drop for InjectionReply {
+    fn drop(&mut self) {
+        if let Some(reply) = self.callback.take() {
+            reply(Err("The script no longer has a result.".into()));
+        }
+    }
 }
 
 impl ContentWorld {
@@ -402,59 +437,155 @@ impl ScriptRuntime {
         ))))
     }
 
+    pub(crate) fn has_content_world(&self, id: &str) -> bool {
+        self.content_worlds.iter().any(|world| world.id == id)
+    }
+
+    fn add_content_world(
+        &mut self,
+        id: &str,
+        manifest: &serde_json::Value,
+        provider: &dyn ContentScripts,
+        mut runtime: Box<Self>,
+    ) -> Result<(), ScriptError> {
+        runtime.is_content_script = true;
+        runtime.content_provider = self.content_provider.clone();
+        runtime.content_revision = self.content_revision;
+        runtime.begin_loading();
+        runtime.inherit_history(self)?;
+        runtime.install_extension_runtime(
+            id,
+            manifest,
+            &provider.messages(id, self.content_revision),
+        )?;
+        let mut world = ContentWorld {
+            id: id.into(),
+            runtime,
+            events: None,
+            channel: None,
+        };
+        world.install_apis(
+            provider,
+            self.content_revision,
+            self.content_document_id.get_or_insert_with(random_uuid),
+        )?;
+        self.content_worlds.push(world);
+        Ok(())
+    }
+
+    pub(crate) fn inject_script(
+        &mut self,
+        injection: crate::ScriptInjection,
+        new_world: Option<Box<Self>>,
+        manifest: &serde_json::Value,
+        provider: &dyn ContentScripts,
+        reply: InjectionCallback,
+    ) {
+        let _heap = heap::enter(self.heap_id);
+        let id = self
+            .content_document_id
+            .get_or_insert_with(random_uuid)
+            .clone();
+        if self.location.borrow().to_string() != injection.url
+            || injection.document_id.is_some_and(|target| target != id)
+        {
+            return reply(Err("The target document is no longer active.".into()));
+        }
+        let extension = &injection.extension_id;
+        if let Some(world) = new_world
+            && let Err(error) = self.add_content_world(extension, manifest, provider, world)
+        {
+            return reply(Err(error.to_string()));
+        }
+        let target = if injection.main_world {
+            &mut *self
+        } else {
+            let Some(world) = self
+                .content_worlds
+                .iter_mut()
+                .find(|world| &world.id == extension)
+            else {
+                return reply(Err("No isolated world for this extension.".into()));
+            };
+            world.runtime.ready_state.set(self.ready_state.get());
+            &mut *world.runtime
+        };
+        let reply = Rc::new(InjectionReply {
+            document: id,
+            callback: RefCell::new(Some(reply)),
+        });
+        if let Err(error) = target.run_injection(&injection.js, reply) {
+            self.report(format!("Extension {extension}: {error}"));
+        }
+        if !injection.main_world
+            && let Err(error) = self.drain_microtasks()
+        {
+            self.report(error.to_string());
+        }
+    }
+
+    fn run_injection(
+        &mut self,
+        sources: &[String],
+        reply: Rc<InjectionReply>,
+    ) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let Some((last, files)) = sources.split_last() else {
+            return Err(runtime_error("No scripts to run"));
+        };
+        for source in files {
+            self.execute_reporting(source)?;
+        }
+        let result = self.eval_script_value(last);
+        self.clear_script_origin();
+        match result {
+            Ok(Value::Promise(promise)) => {
+                let on_settle = |rejected| {
+                    self.native_function(
+                        Native::Promise(Rc::new(promises::PromiseFunction::Injection(
+                            reply.clone(),
+                            rejected,
+                        ))),
+                        "",
+                        1,
+                    )
+                };
+                self.promise_then(promise, Some(&on_settle(false)), Some(&on_settle(true)))?;
+            }
+            Ok(value) => reply.finish(self, value),
+            Err(error) => {
+                self.report_exception(error);
+                reply.finish(self, Value::Null);
+            }
+        }
+        self.drain_microtasks()?;
+        self.pump_workers().map(|_| ())
+    }
+
     pub(crate) fn install_content_scripts(
         &mut self,
         scripts: Vec<ContentScript>,
         provider: &dyn ContentScripts,
         make_world: impl Fn() -> Box<Self>,
     ) {
-        let mut document_id = None;
         for script in scripts {
             if script.js.is_empty() {
                 continue;
             }
             if !script.main_world
-                && !self
-                    .content_worlds
-                    .iter()
-                    .any(|world| world.id == script.extension_id)
+                && !self.has_content_world(&script.extension_id)
+                && let Err(error) = self.add_content_world(
+                    &script.extension_id,
+                    &script.manifest,
+                    provider,
+                    make_world(),
+                )
             {
-                let mut runtime = make_world();
-                runtime.is_content_script = true;
-                runtime.content_provider = self.content_provider.clone();
-                runtime.content_revision = self.content_revision;
-                runtime.begin_loading();
-                let mut world = ContentWorld {
-                    id: script.extension_id.clone(),
-                    runtime,
-                    events: None,
-                    channel: None,
-                };
-                if let Err(error) = world
-                    .runtime
-                    .inherit_history(self)
-                    .and_then(|_| {
-                        world.runtime.install_extension_runtime(
-                            &world.id,
-                            &script.manifest,
-                            &provider.messages(&world.id, self.content_revision),
-                        )
-                    })
-                    .and_then(|_| {
-                        world.install_apis(
-                            provider,
-                            self.content_revision,
-                            document_id.get_or_insert_with(random_uuid),
-                        )
-                    })
-                {
-                    self.report(format!(
-                        "Could not initialize extension {}: {error}",
-                        world.id
-                    ));
-                    continue;
-                }
-                self.content_worlds.push(world);
+                self.report(format!(
+                    "Could not initialize extension {}: {error}",
+                    script.extension_id
+                ));
+                continue;
             }
             self.content_scripts.push(script);
         }

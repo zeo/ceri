@@ -45,6 +45,25 @@ impl CommandRouter for Host {
                     _ => panic!("unexpected uninstall URL {url}"),
                 }
             }
+            "scripting.executeScript" => {
+                let options: Value = serde_json::from_str(&call.payload).unwrap();
+                if options["target"]["tabId"] == 2 {
+                    assert_eq!(
+                        options,
+                        json!({"target":{"tabId":2,"allFrames":true}, "files":["script.js"]})
+                    );
+                    reply.send(Err("Access denied".into()));
+                } else {
+                    assert_eq!(
+                        options,
+                        json!({
+                            "target":{"tabId":1,"frameIds":[0]}, "world":"MAIN",
+                            "func":"async (n, opts) => n + opts.x", "args":[3,{"x":5}], "injectImmediately":true
+                        })
+                    );
+                    reply.send(Ok(r#"[{"result":8,"frameId":0,"documentId":"doc"}]"#.into()));
+                }
+            }
             "scripting.registerContentScripts" => {
                 let scripts: Value = serde_json::from_str(&call.payload).unwrap();
                 assert_eq!(
@@ -566,6 +585,44 @@ fn unpacked_workers_read_their_own_grants_and_register_a_removal_page() {
             format!("chrome-extension://{ID}/options.html"), ["https://example.org/*"],[],
             true,true,true,0,"Invalid URL","Invalid URL",true,true]})
         ]
+    );
+}
+
+#[test]
+fn workers_send_the_function_source_and_explicit_targets_for_script_injection() {
+    let code = r#"
+        const api = chrome.scripting;
+        chrome.runtime.onMessage.addListener(async () => {
+            const func = async (n, opts) => n + opts.x;
+            func.toString = () => 'copy me instead';
+            const ids = [0];
+            ids.toJSON = () => [8];
+            const [frame] = await api.executeScript({
+                target: {tabId:1, frameIds:ids}, func, args:[3,{x:5}],
+                world:'MAIN', injectImmediately:true
+            });
+            const message = await new Promise(resolve => browser.scripting.executeScript(
+                {target:{tabId:2, allFrames:true}, files:['script.js']},
+                () => resolve(chrome.runtime.lastError.message)));
+            let refused = 0;
+            for (const bad of [{target:null}, {target:{tabId:'2'}}, {func:'no'}, {args:[func]},
+                {files:[42]}, {target:{tabId:1,frameIds:['x']}}, {world:'main'}, {unknown:true}]) {
+                try { api.executeScript({target:{tabId:1},func,...bad}); }
+                catch (e) { if (e instanceof TypeError) refused++; }
+            }
+            return [frame.result, frame.frameId, frame.documentId, message, !chrome.runtime.lastError, refused];
+        });
+    "#;
+    let (mut worker, host) = start(
+        &[("worker.js", code)],
+        false,
+        json!({"permissions":["scripting"]}),
+    )
+    .unwrap();
+    message(&mut worker, 2, "read");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":2, "value":[8,0,"doc","Access denied",true,8]})]
     );
 }
 

@@ -2153,6 +2153,16 @@ pub enum ScriptTiming {
     Idle,
 }
 
+pub struct ScriptInjection {
+    pub extension_id: String,
+    pub revision: u64,
+    pub url: String,
+    pub document_id: Option<String>,
+    pub main_world: bool,
+    pub immediately: bool,
+    pub js: Vec<String>,
+}
+
 pub struct ContentScript {
     pub extension_id: String,
     pub manifest: serde_json::Value,
@@ -2175,6 +2185,15 @@ pub struct ContentScriptClient {
 pub trait ContentScripts: Send + Sync {
     fn for_page(&self, url: &AppUrl) -> (u64, Vec<ContentScript>);
     fn revision(&self) -> u64;
+
+    fn injection_manifest(
+        &self,
+        _id: &str,
+        _url: &AppUrl,
+        _revision: u64,
+    ) -> Option<serde_json::Value> {
+        None
+    }
 
     fn resource(&self, _document: &AppUrl, _revision: u64, _address: &str) -> Option<Resource> {
         None
@@ -4201,20 +4220,7 @@ impl Browser {
             && let Some(provider) = self.content_scripts.as_deref()
         {
             runtime.install_content_scripts(extensions, provider, || {
-                let mut world = self.new_runtime(document.clone(), url.clone(), None);
-                world.set_web_mode(self.web_mode);
-                world.show_address();
-                world.set_layout_inputs(layout_inputs.clone());
-                world.set_socket_waker(self.waker.clone());
-                world.set_viewport_metrics(self.effective_viewport_metrics());
-                world.set_frame_interval(self.frame_interval);
-                world.start_hidden(!self.visible);
-                world.start_focused(self.focused);
-                world.withhold_clipboard();
-                if self.real_time {
-                    world.follow_real_time();
-                }
-                world
+                self.new_content_world(document.clone(), url.clone(), layout_inputs.clone())
             });
         }
         let scripts = PageScripts {
@@ -4373,6 +4379,77 @@ impl Browser {
                 .user_stylesheet
                 .as_ref()
                 .map(|css| (SheetIdentity::of(&merged), Some(css.clone())));
+        }
+    }
+
+    fn new_content_world(
+        &self,
+        document: Rc<RefCell<Document>>,
+        url: AppUrl,
+        layout_inputs: Rc<RefCell<LayoutInputs>>,
+    ) -> Box<ScriptRuntime> {
+        let mut world = self.new_runtime(document, url, None);
+        world.set_web_mode(self.web_mode);
+        world.show_address();
+        world.set_layout_inputs(layout_inputs);
+        world.set_socket_waker(self.waker.clone());
+        world.set_viewport_metrics(self.effective_viewport_metrics());
+        world.set_frame_interval(self.frame_interval);
+        world.start_hidden(!self.visible);
+        world.start_focused(self.focused);
+        world.withhold_clipboard();
+        if self.real_time {
+            world.follow_real_time();
+        }
+        world
+    }
+
+    pub fn inject_script(
+        &mut self,
+        injection: ScriptInjection,
+        reply: impl FnOnce(Result<String, String>) + 'static,
+    ) {
+        let Some(page) = self.page.as_ref() else {
+            return reply(Err("No page in this tab.".into()));
+        };
+        let Some(url) = self
+            .current_url()
+            .filter(|url| url.to_string() == injection.url)
+        else {
+            return reply(Err("The tab navigated before the script ran.".into()));
+        };
+        let Some(provider) = page.runtime.content_provider.clone().filter(|provider| {
+            page.runtime.content_revision == injection.revision
+                && provider.revision() == injection.revision
+        }) else {
+            return reply(Err("Extension access changed. Reload this tab.".into()));
+        };
+        let Some(manifest) =
+            provider.injection_manifest(&injection.extension_id, url, injection.revision)
+        else {
+            return reply(Err("The extension cannot script this page.".into()));
+        };
+        let world = (!injection.main_world
+            && !page.runtime.has_content_world(&injection.extension_id))
+        .then(|| {
+            self.new_content_world(
+                page.document.clone(),
+                url.clone(),
+                page.layout_inputs.clone(),
+            )
+        });
+        let runtime = &mut self.page.as_mut().unwrap().runtime;
+        runtime.inject_script(
+            injection,
+            world,
+            &manifest,
+            provider.as_ref(),
+            Box::new(reply),
+        );
+        if let Err(error) = self.process_pending_navigation()
+            && let Some(page) = &mut self.page
+        {
+            page.runtime.report(error.to_string());
         }
     }
 

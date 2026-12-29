@@ -94,6 +94,7 @@ pub(super) enum PromiseFunction {
     DynamicImportFinish(Rc<super::modules::DynamicImportWait>, bool),
     // a module script whose top-level await failed after it started reports the reason
     ReportModuleFailure,
+    Injection(Rc<super::content::InjectionReply>, bool),
 }
 
 impl PromiseFunction {
@@ -675,6 +676,15 @@ impl ScriptRuntime {
             PromiseFunction::DynamicImportRun(pending) => self.run_pending_dynamic_import(&pending),
             PromiseFunction::DynamicImportFinish(wait, rejected) => {
                 self.finish_dynamic_import_wait(&wait, rejected, argument(&arguments, 0))
+            }
+            PromiseFunction::Injection(reply, rejected) => {
+                let result = if rejected {
+                    Value::Null
+                } else {
+                    argument(&arguments, 0)
+                };
+                reply.finish(self, result);
+                Ok(Value::Undefined)
             }
             PromiseFunction::ReportModuleFailure => {
                 let error = self.throw_value(argument(&arguments, 0));

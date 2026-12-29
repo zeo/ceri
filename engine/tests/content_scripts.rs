@@ -1,7 +1,7 @@
 use ceri_engine::{
     AppUrl, Browser, CommandCall, CommandReply, CommandRouter, ContentScript, ContentScripts,
-    NavigationError, NavigationStatus, Resource, ResourceBundle, ResourceProvider, ScriptTiming,
-    Size, png_from_rgba,
+    NavigationError, NavigationStatus, Resource, ResourceBundle, ResourceProvider, ScriptInjection,
+    ScriptTiming, Size, png_from_rgba,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -29,6 +29,16 @@ struct Scripts {
 }
 
 impl ContentScripts for Scripts {
+    fn injection_manifest(
+        &self,
+        id: &str,
+        url: &AppUrl,
+        revision: u64,
+    ) -> Option<serde_json::Value> {
+        (revision == self.revision() && id == PACKAGE && url.path() == "/")
+            .then(|| serde_json::json!({"manifest_version":3, "name":"Test", "version":"1"}))
+    }
+
     fn messages(&self, id: &str, revision: u64) -> std::collections::BTreeMap<String, String> {
         [("name".into(), format!("{id} {revision}"))].into()
     }
@@ -248,6 +258,106 @@ fn open(html: &'static str, entries: fn(u64) -> Vec<ContentScript>) -> (Browser,
     );
     browser.advance_time(16).unwrap();
     (browser, scripts)
+}
+
+fn injection(source: &str) -> ScriptInjection {
+    ScriptInjection {
+        url: "https://example.test/".into(),
+        extension_id: PACKAGE.into(),
+        revision: 1,
+        document_id: None,
+        main_world: false,
+        immediately: false,
+        js: vec![source.into()],
+    }
+}
+
+fn inject(browser: &mut Browser, request: ScriptInjection) -> Result<serde_json::Value, String> {
+    let (send, receive) = std::sync::mpsc::channel();
+    browser.inject_script(request, move |reply| send.send(reply).unwrap());
+    serde_json::from_str(&receive.try_recv().expect("script reply")?).map_err(|e| e.to_string())
+}
+
+#[test]
+fn programmatic_injection_reuses_the_extension_world_and_waits_for_promises() {
+    let (mut browser, _) = open("<body>visible</body>", |_| {
+        vec![script(PACKAGE, ScriptTiming::Start, "window.count = 2")]
+    });
+    let mut request = injection("count += 1");
+    request
+        .js
+        .push("({n: count, id: chrome.runtime.id})".into());
+    let first = inject(&mut browser, request).unwrap();
+    let id = first[0]["documentId"].as_str().unwrap();
+    assert_eq!(
+        first,
+        serde_json::json!([{"frameId":0,"documentId":id,"result":{"n":3,"id":PACKAGE}}])
+    );
+    let mut delayed = injection("new Promise(r => setTimeout(() => r(++count), 40))");
+    delayed.document_id = Some(id.into());
+    let (send, receive) = std::sync::mpsc::channel();
+    browser.inject_script(delayed, move |reply| send.send(reply).unwrap());
+    assert!(receive.try_recv().is_err());
+    browser.advance_time(70).unwrap();
+    let last: serde_json::Value =
+        serde_json::from_str(&receive.try_recv().unwrap().unwrap()).unwrap();
+    assert_eq!(last[0]["result"], 4);
+    assert_eq!(last[0]["documentId"], id);
+    let mut page = injection(
+        "document.body.dataset.id='page'; [typeof count, typeof globalThis.chrome?.runtime]",
+    );
+    page.main_world = true;
+    let result = inject(&mut browser, page).unwrap();
+    assert_eq!(
+        result[0]["result"],
+        serde_json::json!(["undefined", "undefined"])
+    );
+    assert_eq!(result[0]["documentId"], id);
+    let value = inject(&mut browser, injection("[count, document.body.dataset.id]")).unwrap();
+    assert_eq!(value[0]["result"], serde_json::json!([4, "page"]));
+}
+
+#[test]
+fn new_injection_worlds_check_document_identity_and_extension_access_before_running() {
+    let (mut browser, provider) = open("<body></body>", |_| vec![]);
+    let value = inject(
+        &mut browser,
+        injection("window.t = 9; chrome.runtime.getManifest().name"),
+    )
+    .unwrap();
+    assert_eq!(value[0]["result"], "Test");
+    for source in [
+        "void 0",
+        "Promise.reject('test')",
+        "throw 'test'",
+        "(() => {let x={};x.x=x;return x})()",
+    ] {
+        let reply = inject(&mut browser, injection(source)).unwrap();
+        assert_eq!(reply[0]["result"], serde_json::Value::Null);
+    }
+    assert_eq!(
+        inject(&mut browser, injection("t")).unwrap()[0]["result"],
+        9
+    );
+    let change = || injection("document.title = 'changed'");
+    let mut old = change();
+    old.document_id = Some(value[0]["documentId"].as_str().unwrap().into());
+    browser.reload().unwrap();
+    browser.advance_time(16).unwrap();
+    assert!(inject(&mut browser, old).is_err());
+    let mut moved = change();
+    moved.url = "https://other.example/".into();
+    assert!(inject(&mut browser, moved).is_err());
+    let mut unavailable = change();
+    unavailable.extension_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+    unavailable.main_world = true;
+    assert!(inject(&mut browser, unavailable).is_err());
+    provider.revision.store(2, Ordering::SeqCst);
+    assert!(inject(&mut browser, change()).is_err());
+    assert_ne!(
+        browser.evaluate_script("document.title").unwrap(),
+        "changed"
+    );
 }
 
 #[test]

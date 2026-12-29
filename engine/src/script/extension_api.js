@@ -178,7 +178,66 @@
             return filter;
         }
 
+        function injectionTarget(input) {
+            if (!input || typeof input !== "object" || Array.isArray(input)) return;
+            const target = Object.create(null);
+            for (const key of Object.keys(input)) {
+                let value = input[key];
+                if (value == null) continue;
+                if (key === "tabId") {
+                    if (!Number.isInteger(value) || value < -1 || value > 0x7fffffff) return;
+                } else if (key === "allFrames") {
+                    if (typeof value !== "boolean") return;
+                } else if (key === "frameIds") {
+                    if (!Array.isArray(value)) return;
+                    const ids = [];
+                    for (const id of value) {
+                        if (tabIdentifier(id) === undefined) return;
+                        ids.push(id);
+                    }
+                    value = Object.setPrototypeOf(ids, null);
+                } else if (key === "documentIds") {
+                    if (!(value = strings(value))) return;
+                } else return;
+                target[key] = value;
+            }
+            if (target.tabId !== undefined) return target;
+        }
+
+        function injection(input) {
+            if (!input || typeof input !== "object" || Array.isArray(input)) return;
+            const payload = Object.create(null);
+            for (const key of Object.keys(input)) {
+                let value = input[key];
+                if (value == null) continue;
+                if (key === "target") {
+                    if (!(value = injectionTarget(value))) return;
+                } else if (key === "world") {
+                    if (value !== "MAIN" && value !== "ISOLATED") return;
+                } else if (key === "injectImmediately") {
+                    if (typeof value !== "boolean") return;
+                } else if (key === "func" || key === "function") {
+                    if (typeof value !== "function" || payload.func !== undefined) return;
+                    payload.func = Function.prototype.toString.call(value);
+                    continue;
+                } else if (key === "files") {
+                    if (!(value = strings(value))) return;
+                } else if (key === "args") {
+                    if (!Array.isArray(value)) return;
+                    const args = [];
+                    for (const arg of value) {
+                        if (typeof arg === "function" || typeof arg === "symbol") return;
+                        args.push(arg);
+                    }
+                    value = Object.setPrototypeOf(args, null);
+                } else return;
+                payload[key] = value;
+            }
+            if (payload.target) return payload;
+        }
+
         chrome.scripting = {
+            executeScript: method("scripting.executeScript", injection),
             registerContentScripts: method("scripting.registerContentScripts", scripts),
             updateContentScripts: method("scripting.updateContentScripts", scripts),
             getRegisteredContentScripts: method("scripting.getRegisteredContentScripts", scriptFilter),

@@ -872,6 +872,10 @@ pub(crate) enum EngineWorkerCommand {
         request_id: u64,
         source: String,
     },
+    Inject {
+        request_id: u64,
+        injection: Box<crate::ScriptInjection>,
+    },
     SetScroll {
         x: f32,
         y: f32,
@@ -1175,6 +1179,15 @@ impl EngineWorker {
         Ok(request_id)
     }
 
+    pub fn inject_script(&mut self, injection: crate::ScriptInjection) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::Inject {
+            request_id,
+            injection: Box::new(injection),
+        })?;
+        Ok(request_id)
+    }
+
     pub fn set_scroll(&mut self, x: f32, y: f32) -> Result<u64, String> {
         let request_id = self.next_request();
         self.queue(EngineWorkerCommand::SetScroll { x, y })?;
@@ -1385,6 +1398,10 @@ fn run_engine_worker(
     accessibility: Arc<a11y::SharedAccessibility>,
 ) {
     let mut nav = NavTracker::capture(host);
+    let send = {
+        let events = events.clone();
+        move |event| events.send(event).is_ok()
+    };
     while let Ok(command) = commands.recv() {
         if matches!(command, EngineWorkerCommand::Shutdown) {
             break;
@@ -1396,7 +1413,7 @@ fn run_engine_worker(
                 | EngineWorkerCommand::Reload { .. }
         ) || (host.browser.is_web_mode()
             && matches!(command, EngineWorkerCommand::Navigate { .. }));
-        let event = answer(host, command, &accessibility);
+        let event = answer(host, command, &accessibility, &send);
         if let Some(event) = event
             && events.send(event).is_err()
         {
@@ -1641,6 +1658,7 @@ fn run_live_engine_worker(
             ) => false,
             Some(EngineWorkerCommand::PrintPdf { .. }) => true,
             _ if waiting_for_resource => false,
+            Some(EngineWorkerCommand::Inject { injection, .. }) => !injection.immediately,
             Some(EngineWorkerCommand::Evaluate { .. } | EngineWorkerCommand::QueryDom { .. }) => {
                 true
             }
@@ -1656,7 +1674,9 @@ fn run_live_engine_worker(
             let time = match command {
                 Some(EngineWorkerCommand::PrintPdf { .. }) => None,
                 Some(
-                    EngineWorkerCommand::Evaluate { .. } | EngineWorkerCommand::QueryDom { .. },
+                    EngineWorkerCommand::Evaluate { .. }
+                    | EngineWorkerCommand::QueryDom { .. }
+                    | EngineWorkerCommand::Inject { .. },
                 ) => Some(Duration::MAX),
                 _ => {
                     let between = turn_ended.map_or(Duration::ZERO, |at| at.elapsed());
@@ -1799,7 +1819,7 @@ fn run_live_engine_worker(
                     },
                 })
             }
-            Some(command) => answer(host, command, &accessibility),
+            Some(command) => answer(host, command, &accessibility, &send),
             None => None,
         };
         if is_nav_cmd || is_explicit_advance {
@@ -2189,6 +2209,7 @@ fn answer(
     host: &mut EngineHost,
     command: EngineWorkerCommand,
     accessibility: &a11y::SharedAccessibility,
+    send: &(impl Fn(EngineWorkerEvent) -> bool + Clone + 'static),
 ) -> Option<EngineWorkerEvent> {
     Some(match command {
         EngineWorkerCommand::Navigate { request_id, url } => EngineWorkerEvent::Navigated {
@@ -2209,6 +2230,20 @@ fn answer(
         },
         EngineWorkerCommand::SetUserCss { css } => {
             host.set_user_css(css);
+            return None;
+        }
+        EngineWorkerCommand::Inject {
+            request_id,
+            injection,
+        } => {
+            let send = send.clone();
+            host.dirty = true;
+            host.browser.inject_script(*injection, move |result| {
+                send(EngineWorkerEvent::Evaluated {
+                    id: request_id,
+                    result,
+                });
+            });
             return None;
         }
         EngineWorkerCommand::Evaluate { request_id, source } => EngineWorkerEvent::Evaluated {
@@ -8569,6 +8604,7 @@ b
                     host,
                     EngineWorkerCommand::Inspector(Inbound::Message { session: 1, text }),
                     &accessibility,
+                    &|_| false,
                 );
                 let reply = messages.try_recv().expect("cdp should receive a reply");
                 assert!(reply.contains(&format!(r#""id":{id}"#)), "{reply}");
