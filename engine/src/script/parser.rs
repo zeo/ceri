@@ -350,7 +350,7 @@ impl<'a> Parser<'a> {
                 items.push(ModuleItem::Import(self.parse_import()?));
             } else if self.is_word("export")? {
                 items.push(ModuleItem::Statement(Stmt::Position(self.offset()?)));
-                self.advance()?;
+                self.bump()?;
                 items.extend(self.parse_export()?);
             } else {
                 items.push(ModuleItem::Statement(Stmt::Position(self.offset()?)));
@@ -376,6 +376,18 @@ impl<'a> Parser<'a> {
 
     #[inline]
     fn fill(&mut self, offset: usize) -> Result<(), ScriptError> {
+        if self.position + offset >= self.tokens.len() {
+            self.fill_until(offset)?;
+        }
+        Ok(())
+    }
+
+    fn fill_until(&mut self, offset: usize) -> Result<(), ScriptError> {
+        // speculative arrow parameters can still rewind the cursor
+        if self.position >= 128 && self.held == 0 {
+            self.tokens.drain(..self.position);
+            self.position = 0;
+        }
         while self.tokens.len() <= self.position + offset {
             if self
                 .tokens
@@ -667,11 +679,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_list_item(&mut self, body: &mut Vec<Stmt>) -> Result<(), ScriptError> {
-        // tokens already parsed are let go, as a long script has millions
-        if self.held == 0 && self.position >= 4096 {
-            self.tokens.drain(..self.position);
-            self.position = 0;
-        }
         body.push(Stmt::Position(self.offset()?));
         body.push(self.parse_statement_list_item()?);
         Ok(())
@@ -790,7 +797,7 @@ impl<'a> Parser<'a> {
     fn parse_statement_list_item(&mut self) -> Result<Stmt, ScriptError> {
         if self.is_word("function")? {
             let start = self.offset()?;
-            self.advance()?;
+            self.bump()?;
             return Ok(Stmt::Function(
                 self.parse_function_declaration(start, false)?,
             ));
@@ -800,8 +807,8 @@ impl<'a> Parser<'a> {
             && !self.peek_at(1)?.newline_before
         {
             let start = self.offset()?;
-            self.advance()?;
-            self.advance()?;
+            self.bump()?;
+            self.bump()?;
             return Ok(Stmt::Function(
                 self.parse_function_declaration(start, true)?,
             ));
@@ -812,9 +819,9 @@ impl<'a> Parser<'a> {
         }
         if let Some(asynchronous) = self.using_declaration(false)? {
             if asynchronous {
-                self.advance()?;
+                self.bump()?;
             }
-            self.advance()?;
+            self.bump()?;
             let declarators = self.parse_declarators(DeclarationKind::Const, true)?;
             if declarators
                 .iter()
@@ -832,7 +839,7 @@ impl<'a> Parser<'a> {
             let kind = if self.eat_word("const")? {
                 DeclarationKind::Const
             } else {
-                self.advance()?;
+                self.bump()?;
                 DeclarationKind::Let
             };
             let declarators = self.parse_declarators(kind, true)?;
@@ -1230,13 +1237,13 @@ impl<'a> Parser<'a> {
             }
             self.parse_list_item(&mut body)?;
         }
-        self.advance()?;
+        self.bump()?;
         self.check_declarations(&[body.as_slice()], None, false, false)?;
         Ok(with_using(body))
     }
 
     fn parse_if(&mut self) -> Result<Stmt, ScriptError> {
-        self.advance()?;
+        self.bump()?;
         self.expect_punct("(")?;
         let test = self.parse_expression(true)?;
         self.expect_punct(")")?;
@@ -1284,9 +1291,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_for(&mut self) -> Result<Stmt, ScriptError> {
-        self.advance()?;
+        self.bump()?;
         let is_await = if self.is_word("await")? && self.context.in_async {
-            self.advance()?;
+            self.bump()?;
             true
         } else {
             false
@@ -1324,9 +1331,9 @@ impl<'a> Parser<'a> {
         is_await: bool,
     ) -> Result<Result<Stmt, ForInit>, ScriptError> {
         if asynchronous {
-            self.advance()?;
+            self.bump()?;
         }
-        self.advance()?;
+        self.bump()?;
         let target = self.parse_binding_target()?;
         if !matches!(target, Pattern::Identifier(_)) {
             return Err(self.error_here("a using declaration binds names, not patterns"));
@@ -1529,7 +1536,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_switch(&mut self) -> Result<Stmt, ScriptError> {
-        self.advance()?;
+        self.bump()?;
         self.expect_punct("(")?;
         let discriminant = self.parse_expression(true)?;
         self.expect_punct(")")?;
@@ -1572,7 +1579,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_try(&mut self) -> Result<Stmt, ScriptError> {
-        self.advance()?;
+        self.bump()?;
         self.expect_punct("{")?;
         let block = self.parse_block_body()?;
         let handler = if self.eat_word("catch")? {
@@ -1878,7 +1885,7 @@ impl<'a> Parser<'a> {
                 }
             }
         };
-        self.advance()?;
+        self.bump()?;
         let value = self.parse_assignment(allow_in)?;
         Ok(Expr::Assign {
             operator,
@@ -1894,7 +1901,7 @@ impl<'a> Parser<'a> {
         if self.context.disallow_yield_expr {
             return Err(self.error_here("yield expression is not valid in formal parameters"));
         }
-        self.advance()?;
+        self.bump()?;
         if self.newline_before_current()? {
             return Ok(Expr::Yield {
                 argument: None,
@@ -1961,7 +1968,7 @@ impl<'a> Parser<'a> {
                 };
                 if valid {
                     if is_async {
-                        self.advance()?;
+                        self.bump()?;
                     }
                     let saved_async = self.context.in_async;
                     if is_async {
@@ -1970,7 +1977,7 @@ impl<'a> Parser<'a> {
                     let name = self.parse_declared_identifier();
                     self.context.in_async = saved_async;
                     let name = name?;
-                    self.advance()?;
+                    self.bump()?;
                     let outer_eval = self.eval_context.take();
                     return Ok(Some(self.parse_arrow_body(
                         start,
@@ -2031,7 +2038,7 @@ impl<'a> Parser<'a> {
         let outer_arguments = self.names_arguments;
         self.held += 1;
         if is_async {
-            self.advance()?;
+            self.bump()?;
             self.context.in_async = true;
         }
         self.context.disallow_yield_expr = self.context.in_generator;
@@ -2058,7 +2065,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         let (params, rest) = attempt.expect("checked above");
-        self.advance()?;
+        self.bump()?;
         Ok(Some(self.parse_arrow_body(
             start, params, rest, is_async, allow_in, outer_eval,
         )?))
@@ -2163,7 +2170,7 @@ impl<'a> Parser<'a> {
                 return Err(self.error_here("unexpected private identifier"));
             }
             // "#field in object" checks for a private name
-            self.advance()?;
+            self.bump()?;
             self.expect_word("in")?;
             let object = self.parse_binary(Precedence::Relational, allow_in)?;
             Expr::PrivateIn {
@@ -2196,7 +2203,7 @@ impl<'a> Parser<'a> {
             } else if matches!(precedence, Precedence::LogicalOr | Precedence::LogicalAnd) {
                 has_and_or = true;
             }
-            self.advance()?;
+            self.bump()?;
             let next_minimum = if precedence == Precedence::Exponent {
                 Precedence::Multiplicative
             } else {
@@ -2259,12 +2266,12 @@ impl<'a> Parser<'a> {
                         self.error_here("await expression is not valid in formal parameters")
                     );
                 }
-                self.advance()?;
+                self.bump()?;
                 let argument = self.parse_unary()?;
                 return Ok(Expr::Await(Box::new(argument)));
             }
             UnaryHead::Update(increment) => {
-                self.advance()?;
+                self.bump()?;
                 let target = self.parse_unary()?;
                 let target = self.check_update_target(target, start)?;
                 return Ok(Expr::Update {
@@ -2278,7 +2285,7 @@ impl<'a> Parser<'a> {
         let Some(operator) = operator else {
             return self.parse_postfix();
         };
-        self.advance()?;
+        self.bump()?;
         let argument = self.parse_unary()?;
         if operator == UnaryOperator::Delete
             && self.context.strict
@@ -2345,7 +2352,7 @@ impl<'a> Parser<'a> {
             }
         };
         if let Some(increment) = post_inc {
-            self.advance()?;
+            self.bump()?;
             let target = self.check_update_target(expression, start)?;
             return Ok(Expr::Update {
                 increment,
@@ -2415,11 +2422,11 @@ impl<'a> Parser<'a> {
             };
             match tail {
                 Tail::Dot => {
-                    self.advance()?;
+                    self.bump()?;
                     expression = self.parse_member_name(expression, false)?;
                 }
                 Tail::OptDot => {
-                    self.advance()?;
+                    self.bump()?;
                     in_chain = true;
                     let opt = match &self.peek()?.kind {
                         TokenKind::Punct("(") => 0u8,
@@ -2434,7 +2441,7 @@ impl<'a> Parser<'a> {
                             optional: true,
                         },
                         1 => {
-                            self.advance()?;
+                            self.bump()?;
                             let index = self.parse_expression(true)?;
                             self.expect_punct("]")?;
                             Expr::Index {
@@ -2450,7 +2457,7 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Tail::Bracket => {
-                    self.advance()?;
+                    self.bump()?;
                     let index = self.parse_expression(true)?;
                     self.expect_punct("]")?;
                     expression = Expr::Index {
@@ -2495,7 +2502,7 @@ impl<'a> Parser<'a> {
 
     fn parse_member_name(&mut self, object: Expr, optional: bool) -> Result<Expr, ScriptError> {
         if let TokenKind::PrivateName(name) = self.peek_kind()? {
-            self.advance()?;
+            self.bump()?;
             return Ok(Expr::PrivateMember {
                 object: Box::new(object),
                 name,
@@ -2511,7 +2518,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_new(&mut self) -> Result<Expr, ScriptError> {
-        self.advance()?;
+        self.bump()?;
         if self.eat_punct(".")? {
             self.expect_word("target")?;
             if !self.context.allow_new_target {
@@ -2526,9 +2533,9 @@ impl<'a> Parser<'a> {
             self.parse_super()?
         } else if self.is_word("import")? {
             if self.peek_punct_at(1)? == Some(".") && self.is_word_at(2, "meta")? {
-                self.advance()?;
-                self.advance()?;
-                self.advance()?;
+                self.bump()?;
+                self.bump()?;
+                self.bump()?;
                 if !self.context.module {
                     return Err(self.error_here("import.meta is only valid in a module"));
                 }
@@ -2542,11 +2549,11 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek_kind()? {
                 TokenKind::Punct(".") => {
-                    self.advance()?;
+                    self.bump()?;
                     callee = self.parse_member_name(callee, false)?;
                 }
                 TokenKind::Punct("[") => {
-                    self.advance()?;
+                    self.bump()?;
                     let index = self.parse_expression(true)?;
                     self.expect_punct("]")?;
                     callee = Expr::Index {
@@ -2574,7 +2581,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_super(&mut self) -> Result<Expr, ScriptError> {
-        self.advance()?;
+        self.bump()?;
         match self.peek_kind()? {
             TokenKind::Punct("(") => {
                 if !self.context.allow_super_call {
@@ -2586,7 +2593,7 @@ impl<'a> Parser<'a> {
                 if !self.context.allow_super_member {
                     return Err(self.error_here("super is only valid inside a method"));
                 }
-                self.advance()?;
+                self.bump()?;
                 Ok(Expr::SuperMember(PropertyKey::Static(
                     self.parse_identifier_name()?,
                 )))
@@ -2595,7 +2602,7 @@ impl<'a> Parser<'a> {
                 if !self.context.allow_super_member {
                     return Err(self.error_here("super is only valid inside a method"));
                 }
-                self.advance()?;
+                self.bump()?;
                 let index = self.parse_expression(true)?;
                 self.expect_punct("]")?;
                 Ok(Expr::SuperMember(PropertyKey::Computed(Box::new(index))))
@@ -2605,21 +2612,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_import_expression(&mut self) -> Result<Expr, ScriptError> {
-        self.advance()?;
+        self.bump()?;
         let mut phase = DynamicImportPhase::Evaluation;
         if self.eat_punct(".")? {
             if self.is_word("meta")? {
-                self.advance()?;
+                self.bump()?;
                 if !self.context.module {
                     return Err(self.error_here("import.meta is only valid in a module"));
                 }
                 return Ok(Expr::ImportMeta);
             }
             if self.is_word("source")? {
-                self.advance()?;
+                self.bump()?;
                 phase = DynamicImportPhase::Source;
             } else if self.is_word("defer")? {
-                self.advance()?;
+                self.bump()?;
                 phase = DynamicImportPhase::Defer;
             } else {
                 return Err(self.error_here("expected meta, source, or defer after import."));
@@ -2839,7 +2846,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array_literal(&mut self) -> Result<Expr, ScriptError> {
-        self.advance()?;
+        self.bump()?;
         let mut elements = Vec::new();
         loop {
             if self.eat_punct("]")? {
@@ -2922,7 +2929,7 @@ impl<'a> Parser<'a> {
             && !ends_name(&self.peek_at(1)?.kind.clone())
             && !self.peek_at(1)?.newline_before
         {
-            self.advance()?;
+            self.bump()?;
             is_async = true;
         } else if (self.is_word("get")? || self.is_word("set")?)
             && !ends_name(&self.peek_at(1)?.kind.clone())
@@ -2941,7 +2948,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object_literal(&mut self) -> Result<Expr, ScriptError> {
-        self.advance()?;
+        self.bump()?;
         let mut properties = Vec::new();
         let mut saw_proto = false;
         while !self.eat_punct("}")? {
@@ -2965,7 +2972,7 @@ impl<'a> Parser<'a> {
                     && matches!(self.peek_punct_at(1)?, Some("," | "}" | "="))
                 {
                     self.note_arguments(&name)?;
-                    self.advance()?;
+                    self.bump()?;
                     if self.eat_punct("=")? {
                         let default = self.parse_assignment(true)?;
                         self.needs_object_validation = true;
@@ -3217,7 +3224,7 @@ impl<'a> Parser<'a> {
         while self.eat_punct(".")? {
             match self.peek_kind()? {
                 TokenKind::PrivateName(name) => {
-                    self.advance()?;
+                    self.bump()?;
                     expr = Expr::PrivateMember {
                         object: Box::new(expr),
                         name,
@@ -3277,7 +3284,7 @@ impl<'a> Parser<'a> {
                 && !self.peek_at(1)?.newline_before
                 || self.is_word("static")? && matches!(self.peek_punct_at(1)?, Some("{"));
             if is_static {
-                self.advance()?;
+                self.bump()?;
                 if self.is_punct("{")? {
                     if !member_decorators.is_empty() {
                         return Err(self.error_here("decorators are not valid on static blocks"));
@@ -3515,14 +3522,14 @@ impl<'a> Parser<'a> {
         if !self.is_word("with")? || self.newline_before_current()? {
             return Ok(kind);
         }
-        self.advance()?;
+        self.bump()?;
         self.expect_punct("{")?;
         let mut seen: Vec<String> = Vec::new();
         while !self.eat_punct("}")? {
             let key = match self.peek_kind()? {
                 TokenKind::String(value) => {
                     let key = value.to_string();
-                    self.advance()?;
+                    self.bump()?;
                     key
                 }
                 _ => self.parse_identifier_name()?.to_string(),
@@ -3562,7 +3569,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_import(&mut self) -> Result<ImportDeclaration, ScriptError> {
-        self.advance()?;
+        self.bump()?;
         if let TokenKind::String(_) = self.peek_kind()? {
             let (specifier, kind) = self.parse_module_specifier()?;
             self.consume_semicolon()?;
@@ -3579,13 +3586,13 @@ impl<'a> Parser<'a> {
             && self.peek_punct_at(1)? == Some("*")
             && !self.peek_at(1)?.newline_before
         {
-            self.advance()?;
+            self.bump()?;
             deferred = true;
         } else if self.is_binding_identifier()? {
             let local = self.parse_declared_identifier()?;
             if &*local == "source" && self.is_binding_identifier()? {
                 if self.is_word("from")? {
-                    self.advance()?;
+                    self.bump()?;
                     if let TokenKind::String(_) = self.peek_kind()? {
                         bindings.push(ImportBinding::Named {
                             imported: "default".into(),
@@ -3721,14 +3728,14 @@ impl<'a> Parser<'a> {
         let local: Name = "*default*".into();
         let start = self.offset()?;
         let statement = if self.is_word("function")? {
-            self.advance()?;
+            self.bump()?;
             self.parse_default_function(start, false)?
         } else if self.is_word("async")?
             && self.is_word_at(1, "function")?
             && !self.peek_at(1)?.newline_before
         {
-            self.advance()?;
-            self.advance()?;
+            self.bump()?;
+            self.bump()?;
             self.parse_default_function(start, true)?
         } else if self.is_word("class")? || self.is_punct("@")? {
             let mut class = self.parse_class(false)?;
@@ -4559,6 +4566,42 @@ mod tests {
         assert!(matches!(statements[0], Stmt::Return(None)));
         fails("a b");
         fails("throw\nerror");
+    }
+
+    #[test]
+    fn large_literals_release_consumed_tokens_within_the_expression() {
+        let source = format!("[{}42]", "0,".repeat(10_000));
+        let mut parser = Parser::new(&source);
+        let expr = parser.parse_expression(true).unwrap();
+        assert!(matches!(expr, Expr::Array(items) if items.len() == 10_001));
+        parser.expect_eof().unwrap();
+        assert!(parser.tokens.len() < 256);
+    }
+
+    #[test]
+    fn long_arrow_lookahead_can_rewind_across_regex_and_template_rescans() {
+        let head = format!("(a = [{} /x/g, `a${{x}}b`], b = a)", "0,".repeat(500));
+        assert!(matches!(expression(&head), Expr::Sequence(items) if items.len() == 2));
+        let arrow = format!("{head} => b");
+        assert!(
+            matches!(expression(&arrow), Expr::Function(f) if f.kind == FunctionKind::Arrow && f.params.len() == 2)
+        );
+    }
+
+    #[test]
+    fn arrow_lookahead_rewinds_near_a_token_window_boundary() {
+        for prefix in 60..70 {
+            for tail in ["0", "/x/g, `a${x}b`"] {
+                let source = format!(
+                    "[{}(a = [{}{tail}], b = a)]",
+                    "0,".repeat(prefix),
+                    "0,".repeat(200)
+                );
+                assert!(
+                    matches!(expression(&source), Expr::Array(items) if items.len() == prefix + 1)
+                );
+            }
+        }
     }
 
     #[test]
