@@ -1631,7 +1631,7 @@ impl ScriptRuntime {
         }
         let values = result.map_err(|err| {
             // script must not catch the end of its own thread and carry on
-            self.interrupted |= err.contains(crate::wasm::WAIT_STOPPED);
+            self.interrupted |= err.contains(crate::wasm::EXECUTION_STOPPED);
             self.throw_error("RuntimeError", err)
         })?;
         let owner_hint = func.instance.as_ref();

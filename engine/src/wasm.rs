@@ -209,7 +209,7 @@ pub(crate) enum ExportKind {
 }
 
 const OUT_OF_BOUNDS: &str = "WebAssembly memory access out of bounds";
-pub(crate) const WAIT_STOPPED: &str = "WebAssembly atomic wait ended with its thread";
+pub(crate) const EXECUTION_STOPPED: &str = "WebAssembly execution ended with its thread";
 
 #[derive(Debug)]
 pub(crate) struct Memory {
@@ -713,10 +713,77 @@ enum FrameKind {
 #[derive(Clone, Copy, Debug)]
 struct MemArg {
     offset: u32,
+    base: I32Input,
+    value: I32Input,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum I32Binary {
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+    Add,
+    Sub,
+    Mul,
+    DivS,
+    DivU,
+    RemS,
+    RemU,
+    And,
+    Or,
+    Xor,
+    Shl,
+    ShrS,
+    ShrU,
+    Rotl,
+    Rotr,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum I32Input {
+    Stack,
+    Local(u32),
+    Const(i32),
+}
+
+impl I32Input {
+    #[inline]
+    fn read(self, locals: &[Val], stack: &mut Vec<Val>) -> i32 {
+        match self {
+            Self::Stack => pop_i32(stack),
+            Self::Const(n) => n,
+            Self::Local(i) => match locals[i as usize] {
+                Val::I32(n) => n,
+                _ => unreachable!("validated i32 local"),
+            },
+        }
+    }
+}
+
+const _: () = assert!(MAX_WASM_LOCALS <= u16::MAX as usize);
+
+#[derive(Clone, Copy, Debug)]
+enum I32Output {
+    Stack,
+    Set(u16),
+    Tee(u16),
 }
 
 #[derive(Clone, Debug)]
 enum Instr {
+    I32Binary {
+        op: I32Binary,
+        left: I32Input,
+        right: I32Input,
+        output: I32Output,
+    },
     Unreachable,
     Nop,
     Block {
@@ -786,16 +853,6 @@ enum Instr {
     F32Const(f32),
     F64Const(f64),
     I32Eqz,
-    I32Eq,
-    I32Ne,
-    I32LtS,
-    I32LtU,
-    I32GtS,
-    I32GtU,
-    I32LeS,
-    I32LeU,
-    I32GeS,
-    I32GeU,
     I64Eqz,
     I64Eq,
     I64Ne,
@@ -822,21 +879,6 @@ enum Instr {
     I32Clz,
     I32Ctz,
     I32Popcnt,
-    I32Add,
-    I32Sub,
-    I32Mul,
-    I32DivS,
-    I32DivU,
-    I32RemS,
-    I32RemU,
-    I32And,
-    I32Or,
-    I32Xor,
-    I32Shl,
-    I32ShrS,
-    I32ShrU,
-    I32Rotl,
-    I32Rotr,
     I64Clz,
     I64Ctz,
     I64Popcnt,
@@ -1975,27 +2017,31 @@ impl Module {
         callee_type: &FuncType,
         base_stack: usize,
         stack: &mut Vec<Val>,
-        frames: &mut Vec<ExecFrame>,
+        frames: &mut Calls,
         active: &mut ExecFrame,
     ) -> &'a [Instr] {
-        let arg_count = callee_type.params.len();
-        let mut new_locals = Vec::with_capacity(arg_count + callee_func.locals.len());
-        new_locals.extend(stack.drain(base_stack..));
-        new_locals.extend(callee_func.locals.iter().copied().map(Val::default_for));
-        let next = ExecFrame {
-            func_index: callee_index,
-            locals: new_locals,
-            labels: vec![ExecLabel {
-                kind: FrameKind::Function,
-                branch_pc: callee_func.code.len(),
-                branch_arity: callee_type.results.len(),
-                stack_height: base_stack,
-            }],
-            pc: 0,
-        };
+        // each depth reuses its local and label buffers until this invocation returns
+        if frames.depth == frames.callers.len() {
+            frames.callers.push(ExecFrame::default());
+        }
         active.pc += 1;
-        let caller = std::mem::replace(active, next);
-        frames.push(caller);
+        std::mem::swap(active, &mut frames.callers[frames.depth]);
+        frames.depth += 1;
+        active.func_index = callee_index;
+        active.pc = 0;
+        active
+            .locals
+            .reserve(callee_type.params.len() + callee_func.locals.len());
+        active.locals.extend(stack.drain(base_stack..));
+        active
+            .locals
+            .extend(callee_func.locals.iter().copied().map(Val::default_for));
+        active.labels.push(ExecLabel {
+            kind: FrameKind::Function,
+            branch_pc: callee_func.code.len(),
+            branch_arity: callee_type.results.len(),
+            stack_height: base_stack,
+        });
         &callee_func.code
     }
 
@@ -2016,7 +2062,7 @@ impl Module {
 
         let mut code: &[Instr] = &initial_func.code;
         let mut stack: Vec<Val> = Vec::new();
-        let mut frames: Vec<ExecFrame> = Vec::new();
+        let mut frames = Calls::default();
         let mut active =
             Self::build_initial_frame(function_index, initial_func, func_type, arguments);
 
@@ -2025,8 +2071,30 @@ impl Module {
                 if *fuel == 0 {
                     return Err("WebAssembly execution fuel exhausted".to_string());
                 }
+                if *fuel & 0x3fff == 0 && crate::shared_bytes::stopped() {
+                    return Err(EXECUTION_STOPPED.to_string());
+                }
                 *fuel -= 1;
                 match &code[active.pc] {
+                    Instr::I32Binary {
+                        op,
+                        left,
+                        right,
+                        output,
+                    } => {
+                        let b = right.read(&active.locals, &mut stack);
+                        let a = left.read(&active.locals, &mut stack);
+                        let value = eval_i32(*op, a, b)?;
+                        match *output {
+                            I32Output::Stack => push_val(&mut stack, Val::I32(value))?,
+                            I32Output::Set(i) => active.locals[i as usize] = Val::I32(value),
+                            I32Output::Tee(i) => {
+                                active.locals[i as usize] = Val::I32(value);
+                                push_val(&mut stack, Val::I32(value))?;
+                            }
+                        }
+                        active.pc += 1;
+                    }
                     Instr::Call(callee) => {
                         if let Some(next_code) = self.call_callee(
                             *callee,
@@ -2079,16 +2147,17 @@ impl Module {
                     }
                 }
             }
-            match frames.pop() {
-                Some(caller) => {
-                    active = caller;
-                    code = match self.inner.entry(active.func_index) {
-                        FuncEntry::Defined(func) => &func.code,
-                        FuncEntry::Imported(_) => unreachable!("caller is defined"),
-                    };
-                }
-                None => return Ok(stack),
+            if frames.depth == 0 {
+                return Ok(stack);
             }
+            active.locals.clear();
+            active.labels.clear();
+            frames.depth -= 1;
+            std::mem::swap(&mut active, &mut frames.callers[frames.depth]);
+            code = match self.inner.entry(active.func_index) {
+                FuncEntry::Defined(func) => &func.code,
+                FuncEntry::Imported(_) => unreachable!("caller is defined"),
+            };
         }
     }
 
@@ -2101,7 +2170,7 @@ impl Module {
         depth: usize,
         fuel: &mut u64,
         stack: &mut Vec<Val>,
-        frames: &mut Vec<ExecFrame>,
+        frames: &mut Calls,
         active: &mut ExecFrame,
     ) -> Result<Option<&'a [Instr]>, String> {
         let elem_index = pop_i32(stack) as u32 as usize;
@@ -2131,7 +2200,7 @@ impl Module {
         if entry.owner_id == self.inner.id {
             return self.call_callee(entry.func_index, depth, fuel, stack, frames, active);
         }
-        let next_depth = depth + frames.len() + 1;
+        let next_depth = depth + frames.depth + 1;
         if next_depth > MAX_WASM_CALL_DEPTH {
             return Err("WebAssembly call stack limit exceeded".to_string());
         }
@@ -2203,7 +2272,7 @@ impl Module {
             | Instr::I64Store16(_)
             | Instr::I64Store32(_)
             | Instr::MemorySize(_)
-            | Instr::MemoryGrow(_) => self.exec_memory(instr, stack),
+            | Instr::MemoryGrow(_) => self.exec_memory(instr, locals, stack),
             Instr::MemoryInit { .. }
             | Instr::DataDrop(_)
             | Instr::MemoryCopy { .. }
@@ -2229,34 +2298,9 @@ impl Module {
             Instr::V128Lane { op, lane } => exec_simd_lane(*op, *lane, stack),
             Instr::V128Op(op) => exec_simd_op(*op, stack),
             Instr::I32Eqz
-            | Instr::I32Eq
-            | Instr::I32Ne
-            | Instr::I32LtS
-            | Instr::I32LtU
-            | Instr::I32GtS
-            | Instr::I32GtU
-            | Instr::I32LeS
-            | Instr::I32LeU
-            | Instr::I32GeS
-            | Instr::I32GeU
             | Instr::I32Clz
             | Instr::I32Ctz
             | Instr::I32Popcnt
-            | Instr::I32Add
-            | Instr::I32Sub
-            | Instr::I32Mul
-            | Instr::I32DivS
-            | Instr::I32DivU
-            | Instr::I32RemS
-            | Instr::I32RemU
-            | Instr::I32And
-            | Instr::I32Or
-            | Instr::I32Xor
-            | Instr::I32Shl
-            | Instr::I32ShrS
-            | Instr::I32ShrU
-            | Instr::I32Rotl
-            | Instr::I32Rotr
             | Instr::I32Extend8S
             | Instr::I32Extend16S => exec_i32_op(instr, stack),
             Instr::I64Eqz
@@ -2385,66 +2429,71 @@ impl Module {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn exec_memory(&self, instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
+    fn exec_memory(
+        &self,
+        instr: &Instr,
+        locals: &[Val],
+        stack: &mut Vec<Val>,
+    ) -> Result<(), String> {
         let loaded = match instr {
             Instr::I32Load(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 Val::I32(i32::from_le_bytes(self.load_array(addr)?))
             }
             Instr::I64Load(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 Val::I64(i64::from_le_bytes(self.load_array(addr)?))
             }
             Instr::F32Load(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 Val::F32(f32::from_le_bytes(self.load_array(addr)?))
             }
             Instr::F64Load(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 Val::F64(f64::from_le_bytes(self.load_array(addr)?))
             }
             Instr::I32Load8S(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 let [b] = self.load_array(addr)?;
                 Val::I32(i32::from(b as i8))
             }
             Instr::I32Load8U(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 let [b] = self.load_array(addr)?;
                 Val::I32(i32::from(b))
             }
             Instr::I32Load16S(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 Val::I32(i32::from(i16::from_le_bytes(self.load_array(addr)?)))
             }
             Instr::I32Load16U(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 Val::I32(i32::from(u16::from_le_bytes(self.load_array(addr)?)))
             }
             Instr::I64Load8S(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 let [b] = self.load_array(addr)?;
                 Val::I64(i64::from(b as i8))
             }
             Instr::I64Load8U(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 let [b] = self.load_array(addr)?;
                 Val::I64(i64::from(b))
             }
             Instr::I64Load16S(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 Val::I64(i64::from(i16::from_le_bytes(self.load_array(addr)?)))
             }
             Instr::I64Load16U(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 Val::I64(i64::from(u16::from_le_bytes(self.load_array(addr)?)))
             }
             Instr::I64Load32S(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 Val::I64(i64::from(i32::from_le_bytes(self.load_array(addr)?)))
             }
             Instr::I64Load32U(arg) => {
-                let addr = effective_addr(pop_i32(stack), arg.offset);
+                let addr = effective_addr(arg.base.read(locals, stack), arg.offset);
                 Val::I64(i64::from(u32::from_le_bytes(self.load_array(addr)?)))
             }
             Instr::MemorySize(mem_idx) => {
@@ -2460,57 +2509,62 @@ impl Module {
                     .grow(delta);
                 Val::I32(old)
             }
-            _ => return self.exec_store(instr, stack),
+            _ => return self.exec_store(instr, locals, stack),
         };
         push_val(stack, loaded)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn exec_store(&self, instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
+    fn exec_store(
+        &self,
+        instr: &Instr,
+        locals: &[Val],
+        stack: &mut Vec<Val>,
+    ) -> Result<(), String> {
         let mut buf = [0u8; 8];
         let (addr, len) = match instr {
             Instr::I32Store(arg) => {
-                let bytes = pop_i32(stack).to_le_bytes();
+                let bytes = arg.value.read(locals, stack).to_le_bytes();
                 buf[..4].copy_from_slice(&bytes);
-                (effective_addr(pop_i32(stack), arg.offset), 4)
+                (effective_addr(arg.base.read(locals, stack), arg.offset), 4)
             }
             Instr::I64Store(arg) => {
                 let bytes = pop_i64(stack).to_le_bytes();
                 buf[..8].copy_from_slice(&bytes);
-                (effective_addr(pop_i32(stack), arg.offset), 8)
+                (effective_addr(arg.base.read(locals, stack), arg.offset), 8)
             }
             Instr::F32Store(arg) => {
                 let bytes = pop_f32(stack).to_le_bytes();
                 buf[..4].copy_from_slice(&bytes);
-                (effective_addr(pop_i32(stack), arg.offset), 4)
+                (effective_addr(arg.base.read(locals, stack), arg.offset), 4)
             }
             Instr::F64Store(arg) => {
                 let bytes = pop_f64(stack).to_le_bytes();
                 buf[..8].copy_from_slice(&bytes);
-                (effective_addr(pop_i32(stack), arg.offset), 8)
+                (effective_addr(arg.base.read(locals, stack), arg.offset), 8)
             }
             Instr::I32Store8(arg) => {
-                buf[0] = pop_i32(stack) as u8;
-                (effective_addr(pop_i32(stack), arg.offset), 1)
+                buf[0] = arg.value.read(locals, stack) as u8;
+                (effective_addr(arg.base.read(locals, stack), arg.offset), 1)
             }
             Instr::I32Store16(arg) => {
-                let bytes = (pop_i32(stack) as u16).to_le_bytes();
+                let bytes = (arg.value.read(locals, stack) as u16).to_le_bytes();
                 buf[..2].copy_from_slice(&bytes);
-                (effective_addr(pop_i32(stack), arg.offset), 2)
+                (effective_addr(arg.base.read(locals, stack), arg.offset), 2)
             }
             Instr::I64Store8(arg) => {
                 buf[0] = pop_i64(stack) as u8;
-                (effective_addr(pop_i32(stack), arg.offset), 1)
+                (effective_addr(arg.base.read(locals, stack), arg.offset), 1)
             }
             Instr::I64Store16(arg) => {
                 let bytes = (pop_i64(stack) as u16).to_le_bytes();
                 buf[..2].copy_from_slice(&bytes);
-                (effective_addr(pop_i32(stack), arg.offset), 2)
+                (effective_addr(arg.base.read(locals, stack), arg.offset), 2)
             }
             Instr::I64Store32(arg) => {
                 let bytes = (pop_i64(stack) as u32).to_le_bytes();
                 buf[..4].copy_from_slice(&bytes);
-                (effective_addr(pop_i32(stack), arg.offset), 4)
+                (effective_addr(arg.base.read(locals, stack), arg.offset), 4)
             }
             _ => unreachable!("non-store memory instruction"),
         };
@@ -2557,7 +2611,7 @@ impl Module {
                     Some(WaitOutcome::NotEqual) => 1,
                     Some(WaitOutcome::TimedOut) => 2,
                     Some(WaitOutcome::Stopped) => {
-                        return Err(WAIT_STOPPED.to_string());
+                        return Err(EXECUTION_STOPPED.to_string());
                     }
                     None => {
                         return Err("WebAssembly atomic wait cannot block this thread".to_string());
@@ -2950,10 +3004,10 @@ impl Module {
         depth: usize,
         fuel: &mut u64,
         stack: &mut Vec<Val>,
-        frames: &mut Vec<ExecFrame>,
+        frames: &mut Calls,
         active: &mut ExecFrame,
     ) -> Result<Option<&'a [Instr]>, String> {
-        let next_depth = depth + frames.len() + 1;
+        let next_depth = depth + frames.depth + 1;
         if next_depth > MAX_WASM_CALL_DEPTH {
             return Err("WebAssembly call stack limit exceeded".to_string());
         }
@@ -3128,6 +3182,65 @@ fn exec_control(
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
+fn eval_i32(op: I32Binary, a: i32, b: i32) -> Result<i32, String> {
+    Ok(match op {
+        I32Binary::Eq => i32::from(a == b),
+        I32Binary::Ne => i32::from(a != b),
+        I32Binary::LtS => i32::from(a < b),
+        I32Binary::LtU => i32::from((a as u32) < (b as u32)),
+        I32Binary::GtS => i32::from(a > b),
+        I32Binary::GtU => i32::from((a as u32) > (b as u32)),
+        I32Binary::LeS => i32::from(a <= b),
+        I32Binary::LeU => i32::from((a as u32) <= (b as u32)),
+        I32Binary::GeS => i32::from(a >= b),
+        I32Binary::GeU => i32::from((a as u32) >= (b as u32)),
+        I32Binary::Add => a.wrapping_add(b),
+        I32Binary::Sub => a.wrapping_sub(b),
+        I32Binary::Mul => a.wrapping_mul(b),
+        I32Binary::DivS => {
+            if b == 0 {
+                return Err("WebAssembly i32.div_s divided by zero".to_string());
+            }
+            if a == i32::MIN && b == -1 {
+                return Err("WebAssembly i32.div_s overflowed".to_string());
+            }
+            a.wrapping_div(b)
+        }
+        I32Binary::DivU => {
+            if b == 0 {
+                return Err("WebAssembly i32.div_u divided by zero".to_string());
+            }
+            ((a as u32) / (b as u32)) as i32
+        }
+        I32Binary::RemS => {
+            if b == 0 {
+                return Err("WebAssembly i32.rem_s divided by zero".to_string());
+            }
+            // wasm spec defines i32.rem_s(i32::min, -1) == 0 without trapping
+            if a == i32::MIN && b == -1 {
+                0
+            } else {
+                a.wrapping_rem(b)
+            }
+        }
+        I32Binary::RemU => {
+            if b == 0 {
+                return Err("WebAssembly i32.rem_u divided by zero".to_string());
+            }
+            ((a as u32) % (b as u32)) as i32
+        }
+        I32Binary::And => a & b,
+        I32Binary::Or => a | b,
+        I32Binary::Xor => a ^ b,
+        I32Binary::Shl => a.wrapping_shl(b as u32),
+        I32Binary::ShrS => a.wrapping_shr(b as u32),
+        I32Binary::ShrU => ((a as u32).wrapping_shr(b as u32)) as i32,
+        I32Binary::Rotl => a.rotate_left((b as u32) & 31),
+        I32Binary::Rotr => a.rotate_right((b as u32) & 31),
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
 fn exec_i32_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
     let out = match instr {
         Instr::I32Eqz => i32::from(pop_i32(stack) == 0),
@@ -3136,66 +3249,7 @@ fn exec_i32_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
         Instr::I32Popcnt => pop_i32(stack).count_ones() as i32,
         Instr::I32Extend8S => i32::from(pop_i32(stack) as i8),
         Instr::I32Extend16S => i32::from(pop_i32(stack) as i16),
-        _ => {
-            let b = pop_i32(stack);
-            let a = pop_i32(stack);
-            match instr {
-                Instr::I32Eq => i32::from(a == b),
-                Instr::I32Ne => i32::from(a != b),
-                Instr::I32LtS => i32::from(a < b),
-                Instr::I32LtU => i32::from((a as u32) < (b as u32)),
-                Instr::I32GtS => i32::from(a > b),
-                Instr::I32GtU => i32::from((a as u32) > (b as u32)),
-                Instr::I32LeS => i32::from(a <= b),
-                Instr::I32LeU => i32::from((a as u32) <= (b as u32)),
-                Instr::I32GeS => i32::from(a >= b),
-                Instr::I32GeU => i32::from((a as u32) >= (b as u32)),
-                Instr::I32Add => a.wrapping_add(b),
-                Instr::I32Sub => a.wrapping_sub(b),
-                Instr::I32Mul => a.wrapping_mul(b),
-                Instr::I32DivS => {
-                    if b == 0 {
-                        return Err("WebAssembly i32.div_s divided by zero".to_string());
-                    }
-                    if a == i32::MIN && b == -1 {
-                        return Err("WebAssembly i32.div_s overflowed".to_string());
-                    }
-                    a.wrapping_div(b)
-                }
-                Instr::I32DivU => {
-                    if b == 0 {
-                        return Err("WebAssembly i32.div_u divided by zero".to_string());
-                    }
-                    ((a as u32) / (b as u32)) as i32
-                }
-                Instr::I32RemS => {
-                    if b == 0 {
-                        return Err("WebAssembly i32.rem_s divided by zero".to_string());
-                    }
-                    // wasm spec defines i32.rem_s(i32::min, -1) == 0 without trapping
-                    if a == i32::MIN && b == -1 {
-                        0
-                    } else {
-                        a.wrapping_rem(b)
-                    }
-                }
-                Instr::I32RemU => {
-                    if b == 0 {
-                        return Err("WebAssembly i32.rem_u divided by zero".to_string());
-                    }
-                    ((a as u32) % (b as u32)) as i32
-                }
-                Instr::I32And => a & b,
-                Instr::I32Or => a | b,
-                Instr::I32Xor => a ^ b,
-                Instr::I32Shl => a.wrapping_shl(b as u32),
-                Instr::I32ShrS => a.wrapping_shr(b as u32),
-                Instr::I32ShrU => ((a as u32).wrapping_shr(b as u32)) as i32,
-                Instr::I32Rotl => a.rotate_left((b as u32) & 31),
-                Instr::I32Rotr => a.rotate_right((b as u32) & 31),
-                _ => unreachable!("non-i32 instruction"),
-            }
-        }
+        _ => unreachable!("non-i32 instruction"),
     };
     push_val(stack, Val::I32(out))
 }
@@ -3425,6 +3479,13 @@ struct ExecLabel {
     stack_height: usize,
 }
 
+#[derive(Default)]
+struct Calls {
+    callers: Vec<ExecFrame>,
+    depth: usize,
+}
+
+#[derive(Default)]
 struct ExecFrame {
     func_index: u32,
     locals: Vec<Val>,
@@ -4668,7 +4729,14 @@ impl<'a> Validator<'a> {
         }
         let align = reader.read_u32()?;
         let offset = reader.read_u32()?;
-        Ok((align, MemArg { offset }))
+        Ok((
+            align,
+            MemArg {
+                offset,
+                base: I32Input::Stack,
+                value: I32Input::Stack,
+            },
+        ))
     }
 
     fn validate_load(
@@ -4678,9 +4746,10 @@ impl<'a> Validator<'a> {
         result: ValueType,
         ctor: fn(MemArg) -> Instr,
     ) -> Result<(), String> {
-        let arg = self.read_memarg(reader, max_align)?;
+        let mut arg = self.read_memarg(reader, max_align)?;
         self.pop_expect(ValueType::I32)?;
         self.push_val(Some(result));
+        arg.base = self.i32_input();
         self.code.push(ctor(arg));
         Ok(())
     }
@@ -4692,9 +4761,13 @@ impl<'a> Validator<'a> {
         val_type: ValueType,
         ctor: fn(MemArg) -> Instr,
     ) -> Result<(), String> {
-        let arg = self.read_memarg(reader, max_align)?;
+        let mut arg = self.read_memarg(reader, max_align)?;
         self.pop_expect(val_type)?;
         self.pop_expect(ValueType::I32)?;
+        if val_type == ValueType::I32 {
+            arg.value = self.i32_input();
+            arg.base = self.i32_input();
+        }
         self.code.push(ctor(arg));
         Ok(())
     }
@@ -5006,25 +5079,32 @@ impl<'a> Validator<'a> {
                 self.code.push(Instr::LocalGet(index));
                 Ok(())
             }
-            0x21 => {
+            0x21 | 0x22 => {
                 let index = reader.read_u32()?;
                 let &ty = self
                     .locals
                     .get(index as usize)
-                    .ok_or_else(|| "WebAssembly local.set index is out of range".to_string())?;
+                    .ok_or_else(|| "WebAssembly local write index is out of range".to_string())?;
                 self.pop_expect(ty)?;
-                self.code.push(Instr::LocalSet(index));
-                Ok(())
-            }
-            0x22 => {
-                let index = reader.read_u32()?;
-                let &ty = self
-                    .locals
-                    .get(index as usize)
-                    .ok_or_else(|| "WebAssembly local.tee index is out of range".to_string())?;
-                self.pop_expect(ty)?;
-                self.push_val(Some(ty));
-                self.code.push(Instr::LocalTee(index));
+                let tee = opcode == 0x22;
+                if tee {
+                    self.push_val(Some(ty));
+                }
+                if let Some(Instr::I32Binary { output, .. }) = self.code.last_mut()
+                    && matches!(output, I32Output::Stack)
+                {
+                    *output = if tee {
+                        I32Output::Tee(index as u16)
+                    } else {
+                        I32Output::Set(index as u16)
+                    };
+                } else {
+                    self.code.push(if tee {
+                        Instr::LocalTee(index)
+                    } else {
+                        Instr::LocalSet(index)
+                    });
+                }
                 Ok(())
             }
             0x23 => {
@@ -5207,8 +5287,33 @@ impl<'a> Validator<'a> {
         Ok(())
     }
 
+    // only fold adjacent producers, never look past a control or side effect
+    fn i32_input(&mut self) -> I32Input {
+        let input = match self.code.last() {
+            Some(Instr::LocalGet(i)) => I32Input::Local(*i),
+            Some(Instr::I32Const(n)) => I32Input::Const(*n),
+            _ => return I32Input::Stack,
+        };
+        self.code.pop();
+        input
+    }
+
     #[inline(never)]
     fn decode_numeric(&mut self, opcode: u8) -> Result<(), String> {
+        if let Some(op) = decode_i32_binary(opcode) {
+            self.pop_expect(ValueType::I32)?;
+            self.pop_expect(ValueType::I32)?;
+            self.push_val(Some(ValueType::I32));
+            let right = self.i32_input();
+            let left = self.i32_input();
+            self.code.push(Instr::I32Binary {
+                op,
+                left,
+                right,
+                output: I32Output::Stack,
+            });
+            return Ok(());
+        }
         if let Some((param, result, instr)) = decode_unary_numeric(opcode) {
             return self.validate_unary(param, result, instr);
         }
@@ -5741,18 +5846,39 @@ fn decode_unary_numeric(opcode: u8) -> Option<(ValueType, ValueType, Instr)> {
     })
 }
 
+fn decode_i32_binary(opcode: u8) -> Option<I32Binary> {
+    Some(match opcode {
+        0x46 => I32Binary::Eq,
+        0x47 => I32Binary::Ne,
+        0x48 => I32Binary::LtS,
+        0x49 => I32Binary::LtU,
+        0x4a => I32Binary::GtS,
+        0x4b => I32Binary::GtU,
+        0x4c => I32Binary::LeS,
+        0x4d => I32Binary::LeU,
+        0x4e => I32Binary::GeS,
+        0x4f => I32Binary::GeU,
+        0x6a => I32Binary::Add,
+        0x6b => I32Binary::Sub,
+        0x6c => I32Binary::Mul,
+        0x6d => I32Binary::DivS,
+        0x6e => I32Binary::DivU,
+        0x6f => I32Binary::RemS,
+        0x70 => I32Binary::RemU,
+        0x71 => I32Binary::And,
+        0x72 => I32Binary::Or,
+        0x73 => I32Binary::Xor,
+        0x74 => I32Binary::Shl,
+        0x75 => I32Binary::ShrS,
+        0x76 => I32Binary::ShrU,
+        0x77 => I32Binary::Rotl,
+        0x78 => I32Binary::Rotr,
+        _ => return None,
+    })
+}
+
 fn decode_binary_numeric(opcode: u8) -> Option<(ValueType, ValueType, Instr)> {
     Some(match opcode {
-        0x46 => (ValueType::I32, ValueType::I32, Instr::I32Eq),
-        0x47 => (ValueType::I32, ValueType::I32, Instr::I32Ne),
-        0x48 => (ValueType::I32, ValueType::I32, Instr::I32LtS),
-        0x49 => (ValueType::I32, ValueType::I32, Instr::I32LtU),
-        0x4a => (ValueType::I32, ValueType::I32, Instr::I32GtS),
-        0x4b => (ValueType::I32, ValueType::I32, Instr::I32GtU),
-        0x4c => (ValueType::I32, ValueType::I32, Instr::I32LeS),
-        0x4d => (ValueType::I32, ValueType::I32, Instr::I32LeU),
-        0x4e => (ValueType::I32, ValueType::I32, Instr::I32GeS),
-        0x4f => (ValueType::I32, ValueType::I32, Instr::I32GeU),
         0x51 => (ValueType::I64, ValueType::I32, Instr::I64Eq),
         0x52 => (ValueType::I64, ValueType::I32, Instr::I64Ne),
         0x53 => (ValueType::I64, ValueType::I32, Instr::I64LtS),
@@ -5775,21 +5901,6 @@ fn decode_binary_numeric(opcode: u8) -> Option<(ValueType, ValueType, Instr)> {
         0x64 => (ValueType::F64, ValueType::I32, Instr::F64Gt),
         0x65 => (ValueType::F64, ValueType::I32, Instr::F64Le),
         0x66 => (ValueType::F64, ValueType::I32, Instr::F64Ge),
-        0x6a => (ValueType::I32, ValueType::I32, Instr::I32Add),
-        0x6b => (ValueType::I32, ValueType::I32, Instr::I32Sub),
-        0x6c => (ValueType::I32, ValueType::I32, Instr::I32Mul),
-        0x6d => (ValueType::I32, ValueType::I32, Instr::I32DivS),
-        0x6e => (ValueType::I32, ValueType::I32, Instr::I32DivU),
-        0x6f => (ValueType::I32, ValueType::I32, Instr::I32RemS),
-        0x70 => (ValueType::I32, ValueType::I32, Instr::I32RemU),
-        0x71 => (ValueType::I32, ValueType::I32, Instr::I32And),
-        0x72 => (ValueType::I32, ValueType::I32, Instr::I32Or),
-        0x73 => (ValueType::I32, ValueType::I32, Instr::I32Xor),
-        0x74 => (ValueType::I32, ValueType::I32, Instr::I32Shl),
-        0x75 => (ValueType::I32, ValueType::I32, Instr::I32ShrS),
-        0x76 => (ValueType::I32, ValueType::I32, Instr::I32ShrU),
-        0x77 => (ValueType::I32, ValueType::I32, Instr::I32Rotl),
-        0x78 => (ValueType::I32, ValueType::I32, Instr::I32Rotr),
         0x7c => (ValueType::I64, ValueType::I64, Instr::I64Add),
         0x7d => (ValueType::I64, ValueType::I64, Instr::I64Sub),
         0x7e => (ValueType::I64, ValueType::I64, Instr::I64Mul),
@@ -8241,6 +8352,23 @@ mod tests {
     }
 
     #[test]
+    fn terminating_a_worker_interrupts_a_computing_module_before_its_fuel_runs_out() {
+        let bytes = memory_module(
+            &[0, 1],
+            false,
+            &[("spin", &[], &[], vec![0x03, 0x40, 0x0c, 0, 0x0b])],
+        );
+        let error = std::thread::spawn(move || {
+            let m = Module::instantiate(&bytes).unwrap();
+            crate::shared_bytes::allow_blocking(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+            m.call_with_fuel("spin", &[], 20_000).unwrap_err()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(error, EXECUTION_STOPPED);
+    }
+
+    #[test]
     fn execution_fuel_traps_infinite_loops_and_recovers_cleanly() {
         let spin_body = vec![0x03, 0x40, 0x0c, 0x00, 0x0b]; // loop br 0 end
         let add_body = vec![0x20, 0x00, 0x41, 0x01, 0x6a]; // x + 1
@@ -9688,6 +9816,50 @@ mod tests {
     const I32: u8 = 0x7f;
     const I64: u8 = 0x7e;
     const SHARED_ONE_PAGE: [u8; 3] = [0x03, 1, 1];
+
+    #[test]
+    fn integer_inputs_and_writes_preserve_stack_order_across_control_boundaries() {
+        let inputs = |index, value| {
+            [
+                vec![0x20, index],
+                vec![0x41, value],
+                vec![0x02, I32, 0x20, index, 0x0b],
+            ]
+        };
+        let run = |code| {
+            let bytes = memory_module(&[0, 1], false, &[("f", &[I32, I32], &[I32], code)]);
+            let m = Module::instantiate(&bytes).unwrap();
+            m.call("f", &[Val::I32(19), Val::I32(7)]).unwrap()
+        };
+        for a in inputs(0, 19) {
+            for b in inputs(1, 7) {
+                for write in [
+                    vec![],
+                    vec![0x21, 0, 0x20, 0],
+                    vec![0x22, 1, 0x22, 0, 0x1a, 0x20, 1],
+                ] {
+                    let sub = [a.as_slice(), &b, &[0x6b], &write].concat();
+                    assert_eq!(run(sub), [Val::I32(12)]);
+                }
+                let store = [a.as_slice(), &b, &[0x36, 0, 3], &a, &[0x28, 0, 3]].concat();
+                assert_eq!(run(store), [Val::I32(7)]);
+            }
+        }
+    }
+
+    #[test]
+    fn reused_call_frames_reset_local_values_and_labels() {
+        let increment = body_bytes(&[(1, I32)], &[0x20, 0, 0x41, 1, 0x6a, 0x22, 0, 0x0f]);
+        let caller = body_bytes(&[], &[0x10, 0, 0x10, 0, 0x6a]);
+        let bytes = assemble(&[
+            section(1, &vec_bytes(&[func_type(&[], &[I32])])),
+            section(3, &[2, 0, 0]),
+            section(7, &vec_bytes(&[export_entry("sum", 0, 1)])),
+            section(10, &vec_bytes(&[increment, caller])),
+        ]);
+        let m = Module::instantiate(&bytes).unwrap();
+        assert_eq!(m.call("sum", &[]).unwrap(), [Val::I32(2)]);
+    }
 
     fn thread_funcs() -> Vec<TestFunc<'static>> {
         vec![
