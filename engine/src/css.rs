@@ -9071,11 +9071,58 @@ impl ClassKeys {
     }
 }
 
+#[derive(Debug, Default)]
+struct SelectorKeys {
+    classes: std::cell::OnceCell<ClassKeys>,
+    uses: std::cell::OnceCell<HashMap<String, KeyUse>>,
+}
+
+#[derive(Clone, Debug)]
+struct KeyGroup {
+    rules: Range<usize>,
+    scopes: Range<usize>,
+    frames: Range<usize>,
+    tries: Range<usize>,
+    cache: Rc<SelectorKeys>,
+}
+
+impl KeyGroup {
+    fn for_parts(sheet: &ParsedSheet, parts: &[Rc<ParsedSheet>]) -> Vec<Self> {
+        fn take(start: &mut usize, count: usize) -> Range<usize> {
+            let from = *start;
+            *start += count;
+            from..*start
+        }
+        let (mut rules, mut scopes, mut frames, mut tries) = (0, 0, 0, 0);
+        // hold the shared index before the previous sheet can leave the cache
+        let mut group = |part: &ParsedSheet| {
+            let mut last = part.keys.borrow_mut();
+            let cache = last.upgrade().unwrap_or_else(|| {
+                let fresh = Rc::default();
+                *last = Rc::downgrade(&fresh);
+                fresh
+            });
+            Self {
+                rules: take(&mut rules, part.rules.len()),
+                scopes: take(&mut scopes, part.scope_chains.len()),
+                frames: take(&mut frames, part.keyframes.len()),
+                tries: take(&mut tries, part.position_tries.len()),
+                cache,
+            }
+        };
+        // limit the number of lookups when a page inserts many tiny style tags
+        if (1..=32).contains(&parts.len()) {
+            parts.iter().map(|part| group(part)).collect()
+        } else {
+            vec![group(sheet)]
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct StylesheetIndexes {
+    keys: Vec<KeyGroup>,
     index: RuleIndex,
-    class_keys: std::cell::OnceCell<ClassKeys>,
-    key_uses: std::cell::OnceCell<HashMap<String, KeyUse>>,
     // whether a rule takes on what is painted around the element that holds the one it styles
     inherits_paint: std::cell::OnceCell<bool>,
     // indexed rules that declare a transition or an animation, checked before a full cascade
@@ -9240,7 +9287,7 @@ fn hover_uses(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<
                             classes: compound.classes.clone(),
                             subject: index + 1 == selector.parts.len(),
                         });
-                    } else if class.inner().into_iter().any(Selector::mentions_hover) {
+                    } else if class.inner().any(Selector::mentions_hover) {
                         return None;
                     }
                 }
@@ -9264,7 +9311,7 @@ fn hover_uses(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<
                                 classes: compound.classes.clone(),
                                 subject: false,
                             });
-                        } else if class.inner().into_iter().any(Selector::mentions_hover) {
+                        } else if class.inner().any(Selector::mentions_hover) {
                             return None;
                         }
                     }
@@ -9577,9 +9624,11 @@ fn asks_around_host(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> A
 }
 
 fn reads_marks(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> [bool; MARK_KEYS.len()] {
-    MARK_KEYS.map(|key| {
-        all_rule_selectors(rules, scope_chains).any(|selector| selector.mentions_mark(key))
-    })
+    let mut marks = [false; MARK_KEYS.len()];
+    for selector in all_rule_selectors(rules, scope_chains) {
+        selector.record_marks(&mut marks);
+    }
+    marks
 }
 
 // how far past an element's own subtree a change to its attributes can restyle, so a layout
@@ -11788,12 +11837,12 @@ impl Stylesheet {
         content_rules: &[usize],
         writing_rules: &[usize],
         container_name_rules: Option<&[usize]>,
+        keys: Vec<KeyGroup>,
     ) -> Rc<StylesheetIndexes> {
         Rc::new(StylesheetIndexes {
             index: RuleIndex::build(rules),
-            key_uses: std::cell::OnceCell::new(),
             inherits_paint: std::cell::OnceCell::new(),
-            class_keys: std::cell::OnceCell::new(),
+            keys,
             motion_index: RuleIndex::build_subset(rules, motion_rules),
             has_motion: !motion_rules.is_empty(),
             custom_prop_index: RuleIndex::build_subset(rules, custom_rules),
@@ -11808,13 +11857,22 @@ impl Stylesheet {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn from_parsed(parsed: ParsedSheet) -> Self {
-        Self::from_parsed_with(parsed, None)
+        Self::from_parsed_with(parsed, None, &[])
     }
 
     // with the indexes of a sheet of the same rules, where they are known
     #[cfg_attr(debug_assertions, inline(never))]
-    fn from_parsed_with(mut parsed: ParsedSheet, known: Option<Rc<StylesheetIndexes>>) -> Self {
+    fn from_parsed_with(
+        mut parsed: ParsedSheet,
+        known: Option<Rc<StylesheetIndexes>>,
+        parts: &[Rc<ParsedSheet>],
+    ) -> Self {
         parsed.rank_layers();
+        let keys = if known.is_none() {
+            KeyGroup::for_parts(&parsed, parts)
+        } else {
+            Vec::new()
+        };
         let ParsedSheet {
             rules,
             keyframes,
@@ -11937,6 +11995,7 @@ impl Stylesheet {
                 &content_rules,
                 &writing_rules,
                 container_name_rules.as_deref(),
+                keys,
             )
         });
         let has_logical_properties = rules.iter().any(|rule| {
@@ -12060,7 +12119,7 @@ impl Stylesheet {
         }
         let known = KEPT_INDEXES.with(|indexes| indexes.borrow().find(&kept));
         let fresh = known.is_none();
-        let sheet = Self::from_parsed_with(sheet, known);
+        let sheet = Self::from_parsed_with(sheet, known, &kept);
         if fresh {
             KEPT_INDEXES.with(|indexes| {
                 indexes
@@ -16299,7 +16358,7 @@ impl Stylesheet {
         let reads = |root: NodeId, slotted: bool, keys: &[String]| {
             self.shadow_sheet(document, root).is_some_and(|sheet| {
                 (!slotted || !sheet.slotted_selectors.is_empty())
-                    && keys.iter().any(|key| sheet.key_uses().contains_key(key))
+                    && keys.iter().any(|key| sheet.key_uses(key).next().is_some())
             })
         };
         for &(node, keys) in changes.values().flatten() {
@@ -17347,41 +17406,44 @@ impl Stylesheet {
         })
     }
 
-    fn class_keys(&self) -> &ClassKeys {
-        self.indexes.class_keys.get_or_init(|| {
-            let mut keys = ClassKeys::default();
-            for selector in all_rule_selectors(&self.rules, &self.scope_chains) {
-                selector.class_keys(&mut keys);
-            }
-            let reads_class = |decl: &Declaration| {
-                contains_ascii_ci(&decl.value, b"attr(") && contains_ascii_ci(&decl.value, b"class")
-            };
-            if (self.has_attr_functions
-                && self
-                    .rules
-                    .iter()
-                    .flat_map(|rule| rule.declarations.iter())
-                    .any(reads_class))
-                || self
-                    .keyframes
-                    .iter()
-                    .flat_map(|frames| &frames.stops)
-                    .flat_map(|stop| &stop.declarations)
-                    .any(reads_class)
-                || self
-                    .position_tries
-                    .iter()
-                    .flat_map(|rule| rule.declarations.iter())
-                    .any(reads_class)
-            {
-                keys.exact.insert("[class]".to_string());
-            }
-            keys
+    fn reads_class(&self, key: &str) -> bool {
+        self.indexes.keys.iter().any(|group| {
+            let keys = group
+                .cache
+                .classes
+                .get_or_init(|| self.class_keys_for(group));
+            keys.reads(key)
         })
     }
 
-    // true when every class change since `since` only repaints non-canvas elements (no layout,
-    // no shadow trees, no :has(), no sibling rules, no motion rules, no inherited paint)
+    fn class_keys_for(&self, group: &KeyGroup) -> ClassKeys {
+        let mut keys = ClassKeys::default();
+        for selector in all_rule_selectors(&self.rules[group.rules.clone()], &self.scope_chains) {
+            selector.class_keys(&mut keys);
+        }
+        let reads_class = |decl: &Declaration| {
+            contains_ascii_ci(&decl.value, b"attr(") && contains_ascii_ci(&decl.value, b"class")
+        };
+        if (self.has_attr_functions
+            && self.rules[group.rules.clone()]
+                .iter()
+                .flat_map(|rule| rule.declarations.iter())
+                .any(reads_class))
+            || self.keyframes[group.frames.clone()]
+                .iter()
+                .flat_map(|frames| &frames.stops)
+                .flat_map(|stop| &stop.declarations)
+                .any(reads_class)
+            || self.position_tries[group.tries.clone()]
+                .iter()
+                .flat_map(|rule| rule.declarations.iter())
+                .any(reads_class)
+        {
+            keys.exact.insert("[class]".to_string());
+        }
+        keys
+    }
+
     pub(crate) fn plain_bg_class_changes_only(
         &self,
         document: &Document,
@@ -17420,15 +17482,8 @@ impl Stylesheet {
                 }
                 let mut saw_paint = false;
                 for sheet in [self, ua] {
-                    let class_keys = sheet.class_keys();
-                    let uses = sheet.key_uses();
-                    for key in changed {
-                        if !class_keys.reads(key.as_str()) {
-                            continue;
-                        }
-                        let Some(used) = uses.get(key.as_str()) else {
-                            continue;
-                        };
+                    let keys = changed.iter().filter(|key| sheet.reads_class(key));
+                    for used in keys.flat_map(|key| sheet.key_uses(key)) {
                         if used.whole || used.beyond_paint {
                             return false;
                         }
@@ -17467,7 +17522,7 @@ impl Stylesheet {
                 if !saw_paint
                     && changed
                         .iter()
-                        .any(|key| self.class_keys().reads(key) || ua.class_keys().reads(key))
+                        .any(|key| self.reads_class(key) || ua.reads_class(key))
                 {
                     return false;
                 }
@@ -17495,7 +17550,7 @@ impl Stylesheet {
                 if changed[0] != "[class]"
                     || changed
                         .iter()
-                        .any(|key| self.class_keys().reads(key) || ua.class_keys().reads(key))
+                        .any(|key| self.reads_class(key) || ua.reads_class(key))
                     || document
                         .attribute(node, "style")
                         .is_some_and(|s| contains_ascii_ci(s, b"attr("))
@@ -17679,7 +17734,7 @@ impl Stylesheet {
                 };
                 let uses: Vec<&KeyUse> = [self, ua]
                     .iter()
-                    .flat_map(|sheet| keys.iter().filter_map(|key| sheet.key_uses().get(*key)))
+                    .flat_map(|sheet| keys.iter().flat_map(|key| sheet.key_uses(key)))
                     .collect();
                 let asks = |asker: &Asker| asker.asks(document, node, &changed);
                 let own = uses
@@ -17776,52 +17831,55 @@ impl Stylesheet {
     }
 
     // by the change keys selectors and attr() ask for
-    fn key_uses(&self) -> &HashMap<String, KeyUse> {
-        self.indexes.key_uses.get_or_init(|| {
-            let mut uses: HashMap<String, KeyUse> = HashMap::default();
-            for rule in &self.rules {
-                let paints = only_paints_a_box(rule);
-                let sizes = rule.declarations.iter().all(|decl| {
-                    matches!(
-                        decl.property.as_str(),
-                        "width"
-                            | "height"
-                            | "min-width"
-                            | "min-height"
-                            | "max-width"
-                            | "max-height"
-                    )
-                });
-                for selector in rule.selectors.iter() {
-                    let element = !selector_contains_pseudo_element(selector);
-                    selector.key_uses(&mut uses, paints && element, sizes && element);
-                }
-            }
-            let scopes = self.scope_chains.iter().flatten();
-            for selector in scopes.flat_map(|scope| scope.start.iter().chain(&scope.end).flatten())
-            {
-                let mut keys = std::collections::BTreeSet::new();
-                for part in &selector.parts {
-                    compound_keys(&part.compound, &mut keys);
-                }
-                for key in keys {
-                    uses.entry(key).or_default().whole = true;
-                }
-            }
-            let rules = self.rules.iter().flat_map(|rule| rule.declarations.iter());
-            let frames = self.keyframes.iter().flat_map(|frames| &frames.stops);
-            let tries = self.position_tries.iter();
-            for declaration in rules
-                .chain(frames.flat_map(|stop| &stop.declarations))
-                .chain(tries.flat_map(|rule| rule.declarations.iter()))
-                .filter(|declaration| declaration.property != "content")
-            {
-                for name in attr_names(&declaration.value) {
-                    uses.entry(format!("[{name}]")).or_default().whole = true;
-                }
-            }
-            uses
+    fn key_uses<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a KeyUse> {
+        self.indexes.keys.iter().filter_map(move |group| {
+            let uses = group.cache.uses.get_or_init(|| self.key_uses_for(group));
+            uses.get(key)
         })
+    }
+
+    fn key_uses_for(&self, group: &KeyGroup) -> HashMap<String, KeyUse> {
+        let mut uses: HashMap<String, KeyUse> = HashMap::default();
+        for rule in &self.rules[group.rules.clone()] {
+            let paints = only_paints_a_box(rule);
+            let sizes = rule.declarations.iter().all(|decl| {
+                matches!(
+                    decl.property.as_str(),
+                    "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
+                )
+            });
+            for selector in rule.selectors.iter() {
+                let element = !selector_contains_pseudo_element(selector);
+                selector.key_uses(&mut uses, paints && element, sizes && element);
+            }
+        }
+        let scopes = self.scope_chains[group.scopes.clone()].iter().flatten();
+        for selector in scopes.flat_map(|scope| scope.start.iter().chain(&scope.end).flatten()) {
+            let mut keys = std::collections::BTreeSet::new();
+            for part in &selector.parts {
+                compound_keys(&part.compound, &mut keys);
+            }
+            for key in keys {
+                uses.entry(key).or_default().whole = true;
+            }
+        }
+        let rules = self.rules[group.rules.clone()]
+            .iter()
+            .flat_map(|rule| rule.declarations.iter());
+        let frames = self.keyframes[group.frames.clone()]
+            .iter()
+            .flat_map(|frames| &frames.stops);
+        let tries = self.position_tries[group.tries.clone()].iter();
+        for declaration in rules
+            .chain(frames.flat_map(|stop| &stop.declarations))
+            .chain(tries.flat_map(|rule| rule.declarations.iter()))
+            .filter(|declaration| declaration.property != "content")
+        {
+            for name in attr_names(&declaration.value) {
+                uses.entry(format!("[{name}]")).or_default().whole = true;
+            }
+        }
+        uses
     }
 
     fn restyled_siblings(
@@ -21199,6 +21257,9 @@ fn compute_ancestor_bloom(parts: &[SelectorPart]) -> u128 {
 // may read any of them
 // the lowercased names of the attributes a value reads through attr()
 fn attr_names(value: &str) -> Vec<String> {
+    if !value.as_bytes().contains(&b'(') {
+        return Vec::new();
+    }
     let value = value.to_ascii_lowercase();
     let calls = value.split("attr(").skip(1);
     calls
@@ -21313,7 +21374,8 @@ impl CompoundSelector {
             PseudoClass::NthChild(..) | PseudoClass::NthLastChild(..) | PseudoClass::Has(_) => {
                 Around::Anything
             }
-            class => (class.inner().into_iter())
+            class => class
+                .inner()
                 .map(|selector| match &selector.parts[..] {
                     [part] => part.compound.asks_around(),
                     _ => Around::Anything,
@@ -21329,7 +21391,8 @@ impl CompoundSelector {
     fn mentions_host(&self) -> bool {
         self.pseudo_classes.iter().any(|class| {
             matches!(class, PseudoClass::Host(_))
-                || (class.inner().into_iter())
+                || class
+                    .inner()
                     .flat_map(|selector| &selector.parts)
                     .any(|part| part.compound.mentions_host())
         })
@@ -21341,8 +21404,7 @@ impl CompoundSelector {
                 attribute;
             name.eq_ignore_ascii_case("style")
         }) || self.pseudo_classes.iter().any(|class| {
-            matches!(class, PseudoClass::Empty)
-                || class.inner().into_iter().any(Selector::reads_unversioned)
+            matches!(class, PseudoClass::Empty) || class.inner().any(Selector::reads_unversioned)
         })
     }
 }
@@ -21500,12 +21562,7 @@ impl Selector {
                             SelectorReach::Siblings
                                 .max(of.iter().map(Selector::reach).max().unwrap_or_default())
                         }
-                        class => class
-                            .inner()
-                            .into_iter()
-                            .map(Selector::reach)
-                            .max()
-                            .unwrap_or_default(),
+                        class => class.inner().map(Selector::reach).max().unwrap_or_default(),
                     })
                     .fold(own, Ord::max)
             })
@@ -21534,7 +21591,6 @@ impl Selector {
                     !matches!(class, PseudoClass::Has(_))
                         && class
                             .inner()
-                            .into_iter()
                             .any(Selector::reads_unversioned_above)
                 })
         })
@@ -21552,29 +21608,30 @@ impl Selector {
     fn mentions_has(&self) -> bool {
         self.parts.iter().any(|part| {
             part.compound.pseudo_classes.iter().any(|class| {
-                matches!(class, PseudoClass::Has(_))
-                    || class.inner().into_iter().any(Selector::mentions_has)
+                matches!(class, PseudoClass::Has(_)) || class.inner().any(Selector::mentions_has)
             })
         })
     }
 
-    fn mentions_mark(&self, key: &str) -> bool {
-        self.parts.iter().any(|part| {
-            part.compound.pseudo_classes.iter().any(|class| {
-                class.mark_key() == Some(key)
-                    || class
-                        .inner()
-                        .into_iter()
-                        .any(|selector| selector.mentions_mark(key))
-            })
-        })
+    fn record_marks(&self, marks: &mut [bool; MARK_KEYS.len()]) {
+        for part in &self.parts {
+            for class in &part.compound.pseudo_classes {
+                if let Some(key) = class.mark_key()
+                    && let Some(index) = MARK_KEYS.iter().position(|&mark| mark == key)
+                {
+                    marks[index] = true;
+                }
+                for inner in class.inner() {
+                    inner.record_marks(marks);
+                }
+            }
+        }
     }
 
     fn mentions_hover(&self) -> bool {
         self.parts.iter().any(|part| {
             part.compound.pseudo_classes.iter().any(|class| {
-                matches!(class, PseudoClass::Hover)
-                    || class.inner().into_iter().any(Selector::mentions_hover)
+                matches!(class, PseudoClass::Hover) || class.inner().any(Selector::mentions_hover)
             })
         })
     }
@@ -21583,7 +21640,7 @@ impl Selector {
 impl CompoundSelector {
     fn has_complex_argument(&self) -> bool {
         self.pseudo_classes.iter().any(|class| {
-            class.inner().into_iter().any(|selector| {
+            class.inner().any(|selector| {
                 selector.parts.len() > 1
                     || selector
                         .parts
@@ -21753,20 +21810,20 @@ impl PseudoClass {
         }
     }
     // the selectors inside a functional pseudo-class
-    fn inner(&self) -> Vec<&Selector> {
-        match self {
+    fn inner(&self) -> impl Iterator<Item = &Selector> {
+        let (direct, relative): (&[Selector], &[RelativeSelector]) = match self {
             Self::NthChild(_, selectors)
             | Self::NthLastChild(_, selectors)
             | Self::Not(selectors)
             | Self::Is(selectors)
             | Self::Where(selectors)
-            | Self::Host(selectors) => selectors.iter().collect(),
-            Self::Has(selectors) => selectors
-                .iter()
-                .map(|relative| &relative.selector)
-                .collect(),
-            _ => Vec::new(),
-        }
+            | Self::Host(selectors) => (selectors, &[]),
+            Self::Has(selectors) => (&[], selectors),
+            _ => (&[], &[]),
+        };
+        direct
+            .iter()
+            .chain(relative.iter().map(|item| &item.selector))
     }
 
     fn matches(
@@ -23675,7 +23732,7 @@ fn selector_contains_pseudo_element(selector: &Selector) -> bool {
                 .compound
                 .pseudo_classes
                 .iter()
-                .any(|c| c.inner().into_iter().any(selector_contains_pseudo_element))
+                .any(|c| c.inner().any(selector_contains_pseudo_element))
     })
 }
 
@@ -25891,6 +25948,7 @@ struct RuleScope {
 // a text's rules, whose layers are ids into its layer names until they are ranked
 #[derive(Default)]
 struct ParsedSheet {
+    keys: RefCell<std::rc::Weak<SelectorKeys>>,
     rules: Vec<Rule>,
     next_order: usize,
     keyframes: Vec<Keyframes>,
@@ -43748,6 +43806,76 @@ mod tests {
                 .width,
             Length::Px(10.0)
         );
+    }
+
+    #[test]
+    fn selector_marks_include_nested_pseudo_classes_and_scope_boundaries() {
+        let sheet = Stylesheet::parse(
+            "@scope (:focus-within) to (:target) {
+                section:has(> input:is(:checked, :disabled)):not(:active) { color: red }
+            }",
+        )
+        .unwrap();
+        let read: Vec<_> = MARK_KEYS
+            .into_iter()
+            .zip(sheet.reads_marks)
+            .filter_map(|(mark, reads)| reads.then_some(mark))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                CHECKED_KEY,
+                DISABLED_KEY,
+                FOCUS_WITHIN_KEY,
+                ACTIVE_KEY,
+                TARGET_KEY
+            ]
+        );
+    }
+
+    #[test]
+    fn changing_one_sheet_keeps_the_other_sheets_selector_dependencies() {
+        let read = |tail| {
+            let parts = [".card { background: red }", tail];
+            let (sheet, errors) = Stylesheet::parse_parts(parts.map(Cow::Borrowed));
+            assert!(errors.is_empty(), "{errors:?}");
+            sheet
+        };
+        let first = read(".card em { color: blue }");
+        let key = "class:card";
+        let paint = first.key_uses(key).find(|u| !u.painted.is_empty()).unwrap();
+        assert!(first.key_uses(key).any(|u| !u.below.is_empty()));
+
+        let second = read(".card { height: 11px }");
+        assert!(second.key_uses(key).any(|u| std::ptr::eq(paint, u)));
+        assert!(second.key_uses(key).any(|u| !u.sized.is_empty()));
+        assert!(second.key_uses(key).all(|u| u.below.is_empty()));
+
+        let last = read("@scope (.frame) { .card { width: 2px } }");
+        KEPT_PARTS.with(|parts| *parts.borrow_mut() = KeptParts::default());
+        assert!(last.key_uses("class:frame").any(|u| u.whole));
+        assert!(last.key_uses(key).any(|u| !u.painted.is_empty()));
+        assert!(last.key_uses(key).any(|u| !u.sized.is_empty()));
+    }
+
+    #[test]
+    fn selector_keys_live_for_the_sheets_that_use_them() {
+        let read = |tail| {
+            let parts = ["p[class*=hot] { color: red }", tail];
+            Stylesheet::parse_parts(parts.map(Cow::Borrowed)).0
+        };
+        let first = read(".tile { height: 2px }");
+        assert!(first.reads_class("class:hotter"));
+        let keys = Rc::downgrade(&first.indexes.keys[0].cache);
+        let second = read(".other { height: 3px }");
+        drop(first);
+        KEPT_INDEXES.with(|indexes| *indexes.borrow_mut() = KeptIndexes::default());
+        assert_eq!(keys.strong_count(), 1);
+        assert!(second.reads_class("class:hotter"));
+        assert!(!second.reads_class("class:tile"));
+        assert!(second.reads_class("class:other"));
+        drop(second);
+        assert!(keys.upgrade().is_none());
     }
 
     #[test]
