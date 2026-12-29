@@ -7077,10 +7077,7 @@ impl ScriptRuntime {
         let current = self.location.borrow().clone();
         let mut replace_history = replace_history;
         if let Ok(url) = current.resolve(&reference) {
-            let without_fragment =
-                |url: &AppUrl| url.with_query_fragment(url.query(), "").to_string();
-            let same_document =
-                reference.contains('#') && without_fragment(&url) == without_fragment(&current);
+            let same_document = reference.contains('#') && url.same_resource(&current);
             replace_history |= self.replaces_entry(&url);
             if !same_document {
                 state.referrer = self.referrer_to(self.navigation.next.source, Some(&url));
@@ -7136,14 +7133,13 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let new = self.location.borrow().clone();
-        if old.fragment() == new.fragment() {
+        if old.same_fragment(&new) {
             return Ok(());
         }
         if scrolls {
             self.scroll_to_fragment()?;
         }
-        let page = |url: &AppUrl| url.to_string().split('#').next().map(str::to_string);
-        if page(old) != page(&new) {
+        if !old.same_resource(&new) {
             return Ok(());
         }
         self.schedule_native_task(Native::HashChange(Box::new((
@@ -8619,7 +8615,7 @@ impl ScriptRuntime {
             }
             // setting the fragment the location already has navigates nowhere
             Value::Location(_) if property == "hash" => {
-                let fragment = value_string.strip_prefix('#').unwrap_or(&value_string);
+                let fragment = crate::weburl::location_fragment(&value_string);
                 if self.location.borrow().fragment() != fragment {
                     self.request_location_navigation(format!("#{fragment}"), false)?;
                 }

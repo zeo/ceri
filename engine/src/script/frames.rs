@@ -1495,14 +1495,18 @@ impl ScriptRuntime {
             "port" => url.set_port(value),
             "pathname" => url.set_pathname(value),
             "search" => url.set_search(value),
-            "hash" => url.set_hash(value),
+            "hash" => {
+                if !url.set_location_hash(value) {
+                    return Ok(true);
+                }
+            }
             _ => return Ok(false),
         }
         if let Some((owner, _)) = self.frame_of_location(location) {
             let url = url.to_string();
             if name == "href" {
                 self.navigate_frame_address(owner, value, None)?;
-            } else if name != "hash" || url != address {
+            } else {
                 self.navigate_frame_address(owner, &url, None)?;
             }
         }
@@ -1525,7 +1529,7 @@ impl ScriptRuntime {
             return Ok(false);
         };
         let old = page.borrow().clone();
-        if old.origin() != url.origin() || old.path() != url.path() || old.query() != url.query() {
+        if !old.same_resource(url) {
             return Ok(false);
         }
         let id = frame.target;
@@ -1552,7 +1556,7 @@ impl ScriptRuntime {
         if !self.live_frame_target(owner, id) {
             return Ok(true);
         }
-        if url.fragment() != old.fragment() {
+        if !url.same_fragment(&old) {
             self.schedule_callback(
                 Value::builtin(Builtin::native(Native::Frame(FrameMethod::HashChange(
                     owner, id,
@@ -2669,7 +2673,7 @@ impl ScriptRuntime {
         frame.next = None;
         let url = entry.map(|page| {
             let page = page.borrow();
-            let url = page.with_query_fragment(page.query(), "");
+            let url = page.without_fragment();
             if let Some(handle) = frame.page_location() {
                 handle.replace(url);
                 handle.clone()

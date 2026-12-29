@@ -94,7 +94,7 @@ fn by_meta(document: &Document, root: NodeId) -> Option<&'static str> {
 }
 
 fn without_fragment(url: &AppUrl) -> String {
-    url.with_query_fragment(url.query(), "").to_string()
+    url.without_fragment().to_string()
 }
 
 // what a policy tells the document at to, or a srcdoc or blank one, of the one at from

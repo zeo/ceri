@@ -929,7 +929,7 @@ mod tests {
             &self,
             request: &ResourceRequest,
         ) -> Result<Option<ResourceResponse>, NavigationError> {
-            let url = request.url().with_query_fragment(request.url().query(), "");
+            let url = request.url().without_fragment();
             self.asked.borrow_mut().push((
                 url.to_string(),
                 request.is_top_level(),

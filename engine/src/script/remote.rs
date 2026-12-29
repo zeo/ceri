@@ -309,15 +309,13 @@ impl WindowLink {
     // one that came safely may not hold one that did not
     pub(crate) fn may_frame(self: &Rc<Self>, url: &AppUrl) -> Result<(), String> {
         let ancestors = self.with_ancestors();
-        let whole = |url: &AppUrl| url.with_query_fragment(url.query(), "").to_string();
         let mut pages = Vec::new();
         for link in &ancestors {
             pages.extend(link.page.borrow().clone());
         }
         let foreign = pages.iter().any(|page| page.origin() != url.origin());
         if ancestors.len() > MAX_DEPTH
-            || (foreign || ancestors.len() > 1)
-                && pages.iter().any(|page| whole(page) == whole(url))
+            || (foreign || ancestors.len() > 1) && pages.iter().any(|page| page.same_resource(url))
         {
             return Err(format!(
                 "Refused to frame '{url}' because it is already open around the frame."

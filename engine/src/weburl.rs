@@ -84,6 +84,15 @@ fn encode_into(out: &mut String, text: &str, set: EncodeSet) {
     }
 }
 
+pub(crate) fn location_fragment(value: &str) -> String {
+    let value = value.strip_prefix('#').unwrap_or(value);
+    if value.contains(['\t', '\n', '\r']) {
+        encoded(&value.replace(['\t', '\n', '\r'], ""), EncodeSet::Fragment)
+    } else {
+        encoded(value, EncodeSet::Fragment)
+    }
+}
+
 fn encoded(text: &str, set: EncodeSet) -> String {
     let mut out = String::new();
     encode_into(&mut out, text, set);
@@ -209,6 +218,10 @@ impl Url {
         self.query.as_deref()
     }
 
+    pub(crate) fn into_query_fragment(self) -> (Option<String>, Option<String>) {
+        (self.query, self.fragment)
+    }
+
     pub(crate) fn search(&self) -> String {
         match self.query.as_deref() {
             None | Some("") => String::new(),
@@ -315,19 +328,16 @@ impl Url {
     }
 
     pub(crate) fn set_hash(&mut self, value: &str) {
-        if value.is_empty() {
-            self.fragment = None;
-            return;
+        self.fragment = (!value.is_empty()).then(|| location_fragment(value));
+    }
+
+    pub(crate) fn set_location_hash(&mut self, value: &str) -> bool {
+        let input = location_fragment(value);
+        if self.fragment.as_deref().unwrap_or_default() == input {
+            return false;
         }
-        let mut url = self.clone();
-        url.fragment = Some(String::new());
-        if url.run(
-            value.strip_prefix('#').unwrap_or(value),
-            None,
-            Some(State::Fragment),
-        ) {
-            *self = url;
-        }
+        self.fragment = Some(input);
+        true
     }
 
     fn update(&mut self, value: &str, state: State) {

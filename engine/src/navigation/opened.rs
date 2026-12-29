@@ -295,7 +295,7 @@ mod tests {
             &self,
             request: &ResourceRequest,
         ) -> Result<Option<ResourceResponse>, NavigationError> {
-            let url = request.url().with_query_fragment(request.url().query(), "");
+            let url = request.url().without_fragment();
             let Some((policy, body)) = self.0.get(url.to_string().as_str()) else {
                 return Ok(None);
             };

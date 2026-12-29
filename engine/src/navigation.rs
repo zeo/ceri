@@ -80,8 +80,8 @@ pub struct AppUrl {
     files: bool,
     custom_origin: Option<String>,
     path: String,
-    query: String,
-    fragment: String,
+    query: Option<String>,
+    fragment: Option<String>,
 }
 
 impl AppUrl {
@@ -111,21 +111,31 @@ impl AppUrl {
         };
 
         let target = &remainder[authority_end..];
-        let (target, fragment) = target
-            .split_once('#')
-            .map_or((target, ""), |(target, fragment)| (target, fragment));
-        let (raw_path, query) = target
-            .split_once('?')
-            .map_or((target, ""), |(path, query)| (path, query));
+        let (target, fragment) = split_component(target, '#');
+        let (raw_path, query) = split_component(target, '?');
         let raw_path = if raw_path.is_empty() { "/" } else { raw_path };
 
         Ok(Self {
             files,
             custom_origin: None,
             path: decode_path(raw_path, files)?,
-            query: query.to_string(),
-            fragment: fragment.to_string(),
+            query,
+            fragment,
         })
+    }
+
+    fn from_url(url: crate::weburl::Url) -> Self {
+        let origin = url.origin();
+        // a server tells %2B from +, so a web address keeps its path as it was written
+        let path = url.pathname();
+        let (query, fragment) = url.into_query_fragment();
+        Self {
+            files: false,
+            custom_origin: Some(origin),
+            path,
+            query,
+            fragment,
+        }
     }
 
     fn extension_id(id: &str) -> bool {
@@ -142,13 +152,7 @@ impl AppUrl {
         if url.hostname() != id || url.port().is_some() {
             return None;
         }
-        Some(Self {
-            files: false,
-            custom_origin: Some(url.origin()),
-            path: url.pathname(),
-            query: url.query().unwrap_or_default().into(),
-            fragment: url.hash().strip_prefix('#').unwrap_or_default().into(),
-        })
+        Some(Self::from_url(url))
     }
 
     pub fn extension_script(id: &str, path: &str) -> Option<Self> {
@@ -161,13 +165,7 @@ impl AppUrl {
         let origin = format!("chrome-extension://{id}");
         let address = format!("{origin}/{}", encode_path(path, false));
         let url = crate::weburl::Url::parse(&address, None)?;
-        Some(Self {
-            files: false,
-            custom_origin: Some(origin),
-            path: url.pathname(),
-            query: String::new(),
-            fragment: String::new(),
-        })
+        Some(Self::from_url(url))
     }
 
     pub fn parse_web(input: &str) -> Result<Self, NavigationError> {
@@ -180,25 +178,7 @@ impl AppUrl {
         if parsed.hostname().is_empty() {
             return Err(NavigationError::InvalidUrl(input.to_string()));
         }
-        let origin = parsed.origin();
-        // a server tells %2B from +, so a web address keeps its path as it was written
-        let path = match parsed.pathname() {
-            path if path.is_empty() => "/".to_string(),
-            path => path,
-        };
-        let query = parsed.query().unwrap_or_default().to_string();
-        let fragment = parsed
-            .hash()
-            .strip_prefix('#')
-            .unwrap_or_default()
-            .to_string();
-        Ok(Self {
-            files: false,
-            custom_origin: Some(origin),
-            path,
-            query,
-            fragment,
-        })
+        Ok(Self::from_url(parsed))
     }
 
     // a file on this machine, which only a browser that opens local files navigates to and
@@ -218,16 +198,13 @@ impl AppUrl {
         if !path.starts_with('/') || path.starts_with("//") || path.contains(['\\', '\0']) {
             return Err(invalid());
         }
+        let (query, fragment) = parsed.into_query_fragment();
         Ok(Self {
             files: false,
             custom_origin: Some(LOCAL_ORIGIN.to_string()),
             path,
-            query: parsed.query().unwrap_or_default().to_string(),
-            fragment: parsed
-                .hash()
-                .strip_prefix('#')
-                .unwrap_or_default()
-                .to_string(),
+            query,
+            fragment,
         })
     }
 
@@ -328,11 +305,29 @@ impl AppUrl {
     }
 
     pub fn query(&self) -> &str {
-        &self.query
+        self.query.as_deref().unwrap_or_default()
     }
 
     pub fn fragment(&self) -> &str {
-        &self.fragment
+        self.fragment.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn same_resource(&self, other: &Self) -> bool {
+        self.files == other.files
+            && self.custom_origin == other.custom_origin
+            && self.path == other.path
+            && self.query == other.query
+    }
+
+    pub(crate) fn same_fragment(&self, other: &Self) -> bool {
+        self.fragment == other.fragment
+    }
+
+    pub(crate) fn without_fragment(&self) -> Self {
+        Self {
+            fragment: None,
+            ..self.clone()
+        }
     }
 
     pub fn with_query_fragment(
@@ -344,8 +339,8 @@ impl AppUrl {
             files: self.files,
             custom_origin: self.custom_origin.clone(),
             path: self.path.clone(),
-            query: query.into(),
-            fragment: fragment.into(),
+            query: Some(query.into()).filter(|s| !s.is_empty()),
+            fragment: Some(fragment.into()).filter(|s| !s.is_empty()),
         }
     }
 
@@ -388,17 +383,7 @@ impl AppUrl {
                 {
                     return Err(NavigationError::WrongOrigin);
                 }
-                return Ok(Self {
-                    files: false,
-                    custom_origin: self.custom_origin.clone(),
-                    path: resolved.pathname(),
-                    query: resolved.query().unwrap_or_default().to_string(),
-                    fragment: resolved
-                        .hash()
-                        .strip_prefix('#')
-                        .unwrap_or_default()
-                        .to_string(),
-                });
+                return Ok(Self::from_url(resolved));
             }
             if local && resolved.scheme() == "file" {
                 return Self::parse_local(&resolved.to_string());
@@ -408,12 +393,8 @@ impl AppUrl {
         if reference.contains("://") {
             return Self::parse(reference);
         }
-        let (target, fragment) = reference
-            .split_once('#')
-            .map_or((reference, ""), |(target, fragment)| (target, fragment));
-        let (raw_path, query, query_present) = target
-            .split_once('?')
-            .map_or((target, "", false), |(path, query)| (path, query, true));
+        let (target, fragment) = split_component(reference, '#');
+        let (raw_path, query) = split_component(target, '?');
         // the reference is still escaped, so the base joins it escaped too
         let base = encode_path(&self.path, self.files);
         let path = if raw_path.is_empty() {
@@ -438,16 +419,20 @@ impl AppUrl {
             files: self.files,
             custom_origin: None,
             path: resolve_reference_path(&path, self.files)?,
-            query: if query_present {
-                query.to_string()
-            } else if raw_path.is_empty() {
+            query: if raw_path.is_empty() && query.is_none() {
                 self.query.clone()
             } else {
-                String::new()
+                query
             },
-            fragment: fragment.to_string(),
+            fragment,
         })
     }
+}
+
+fn split_component(input: &str, separator: char) -> (&str, Option<String>) {
+    input
+        .split_once(separator)
+        .map_or((input, None), |(head, tail)| (head, Some(tail.to_string())))
 }
 
 fn has_http_scheme_prefix(input: &str) -> bool {
@@ -466,11 +451,11 @@ impl fmt::Display for AppUrl {
             false => encode_path(&self.path, self.files),
         };
         write!(formatter, "{}{path}", self.origin())?;
-        if !self.query.is_empty() {
-            write!(formatter, "?{}", self.query)?;
+        if let Some(query) = &self.query {
+            write!(formatter, "?{query}")?;
         }
-        if !self.fragment.is_empty() {
-            write!(formatter, "#{}", self.fragment)?;
+        if let Some(fragment) = &self.fragment {
+            write!(formatter, "#{fragment}")?;
         }
         Ok(())
     }
@@ -11620,6 +11605,39 @@ mod tests {
     }
 
     #[test]
+    fn empty_query_and_fragment_separators_survive_navigation() {
+        for base in [
+            "https://example.test/a",
+            "https://app.ceri.invalid/a",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/a",
+        ] {
+            let parse = |url: &str| {
+                AppUrl::parse_extension(url)
+                    .or_else(|| AppUrl::parse(url).ok())
+                    .unwrap_or_else(|| AppUrl::parse_web(url).unwrap())
+            };
+            let start = parse(base);
+            for end in ["?", "#", "?#", "?key#", "?#section"] {
+                let value = format!("{base}{end}");
+                let url = parse(&value);
+                assert_ne!(url, start);
+                assert_eq!(url.to_string(), value);
+                assert_eq!(start.resolve(end).unwrap(), url);
+                assert_eq!(url.resolve("").unwrap(), url.without_fragment());
+            }
+            assert_eq!(
+                start
+                    .resolve("?")
+                    .unwrap()
+                    .resolve("#")
+                    .unwrap()
+                    .to_string(),
+                format!("{base}?#")
+            );
+        }
+    }
+
+    #[test]
     fn parses_app_urls_without_a_loopback_authority() {
         let url = AppUrl::parse("HTTPS://APP.CERI.INVALID/docs/intro%2Ehtml?q=rust#top")
             .expect("app URL should parse");
@@ -21951,6 +21969,48 @@ b</code></pre>
     }
 
     #[test]
+    fn location_uses_an_empty_fragment_only_after_a_change() {
+        let mut resources = bundle(r#"<iframe src="/child"></iframe>"#);
+        resources
+            .insert("/child", "text/html", b"<p>page</p>".to_vec())
+            .unwrap();
+        let mut browser = Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(60).unwrap();
+        for window in ["window", "document.querySelector('iframe').contentWindow"] {
+            browser.evaluate_script(&format!("window.testWindow = {window}; window.changes = []; testWindow.addEventListener('hashchange', e => changes.push(e.newURL.split('/').pop()));")).unwrap();
+            let path = if window == "window" { "" } else { "child" };
+            for (input, expected) in [
+                ("#", ""),
+                ("s p", "#s%20p"),
+                ("s p", "#s%20p"),
+                ("", "#"),
+                ("#", "#"),
+            ] {
+                browser
+                    .evaluate_script(&format!("testWindow.location.hash='{input}'"))
+                    .unwrap();
+                browser.advance_time(20).unwrap();
+                let address = browser
+                    .evaluate_script(
+                        "testWindow.location.href.split('/').pop()+'|'+testWindow.location.hash",
+                    )
+                    .unwrap();
+                let hash = if expected == "#" { "" } else { expected };
+                assert_eq!(
+                    address,
+                    format!("{path}{expected}|{hash}"),
+                    "{window} {input}"
+                );
+            }
+            assert_eq!(
+                browser.evaluate_script("changes.join(',')").unwrap(),
+                format!("{path}#s%20p,{path}#")
+            );
+        }
+    }
+
+    #[test]
     fn fragment_links_scroll_in_place_and_fire_popstate_then_hashchange() {
         let page = r##"<style>* { margin: 0; padding: 0 } a, h2 { display: block; height: 20px }</style>
             <a id="l" href="#b">to b</a><a id="t" href="#">top</a><a id="tp" href="#top">top2</a>
@@ -21997,7 +22057,7 @@ b</code></pre>
              | same:2080:2 | pop:#n:null | named:2100:3 | hash:#b>#n:true | pop:#b:null \
              | repl:2080:3 | hash:#n>#b:true | pop:#%C3%A9:null | enc:2120 \
              | hash:#b>#%C3%A9:true | pop:#b:null | hash:#%C3%A9>#b:true | back:#b:2080 \
-             | pop:#top:null | top2:0 | hash:#b>#top:true | pop::null | top:0 | hash:#top>:true"
+             | pop:#top:null | top2:0 | hash:#b>#top:true | pop::null | top:0 | hash:#top>#:true"
         );
         assert!(
             run("https://app.ceri.invalid/#b")
