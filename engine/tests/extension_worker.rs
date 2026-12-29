@@ -260,6 +260,40 @@ fn message(worker: &mut ExtensionWorker, id: u64, message: &str) {
 }
 
 #[test]
+fn the_worker_reads_its_version_and_fresh_platform_values() {
+    let (mut worker, host) = classic(
+        r#"
+        const rt = browser.runtime;
+        rt.onMessage.addListener(async () => {
+            const info = await rt.getPlatformInfo();
+            const os = info.os, arch = info.arch;
+            info.os = "changed";
+            const answer = await new Promise(resolve => {
+                let synchronous = true;
+                const ret = chrome.runtime.getPlatformInfo(v => {
+                    resolve([synchronous, typeof ret, v.os === os, v.arch === arch]);
+                });
+                synchronous = false;
+            });
+            const invalid = [];
+            for (const bad of [() => rt.getPlatformInfo(3), () => rt.getVersion(null)]) {
+                try { bad(); } catch (e) { invalid.push(e.name); }
+            }
+            return [rt.getVersion(), Object.values(rt.PlatformOs).includes(os),
+                Object.values(rt.PlatformArch).includes(arch), answer, invalid];
+        });
+    "#,
+    );
+    message(&mut worker, 1, "platform");
+    assert_eq!(
+        host.responses.take(),
+        [
+            json!({"id":1, "value":["2",true,true,[false,"undefined",true,true],["TypeError","TypeError"]]})
+        ]
+    );
+}
+
+#[test]
 fn worker_messages_expand_once_and_escape_markup_before_substituting() {
     let code = r#"
         chrome.runtime.onMessage.addListener(() => {

@@ -31,6 +31,20 @@
     globalThis.chrome = {
         runtime: {
             id,
+            PlatformOs: {
+                MAC: "mac", WIN: "win", ANDROID: "android", CROS: "cros", LINUX: "linux", OPENBSD: "openbsd"
+            },
+            PlatformArch: {
+                ARM: "arm", ARM64: "arm64", X86_32: "x86-32", X86_64: "x86-64",
+                MIPS: "mips", MIPS64: "mips64", RISCV64: "riscv64"
+            },
+            PlatformNaclArch: {
+                ARM: "arm", X86_32: "x86-32", X86_64: "x86-64", MIPS: "mips", MIPS64: "mips64"
+            },
+            getVersion() {
+                if (arguments.length) throw new TypeError("Expected no arguments");
+                return JSON.parse(manifest).version;
+            },
             getManifest() { return JSON.parse(manifest); },
             getURL(path) {
                 if (typeof path !== "string") throw new TypeError("Expected a path");

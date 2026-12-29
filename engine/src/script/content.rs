@@ -389,7 +389,7 @@ impl ScriptRuntime {
                 self.socket_waker(),
             );
             if page.is_some() {
-                self.install_extension_api(include_str!("extension_api.js"), true)?;
+                self.install_privileged_api()?;
             }
             if storage {
                 self.install_extension_api(include_str!("content_storage.js"), true)?;
@@ -430,6 +430,35 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    fn extension_bridge() -> Vec<Value> {
+        vec![
+            Value::builtin(Builtin::CeriInvoke),
+            Value::builtin(Builtin::CeriListen),
+            Value::builtin(Builtin::CeriEmit),
+        ]
+    }
+
+    pub(super) fn install_privileged_api(&mut self) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let install = self.eval_script_value(include_str!("extension_api.js"))?;
+        let os = match std::env::consts::OS {
+            "windows" => "win",
+            "macos" => "mac",
+            other => other,
+        };
+        let arch = match std::env::consts::ARCH {
+            "x86" => "x86-32",
+            "x86_64" => "x86-64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let mut arguments = Self::extension_bridge();
+        arguments.push(Value::String(os.into()));
+        arguments.push(Value::String(arch.into()));
+        self.call(install, arguments)?;
+        Ok(())
+    }
+
     pub(crate) fn install_extension_api(
         &mut self,
         source: &str,
@@ -438,11 +467,7 @@ impl ScriptRuntime {
         let _heap = heap::enter(self.heap_id);
         let install = self.eval_script_value(source)?;
         let arguments = if connected {
-            vec![
-                Value::builtin(Builtin::CeriInvoke),
-                Value::builtin(Builtin::CeriListen),
-                Value::builtin(Builtin::CeriEmit),
-            ]
+            Self::extension_bridge()
         } else {
             Vec::new()
         };

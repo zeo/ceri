@@ -1373,7 +1373,8 @@ fn runtime_metadata_only_reaches_its_isolated_world() {
                 ScriptTiming::Idle,
                 "const api = chrome.runtime;
                  document.body.dataset.first = [api.id, api.getManifest().name, descriptor.name,
-                   api.getURL('/ui/icon.svg')].join();",
+                   api.getURL('/ui/icon.svg'), api.getVersion(), api.PlatformOs.WIN,
+                   typeof api.getPlatformInfo].join();",
             ),
             script(
                 "second",
@@ -1384,7 +1385,7 @@ fn runtime_metadata_only_reaches_its_isolated_world() {
     });
     assert_eq!(
         browser.evaluate_script("[document.body.dataset.first, document.body.dataset.second, typeof window.chrome, typeof window.descriptor].join('|')").unwrap(),
-        "first,first,changed,chrome-extension://first/ui/icon.svg|second|undefined|undefined"
+        "first,first,changed,chrome-extension://first/ui/icon.svg,1.0,win,undefined|second|undefined|undefined"
     );
 }
 

@@ -1,6 +1,17 @@
-(function(invoke, listen, emit) {
+(function(invoke, listen, emit, os, arch) {
     "use strict";
     const runtime = chrome.runtime;
+    runtime.getPlatformInfo = function(callback) {
+        if (arguments.length > 1 || (callback != null && typeof callback !== "function")) {
+            throw new TypeError("Expected an optional callback");
+        }
+        const info = { arch, os };
+        if (arch !== "riscv64" && os !== "android") info.nacl_arch = arch === "arm64" ? "arm" : arch;
+        const result = Promise.resolve(info);
+        if (callback == null) return result;
+        result.then(callback);
+    };
+
     function event(listeners, watch, filter) {
         return {
             addListener(fn, options) {
