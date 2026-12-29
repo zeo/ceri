@@ -191,6 +191,39 @@ mod tests {
     }
 
     #[test]
+    fn indexed_swizzles_select_one_component_for_reads_and_writes() {
+        let module = compile(
+            "#version 300 es\nprecision highp float; out vec4 color;
+             float weight(out vec2 v) { v = vec2(0.5); return 0.; }
+             float weight(float v) { return v; }
+             void grow(inout float v) { v += 0.25; }
+             void main() {
+                 vec4 a = vec4(0.0, 0.25, 0.5, 0.75);
+                 float before = weight(a.yx[0]);
+                 int i = 0;
+                 grow(a.wy[i++]);
+                 grow(a.yy[0]);
+                 color = vec4(before, a.y, a.w, float(i));
+             }",
+            Stage::Fragment,
+            &[],
+        )
+        .unwrap_or_else(|log| panic!("{log}"));
+        let textures = NoTextures;
+        let mut machine = module.machine(&module.initial, &textures);
+        module.run(&mut machine);
+        assert_eq!(
+            floats(&machine, module.outputs[0].slot, 4, 0),
+            [0.25, 0.5, 1.0, 1.0]
+        );
+
+        for target in ["v.xy[2]", "v.xx", "v.xxy.xy", "v.xx.xy"] {
+            let code = format!("void main() {{ vec3 v; {target} *= 2.0; }}");
+            assert!(compile(&code, Stage::Fragment, &[]).is_err(), "{target}");
+        }
+    }
+
+    #[test]
     fn modf_splits_a_number_into_its_whole_part_and_fraction() {
         let module = compile(
             "#version 300 es\nprecision highp float; out vec4 color; void main() { vec3 whole; vec2 part = modf(vec2(2.75, -1.5), whole.zx); color = vec4(part, whole.zx); }",

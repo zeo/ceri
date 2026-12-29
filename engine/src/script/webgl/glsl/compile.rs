@@ -286,6 +286,20 @@ struct Place {
     readonly: Option<String>,
 }
 
+impl Place {
+    fn readonly(&self) -> Option<&str> {
+        if let Some(picked) = &self.components
+            && picked
+                .iter()
+                .enumerate()
+                .any(|(i, item)| picked[..i].contains(item))
+        {
+            return Some("swizzle with repeated components");
+        }
+        self.readonly.as_deref()
+    }
+}
+
 pub(crate) struct Compiler {
     pub(crate) stage: Stage,
     pub(crate) version: u32,
@@ -799,9 +813,6 @@ impl Compiler {
             }
             ExprKind::Index(inner, index) => {
                 let mut place = self.place(inner)?;
-                if place.components.is_some() {
-                    return self.fail("cannot index a swizzle as an l-value");
-                }
                 let index_value = self.expression(index)?;
                 if !matches!(index_value.ty, Ty::Vec(Base::Int | Base::Uint, 1)) {
                     return self.fail("array index must be an integer");
@@ -824,7 +835,26 @@ impl Compiler {
                     if at < 0 || at as usize >= length {
                         return self.fail(format!("'[' : index {at} out of range"));
                     }
-                    place.base += at as usize * stride;
+                    let offset = place
+                        .components
+                        .take()
+                        .map_or(at as usize * stride, |picked| picked[at as usize]);
+                    place.base += offset;
+                } else if let Some(picked) = place.components.take() {
+                    // index a vector of component offsets once, before the value is read or written
+                    let reach = picked.iter().max().unwrap() + 1;
+                    let offsets: Vec<u32> = picked.into_iter().map(|n| n as u32).collect();
+                    let map = self.constant(Ty::Vec(Base::Int, length as u8), &offsets);
+                    let offset = self
+                        .load(Place {
+                            ty: INT,
+                            base: map.slot,
+                            dynamic: vec![(index_value, 1, length)],
+                            components: None,
+                            readonly: None,
+                        })
+                        .after(map.code);
+                    place.dynamic.push((offset, 1, reach));
                 } else {
                     place.dynamic.push((index_value, stride, length));
                 }
@@ -851,19 +881,11 @@ impl Compiler {
                     }
                     Ty::Vec(base, size) => {
                         let picked = self.swizzle(field, size)?;
-                        let unique = picked
-                            .iter()
-                            .enumerate()
-                            .all(|(index, item)| !picked[..index].contains(item));
-                        let mapped: Vec<usize> = match &place.components {
-                            Some(existing) => picked.iter().map(|&index| existing[index]).collect(),
-                            None => picked.clone(),
-                        };
-                        if !unique {
-                            place.readonly = Some(format!("{field} (repeated components)"));
-                        }
                         place.ty = Ty::Vec(base, picked.len() as u8);
-                        place.components = Some(mapped);
+                        place.components = Some(match &place.components {
+                            Some(existing) => picked.iter().map(|&index| existing[index]).collect(),
+                            None => picked,
+                        });
                         Ok(place)
                     }
                     other => self.fail(format!(
@@ -1140,7 +1162,7 @@ impl Compiler {
 
     fn assignment(&mut self, op: &'static str, target: &Expr, source: &Expr) -> Result<Value> {
         let place = self.place(target)?;
-        if let Some(name) = &place.readonly {
+        if let Some(name) = place.readonly() {
             return self.fail(format!(
                 "'{op}' : l-value required ({name} cannot be assigned)"
             ));
@@ -1192,7 +1214,7 @@ impl Compiler {
 
     fn increment(&mut self, op: &'static str, operand: &Expr, postfix: bool) -> Result<Value> {
         let place = self.place(operand)?;
-        if let Some(name) = &place.readonly {
+        if let Some(name) = place.readonly() {
             return self.fail(format!(
                 "'{op}' : l-value required ({name} cannot be modified)"
             ));
@@ -1649,7 +1671,7 @@ impl Compiler {
             // overloads of the same arity can disagree on the direction of an argument
             if modf || (out_parameter && Self::has_place(argument)) {
                 let place = self.place(argument)?;
-                if modf && let Some(name) = &place.readonly {
+                if modf && let Some(name) = place.readonly() {
                     return self.fail(format!("'{name}' : l-value required for an out parameter"));
                 }
                 let (reading, writing) = Self::split(place);
@@ -1693,7 +1715,10 @@ impl Compiler {
             for ((_, storage, _), place) in function.parameters.iter().zip(&mut places) {
                 if !matches!(storage, Storage::Out | Storage::InOut) {
                     *place = None;
-                } else if place.as_ref().is_none_or(|place| place.readonly.is_some()) {
+                } else if place
+                    .as_ref()
+                    .is_none_or(|place| place.readonly().is_some())
+                {
                     return self.fail(format!("'{name}' : l-value required for an out parameter"));
                 }
             }
