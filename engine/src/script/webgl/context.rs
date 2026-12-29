@@ -990,19 +990,12 @@ impl Context {
     }
 
     // a sub-rectangle of an existing level gets new texels
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sub_level_target(
+    pub(crate) fn sub_image(
         &mut self,
         target: u32,
         level: i32,
-        x: i32,
-        y: i32,
-        z: i32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        format: u32,
-        kind: u32,
+        [x, y, z]: [i32; 3],
+        [width, height, depth]: [i32; 3],
         three: bool,
     ) -> Option<(u32, usize, Format)> {
         let (id, face) = self.image_target(target, three)?;
@@ -1019,14 +1012,34 @@ impl Context {
             return None;
         };
         let existing_format = existing.format;
-        if (x + width) as u32 > existing.width
-            || (y + height) as u32 > existing.height
-            || (z + depth) as u32 > existing.depth
+        if x as u32 + width as u32 > existing.width
+            || y as u32 + height as u32 > existing.height
+            || z as u32 + depth as u32 > existing.depth
         {
             self.error(INVALID_VALUE);
             return None;
         }
         // the format and type must be ones an upload of this level's format could take
+        Some((id, face, existing_format))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sub_level_target(
+        &mut self,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        kind: u32,
+        three: bool,
+    ) -> Option<(u32, usize, Format)> {
+        let (id, face, existing_format) =
+            self.sub_image(target, level, [x, y, z], [width, height, depth], three)?;
         let sized = existing_format.internal;
         let valid = Format::upload(sized, format, kind, self.webgl2).is_ok()
             || Format::upload(existing_format.base, format, kind, self.webgl2)
@@ -2109,10 +2122,7 @@ impl Context {
             self.error(INVALID_OPERATION);
             return;
         }
-        let x0 = x.saturating_neg().max(0);
-        let y0 = y.saturating_neg().max(0);
-        let x1 = width.min((level.width as i32).saturating_sub(x));
-        let y1 = height.min((level.height as i32).saturating_sub(y));
+        let [x0, y0, x1, y1] = level.clip([x, y, width, height]);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -2131,45 +2141,15 @@ impl Context {
         }
     }
 
-    // copyTexImage2D and copyTexSubImage: a rectangle of the read buffer, with zeros where it
-    // reaches outside
-    pub(crate) fn copy_region(
-        &mut self,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        target: Format,
-    ) -> Option<Vec<[f32; 4]>> {
+    pub(crate) fn copy_source(&mut self, target: Format) -> Option<Level> {
         let level = self.pixel_source()?;
         if !level.format.is_color() || level.format.is_integer() != target.is_integer() {
             self.error(INVALID_OPERATION);
             return None;
         }
-        let mut texels = Vec::with_capacity((width.max(0) * height.max(0)) as usize);
-        for dy in 0..height {
-            for dx in 0..width {
-                let (sx, sy) = (x + dx, y + dy);
-                let inside =
-                    sx >= 0 && sy >= 0 && (sx as u32) < level.width && (sy as u32) < level.height;
-                let texel = if inside {
-                    level.texel(sx as u32, sy as u32, 0)
-                } else {
-                    [0.0; 4]
-                };
-                let texel = if level.format.kind == Kind::Srgb && target.kind != Kind::Srgb {
-                    texel.map(|value| value.clamp(0.0, 1.0))
-                } else {
-                    texel
-                };
-                texels.push(target.store(channels(RGBA, texel)));
-            }
-        }
-        Some(texels)
+        Some(level)
     }
 
-    // blitFramebuffer: color, depth and stencil from the read framebuffer to the draw one
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn blit(&mut self, source: [i32; 4], destination: [i32; 4], mask: u32, filter: u32) {
         if mask & !(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT | STENCIL_BUFFER_BIT) != 0
             || !matches!(filter, NEAREST | LINEAR)

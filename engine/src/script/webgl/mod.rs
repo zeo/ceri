@@ -1262,6 +1262,63 @@ mod tests {
     }
 
     #[test]
+    fn copying_part_of_a_frame_leaves_existing_pixels_outside_it_alone() {
+        let document = Rc::new(RefCell::new(
+            crate::dom::Document::parse("<body></body>").unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+            const gl = document.createElement('canvas').getContext('webgl2');
+            const t = gl.TEXTURE_2D;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+            function texture(size, data) {
+                const tex = gl.createTexture();
+                gl.bindTexture(t, tex);
+                gl.texImage2D(t, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+                return tex;
+            }
+            function attach(tex) {
+                gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, tex, 0);
+            }
+            const out = [];
+            function check() {
+                const data = new Uint8Array(36);
+                gl.readPixels(0, 0, 3, 3, gl.RGBA, gl.UNSIGNED_BYTE, data);
+                out.push(data.filter((_, i) => i % 4 === 0), gl.getError());
+            }
+            const src = texture(2, new Uint8Array([1,0,0,11,2,0,0,12,3,0,0,13,4,0,0,14]));
+            const dst = texture(3, new Uint8Array(36).fill(77));
+            attach(src);
+            gl.copyTexSubImage2D(t, 0, 0, 0, -1, -1, 3, 3);
+            attach(dst);
+            check();
+            attach(src);
+            gl.copyTexSubImage2D(t, 0, 1, 1, 1, 1, 2, 2);
+            attach(dst);
+            check();
+            attach(src);
+            gl.copyTexImage2D(t, 0, gl.RGBA8, -1, -1, 3, 3, 0);
+            attach(dst);
+            check();
+            attach(src);
+            gl.copyTexSubImage2D(t, -1, 0, 0, 0, 0, 2, 2);
+            out.push(gl.getError());
+            gl.copyTexSubImage2D(t, 0, 2147483647, 0, 0, 0, 2, 2);
+            out.push(gl.getError());
+            document.body.title = out.join('|');
+        "#,
+            )
+            .unwrap();
+        let body = document.borrow().body().unwrap();
+        assert_eq!(
+            document.borrow().attribute(body, "title").unwrap(),
+            "77,77,77,77,1,2,77,3,4|0|77,77,77,77,4,2,77,3,4|0|0,0,0,0,1,2,0,3,4|0|1281|1281"
+        );
+    }
+
+    #[test]
     fn pixel_transfers_respect_view_bounds_and_preserve_padding() {
         let document = Rc::new(RefCell::new(
             crate::dom::Document::parse("<body></body>").unwrap(),

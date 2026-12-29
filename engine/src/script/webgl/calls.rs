@@ -3095,15 +3095,15 @@ impl ScriptRuntime {
                 ) else {
                     return undefined;
                 };
-                let Some(texels) = gl.copy_region(x, y, width, height, format) else {
+                let Some(source) = gl.copy_source(format) else {
                     return undefined;
                 };
-                gl.store_level(
-                    id,
-                    face,
-                    level,
-                    Level::from_floats(format, width as u32, height as u32, 1, texels),
-                );
+                let Some(mut image) = Level::new(format, width as u32, height as u32, 1) else {
+                    gl.error(OUT_OF_MEMORY);
+                    return undefined;
+                };
+                image.copy_from(&source, [x, y, width, height], [0; 3]);
+                gl.store_level(id, face, level, image);
                 undefined
             }
             _ => unreachable!(),
@@ -3153,34 +3153,20 @@ impl ScriptRuntime {
                     self.gl_i32(arguments, 7 + shift)?,
                 );
                 let gl = &mut context.borrow_mut().gl;
-                let Some((id, face)) = gl.image_target(target, three) else {
-                    return undefined;
-                };
-                let Some(existing) = gl.textures[&id]
-                    .level(face, level.max(0) as usize)
-                    .map(|found| (found.format, found.width, found.height, found.depth))
+                let at = [xoffset, yoffset, zoffset];
+                let Some((id, face, format)) =
+                    gl.sub_image(target, level, at, [width, height, 1], three)
                 else {
-                    gl.error(INVALID_OPERATION);
                     return undefined;
                 };
-                if xoffset < 0
-                    || yoffset < 0
-                    || zoffset < 0
-                    || width < 0
-                    || height < 0
-                    || (xoffset + width) as u32 > existing.1
-                    || (yoffset + height) as u32 > existing.2
-                    || zoffset as u32 >= existing.3
-                {
-                    gl.error(INVALID_VALUE);
-                    return undefined;
-                }
-                let Some(texels) = gl.copy_region(x, y, width, height, existing.0) else {
+                let Some(source) = gl.copy_source(format) else {
                     return undefined;
                 };
-                gl.write_sub_level(
-                    id, face, level, xoffset, yoffset, zoffset, width, height, 1, &texels,
-                );
+                let texture = gl.textures.get_mut(&id).expect("bound");
+                let dest = texture.faces[face][level as usize]
+                    .as_mut()
+                    .expect("checked level");
+                dest.copy_from(&source, [x, y, width, height], at.map(|v| v as u32));
                 undefined
             }
             "compressedTexImage2D"

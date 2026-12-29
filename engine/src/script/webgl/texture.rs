@@ -497,7 +497,7 @@ pub(crate) fn nearest(value: f32) -> f32 {
 // the same for `floor`, of any number, as an integer
 #[inline]
 fn floor(value: f32) -> i64 {
-    let whole = value as i64;
+    let whole = (value as i64).min(i64::MAX - 1);
     whole.saturating_sub(i64::from(whole as f32 > value))
 }
 
@@ -749,6 +749,47 @@ impl Level {
     #[inline]
     pub(crate) fn texel(&self, x: u32, y: u32, z: u32) -> [f32; 4] {
         self.get(self.index(x, y, z))
+    }
+
+    pub(crate) fn clip(&self, [x, y, width, height]: [i32; 4]) -> [i32; 4] {
+        let x0 = x.saturating_neg().max(0);
+        let y0 = y.saturating_neg().max(0);
+        let x1 = width.min((self.width as i32).saturating_sub(x));
+        let y1 = height.min((self.height as i32).saturating_sub(y));
+        [x0, y0, x1, y1]
+    }
+
+    pub(crate) fn copy_from(&mut self, source: &Level, area: [i32; 4], [x, y, z]: [u32; 3]) {
+        let [sx, sy, ..] = area;
+        let [x0, y0, x1, y1] = source.clip(area);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let width = (x1 - x0) as usize;
+        let from = source.index((sx + x0) as u32, (sy + y0) as u32, 0);
+        let into = self.index(x + x0 as u32, y + y0 as u32, z);
+        let stride = self.width as usize;
+        let rows = (0..(y1 - y0) as usize)
+            .map(|row| (from + row * source.width as usize, into + row * stride));
+        if self.format.bits == [8; 4]
+            && let Some(src) = source.bytes()
+            && let Texels::Bytes(dst) = &mut self.texels
+            && self.format.kind == Kind::Unorm
+        {
+            for (a, b) in rows {
+                dst[b..b + width].copy_from_slice(&src[a..a + width]);
+            }
+        } else {
+            for (a, b) in rows {
+                for dx in 0..width {
+                    let mut texel = source.get(a + dx);
+                    if source.srgb() && !self.srgb() {
+                        texel = texel.map(|v| v.clamp(0.0, 1.0));
+                    }
+                    self.set(b + dx, self.format.store(texel));
+                }
+            }
+        }
     }
 
     pub(crate) fn fill(&mut self, value: [f32; 4]) {
@@ -1225,7 +1266,53 @@ pub(crate) fn cube_face(direction: [f32; 3]) -> (usize, f32, f32) {
     (face, (sc / major + 1.0) * 0.5, (tc / major + 1.0) * 0.5)
 }
 
+#[inline]
+fn blend_bytes(texels: &[[u8; 4]], positions: [usize; 4], fx: f32, fy: f32) -> [f32; 4] {
+    let [a, b, c, d] = positions.map(|at| texels[at]);
+    let (wx, wy) = (1.0 - fx, 1.0 - fy);
+    std::array::from_fn(|i| {
+        (a[i] as f32 / 255.0) * (wx * wy)
+            + (b[i] as f32 / 255.0) * (fx * wy)
+            + (c[i] as f32 / 255.0) * (wx * fy)
+            + (d[i] as f32 / 255.0) * (fx * fy)
+    })
+}
+
 impl Bound<'_> {
+    fn sample_color<const LINEAR_FILTER: bool>(
+        &self,
+        base: &Level,
+        texels: &[[u8; 4]],
+        coords: &[[f32; 4]; LANES],
+        out: &mut [[f32; 4]; LANES],
+    ) {
+        let w = base.width as f32;
+        let h = base.height as f32;
+        let edge = if LINEAR_FILTER { 1.0 } else { 0.0 };
+        for (dst, c) in out.iter_mut().zip(coords) {
+            let u = c[0] * w - edge * 0.5;
+            let v = c[1] * h - edge * 0.5;
+            if u >= 0.0 && u < w - edge && v >= 0.0 && v < h - edge {
+                let x = u as u32;
+                let y = v as u32;
+                let at = base.index(x, y, 0);
+                if LINEAR_FILTER {
+                    let next = at + base.width as usize;
+                    *dst = blend_bytes(
+                        texels,
+                        [at, at + 1, next, next + 1],
+                        u - x as f32,
+                        v - y as f32,
+                    );
+                } else {
+                    *dst = texels[at].map(|b| f32::from(b) / 255.0);
+                }
+            } else {
+                *dst = self.filter(base, LINEAR_FILTER, c[0], c[1], 0.0, false, None);
+            }
+        }
+    }
+
     fn shadow(kind: SamplerKind) -> bool {
         matches!(
             kind,
@@ -1327,18 +1414,9 @@ impl Bound<'_> {
             let [wrap_x, wrap_y, _] = self.params.wrap;
             let columns = [x0, x0 + 1].map(|x| wrap(x, level.width, wrap_x));
             let rows = [y0, y0 + 1].map(|y| level.index(0, wrap(y, level.height, wrap_y), z));
-            let unorm = unorm_table();
-            let mut sum = [0.0_f32; 4];
-            for (row, wy) in rows.into_iter().zip([1.0 - fy, fy]) {
-                for (column, wx) in columns.into_iter().zip([1.0 - fx, fx]) {
-                    let texel = texels[row + column as usize];
-                    let weight = wx * wy;
-                    for channel in 0..4 {
-                        sum[channel] += unorm[usize::from(texel[channel])] * weight;
-                    }
-                }
-            }
-            return sum;
+            let [x0, x1] = columns.map(|x| x as usize);
+            let [y0, y1] = rows;
+            return blend_bytes(texels, [y0 + x0, y0 + x1, y1 + x0, y1 + x1], fx, fy);
         }
         let corners = [
             (self.fetch_level(level, x0, y0, z), (1.0 - fx) * (1.0 - fy)),
@@ -1461,6 +1539,19 @@ impl Bound<'_> {
     ) {
         if !self.complete {
             *out = [self.unit_value(kind); LANES];
+            return;
+        }
+        // identical filters use the base level for every lane regardless of derivatives
+        if kind == SamplerKind::Two
+            && self.params.min_filter == self.params.mag_filter
+            && let Some(base) = self.texture.base()
+            && let Some(texels) = base.bytes()
+        {
+            if self.params.mag_filter == LINEAR {
+                self.sample_color::<true>(base, texels, coords, out);
+            } else {
+                self.sample_color::<false>(base, texels, coords, out);
+            }
             return;
         }
         let lambdas: [f32; LANES] = match lod {
@@ -1868,6 +1959,57 @@ pub(crate) fn pack_pixel(texel: [f32; 4], source: Format, format: u32, kind: u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_color_samples_match_individual_lookups_inside_and_across_edges() {
+        let mut texture = Texture::new();
+        texture.target = TEXTURE_2D;
+        let mut level = Level::new(Format::sized(RGBA8).unwrap(), 5, 3, 1).unwrap();
+        let TexelsMut::Bytes(bytes) = level.samples_mut() else {
+            unreachable!()
+        };
+        for (i, pixel) in bytes.iter_mut().enumerate() {
+            *pixel = [i as u8 * 17, i as u8 * 5, 255 - i as u8 * 7, 174];
+        }
+        texture.set_level(0, 0, level);
+        let mut samples = [[0.; 4]; LANES];
+        for filter in [NEAREST, LINEAR] {
+            for wrap in [CLAMP_TO_EDGE, REPEAT, MIRRORED_REPEAT] {
+                let bound = Bound {
+                    texture: &texture,
+                    params: Params {
+                        min_filter: filter,
+                        mag_filter: filter,
+                        wrap: [wrap; 3],
+                        ..Params::default()
+                    },
+                    complete: true,
+                    webgl2: true,
+                };
+                for i in -10..=30 {
+                    let s = i as f32 * 0.05;
+                    let coords = [
+                        [s, 0.5, 0., 0.],
+                        [0.83, s, 0., 0.],
+                        [1. - s, 1. - s, 0., 0.],
+                        [s, 0.13, 0., 0.],
+                    ];
+                    let levels = [-1., 0., 1., 2.];
+                    bound.sample(
+                        SamplerKind::Two,
+                        &coords,
+                        Lod::Explicit(levels),
+                        &mut samples,
+                    );
+                    for lane in 0..LANES {
+                        let expected =
+                            bound.sample_lane(SamplerKind::Two, coords[lane], levels[lane]);
+                        assert_eq!(samples[lane], expected);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn formats_round_and_sample() {
