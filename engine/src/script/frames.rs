@@ -350,6 +350,7 @@ impl ScriptRuntime {
     fn retire_realm(&mut self, realm: u16) {
         if let Some(extra) = &mut self.extra_realms[realm as usize - 1] {
             extra.retired = true;
+            self.retired_since_collection = self.retired_since_collection.saturating_add(1);
         }
         self.tasks.retain(|task| {
             !matches!(&task.callback, Value::Object(callback)
@@ -2909,6 +2910,23 @@ mod tests {
                 Some("undefined"),
                 "{page_policy}{frame_policy}"
             );
+        }
+    }
+
+    #[test]
+    fn discarded_frames_release_their_realms_between_batches() {
+        let (mut runtime, _) = page("<body></body>", "");
+        for _ in 0..2 {
+            runtime.execute(r#"
+                document.body.innerHTML = "<iframe srcdoc='<p>frame</p>'></iframe>".repeat(8);
+                for (const frame of document.querySelectorAll('iframe')) void frame.contentWindow.Array;
+            "#).unwrap();
+            assert!(runtime.extra_realms.iter().flatten().count() >= 8);
+            runtime.execute("document.body.innerHTML = ''").unwrap();
+            for _ in 0..3 {
+                runtime.advance_time(16).unwrap();
+            }
+            assert!(runtime.extra_realms.is_empty());
         }
     }
 

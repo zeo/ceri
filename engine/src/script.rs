@@ -1728,6 +1728,7 @@ pub struct ScriptRuntime {
     active_realm: u16,
     realm_slots: Vec<RealmSlot>,
     extra_realms: Vec<Option<ExtraRealm>>,
+    retired_since_collection: u8,
     has_proxies: bool,
     location: LocationHandle,
     history: HistoryHandle,
@@ -3359,6 +3360,7 @@ impl ScriptRuntime {
             active_realm: 0,
             realm_slots: Vec::new(),
             extra_realms: Vec::new(),
+            retired_since_collection: 0,
             has_proxies: false,
             location,
             history,
@@ -4698,6 +4700,9 @@ impl ScriptRuntime {
     }
 
     fn release_realms(&mut self, realms: &[u16]) {
+        if self.may_release_realms() {
+            self.retired_since_collection = 0;
+        }
         for &realm in realms {
             self.realm_slots[realm as usize] = None;
             self.extra_realms[realm as usize - 1] = None;
@@ -7286,7 +7291,12 @@ impl ScriptRuntime {
         self.pump_microphones()?;
         {
             let _profile = crate::profile::scope("script: cycles");
-            self.collect_if_due();
+            // retired frames can hold megabytes of built-ins well below the allocation threshold
+            if self.retired_since_collection >= 8 && self.outermost() && self.active_realm == 0 {
+                self.collect_garbage();
+            } else {
+                self.collect_if_due();
+            }
         }
         {
             let _profile = crate::profile::scope("script: audio");
@@ -19800,6 +19810,7 @@ impl ScriptRuntime {
             active_realm: _,
             realm_slots: _,
             extra_realms: _,
+            retired_since_collection: _,
             has_proxies: _,
             location: _,
             history: _,
