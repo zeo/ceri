@@ -623,7 +623,7 @@ mod tests {
         runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
             stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
             sheets: Vec::new(),
-            sheets_version: document.borrow().version(),
+            sheets_version: document.borrow().sheets_version(),
             unparsed_sheets: None,
             notes: Vec::new(),
             fonts: Rc::new(crate::font::FontSet::default()),

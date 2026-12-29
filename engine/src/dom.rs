@@ -831,6 +831,7 @@ pub struct Document {
     identity: Identity,
     // bumped by every change to the tree, an attribute or character data
     version: u64,
+    sheet_independent_writes: u64,
     // the stamp nodes written now are marked with, and whether anyone has read it
     stamp: u64,
     stamp_read: std::cell::Cell<bool>,
@@ -855,6 +856,7 @@ pub struct Document {
     // style and link elements allocated in this document so stylesheet scans skip the full dom
     sheet_candidates: Vec<NodeId>,
     // a short list avoids walking the whole page for a handful of controls and images
+    runtime_list_version: u64,
     runtime_candidates: Option<Vec<NodeId>>,
     // nodes that were created or lost their parent, so their owner can decide whether to free them
     orphans: Vec<NodeId>,
@@ -1116,6 +1118,7 @@ impl Document {
             root: std::cell::Cell::new(NodeId::new(0, 0)),
             identity: Identity(std::cell::Cell::new(next_stamp())),
             version: 0,
+            sheet_independent_writes: 0,
             stamp: next_stamp(),
             stamp_read: std::cell::Cell::new(false),
             selector_version: next_stamp(),
@@ -1126,6 +1129,7 @@ impl Document {
             changes_lost: 0,
             structural_stamp: 0,
             sheet_candidates: Vec::new(),
+            runtime_list_version: 0,
             runtime_candidates: Some(Vec::new()),
             orphans: Vec::new(),
             started_scripts: std::collections::HashSet::default(),
@@ -1453,6 +1457,7 @@ impl Document {
             false => Part::Whole,
         };
         self.mark(id, part)?;
+        self.runtime_list_version += 1;
         self.slots[id.index()].node.as_mut()
     }
 
@@ -1817,6 +1822,11 @@ impl Document {
 
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    pub(crate) fn sheets_version(&self) -> u64 {
+        // let every write invalidate the sheet list unless it is known to leave sources untouched
+        self.version - self.sheet_independent_writes
     }
 
     fn bump_view_transition_versions(&mut self) {
@@ -2305,6 +2315,7 @@ impl Document {
         self.note_selector_change(id, Box::new(["*".to_string()]));
         // the caller can change the name through the returned reference
         self.element_ids.take();
+        self.runtime_list_version += 1;
         self.runtime_candidates = None;
         self.has_images_or_media = true;
         self.has_select = true;
@@ -2542,8 +2553,10 @@ impl Document {
             None
         };
         let before = element.runtime_list();
+        let independent = element.leaves_sheets_alone(attribute);
         let result = edit(element);
         if element.runtime_list() != before {
+            self.runtime_list_version += 1;
             self.runtime_candidates = None;
             self.selector_version = next_stamp();
         }
@@ -2572,6 +2585,9 @@ impl Document {
                 && ((attribute == "dir" && new_value.is_some())
                     || (attribute == "style" && new_value.is_some_and(style_mentions_bidi)));
             self.version += 1;
+            if independent && element.leaves_sheets_alone(attribute) {
+                self.sheet_independent_writes += 1;
+            }
             let changed = (attribute != "style")
                 .then(|| attribute_change(attribute, old.as_deref(), new_value));
             self.mark_attribute(id, attribute);
@@ -3843,6 +3859,9 @@ impl Document {
             let changed =
                 (!is_style).then(|| attribute_change(attr_name, old.as_deref(), Some(new_str)));
             self.version += 1;
+            if element.leaves_sheets_alone(attr_name) {
+                self.sheet_independent_writes += 1;
+            }
             self.mark_attribute(id, attr_name);
             if mentions_bidi {
                 self.has_bidi_content = true;
@@ -4304,6 +4323,10 @@ impl Document {
             .filter_map(|node| self.element(node).map(|element| (node, element)))
     }
 
+    pub(crate) fn runtime_list_key(&self) -> (NodeId, u64, u64) {
+        (self.root(), self.identity(), self.runtime_list_version)
+    }
+
     pub(crate) fn runtime_lists(&self) -> [Vec<NodeId>; 6] {
         let mut lists: [Vec<NodeId>; 6] = Default::default();
         let mut collect = |node, element: &Element| {
@@ -4658,6 +4681,12 @@ impl Element {
     }
 
     // options, controls, canvases, videos, images and frames
+    fn leaves_sheets_alone(&self, attribute: &str) -> bool {
+        self.namespace == Namespace::Html
+            && (matches!(attribute, "class" | "style") || attribute.starts_with("data-"))
+            && !matches!(self.name.as_str(), "style" | "link")
+    }
+
     fn runtime_list(&self) -> Option<usize> {
         match self.name.as_str() {
             "option" => Some(0),
@@ -5054,6 +5083,30 @@ mod tests {
                     .is_some_and(|element| element.name == name)
             })
             .expect("element should exist")
+    }
+
+    #[test]
+    fn stylesheet_sources_outlive_unrelated_attribute_writes() {
+        let mut doc =
+            Document::parse("<style>p { color: red }</style><link rel=stylesheet><p>Hello</p>")
+                .unwrap();
+        let node = element_named(&doc, "p");
+        let style = element_named(&doc, "style");
+        let link = element_named(&doc, "link");
+        let before = doc.sheets_version();
+        doc.set_attribute(node, "class", "a".into());
+        doc.set_attribute(node, "data-x", "1".into());
+        doc.set_attribute(node, "style", "color:lime".into());
+        doc.remove_attribute(node, "class");
+        assert_eq!(doc.sheets_version(), before);
+        doc.set_attribute(link, "media", "print".into());
+        doc.set_attribute(node, "class", "b".into());
+        assert_ne!(doc.sheets_version(), before);
+        let before = doc.sheets_version();
+        let text = doc.children(style)[0];
+        assert!(doc.set_character_data(text, "p { color: blue }".into()));
+        doc.set_attribute(node, "class", "c".into());
+        assert_ne!(doc.sheets_version(), before);
     }
 
     #[test]

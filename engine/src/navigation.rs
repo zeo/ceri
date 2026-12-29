@@ -3945,7 +3945,7 @@ impl Browser {
         Rc::new(RefCell::new(LayoutInputs {
             stylesheet: Rc::new(stylesheet),
             sheets,
-            sheets_version: document.version(),
+            sheets_version: document.sheets_version(),
             unparsed_sheets: None,
             notes: Vec::new(),
             fonts: self.fonts.clone(),
@@ -9668,7 +9668,7 @@ pub(crate) fn refresh_stylesheet(
     base: &AppUrl,
     load: &SheetLoader<'_>,
 ) {
-    if inputs.borrow().sheets_version == document.version() {
+    if inputs.borrow().sheets_version == document.sheets_version() {
         return;
     }
     let mut inputs = inputs.borrow_mut();
@@ -9682,7 +9682,7 @@ pub(crate) fn refresh_stylesheet(
         })
         .collect::<Vec<_>>();
     let first = inputs.sheets_version == u64::MAX;
-    inputs.sheets_version = document.version();
+    inputs.sheets_version = document.sheets_version();
     let fonts_changed = document.script_fonts().1 != inputs.fonts_stamp;
     if (!first || document.content_css().is_empty())
         && inputs.sheets.len() == sources.len()

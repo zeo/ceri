@@ -1709,7 +1709,7 @@ impl Default for ViewportMetrics {
 }
 
 // the selector version the lists were found at, then the options and the form controls
-type ControlLists = (u64, Rc<[Vec<NodeId>; 6]>);
+type ControlLists = ((NodeId, u64, u64), Rc<[Vec<NodeId>; 6]>);
 
 // the selector version a disabled set was found at, and the set
 type DisabledControls = (u64, Shared<BTreeSet<NodeId>>);
@@ -5785,7 +5785,7 @@ impl ScriptRuntime {
 
     pub(crate) fn element_lists(&self) -> Rc<[Vec<NodeId>; 6]> {
         let document = self.document.borrow();
-        let version = document.selector_version();
+        let version = document.runtime_list_key();
         let mut controls = self.controls.borrow_mut();
         match controls.as_ref() {
             Some((found_at, lists)) if *found_at == version => lists.clone(),
@@ -20609,6 +20609,40 @@ mod tests {
         Rc::new(RefCell::new(
             Document::parse_markup(source).expect("document should parse"),
         ))
+    }
+
+    #[test]
+    fn element_lists_follow_membership_and_order_across_documents() {
+        let doc = document(&format!(
+            "<main><input id=a><input id=b><i id=c>{}</i></main>",
+            "<img>".repeat(65)
+        ));
+        let runtime = ScriptRuntime::new(doc.clone());
+        let find = |id| doc.borrow().find_element_by_id(id).unwrap();
+        let (a, b, c) = (find("a"), find("b"), find("c"));
+        let parent = doc.borrow().parent(a).unwrap();
+        let lists = runtime.element_lists();
+        assert_eq!(lists[4].len(), 65);
+        doc.borrow_mut().set_attribute(a, "class", "large".into());
+        doc.borrow_mut().set_attribute(b, "disabled", "".into());
+        assert!(Rc::ptr_eq(&lists, &runtime.element_lists()));
+        assert!(runtime.disabled_controls(&lists[1]).contains(&b));
+        let check = || assert_eq!(*runtime.element_lists(), doc.borrow().runtime_lists());
+        doc.borrow_mut().insert_before(parent, b, Some(a)).unwrap();
+        check();
+        doc.borrow_mut().insert_before(parent, a, Some(b)).unwrap();
+        check();
+        doc.borrow_mut().element_mut(c).unwrap().name = "textarea".into();
+        check();
+        doc.borrow_mut()
+            .edit_element(c, "class", |element| element.name = "canvas".into());
+        check();
+        let frame = doc.borrow_mut().parse_document("<video></video><input>");
+        check();
+        let home = doc.borrow().stand_at((frame, Document::new_identity()));
+        check();
+        doc.borrow().stand_at(home);
+        check();
     }
 
     struct StaticModuleLoader {
