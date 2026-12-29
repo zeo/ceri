@@ -69,7 +69,7 @@ impl ScriptRuntime {
         self.left = false;
         self.rests = false;
         self.set_content_active(true);
-        for world in &self.content_worlds {
+        for world in &mut self.content_worlds {
             world.runtime.set_content_active(true);
         }
         self.pending_navigation = None;
@@ -110,7 +110,7 @@ impl ScriptRuntime {
         self.script_dialogs = dialogs;
         if rests {
             self.set_content_active(false);
-            for world in &self.content_worlds {
+            for world in &mut self.content_worlds {
                 world.runtime.set_content_active(false);
             }
             self.hold_media();

@@ -185,6 +185,7 @@ impl ExtensionWorker {
             Vec::new()
         };
         commands.extend(super::content::extension_commands(manifest));
+        commands.extend(super::content::PORT_COMMANDS.map(String::from));
         commands.push("commands.getAll".to_string());
         let origin = url.origin().to_string();
         let capabilities = Capabilities::default().grant(Grant {
@@ -199,6 +200,7 @@ impl ExtensionWorker {
         }
         runtime.install_privileged_api()?;
         runtime.install_extension_api(include_str!("message_listener.js"), true)?;
+        runtime.install_extension_api(include_str!("ports.js"), true)?;
         runtime.install_browser_namespace()?;
         if module {
             runtime.execute_module_graph(source, url, None, &mut scripts.clone())?;
@@ -216,6 +218,7 @@ impl ExtensionWorker {
         if !matches!(
             name,
             "message"
+                | "port"
                 | "changed"
                 | "installed"
                 | "startup"

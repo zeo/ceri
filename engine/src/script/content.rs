@@ -45,6 +45,13 @@ fn file_range(value: &str, len: usize) -> Option<std::ops::Range<usize>> {
     (start < end).then_some(start..end)
 }
 
+pub(super) const PORT_COMMANDS: [&str; 4] = [
+    "port.connect",
+    "port.post",
+    "port.disconnect",
+    "port.decline",
+];
+
 pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
     let mut commands = vec![
         "network.fetch",
@@ -185,12 +192,14 @@ impl Drop for InjectionReply {
 }
 
 impl ScriptRuntime {
-    pub(super) fn set_content_active(&self, active: bool) {
+    pub(super) fn set_content_active(&mut self, active: bool) {
         for connection in self.content_connections.values() {
             let mut batch = connection.events.lock().unwrap();
             batch.resting = !active;
             if !active {
-                batch.messages.retain(|(name, _)| *name != "message");
+                batch
+                    .messages
+                    .retain(|(name, _)| !matches!(*name, "message" | "port"));
                 batch.bytes = batch
                     .messages
                     .iter()
@@ -202,6 +211,16 @@ impl ScriptRuntime {
                 channel.set_active(active);
             }
         }
+        if !active {
+            let realms = self.content_connections.keys().copied().collect::<Vec<_>>();
+            for realm in realms {
+                self.with_realm(realm, |runtime| {
+                    if let Err(error) = runtime.dispatch_host_event("port", r#"{"reset":true}"#) {
+                        runtime.report_exception(error);
+                    }
+                });
+            }
+        }
     }
 
     pub(super) fn pump_content_events(&mut self) -> Result<usize, ScriptError> {
@@ -210,6 +229,9 @@ impl ScriptRuntime {
             .iter()
             .filter_map(|(&realm, connection)| {
                 let mut batch = connection.events.lock().unwrap();
+                if batch.resting {
+                    return None;
+                }
                 let bridge = if realm == 0 {
                     &self.bridge
                 } else {
@@ -276,7 +298,7 @@ impl ScriptRuntime {
                 return false;
             };
             let mut batch = queue.lock().unwrap();
-            if batch.resting && name == "message" {
+            if batch.resting && matches!(name, "message" | "port") {
                 return false;
             }
             let empty = batch.messages.is_empty() && !batch.overflow;
@@ -301,7 +323,13 @@ impl ScriptRuntime {
         let client = crate::ContentScriptClient {
             document_id: document_id.to_owned(),
             changed: changed.clone(),
-            message: Arc::new(move |payload| enqueue("message", payload.to_string())),
+            message: Arc::new(move |payload| {
+                if let Some(packet) = payload.get("port") {
+                    enqueue("port", packet.to_string())
+                } else {
+                    enqueue("message", payload.to_string())
+                }
+            }),
         };
         let channel = match site {
             ClientSite::Extension(info) => provider.open_frame_channel(info, client),
@@ -374,6 +402,7 @@ impl ScriptRuntime {
             if let Some(manifest) = page {
                 commands.extend(extension_commands(manifest));
             }
+            commands.extend(PORT_COMMANDS.map(String::from));
             if messaging {
                 commands.push("sendMessage".to_string());
             }
@@ -399,6 +428,7 @@ impl ScriptRuntime {
             self.install_extension_api(include_str!("message_listener.js"), connected)?;
         }
         self.install_extension_api(include_str!("content_messaging.js"), connected && messaging)?;
+        self.install_extension_api(include_str!("ports.js"), connected)?;
         self.install_browser_namespace()
     }
 

@@ -18,6 +18,8 @@ struct Host {
     responses: RefCell<Vec<Value>>,
     subscriptions: RefCell<Vec<bool>>,
     read: RefCell<Option<CommandReply>>,
+    ports: RefCell<Vec<Value>>,
+    opening: RefCell<Option<CommandReply>>,
     command_reads: Cell<usize>,
     tab_events: RefCell<Vec<Value>>,
     reloads: RefCell<Vec<Value>>,
@@ -29,6 +31,17 @@ impl CommandRouter for Host {
         assert_eq!(call.window, ID);
         assert_eq!(call.origin, format!("chrome-extension://{ID}"));
         match call.command.as_str() {
+            "port.connect" | "port.post" | "port.disconnect" | "port.decline" => {
+                let payload: Value = serde_json::from_str(&call.payload).unwrap();
+                self.ports.borrow_mut().push(json!([call.command, payload]));
+                if call.command == "port.connect" {
+                    assert!(self.opening.replace(Some(reply)).is_none());
+                } else if call.command == "port.post" && payload["message"] == "busy" {
+                    reply.send(Err("queue full".into()));
+                } else {
+                    reply.send(Ok("null".into()));
+                }
+            }
             "get" => {
                 assert_eq!(call.payload, r#""theme""#);
                 assert!(self.read.replace(Some(reply)).is_none());
@@ -257,6 +270,119 @@ fn message(worker: &mut ExtensionWorker, id: u64, message: &str) {
     let request = json!({"id": id, "message": message, "sender": {"id": ID, "tab": {"id": 13}}});
     worker.dispatch("message", &request.to_string()).unwrap();
     worker.pump().unwrap();
+}
+
+#[test]
+fn port_messages_wait_for_open_and_cannot_follow_a_context_reset() {
+    for reset in [false, true] {
+        let (mut worker, host) = classic(
+            r#"
+                const channel = chrome.runtime.connect({name:"topic"});
+                const payload = {a:1};
+                channel.postMessage(payload);
+                payload.a++;
+                channel.disconnect();
+                channel.disconnect();
+            "#,
+        );
+        assert_eq!(
+            host.ports.take(),
+            [json!(["port.connect", {"id":1, "name":"topic"}])]
+        );
+        if reset {
+            worker.dispatch("port", r#"{"reset":true}"#).unwrap();
+        }
+        host.opening.take().unwrap().send(Ok("null".into()));
+        worker.pump().unwrap();
+        if reset {
+            assert!(host.ports.borrow().is_empty());
+        } else {
+            assert_eq!(
+                host.ports.take(),
+                [
+                    json!(["port.post", {"id":1, "message":{"a":1}}]),
+                    json!(["port.disconnect", {"id":1}]),
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_failed_port_post_closes_once_and_scopes_the_error_to_disconnect() {
+    let (mut worker, host) = classic(
+        r#"
+            const events = [];
+            const p = chrome.tabs.connect(9, {frameId:0, name:"read"});
+            p.onDisconnect.addListener(port => events.push([port === p, chrome.runtime.lastError.message]));
+            for (let i=0; i<32; ++i) p.postMessage("busy");
+            chrome.runtime.onMessage.addListener((_, sender, respond) => {
+                respond([events, typeof chrome.runtime.lastError]);
+            });
+        "#,
+    );
+    assert_eq!(
+        host.ports.take(),
+        [json!(["port.connect", {"id":1,"tabId":9,"frameId":0,"name":"read"}])]
+    );
+    host.opening.take().unwrap().send(Ok("null".into()));
+    worker.pump().unwrap();
+    worker.pump().unwrap();
+    message(&mut worker, 3, "result");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":3, "value":[[[true, "queue full"]], "undefined"]})]
+    );
+    let calls = host.ports.take();
+    assert!(calls.len() > 1 && calls.len() <= 33);
+    assert!(
+        calls[..calls.len() - 1]
+            .iter()
+            .all(|item| item[0] == "port.post")
+    );
+    assert_eq!(calls.last(), Some(&json!(["port.disconnect", {"id":1}])));
+}
+
+#[test]
+fn extension_ports_require_a_listener_and_close_at_the_other_end() {
+    let (mut worker, host) = classic(
+        r#"
+            const events = [];
+            function connected(port) {
+                events.push([port.name, port.sender.frameId]);
+                port.onMessage.addListener((text, from) => {
+                    if (port === from) port.postMessage(text);
+                });
+                port.onDisconnect.addListener(from => {
+                    events.push([port === from, typeof chrome.runtime.lastError]);
+                });
+                chrome.runtime.onConnect.removeListener(connected);
+            }
+            chrome.runtime.onConnect.addListener(connected);
+            chrome.runtime.onMessage.addListener((_, sender, respond) => respond(events));
+        "#,
+    );
+    for packet in [
+        json!({"id":-1, "open":true, "name":"page", "sender":{"frameId":2}}),
+        json!({"id":-2, "open":true, "name":"other", "sender":{"frameId":3}}),
+        json!({"id":-1, "message":42}),
+        json!({"id":-1, "disconnect":true}),
+        json!({"id":-1, "message":"late"}),
+    ] {
+        worker.dispatch("port", &packet.to_string()).unwrap();
+    }
+    message(&mut worker, 4, "result");
+    assert_eq!(
+        host.ports.take(),
+        [
+            json!(["port.decline", {"id":-2}]),
+            json!(["port.post", {"id":-1, "message":42}]),
+        ]
+    );
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":4, "value":[["page",2],[true,"undefined"]]})]
+    );
 }
 
 #[test]
