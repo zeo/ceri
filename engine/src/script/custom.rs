@@ -148,6 +148,20 @@ impl ScriptRuntime {
         elements
     }
 
+    pub(super) fn transfer_definitions(&mut self, old: NodeId, new: NodeId) {
+        for definition in &mut self.custom_definitions {
+            if definition.root == old {
+                definition.root = new;
+            }
+        }
+        let waiting: Vec<_> = self
+            .when_defined
+            .extract_if(|(root, _), _| *root == old)
+            .map(|((_, name), promise)| ((new, name), promise))
+            .collect();
+        self.when_defined.extend(waiting);
+    }
+
     pub(super) fn has_form_associated(&self) -> bool {
         self.custom_definitions
             .iter()

@@ -2230,6 +2230,7 @@ impl ScriptRuntime {
 
     fn enter_nested_run(&mut self) {
         if self.nested_runs == 0 {
+            self.entry_realm = self.active_realm;
             if self.extension_page {
                 self.set_step_limit(Some(super::workers::EXTENSION_STEPS));
             } else if self.interrupted

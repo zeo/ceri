@@ -2745,10 +2745,11 @@ fn blank_frame_scripts_start_before_parent_access_and_do_not_repeat_on_open() {
         <script>
           events.push("parent");
           var doc=document.getElementById("box").contentDocument;
-          events.push("access " + doc.defaultView.starts);
+          events.push("access " + doc.defaultView.starts + " " + doc.readyState);
           doc.open();
           doc.write("<script>parent.events.push('inline ' + globalThis.starts)<\/script>");
           doc.close();
+        events.push("closed " + doc.readyState);
         </script>"#;
     let mut browser = Browser::with_resource_provider(Default::default(), Rc::new(Site(html)))
         .with_web_mode(true)
@@ -2759,7 +2760,7 @@ fn blank_frame_scripts_start_before_parent_access_and_do_not_repeat_on_open() {
     }
     assert_eq!(
         browser.evaluate_script("events.join(',')").unwrap(),
-        "start loading,parent,access 1,inline 1,idle 1"
+        "start loading,parent,access 1 interactive,inline 1,closed complete,idle 1"
     );
     assert!(
         browser.console_logs().is_empty(),
@@ -2792,6 +2793,73 @@ fn blank_frame_scripts_start_before_parent_access_and_do_not_repeat_on_open() {
             .unwrap(),
         "11"
     );
+    assert!(
+        browser.console_logs().is_empty(),
+        "{:?}",
+        browser.console_logs()
+    );
+}
+
+#[test]
+fn written_documents_keep_their_world_and_expose_the_callers_address() {
+    struct Early;
+    impl ContentScripts for Early {
+        fn for_page(&self, _: &AppUrl) -> (u64, Vec<ContentScript>) {
+            (1, vec![])
+        }
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn navigation_revision(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn for_child(&self, _: &AppUrl, _: &AppUrl, _: &str, _: u64) -> Vec<ContentScript> {
+            vec![script(
+                "listen",
+                ScriptTiming::Start,
+                r#"
+                const oldLocation = location, root = document;
+                root.addEventListener("test",()=>root.body.setAttribute("listener","old"));
+                window.addEventListener("test",()=>root.body.setAttribute("window","old"));
+                setTimeout(()=>root.body.setAttribute("seen",[root===document,oldLocation===location,oldLocation.href,root.URL].join(" ")),150);
+            "#,
+            )]
+        }
+    }
+
+    let mut browser=Browser::with_resource_provider(Default::default(),Rc::new(Site(
+        r#"<body><iframe></iframe><iframe srcdoc="<body>inline"></iframe><iframe src="/next?old#here"></iframe>"#,
+    ))).with_web_mode(true).with_content_scripts(Arc::new(Early));
+    browser.navigate("https://example.test/?abc#top").unwrap();
+    for _ in 0..4 {
+        browser.advance_time(15).unwrap();
+    }
+    assert_eq!(
+        browser
+            .evaluate_script(
+                r#"
+        Array.from(document.querySelectorAll('iframe'),f=>{
+            const w=f.contentWindow,d=w.document,loc=w.location; w.eval('void 0');
+            d.open();
+            d.write('<!doctype html><body>fresh</body>');
+            d.close();
+            d.dispatchEvent(new Event('test'));
+            w.dispatchEvent(new Event('test'));
+            return [d.URL,loc===w.location,loc.pathname,loc.search,loc.hash].join(' ');
+        }).join('|')
+    "#
+            )
+            .unwrap(),
+        ["https://example.test/?abc true / ?abc "; 3].join("|")
+    );
+
+    browser.advance_time(250).unwrap();
+    assert_eq!(browser.evaluate_script(r#"
+        Array.from(document.querySelectorAll('iframe'),f=>{
+            const b=f.contentDocument.body;
+            return [b.hasAttribute("listener"),b.hasAttribute("window"),b.getAttribute("seen")].join(' ');
+        }).join('|')
+    "#).unwrap(),["false false true true https://example.test/?abc https://example.test/?abc";3].join("|"));
     assert!(
         browser.console_logs().is_empty(),
         "{:?}",

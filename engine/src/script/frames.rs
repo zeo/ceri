@@ -98,6 +98,7 @@ impl Delegation {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameProgress {
+    Writing,
     Queued,
     Loading,
     WaitingForChildren,
@@ -115,9 +116,10 @@ pub(super) struct FrameWindow {
     pub(super) inner: ObjectHandle,
     connection: u32,
     pub(super) target: u32,
-    url: &'static str,
-    // a location over the page's address, or an object that names the url above
-    pub(super) location: Value,
+    initial: bool,
+    about: Option<&'static str>,
+    page: Option<LocationHandle>,
+    pub(super) location: std::cell::OnceCell<Value>,
     policy: Option<String>,
     pub(super) referrer: Referrer,
     next: Option<FrameLoad>,
@@ -129,6 +131,8 @@ pub(super) struct FrameWindow {
     scripts: bool,
     parent: Option<NodeId>,
     progress: FrameProgress,
+    firing_load: bool,
+    mute_load: bool,
     automatic: Option<Vec<crate::ContentScript>>,
     ready: Rc<Cell<&'static str>>,
     // its document was told that it is being left
@@ -154,15 +158,14 @@ impl FrameWindow {
     }
 
     pub(super) fn page_location(&self) -> Option<&LocationHandle> {
-        match &self.location {
-            Value::Location(location) => Some(location),
-            _ => None,
-        }
+        self.page.as_ref()
     }
 
     fn address(&self) -> String {
-        self.page_location()
-            .map_or_else(|| self.url.to_string(), |page| page.borrow().to_string())
+        self.page_location().map_or_else(
+            || self.about.expect("a frame address").to_string(),
+            |page| page.borrow().to_string(),
+        )
     }
 }
 
@@ -214,7 +217,8 @@ pub(super) enum FrameMethod {
     Fetch(NodeId, u32),
     HashChange(NodeId, u32),
     Location(NodeId, u32),
-    Href(NodeId, u32),
+    LocationPart(NodeId, u32, &'static str),
+    SetLocationPart(NodeId, u32, &'static str),
     Navigate(NodeId, u32),
     Reload(NodeId, u32),
     PushState(NodeId, u32),
@@ -253,10 +257,7 @@ impl ScriptRuntime {
             return;
         }
         for node in frames.into_iter().rev() {
-            if self.navigation_watch.is_some()
-                && (!self.frame_can_open(node)
-                    || self.document.borrow().frame_hosts.contains(&node))
-            {
+            if !self.frame_can_open(node) || self.document.borrow().frame_hosts.contains(&node) {
                 continue;
             }
             if let Err(error) = self.navigate_frame(node) {
@@ -307,10 +308,10 @@ impl ScriptRuntime {
         }
     }
 
-    fn discard_frame(&mut self, owner: NodeId) {
+    fn discard_frame(&mut self, owner: NodeId, keep_window: bool) {
         if let Some(frame) = self.frame_windows.remove(&owner) {
             for world in &mut self.content_worlds {
-                world.runtime.discard_frame(owner);
+                world.runtime.discard_frame(owner, false);
             }
             if frame.link.frame_count() != 0 && !frame.foreign {
                 let children: Vec<_> = self
@@ -328,21 +329,25 @@ impl ScriptRuntime {
             frame.link.set_frames(Vec::new());
             let id = frame.target;
             self.forget_frame_focus(owner, frame.document.as_ref().map(|handle| handle.id));
-            self.held_targets.remove(&id);
-            if frame.document.is_some()
-                && (frame.link.is_closed() || frame.page_window().is_closed())
-            {
-                // the old proxy can still be the target of an event after removal
-                self.event_targets.insert(id, frame.window.downgrade());
-            } else {
-                self.event_targets.remove(&id);
+            if !keep_window {
+                self.held_targets.remove(&id);
+                if frame.document.is_some()
+                    && (frame.link.is_closed() || frame.page_window().is_closed())
+                {
+                    // the old proxy can still be the target of an event after removal
+                    self.event_targets.insert(id, frame.window.downgrade());
+                } else {
+                    self.event_targets.remove(&id);
+                }
+                self.event_listeners.remove(&ListenerTarget::Object(id));
             }
-            self.event_listeners.remove(&ListenerTarget::Object(id));
             if let Some((realm, document)) = frame.realm.zip(frame.document) {
-                self.retire_realm(realm);
-                self.forget_definitions(document.id);
                 self.quiet_document(document.id);
-                self.move_wrappers(document.id, realm, 0);
+                if !keep_window {
+                    self.retire_realm(realm);
+                    self.forget_definitions(document.id);
+                    self.move_wrappers(document.id, realm, 0);
+                }
             }
             self.orphan_recheck_at = 0;
         }
@@ -354,7 +359,7 @@ impl ScriptRuntime {
             link.close();
             self.forget_remote(&link);
         }
-        self.discard_frame(owner);
+        self.discard_frame(owner, false);
     }
 
     // what was focused in a document that is gone hears nothing of it; an iframe that only shows
@@ -580,12 +585,13 @@ impl ScriptRuntime {
             return Ok(());
         }
         let request = source.request.take();
-        let (blank, fragment) = {
+        let (blank, fragment, initial) = {
             let document = self.document.borrow();
             let src = document.attribute(owner, "src").unwrap_or_default().trim();
             (
                 src.is_empty() || src.eq_ignore_ascii_case("about:blank"),
                 src.contains('#'),
+                !document.frame_hosts.contains(&owner),
             )
         };
         if fragment
@@ -598,9 +604,15 @@ impl ScriptRuntime {
         self.install_frame(owner, source, None, blank, None)?;
         if let Some(request) = request {
             self.request_frame(owner, FrameLoad::Page(Box::new(request), referrer));
-        } else if blank && self.navigation_watch.is_some() && !self.starting_child_scripts {
-            // a parent can write into a blank page before its queued load
+        } else if blank
+            && initial
+            && !self.starting_child_scripts
+            && let Some(frame) = self.frame_windows.get(&owner)
+            && frame.document.is_some()
+        {
+            let id = frame.target;
             self.start_frame_scripts(owner);
+            self.settle_frame_stream(owner, id, false)?;
         }
         Ok(())
     }
@@ -929,13 +941,56 @@ impl ScriptRuntime {
         self.leave_frame(owner);
         let parent = self.frame_of_node(owner);
         let retained = self.document.borrow_mut().frame_hosts.remove(&owner);
+        let policy = if self.web_mode {
+            let container = parent.map_or(&self.link, |node| &self.frame_windows[&node].link);
+            let origin = container.origin();
+            let document = self.document.borrow();
+            let rules = document.attribute(owner, "allow").unwrap_or_default();
+            let allowed = !source.opaque
+                && Delegation::parse(rules, &origin, Some(&origin))
+                    .iter()
+                    .find(|it| it.feature == "cross-origin-isolated")
+                    .is_none_or(|it| it.reaches(&origin));
+            container
+                .policy
+                .borrow()
+                .child(&origin, page.as_ref(), allowed)
+        } else {
+            self.policy.clone()
+        };
+        let initial = self
+            .frame_windows
+            .get(&owner)
+            .filter(|frame| {
+                retained
+                    && load_pending
+                    && frame.initial
+                    && !frame.foreign
+                    && !source.opaque
+                    && frame.document.is_some()
+                    && !frame.link.is_closed()
+                    && frame.link.sandbox() == source.sandbox
+                    && frame.link.policy.borrow().isolated == policy.isolated
+                    && page
+                        .as_ref()
+                        .is_none_or(|page| page.url.origin() == self.location.borrow().origin())
+            })
+            .map(|frame| {
+                (
+                    frame.inner.clone(),
+                    frame.realm,
+                    frame.location.clone(),
+                    frame.custom_registry.clone(),
+                    frame.document.as_ref().map(|root| root.id),
+                )
+            });
         let previous = self
             .frame_windows
             .get(&owner)
             .filter(|_| retained)
             .map(|frame| (frame.connection, frame.window.clone(), frame.link.clone()));
         if retained {
-            self.discard_frame(owner);
+            self.discard_frame(owner, initial.is_some());
         } else if let Some(old) = self.frame_windows.get(&owner) {
             let old_parent = old.parent;
             self.close_frame(owner);
@@ -951,7 +1006,16 @@ impl ScriptRuntime {
             });
             Some(self.node_handle(root))
         };
-        let inner = self.new_event_target(self.intrinsics.dom.prototype("Window"));
+        let (inner, realm, location, custom_registry, old_document) =
+            initial.unwrap_or_else(|| {
+                (
+                    self.new_event_target(self.intrinsics.dom.prototype("Window")),
+                    None,
+                    Default::default(),
+                    Value::Undefined,
+                    None,
+                )
+            });
         let ObjectClass::EventTarget(id) = inner.borrow().class else {
             unreachable!()
         };
@@ -964,25 +1028,7 @@ impl ScriptRuntime {
             (id, self.new_frame_proxy(owner, id), link)
         });
         link.set_sandbox(source.sandbox);
-        if self.web_mode {
-            let container = parent.map_or(&self.link, |node| &self.frame_windows[&node].link);
-            let origin = container.origin();
-            let document = self.document.borrow();
-            let rules = document.attribute(owner, "allow").unwrap_or_default();
-            let allowed = !source.opaque
-                && Delegation::parse(rules, &origin, Some(&origin))
-                    .iter()
-                    .find(|it| it.feature == "cross-origin-isolated")
-                    .is_none_or(|it| it.reaches(&origin));
-            link.policy.replace(
-                container
-                    .policy
-                    .borrow()
-                    .child(&origin, page.as_ref(), allowed),
-            );
-        } else {
-            link.policy.replace(self.policy.clone());
-        }
+        link.policy.replace(policy);
         if let Some(page) = &page {
             link.show(&page.url);
         } else {
@@ -1009,11 +1055,25 @@ impl ScriptRuntime {
             watch.commit(url, "auto_subframe", false);
         }
         let (url, policy) = page.map_or((None, None), |page| (Some(page.url), page.policy));
-        let location = match url {
-            Some(url) => Value::Location(Rc::new(RefCell::new(url))),
-            None => self.about_location(owner, id, source.url()),
-        };
-        self.frame_globals(owner, id, &inner, document.as_ref());
+        let about = url.is_none().then(|| source.url());
+        let page = url.map(|url| Rc::new(RefCell::new(url)));
+        if let Some((old, root)) = old_document.zip(document.as_ref()) {
+            self.transfer_definitions(old, root.id);
+            inner.borrow_mut().define(
+                "document".into(),
+                Property {
+                    slot: Slot::Data(Value::Element(root.clone())),
+                    writable: false,
+                    enumerable: true,
+                    configurable: true,
+                },
+            );
+            if let Some(realm) = realm {
+                self.move_wrappers(root.id, 0, realm);
+            }
+        } else {
+            self.frame_globals(owner, id, &inner, document.as_ref());
+        }
         if load_pending {
             self.schedule_native_task(Native::Frame(FrameMethod::Load(owner, id)));
         }
@@ -1033,7 +1093,9 @@ impl ScriptRuntime {
                 inner,
                 connection,
                 target: id,
-                url: source.url(),
+                initial: !load_pending && !retained && document.is_some(),
+                about,
+                page,
                 location,
                 policy,
                 referrer: source.referrer,
@@ -1041,12 +1103,14 @@ impl ScriptRuntime {
                 sealed_srcdoc: if source.opaque { source.srcdoc } else { None },
                 loaded_at: self.document.borrow().change_stamp(),
                 document,
-                realm: None,
-                custom_registry: Value::Undefined,
+                realm,
+                custom_registry,
                 scripts: source.scripts,
                 parent,
                 ready: Rc::new(Cell::new(if load_pending { "loading" } else { "complete" })),
                 automatic: None,
+                firing_load: false,
+                mute_load: false,
                 progress: if load_pending {
                     FrameProgress::Queued
                 } else {
@@ -1061,6 +1125,14 @@ impl ScriptRuntime {
                 reported_selection: None,
             },
         );
+        if let Some(realm) = realm {
+            let prototype = self.intrinsics_of(realm).ranges.selection.clone();
+            self.frame_windows[&owner]
+                .selection
+                .object
+                .borrow_mut()
+                .set_prototype(Some(prototype));
+        }
         if !retained {
             self.name_frames(parent);
         }
@@ -1202,13 +1274,7 @@ impl ScriptRuntime {
         let link = WindowLink::within(parent, owner, source.link.name());
         link.set_sandbox(source.link.sandbox());
         link.policy.replace(source.link.policy.borrow().clone());
-        let location = if let Some(page) = source.page_location() {
-            link.show(&page.borrow());
-            Value::Location(page.clone())
-        } else {
-            link.show(&self.location.borrow());
-            self.about_location(owner, id, source.url)
-        };
+        link.show(&source.page_location().unwrap_or(&self.location).borrow());
         self.frame_globals(owner, id, &inner, Some(&document));
         self.frame_windows.insert(
             owner,
@@ -1221,8 +1287,10 @@ impl ScriptRuntime {
                 inner,
                 connection: id,
                 target: id,
-                url: source.url,
-                location,
+                initial: false,
+                about: source.about,
+                page: source.page.clone(),
+                location: Default::default(),
                 policy: source.policy.clone(),
                 referrer: source.referrer.clone(),
                 next: None,
@@ -1235,6 +1303,8 @@ impl ScriptRuntime {
                 parent: source.parent,
                 ready: source.ready.clone(),
                 automatic: None,
+                firing_load: false,
+                mute_load: false,
                 progress: FrameProgress::Complete,
                 left: false,
                 markup_scripts: Vec::new(),
@@ -1249,22 +1319,11 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    fn about_location(&self, owner: NodeId, id: u32, url: &str) -> Value {
+    fn about_location(&self, owner: NodeId, id: u32) -> Value {
         let method =
             |method, name: &str, length| self.native_function(Native::Frame(method), name, length);
         let navigate = FrameMethod::Navigate(owner, id);
         let location = self.object_from_entries(vec![
-            ("protocol".into(), Value::String("about:".into())),
-            ("origin".into(), Value::String("null".into())),
-            ("host".into(), Value::String("".into())),
-            ("hostname".into(), Value::String("".into())),
-            ("port".into(), Value::String("".into())),
-            (
-                "pathname".into(),
-                Value::String(url.trim_start_matches("about:").into()),
-            ),
-            ("search".into(), Value::String("".into())),
-            ("hash".into(), Value::String("".into())),
             ("assign".into(), method(navigate, "assign", 1)),
             ("replace".into(), method(navigate, "replace", 1)),
             (
@@ -1273,22 +1332,39 @@ impl ScriptRuntime {
             ),
             (
                 "toString".into(),
-                method(FrameMethod::Href(owner, id), "toString", 0),
+                method(FrameMethod::LocationPart(owner, id, "href"), "toString", 0),
             ),
         ]);
         if let Value::Object(object) = &location {
-            object.borrow_mut().define(
-                "href".into(),
-                Property {
-                    slot: Slot::accessor(
-                        Some(method(FrameMethod::Href(owner, id), "get href", 0)),
-                        Some(method(navigate, "set href", 1)),
-                    ),
-                    writable: false,
-                    enumerable: true,
-                    configurable: false,
-                },
-            );
+            let mut object = object.borrow_mut();
+            for name in [
+                "href", "protocol", "origin", "host", "hostname", "port", "pathname", "search",
+                "hash",
+            ] {
+                let get = method(
+                    FrameMethod::LocationPart(owner, id, name),
+                    &format!("get {name}"),
+                    0,
+                );
+                let set = match name {
+                    "href" => Some(method(navigate, "set href", 1)),
+                    "origin" => None,
+                    _ => Some(method(
+                        FrameMethod::SetLocationPart(owner, id, name),
+                        &format!("set {name}"),
+                        1,
+                    )),
+                };
+                object.define(
+                    name.into(),
+                    Property {
+                        slot: Slot::accessor(Some(get), set),
+                        writable: false,
+                        enumerable: true,
+                        configurable: false,
+                    },
+                );
+            }
         }
         location
     }
@@ -1648,7 +1724,7 @@ impl ScriptRuntime {
         let frame = self.frame_windows.get(&owner)?;
         let root = frame.document.as_ref()?.id;
         if frame.page_location().is_none()
-            && frame.url == "about:blank"
+            && frame.about == Some("about:blank")
             && self
                 .document
                 .borrow()
@@ -1738,7 +1814,7 @@ impl ScriptRuntime {
             return self.content_security_policy();
         };
         let frame = &self.frame_windows[&owner];
-        let mut policies = if frame.parent.is_some() && frame.page_location().is_none() {
+        let mut policies = if frame.parent.is_some() && frame.about.is_some() {
             self.script_policies(owner)
         } else {
             self.content_security_policy()
@@ -2013,7 +2089,7 @@ impl ScriptRuntime {
     pub(super) fn frame_is_loading(&self, owner: NodeId, id: u32) -> bool {
         self.live_frame_target(owner, id) && {
             let frame = &self.frame_windows[&owner];
-            frame.next.is_none() && !frame.left
+            frame.progress == FrameProgress::Loading && frame.next.is_none() && !frame.left
         }
     }
 
@@ -2214,9 +2290,7 @@ impl ScriptRuntime {
             if let Some(page) = frame.page_location() {
                 return Some(page.borrow().clone());
             }
-            if !matches!(frame.url, "about:blank" | "about:srcdoc") {
-                return None;
-            }
+            frame.about?;
             let Some(parent) = frame.parent else {
                 return Some(self.location.borrow().clone());
             };
@@ -2259,11 +2333,9 @@ impl ScriptRuntime {
     }
 
     fn load_frame(&mut self, owner: NodeId, id: u32) -> Result<(), ScriptError> {
-        let Some(frame) = self
-            .frame_windows
-            .get_mut(&owner)
-            .filter(|frame| frame.target == id && frame.next.is_none())
-        else {
+        let Some(frame) = self.frame_windows.get_mut(&owner).filter(|frame| {
+            frame.target == id && frame.next.is_none() && frame.progress == FrameProgress::Queued
+        }) else {
             return Ok(());
         };
         frame.progress = FrameProgress::Loading;
@@ -2285,6 +2357,12 @@ impl ScriptRuntime {
             let mut automatic = frame.automatic.take().unwrap_or_default();
             if !self.frame_is_loading(owner, id) {
                 return Ok(());
+            }
+            if self.has_custom_elements() {
+                self.upgrade_tree(root)?;
+                if !self.frame_is_loading(owner, id) {
+                    return Ok(());
+                }
             }
             if self.document.borrow().has_iframes {
                 self.prepare_frame_trees(&[root]);
@@ -2320,7 +2398,10 @@ impl ScriptRuntime {
             if !self.frame_is_loading(owner, id) {
                 return Ok(());
             }
-            self.set_frame_readiness(owner, "interactive")?;
+            let parsed = self.frame_windows[&owner].ready.get() != "loading";
+            if !parsed {
+                self.set_frame_readiness(owner, "interactive")?;
+            }
             for node in deferred {
                 if !self.frame_is_loading(owner, id) {
                     return Ok(());
@@ -2331,16 +2412,8 @@ impl ScriptRuntime {
                 return Ok(());
             }
             self.run_document_scripts(&mut automatic, Some((owner, id)), crate::ScriptTiming::End);
-            if self.frame_is_loading(owner, id) {
-                let ready = self.new_event(
-                    "Event",
-                    "DOMContentLoaded".to_string(),
-                    true,
-                    false,
-                    false,
-                    true,
-                );
-                self.dispatch(&ready, ListenerTarget::Node(root))?;
+            if !parsed {
+                self.dispatch_frame_ready(owner, id, root)?;
             }
             self.run_document_scripts(&mut automatic, Some((owner, id)), crate::ScriptTiming::Idle);
             if !self.frame_is_loading(owner, id) {
@@ -2401,6 +2474,9 @@ impl ScriptRuntime {
             if !self.frame_is_loading(owner, id) {
                 return Ok(());
             }
+            if self.frame_windows[&owner].mute_load {
+                return self.dispatch_frame_load(owner);
+            }
             let load = self.new_event("Event", "load".to_string(), false, false, false, true);
             self.dispatch(&load, ListenerTarget::Object(id))?;
             if self.frame_is_loading(owner, id) {
@@ -2426,7 +2502,19 @@ impl ScriptRuntime {
             watch.completed();
         }
         let parent = frame.parent;
-        self.dispatch_event(owner, "load")?;
+        if !std::mem::take(&mut frame.mute_load) {
+            let id = frame.target;
+            frame.firing_load = true;
+            let result = self.dispatch_event(owner, "load");
+            if let Some(frame) = self
+                .frame_windows
+                .get_mut(&owner)
+                .filter(|frame| frame.target == id)
+            {
+                frame.firing_load = false;
+            }
+            result?;
+        }
         self.resume_parent_frame(parent);
         Ok(())
     }
@@ -2479,33 +2567,167 @@ impl ScriptRuntime {
         Some(fragment)
     }
 
-    pub(super) fn frame_document_opened(&mut self, root: NodeId) {
-        if let Some(owner) = self.frame_owner(root) {
-            let frame = self
-                .frame_windows
-                .get_mut(&owner)
-                .expect("owner has a frame");
-            frame.ready.set("loading");
-            frame.markup_scripts.clear();
-            frame.written_scripts = 0;
-            // a document opened for writing stops the load that would replace it
-            frame.next = None;
+    fn clear_frame_handlers(&mut self, owner: NodeId, root: NodeId, url: Option<&LocationHandle>) {
+        let Some(frame) = self.frame_windows.get_mut(&owner).filter(|frame| {
+            frame
+                .document
+                .as_ref()
+                .is_some_and(|handle| handle.id == root)
+        }) else {
+            return;
+        };
+        if let Some(url) = url {
+            frame.link.show(&url.borrow());
+            frame.page = Some(url.clone());
+        }
+        let target = ListenerTarget::Object(frame.target);
+        self.event_listeners.remove(&target);
+        self.event_handlers.retain(|(key, _), _| *key != target);
+        {
+            let mut inner = frame.inner.borrow_mut();
+            for name in interfaces::window_handlers() {
+                if let Some(Slot::Data(value)) = inner.slot_mut(name) {
+                    *value = Value::Null;
+                }
+            }
+        }
+        self.quiet_document(root);
+        if self.is_content_script {
+            return;
+        }
+        // the attributes remain visible, but their old handlers must not compile again
+        let document = self.document.borrow();
+        let mut roots = vec![root];
+        while let Some(tree) = roots.pop() {
+            for node in document.descendants(tree) {
+                if let Some(shadow) = document.shadow_root(node) {
+                    roots.push(shadow);
+                }
+                if let Some(element) = document.element(node) {
+                    for event in element
+                        .attrs
+                        .keys()
+                        .filter_map(|name| name.strip_prefix("on"))
+                    {
+                        self.event_handlers
+                            .insert((ListenerTarget::Node(node), event.to_owned()), Value::Null);
+                    }
+                }
+            }
         }
     }
 
-    pub(super) fn frame_document_closed(&mut self, root: NodeId) {
+    pub(super) fn frame_document_opened(&mut self, root: NodeId) {
         let Some(owner) = self.frame_owner(root) else {
             return;
+        };
+        // document.open uses the entry script even when it calls through another window
+        let entry = match self.frame_of_realm(self.entry_realm).map(|(node, _)| node) {
+            Some(parent) if parent == owner => None,
+            Some(parent) => self.frame_windows[&parent].page_location().cloned(),
+            None => Some(self.location.clone()),
         };
         let frame = self
             .frame_windows
             .get_mut(&owner)
             .expect("owner has a frame");
-        if frame.progress != FrameProgress::Queued {
-            frame.progress = FrameProgress::Queued;
-            let id = frame.target;
-            self.schedule_native_task(Native::Frame(FrameMethod::Load(owner, id)));
+        frame.ready.set("loading");
+        frame.initial = false;
+        frame.progress = FrameProgress::Writing;
+        frame.mute_load = frame.firing_load;
+        frame.markup_scripts.clear();
+        frame.written_scripts = 0;
+        frame.next = None;
+        let url = entry.map(|page| {
+            let page = page.borrow();
+            let url = page.with_query_fragment(page.query(), "");
+            if let Some(handle) = frame.page_location() {
+                handle.replace(url);
+                handle.clone()
+            } else {
+                Rc::new(RefCell::new(url))
+            }
+        });
+        self.clear_frame_handlers(owner, root, url.as_ref());
+        for world in &mut self.content_worlds {
+            world
+                .runtime
+                .clear_frame_handlers(owner, root, url.as_ref());
         }
+    }
+
+    pub(super) fn frame_document_closed(&mut self, root: NodeId) -> Result<(), ScriptError> {
+        let Some(owner) = self.frame_owner(root) else {
+            return Ok(());
+        };
+        let frame = self
+            .frame_windows
+            .get_mut(&owner)
+            .expect("owner has a frame");
+        if frame.progress != FrameProgress::Writing {
+            return Ok(());
+        }
+        frame.progress = FrameProgress::Queued;
+        let id = frame.target;
+        if self.starting_child_scripts {
+            self.schedule_native_task(Native::Frame(FrameMethod::Load(owner, id)));
+            return Ok(());
+        }
+        self.settle_frame_stream(owner, id, true)
+    }
+
+    fn dispatch_frame_ready(
+        &mut self,
+        owner: NodeId,
+        id: u32,
+        root: NodeId,
+    ) -> Result<(), ScriptError> {
+        if self.frame_is_loading(owner, id) {
+            let ready = self.new_event(
+                "Event",
+                "DOMContentLoaded".to_string(),
+                true,
+                false,
+                false,
+                true,
+            );
+            self.dispatch(&ready, ListenerTarget::Node(root))?;
+        }
+        Ok(())
+    }
+
+    fn settle_frame_stream(
+        &mut self,
+        owner: NodeId,
+        id: u32,
+        written: bool,
+    ) -> Result<(), ScriptError> {
+        let Some(frame) = self.frame_windows.get_mut(&owner).filter(|frame| {
+            frame.target == id && frame.progress == FrameProgress::Queued && frame.next.is_none()
+        }) else {
+            return Ok(());
+        };
+        if frame.automatic.as_ref().is_none_or(Vec::is_empty) {
+            return self.load_frame(owner, id);
+        }
+        // end and idle scripts delay load but the parser has already closed
+        let Some(root) = frame.document.as_ref().map(|handle| handle.id) else {
+            return Ok(());
+        };
+        frame.progress = FrameProgress::Loading;
+        self.set_frame_readiness(owner, "interactive")?;
+        self.dispatch_frame_ready(owner, id, root)?;
+        if written
+            && self.frame_is_loading(owner, id)
+            && !self.frame_images_coming(owner)
+            && !self.frame_images_pending(owner)
+        {
+            self.set_frame_readiness(owner, "complete")?;
+        }
+        if self.frame_is_loading(owner, id) {
+            self.frame_windows.get_mut(&owner).unwrap().progress = FrameProgress::Queued;
+        }
+        Ok(())
     }
 
     // runs what a write completed; the tree was built anew, so it holds the scripts that ran
@@ -2529,7 +2751,11 @@ impl ScriptRuntime {
         let id = frame.target;
         let ran = std::mem::replace(&mut frame.written_scripts, scripts.len());
         for (index, node) in scripts.into_iter().enumerate() {
-            if index >= ran && self.frame_is_loading(owner, id) {
+            if index >= ran
+                && self.live_frame_target(owner, id)
+                && self.frame_windows[&owner].progress == FrameProgress::Writing
+                && self.frame_windows[&owner].next.is_none()
+            {
                 self.run_markup_script(root, node, 0)?;
             }
         }
@@ -2614,8 +2840,43 @@ impl ScriptRuntime {
         }
         let frame = &self.frame_windows[&owner];
         match method {
-            FrameMethod::Location(..) => return Ok(frame.location.clone()),
-            FrameMethod::Href(..) => return Ok(Value::String(frame.address().into())),
+            FrameMethod::Location(..) => {
+                return Ok(frame
+                    .location
+                    .get_or_init(|| {
+                        frame.page_location().map_or_else(
+                            || self.about_location(owner, id),
+                            |page| Value::Location(page.clone()),
+                        )
+                    })
+                    .clone());
+            }
+            FrameMethod::LocationPart(_, _, name) => {
+                if let Some(page) = frame.page_location() {
+                    return Self::member_location(page, name);
+                }
+                return Ok(Value::String(
+                    match name {
+                        "href" => frame.about.expect("a frame address"),
+                        "protocol" => "about:",
+                        "origin" => "null",
+                        "pathname" => frame
+                            .about
+                            .expect("a frame address")
+                            .trim_start_matches("about:"),
+                        _ => "",
+                    }
+                    .into(),
+                ));
+            }
+            FrameMethod::SetLocationPart(_, _, name) => {
+                let page = frame.page_location().cloned();
+                let value =
+                    self.coerce_string(arguments.into_iter().next().unwrap_or(Value::Undefined))?;
+                if let Some(page) = page {
+                    self.set_frame_location(&page, name, &value)?;
+                }
+            }
             FrameMethod::HashChange(..) => {
                 let event = self.host_event("hashchange", HostEventFields::default());
                 for (name, value) in ["oldURL", "newURL"].into_iter().zip(arguments) {
@@ -2674,7 +2935,8 @@ impl ScriptRuntime {
             }
             FrameMethod::HashChange(owner, id)
             | FrameMethod::Location(owner, id)
-            | FrameMethod::Href(owner, id)
+            | FrameMethod::LocationPart(owner, id, _)
+            | FrameMethod::SetLocationPart(owner, id, _)
             | FrameMethod::Navigate(owner, id)
             | FrameMethod::Reload(owner, id) => {
                 return self.call_location_method(method, owner, id, arguments);
@@ -3154,6 +3416,186 @@ mod tests {
              f.onload = () => f.contentWindow.postMessage('hello', '*');",
         );
         assert_eq!(logs, ["frame hello true", "page back true"]);
+    }
+
+    #[test]
+    fn only_the_first_same_origin_commit_inherits_the_initial_window() {
+        let (_, logs) = page(
+            "<body></body>",
+            r#"
+            const f = document.createElement('iframe');
+            f.srcdoc = '<body>first</body>';
+            document.body.append(f);
+            const w = f.contentWindow, old = w.document;
+            const loc = w.location, array = w.Array;
+            w.flag = 8;
+            old.flag = 7;
+            w.onload = () => console.log('first window');
+            w.addEventListener('test', () => console.log('window'));
+            old.addEventListener('test', () => console.log('old document'));
+            f.onload = () => {
+                const d = f.contentDocument;
+                console.log(w === f.contentWindow, array === w.Array, loc === w.location,
+                    old === d, w.flag, d.flag, d.body.textContent);
+                d.dispatchEvent(new Event('test'));
+                w.dispatchEvent(new Event('test'));
+                if (d.body.textContent === 'first') f.srcdoc = '<body>second</body>';
+            };
+        "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "first window",
+                "true true true false 8 undefined first",
+                "window",
+                "true false false false undefined undefined second",
+            ]
+        );
+    }
+
+    #[test]
+    fn early_custom_elements_and_promises_follow_the_initial_window() {
+        let (_, logs) = page(
+            "<body></body>",
+            r#"
+            const f=document.createElement('iframe');
+            f.srcdoc='<body><before-load></before-load></body>';
+            document.body.append(f);
+            const w=f.contentWindow, registry=w.customElements;
+            const before=w.eval('(class Before extends HTMLElement {})');
+            registry.define('before-load',before);
+            registry.whenDefined('after-load').then(()=>console.log('defined'));
+            f.onload=()=>{
+                const d=f.contentDocument;
+                console.log(w.customElements===registry,d.querySelector('before-load') instanceof before,
+                    d.createElement('before-load') instanceof before);
+                w.eval("customElements.define('after-load', class extends HTMLElement {})");
+            };
+        "#,
+        );
+        assert_eq!(logs, ["true true true", "defined"]);
+    }
+
+    #[test]
+    fn initial_window_state_does_not_follow_a_sandboxed_document() {
+        let (_, logs) = page(
+            "<body></body>",
+            r#"
+            const f=document.createElement('iframe');
+            f.srcdoc='<body>first</body>';
+            document.body.append(f);
+            const w=f.contentWindow;
+            w.privateValue=9;
+            w.onload = () => console.log('initial window');
+            f.setAttribute('sandbox','allow-scripts');
+            f.srcdoc='<body>opaque</body>';
+            f.onload = () => {
+                if (f.contentDocument === null) {
+                    console.log('opaque');
+                    f.removeAttribute('sandbox');
+                    f.srcdoc='<body>regular</body>';
+                } else {
+                    console.log(w===f.contentWindow, typeof w.privateValue);
+                }
+            };
+        "#,
+        );
+        assert_eq!(logs, ["opaque", "true undefined"]);
+    }
+
+    #[test]
+    fn initial_blank_frames_load_during_attachment() {
+        let (_, logs) = page(
+            "<body></body>",
+            r#"
+            for (const src of [null, '', 'about:blank']) {
+                const f = document.createElement('iframe');
+                if (src !== null) f.src = src;
+                f.onload = () => console.log('load', f.contentDocument.readyState);
+                document.body.appendChild(f);
+                console.log('added', f.contentDocument.readyState);
+                f.addEventListener('load', () => console.log('late'));
+                f.contentDocument.addEventListener('DOMContentLoaded', () => console.log('late dom'));
+            }
+        "#,
+        );
+        assert_eq!(logs, ["load complete", "added complete"].repeat(3));
+    }
+
+    #[test]
+    fn opening_a_frame_erases_handlers_only_in_the_replaced_document() {
+        let (_, logs) = page(
+            "<iframe id=f></iframe>",
+            r#"
+            const w=f.contentWindow, d=w.document, loc=w.location, seen=[];
+            const n=d.createElement('mark'), left=d.createElement('span');
+            const cb=()=>seen.push('old');
+            d.body.append(n);
+            for (const x of [n, d, w, left]) x.addEventListener('test',cb);
+            w.onload=d.onreadystatechange=n.onclick=cb;
+            n.setAttribute('onfocus', 'this.hit=true');
+            console.log(typeof n.onfocus, d.open()===d, d.readyState);
+            console.log(w.onload===null, d.onreadystatechange===null, n.onclick===null,
+                        n.onfocus===null, n.getAttribute('onfocus'));
+            for (const x of [n, d, w]) x.dispatchEvent(new Event('test'));
+            console.log(seen.length);
+            left.dispatchEvent(new Event('test'));
+            d.addEventListener('readystatechange',()=>seen.push(d.readyState));
+            d.write('<!doctype html><body>fresh</body>');
+            d.close();
+            console.log(d.readyState, loc===w.location, d.URL===location.href, loc.href===d.URL);
+            setTimeout(()=>console.log(seen.join('/')),0);
+        "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "function true loading",
+                "true true true true this.hit=true",
+                "0",
+                "complete true true true",
+                "old/interactive/complete",
+            ]
+        );
+    }
+
+    #[test]
+    fn reopening_a_frame_inside_its_load_handler_does_not_repeat_the_event() {
+        let (_, logs) = page(
+            "<iframe id=f srcdoc='<body>first'></iframe>",
+            r#"
+            let loads=0;
+            function replace(label) {
+                const d=f.contentDocument;
+                d.open();
+                f.contentWindow.onload=()=>console.log(label,'window');
+                d.addEventListener('DOMContentLoaded',()=>console.log(label,'dom'));
+                d.write('<!doctype html><p>fresh</p>');
+                d.close();
+                console.log(label,d.readyState);
+            }
+            f.onload=()=>{
+                console.log('load', ++loads);
+                if (loads===1) {
+                    replace('inside');
+                    setTimeout(()=>replace('later'),0);
+                }
+            };
+        "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "load 1",
+                "inside dom",
+                "inside complete",
+                "later dom",
+                "later window",
+                "load 2",
+                "later complete",
+            ]
+        );
     }
 
     #[test]

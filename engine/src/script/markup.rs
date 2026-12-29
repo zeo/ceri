@@ -239,7 +239,7 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         if name == "close" {
             if self.document_writes.remove(&root).is_some() {
-                self.frame_document_closed(root);
+                self.frame_document_closed(root)?;
             }
             return Ok(Value::Undefined);
         }

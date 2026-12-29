@@ -1728,6 +1728,7 @@ pub struct ScriptRuntime {
     global: GlobalEnv,
     intrinsics: Box<Intrinsics>,
     active_realm: u16,
+    entry_realm: u16,
     realm_slots: Vec<RealmSlot>,
     extra_realms: Vec<Option<ExtraRealm>>,
     retired_since_collection: u8,
@@ -3362,6 +3363,7 @@ impl ScriptRuntime {
             global,
             intrinsics,
             active_realm: 0,
+            entry_realm: 0,
             realm_slots: Vec::new(),
             extra_realms: Vec::new(),
             retired_since_collection: 0,
@@ -19814,6 +19816,7 @@ impl ScriptRuntime {
             global: _,
             intrinsics: _,
             active_realm: _,
+            entry_realm: _,
             realm_slots: _,
             extra_realms: _,
             retired_since_collection: _,
@@ -20441,7 +20444,9 @@ impl ScriptRuntime {
         for frame in self.frame_windows.values() {
             tracer.mark_object(frame.window.clone());
             tracer.mark_object(frame.inner.clone());
-            tracer.trace_value(&frame.location);
+            if let Some(location) = frame.location.get() {
+                tracer.trace_value(location);
+            }
             tracer.trace_value(&frame.custom_registry);
             tracer.mark_object(frame.selection.object.clone());
             if let Some(range) = frame.selection.range() {

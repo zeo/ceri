@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAX_DEPTH: usize = 8;
 
 // what the sandbox attribute of an iframe leaves its page
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Sandbox {
     pub(crate) scripts: bool,
     pub(crate) forms: bool,
