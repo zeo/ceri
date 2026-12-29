@@ -1073,11 +1073,26 @@ impl ScriptRuntime {
                 if let Some(width) = length(entry) {
                     return Some(width);
                 }
-                let split = entry.rfind(|c: char| c.is_ascii_whitespace())?;
-                let (condition, size) = entry.split_at(split);
-                self.media_matches(condition.trim(), frame)
-                    .then(|| length(size.trim()))
-                    .flatten()
+                // the final size may be a whole math function, including its spaces
+                let mut depth = 0usize;
+                for (i, byte) in entry.bytes().enumerate().rev() {
+                    if depth == 0
+                        && i + 1 < entry.len()
+                        && (byte == b')' || byte.is_ascii_whitespace())
+                    {
+                        let (condition, value) = entry.split_at(i + 1);
+                        let width = length(value)?;
+                        return self
+                            .media_matches(condition.trim_end(), frame)
+                            .then_some(width);
+                    }
+                    match byte {
+                        b')' => depth += 1,
+                        b'(' => depth = depth.checked_sub(1)?,
+                        _ => {}
+                    }
+                }
+                None
             })
             .unwrap_or(viewport.width.max(1.0))
     }

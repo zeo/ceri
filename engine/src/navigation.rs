@@ -19631,6 +19631,21 @@ bb</pre>
             .evaluate_script("document.getElementById('s').srcset = 'a400.png 2x'")
             .expect("srcset should set");
         assert!(chosen(&mut browser).contains("p=a400.png:200:200"));
+        browser.set_zoom(1.0);
+        for size in [
+            "(min-width: 20px) calc(500px - 400px)",
+            "(min-width: 20px) min(100px, 250px)",
+            "(min-width: 20px)clamp(50px, calc(80px + 20px), 250px)",
+            "(max-width: 10px) 400px, (min-width: 20px) and (color) 100px",
+        ] {
+            browser
+                .evaluate_script(&format!(
+                    "document.getElementById('w').sizes = '{size}, 400px'"
+                ))
+                .unwrap();
+            let images = chosen(&mut browser);
+            assert!(images.contains("w=a100.png:100:100"), "{size}: {images}");
+        }
     }
 
     #[test]
