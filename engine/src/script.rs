@@ -731,7 +731,7 @@ enum LiveQuery {
     FormControls(NodeId),
     // a select's options, or only the selected ones
     Options(NodeId),
-    SelectedOptions(NodeId),
+    SelectedOptions(NodeId, Cell<u64>),
     // the forms, images, links and the like under a document, by the member that asks
     DocumentMember(NodeId, &'static str),
     // a form's controls with an id or name, as a radio group reads
@@ -838,7 +838,7 @@ impl LiveQuery {
                 element.attr("name") == Some(name.as_str())
             }),
             Self::FormControls(form) => controls_of(document, *form),
-            Self::Options(select) | Self::SelectedOptions(select) => {
+            Self::Options(select) | Self::SelectedOptions(select, _) => {
                 document.options(*select).unwrap_or_default()
             }
             Self::Table(owner, member) => html_dom::table_collection(document, *owner, member),
@@ -8819,7 +8819,7 @@ impl ScriptRuntime {
             LiveQuery::Children(node, true) => (node, 1),
             LiveQuery::FormControls(node) => (node, 2),
             LiveQuery::Options(node) => (node, 3),
-            LiveQuery::SelectedOptions(node) => (node, 4),
+            LiveQuery::SelectedOptions(node, _) => (node, 4),
             _ => return NodeListData::live(query),
         };
         let mut lists = self.kept_lists.borrow_mut();
@@ -8879,7 +8879,7 @@ impl ScriptRuntime {
 
     // a form's controls take in the form-associated custom elements it owns
     fn query_nodes(&self, query: &LiveQuery) -> Vec<NodeId> {
-        if let LiveQuery::SelectedOptions(select) = query {
+        if let LiveQuery::SelectedOptions(select, _) = query {
             return self.selected_options(&self.options_of(*select));
         }
         if let LiveQuery::FormControls(form) | LiveQuery::FormNamed(form, _) = query
@@ -9012,20 +9012,13 @@ impl ScriptRuntime {
                 }
             };
             // choosing an option changes what is selected and not the document
-            let chosen = matches!(query, LiveQuery::SelectedOptions(_));
-            if chosen {
-                let found = self.query_nodes(query);
-                if !found
-                    .iter()
-                    .copied()
-                    .eq(list.nodes.borrow().iter().map(|handle| handle.id))
-                {
-                    *list.nodes.borrow_mut() = found
-                        .into_iter()
-                        .map(|node| self.node_handle(node))
-                        .collect();
+            let selection_changed = match query {
+                LiveQuery::SelectedOptions(_, checked) => {
+                    checked.replace(self.checked_version) != self.checked_version
                 }
-            } else if list.version.get() != version {
+                _ => false,
+            };
+            if selection_changed || list.version.get() != version {
                 let found = self.query_nodes(query);
                 *list.nodes.borrow_mut() = found
                     .into_iter()
@@ -9605,7 +9598,7 @@ impl ScriptRuntime {
 
     fn element_options(&self, handle: &ElementHandle, selected: bool) -> Value {
         Value::NodeList(self.kept_list(if selected {
-            LiveQuery::SelectedOptions(handle.id)
+            LiveQuery::SelectedOptions(handle.id, Cell::default())
         } else {
             LiveQuery::Options(handle.id)
         }))
@@ -20710,6 +20703,44 @@ mod tests {
             try { root.querySelector("#absent["); } catch (e) { invalid = e.name === "SyntaxError"; }
             check(invalid, "syntax");
         "##).unwrap();
+    }
+
+    #[test]
+    fn selected_options_stay_live_during_iteration_reordering_and_reset() {
+        let doc = document(
+            r#"<form><select multiple><optgroup label="group">
+            <option selected value="a">A</option><option selected value="b">B</option>
+            </optgroup><option selected value="c">C</option></select></form>"#,
+        );
+        let mut runtime = ScriptRuntime::new(doc);
+        runtime
+            .execute(
+                r#"
+            const box = document.querySelector("select");
+            const chosen = box.selectedOptions;
+            const expect = text => {
+                const actual = Array.from(chosen, x => x.value).join("");
+                if (actual !== text) throw Error(actual + " expected " + text);
+            };
+            expect("abc");
+            let visited = "";
+            for (const option of chosen) {
+                visited += option.value;
+                option.selected = false;
+            }
+            if (visited !== "ac") throw Error("visited " + visited);
+            expect("b");
+            box.form.reset();
+            expect("abc");
+            box.prepend(box.lastElementChild);
+            expect("cab");
+            box.selectedIndex = 1;
+            expect("a");
+            box.selectedIndex = -1;
+            expect("");
+        "#,
+            )
+            .unwrap();
     }
 
     struct StaticModuleLoader {
