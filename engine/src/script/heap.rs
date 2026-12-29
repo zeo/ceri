@@ -2691,7 +2691,12 @@ impl Tracer {
             ObjectClass::XPath(object) => object.trace(self),
             ObjectClass::StyleOm(object) => object.trace(self),
             ObjectClass::Url(state) => self.mark_object(state.borrow().search_params.clone()),
-            ObjectClass::Walk(state) => self.trace_value(&state.borrow().filter),
+            ObjectClass::Walk(state) => {
+                let state = state.borrow();
+                self.trace_element(&state.root);
+                self.trace_element(&state.current);
+                self.trace_value(&state.filter);
+            }
             ObjectClass::Arguments(Some(mapped)) => self.mark_scope(mapped.scope.clone()),
             ObjectClass::ArrayProto(array) => self.mark_array(array.clone()),
             ObjectClass::TypedArrayProto(array) => {

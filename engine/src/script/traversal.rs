@@ -29,11 +29,11 @@ const REJECT: u8 = 2;
 const SKIP: u8 = 3;
 
 pub(crate) struct WalkState {
-    root: NodeId,
+    pub(super) root: ElementHandle,
     what_to_show: u32,
     pub(super) filter: Value,
     // the walker's current node, or the iterator's reference node
-    current: NodeId,
+    pub(super) current: ElementHandle,
     // an iterator's pointer sits before its reference node
     before: bool,
     iterator: bool,
@@ -185,6 +185,7 @@ impl ScriptRuntime {
             "createTreeWalker"
         };
         let root = self.node_argument(arguments, 0, method)?;
+        let root = self.node_handle(root);
         let what_to_show = match arguments.get(1).map(Value::resolve) {
             None | Some(Value::Undefined) => 0xffff_ffff,
             Some(value) => self.coerce_uint32(value)?,
@@ -201,7 +202,7 @@ impl ScriptRuntime {
         Ok(Value::Object(new_object(JsObject::with_prototype(
             Some(prototype),
             ObjectClass::Walk(Rc::new(RefCell::new(WalkState {
-                root,
+                root: root.clone(),
                 what_to_show,
                 filter,
                 current: root,
@@ -265,13 +266,12 @@ impl ScriptRuntime {
     ) -> Result<Option<NodeId>, ScriptError> {
         let (root, current) = {
             let state = state.borrow();
-            (state.root, state.current)
+            (state.root.id, state.current.id)
         };
         let mut node = self.first_child(current, last);
         while let Some(at) = node {
             match self.judge(state, at)? {
                 ACCEPT => {
-                    state.borrow_mut().current = at;
                     return Ok(Some(at));
                 }
                 SKIP => {
@@ -305,7 +305,7 @@ impl ScriptRuntime {
     ) -> Result<Option<NodeId>, ScriptError> {
         let (root, mut node) = {
             let state = state.borrow();
-            (state.root, state.current)
+            (state.root.id, state.current.id)
         };
         if node == root {
             return Ok(None);
@@ -316,7 +316,6 @@ impl ScriptRuntime {
                 node = at;
                 let result = self.judge(state, at)?;
                 if result == ACCEPT {
-                    state.borrow_mut().current = at;
                     return Ok(Some(at));
                 }
                 sibling = self.first_child(at, previous);
@@ -340,7 +339,7 @@ impl ScriptRuntime {
     ) -> Result<Option<NodeId>, ScriptError> {
         let (root, mut node) = {
             let state = state.borrow();
-            (state.root, state.current)
+            (state.root.id, state.current.id)
         };
         while node != root {
             let Some(parent) = self.parent_node(node) else {
@@ -348,7 +347,6 @@ impl ScriptRuntime {
             };
             node = parent;
             if self.judge(state, node)? == ACCEPT {
-                state.borrow_mut().current = node;
                 return Ok(Some(node));
             }
         }
@@ -361,7 +359,7 @@ impl ScriptRuntime {
     ) -> Result<Option<NodeId>, ScriptError> {
         let (root, mut node) = {
             let state = state.borrow();
-            (state.root, state.current)
+            (state.root.id, state.current.id)
         };
         while node != root {
             let mut sibling = self.next_sibling(node, true);
@@ -375,7 +373,6 @@ impl ScriptRuntime {
                     result = self.judge(state, node)?;
                 }
                 if result == ACCEPT {
-                    state.borrow_mut().current = node;
                     return Ok(Some(node));
                 }
                 sibling = self.next_sibling(node, true);
@@ -385,7 +382,6 @@ impl ScriptRuntime {
             };
             node = parent;
             if self.judge(state, node)? == ACCEPT {
-                state.borrow_mut().current = node;
                 return Ok(Some(node));
             }
         }
@@ -395,7 +391,7 @@ impl ScriptRuntime {
     fn walk_next(&mut self, state: &Rc<RefCell<WalkState>>) -> Result<Option<NodeId>, ScriptError> {
         let (root, mut node) = {
             let state = state.borrow();
-            (state.root, state.current)
+            (state.root.id, state.current.id)
         };
         let mut result = ACCEPT;
         loop {
@@ -405,7 +401,6 @@ impl ScriptRuntime {
                 node = child;
                 result = self.judge(state, node)?;
                 if result == ACCEPT {
-                    state.borrow_mut().current = node;
                     return Ok(Some(node));
                 }
             }
@@ -427,7 +422,6 @@ impl ScriptRuntime {
             node = next;
             result = self.judge(state, node)?;
             if result == ACCEPT {
-                state.borrow_mut().current = node;
                 return Ok(Some(node));
             }
         }
@@ -468,7 +462,7 @@ impl ScriptRuntime {
     ) -> Result<Option<NodeId>, ScriptError> {
         let (root, mut node, mut before) = {
             let state = state.borrow();
-            (state.root, state.current, state.before)
+            (state.root.id, state.current.id, state.before)
         };
         loop {
             if next {
@@ -492,9 +486,7 @@ impl ScriptRuntime {
                 break;
             }
         }
-        let mut state = state.borrow_mut();
-        state.current = node;
-        state.before = before;
+        state.borrow_mut().before = before;
         Ok(Some(node))
     }
 
@@ -516,13 +508,13 @@ impl ScriptRuntime {
         };
         let iterator = state.borrow().iterator;
         let found = match member {
-            WalkMember::Root => return Ok(self.node_value(state.borrow().root)),
+            WalkMember::Root => return Ok(self.node_value(state.borrow().root.id)),
             WalkMember::WhatToShow => {
                 return Ok(Value::Number(f64::from(state.borrow().what_to_show)));
             }
             WalkMember::Filter => return Ok(state.borrow().filter.clone()),
             WalkMember::CurrentNode | WalkMember::ReferenceNode => {
-                return Ok(self.node_value(state.borrow().current));
+                return Ok(self.node_value(state.borrow().current.id));
             }
             WalkMember::PointerBeforeReferenceNode => {
                 return Ok(Value::Bool(state.borrow().before));
@@ -530,7 +522,7 @@ impl ScriptRuntime {
             WalkMember::Detach => return Ok(Value::Undefined),
             WalkMember::SetCurrentNode => {
                 let node = self.node_argument(&arguments, 0, "currentNode")?;
-                state.borrow_mut().current = node;
+                state.borrow_mut().current = self.node_handle(node);
                 return Ok(Value::Undefined);
             }
             WalkMember::NextNode if iterator => self.iterate(&state, true)?,
@@ -543,13 +535,66 @@ impl ScriptRuntime {
             WalkMember::NextNode => self.walk_next(&state)?,
             WalkMember::PreviousNode => self.walk_previous(&state)?,
         };
-        Ok(found.map_or(Value::Null, |node| self.node_value(node)))
+        let Some(node) = found else {
+            return Ok(Value::Null);
+        };
+        let current = self.node_handle(node);
+        state.borrow_mut().current = current.clone();
+        Ok(if node == self.document.borrow().root() {
+            Value::Document
+        } else {
+            Value::Element(current)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_walks_keep_the_root_and_current_node() {
+        let doc = crate::dom::Document::parse("<body></body>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(doc)));
+        runtime
+            .execute(
+                r#"
+            let walk = (() => {
+                const root = document.createElement('main');
+                root.innerHTML = '<i>one</i><b>two</b><!--end-->';
+                root.saved = 'root';
+                return document.createTreeWalker(root, 129);
+            })();
+            let it = document.createNodeIterator(document.createTextNode('solo'));
+            it.nextNode();
+        "#,
+            )
+            .unwrap();
+        runtime.node_ceiling = 0;
+        runtime.relieve_memory();
+        runtime.execute(r#"
+            if (walk.root.saved !== 'root' || walk.nextNode().textContent !== 'one') throw new Error('root');
+            if (it.referenceNode.data !== 'solo' || it.referenceNode !== it.root) throw new Error('iterator');
+            walk.currentNode.remove();
+        "#).unwrap();
+        runtime.node_ceiling = 0;
+        runtime.relieve_memory();
+        runtime
+            .execute(
+                r#"
+            if (walk.currentNode.textContent !== 'one') throw new Error('removed');
+            walk.currentNode = document.createComment('free');
+        "#,
+            )
+            .unwrap();
+        runtime.node_ceiling = 0;
+        runtime.relieve_memory();
+        runtime.execute(r#"
+            if (walk.currentNode.data !== 'free') throw new Error('assigned');
+            walk.currentNode = walk.root;
+            if (walk.nextNode().textContent !== 'two' || walk.nextNode().data !== 'end') throw new Error('traversal');
+        "#).unwrap();
+    }
 
     #[test]
     fn walkers_and_iterators_visit_what_their_filter_lets_through() {
