@@ -1793,6 +1793,9 @@ impl Document {
         self.deal_out_anew(parent, &[id]);
         let siblings = &mut self.listing_mut(parent)?.children;
         siblings.remove(index);
+        if let Some(&next) = siblings.get(index) {
+            self.slots[next.index()].sibling_index.set(index as u32);
+        }
         self.data_mut(id)?.parent = None;
         // removing an ancestor also destroys the browsing contexts in its shadow trees
         if !self.frame_hosts.is_empty() && !self.is_character_data(id) {
@@ -3663,6 +3666,9 @@ impl Document {
                 data.children.extend_from_slice(&inserted);
             } else {
                 data.children.splice(index..index, inserted.iter().copied());
+                let next = index + inserted.len();
+                let anchor = data.children[next];
+                self.slots[anchor.index()].sibling_index.set(next as u32);
             }
         }
         self.deal_out_anew(parent, &inserted);
@@ -5799,6 +5805,33 @@ mod tests {
         assert_eq!(document.index_in_parent(first), Some(255));
         assert_eq!(document.remove(first), Some((parent, 255)));
         assert_eq!(document.index_in_parent(anchor), Some(255));
+    }
+
+    #[test]
+    fn the_sibling_at_an_edit_boundary_keeps_its_position() {
+        let mut document =
+            Document::parse("<main><i></i><b></b><!--end--><small></small></main>").unwrap();
+        let list = element_named(&document, "main");
+        let removed = document.children(list)[1];
+        let marker = document.children(list)[2];
+        assert_eq!(document.index_in_parent(marker), Some(2));
+        document.remove(removed).unwrap();
+        assert_eq!(
+            document.known_child_index(document.children(list), marker),
+            Some(1)
+        );
+        let fragment = document.parse_fragment("<b></b><a></a>").unwrap();
+        document
+            .insert_before(list, fragment, Some(marker))
+            .unwrap();
+        assert_eq!(
+            document.known_child_index(document.children(list), marker),
+            Some(3)
+        );
+        assert_eq!(
+            document.sibling(marker, false),
+            Some(element_named(&document, "a"))
+        );
     }
 
     #[test]
