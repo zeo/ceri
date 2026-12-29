@@ -200,6 +200,19 @@ pub enum InputEvent {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextMenuTarget {
+    pub document_id: Option<String>,
+    pub link_url: Option<String>,
+    pub link_text: Option<String>,
+    pub image_url: Option<String>,
+    pub media_type: Option<String>,
+    pub media_url: Option<String>,
+    pub selection_text: Option<String>,
+    pub editable: bool,
+    pub video: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputResult {
     pub handled: bool,
     pub tasks_run: usize,
@@ -209,6 +222,7 @@ pub struct InputResult {
     // the address of the link under the pointer after a pointer move. it comes from the document
     // and not from the page's scripts, so a page can't show the user another one
     pub link: Option<String>,
+    pub context_menu: Option<Box<ContextMenuTarget>>,
     // a press on an app-region drag area, which the window answers instead of the page
     pub region: Option<RegionPress>,
     // viewport-clamped css rect [x, y, w, h] of the focused text control for os ime candidate popups
@@ -3113,14 +3127,18 @@ impl EngineHost {
                 // the embedder sends Click for the primary button alone; the others click here
                 if button != PointerButton::Primary && pressed_here {
                     handled |= self.browser.dispatch_at(self.viewport, x, y, "auxclick")?;
-                    // the page's cue to open a menu of its own, there being no built-in one
-                    if button == PointerButton::Secondary {
-                        handled |= self
-                            .browser
-                            .dispatch_at(self.viewport, x, y, "contextmenu")?;
-                    }
                 }
+                let context_menu = if button == PointerButton::Secondary {
+                    let (used, target) =
+                        self.browser
+                            .context_menu_at(self.viewport, x, y, pressed_here)?;
+                    handled |= used;
+                    target
+                } else {
+                    None
+                };
                 InputResult {
+                    context_menu,
                     handled: handled || released.is_some(),
                     frame_requested: released.is_some(),
                     ..InputResult::default()
@@ -4078,6 +4096,52 @@ mod tests {
         assert_eq!(press(&mut host, 110.0), None);
         release(&mut host, 110.0);
         assert_eq!(status(&host).as_deref(), Some("close"));
+    }
+
+    #[test]
+    fn context_targets_follow_the_document_and_leave_password_text_out() {
+        let browser = Browser::new(bundle(
+            r#"<style>*{margin:0;padding:0;border:0}input,img,button{display:block;width:120px;height:30px}</style>
+                <input type=password value="private" onfocus="this.select()">
+                <input value="Cedar" onfocus="this.select()">
+                <a href="/news"><img src="/photo.png"></a>
+                <button oncontextmenu="event.preventDefault()">Cancel</button>
+                <script>document.elementFromPoint=()=>document.body</script>"#,
+        ));
+        let mut host = EngineHost::new(
+            browser,
+            Size {
+                width: 180.,
+                height: 170.,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/").unwrap();
+        let mut menu = |y| {
+            let (x, button) = (18., PointerButton::Secondary);
+            host.input(InputEvent::PointerMove { x, y }).unwrap();
+            host.input(InputEvent::PointerDown { x, y, button })
+                .unwrap();
+            host.input(InputEvent::PointerUp { x, y, button })
+                .unwrap()
+                .context_menu
+        };
+        let password = menu(14.).unwrap();
+        assert!(password.editable && password.selection_text.is_none());
+        let ordinary = menu(44.).unwrap();
+        assert!(ordinary.editable);
+        assert_eq!(ordinary.selection_text.as_deref(), Some("Cedar"));
+        let image = menu(74.).unwrap();
+        assert_eq!(
+            image.link_url.as_deref(),
+            Some("https://app.ceri.invalid/news")
+        );
+        assert_eq!(
+            image.image_url.as_deref(),
+            Some("https://app.ceri.invalid/photo.png")
+        );
+        assert!(image.selection_text.is_none());
+        assert!(!image.editable);
+        assert!(menu(104.).is_none());
     }
 
     #[test]

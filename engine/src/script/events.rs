@@ -3317,6 +3317,87 @@ impl ScriptRuntime {
         Ok((dispatch.handled, dispatch.default_prevented))
     }
 
+    pub(crate) fn context_menu_target(
+        &mut self,
+        node: NodeId,
+        point: (f32, f32),
+        dispatch: bool,
+    ) -> Result<(bool, Option<Box<crate::ContextMenuTarget>>), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let frame = self.frame_of_node(node);
+        let document_id = self.navigation_document(frame);
+        let mut handled = false;
+        if dispatch {
+            let event = self.fire(
+                ListenerTarget::Node(node),
+                "contextmenu",
+                HostEventFields::default(),
+            )?;
+            self.drain_microtasks()?;
+            handled = event.handled;
+            if event.default_prevented
+                || self.is_leaving()
+                || !self.connected_to_document(node)
+                || frame != self.frame_of_node(node)
+                || document_id != self.navigation_document(frame)
+            {
+                return Ok((handled, None));
+            }
+        }
+        let mut target = crate::ContextMenuTarget {
+            document_id,
+            editable: if self.is_text_control(node) {
+                !self.is_disabled(node) && !self.is_readonly(node)
+            } else {
+                self.editing_host(node).is_some()
+            },
+            selection_text: self
+                .context_selection(node)
+                .map(|text| text.chars().take(1_000_000).collect()),
+            ..Default::default()
+        };
+        if let Some((link, url)) = self.link_target(node).filter(|(_, url)| url.len() <= 65536) {
+            target.link_url = Some(url);
+            let text = self.document.borrow().text_content(link);
+            let text: String = text.trim().chars().take(120).collect();
+            target.link_text = Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+        let document = self.document.borrow();
+        let source = || {
+            let reference = document.attribute(node, "src")?.trim();
+            if reference.is_empty() || reference.len() > 65536 {
+                return None;
+            }
+            self.resolve_node_url(node, reference)
+                .map(|url| url.to_string())
+        };
+        match document.element(node).map(|e| e.name.as_str()) {
+            Some("img") => {
+                target.image_url = self
+                    .chosen_image_source(node)
+                    .map(|(src, _)| src.to_owned())
+                    .or_else(source)
+                    .filter(|url| url.len() <= 65536);
+            }
+            Some(tag @ ("video" | "audio")) => {
+                target.media_type = Some(tag.into());
+                #[cfg(feature = "media")]
+                let current = self.current_media_url(node);
+                #[cfg(not(feature = "media"))]
+                let current: Option<String> = None;
+                target.media_url = current.or_else(source).filter(|url| url.len() <= 65536);
+            }
+            _ => {}
+        }
+        #[cfg(feature = "media")]
+        {
+            target.video = frame.is_none() && self.video_under_pointer(point);
+        }
+        #[cfg(not(feature = "media"))]
+        let _ = point;
+        Ok((handled, Some(Box::new(target))))
+    }
+
     // a pointer event followed by its compatibility mouse event
     pub(crate) fn dispatch_pointer_event(
         &mut self,

@@ -60,6 +60,10 @@ impl ScriptRuntime {
 
     // the address of the link a node is in
     pub(crate) fn link_around(&self, node: NodeId) -> Option<String> {
+        self.link_target(node).map(|(_, url)| url)
+    }
+
+    pub(super) fn link_target(&self, node: NodeId) -> Option<(NodeId, String)> {
         let (link, href) = {
             let document = self.document.borrow();
             std::iter::once(node)
@@ -70,7 +74,7 @@ impl ScriptRuntime {
                 })?
         };
         let url = self.resolve_node_url(link, &href);
-        Some(url.map_or(href, |url| url.to_string()))
+        Some((link, url.map_or(href, |url| url.to_string())))
     }
 
     // a space pressed on a button, checkbox or radio button clicks it when it is let go

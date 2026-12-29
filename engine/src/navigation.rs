@@ -6119,6 +6119,37 @@ impl Browser {
         Ok((dispatched || navigated, prevented))
     }
 
+    pub(crate) fn context_menu_at(
+        &mut self,
+        viewport: Size,
+        x: f32,
+        y: f32,
+        dispatch: bool,
+    ) -> Result<(bool, Option<Box<crate::ContextMenuTarget>>), NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
+        let hit = self.input_hit(viewport, x, y)?;
+        let inner = self.frame_hit(viewport, hit, x, y)?;
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        place_pointer(page, inner.as_ref(), x, y);
+        let hit = inner.as_ref().map(|inner| inner.node).or(hit);
+        let Some(node) = page
+            .runtime
+            .pointer_event_target(hit, "contextmenu")
+            .map_err(script_error)?
+        else {
+            return Ok((false, None));
+        };
+        let result = page
+            .runtime
+            .context_menu_target(node, (x, y), dispatch)
+            .map_err(script_error)?;
+        if self.process_pending_navigation()?.is_some() {
+            Ok((true, None))
+        } else {
+            Ok(result)
+        }
+    }
+
     pub fn dispatch_at(
         &mut self,
         viewport: Size,
@@ -6862,9 +6893,20 @@ impl Browser {
             Some(captor) => Some(page.runtime.frame_of_node(captor)),
             None => self.frame_press.map(|press| Some(press.owner)),
         };
-        let Some(mut owner) = holder.unwrap_or(hit) else {
+        let Some(owner) = holder.unwrap_or(hit) else {
             return Ok(None);
         };
+        self.frame_hit_at(viewport, owner, (x, y), holder.is_some())
+    }
+
+    fn frame_hit_at(
+        &mut self,
+        viewport: Size,
+        mut owner: NodeId,
+        (x, y): (f32, f32),
+        captured: bool,
+    ) -> Result<Option<FrameHit>, NavigationError> {
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
         if page.runtime.frame_paint_root(owner).is_none() {
             return Ok(None);
         }
@@ -6877,7 +6919,7 @@ impl Browser {
         let Some((mut x, mut y, inside)) = self.layout(viewport)?.frame_point(owner, x, y) else {
             return Ok(None);
         };
-        if !inside && holder.is_none() {
+        if !inside && !captured {
             return Ok(None);
         }
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
@@ -6888,11 +6930,11 @@ impl Browser {
                     .hit_test_where(x, y, |node| crate::layout::is_inert(document, node))
                     .or_else(|| document.document_element())?;
                 let child = next.or_else(|| {
-                    (holder.is_none() && document.frame_hosts.contains(&node)).then_some(node)
+                    (!captured && document.frame_hosts.contains(&node)).then_some(node)
                 });
                 let point = child.and_then(|child| {
                     let (x, y, inside) = layout.frame_point(child, x, y)?;
-                    (inside || holder.is_some()).then_some((child, x, y))
+                    (inside || captured).then_some((child, x, y))
                 });
                 Some((
                     FrameHit {

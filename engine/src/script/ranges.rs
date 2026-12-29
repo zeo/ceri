@@ -1648,6 +1648,19 @@ impl ScriptRuntime {
     }
 
     // what is selected in the text field with the focus, which its page's selection tells too
+    pub(super) fn context_selection(&mut self, node: NodeId) -> Option<String> {
+        let selection = self.selection_of(node);
+        if self.is_text_control(node) {
+            return if self.focused_element == Some(node) {
+                self.selected_field_text(&selection)
+            } else {
+                None
+            };
+        }
+        let range = selection.range()?.get();
+        (range.start != range.end).then(|| self.selected_text(range))
+    }
+
     fn selected_field_text(&self, selection: &SelectionHandle) -> Option<String> {
         let field = self.focused_element.filter(|&node| {
             self.is_text_control(node)

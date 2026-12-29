@@ -279,7 +279,15 @@ impl ScriptRuntime {
 
     // the video the user means: the one under the pointer, else the one that plays, with its
     // sound on before others, and the largest of several
-    fn picture_in_picture_candidate(&self, at: Option<(f32, f32)>) -> Option<NodeId> {
+    pub(in crate::script) fn video_under_pointer(&self, at: (f32, f32)) -> bool {
+        self.picture_in_picture_candidate(Some(at), false).is_some()
+    }
+
+    fn picture_in_picture_candidate(
+        &self,
+        at: Option<(f32, f32)>,
+        fallback: bool,
+    ) -> Option<NodeId> {
         let main = self.document_node();
         let rank = |node: NodeId| {
             let element = &self.media.elements[&node];
@@ -312,7 +320,11 @@ impl ScriptRuntime {
                 })
                 .max_by_key(|&node| rank(node))
         });
-        under.or_else(|| usable().max_by_key(|&node| rank(node)))
+        if fallback {
+            under.or_else(|| usable().max_by_key(|&node| rank(node)))
+        } else {
+            under
+        }
     }
 
     // what the user did to the window, or to open one; false when it changed nothing
@@ -326,7 +338,7 @@ impl ScriptRuntime {
             if self.leave_picture_in_picture()? {
                 return Ok(true);
             }
-            let Some(node) = self.picture_in_picture_candidate(at) else {
+            let Some(node) = self.picture_in_picture_candidate(at, true) else {
                 return Ok(false);
             };
             self.enter_picture_in_picture(node)?;

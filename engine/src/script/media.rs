@@ -1568,6 +1568,10 @@ impl ScriptRuntime {
                 .is_none_or(|s| s.trim().is_empty() || !self.can_play_type(s).is_empty())
     }
 
+    pub(super) fn current_media_url(&self, node: NodeId) -> Option<String> {
+        self.media.elements.get(&node)?.url.clone()
+    }
+
     fn media_url(&self, node: NodeId) -> Option<String> {
         let doc = self.document.borrow();
         let src = doc.attribute(node, "src")?.trim();

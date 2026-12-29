@@ -222,6 +222,7 @@ impl ExtensionWorker {
                 | "command"
                 | "action"
                 | "action.settings"
+                | "contextMenu"
                 | "tabs"
                 | "webNavigation"
                 | "permissions.added"

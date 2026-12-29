@@ -589,7 +589,7 @@ impl Browser {
     }
 
     fn embedded_at(
-        &self,
+        &mut self,
         viewport: Size,
         x: f32,
         y: f32,
@@ -601,14 +601,71 @@ impl Browser {
         let Some(page) = &self.page else {
             return Ok(None);
         };
-        if page.runtime.pointer_captor().is_some() || !page.embedded.borrow().contains_key(&owner) {
+        if page.runtime.pointer_captor().is_some() {
             return Ok(None);
         }
-        let inside = (self.layout(viewport)?.frame_point(owner, x, y)).is_some_and(|at| at.2);
-        Ok(inside.then_some(owner))
+        if page.embedded.borrow().contains_key(&owner) {
+            let inside = self
+                .layout(viewport)?
+                .frame_point(owner, x, y)
+                .is_some_and(|at| at.2);
+            return Ok(inside.then_some(owner));
+        }
+        if !page.runtime.has_child_frames(owner) {
+            return Ok(None);
+        }
+        let Some(hit) = self.frame_hit_at(viewport, owner, (x, y), false)? else {
+            return Ok(None);
+        };
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
+        if !page.embedded.borrow().contains_key(&hit.node) {
+            return Ok(None);
+        }
+        let inside = self
+            .read_layout_with(viewport, hit.node, |layout, node| {
+                layout.frame_point(node, hit.point.0, hit.point.1)
+            })?
+            .is_some_and(|at| at.2);
+        Ok(inside.then_some(hit.node))
     }
 
-    // gives an input to the page in a frame
+    fn embedded_point(
+        &mut self,
+        viewport: Size,
+        mut owner: NodeId,
+        mut point: (f32, f32),
+        outward: bool,
+    ) -> Result<Option<(f32, f32)>, NavigationError> {
+        let project = |layout: &crate::layout::LayoutDocument, node, (x, y)| {
+            if outward {
+                layout.frame_place(node, x, y)
+            } else {
+                layout.frame_point(node, x, y).map(|(x, y, _)| (x, y))
+            }
+        };
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
+        let Some(parent) = page.runtime.frame_of_node(owner) else {
+            let layout = self.layout(viewport)?;
+            return Ok(project(&layout, owner, point));
+        };
+        let mut path = vec![owner, parent];
+        owner = parent;
+        while let Some(parent) = page.runtime.frame_of_node(owner) {
+            path.push(parent);
+            owner = parent;
+        }
+        if !outward {
+            path.reverse();
+        }
+        for owner in path {
+            let next = self
+                .read_layout_with(viewport, owner, |layout, node| project(layout, node, point))?;
+            let Some(next) = next else { return Ok(None) };
+            point = next;
+        }
+        Ok(Some(point))
+    }
+
     fn pass_on(
         &mut self,
         viewport: Size,
@@ -630,7 +687,7 @@ impl Browser {
             }
         };
         if let Some([x, y, width, height]) = result.ime_cursor_area {
-            let place = (self.layout(viewport)?).frame_place(owner, x as f32, y as f32);
+            let place = self.embedded_point(viewport, owner, (x as f32, y as f32), true)?;
             result.ime_cursor_area = place.map(|(x, y)| {
                 let shown = |along: f32| (along * self.zoom).round() as i32;
                 [shown(x), shown(y), width, height]
@@ -659,8 +716,7 @@ impl Browser {
             return Ok(InputResult::default());
         };
         let point = self.unzoom_point(*x, *y);
-        let Some((left, top, _)) = (self.layout(viewport)?).frame_point(owner, point.0, point.1)
-        else {
+        let Some((left, top)) = self.embedded_point(viewport, owner, point, false)? else {
             return Ok(InputResult::default());
         };
         (*x, *y) = (left, top);
@@ -1648,6 +1704,69 @@ mod tests {
             ),
             "1,1,true"
         );
+    }
+
+    #[test]
+    fn input_reaches_a_foreign_frame_inside_a_local_frame() {
+        let (mut host, _) = open(&[
+            (
+                "https://page.test/",
+                html(
+                    "<iframe src=/shell style='position:absolute;left:30px;top:20px;border:0;width:165px;height:165px'></iframe><script>onmessage=e=>document.title=e.data</script>",
+                ),
+            ),
+            (
+                "https://page.test/shell",
+                html(
+                    "<iframe src=https://inner.test/ style='position:absolute;left:15px;top:10px;border:0;width:140px;height:140px'></iframe>",
+                ),
+            ),
+            (
+                "https://inner.test/",
+                html(
+                    r#"<style>*{margin:0;padding:0;border:0}button,input,a{display:block;width:130px;height:32px}</style>
+                <button style="background:#008000" onclick="top.postMessage([event.clientX,event.clientY].join(), '*')">Go</button>
+                <input oninput="top.postMessage(this.value,'*')">
+                <a href="/news">Read story</a>
+                <button oncontextmenu="event.preventDefault()">Cancel</button>
+                <div style="height:600px"></div><script>onscroll=()=>top.postMessage('scroll '+scrollY,'*')</script>"#,
+                ),
+            ),
+        ]);
+        assert_eq!(pixel(&mut host, 55, 40), [0, 128, 0]);
+        press(&mut host, 55., 40.);
+        settle(&mut host);
+        assert_eq!(read(&mut host, "document.title"), "10,10");
+        press(&mut host, 55., 72.);
+        host.input(InputEvent::TextInput {
+            text: "notes".into(),
+        })
+        .unwrap();
+        settle(&mut host);
+        assert_eq!(read(&mut host, "document.title"), "notes");
+        let mut menu = |y| {
+            let (x, button) = (55., PointerButton::Secondary);
+            host.input(InputEvent::PointerMove { x, y }).unwrap();
+            host.input(InputEvent::PointerDown { x, y, button })
+                .unwrap();
+            host.input(InputEvent::PointerUp { x, y, button })
+                .unwrap()
+                .context_menu
+        };
+        let link = menu(104.).unwrap();
+        assert_eq!(link.link_url.as_deref(), Some("https://inner.test/news"));
+        assert_eq!(link.link_text.as_deref(), Some("Read story"));
+        assert!(menu(136.).is_none());
+        host.input(InputEvent::Scroll {
+            x: 55.,
+            y: 120.,
+            delta_x: 0.,
+            delta_y: 35.,
+        })
+        .unwrap();
+        settle(&mut host);
+        assert_eq!(read(&mut host, "document.title"), "scroll 35");
+        assert_eq!(read(&mut host, "scrollY"), "0");
     }
 
     #[test]

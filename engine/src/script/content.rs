@@ -62,10 +62,20 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
         "permissions.request",
         "permissions.remove",
     ];
-    if manifest["permissions"]
-        .as_array()
-        .is_some_and(|permissions| permissions.iter().any(|name| name == "alarms"))
-    {
+    let has = |permission: &str| {
+        manifest["permissions"]
+            .as_array()
+            .is_some_and(|permissions| permissions.iter().any(|name| name == permission))
+    };
+    if has("contextMenus") {
+        commands.extend([
+            "contextMenus.create",
+            "contextMenus.update",
+            "contextMenus.remove",
+            "contextMenus.removeAll",
+        ]);
+    }
+    if has("alarms") {
         commands.extend([
             "alarms.create",
             "alarms.clear",
@@ -74,17 +84,10 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
             "alarms.getAll",
         ]);
     }
-    if manifest["permissions"]
-        .as_array()
-        .is_some_and(|permissions| permissions.iter().any(|name| name == "webNavigation"))
-    {
+    if has("webNavigation") {
         commands.extend(["webNavigation.getAllFrames", "webNavigation.getFrame"]);
     }
-    if manifest["manifest_version"] == 3
-        && manifest["permissions"]
-            .as_array()
-            .is_some_and(|permissions| permissions.iter().any(|name| name == "scripting"))
-    {
+    if manifest["manifest_version"] == 3 && has("scripting") {
         commands.extend([
             "scripting.executeScript",
             "scripting.registerContentScripts",

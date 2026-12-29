@@ -59,7 +59,10 @@
             if (details && args.length <= count) payload = details(...args);
             if (!details && !args.length) payload = null;
             if (payload === undefined) throw new TypeError("Invalid arguments for " + name);
-            const result = invoke(name, payload).then(value => value === null && !nullable ? undefined : value);
+            const result = invoke(name, payload).then(
+                value => value === null && !nullable ? undefined : value,
+                error => { throw new Error(error.message); }
+            );
             if (!callback) return result;
             result.then(
                 value => value === undefined ? callback() : callback(value),
@@ -553,6 +556,90 @@
         });
     }
 
+    if (manifest.permissions?.includes("contextMenus")) {
+        const clicks = new Set();
+        const contexts = ["action", "all", "audio", "browser_action", "editable", "frame",
+            "image", "launcher", "link", "page", "page_action", "selection", "tab", "video"];
+        const types = ["checkbox", "normal", "radio", "separator"];
+        const enumeration = values => Object.fromEntries(values.map(value => [value.toUpperCase(), value]));
+        const validId = id => typeof id === "string" || (Number.isInteger(id) && id >= -2147483648 && id <= 2147483647);
+        let nextId = 0;
+        function properties(input, create) {
+            if (!input || typeof input !== "object" || Array.isArray(input)) return;
+            function invalid(reason, key) {
+                const signature = create ? "create(contextMenus.CreateProperties createProperties, optional function callback)"
+                    : "update([integer|string] id, object updateProperties, optional function callback)";
+                const name = create ? "createProperties" : "updateProperties";
+                const field = key == null ? "" : "Error at property '" + key + "': ";
+                throw new TypeError("Error in invocation of contextMenus." + signature +
+                    ": Error at parameter '" + name + "': " + field + reason);
+            }
+            const item = Object.create(null);
+            for (const [key, value] of Object.entries(input)) {
+                if (value == null) continue;
+                if (key === "title" || (create && key === "id")) {
+                    if (typeof value !== "string") {
+                        const actual = Number.isInteger(value) ? "integer" : Array.isArray(value) ? "array" : typeof value;
+                        invalid("Invalid type: expected string, found " + actual + ".", key);
+                    }
+                } else if (key === "type") {
+                    if (!types.includes(value)) return;
+                } else if (key === "parentId") {
+                    if (!validId(value)) return;
+                } else if (key === "contexts" || key === "targetUrlPatterns" || key === "documentUrlPatterns") {
+                    const list = strings(value);
+                    if (!list) return;
+                    if (key === "contexts") {
+                        if (!list.length) invalid("Array must have at least 1 items; found 0.", key);
+                        for (let i = 0; i < list.length; i++) {
+                            if (!contexts.includes(list[i])) {
+                                invalid("Error at index " + i + ": Value must be one of " + contexts.join(", ") + ".", key);
+                            }
+                        }
+                    }
+                    item[key] = list;
+                    continue;
+                } else if (key === "checked" || key === "enabled" || key === "visible") {
+                    if (typeof value !== "boolean") return;
+                } else if (key === "onclick") {
+                    if (typeof value !== "function") return;
+                    item.onclick = true;
+                    continue;
+                } else invalid("Unexpected property: '" + key + "'.");
+                item[key] = value;
+            }
+            return item;
+        }
+        chrome.contextMenus = {
+            ACTION_MENU_TOP_LEVEL_LIMIT: 6,
+            ContextType: enumeration(contexts),
+            ItemType: enumeration(types),
+            create(input, callback) {
+                const item = properties(input, true);
+                if (!item || arguments.length > 2 || (callback != null && typeof callback !== "function")) {
+                    throw new TypeError("Invalid arguments for contextMenus.create");
+                }
+                nextId++;
+                const name = "contextMenus.create";
+                invoke(name, item).then(
+                    () => { if (callback) callback(); },
+                    error => {
+                        if (callback) fail(name, callback, error);
+                        else console.error("Unchecked runtime.lastError in " + name + ": " + error.message);
+                    }
+                );
+                return item.id ?? nextId;
+            },
+            update: method("contextMenus.update", (id, input) => {
+                const item = properties(input, false);
+                if (validId(id) && item) return { id, item };
+            }, 2),
+            remove: method("contextMenus.remove", id => validId(id) ? id : undefined),
+            removeAll: method("contextMenus.removeAll"),
+            onClicked: event(clicks)
+        };
+        listen("contextMenu", event => fire(clicks, event.payload.info, event.payload.tab));
+    }
     const action = manifest.action;
     if (action && typeof action === "object" && !Array.isArray(action)) {
         const clicks = new Set();
