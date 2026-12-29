@@ -8458,7 +8458,9 @@ impl ScriptRuntime {
                 "nodeValue" | "data" | "textContent"
                     if self.document.borrow().character_data(handle.id).is_some() =>
                 {
-                    self.set_text_node_data(&handle, value_string)?
+                    self.document
+                        .borrow_mut()
+                        .set_character_data(handle.id, value_string)
                 }
                 "textContent" => self.set_element_text_content(&handle, value_string)?,
                 // an svg element's className is read-only: its class is set through baseVal
@@ -10557,7 +10559,7 @@ impl ScriptRuntime {
             )
         };
         if is_character_data {
-            return self.replace_text_node_data_at(node, text);
+            return Ok(self.document.borrow_mut().set_character_data(node, text));
         }
         if is_document {
             return Ok(true);
@@ -10570,72 +10572,12 @@ impl ScriptRuntime {
         Ok(true)
     }
 
-    fn replace_text_node_data_at(
-        &mut self,
-        node: NodeId,
-        text: String,
-    ) -> Result<bool, ScriptError> {
-        let old_length = self
-            .document
-            .borrow()
-            .node_text_content(node)
-            .map(|text| utf16_len(&text));
-        let Some(old_length) = old_length else {
-            return Ok(false);
-        };
-        self.replace_text_node_data_range(node, 0, old_length, &text)
-    }
-
-    fn replace_text_node_data_range(
-        &mut self,
-        node: NodeId,
-        start: usize,
-        end: usize,
-        replacement: &str,
-    ) -> Result<bool, ScriptError> {
-        let Some(current) = self.document.borrow().node_text_content(node) else {
-            return Ok(false);
-        };
-        let length = utf16_len(&current);
-        let start = start.min(length);
-        let end = end.min(length).max(start);
-        let changed =
-            self.document
-                .borrow_mut()
-                .replace_data(node, start, end - start, replacement);
-        Ok(changed)
-    }
-
-    fn set_text_node_data(
-        &mut self,
-        handle: &ElementHandle,
-        text: String,
-    ) -> Result<bool, ScriptError> {
-        if self.document.borrow().character_data(handle.id).is_none() {
-            return Ok(false);
-        }
-        self.replace_text_node_data_at(handle.id, text)
-    }
-
     fn text_node_data(&self, handle: &ElementHandle) -> Result<String, ScriptError> {
         self.document
             .borrow()
             .character_data(handle.id)
             .map(str::to_string)
             .ok_or_else(|| runtime_error("CharacterData method requires a text node"))
-    }
-
-    fn replace_text_node_data_for_handle(
-        &mut self,
-        handle: &ElementHandle,
-        start: usize,
-        end: usize,
-        replacement: &str,
-    ) -> Result<bool, ScriptError> {
-        if self.document.borrow().character_data(handle.id).is_none() {
-            return Ok(false);
-        }
-        self.replace_text_node_data_range(handle.id, start, end, replacement)
     }
 
     fn character_data_offset(
@@ -10909,7 +10851,7 @@ impl ScriptRuntime {
                 _ => return Ok(false),
             }
         };
-        self.replace_text_node_data_at(first, joined)?;
+        self.document.borrow_mut().set_character_data(first, joined);
         self.remove_node(second)?;
         Ok(true)
     }
@@ -12503,57 +12445,53 @@ impl ScriptRuntime {
                 ))
             }
             Builtin::ElementAppendData(handle) => {
-                let text = self.text_node_data(&handle)?;
-                let replacement = arguments
-                    .first()
-                    .map(|value| self.coerce_string(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                let length = utf16_len(&text);
-                self.replace_text_node_data_for_handle(&handle, length, length, &replacement)?;
+                let Some(value) = arguments.first() else {
+                    return Err(self.type_error("appendData requires a value"));
+                };
+                let replacement = self.coerce_string(value.clone())?;
+                if !self
+                    .document
+                    .borrow_mut()
+                    .append_character_data(handle.id, &replacement)
+                {
+                    return Err(runtime_error("CharacterData method requires a text node"));
+                }
                 Ok(Value::Undefined)
             }
             Builtin::ElementInsertData(handle) => {
-                let text = self.text_node_data(&handle)?;
-                let length = utf16_len(&text);
-                let offset = Self::character_data_offset(&arguments, 0, length)?;
                 let replacement = arguments
                     .get(1)
                     .map(|value| self.coerce_string(value.clone()))
                     .transpose()?
                     .unwrap_or_default();
-                self.replace_text_node_data_for_handle(&handle, offset, offset, &replacement)?;
+                let length = self.document.borrow().node_length(handle.id);
+                let offset = Self::character_data_offset(&arguments, 0, length)?;
+                self.document
+                    .borrow_mut()
+                    .replace_data(handle.id, offset, 0, &replacement);
                 Ok(Value::Undefined)
             }
             Builtin::ElementDeleteData(handle) => {
-                let text = self.text_node_data(&handle)?;
-                let length = utf16_len(&text);
+                let length = self.document.borrow().node_length(handle.id);
                 let offset = Self::character_data_offset(&arguments, 0, length)?;
                 let count = Self::character_data_count(&arguments, 1)?;
-                self.replace_text_node_data_for_handle(
-                    &handle,
-                    offset,
-                    offset.saturating_add(count).min(length),
-                    "",
-                )?;
+                self.document
+                    .borrow_mut()
+                    .replace_data(handle.id, offset, count, "");
                 Ok(Value::Undefined)
             }
             Builtin::ElementReplaceData(handle) => {
-                let text = self.text_node_data(&handle)?;
-                let length = utf16_len(&text);
-                let offset = Self::character_data_offset(&arguments, 0, length)?;
-                let count = Self::character_data_count(&arguments, 1)?;
                 let replacement = arguments
                     .get(2)
                     .map(|value| self.coerce_string(value.clone()))
                     .transpose()?
                     .unwrap_or_default();
-                self.replace_text_node_data_for_handle(
-                    &handle,
-                    offset,
-                    offset.saturating_add(count).min(length),
-                    &replacement,
-                )?;
+                let length = self.document.borrow().node_length(handle.id);
+                let offset = Self::character_data_offset(&arguments, 0, length)?;
+                let count = Self::character_data_count(&arguments, 1)?;
+                self.document
+                    .borrow_mut()
+                    .replace_data(handle.id, offset, count, &replacement);
                 Ok(Value::Undefined)
             }
             Builtin::ElementRequestSubmit(handle) => {
@@ -25885,6 +25823,31 @@ mod tests {
                 "None,0,null,Range,backward,3,1,ellowor,true,forward,ld,false,Caret,true,5,hello,true,false,IndexSizeError,true,0,wo|1|2"
             )
         );
+    }
+
+    #[test]
+    fn appending_text_uses_the_live_end_after_argument_conversion() {
+        let mut runtime = ScriptRuntime::new(document("<p>x</p>"));
+        let seen = runtime
+            .evaluate_script(
+                r#"const node = document.querySelector("p").firstChild;
+                node.appendData({ toString() { node.data = "prefix"; return "!"; } });
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                const observer = new MutationObserver(() => {});
+                observer.observe(node, { characterData: true, characterDataOldValue: true });
+                try { node.appendData(); } catch (e) {
+                    if (!(e instanceof TypeError)) throw e;
+                }
+                node.appendData("");
+                node.appendData("abc");
+                const comment = document.createComment("first");
+                comment.appendData(" second");
+                [node.data, range.endOffset, String(range), comment.data,
+                 ...observer.takeRecords().map(record => record.oldValue)].join("|")"#,
+            )
+            .unwrap();
+        assert_eq!(seen, "prefix!abc|7|prefix!|first second|prefix!|prefix!");
     }
 
     #[test]

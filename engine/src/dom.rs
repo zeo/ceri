@@ -2388,6 +2388,35 @@ impl Document {
 
     // the DOM's replace data: count UTF-16 units at offset become data, and live boundaries
     // inside the replaced span move to its start while later ones shift
+    pub(crate) fn append_character_data(&mut self, id: NodeId, data: &str) -> bool {
+        let Some(current) = self.character_data(id) else {
+            return false;
+        };
+        if self.records_mutations() {
+            let old = current.to_owned();
+            self.record(id, Mutation::CharacterData { old });
+        }
+        if data.is_empty() {
+            return true;
+        }
+        // live range boundaries at the previous end stay before the appended text
+        let bidi = !self.has_bidi_content && text_has_bidi_trigger(data);
+        match &mut self
+            .data_mut(id)
+            .expect("character data was read above")
+            .kind
+        {
+            NodeKind::Text(text) => {
+                text.push_str(data);
+                self.has_bidi_content |= bidi;
+            }
+            NodeKind::Comment(text) => text.push_str(data),
+            _ => unreachable!("only character data has text"),
+        }
+        self.version += 1;
+        true
+    }
+
     pub fn replace_data(&mut self, id: NodeId, offset: usize, count: usize, data: &str) -> bool {
         let Some(current) = self.character_data(id) else {
             return false;
