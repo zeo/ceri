@@ -4,19 +4,13 @@ use super::operations::{is_callable, is_primitive, plain_object, to_int32_number
 use super::realm::{Builder, Native};
 use super::*;
 use crate::wasm::{
-    self, DEFAULT_WASM_FUEL, ExportKind, FuncRef, FuncType, Global, GlobalType, ImportValue,
-    Imports, Limits, Memory, MemoryType, Module as WasmCoreModule, Table, TableType, Val,
+    self, CompiledModule, DEFAULT_WASM_FUEL, ExportKind, FuncRef, FuncType, Global, GlobalType,
+    ImportDesc, ImportValue, Imports, Limits, Memory, Module as WasmCoreModule, Table, Val,
     ValueType,
 };
 
 const SPEC_MAX_MEMORY_PAGES: u32 = 65_536;
-const HOST_MAX_MEMORY_PAGES: u32 = 1024;
-const HOST_MAX_TABLE_ELEMENTS: u32 = 100_000;
 const PAGE_SIZE: usize = 65_536;
-const MAX_WASM_BYTES: usize = 16 * 1024 * 1024;
-const MAX_WASM_VECTOR: u32 = 100_000;
-const MAX_WASM_FUNCTIONS: usize = 10_000;
-const MAX_WASM_TABLES: usize = 100;
 const JS_HOST_THROW_SENTINEL: &str = "__ceri_wasm_js_throw__";
 
 thread_local! {
@@ -171,7 +165,7 @@ impl WasmMember {
 
 #[derive(Clone)]
 pub(super) enum WasmObject {
-    Module(Rc<WasmModuleState>),
+    Module(Arc<CompiledModule>),
     Instance(Rc<WasmInstanceState>),
     Memory(Rc<WasmMemoryState>),
     Table(Rc<WasmTableState>),
@@ -186,44 +180,6 @@ impl WasmObject {
             Self::Module(_) | Self::Memory(_) | Self::Global(_) => {}
         }
     }
-}
-
-#[derive(Clone)]
-enum MetaImportDesc {
-    Function(u32),
-    Table(TableType),
-    Memory(MemoryType),
-    Global(GlobalType),
-}
-
-#[derive(Clone)]
-struct MetaImport {
-    module: String,
-    name: String,
-    desc: MetaImportDesc,
-}
-
-#[derive(Clone)]
-struct MetaExport {
-    name: String,
-    kind: ExportKind,
-}
-
-#[derive(Clone)]
-struct ModuleMeta {
-    types: Vec<FuncType>,
-    imports: Vec<MetaImport>,
-    func_type_indices: Vec<u32>,
-    table_types: Vec<TableType>,
-    global_types: Vec<GlobalType>,
-    exports: Vec<MetaExport>,
-    custom_sections: Vec<(String, Vec<u8>)>,
-}
-
-pub(super) struct WasmModuleState {
-    // held so that a module posted to a worker hands its bytes over without a copy
-    bytes: Arc<[u8]>,
-    meta: ModuleMeta,
 }
 
 pub(super) struct WasmMemoryState {
@@ -410,9 +366,8 @@ impl WasmGlobalState {
 
 pub(super) struct WasmInstanceState {
     // keeps the core module store alive while table entries hold weak store references
-    _module: Rc<WasmCoreModule>,
+    module: Rc<WasmCoreModule>,
     exports: RefCell<Option<ObjectHandle>>,
-    func_types: Rc<Vec<FuncType>>,
     exported_func_wrappers: RefCell<Vec<(u32, ObjectHandle)>>,
     host_callbacks: Vec<Value>,
 }
@@ -780,128 +735,6 @@ pub(super) fn create(
     }
 }
 
-// binary helpers for lightweight wasm metadata scanning and resource proxy modules
-
-struct BinReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.pos >= self.bytes.len()
-    }
-
-    fn read_u8(&mut self) -> Result<u8, String> {
-        let byte = *self
-            .bytes
-            .get(self.pos)
-            .ok_or_else(|| "unexpected end of WebAssembly module".to_string())?;
-        self.pos += 1;
-        Ok(byte)
-    }
-
-    fn read_bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
-        let end = self
-            .pos
-            .checked_add(N)
-            .ok_or_else(|| "WebAssembly read overflow".to_string())?;
-        let slice = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or_else(|| "unexpected end of WebAssembly module".to_string())?;
-        self.pos = end;
-        Ok(slice.try_into().expect("slice length matches N"))
-    }
-
-    fn take(&mut self, len: usize) -> Result<BinReader<'a>, String> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| "WebAssembly section length overflow".to_string())?;
-        let slice = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or_else(|| "unexpected end of WebAssembly section".to_string())?;
-        self.pos = end;
-        Ok(BinReader::new(slice))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, String> {
-        let mut result = 0u32;
-        let mut shift = 0u32;
-        for _ in 0..5 {
-            let byte = self.read_u8()?;
-            if shift == 28 && (byte & 0xf0) != 0 {
-                return Err("WebAssembly LEB128 u32 overflow".to_string());
-            }
-            result |= u32::from(byte & 0x7f) << shift;
-            if (byte & 0x80) == 0 {
-                return Ok(result);
-            }
-            shift += 7;
-        }
-        Err("WebAssembly LEB128 u32 too long".to_string())
-    }
-
-    fn read_i32(&mut self) -> Result<i32, String> {
-        let mut result = 0i32;
-        let mut shift = 0u32;
-        for _ in 0..5 {
-            let byte = self.read_u8()?;
-            result |= i32::from(byte & 0x7f) << shift;
-            shift += 7;
-            if (byte & 0x80) == 0 {
-                if shift < 32 && (byte & 0x40) != 0 {
-                    result |= !0i32 << shift;
-                }
-                return Ok(result);
-            }
-        }
-        Err("WebAssembly LEB128 i32 too long".to_string())
-    }
-
-    fn read_i64(&mut self) -> Result<i64, String> {
-        let mut result = 0i64;
-        let mut shift = 0u32;
-        for _ in 0..10 {
-            let byte = self.read_u8()?;
-            result |= i64::from(byte & 0x7f) << shift;
-            shift += 7;
-            if (byte & 0x80) == 0 {
-                if shift < 64 && (byte & 0x40) != 0 {
-                    result |= !0i64 << shift;
-                }
-                return Ok(result);
-            }
-        }
-        Err("WebAssembly LEB128 i64 too long".to_string())
-    }
-
-    fn read_vec_len(&mut self) -> Result<u32, String> {
-        let len = self.read_u32()?;
-        if len > MAX_WASM_VECTOR {
-            return Err("WebAssembly vector exceeds limit".to_string());
-        }
-        Ok(len)
-    }
-
-    fn read_name(&mut self) -> Result<String, String> {
-        let len = self.read_vec_len()? as usize;
-        let sub = self.take(len)?;
-        String::from_utf8(sub.bytes.to_vec())
-            .map_err(|_| "WebAssembly name is not valid UTF-8".to_string())
-    }
-
-    fn rest(&self) -> &'a [u8] {
-        &self.bytes[self.pos..]
-    }
-}
-
 fn value_type_byte(ty: ValueType) -> u8 {
     match ty {
         ValueType::I32 => 0x7f,
@@ -912,131 +745,6 @@ fn value_type_byte(ty: ValueType) -> u8 {
         ValueType::FuncRef => 0x70,
         ValueType::ExternRef => 0x6f,
     }
-}
-
-fn read_value_type(reader: &mut BinReader<'_>) -> Result<ValueType, String> {
-    match reader.read_u8()? {
-        0x7f => Ok(ValueType::I32),
-        0x7e => Ok(ValueType::I64),
-        0x7d => Ok(ValueType::F32),
-        0x7c => Ok(ValueType::F64),
-        0x7b => Ok(ValueType::V128),
-        0x70 => Ok(ValueType::FuncRef),
-        0x6f => Ok(ValueType::ExternRef),
-        other => Err(format!("invalid WebAssembly value type 0x{other:02x}")),
-    }
-}
-
-fn read_ref_type(reader: &mut BinReader<'_>) -> Result<ValueType, String> {
-    match reader.read_u8()? {
-        0x70 => Ok(ValueType::FuncRef),
-        0x6f => Ok(ValueType::ExternRef),
-        other => Err(format!("invalid WebAssembly reference type 0x{other:02x}")),
-    }
-}
-
-fn read_limits(reader: &mut BinReader<'_>) -> Result<Limits, String> {
-    let flag = reader.read_u8()?;
-    read_flagged_limits(reader, flag)
-}
-
-fn read_flagged_limits(reader: &mut BinReader<'_>, flag: u8) -> Result<Limits, String> {
-    match flag {
-        0x00 => Ok(Limits {
-            min: reader.read_u32()?,
-            max: None,
-        }),
-        0x01 => {
-            let min = reader.read_u32()?;
-            let max = reader.read_u32()?;
-            if min > max {
-                return Err("WebAssembly limits minimum exceeds maximum".to_string());
-            }
-            Ok(Limits {
-                min,
-                max: Some(max),
-            })
-        }
-        other => Err(format!("invalid WebAssembly limits flag 0x{other:02x}")),
-    }
-}
-
-fn read_memory_type(reader: &mut BinReader<'_>) -> Result<MemoryType, String> {
-    let flag = reader.read_u8()?;
-    if flag == 0x02 {
-        return Err("shared WebAssembly memory must declare a maximum".to_string());
-    }
-    let shared = flag == 0x03;
-    let limits = read_flagged_limits(reader, if shared { 0x01 } else { flag })?;
-    if limits.min > SPEC_MAX_MEMORY_PAGES
-        || limits.max.is_some_and(|max| max > SPEC_MAX_MEMORY_PAGES)
-    {
-        return Err("WebAssembly memory limits exceed 65536 pages".to_string());
-    }
-    Ok(MemoryType { limits, shared })
-}
-
-fn read_table_type(reader: &mut BinReader<'_>) -> Result<TableType, String> {
-    let elem_type = read_ref_type(reader)?;
-    let limits = read_limits(reader)?;
-    Ok(TableType { elem_type, limits })
-}
-
-fn read_global_type(reader: &mut BinReader<'_>) -> Result<GlobalType, String> {
-    let value_type = read_value_type(reader)?;
-    let mutable = match reader.read_u8()? {
-        0x00 => false,
-        0x01 => true,
-        other => {
-            return Err(format!(
-                "invalid WebAssembly global mutability 0x{other:02x}"
-            ));
-        }
-    };
-    Ok(GlobalType {
-        value_type,
-        mutable,
-    })
-}
-
-fn skip_const_expr(reader: &mut BinReader<'_>) -> Result<(), String> {
-    let op = reader.read_u8()?;
-    match op {
-        0x41 => {
-            let _ = reader.read_i32()?;
-        }
-        0x42 => {
-            let _ = reader.read_i64()?;
-        }
-        0x43 => {
-            let _ = reader.read_bytes::<4>()?;
-        }
-        0x44 => {
-            let _ = reader.read_bytes::<8>()?;
-        }
-        0x23 | 0xd2 => {
-            let _ = reader.read_u32()?;
-        }
-        0xd0 => {
-            let _ = read_ref_type(reader)?;
-        }
-        0xfd => {
-            let sub = reader.read_u32()?;
-            if sub != 0x0c {
-                return Err("unsupported SIMD constant expression opcode".to_string());
-            }
-            let _ = reader.read_bytes::<16>()?;
-        }
-        other => {
-            return Err(format!(
-                "unsupported WebAssembly const opcode 0x{other:02x}"
-            ));
-        }
-    }
-    if reader.read_u8()? != 0x0b {
-        return Err("WebAssembly constant expression missing end".to_string());
-    }
-    Ok(())
 }
 
 fn push_u32_leb(out: &mut Vec<u8>, mut v: u32) {
@@ -1057,398 +765,6 @@ fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
     out.push(id);
     push_u32_leb(out, payload.len() as u32);
     out.extend_from_slice(payload);
-}
-
-fn push_name(out: &mut Vec<u8>, name: &str) {
-    push_u32_leb(out, name.len() as u32);
-    out.extend_from_slice(name.as_bytes());
-}
-
-fn push_limits(out: &mut Vec<u8>, limits: Limits) {
-    match limits.max {
-        None => {
-            out.push(0x00);
-            push_u32_leb(out, limits.min);
-        }
-        Some(max) => {
-            out.push(0x01);
-            push_u32_leb(out, limits.min);
-            push_u32_leb(out, max);
-        }
-    }
-}
-
-fn push_memory_type(out: &mut Vec<u8>, ty: MemoryType) {
-    let flag = out.len();
-    push_limits(out, ty.limits);
-    if ty.shared {
-        out[flag] = 0x03;
-    }
-}
-
-fn section_rank(id: u8) -> Result<u8, String> {
-    match id {
-        1..=9 => Ok(id),
-        12 => Ok(10),
-        10 => Ok(11),
-        11 => Ok(12),
-        _ => Err(format!("unknown WebAssembly section {id}")),
-    }
-}
-
-fn default_val(ty: ValueType) -> Val {
-    match ty {
-        ValueType::I32 => Val::I32(0),
-        ValueType::I64 => Val::I64(0),
-        ValueType::F32 => Val::F32(0.0),
-        ValueType::F64 => Val::F64(0.0),
-        ValueType::V128 => Val::V128([0; 16]),
-        ValueType::FuncRef => Val::FuncRef(None),
-        ValueType::ExternRef => Val::ExternRef(None),
-    }
-}
-
-#[cfg_attr(debug_assertions, inline(never))]
-fn parse_module_meta(bytes: &[u8]) -> Result<(ModuleMeta, Vec<u8>), String> {
-    if bytes.len() > MAX_WASM_BYTES {
-        return Err("WebAssembly module exceeds the 16 MiB limit".to_string());
-    }
-    let mut reader = BinReader::new(bytes);
-    if reader.read_bytes::<4>()? != *b"\0asm" {
-        return Err("WebAssembly module has an invalid header".to_string());
-    }
-    if reader.read_bytes::<4>()? != [1, 0, 0, 0] {
-        return Err("only WebAssembly version 1 is supported".to_string());
-    }
-    let mut types = Vec::new();
-    let mut imports = Vec::new();
-    let mut func_type_indices = Vec::new();
-    let mut table_types = Vec::new();
-    let mut memory_count = 0usize;
-    let mut global_types = Vec::new();
-    let mut exports = Vec::new();
-    let mut custom_sections = Vec::new();
-    let mut start_func = None;
-
-    // build a validation copy with start stripped and host-limit mins clamped after spec checks
-    let mut val_bytes = Vec::with_capacity(bytes.len());
-    val_bytes.extend_from_slice(b"\0asm\x01\x00\x00\x00");
-
-    let mut last_rank = 0u8;
-    while !reader.is_empty() {
-        let section_id = reader.read_u8()?;
-        let section_len = reader.read_u32()? as usize;
-        let mut section = reader.take(section_len)?;
-        let raw_payload = section.bytes;
-        if section_id != 0 {
-            let rank = section_rank(section_id)?;
-            if rank <= last_rank {
-                return Err(format!(
-                    "WebAssembly section {section_id} is duplicated or out of order"
-                ));
-            }
-            last_rank = rank;
-        }
-        let mut rewritten_payload: Option<Vec<u8>> = None;
-        match section_id {
-            0 => {
-                let name = section.read_name()?;
-                custom_sections.push((name, section.rest().to_vec()));
-            }
-            1 => {
-                let count = section.read_vec_len()?;
-                types.reserve(count as usize);
-                for _ in 0..count {
-                    if section.read_u8()? != 0x60 {
-                        return Err("WebAssembly type is not a function type".to_string());
-                    }
-                    let p_len = section.read_vec_len()?;
-                    let mut params = Vec::with_capacity(p_len as usize);
-                    for _ in 0..p_len {
-                        params.push(read_value_type(&mut section)?);
-                    }
-                    let r_len = section.read_vec_len()?;
-                    let mut results = Vec::with_capacity(r_len as usize);
-                    for _ in 0..r_len {
-                        results.push(read_value_type(&mut section)?);
-                    }
-                    types.push(FuncType { params, results });
-                }
-            }
-            2 => {
-                let count = section.read_vec_len()?;
-                let mut needs_clamp = false;
-                imports.reserve(count as usize);
-                for _ in 0..count {
-                    let module = section.read_name()?;
-                    let name = section.read_name()?;
-                    let desc = match section.read_u8()? {
-                        0x00 => {
-                            let ti = section.read_u32()?;
-                            func_type_indices.push(ti);
-                            MetaImportDesc::Function(ti)
-                        }
-                        0x01 => {
-                            let tt = read_table_type(&mut section)?;
-                            if tt.limits.min > HOST_MAX_TABLE_ELEMENTS {
-                                needs_clamp = true;
-                            }
-                            table_types.push(tt);
-                            MetaImportDesc::Table(tt)
-                        }
-                        0x02 => {
-                            let mt = read_memory_type(&mut section)?;
-                            if mt.limits.min > HOST_MAX_MEMORY_PAGES {
-                                needs_clamp = true;
-                            }
-                            memory_count += 1;
-                            MetaImportDesc::Memory(mt)
-                        }
-                        0x03 => {
-                            let gt = read_global_type(&mut section)?;
-                            global_types.push(gt);
-                            MetaImportDesc::Global(gt)
-                        }
-                        other => {
-                            return Err(format!("invalid WebAssembly import kind 0x{other:02x}"));
-                        }
-                    };
-                    imports.push(MetaImport { module, name, desc });
-                }
-                if needs_clamp {
-                    let mut buf = Vec::new();
-                    push_u32_leb(&mut buf, imports.len() as u32);
-                    for imp in &imports {
-                        push_name(&mut buf, &imp.module);
-                        push_name(&mut buf, &imp.name);
-                        match imp.desc {
-                            MetaImportDesc::Function(ti) => {
-                                buf.push(0x00);
-                                push_u32_leb(&mut buf, ti);
-                            }
-                            MetaImportDesc::Table(mut tt) => {
-                                buf.push(0x01);
-                                buf.push(value_type_byte(tt.elem_type));
-                                tt.limits.min = tt.limits.min.min(HOST_MAX_TABLE_ELEMENTS);
-                                push_limits(&mut buf, tt.limits);
-                            }
-                            MetaImportDesc::Memory(mut mt) => {
-                                buf.push(0x02);
-                                mt.limits.min = mt.limits.min.min(HOST_MAX_MEMORY_PAGES);
-                                push_memory_type(&mut buf, mt);
-                            }
-                            MetaImportDesc::Global(gt) => {
-                                buf.push(0x03);
-                                buf.push(value_type_byte(gt.value_type));
-                                buf.push(u8::from(gt.mutable));
-                            }
-                        }
-                    }
-                    rewritten_payload = Some(buf);
-                }
-            }
-            3 => {
-                let count = section.read_vec_len()?;
-                if count as usize > MAX_WASM_FUNCTIONS {
-                    return Err("WebAssembly module has too many functions".to_string());
-                }
-                for _ in 0..count {
-                    func_type_indices.push(section.read_u32()?);
-                }
-            }
-            4 => {
-                let count = section.read_vec_len()?;
-                if count as usize > MAX_WASM_TABLES {
-                    return Err("WebAssembly module has too many tables".to_string());
-                }
-                let mut defined = Vec::with_capacity(count as usize);
-                let mut needs_clamp = false;
-                for _ in 0..count {
-                    let tt = read_table_type(&mut section)?;
-                    if tt.limits.min > HOST_MAX_TABLE_ELEMENTS {
-                        needs_clamp = true;
-                    }
-                    table_types.push(tt);
-                    defined.push(tt);
-                }
-                if needs_clamp {
-                    let mut buf = Vec::new();
-                    push_u32_leb(&mut buf, defined.len() as u32);
-                    for mut tt in defined {
-                        buf.push(value_type_byte(tt.elem_type));
-                        tt.limits.min = tt.limits.min.min(HOST_MAX_TABLE_ELEMENTS);
-                        push_limits(&mut buf, tt.limits);
-                    }
-                    rewritten_payload = Some(buf);
-                }
-            }
-            5 => {
-                let count = section.read_vec_len()?;
-                if count > 1 {
-                    return Err("WebAssembly 1.0 allows at most one memory".to_string());
-                }
-                let mut defined = Vec::with_capacity(count as usize);
-                let mut needs_clamp = false;
-                for _ in 0..count {
-                    let mt = read_memory_type(&mut section)?;
-                    if mt.limits.min > HOST_MAX_MEMORY_PAGES {
-                        needs_clamp = true;
-                    }
-                    memory_count += 1;
-                    defined.push(mt);
-                }
-                if needs_clamp {
-                    let mut buf = Vec::new();
-                    push_u32_leb(&mut buf, defined.len() as u32);
-                    for mut mt in defined {
-                        mt.limits.min = mt.limits.min.min(HOST_MAX_MEMORY_PAGES);
-                        push_memory_type(&mut buf, mt);
-                    }
-                    rewritten_payload = Some(buf);
-                }
-            }
-            6 => {
-                let count = section.read_vec_len()?;
-                for _ in 0..count {
-                    let gt = read_global_type(&mut section)?;
-                    skip_const_expr(&mut section)?;
-                    global_types.push(gt);
-                }
-            }
-            7 => {
-                let count = section.read_vec_len()?;
-                let mut seen = BTreeSet::new();
-                for _ in 0..count {
-                    let name = section.read_name()?;
-                    if !seen.insert(name.clone()) {
-                        return Err(format!("duplicate WebAssembly export {name}"));
-                    }
-                    let kind = match section.read_u8()? {
-                        0x00 => ExportKind::Function(section.read_u32()?),
-                        0x01 => ExportKind::Table(section.read_u32()?),
-                        0x02 => ExportKind::Memory(section.read_u32()?),
-                        0x03 => ExportKind::Global(section.read_u32()?),
-                        other => {
-                            return Err(format!("invalid WebAssembly export kind 0x{other:02x}"));
-                        }
-                    };
-                    exports.push(MetaExport { name, kind });
-                }
-            }
-            8 => {
-                start_func = Some(section.read_u32()?);
-            }
-            9..=12 => {}
-            _ => return Err(format!("unknown WebAssembly section {section_id}")),
-        }
-        if section_id != 0 && !matches!(section_id, 9..=12) && !section.is_empty() {
-            return Err(format!(
-                "WebAssembly section {section_id} has trailing bytes"
-            ));
-        }
-        // omit start section from validation copy so compiling never runs start
-        if section_id != 8 {
-            match rewritten_payload {
-                Some(buf) => push_section(&mut val_bytes, section_id, &buf),
-                None => push_section(&mut val_bytes, section_id, raw_payload),
-            }
-        }
-    }
-
-    if memory_count > 1 {
-        return Err("WebAssembly 1.0 allows at most one memory".to_string());
-    }
-    if let Some(start_idx) = start_func {
-        let Some(&type_index) = func_type_indices.get(start_idx as usize) else {
-            return Err("WebAssembly start function is out of range".to_string());
-        };
-        let Some(ft) = types.get(type_index as usize) else {
-            return Err("WebAssembly start function refers to a missing type".to_string());
-        };
-        if !ft.params.is_empty() || !ft.results.is_empty() {
-            return Err("WebAssembly start function must have type [] -> []".to_string());
-        }
-    }
-
-    Ok((
-        ModuleMeta {
-            types,
-            imports,
-            func_type_indices,
-            table_types,
-            global_types,
-            exports,
-            custom_sections,
-        },
-        val_bytes,
-    ))
-}
-
-#[cfg_attr(debug_assertions, inline(never))]
-fn validate_wasm_bytes(bytes: &[u8]) -> Result<ModuleMeta, String> {
-    let (meta, val_bytes) = parse_module_meta(bytes)?;
-    let mut dummy = Imports::default();
-    for imp in &meta.imports {
-        match imp.desc {
-            MetaImportDesc::Function(ti) => {
-                let Some(ft) = meta.types.get(ti as usize).cloned() else {
-                    return Err(
-                        "WebAssembly imported function refers to a missing type".to_string()
-                    );
-                };
-                let results = ft.results.clone();
-                dummy.add_func(
-                    imp.module.clone(),
-                    imp.name.clone(),
-                    ft.params,
-                    ft.results,
-                    move |_| Ok(results.iter().copied().map(default_val).collect()),
-                );
-            }
-            MetaImportDesc::Table(mut tt) => {
-                tt.limits.min = tt.limits.min.min(HOST_MAX_TABLE_ELEMENTS);
-                let table = Rc::new(RefCell::new(Table::new_typed(tt.elem_type, tt.limits)?));
-                dummy.add_table(imp.module.clone(), imp.name.clone(), table);
-            }
-            MetaImportDesc::Memory(mut mt) => {
-                mt.limits.min = mt.limits.min.min(HOST_MAX_MEMORY_PAGES);
-                let mem = match mt.limits.max {
-                    // validation never grows the stand-in, so it reserves no room to grow
-                    Some(max) if mt.shared => {
-                        let bytes = mt.limits.min as usize * PAGE_SIZE;
-                        let store = SharedBytes::new(bytes, bytes).ok_or_else(|| {
-                            "WebAssembly shared memory allocation failed".to_string()
-                        })?;
-                        Memory::from_shared(store, max)
-                    }
-                    _ => Memory::new(mt.limits)?,
-                };
-                dummy.add_memory(
-                    imp.module.clone(),
-                    imp.name.clone(),
-                    Rc::new(RefCell::new(mem)),
-                );
-            }
-            MetaImportDesc::Global(gt) => {
-                let global = Rc::new(RefCell::new(Global::new(
-                    default_val(gt.value_type),
-                    gt.mutable,
-                )));
-                dummy.add_global(imp.module.clone(), imp.name.clone(), global);
-            }
-        }
-    }
-    match WasmCoreModule::instantiate_with_imports(&val_bytes, &dummy) {
-        Ok(_) => Ok(meta),
-        Err(err)
-            if err == "WebAssembly element segment out of bounds"
-                || err == "WebAssembly data segment out of bounds" =>
-        {
-            // active segment bounds checks run only after full core module validation passed
-            Ok(meta)
-        }
-        Err(err) => Err(err),
-    }
 }
 
 fn build_table_helper(
@@ -1639,12 +955,12 @@ fn export_kind_name(kind: ExportKind) -> &'static str {
     }
 }
 
-fn import_kind_name(desc: &MetaImportDesc) -> &'static str {
+fn import_kind_name(desc: &ImportDesc) -> &'static str {
     match desc {
-        MetaImportDesc::Function(_) => "function",
-        MetaImportDesc::Table(_) => "table",
-        MetaImportDesc::Memory(_) => "memory",
-        MetaImportDesc::Global(_) => "global",
+        ImportDesc::Function(_) => "function",
+        ImportDesc::Table(_) => "table",
+        ImportDesc::Memory(_) => "memory",
+        ImportDesc::Global(_) => "global",
     }
 }
 
@@ -1662,11 +978,9 @@ fn wasm_func_of(value: &Value) -> Option<Rc<WasmFuncState>> {
     }
 }
 
-// a module is cloned as its bytes and a shared memory as its store; nothing else of
-// WebAssembly can cross to another thread
 pub(super) fn clone_wasm_object(object: &WasmObject) -> Option<CloneValue> {
     match object {
-        WasmObject::Module(module) => Some(CloneValue::WasmModule(module.bytes.clone())),
+        WasmObject::Module(module) => Some(CloneValue::WasmModule(module.clone())),
         WasmObject::Memory(memory) => Some(CloneValue::WasmMemory {
             view: SharedView {
                 store: memory.shared.clone()?,
@@ -1678,11 +992,9 @@ pub(super) fn clone_wasm_object(object: &WasmObject) -> Option<CloneValue> {
     }
 }
 
-pub(super) fn revive_wasm_module(bytes: Arc<[u8]>) -> Result<Value, ScriptError> {
-    let meta = validate_wasm_bytes(&bytes).map_err(data_clone_error)?;
-    let state = WasmObject::Module(Rc::new(WasmModuleState { bytes, meta }));
-    Ok(Value::Object(new_object(JsObject::with_class(
-        ObjectClass::Wasm(Rc::new(state)),
+pub(super) fn revive_wasm_module(module: Arc<CompiledModule>) -> Value {
+    Value::Object(new_object(JsObject::with_class(ObjectClass::Wasm(
+        Rc::new(WasmObject::Module(module)),
     ))))
 }
 
@@ -1865,7 +1177,7 @@ impl ScriptRuntime {
                         self.wasm_state.register_funcref(fr, existing.clone());
                         return Ok(Value::Object(existing.clone()));
                     }
-                    if let Some(ft) = inst.func_types.get(idx as usize).cloned() {
+                    if let Some(ft) = inst.module.function_type(idx).cloned() {
                         let trampoline = Rc::new(
                             build_funcref_trampoline(fr.clone(), &ft)
                                 .map_err(|e| self.throw_error("RuntimeError", e))?,
@@ -1920,12 +1232,8 @@ impl ScriptRuntime {
                 format!("WebAssembly compilation blocked by CSP: {message}"),
             ));
         }
-        let meta =
-            validate_wasm_bytes(&bytes).map_err(|err| self.throw_error("CompileError", err))?;
-        let state = Rc::new(WasmModuleState {
-            bytes: Arc::from(bytes),
-            meta,
-        });
+        let state =
+            CompiledModule::compile(&bytes).map_err(|err| self.throw_error("CompileError", err))?;
         let proto = prototype.unwrap_or_else(|| self.intrinsics.wasm.module.clone());
         Ok(Value::Object(new_object(JsObject::with_prototype(
             Some(proto),
@@ -1936,10 +1244,10 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn build_wasm_imports(
         &mut self,
-        meta: &ModuleMeta,
+        meta: &CompiledModule,
         import_obj: Value,
     ) -> Result<BuiltWasmImports, ScriptError> {
-        if !meta.imports.is_empty() && is_primitive(&import_obj) {
+        if !meta.imports().is_empty() && is_primitive(&import_obj) {
             return Err(self.type_error(
                 "WebAssembly.Instance(): Imports argument must be present and must be an object",
             ));
@@ -1953,7 +1261,7 @@ impl ScriptRuntime {
         let mut host_callbacks = Vec::new();
         let mut imported_memories = Vec::new();
 
-        for imp in &meta.imports {
+        for imp in meta.imports() {
             let ns = self.get_property(&import_obj, &imp.module)?;
             if is_primitive(&ns) {
                 return Err(self.type_error(format!(
@@ -1963,11 +1271,8 @@ impl ScriptRuntime {
             }
             let val = self.get_property(&ns, &imp.name)?;
             match imp.desc {
-                MetaImportDesc::Function(type_idx) => {
-                    let ft =
-                        meta.types.get(type_idx as usize).cloned().ok_or_else(|| {
-                            self.throw_error("CompileError", "missing function type")
-                        })?;
+                ImportDesc::Function(type_idx) => {
+                    let ft = meta.types()[type_idx as usize].clone();
                     if let Some(wasm_func) = wasm_func_of(&val) {
                         if wasm_func.func_type != ft {
                             return Err(self.throw_error(
@@ -2012,7 +1317,7 @@ impl ScriptRuntime {
                         ));
                     }
                 }
-                MetaImportDesc::Memory(_) => {
+                ImportDesc::Memory(_) => {
                     let Some(obj) = wasm_object_of(&val) else {
                         return Err(self.throw_error(
                             "LinkError",
@@ -2038,7 +1343,7 @@ impl ScriptRuntime {
                         mem_state.memory.clone(),
                     );
                 }
-                MetaImportDesc::Table(_) => {
+                ImportDesc::Table(_) => {
                     let Some(obj) = wasm_object_of(&val) else {
                         return Err(self.throw_error(
                             "LinkError",
@@ -2063,7 +1368,7 @@ impl ScriptRuntime {
                         table_state.table.clone(),
                     );
                 }
-                MetaImportDesc::Global(required) => {
+                ImportDesc::Global(required) => {
                     if let Some(obj) = wasm_object_of(&val)
                         && let WasmObject::Global(global_state) = obj.as_ref()
                     {
@@ -2150,12 +1455,12 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn instantiate_wasm_module(
         &mut self,
-        module_state: &Rc<WasmModuleState>,
+        module_state: &Arc<CompiledModule>,
         import_obj: Value,
         prototype: Option<ObjectHandle>,
     ) -> Result<Value, ScriptError> {
         let (imports, host_callbacks, imported_memories) =
-            self.build_wasm_imports(&module_state.meta, import_obj)?;
+            self.build_wasm_imports(module_state, import_obj)?;
         for mem in &imported_memories {
             self.wasm_state.register_memory(mem);
         }
@@ -2168,7 +1473,7 @@ impl ScriptRuntime {
         self.wasm_state.host_exception = None;
         let core_res = {
             let _guard = ActiveRuntimeGuard::enter(self);
-            WasmCoreModule::instantiate_with_imports(&module_state.bytes, &imports)
+            module_state.instantiate(&imports)
         };
         self.wasm_state.sync_all_wasm_to_js();
         self.temp_roots.truncate(root_base);
@@ -2177,18 +1482,9 @@ impl ScriptRuntime {
         }
         let core = Rc::new(core_res.map_err(|err| self.classify_instantiate_error(err))?);
 
-        let func_types: Rc<Vec<FuncType>> = Rc::new(
-            module_state
-                .meta
-                .func_type_indices
-                .iter()
-                .map(|&ti| module_state.meta.types[ti as usize].clone())
-                .collect(),
-        );
         let inst_state = Rc::new(WasmInstanceState {
-            _module: core.clone(),
+            module: core.clone(),
             exports: RefCell::new(None),
-            func_types: func_types.clone(),
             exported_func_wrappers: RefCell::new(Vec::new()),
             host_callbacks,
         });
@@ -2198,7 +1494,7 @@ impl ScriptRuntime {
         let mut tbl_cache: Vec<(u32, ObjectHandle)> = Vec::new();
         let mut glb_cache: Vec<(u32, ObjectHandle)> = Vec::new();
 
-        for exp in &module_state.meta.exports {
+        for exp in module_state.exports() {
             let value = match exp.kind {
                 ExportKind::Function(func_index) => {
                     if let Some((_, existing)) = inst_state
@@ -2209,14 +1505,14 @@ impl ScriptRuntime {
                     {
                         Value::Object(existing.clone())
                     } else {
-                        let ft = func_types[func_index as usize].clone();
+                        let ft = module_state.func_type(func_index).clone();
                         let arity = ft.params.len();
                         let fn_state = Rc::new(WasmFuncState {
                             instance: Some(inst_state.clone()),
                             module: core.clone(),
                             func_index,
                             func_type: ft,
-                            export_name: Some(exp.name.clone()),
+                            export_name: Some(exp.name.to_string()),
                             funcref: RefCell::new(None),
                         });
                         let obj =
@@ -2262,7 +1558,7 @@ impl ScriptRuntime {
                         let core_tbl = core.exported_table(&exp.name).ok_or_else(|| {
                             self.throw_error("RuntimeError", "missing exported table")
                         })?;
-                        let elem_type = module_state.meta.table_types[tbl_idx as usize].elem_type;
+                        let elem_type = module_state.table_type(tbl_idx).elem_type;
                         let state = WasmTableState::from_core(
                             core_tbl,
                             elem_type,
@@ -2284,7 +1580,7 @@ impl ScriptRuntime {
                         let core_glb = core.exported_global(&exp.name).ok_or_else(|| {
                             self.throw_error("RuntimeError", "missing exported global")
                         })?;
-                        let ty = module_state.meta.global_types[glb_idx as usize];
+                        let ty = module_state.global_type(glb_idx);
                         let state = WasmGlobalState::from_core(core_glb, ty)
                             .map_err(|e| self.throw_error("RuntimeError", e))?;
                         let obj = new_object(JsObject::with_prototype(
@@ -2297,7 +1593,7 @@ impl ScriptRuntime {
                 }
             };
             exports_obj.borrow_mut().define(
-                exp.name.clone(),
+                exp.name.to_string(),
                 Property {
                     slot: Slot::Data(value),
                     enumerable: true,
@@ -2399,7 +1695,7 @@ impl ScriptRuntime {
             M::Validate => {
                 let first = arguments.first().cloned().unwrap_or(Value::Undefined);
                 let bytes = self.wasm_buffer_source_bytes(&first)?;
-                Ok(Value::Bool(validate_wasm_bytes(&bytes).is_ok()))
+                Ok(Value::Bool(CompiledModule::compile(&bytes).is_ok()))
             }
             M::Compile => {
                 let first = arguments.first().cloned().unwrap_or(Value::Undefined);
@@ -2544,12 +1840,11 @@ impl ScriptRuntime {
         match member {
             WasmMember::ModuleExports => {
                 let list = mod_state
-                    .meta
-                    .exports
+                    .exports()
                     .iter()
                     .map(|exp| {
                         plain_object([
-                            ("name".to_string(), Value::String(exp.name.clone().into())),
+                            ("name".to_string(), Value::String(exp.name.as_ref().into())),
                             (
                                 "kind".to_string(),
                                 Value::String(export_kind_name(exp.kind).into()),
@@ -2561,8 +1856,7 @@ impl ScriptRuntime {
             }
             WasmMember::ModuleImports => {
                 let list = mod_state
-                    .meta
-                    .imports
+                    .imports()
                     .iter()
                     .map(|imp| {
                         plain_object([
@@ -2588,8 +1882,7 @@ impl ScriptRuntime {
                 }
                 let section_name = self.coerce_string(arguments[1].clone())?;
                 let list = mod_state
-                    .meta
-                    .custom_sections
+                    .custom_sections()
                     .iter()
                     .filter(|(name, _)| name == &section_name)
                     .map(|(_, data)| {
@@ -2673,7 +1966,7 @@ impl ScriptRuntime {
                     .map_err(|e| self.range_error(e))?
                     .into_iter()
                     .next()
-                    .unwrap_or_else(|| default_val(table.elem_type));
+                    .unwrap_or_else(|| Val::default_for(table.elem_type));
                 let owner = table
                     .owner_instance
                     .borrow()
@@ -2752,7 +2045,7 @@ impl ScriptRuntime {
                     .map_err(|e| self.throw_error("RuntimeError", e))?
                     .into_iter()
                     .next()
-                    .unwrap_or_else(|| default_val(global.ty.value_type));
+                    .unwrap_or_else(|| Val::default_for(global.ty.value_type));
                 self.wasm_val_to_js(val, None)
             }
             WasmMember::GlobalSetValue => {
@@ -2962,7 +2255,7 @@ impl ScriptRuntime {
                 ValueType::ExternRef => {
                     self.js_to_wasm_val(Value::Undefined, ValueType::ExternRef)?
                 }
-                other => default_val(other),
+                other => Val::default_for(other),
             }
         };
         let ty = GlobalType {

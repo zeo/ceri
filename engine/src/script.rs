@@ -1191,8 +1191,7 @@ enum CloneValue {
         view: SharedView,
         max: Option<usize>,
     },
-    // compiled again from these bytes where it arrives
-    WasmModule(Arc<[u8]>),
+    WasmModule(Arc<wasm::CompiledModule>),
     WasmMemory {
         view: SharedView,
         max_pages: u32,
@@ -16164,7 +16163,7 @@ fn alloc_clone_shell(node: &CloneValue) -> Result<Value, ScriptError> {
         CloneValue::SharedBytes { view, max } => Value::Bytes(Rc::new(RefCell::new(
             ByteBuffer::shared(view.store.clone(), *max, view.fixed_len),
         ))),
-        CloneValue::WasmModule(bytes) => wasm_api::revive_wasm_module(bytes.clone())?,
+        CloneValue::WasmModule(module) => wasm_api::revive_wasm_module(module.clone()),
         CloneValue::WasmMemory { view, max_pages } => {
             wasm_api::revive_wasm_memory(view, *max_pages)?
         }
@@ -16388,7 +16387,7 @@ fn into_leaf_clone_value(value: CloneValue, shells: &[Value]) -> Result<Value, S
         CloneValue::SharedBytes { view, max } => Value::Bytes(Rc::new(RefCell::new(
             ByteBuffer::shared(view.store, max, view.fixed_len),
         ))),
-        CloneValue::WasmModule(bytes) => wasm_api::revive_wasm_module(bytes)?,
+        CloneValue::WasmModule(module) => wasm_api::revive_wasm_module(module),
         CloneValue::WasmMemory { view, max_pages } => {
             wasm_api::revive_wasm_memory(&view, max_pages)?
         }

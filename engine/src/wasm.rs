@@ -116,7 +116,7 @@ impl Val {
         }
     }
 
-    fn default_for(value_type: ValueType) -> Self {
+    pub(crate) fn default_for(value_type: ValueType) -> Self {
         match value_type {
             ValueType::I32 => Self::I32(0),
             ValueType::I64 => Self::I64(0),
@@ -581,41 +581,49 @@ impl Imports {
     }
 }
 
-#[derive(Clone)]
-enum FuncEntry {
-    Imported { type_index: u32, callback: HostFn },
-    Defined(DefinedFunction),
+enum FuncEntry<'a> {
+    Imported(&'a HostFn),
+    Defined(&'a DefinedFunction),
 }
 
-impl FuncEntry {
-    fn type_index(&self) -> u32 {
-        match self {
-            Self::Imported { type_index, .. } => *type_index,
-            Self::Defined(func) => func.type_index,
-        }
-    }
-}
-
-#[derive(Clone)]
 struct DefinedFunction {
-    type_index: u32,
     locals: Vec<ValueType>,
-    code: Vec<Instr>,
+    code: Box<[Instr]>,
 }
 
 struct Store {
     memories: Vec<Rc<RefCell<Memory>>>,
     tables: Vec<Rc<RefCell<Table>>>,
     globals: Vec<Rc<RefCell<Global>>>,
-    data_segments: Vec<Vec<u8>>,
+    data_segments: Vec<bool>,
     elem_segments: Vec<Vec<Val>>,
 }
 
 struct ModuleInner {
     id: u64,
-    types: Vec<FuncType>,
-    functions: Vec<FuncEntry>,
-    exports: BTreeMap<String, ExportKind>,
+    compiled: Arc<CompiledModule>,
+    imports: Vec<HostFn>,
+}
+
+impl ModuleInner {
+    fn entry(&self, index: u32) -> FuncEntry<'_> {
+        let index = index as usize;
+        match self.imports.get(index) {
+            Some(callback) => FuncEntry::Imported(callback),
+            None => FuncEntry::Defined(
+                &self.compiled.validated.defined_functions[index - self.imports.len()],
+            ),
+        }
+    }
+
+    fn function_type(&self, index: u32) -> Option<&FuncType> {
+        let type_index = self
+            .compiled
+            .validated
+            .func_type_indices
+            .get(index as usize)?;
+        Some(&self.compiled.parsed.types[*type_index as usize])
+    }
 }
 
 #[derive(Clone)]
@@ -629,10 +637,10 @@ fn make_table_entry(
     store: &Rc<RefCell<Store>>,
     func_index: u32,
 ) -> TableEntry {
-    let entry = &inner.functions[func_index as usize];
-    let func_type = inner.types[entry.type_index() as usize].clone();
+    let entry = inner.entry(func_index);
+    let func_type = inner.compiled.func_type(func_index).clone();
     let target = match entry {
-        FuncEntry::Imported { callback, .. } => TableTarget::Imported(callback.clone()),
+        FuncEntry::Imported(callback) => TableTarget::Imported(callback.clone()),
         FuncEntry::Defined(_) => TableTarget::Defined {
             inner: Rc::clone(inner),
             store: Rc::downgrade(store),
@@ -666,7 +674,7 @@ enum Instr {
     Block {
         params: u32,
         results: u32,
-        end_pc: usize,
+        end_pc: u32,
     },
     Loop {
         params: u32,
@@ -674,17 +682,17 @@ enum Instr {
     If {
         params: u32,
         results: u32,
-        else_pc: Option<usize>,
-        end_pc: usize,
+        else_pc: Option<u32>,
+        end_pc: u32,
     },
     Else {
-        end_pc: usize,
+        end_pc: u32,
     },
     End,
     Br(u32),
     BrIf(u32),
     BrTable {
-        targets: Vec<u32>,
+        targets: Box<[u32]>,
         default: u32,
     },
     Return,
@@ -919,17 +927,23 @@ enum Instr {
     },
 }
 
-enum ImportDesc {
+#[derive(Clone, Copy)]
+pub(crate) enum ImportDesc {
     Function(u32),
     Table(TableType),
     Memory(MemoryType),
     Global(GlobalType),
 }
 
-struct ParsedImport {
-    module: String,
-    name: String,
-    desc: ImportDesc,
+pub(crate) struct ParsedImport {
+    pub(crate) module: String,
+    pub(crate) name: String,
+    pub(crate) desc: ImportDesc,
+}
+
+pub(crate) struct Export {
+    pub(crate) name: Arc<str>,
+    pub(crate) kind: ExportKind,
 }
 
 #[derive(Clone, Copy)]
@@ -983,7 +997,9 @@ struct ParsedModule {
     defined_tables: Vec<TableType>,
     defined_memories: Vec<MemoryType>,
     defined_globals: Vec<ParsedGlobal>,
-    exports: BTreeMap<String, ExportKind>,
+    exports: BTreeMap<Arc<str>, ExportKind>,
+    export_order: Vec<Export>,
+    custom_sections: Vec<(String, Vec<u8>)>,
     start_func: Option<u32>,
     parsed_elems: Vec<ParsedElem>,
     data_count: Option<u32>,
@@ -992,16 +1008,80 @@ struct ParsedModule {
 }
 
 struct ValidatedModule {
-    func_count: usize,
-    table_count: usize,
+    func_type_indices: Vec<u32>,
+    table_types: Vec<TableType>,
     memory_count: usize,
-    global_count: usize,
+    global_types: Vec<GlobalType>,
     imported_global_count: usize,
     defined_functions: Vec<DefinedFunction>,
 }
 
+pub(crate) struct CompiledModule {
+    parsed: Box<ParsedModule>,
+    validated: ValidatedModule,
+}
+
+impl PartialEq for CompiledModule {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl std::fmt::Debug for CompiledModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledModule")
+            .field("functions", &self.validated.func_type_indices.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompiledModule {
+    pub(crate) fn compile(bytes: &[u8]) -> Result<Arc<Self>, String> {
+        let mut parsed = parse_module(bytes)?;
+        let validated = validate_module(&mut parsed)?;
+        Ok(Arc::new(Self { parsed, validated }))
+    }
+
+    pub(crate) fn imports(&self) -> &[ParsedImport] {
+        &self.parsed.parsed_imports
+    }
+
+    pub(crate) fn exports(&self) -> &[Export] {
+        &self.parsed.export_order
+    }
+
+    pub(crate) fn custom_sections(&self) -> &[(String, Vec<u8>)] {
+        &self.parsed.custom_sections
+    }
+
+    pub(crate) fn types(&self) -> &[FuncType] {
+        &self.parsed.types
+    }
+
+    pub(crate) fn table_type(&self, index: u32) -> TableType {
+        self.validated.table_types[index as usize]
+    }
+
+    pub(crate) fn global_type(&self, index: u32) -> GlobalType {
+        self.validated.global_types[index as usize]
+    }
+
+    pub(crate) fn func_type(&self, index: u32) -> &FuncType {
+        &self.parsed.types[self.validated.func_type_indices[index as usize] as usize]
+    }
+
+    pub(crate) fn instantiate(self: &Arc<Self>, imports: &Imports) -> Result<Module, String> {
+        let linked = link_module_resources(&self.parsed, &self.validated, imports)?;
+        let module = build_module_store(self, linked)?;
+        if let Some(start_idx) = self.parsed.start_func {
+            module.invoke_values(start_idx, &[])?;
+        }
+        Ok(module)
+    }
+}
+
 struct LinkedResources {
-    functions: Vec<FuncEntry>,
+    functions: Vec<HostFn>,
     tables: Vec<Rc<RefCell<Table>>>,
     memories: Vec<Rc<RefCell<Memory>>>,
     globals: Vec<Rc<RefCell<Global>>>,
@@ -1028,6 +1108,8 @@ fn parse_module(bytes: &[u8]) -> Result<Box<ParsedModule>, String> {
         defined_memories: Vec::new(),
         defined_globals: Vec::new(),
         exports: BTreeMap::new(),
+        export_order: Vec::new(),
+        custom_sections: Vec::new(),
         start_func: None,
         parsed_elems: Vec::new(),
         data_count: None,
@@ -1051,8 +1133,10 @@ fn parse_module(bytes: &[u8]) -> Result<Box<ParsedModule>, String> {
         }
         match section_id {
             0 => {
-                // custom sections must still start with a valid utf-8 name
-                let _ = section.read_name()?;
+                let name = section.read_name()?;
+                parsed
+                    .custom_sections
+                    .push((name, section.remaining().to_vec()));
             }
             1 => parse_type_section(&mut section, &mut parsed.types)?,
             2 => parse_import_section(&mut section, &mut parsed.parsed_imports)?,
@@ -1060,7 +1144,7 @@ fn parse_module(bytes: &[u8]) -> Result<Box<ParsedModule>, String> {
             4 => parse_table_section(&mut section, &mut parsed.defined_tables)?,
             5 => parse_memory_section(&mut section, &mut parsed.defined_memories)?,
             6 => parse_global_section(&mut section, &mut parsed.defined_globals)?,
-            7 => parse_export_section(&mut section, &mut parsed.exports)?,
+            7 => parse_export_section(&mut section, &mut parsed.exports, &mut parsed.export_order)?,
             8 => parsed.start_func = Some(section.read_u32()?),
             9 => parse_element_section(&mut section, &mut parsed.parsed_elems)?,
             12 => parsed.data_count = Some(section.read_u32()?),
@@ -1249,16 +1333,15 @@ fn validate_module(parsed: &mut ParsedModule) -> Result<ValidatedModule, String>
     for (body, type_index) in raw_bodies.into_iter().zip(defined_func_types) {
         let code = decode_and_validate(&body, type_index, &validation_ctx)?;
         defined_functions.push(DefinedFunction {
-            type_index,
             locals: body.locals,
-            code,
+            code: code.into_boxed_slice(),
         });
     }
     Ok(ValidatedModule {
-        func_count,
-        table_count: table_types.len(),
+        func_type_indices,
+        table_types,
         memory_count: memory_types.len(),
-        global_count: global_types.len(),
+        global_types,
         imported_global_count,
         defined_functions,
     })
@@ -1266,16 +1349,17 @@ fn validate_module(parsed: &mut ParsedModule) -> Result<ValidatedModule, String>
 
 #[cfg_attr(debug_assertions, inline(never))]
 fn link_module_resources(
-    parsed: &mut ParsedModule,
-    validated: ValidatedModule,
+    parsed: &ParsedModule,
+    validated: &ValidatedModule,
     imports: &Imports,
 ) -> Result<LinkedResources, String> {
-    let mut functions = Vec::with_capacity(validated.func_count);
-    let mut tables = Vec::with_capacity(validated.table_count);
+    let mut functions =
+        Vec::with_capacity(validated.func_type_indices.len() - validated.defined_functions.len());
+    let mut tables = Vec::with_capacity(validated.table_types.len());
     let mut memories = Vec::with_capacity(validated.memory_count);
-    let mut globals = Vec::with_capacity(validated.global_count);
+    let mut globals = Vec::with_capacity(validated.global_types.len());
 
-    for import in std::mem::take(&mut parsed.parsed_imports) {
+    for import in &parsed.parsed_imports {
         let key = (import.module.clone(), import.name.clone());
         let Some(provided) = imports.entries.get(&key) else {
             return Err(format!(
@@ -1297,10 +1381,7 @@ fn link_module_resources(
                         import.module, import.name
                     ));
                 }
-                functions.push(FuncEntry::Imported {
-                    type_index,
-                    callback: callback.clone(),
-                });
+                functions.push(callback.clone());
             }
             (ImportDesc::Table(required), ImportValue::Table(table)) => {
                 let borrowed = table.borrow();
@@ -1349,16 +1430,13 @@ fn link_module_resources(
         }
     }
 
-    for func in validated.defined_functions {
-        functions.push(FuncEntry::Defined(func));
-    }
-    for table_type in std::mem::take(&mut parsed.defined_tables) {
+    for table_type in &parsed.defined_tables {
         tables.push(Rc::new(RefCell::new(Table::new_typed(
             table_type.elem_type,
             table_type.limits,
         )?)));
     }
-    for memory_type in std::mem::take(&mut parsed.defined_memories) {
+    for &memory_type in &parsed.defined_memories {
         memories.push(Rc::new(RefCell::new(Memory::of_type(memory_type)?)));
     }
     Ok(LinkedResources {
@@ -1371,14 +1449,15 @@ fn link_module_resources(
 
 #[cfg_attr(debug_assertions, inline(never))]
 fn build_module_store(
-    parsed: ParsedModule,
+    compiled: &Arc<CompiledModule>,
     linked: LinkedResources,
-    imported_global_count: usize,
 ) -> Result<Module, String> {
+    let parsed = &compiled.parsed;
+    let imported_global_count = compiled.validated.imported_global_count;
     // evaluate all active segment offsets and check bounds before mutating tables/memories
     let mut active_elems = Vec::new();
     let mut raw_elem_segments = Vec::with_capacity(parsed.parsed_elems.len());
-    for elem in parsed.parsed_elems {
+    for elem in &parsed.parsed_elems {
         match elem.mode {
             ElemMode::Active {
                 table_index,
@@ -1392,17 +1471,17 @@ fn build_module_store(
                 if end > table_len {
                     return Err("WebAssembly element segment out of bounds".to_string());
                 }
-                active_elems.push((table_index as usize, base as usize, elem.init));
-                raw_elem_segments.push(Vec::new());
+                active_elems.push((table_index as usize, base as usize, &elem.init));
+                raw_elem_segments.push(&[][..]);
             }
-            ElemMode::Passive => raw_elem_segments.push(elem.init),
-            ElemMode::Declarative => raw_elem_segments.push(Vec::new()),
+            ElemMode::Passive => raw_elem_segments.push(&elem.init),
+            ElemMode::Declarative => raw_elem_segments.push(&[][..]),
         }
     }
 
     let mut active_data = Vec::new();
     let mut data_segments = Vec::with_capacity(parsed.parsed_data.len());
-    for data in parsed.parsed_data {
+    for data in &parsed.parsed_data {
         match data.mode {
             DataMode::Active { mem_index, offset } => {
                 let base = eval_const_i32(offset, &linked.globals)? as u32 as u64;
@@ -1413,18 +1492,17 @@ fn build_module_store(
                 if end > mem_len {
                     return Err("WebAssembly data segment out of bounds".to_string());
                 }
-                active_data.push((mem_index as usize, base as usize, data.bytes));
-                data_segments.push(Vec::new());
+                active_data.push((mem_index as usize, base as usize, &data.bytes));
+                data_segments.push(false);
             }
-            DataMode::Passive => data_segments.push(data.bytes),
+            DataMode::Passive => data_segments.push(true),
         }
     }
 
     let inner = Rc::new(ModuleInner {
         id: NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed),
-        types: parsed.types,
-        functions: linked.functions,
-        exports: parsed.exports,
+        compiled: compiled.clone(),
+        imports: linked.functions,
     });
     let store = Rc::new(RefCell::new(Store {
         memories: linked.memories,
@@ -1436,7 +1514,7 @@ fn build_module_store(
     let imported_globals_snapshot: Vec<Rc<RefCell<Global>>> =
         store.borrow().globals[..imported_global_count].to_vec();
     let mut evaluated_defined_globals = Vec::with_capacity(parsed.defined_globals.len());
-    for global in parsed.defined_globals {
+    for global in &parsed.defined_globals {
         let value = eval_const_expr(
             global.init,
             &imported_globals_snapshot,
@@ -1450,7 +1528,7 @@ fn build_module_store(
     let mut elem_segments = Vec::with_capacity(raw_elem_segments.len());
     for exprs in raw_elem_segments {
         let mut vals = Vec::with_capacity(exprs.len());
-        for expr in exprs {
+        for &expr in exprs {
             vals.push(eval_const_expr(
                 expr,
                 &imported_globals_snapshot,
@@ -1462,7 +1540,7 @@ fn build_module_store(
     let mut evaluated_active_elems = Vec::with_capacity(active_elems.len());
     for (table_index, base, exprs) in active_elems {
         let mut vals = Vec::with_capacity(exprs.len());
-        for expr in exprs {
+        for &expr in exprs {
             vals.push(eval_const_expr(
                 expr,
                 &imported_globals_snapshot,
@@ -1483,19 +1561,25 @@ fn build_module_store(
         }
         for (mem_index, base, bytes) in active_data {
             let mut memory = store_mut.memories[mem_index].borrow_mut();
-            memory.write(base as u64, &bytes)?;
+            memory.write(base as u64, bytes)?;
         }
     }
     Ok(Module { inner, store })
 }
 
 impl Module {
+    pub(crate) fn function_type(&self, index: u32) -> Option<&FuncType> {
+        self.inner.function_type(index)
+    }
+
     pub(crate) fn exported_functions(&self) -> impl Iterator<Item = (&str, u32)> {
         self.inner
+            .compiled
+            .parsed
             .exports
             .iter()
             .filter_map(|(name, kind)| match *kind {
-                ExportKind::Function(index) => Some((name.as_str(), index)),
+                ExportKind::Function(index) => Some((name.as_ref(), index)),
                 _ => None,
             })
     }
@@ -1508,16 +1592,7 @@ impl Module {
         bytes: &[u8],
         imports: &Imports,
     ) -> Result<Self, String> {
-        let mut parsed = parse_module(bytes)?;
-        let validated = validate_module(&mut parsed)?;
-        let imported_global_count = validated.imported_global_count;
-        let start_func = parsed.start_func;
-        let linked = link_module_resources(&mut parsed, validated, imports)?;
-        let module = build_module_store(*parsed, linked, imported_global_count)?;
-        if let Some(start_idx) = start_func {
-            let _ = module.invoke_values(start_idx, &[])?;
-        }
-        Ok(module)
+        CompiledModule::compile(bytes)?.instantiate(imports)
     }
 
     pub(crate) fn invoke(
@@ -1577,7 +1652,7 @@ impl Module {
         arguments: &[Val],
         fuel: u64,
     ) -> Result<Vec<Val>, String> {
-        match self.inner.exports.get(export_name) {
+        match self.inner.compiled.parsed.exports.get(export_name) {
             Some(ExportKind::Function(index)) => {
                 self.invoke_values_with_fuel(*index, arguments, fuel)
             }
@@ -1590,12 +1665,12 @@ impl Module {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn export(&self, name: &str) -> Option<ExportKind> {
-        self.inner.exports.get(name).copied()
+        self.inner.compiled.parsed.exports.get(name).copied()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn exported_memory(&self, name: &str) -> Option<Rc<RefCell<Memory>>> {
-        let ExportKind::Memory(index) = *self.inner.exports.get(name)? else {
+        let ExportKind::Memory(index) = *self.inner.compiled.parsed.exports.get(name)? else {
             return None;
         };
         self.store.borrow().memories.get(index as usize).cloned()
@@ -1603,7 +1678,7 @@ impl Module {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn exported_table(&self, name: &str) -> Option<Rc<RefCell<Table>>> {
-        let ExportKind::Table(index) = *self.inner.exports.get(name)? else {
+        let ExportKind::Table(index) = *self.inner.compiled.parsed.exports.get(name)? else {
             return None;
         };
         self.store.borrow().tables.get(index as usize).cloned()
@@ -1611,7 +1686,7 @@ impl Module {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn exported_global(&self, name: &str) -> Option<Rc<RefCell<Global>>> {
-        let ExportKind::Global(index) = *self.inner.exports.get(name)? else {
+        let ExportKind::Global(index) = *self.inner.compiled.parsed.exports.get(name)? else {
             return None;
         };
         self.store.borrow().globals.get(index as usize).cloned()
@@ -1619,11 +1694,10 @@ impl Module {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn exported_func_import(&self, name: &str) -> Option<ImportValue> {
-        let ExportKind::Function(index) = *self.inner.exports.get(name)? else {
+        let ExportKind::Function(index) = *self.inner.compiled.parsed.exports.get(name)? else {
             return None;
         };
-        let entry = self.inner.functions.get(index as usize)?;
-        let func_type = self.inner.types[entry.type_index() as usize].clone();
+        let func_type = self.inner.compiled.func_type(index).clone();
         // downgrade store so cross-module exported_func_import links cannot form strong cycles
         let inner = self.inner.clone();
         let store = Rc::downgrade(&self.store);
@@ -1691,7 +1765,8 @@ impl Module {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn get_global(&self, export_name: &str) -> Result<Val, String> {
-        let Some(ExportKind::Global(index)) = self.inner.exports.get(export_name) else {
+        let Some(ExportKind::Global(index)) = self.inner.compiled.parsed.exports.get(export_name)
+        else {
             return Err(format!("WebAssembly global export {export_name} not found"));
         };
         let store = self.store.borrow();
@@ -1700,7 +1775,8 @@ impl Module {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_global(&self, export_name: &str, value: Val) -> Result<(), String> {
-        let Some(ExportKind::Global(index)) = self.inner.exports.get(export_name) else {
+        let Some(ExportKind::Global(index)) = self.inner.compiled.parsed.exports.get(export_name)
+        else {
             return Err(format!("WebAssembly global export {export_name} not found"));
         };
         let store = self.store.borrow();
@@ -1721,16 +1797,15 @@ impl Module {
         function_index: u32,
         arguments: &[Val],
         depth: usize,
-    ) -> Result<(&FuncEntry, &FuncType), String> {
+    ) -> Result<(FuncEntry<'_>, &FuncType), String> {
         if depth > MAX_WASM_CALL_DEPTH {
             return Err("WebAssembly call stack limit exceeded".to_string());
         }
-        let entry = self
+        let func_type = self
             .inner
-            .functions
-            .get(function_index as usize)
+            .function_type(function_index)
             .ok_or_else(|| "WebAssembly call refers to a missing function".to_string())?;
-        let func_type = &self.inner.types[entry.type_index() as usize];
+        let entry = self.inner.entry(function_index);
         if arguments.len() != func_type.params.len() {
             return Err(format!(
                 "WebAssembly function expected {} arguments, received {}",
@@ -1835,7 +1910,7 @@ impl Module {
     ) -> Result<Vec<Val>, String> {
         let (entry, func_type) = self.validate_entry(function_index, arguments, depth)?;
         let initial_func = match entry {
-            FuncEntry::Imported { callback, .. } => {
+            FuncEntry::Imported(callback) => {
                 return Self::invoke_host(callback, func_type, arguments, depth + 1, fuel);
             }
             FuncEntry::Defined(func) => func,
@@ -1909,9 +1984,9 @@ impl Module {
             match frames.pop() {
                 Some(caller) => {
                     active = caller;
-                    code = match &self.inner.functions[active.func_index as usize] {
+                    code = match self.inner.entry(active.func_index) {
                         FuncEntry::Defined(func) => &func.code,
-                        FuncEntry::Imported { .. } => unreachable!("caller is defined"),
+                        FuncEntry::Imported(_) => unreachable!("caller is defined"),
                     };
                 }
                 None => return Ok(stack),
@@ -1951,7 +2026,7 @@ impl Module {
                 }
             }
         };
-        let expected_type = &self.inner.types[type_index as usize];
+        let expected_type = &self.inner.compiled.parsed.types[type_index as usize];
         if &entry.func_type != expected_type {
             return Err("WebAssembly indirect call signature mismatch".to_string());
         }
@@ -2452,7 +2527,14 @@ impl Module {
                 let s = pop_i32(stack) as u32 as u64;
                 let d = pop_i32(stack) as u32 as u64;
                 let store = self.store.borrow();
-                let seg = &store.data_segments[*data_index as usize];
+                let index = *data_index as usize;
+                let seg = if store.data_segments[index] {
+                    self.inner.compiled.parsed.parsed_data[index]
+                        .bytes
+                        .as_slice()
+                } else {
+                    &[]
+                };
                 let mut mem = store.memories[*mem_index as usize].borrow_mut();
                 let (s_end, d_end) =
                     checked_copy_bounds(s, d, n, seg.len(), mem.len(), "memory.init")?;
@@ -2460,7 +2542,7 @@ impl Module {
                 mem.write(d, &seg[s as usize..s_end])?;
             }
             Instr::DataDrop(data_index) => {
-                self.store.borrow_mut().data_segments[*data_index as usize].clear();
+                self.store.borrow_mut().data_segments[*data_index as usize] = false;
             }
             Instr::MemoryCopy { dst_mem, src_mem } => {
                 let n = pop_i32(stack) as u32 as u64;
@@ -2777,11 +2859,11 @@ impl Module {
         if next_depth > MAX_WASM_CALL_DEPTH {
             return Err("WebAssembly call stack limit exceeded".to_string());
         }
-        let callee_entry = &self.inner.functions[callee_index as usize];
-        let callee_type = &self.inner.types[callee_entry.type_index() as usize];
+        let callee_entry = self.inner.entry(callee_index);
+        let callee_type = self.inner.compiled.func_type(callee_index);
         let base_stack = stack.len() - callee_type.params.len();
         match callee_entry {
-            FuncEntry::Imported { callback, .. } => {
+            FuncEntry::Imported(callback) => {
                 let args = stack.split_off(base_stack);
                 let results = Self::invoke_host(callback, callee_type, &args, next_depth, fuel)?;
                 for val in results {
@@ -2873,7 +2955,7 @@ fn exec_control(
             let stack_height = stack.len() - *params as usize;
             labels.push(ExecLabel {
                 kind: FrameKind::Block,
-                branch_pc: *end_pc + 1,
+                branch_pc: *end_pc as usize + 1,
                 branch_arity: *results as usize,
                 stack_height,
             });
@@ -2900,7 +2982,7 @@ fn exec_control(
             if cond != 0 {
                 labels.push(ExecLabel {
                     kind: FrameKind::If,
-                    branch_pc: *end_pc + 1,
+                    branch_pc: *end_pc as usize + 1,
                     branch_arity: *results as usize,
                     stack_height,
                 });
@@ -2908,18 +2990,18 @@ fn exec_control(
             } else if let Some(else_idx) = else_pc {
                 labels.push(ExecLabel {
                     kind: FrameKind::If,
-                    branch_pc: *end_pc + 1,
+                    branch_pc: *end_pc as usize + 1,
                     branch_arity: *results as usize,
                     stack_height,
                 });
-                *pc = *else_idx + 1;
+                *pc = *else_idx as usize + 1;
             } else {
-                *pc = *end_pc + 1;
+                *pc = *end_pc as usize + 1;
             }
         }
         Instr::Else { end_pc } => {
             labels.pop();
-            *pc = *end_pc + 1;
+            *pc = *end_pc as usize + 1;
         }
         Instr::End => {
             labels.pop();
@@ -3095,9 +3177,10 @@ fn exec_i64_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
     push_val(stack, out)
 }
 
+// compare the bits so optimized arithmetic preserves the chosen nan sign
 #[inline]
 fn canon_f32(v: f32) -> f32 {
-    if v.is_nan() {
+    if v.abs().to_bits() > f32::INFINITY.to_bits() {
         f32::from_bits(CANON_F32_NAN)
     } else {
         v
@@ -3106,7 +3189,7 @@ fn canon_f32(v: f32) -> f32 {
 
 #[inline]
 fn canon_f64(v: f64) -> f64 {
-    if v.is_nan() {
+    if v.abs().to_bits() > f64::INFINITY.to_bits() {
         f64::from_bits(CANON_F64_NAN)
     } else {
         v
@@ -4616,7 +4699,7 @@ impl<'a> Validator<'a> {
         let else_pc = self.code.len();
         self.code.push(Instr::Else { end_pc: 0 });
         if let Instr::If { else_pc: slot, .. } = &mut self.code[start_pc] {
-            *slot = Some(else_pc);
+            *slot = Some(else_pc as u32);
         }
         let frame = self.ctrl.last_mut().expect("if frame");
         frame.unreachable = false;
@@ -4656,7 +4739,7 @@ impl<'a> Validator<'a> {
             return Err("WebAssembly function left values on the stack".to_string());
         }
         let popped = self.ctrl.pop().expect("frame");
-        let end_pc = self.code.len();
+        let end_pc = self.code.len() as u32;
         self.code.push(Instr::End);
         match popped.kind {
             FrameKind::Block => {
@@ -4704,7 +4787,10 @@ impl<'a> Validator<'a> {
             }
         }
         self.pop_types(&expected)?;
-        self.code.push(Instr::BrTable { targets, default });
+        self.code.push(Instr::BrTable {
+            targets: targets.into_boxed_slice(),
+            default,
+        });
         self.mark_unreachable()
     }
 
@@ -5988,7 +6074,8 @@ fn parse_global_section(
 
 fn parse_export_section(
     reader: &mut Reader<'_>,
-    exports: &mut BTreeMap<String, ExportKind>,
+    exports: &mut BTreeMap<Arc<str>, ExportKind>,
+    order: &mut Vec<Export>,
 ) -> Result<(), String> {
     let count = reader.read_vector_length()?;
     for _ in 0..count {
@@ -6000,9 +6087,11 @@ fn parse_export_section(
             0x03 => ExportKind::Global(reader.read_u32()?),
             other => return Err(format!("invalid WebAssembly export kind 0x{other:02x}")),
         };
+        let name: Arc<str> = name.into();
         if exports.insert(name.clone(), kind).is_some() {
             return Err(format!("WebAssembly export {name} is duplicated"));
         }
+        order.push(Export { name, kind });
     }
     Ok(())
 }
@@ -6465,6 +6554,45 @@ mod tests {
         0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
         0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
     ];
+
+    #[test]
+    fn compiled_code_is_shared_but_start_globals_and_memory_belong_to_each_instance() {
+        let start = body_bytes(&[], &[0x23, 0, 0x41, 1, 0x6a, 0x24, 0]);
+        let bytes = assemble(&[
+            section(0, &[1, b'n', 3]),
+            section(1, &vec_bytes(&[func_type(&[], &[])])),
+            section(3, &[1, 0]),
+            section(5, &[1, 0, 1]),
+            section(6, &[1, 0x7f, 1, 0x41, 7, 0x0b]),
+            section(
+                7,
+                &vec_bytes(&[export_entry("z", 3, 0), export_entry("a", 0, 0)]),
+            ),
+            section(8, &[0]),
+            section(10, &vec_bytes(&[start])),
+            section(0, &[1, b'n', 4]),
+        ]);
+        let compiled = CompiledModule::compile(&bytes).unwrap();
+        assert_eq!(compiled.exports()[0].name.as_ref(), "z");
+        assert_eq!(
+            compiled.custom_sections(),
+            &[("n".into(), vec![3]), ("n".into(), vec![4])]
+        );
+        let first = compiled.instantiate(&Imports::default()).unwrap();
+        assert!(Arc::ptr_eq(&compiled, &first.inner.compiled));
+        first.call("a", &[]).unwrap();
+        first.write_memory(0, 0, &[55]).unwrap();
+        std::thread::spawn(move || {
+            let other = compiled.instantiate(&Imports::default()).unwrap();
+            assert!(Arc::ptr_eq(&compiled, &other.inner.compiled));
+            assert_eq!(other.get_global("z").unwrap(), Val::I32(8));
+            assert_eq!(other.read_memory(0, 0, 1).unwrap(), [0]);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(first.get_global("z").unwrap(), Val::I32(9));
+        assert_eq!(first.read_memory(0, 0, 1).unwrap(), [55]);
+    }
 
     #[test]
     fn parses_and_invokes_an_i32_export() {
