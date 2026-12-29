@@ -1135,6 +1135,19 @@ pub(super) const DOM_EXCEPTION_CODES: &[(&str, &str, u16)] = &[
 ];
 
 impl Intrinsics {
+    pub(super) fn remove_secure_members(&self) {
+        for name in super::SECURE_NAVIGATOR_MEMBERS {
+            self.hosts["Navigator"].borrow_mut().remove(name);
+        }
+        let mut crypto = self.hosts["Crypto"].borrow_mut();
+        crypto.remove("randomUUID");
+        crypto.remove("subtle");
+        let mut screen = self.hosts["Screen"].borrow_mut();
+        screen.remove("onchange");
+        screen.remove("isExtended");
+        self.audio.remove_secure_members();
+    }
+
     pub(super) fn matching_prototype(
         &self,
         proto: &ObjectHandle,
@@ -4642,7 +4655,9 @@ impl ScriptRuntime {
                     .iter()
                     .copied()
                     .chain(super::interfaces::window_handlers())
-                    .filter(|key| self.worker_sender.is_none() && !stored(key));
+                    .filter(|key| {
+                        self.worker_sender.is_none() && !stored(key) && self.exposes_global(key)
+                    });
                 answered
                     .map(str::to_string)
                     .chain(

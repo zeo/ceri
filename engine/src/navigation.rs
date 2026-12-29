@@ -234,6 +234,36 @@ impl AppUrl {
             .is_some_and(|origin| origin.starts_with("https://") || origin.starts_with("http://"))
     }
 
+    pub(crate) fn hostname(&self) -> &str {
+        let host = self.host();
+        if host.ends_with(']') {
+            return host;
+        }
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    }
+
+    pub(crate) fn port(&self) -> &str {
+        self.host()[self.hostname().len()..]
+            .strip_prefix(':')
+            .unwrap_or("")
+    }
+
+    pub(crate) fn potentially_trustworthy(&self) -> bool {
+        match self.scheme() {
+            "https" | "file" | "chrome-extension" => return true,
+            "http" => {}
+            _ => return false,
+        }
+        let host = self.hostname();
+        let name = host.strip_suffix('.').unwrap_or(host);
+        name == "localhost"
+            || name.ends_with(".localhost")
+            || host == "[::1]"
+            || host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
     pub fn is_local(&self) -> bool {
         self.custom_origin.as_deref() == Some(LOCAL_ORIGIN)
     }
@@ -2767,6 +2797,12 @@ impl Browser {
         ))
     }
 
+    fn secure_ancestors(&self) -> bool {
+        self.embedding
+            .as_ref()
+            .is_none_or(|frame| frame.link.secure_ancestors())
+    }
+
     fn alloc_page_runtime(
         &self,
         document: Rc<RefCell<Document>>,
@@ -2777,7 +2813,7 @@ impl Browser {
         if let Some(head) = head {
             runtime.take_head_reads(head);
         }
-        runtime.set_web_mode(self.web_mode);
+        runtime.set_web_mode(self.web_mode, self.secure_ancestors());
         runtime.set_link(match &self.embedding {
             Some(embedding) => embedding.link.clone(),
             None => self.windows.link.clone(),
@@ -4489,7 +4525,7 @@ impl Browser {
         layout_inputs: Rc<RefCell<LayoutInputs>>,
     ) -> Box<ScriptRuntime> {
         let mut world = self.new_runtime(document, url, None);
-        world.set_web_mode(self.web_mode);
+        world.set_web_mode(self.web_mode, self.secure_ancestors());
         world.show_address();
         world.set_layout_inputs(layout_inputs);
         world.set_socket_waker(self.waker.clone());
@@ -11437,6 +11473,39 @@ mod tests {
                 .expect("the default refusal is not an error")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_trustworthy_web_origins_expose_secure_features() {
+        for url in [
+            "https://example.test/",
+            "http://localhost:8000/",
+            "http://localhost./",
+            "http://dev.LocalHost.:9001/",
+            "http://127.1/",
+            "http://127.77.31.1:8000/",
+            "http://[::1]/",
+            "http://[::1]:3011/",
+        ] {
+            assert!(
+                AppUrl::parse_web(url).unwrap().potentially_trustworthy(),
+                "{url}"
+            );
+        }
+        for url in [
+            "http://example.test/",
+            "http://notlocalhost/",
+            "http://localhost.invalid:8000/",
+            "http://127.0.0.1.test/",
+            "http://128.0.0.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::2]:3011/",
+        ] {
+            assert!(
+                !AppUrl::parse_web(url).unwrap().potentially_trustworthy(),
+                "{url}"
+            );
+        }
     }
 
     #[test]

@@ -929,18 +929,21 @@ impl ScriptRuntime {
                 "origin",
                 Value::String(self.location.borrow().origin().into()),
             );
-            let crypto = self.object_from_entries(vec![
-                (
-                    "getRandomValues".into(),
-                    Value::builtin(Builtin::CryptoGetRandomValues),
-                ),
-                (
+            let mut methods = vec![(
+                "getRandomValues".into(),
+                Value::builtin(Builtin::CryptoGetRandomValues),
+            )];
+            if self.secure_context {
+                methods.push((
                     "randomUUID".into(),
                     Value::builtin(Builtin::CryptoRandomUuid),
-                ),
-                ("subtle".into(), Value::SubtleCrypto),
-            ]);
-            define("crypto", self.host_object(crypto, "Crypto"));
+                ));
+                methods.push(("subtle".into(), Value::SubtleCrypto));
+            }
+            define(
+                "crypto",
+                self.host_object(self.object_from_entries(methods), "Crypto"),
+            );
             let accessor = |method, name: &str, length| {
                 self.native_function(Native::Frame(method), name, length)
             };
@@ -1739,6 +1742,7 @@ impl ScriptRuntime {
     // whether a name a frame's window does not have yet comes with its realm
     fn comes_with_realm(&self, frame: &FrameWindow, key: &str) -> bool {
         frame.realm.is_none()
+            && self.exposes_global(key)
             && frame.inner.borrow().property(key).is_none()
             && (realm::WINDOW_MEMBERS.contains(&key)
                 || matches!(key, "localStorage" | "sessionStorage")

@@ -259,14 +259,8 @@ impl ScriptRuntime {
     fn cookie_page(&self) -> CookiePage {
         let url = crate::weburl::Url::parse(&self.location.borrow().to_string(), None);
         let host = url.as_ref().map_or("", |url| url.hostname()).to_string();
-        let local = host == "localhost"
-            || host.ends_with(".localhost")
-            || host == "[::1]"
-            || host
-                .parse::<std::net::Ipv4Addr>()
-                .is_ok_and(|address| address.is_loopback());
         CookiePage {
-            secure: local || url.as_ref().is_none_or(|url| url.scheme() != "http"),
+            secure: self.location.borrow().potentially_trustworthy(),
             path: url
                 .map(|url| url.pathname())
                 .filter(|path| path.starts_with('/'))

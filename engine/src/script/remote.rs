@@ -255,6 +255,15 @@ impl WindowLink {
         top
     }
 
+    pub(crate) fn secure_ancestors(&self) -> bool {
+        std::iter::successors(self.parent(), |link| link.parent()).all(|link| {
+            link.page
+                .borrow()
+                .as_ref()
+                .is_some_and(AppUrl::potentially_trustworthy)
+        })
+    }
+
     fn with_ancestors(self: &Rc<Self>) -> Vec<Rc<Self>> {
         std::iter::successors(Some(self.clone()), |link| link.parent()).collect()
     }
@@ -308,17 +317,7 @@ impl WindowLink {
                 "Refused to frame '{url}' because it is already open around the frame."
             ));
         }
-        let host = url.host();
-        let host = host.rsplit_once(':').map_or(host, |(name, port)| {
-            if port.bytes().all(|byte| byte.is_ascii_digit()) {
-                name
-            } else {
-                host
-            }
-        });
-        let near =
-            matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost");
-        if url.scheme() == "http" && !near {
+        if url.scheme() == "http" && !url.potentially_trustworthy() {
             let secure = pages.iter().find(|page| page.scheme() == "https");
             if let Some(page) = secure {
                 return Err(format!(

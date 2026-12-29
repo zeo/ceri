@@ -905,7 +905,7 @@ mod tests {
             None,
             None,
         );
-        runtime.set_web_mode(true);
+        runtime.set_web_mode(true, true);
         runtime
             .execute(
                 r#"

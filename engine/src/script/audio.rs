@@ -1094,6 +1094,12 @@ const MEMBERS: &[(AudioClass, &str, AudioMember, Member)] = {
 pub(super) struct AudioInterfaces(Vec<(AudioClass, ObjectHandle)>);
 
 impl AudioInterfaces {
+    pub(super) fn remove_secure_members(&self) {
+        self.prototype(AudioClass::BaseContext)
+            .borrow_mut()
+            .remove("audioWorklet");
+    }
+
     fn prototype(&self, class: AudioClass) -> ObjectHandle {
         self.0
             .iter()
@@ -6539,7 +6545,7 @@ mod tests {
             let base = AppUrl::parse_web("https://page.test/").unwrap();
             let mut runtime =
                 ScriptRuntime::with_resources(document, ResourceBundle::default(), base);
-            runtime.set_web_mode(true);
+            runtime.set_web_mode(true, true);
             runtime.resource_provider = Some(Rc::new(Tones));
             let device = Rc::new(Pulled::default());
             runtime.set_audio(Some(device.clone()), None);

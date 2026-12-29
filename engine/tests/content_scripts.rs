@@ -302,6 +302,150 @@ fn open(html: &'static str, entries: fn(u64) -> Vec<ContentScript>) -> (Browser,
 }
 
 #[test]
+fn secure_contexts_follow_the_page_in_scripts_frames_and_workers() {
+    let scripts = Arc::new(Scripts {
+        revision: AtomicU64::new(1),
+        entries: |_| {
+            vec![script(
+                PACKAGE,
+                ScriptTiming::End,
+                "document.body.dataset.context = [isSecureContext, typeof crypto.subtle, typeof navigator.storage].join()",
+            )]
+        },
+    });
+    let site = Site(
+        r#"<body><iframe></iframe><script>
+        const worker = new Worker(URL.createObjectURL(new Blob(
+            ["postMessage([isSecureContext, typeof crypto.subtle, typeof navigator.storage, typeof caches, typeof FileSystemSyncAccessHandle].join())"],
+            {type: 'text/javascript'}
+        )));
+        worker.onmessage = event => window.report = event.data;
+    </script>"#,
+    );
+    let mut browser = Browser::with_resource_provider(Default::default(), Rc::new(site))
+        .with_web_mode(true)
+        .with_content_scripts(scripts);
+    for (url, secure) in [
+        ("http://example.test/", false),
+        ("https://example.test/", true),
+        ("http://127.1/", true),
+        ("http://dev.localhost:8787/", true),
+    ] {
+        browser.navigate(url).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while browser.evaluate_script("typeof report").unwrap() != "string" {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{url} {:?}",
+                browser.console_logs()
+            );
+            browser.pump().unwrap();
+            browser.advance_time(16).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let state = if secure {
+            "true,object,object"
+        } else {
+            "false,undefined,undefined"
+        };
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "[isSecureContext, typeof crypto.subtle, typeof navigator.storage].join()"
+                )
+                .unwrap(),
+            state,
+            "{url}"
+        );
+        assert_eq!(
+            browser
+                .evaluate_script("document.body.dataset.context")
+                .unwrap(),
+            state,
+            "{url}"
+        );
+        assert_eq!(
+            browser.evaluate_script("report").unwrap(),
+            if secure {
+                "true,object,object,object,function"
+            } else {
+                "false,undefined,undefined,undefined,undefined"
+            },
+            "{url}"
+        );
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"(() => {
+            const w = document.querySelector('iframe').contentWindow;
+            return [w.isSecureContext, typeof w.crypto.subtle, typeof w.crypto.randomUUID,
+                typeof w.crypto.getRandomValues, typeof w.FileSystemHandle].join();
+        })()"#
+                )
+                .unwrap(),
+            if secure {
+                "true,object,function,function,function"
+            } else {
+                "false,undefined,undefined,function,undefined"
+            },
+            "{url}"
+        );
+        if !secure {
+            assert_eq!(browser.evaluate_script(r#"(() => {
+                const globals = 'AudioDecoder AudioEncoder AudioWorklet Cache CacheStorage Clipboard ClipboardItem cookieStore CookieStore CookieChangeEvent CryptoKey FileSystemDirectoryHandle FileSystemFileHandle FileSystemHandle FileSystemWritableFileStream GPU ImageDecoder Lock LockManager MediaDevices ServiceWorker ServiceWorkerContainer StorageManager SubtleCrypto VideoDecoder VideoEncoder WakeLock WakeLockSentinel caches getScreenDetails showDirectoryPicker showOpenFilePicker showSaveFilePicker';
+                const members = 'clipboard gpu locks mediaDevices serviceWorker storage wakeLock';
+                const visible = (object, names) => names.split(' ').filter(name => name in object || object[name] !== undefined);
+                return [...visible(window, globals), ...visible(navigator, members),
+                    ...visible(Navigator.prototype, members), ...visible(crypto, 'randomUUID subtle'),
+                    ...visible(Crypto.prototype, 'randomUUID subtle'),
+                    ...visible(Screen.prototype, 'isExtended onchange'),
+                    ...visible(BaseAudioContext.prototype, 'audioWorklet'),
+                    ...visible(document.querySelector('iframe').contentWindow.navigator, members),
+                    ...Object.getOwnPropertyNames(window).filter(name => globals.split(' ').includes(name)),
+                    typeof crypto.getRandomValues,
+                    typeof navigator.permissions, typeof navigator.mediaCapabilities].join();
+            })()"#).unwrap(), "function,object,object");
+        }
+    }
+}
+
+#[test]
+fn an_https_frame_also_needs_secure_ancestors() {
+    struct Frames;
+    impl ResourceProvider for Frames {
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            let html = match url.path() {
+                "/" => {
+                    r#"<body><script>onmessage = e => window.report = e.data</script><iframe src="https://child.test/page"></iframe>"#
+                }
+                "/page" => {
+                    r#"<script>parent.postMessage([isSecureContext, typeof crypto.subtle, typeof navigator.storage].join(), '*')</script>"#
+                }
+                _ => return Ok(None),
+            };
+            Ok(Some(Resource::new("text/html", html.as_bytes())))
+        }
+    }
+    let mut browser =
+        Browser::with_resource_provider(Default::default(), Rc::new(Frames)).with_web_mode(true);
+    for (url, expected) in [
+        ("http://example.test/", "false,undefined,undefined"),
+        ("https://example.test/", "true,object,object"),
+    ] {
+        browser.navigate(url).unwrap();
+        for _ in 0..10 {
+            browser.advance_time(16).unwrap();
+        }
+        assert_eq!(
+            browser.evaluate_script("window.report").unwrap(),
+            expected,
+            "{url} {:?}",
+            browser.console_logs()
+        );
+    }
+}
+
+#[test]
 fn the_document_worker_and_isolated_world_use_the_final_requests_user_agent() {
     use ceri_engine::{ResourceRequest, ResourceResponse};
     use std::collections::BTreeMap;

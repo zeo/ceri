@@ -1716,6 +1716,7 @@ pub struct ScriptRuntime {
     resource_provider: Option<Rc<dyn ResourceProvider>>,
     base_url: Option<AppUrl>,
     web_mode: bool,
+    secure_context: bool,
     preflights: cors::Preflights,
     global: GlobalEnv,
     intrinsics: Box<Intrinsics>,
@@ -3217,6 +3218,16 @@ fn settled_scroll(asked: (f32, f32), range: Option<Option<ScrollRange>>) -> (f32
     })
 }
 
+const SECURE_NAVIGATOR_MEMBERS: &[&str] = &[
+    "clipboard",
+    "gpu",
+    "locks",
+    "mediaDevices",
+    "serviceWorker",
+    "storage",
+    "wakeLock",
+];
+
 impl ScriptRuntime {
     pub fn new(document: Rc<RefCell<Document>>) -> Self {
         Self::with_context(document, None, None, None, None, None, None)
@@ -3362,6 +3373,7 @@ impl ScriptRuntime {
             resource_provider,
             base_url,
             web_mode: false,
+            secure_context: true,
             preflights: cors::Preflights::default(),
             global,
             intrinsics,
@@ -4571,9 +4583,15 @@ impl ScriptRuntime {
         let buffer_flags = self.intrinsics.buffer_flags.clone();
         let (intrinsics, intrinsic_globals, mut tracked) =
             realm::create_intrinsics_for_realm(buffer_objects, buffer_flags);
+        if !self.secure_context {
+            intrinsics.remove_secure_members();
+        }
         {
             let mut global_mut = global_object.borrow_mut();
             for (name, value) in intrinsic_globals {
+                if !self.exposes_global(name) {
+                    continue;
+                }
                 if global_mut.property(name).is_none() {
                     global_mut.define(name.to_string(), object::Property::hidden(value));
                 }
@@ -4829,11 +4847,64 @@ impl ScriptRuntime {
             .retain(|name, _| !Self::hidden_in_extension_page(name));
     }
 
-    pub(crate) fn set_web_mode(&mut self, enabled: bool) {
+    fn exposes_navigator_member(&self, name: &str) -> bool {
+        self.secure_context || !SECURE_NAVIGATOR_MEMBERS.contains(&name)
+    }
+
+    fn exposes_global(&self, name: &str) -> bool {
+        self.secure_context
+            || !(filesystem::is_picker(name)
+                || name.starts_with("FileSystem")
+                || name.starts_with("GPU")
+                || matches!(
+                    name,
+                    "AudioDecoder"
+                        | "AudioEncoder"
+                        | "AudioWorklet"
+                        | "Cache"
+                        | "CacheStorage"
+                        | "caches"
+                        | "Clipboard"
+                        | "ClipboardItem"
+                        | "CookieChangeEvent"
+                        | "CookieStore"
+                        | "cookieStore"
+                        | "CryptoKey"
+                        | "SubtleCrypto"
+                        | "ImageDecoder"
+                        | "ImageTrack"
+                        | "ImageTrackList"
+                        | "Lock"
+                        | "LockManager"
+                        | "MediaDeviceInfo"
+                        | "MediaDevices"
+                        | "ServiceWorker"
+                        | "ServiceWorkerContainer"
+                        | "ServiceWorkerRegistration"
+                        | "StorageManager"
+                        | "VideoDecoder"
+                        | "VideoEncoder"
+                        | "WakeLock"
+                        | "WakeLockSentinel"
+                        | "ondevicemotion"
+                        | "ondeviceorientation"
+                        | "ondeviceorientationabsolute"
+                ))
+    }
+
+    pub(crate) fn set_web_mode(&mut self, enabled: bool, secure_creator: bool) {
         if enabled && !self.web_mode {
             self.name_referrers();
         }
         self.web_mode = enabled;
+        self.secure_context =
+            !enabled || secure_creator && self.location.borrow().potentially_trustworthy();
+        if !self.secure_context {
+            self.intrinsics.remove_secure_members();
+            let mut global = self.global.borrow_mut();
+            global.values.retain(|name, _| self.exposes_global(name));
+            global.hidden.retain(|name| self.exposes_global(name));
+        }
     }
 
     pub(crate) fn resource_provider(&self) -> Option<Rc<dyn ResourceProvider>> {
@@ -7261,7 +7332,9 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn window_member_value(&self, property: &str) -> Result<Value, ScriptError> {
         match property {
-            _ if self.extension_page && Self::hidden_in_extension_page(property) => {
+            _ if !self.exposes_global(property)
+                || self.extension_page && Self::hidden_in_extension_page(property) =>
+            {
                 Err(runtime_error(format!("window has no property {property}")))
             }
             _ if self.worker_sender.is_some()
@@ -7389,9 +7462,9 @@ impl ScriptRuntime {
             "origin" => Ok(Value::String(
                 self.location.borrow().origin().to_string().into(),
             )),
-            "isSecureContext" => Ok(Value::Bool(true)),
+            "isSecureContext" => Ok(Value::Bool(self.secure_context)),
             // every page may share memory with its workers, which is what this reports
-            "crossOriginIsolated" => Ok(Value::Bool(true)),
+            "crossOriginIsolated" => Ok(Value::Bool(self.secure_context)),
             "outerWidth" => Ok(Value::Number(self.viewport.width as f64)),
             "outerHeight" => Ok(Value::Number(self.viewport.height as f64)),
             "screenX" | "screenY" | "screenLeft" | "screenTop" => Ok(Value::Number(0.0)),
@@ -7438,9 +7511,10 @@ impl ScriptRuntime {
         {
             return Some(value.clone());
         }
-        if self.worker_sender.is_some()
-            && (!workers::is_navigator_member(property)
-                || self.extension_scripts.is_some() && property == "storage")
+        if !self.exposes_navigator_member(property)
+            || self.worker_sender.is_some()
+                && (!workers::is_navigator_member(property)
+                    || self.extension_scripts.is_some() && property == "storage")
         {
             return None;
         }
@@ -7713,10 +7787,8 @@ impl ScriptRuntime {
             "origin" => Ok(Value::String(url.origin().to_string().into())),
             "protocol" => Ok(Value::String(format!("{}:", url.scheme()).into())),
             "host" => Ok(Value::String(url.host().to_string().into())),
-            "hostname" => Ok(Value::String(
-                Self::url_hostname(url.host()).to_string().into(),
-            )),
-            "port" => Ok(Value::String(Self::url_port(url.host()).to_string().into())),
+            "hostname" => Ok(Value::String(url.hostname().to_string().into())),
+            "port" => Ok(Value::String(url.port().to_string().into())),
             "pathname" => Ok(Value::String(url.path().to_string().into())),
             "search" => Ok(Value::String(
                 (if url.query().is_empty() {
@@ -7742,24 +7814,6 @@ impl ScriptRuntime {
                 "location has no property {property}"
             ))),
         }
-    }
-
-    fn url_hostname(host: &str) -> &str {
-        if let Some(rest) = host.strip_prefix('[')
-            && let Some(end) = rest.find(']')
-        {
-            return &host[..end + 2];
-        }
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
-    }
-
-    fn url_port(host: &str) -> &str {
-        if let Some(rest) = host.strip_prefix('[')
-            && let Some(end) = rest.find(']')
-        {
-            return rest[end + 1..].strip_prefix(':').unwrap_or("");
-        }
-        host.rsplit_once(':').map_or("", |(_, port)| port)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -7826,9 +7880,11 @@ impl ScriptRuntime {
                 .member_navigator(property)
                 .ok_or_else(|| runtime_error(format!("navigator has no property {property}"))),
             Value::Crypto => match property {
-                "subtle" => Ok(Value::SubtleCrypto),
+                "subtle" if self.secure_context => Ok(Value::SubtleCrypto),
                 "getRandomValues" => Ok(Value::builtin(Builtin::CryptoGetRandomValues)),
-                "randomUUID" => Ok(Value::builtin(Builtin::CryptoRandomUuid)),
+                "randomUUID" if self.secure_context => {
+                    Ok(Value::builtin(Builtin::CryptoRandomUuid))
+                }
                 _ => Err(runtime_error(format!("crypto has no property {property}"))),
             },
             Value::SubtleCrypto => match property {
@@ -19676,6 +19732,7 @@ impl ScriptRuntime {
             resource_provider: _,
             base_url: _,
             web_mode: _,
+            secure_context: _,
             preflights: _,
             global: _,
             intrinsics: _,

@@ -170,7 +170,7 @@ impl ExtensionWorker {
         } else {
             WorkerScriptType::Classic
         });
-        runtime.set_web_mode(true);
+        runtime.set_web_mode(true, true);
         runtime.follow_real_time();
         runtime.enter_worker_globals(String::new());
         runtime.set_step_limit(Some(EXTENSION_STEPS));
@@ -607,6 +607,7 @@ struct WorkerStart {
     page: Option<String>,
     referral: crate::navigation::Referral,
     web_mode: bool,
+    secure_context: bool,
     resources: ResourceBundle,
     provider: Option<WorkerResourceProvider>,
     files: filesystem::FileAccess,
@@ -672,9 +673,11 @@ impl WorkerStart {
         runtime.worker_sender = Some(self.parent);
         runtime.worker_script_type = Some(self.script_type);
         runtime.user_agent = self.user_agent;
-        runtime.set_web_mode(self.web_mode);
-        runtime.enter_worker_files(self.files);
-        runtime.expose_caches(self.caches);
+        runtime.set_web_mode(self.web_mode, self.secure_context);
+        if runtime.secure_context {
+            runtime.enter_worker_files(self.files);
+            runtime.expose_caches(self.caches);
+        }
         runtime.object_urls = self.object_urls;
         runtime.set_audio(None, Some(self.waker.clone()));
         runtime.set_media_decoder(None, Some(self.waker.clone()));
@@ -822,6 +825,7 @@ impl ScriptRuntime {
                     page,
                     referral: self.fetch_referral(&cors::RequestPolicy::default()),
                     web_mode: self.web_mode,
+                    secure_context: self.secure_context,
                     resources: self
                         .resources
                         .clone()
@@ -1115,7 +1119,9 @@ impl ScriptRuntime {
         let location = interface("WorkerLocation", object.clone(), Native::IllegalConstructor);
         let sync_reader = interface("FileReaderSync", object, Native::SyncReaderConstructor);
         for &name in NAVIGATOR_MEMBERS {
-            if self.extension_scripts.is_some() && name == "storage" {
+            if !self.exposes_navigator_member(name)
+                || self.extension_scripts.is_some() && name == "storage"
+            {
                 continue;
             }
             build.getter(&navigator, name, Native::NavigatorGetter(name), None);
