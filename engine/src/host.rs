@@ -1615,6 +1615,7 @@ fn run_live_engine_worker(
     let mut turn_ended: Option<Instant> = None;
     let mut shown = false;
     let mut moves = PointerMoves::default();
+    let mut pending_motion = 0;
     while !interrupt::closing() {
         let frame = Duration::from_millis(host.browser.frame_interval());
         // timers, frame callbacks, css animations and the window asking again as each frame
@@ -1663,14 +1664,27 @@ fn run_live_engine_worker(
             _ => wait,
         };
         let waiting = Instant::now();
-        let command = match held.take().or_else(|| queued.borrow_mut().pop_front()) {
-            Some(command) => Some(command),
-            None => match wait {
-                Some(delay) if delay.is_zero() => match commands.try_recv() {
-                    Ok(command) => Some(command),
-                    Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => break,
-                },
+        let ready = held
+            .take()
+            .or_else(|| queued.borrow_mut().pop_front())
+            .map_or_else(|| commands.try_recv(), Ok);
+        // dispatch a queued drag before drawing, but give timers a turn under continuous input
+        let motion = pending_motion < 4
+            && matches!(
+                ready,
+                Ok(EngineWorkerCommand::Input {
+                    event: InputEvent::PointerMove { .. }
+                        | InputEvent::PointerMotion { .. }
+                        | InputEvent::PointerUp { .. },
+                    ..
+                })
+            );
+        pending_motion = if motion { pending_motion + 1 } else { 0 };
+        let command = match ready {
+            Ok(command) => Some(command),
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => match wait {
+                Some(delay) if delay.is_zero() => None,
                 Some(delay) => match commands.recv_timeout(delay) {
                     Ok(command) => Some(command),
                     Err(RecvTimeoutError::Timeout) => None,
@@ -1792,8 +1806,9 @@ fn run_live_engine_worker(
                     .as_ref()
                     .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. })));
         // the frame of the turn the page has just taken
-        let in_turn = matches!(command, Some(EngineWorkerCommand::Render { .. }))
-            && offered.is_some_and(|(at, within)| at.elapsed() < within + LONG_TURN);
+        let in_turn = motion
+            || (matches!(command, Some(EngineWorkerCommand::Render { .. }))
+                && offered.is_some_and(|(at, within)| at.elapsed() < within + LONG_TURN));
         offered = None;
         let turn = Instant::now();
         if !skip_pre_tick && !in_turn {
@@ -9834,6 +9849,46 @@ b
             )
         );
         worker.shutdown();
+    }
+
+    #[test]
+    fn a_drag_already_queued_at_a_frame_boundary_updates_the_next_frame() {
+        let (mut worker, started) = page_running_script(true);
+        worker_script(
+            &mut worker,
+            &format!(
+                r#"
+                window.order = [];
+                addEventListener('pointerdown', () => {{
+                    order.push('down');
+                    requestAnimationFrame(() => order.push('paint'));
+                    {SIGNAL_START}
+                }});
+                addEventListener('pointermove', e => order.push(e.clientX));
+                addEventListener('pointerup', () => order.push('up'));
+                "#
+            ),
+        );
+        let (y, button) = (23., PointerButton::Primary);
+        worker
+            .input(InputEvent::PointerDown { x: 15., y, button })
+            .unwrap();
+        let resume = started
+            .recv_timeout(Duration::from_secs(8))
+            .expect("pointer down");
+        for x in [24., 38., 57., 78.] {
+            worker.input(InputEvent::PointerMove { x, y }).unwrap();
+        }
+        worker
+            .input(InputEvent::PointerUp { x: 78., y, button })
+            .unwrap();
+        // hold the handler until the next animation frame is due
+        std::thread::sleep(Duration::from_millis(35));
+        resume.send(()).unwrap();
+        worker.input(InputEvent::AdvanceTime(24)).unwrap();
+        let order = worker_script(&mut worker, "order.join(',')");
+        worker.shutdown();
+        assert_eq!(order, "down,24,38,78,up,paint");
     }
 
     #[test]
