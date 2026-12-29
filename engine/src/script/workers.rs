@@ -595,6 +595,7 @@ impl WorkerScope {
 
 // what a new thread needs to become a worker
 struct WorkerStart {
+    user_agent: Arc<str>,
     url: AppUrl,
     // the script when the page already held it, in a blob: or data: URL
     body: Option<Vec<u8>>,
@@ -670,6 +671,7 @@ impl WorkerStart {
         );
         runtime.worker_sender = Some(self.parent);
         runtime.worker_script_type = Some(self.script_type);
+        runtime.user_agent = self.user_agent;
         runtime.set_web_mode(self.web_mode);
         runtime.enter_worker_files(self.files);
         runtime.expose_caches(self.caches);
@@ -810,6 +812,7 @@ impl ScriptRuntime {
             ))),
             body => {
                 let start = WorkerStart {
+                    user_agent: self.user_agent.clone(),
                     url,
                     body: body.flatten(),
                     address,

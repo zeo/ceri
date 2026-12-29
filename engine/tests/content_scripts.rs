@@ -302,6 +302,86 @@ fn open(html: &'static str, entries: fn(u64) -> Vec<ContentScript>) -> (Browser,
 }
 
 #[test]
+fn the_document_worker_and_isolated_world_use_the_final_requests_user_agent() {
+    use ceri_engine::{ResourceRequest, ResourceResponse};
+    use std::collections::BTreeMap;
+
+    struct Provider;
+    impl ResourceProvider for Provider {
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            unreachable!()
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            let response = match request.url().path() {
+                "/start" => ResourceResponse::new(302, "text/plain", BTreeMap::from([("location".into(), "/".into())]), b"")?.with_user_agent("redirect"),
+                "/" => ResourceResponse::new(200, "text/html", BTreeMap::from([("user-agent".into(), "server".into())]), br#"
+                    <body><script>
+                      window.agent = navigator.userAgent;
+                      const worker = new Worker(URL.createObjectURL(new Blob(
+                          ["postMessage([navigator.userAgent, navigator.appVersion, navigator.platform].join('|'))"],
+                          {type: 'text/javascript'}
+                      )));
+                      worker.onmessage = event => window.report = event.data;
+                    </script>
+                "#)?.with_user_agent("Mozilla/5.0 (iPhone; Test)"),
+                "/next" => ResourceResponse::new(200, "text/html", BTreeMap::new(), b"<body>")?,
+                _ => return Ok(None),
+            };
+            Ok(Some(response))
+        }
+    }
+
+    let scripts = Arc::new(Scripts {
+        revision: AtomicU64::new(1),
+        entries: |_| {
+            vec![script(
+                PACKAGE,
+                ScriptTiming::End,
+                "document.body.dataset.seen = navigator.userAgent",
+            )]
+        },
+    });
+    let mut browser = Browser::with_resource_provider(Default::default(), Rc::new(Provider))
+        .with_web_mode(true)
+        .with_content_scripts(scripts);
+    browser.navigate("https://example.test/start").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while browser.evaluate_script("typeof report").unwrap() != "string" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            browser.console_logs()
+        );
+        browser.pump().unwrap();
+        browser.advance_time(16).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        browser
+            .evaluate_script(
+                "agent === document.body.dataset.seen && agent === navigator.userAgent"
+            )
+            .unwrap(),
+        "true"
+    );
+    assert_eq!(
+        browser.evaluate_script("report").unwrap(),
+        "Mozilla/5.0 (iPhone; Test)|5.0 (iPhone; Test)|iPhone"
+    );
+    browser.navigate("https://example.test/next").unwrap();
+    assert!(
+        browser
+            .evaluate_script("navigator.userAgent")
+            .unwrap()
+            .contains("Ceri/")
+    );
+}
+
+#[test]
 fn isolated_scripts_can_message_a_frame_without_borrowing_page_wrappers() {
     let (mut browser, _) = open("<body><p>Article</p>", |_| {
         vec![script(

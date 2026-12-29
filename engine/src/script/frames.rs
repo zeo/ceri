@@ -652,6 +652,7 @@ impl ScriptRuntime {
                 return None;
             }
             let page = FramePage {
+                user_agent: None,
                 url: url.clone(),
                 html: std::str::from_utf8(resource.body()).ok()?.into(),
                 policy: None,

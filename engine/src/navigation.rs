@@ -494,6 +494,7 @@ impl Resource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceResponse {
     status: u16,
+    user_agent: Option<Arc<str>>,
     mime_type: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
@@ -515,6 +516,7 @@ impl ResourceResponse {
         }
         Ok(Self {
             status,
+            user_agent: None,
             mime_type,
             headers: normalize_headers(headers)?,
             body: body.into(),
@@ -528,10 +530,21 @@ impl ResourceResponse {
         };
         Self {
             status: 200,
+            user_agent: None,
             mime_type: resource.mime_type,
             headers,
             body: resource.body,
         }
+    }
+
+    // request metadata stays separate from headers controlled by the server
+    pub fn with_user_agent(mut self, agent: impl Into<Arc<str>>) -> Self {
+        self.user_agent = Some(agent.into());
+        self
+    }
+
+    pub fn user_agent(&self) -> Option<&str> {
+        self.user_agent.as_deref()
     }
 
     pub fn status(&self) -> u16 {
@@ -1666,6 +1679,7 @@ fn load_provider_request_at(
 
 struct DocumentResponse {
     head: Option<Referring>,
+    user_agent: Option<Arc<str>>,
     status: u16,
     policy: Option<String>,
     frame_options: Option<String>,
@@ -1681,6 +1695,7 @@ impl Default for DocumentResponse {
     fn default() -> Self {
         Self {
             head: None,
+            user_agent: None,
             status: 200,
             policy: None,
             frame_options: None,
@@ -1760,6 +1775,7 @@ fn load_document(
 }
 
 pub(crate) struct FramePage {
+    pub(crate) user_agent: Option<Arc<str>>,
     pub(crate) url: AppUrl,
     pub(crate) html: String,
     pub(crate) policy: Option<String>,
@@ -1802,6 +1818,7 @@ pub(crate) fn load_frame_page(
         NavigationError::ResourceProvider(format!("HTML resource is not UTF-8: {error}"))
     })?;
     Ok(FramePage {
+        user_agent: served.user_agent,
         url,
         html,
         policy: served.policy,
@@ -1875,6 +1892,7 @@ fn load_provider_document_at(
     }
     if let Some(served) = served {
         served.status = response.status();
+        served.user_agent = response.user_agent.clone();
         served.policy = response.headers().get("content-security-policy").cloned();
         served.frame_options = response.headers().get("x-frame-options").cloned();
         served.opener_policy = response
@@ -4095,6 +4113,9 @@ impl Browser {
         let streamed = response.head.is_some();
         let mut runtime =
             self.alloc_page_runtime(document.clone(), url.clone(), response.head.take());
+        if let Some(agent) = response.user_agent.take() {
+            runtime.user_agent = agent;
+        }
         runtime.content_provider = content_provider;
         runtime.content_revision = revision;
         let inspecting = crate::devtools_serving() || self.inspection.attached();
@@ -31648,6 +31669,7 @@ c</pre>
                 }
                 let response = ResourceResponse {
                     status,
+                    user_agent: None,
                     mime_type: mime,
                     headers,
                     body,

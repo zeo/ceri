@@ -2126,6 +2126,7 @@ pub struct ScriptRuntime {
     time_zone: Rc<dyn dates::TimeZone>,
     // the locale Intl and navigator.language fall back to
     locale: String,
+    pub(crate) user_agent: Arc<str>,
     languages: std::cell::OnceCell<Value>,
     collation: std::cell::OnceCell<Arc<intl::Collation>>,
     host_runtime_info: Option<HostRuntimeInfo>,
@@ -3646,6 +3647,7 @@ impl ScriptRuntime {
             page_time: dates::PageTime::new(),
             time_zone: Rc::new(dates::Utc),
             locale: "en-US".to_string(),
+            user_agent: crate::devtools::user_agent().into(),
             languages: std::cell::OnceCell::new(),
             collation: std::cell::OnceCell::new(),
             host_runtime_info,
@@ -7453,12 +7455,8 @@ impl ScriptRuntime {
                     Self::frozen_array(tags)
                 })
                 .clone(),
-            "userAgent" => Value::String(crate::devtools::user_agent().into()),
-            "appVersion" => Value::String(
-                crate::devtools::user_agent()
-                    .trim_start_matches("Mozilla/")
-                    .into(),
-            ),
+            "userAgent" => Value::String(self.user_agent.as_ref().into()),
+            "appVersion" => Value::String(self.user_agent.trim_start_matches("Mozilla/").into()),
             // the names every browser answers with, whatever it is
             "appName" => Value::String("Netscape".into()),
             "appCodeName" => Value::String("Mozilla".into()),
@@ -7474,6 +7472,9 @@ impl ScriptRuntime {
             ),
             "platform" => Value::String(
                 match std::env::consts::OS {
+                    _ if self.user_agent.starts_with("Mozilla/5.0 (iPhone;") => "iPhone",
+                    _ if self.user_agent.starts_with("Mozilla/5.0 (Macintosh;") => "MacIntel",
+                    _ if self.user_agent.starts_with("Mozilla/5.0 (Windows ") => "Win32",
                     "windows" => "Win32",
                     "macos" => "MacIntel",
                     _ => "Linux x86_64",
@@ -19943,6 +19944,7 @@ impl ScriptRuntime {
             page_time: _,
             time_zone: _,
             locale: _,
+            user_agent: _,
             languages: _,
             collation: _,
             host_runtime_info: _,

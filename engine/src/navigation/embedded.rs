@@ -251,6 +251,7 @@ impl Browser {
             return Ok(false);
         };
         let page = FramePage {
+            user_agent: response.user_agent.clone(),
             url: loaded.url.clone(),
             html: String::from_utf8_lossy(&loaded.resource.body).into_owned(),
             policy: response
@@ -367,6 +368,7 @@ impl Browser {
         child.fonts = Rc::new(self.fonts.without_web_faces());
         let url = page.url.clone();
         let answer = DocumentResponse {
+            user_agent: page.user_agent,
             policy: page.policy,
             frame_options: page.frame_options,
             referrer_policy: page.referrer_policy,

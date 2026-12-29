@@ -465,6 +465,7 @@ impl ScriptRuntime {
         mut runtime: Box<Self>,
     ) -> Result<(), ScriptError> {
         runtime.is_content_script = true;
+        runtime.user_agent = self.user_agent.clone();
         runtime.content_parent = Rc::downgrade(&self.link);
         runtime.content_provider = self.content_provider.clone();
         runtime.content_revision = self.content_revision;
