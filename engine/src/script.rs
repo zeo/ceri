@@ -218,6 +218,7 @@ use crate::csp::{Directive, Initiator, Policies};
 use crate::css::{Shared, StyleState};
 use crate::dom::{Boundary, Document, DomError, Element, LiveRange, NodeId, NodeKind};
 use crate::hashing::{HashMap, HashSet};
+use crate::navigation::isolation::{PagePolicy, RequestMode};
 use crate::navigation::{
     AppUrl, ClipboardProvider, FilePicker, FilePickerRequest, ModuleLoader, NavigationError,
     Resource, ResourceBundle, ResourceCacheMode, ResourceProvider, ResourceRequest,
@@ -1617,6 +1618,7 @@ impl GlobalEnv {
 type RealmSlot = Option<(Box<Intrinsics>, GlobalEnv, Box<modules::ModuleMap>)>;
 
 struct ExtraRealm {
+    isolated: bool,
     global_object: ObjectHandle,
     // what `this` is at the top level: a frame's window stands before its global object
     this_value: Value,
@@ -1713,10 +1715,12 @@ struct ContentConnection {
 pub struct ScriptRuntime {
     document: Rc<RefCell<Document>>,
     resources: Option<ResourceBundle>,
+    worker_provider: Option<Rc<dyn ResourceProvider>>,
     resource_provider: Option<Rc<dyn ResourceProvider>>,
     base_url: Option<AppUrl>,
     web_mode: bool,
     secure_context: bool,
+    pub(crate) policy: PagePolicy,
     preflights: cors::Preflights,
     global: GlobalEnv,
     intrinsics: Box<Intrinsics>,
@@ -2403,11 +2407,10 @@ fn resolve_runtime_response_with_redirects(
             .url()
             .resolve(location)
             .map_err(|error| runtime_error(error.to_string()))?;
-        let from = request.url().clone();
-        request = redirect_request(&request, target, response.status())?;
         if let Some(web) = web.as_deref_mut() {
-            request = web.redirect(&from, request)?;
+            web.redirect(request.url(), &target);
         }
+        request = request.redirected(target, response.status());
         redirected = true;
     }
     Err(runtime_error("fetch redirect limit exceeded"))
@@ -2420,35 +2423,6 @@ struct ResolvedRuntimeResponse {
 }
 
 const MAX_FETCH_REDIRECTS: usize = 16;
-
-fn redirect_request(
-    request: &ResourceRequest,
-    target: AppUrl,
-    status: u16,
-) -> Result<ResourceRequest, ScriptError> {
-    let rewrite_to_get = match status {
-        303 => !matches!(request.method(), "GET" | "HEAD"),
-        301 | 302 => request.method() == "POST",
-        _ => false,
-    };
-    let (method, body) = if rewrite_to_get {
-        ("GET", Vec::new())
-    } else {
-        (request.method(), request.body().to_vec())
-    };
-    let mut headers = request.headers().clone();
-    if rewrite_to_get {
-        headers.remove("content-length");
-        headers.remove("content-type");
-    }
-    let cache_mode = request.cache_mode().clone();
-    ResourceRequest::new(target, method, headers, body)
-        .map(|sent| {
-            sent.with_cache_mode(cache_mode)
-                .referred_by(request.referral().clone())
-        })
-        .map_err(|error| runtime_error(error.to_string()))
-}
 
 #[derive(Clone)]
 pub(crate) struct ModuleNamespace {
@@ -3370,10 +3344,12 @@ impl ScriptRuntime {
             document,
             resources,
             viewport: ViewportMetrics::default(),
+            worker_provider: resource_provider.clone(),
             resource_provider,
             base_url,
             web_mode: false,
             secure_context: true,
+            policy: PagePolicy::packaged(),
             preflights: cors::Preflights::default(),
             global,
             intrinsics,
@@ -4541,7 +4517,9 @@ impl ScriptRuntime {
             object::ObjectClass::Ordinary,
         ));
         let global_value = Value::Object(global_object.clone());
-        let Some(realm_id) = self.create_realm(&global_object, global_value.clone()) else {
+        let Some(realm_id) =
+            self.create_realm(&global_object, global_value.clone(), self.isolated())
+        else {
             return Value::Undefined;
         };
         global_object
@@ -4569,7 +4547,12 @@ impl ScriptRuntime {
         self.fill_performance_prototype();
     }
 
-    fn create_realm(&mut self, global_object: &ObjectHandle, this_value: Value) -> Option<u16> {
+    fn create_realm(
+        &mut self,
+        global_object: &ObjectHandle,
+        this_value: Value,
+        isolated: bool,
+    ) -> Option<u16> {
         if self.realm_slots.is_empty() {
             self.realm_slots.push(None);
         }
@@ -4589,7 +4572,7 @@ impl ScriptRuntime {
         {
             let mut global_mut = global_object.borrow_mut();
             for (name, value) in intrinsic_globals {
-                if !self.exposes_global(name) {
+                if !self.exposes_global(name) || name == "SharedArrayBuffer" && !isolated {
                     continue;
                 }
                 if global_mut.property(name).is_none() {
@@ -4622,6 +4605,7 @@ impl ScriptRuntime {
         intrinsics.collect_roots(&mut tracked);
         let slot = Some((Box::new(intrinsics), GlobalEnv::new(), Box::default()));
         let realm = Some(ExtraRealm {
+            isolated,
             global_object: global_object.clone(),
             this_value,
             roots: tracked,
@@ -4852,6 +4836,9 @@ impl ScriptRuntime {
     }
 
     fn exposes_global(&self, name: &str) -> bool {
+        if name == "SharedArrayBuffer" {
+            return self.isolated();
+        }
         self.secure_context
             || !(filesystem::is_picker(name)
                 || name.starts_with("FileSystem")
@@ -4892,15 +4879,31 @@ impl ScriptRuntime {
                 ))
     }
 
-    pub(crate) fn set_web_mode(&mut self, enabled: bool, secure_creator: bool) {
-        if enabled && !self.web_mode {
-            self.name_referrers();
-        }
-        self.web_mode = enabled;
-        self.secure_context =
-            !enabled || secure_creator && self.location.borrow().potentially_trustworthy();
+    pub(crate) fn isolated(&self) -> bool {
+        self.active_extra_realm()
+            .map_or(self.policy.isolated, |realm| realm.isolated)
+    }
+
+    fn worker_policy(&self) -> PagePolicy {
+        let mut policy = self.policy.clone();
+        policy.isolated = self.isolated();
+        policy
+    }
+
+    pub(crate) fn set_web_policy(&mut self, mut policy: PagePolicy, secure_creator: bool) {
+        self.web_mode = true;
+        self.secure_context = secure_creator && self.location.borrow().potentially_trustworthy();
+        policy.isolated &= self.secure_context;
+        self.install_policy(policy);
+        self.name_referrers();
+    }
+
+    fn install_policy(&mut self, policy: PagePolicy) {
+        self.policy = policy;
         if !self.secure_context {
             self.intrinsics.remove_secure_members();
+        }
+        if !self.policy.isolated {
             let mut global = self.global.borrow_mut();
             global.values.retain(|name, _| self.exposes_global(name));
             global.hidden.retain(|name| self.exposes_global(name));
@@ -7464,7 +7467,7 @@ impl ScriptRuntime {
             )),
             "isSecureContext" => Ok(Value::Bool(self.secure_context)),
             // every page may share memory with its workers, which is what this reports
-            "crossOriginIsolated" => Ok(Value::Bool(self.secure_context)),
+            "crossOriginIsolated" => Ok(Value::Bool(self.isolated())),
             "outerWidth" => Ok(Value::Number(self.viewport.width as f64)),
             "outerHeight" => Ok(Value::Number(self.viewport.height as f64)),
             "screenX" | "screenY" | "screenLeft" | "screenTop" => Ok(Value::Number(0.0)),
@@ -12994,8 +12997,11 @@ impl ScriptRuntime {
                 }
             }
             Builtin::StructuredClone => {
-                let message =
-                    self.outgoing_message(arguments.first(), arguments.get(1), true, None)?;
+                let message = self.outgoing_message(
+                    arguments.first(),
+                    arguments.get(1),
+                    messaging::Posting::Clone,
+                )?;
                 Ok(self.incoming_message(message)?.0)
             }
             Builtin::ClipboardReadText => {
@@ -15502,6 +15508,7 @@ struct CloneContext {
     table: Vec<CloneValue>,
     has_shared_or_cycle: bool,
     target: CloneTarget,
+    allow_shared: bool,
     // ports and offscreen canvases the transfer list hands over, the only ones a clone may
     // hold
     ports: Vec<u32>,
@@ -15518,6 +15525,7 @@ impl CloneContext {
             table: Vec::new(),
             has_shared_or_cycle: false,
             target: CloneTarget::Message,
+            allow_shared: false,
             ports: Vec::new(),
             canvases: Vec::new(),
         }
@@ -15781,8 +15789,17 @@ impl ScriptRuntime {
     }
 }
 
-fn clone_payload(value: &Value, max_bytes: usize) -> Result<CloneValue, ScriptError> {
-    clone_in(value, CloneContext::new(max_bytes))
+impl ScriptRuntime {
+    fn message_context(&self) -> CloneContext {
+        CloneContext {
+            allow_shared: self.isolated(),
+            ..CloneContext::new(MAX_CLONE_BYTES)
+        }
+    }
+
+    fn clone_payload(&self, value: &Value) -> Result<CloneValue, ScriptError> {
+        clone_in(value, self.message_context())
+    }
 }
 
 fn clone_for_storage(value: &Value) -> Result<CloneValue, ScriptError> {
@@ -15795,16 +15812,31 @@ fn clone_for_storage(value: &Value) -> Result<CloneValue, ScriptError> {
     )
 }
 
-fn clone_in(value: &Value, mut context: CloneContext) -> Result<CloneValue, ScriptError> {
+fn clone_in(value: &Value, context: CloneContext) -> Result<CloneValue, ScriptError> {
+    serialize_message(value, context).map(|(value, _)| value)
+}
+
+fn serialize_message(
+    value: &Value,
+    mut context: CloneContext,
+) -> Result<(CloneValue, bool), ScriptError> {
     let root = clone_value(value, &mut context, 0)?;
-    if context.has_shared_or_cycle {
-        Ok(CloneValue::Graph {
+    let shared = context.allow_shared
+        && context.table.iter().any(|entry| {
+            matches!(
+                entry,
+                CloneValue::SharedBytes { .. } | CloneValue::WasmMemory { .. }
+            )
+        });
+    let value = if context.has_shared_or_cycle {
+        CloneValue::Graph {
             nodes: context.table,
             root: Box::new(root),
-        })
+        }
     } else {
-        Ok(unwrap_acyclic_clone(&mut context.table, root))
-    }
+        unwrap_acyclic_clone(&mut context.table, root)
+    };
+    Ok((value, shared))
 }
 
 fn clone_text(value: &str, context: &mut CloneContext, label: &str) -> Result<String, ScriptError> {
@@ -15995,6 +16027,11 @@ fn clone_object_class(
             Some(_) if context.target != CloneTarget::Message => {
                 return Err(data_clone_error("a WebAssembly object cannot be stored"));
             }
+            Some(CloneValue::WasmMemory { .. }) if !context.allow_shared => {
+                return Err(data_clone_error(
+                    "shared memory requires cross-origin isolation",
+                ));
+            }
             Some(cloned) => cloned,
             None => return Err(data_clone_error("value is not cloneable")),
         },
@@ -16063,6 +16100,11 @@ fn clone_binary_or_error_value(
             context.table[id] = match &buffer.shared {
                 Some(_) if context.target != CloneTarget::Message => {
                     return Err(data_clone_error("A SharedArrayBuffer cannot be stored"));
+                }
+                Some(_) if !context.allow_shared => {
+                    return Err(data_clone_error(
+                        "shared memory requires cross-origin isolation",
+                    ));
                 }
                 Some(view) => CloneValue::SharedBytes {
                     view: view.clone(),
@@ -19729,10 +19771,12 @@ impl ScriptRuntime {
         let ScriptRuntime {
             document: _,
             resources: _,
+            worker_provider: _,
             resource_provider: _,
             base_url: _,
             web_mode: _,
             secure_context: _,
+            policy: _,
             preflights: _,
             global: _,
             intrinsics: _,
@@ -30979,7 +31023,8 @@ mod tests {
         cyclic
             .borrow_mut()
             .insert("self".to_string(), Value::Object(cyclic.clone()));
-        let cloned_cyclic = clone_payload(&Value::Object(cyclic.clone()), MAX_CLONE_BYTES)
+        let cloned_cyclic = runtime
+            .clone_payload(&Value::Object(cyclic.clone()))
             .and_then(CloneValue::into_value)
             .expect("cyclic clone should succeed");
         if let Value::Object(copy_obj) = cloned_cyclic {

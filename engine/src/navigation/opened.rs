@@ -151,11 +151,17 @@ impl Browser {
     }
 
     // lets go of windows that the policy of the page about to show keeps out of its reach
-    pub(super) fn meet_opener_policy(&mut self, url: &AppUrl, header: Option<&str>) {
+    pub(super) fn meet_opener_policy(
+        &mut self,
+        url: &AppUrl,
+        header: Option<&str>,
+        embedded: bool,
+    ) {
         if self.embedding.is_some() {
             return;
         }
-        self.show_to_windows(url, OpenerPolicy::parse(header));
+        let header = header.filter(|_| url.potentially_trustworthy());
+        self.show_to_windows(url, OpenerPolicy::parse(header, embedded));
     }
 
     pub(super) fn opener_policy(&self) -> OpenerPolicy {

@@ -69,6 +69,7 @@ pub(super) fn create(
 
 // a cloned value and the ports and offscreen canvases handed over with it
 pub(super) struct Message {
+    cluster: Option<Arc<()>>,
     value: CloneValue,
     ports: Vec<PortEnd>,
     canvases: Vec<offscreen::MovedCanvas>,
@@ -78,6 +79,7 @@ impl Message {
     pub(super) fn plain(value: CloneValue) -> Self {
         Self {
             value,
+            cluster: None,
             ports: Vec::new(),
             canvases: Vec::new(),
         }
@@ -214,16 +216,22 @@ impl Ports {
     }
 }
 
+pub(super) enum Posting {
+    Clone,
+    Port(u32),
+    Window(Option<u32>),
+    Other,
+}
+
 impl ScriptRuntime {
     // clones a message and takes what its transfer list hands over
     pub(super) fn outgoing_message(
         &mut self,
         value: Option<&Value>,
         transfer: Option<&Value>,
-        options_only: bool,
-        source: Option<u32>,
+        posting: Posting,
     ) -> Result<Message, ScriptError> {
-        let items = self.transfer_buffers(transfer, options_only)?;
+        let items = self.transfer_buffers(transfer, matches!(posting, Posting::Clone))?;
         let ports: Vec<u32> = items
             .iter()
             .filter_map(|item| match item {
@@ -231,7 +239,9 @@ impl ScriptRuntime {
                 _ => None,
             })
             .collect();
-        if ports.iter().any(|id| Some(*id) == source) {
+        if let Posting::Port(source) = posting
+            && ports.contains(&source)
+        {
             return Err(data_clone_error(
                 "the transfer list contains the source port",
             ));
@@ -243,12 +253,16 @@ impl ScriptRuntime {
                 _ => None,
             })
             .collect();
-        let value = clone_in(
+        let mut context = self.message_context();
+        if let Posting::Window(frame) = posting {
+            context.allow_shared &= self.window_isolated(frame);
+        }
+        let (value, shared) = serialize_message(
             value.unwrap_or(&Value::Undefined),
             CloneContext {
                 ports: ports.clone(),
                 canvases: canvases.clone(),
-                ..CloneContext::new(MAX_CLONE_BYTES)
+                ..context
             },
         )?;
         self.detach_buffers(items)?;
@@ -261,6 +275,7 @@ impl ScriptRuntime {
             .map(|node| self.release_canvas(node))
             .collect();
         Ok(Message {
+            cluster: shared.then(|| self.policy.cluster.clone()),
             value,
             ports,
             canvases,
@@ -288,6 +303,14 @@ impl ScriptRuntime {
         Ok((value, ports))
     }
 
+    fn window_isolated(&self, frame: Option<u32>) -> bool {
+        frame
+            .and_then(|id| self.frame_by_target(id))
+            .map_or(self.policy.isolated, |frame| {
+                frame.link.policy.borrow().isolated
+            })
+    }
+
     pub(super) fn receive_message(
         &mut self,
         target: events::ListenerTarget,
@@ -295,6 +318,24 @@ impl ScriptRuntime {
         origin: Option<String>,
         source: Option<Value>,
     ) -> Result<(), ScriptError> {
+        if let Some(cluster) = &message.cluster {
+            let allowed = match target {
+                events::ListenerTarget::Object(id) => self.window_isolated(Some(id)),
+                _ => self.policy.isolated,
+            };
+            if !allowed || !Arc::ptr_eq(cluster, &self.policy.cluster) {
+                self.fire(
+                    target,
+                    "messageerror",
+                    events::HostEventFields {
+                        origin,
+                        source,
+                        ..events::HostEventFields::default()
+                    },
+                )?;
+                return Ok(());
+            }
+        }
         let (value, ports) = self.incoming_message(message)?;
         let fields = events::HostEventFields {
             value: Some(value),
@@ -444,7 +485,7 @@ impl ScriptRuntime {
                     ));
                 }
                 let message =
-                    self.outgoing_message(arguments.first(), arguments.get(1), false, Some(id))?;
+                    self.outgoing_message(arguments.first(), arguments.get(1), Posting::Port(id))?;
                 self.post_to_peer(id, message);
             }
         }
@@ -552,7 +593,11 @@ impl ScriptRuntime {
             Some(MessageTarget::Origin(origin)) => origin == own && own != "null",
             _ => true,
         };
-        let message = self.outgoing_message(arguments.first(), transfer.as_ref(), false, None)?;
+        let message = self.outgoing_message(
+            arguments.first(),
+            transfer.as_ref(),
+            Posting::Window(frame.map(|(_, id)| id)),
+        )?;
         // a message for another origin is dropped, as a browser drops it
         if matches {
             let sender = self.frame_of_realm(self.active_realm);

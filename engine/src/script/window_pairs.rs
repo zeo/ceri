@@ -23,12 +23,14 @@ pub(crate) enum OpenerPolicy {
     Open,
     AllowPopups,
     SameOrigin,
+    Isolated,
 }
 
 impl OpenerPolicy {
-    pub(crate) fn parse(header: Option<&str>) -> Self {
-        let value = header.unwrap_or_default().split(';').next();
-        match value.unwrap_or_default().trim() {
+    pub(crate) fn parse(header: Option<&str>, embedded: bool) -> Self {
+        let value = header.and_then(crate::navigation::isolation::policy_token);
+        match value.unwrap_or_default() {
+            "same-origin" if embedded => Self::Isolated,
             "same-origin" => Self::SameOrigin,
             "same-origin-allow-popups" => Self::AllowPopups,
             _ => Self::Open,
@@ -38,7 +40,7 @@ impl OpenerPolicy {
     // whether a page with this policy stays in touch with one that it opened
     pub(crate) fn keeps(self, opened: Self, same_origin: bool) -> bool {
         match opened {
-            Self::Open => self != Self::SameOrigin,
+            Self::Open => matches!(self, Self::Open | Self::AllowPopups),
             _ => opened == self && same_origin,
         }
     }
@@ -169,7 +171,8 @@ impl FarSide {
             self.policy.set(match reader.read_u8()? {
                 0 => OpenerPolicy::Open,
                 1 => OpenerPolicy::AllowPopups,
-                _ => OpenerPolicy::SameOrigin,
+                2 => OpenerPolicy::SameOrigin,
+                _ => OpenerPolicy::Isolated,
             });
             let pair = reader.read_u64()?;
             let mut seen = HashMap::default();

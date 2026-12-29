@@ -410,6 +410,46 @@ fn secure_contexts_follow_the_page_in_scripts_frames_and_workers() {
 }
 
 #[test]
+fn unisolated_pages_reject_shared_memory_even_through_a_view() {
+    let site = Site("<body><iframe></iframe>");
+    let mut browser =
+        Browser::with_resource_provider(Default::default(), Rc::new(site)).with_web_mode(true);
+    for url in ["http://example.test/", "https://example.test/"] {
+        browser.navigate(url).unwrap();
+        assert_eq!(browser.evaluate_script(r#"(() => {
+            const m = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+            const w = document.querySelector('iframe').contentWindow;
+            return [isSecureContext, crossOriginIsolated, typeof SharedArrayBuffer,
+                'SharedArrayBuffer' in window, Object.getOwnPropertyNames(window).includes('SharedArrayBuffer'),
+                typeof m.buffer.constructor, typeof Atomics, w.crossOriginIsolated, typeof w.SharedArrayBuffer].join();
+        })()"#).unwrap(), format!("{},false,undefined,false,false,function,object,false,undefined",url.starts_with("https")), "{url}");
+        assert_eq!(browser.evaluate_script(r#"(() => {
+            const m = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+            const c = new MessageChannel();
+            const b = new BroadcastChannel('probe');
+            const w = new Worker(URL.createObjectURL(new Blob(['onmessage=()=>{}'], {type:'text/javascript'})));
+            const failed = [];
+            for (const item of [m, m.buffer, new Uint8Array(m.buffer), new DataView(m.buffer), {nested:[m.buffer]}]) {
+                for (const call of [() => structuredClone(item), () => c.port1.postMessage(item),
+                    () => w.postMessage(item), () => postMessage(item, '*'), () => b.postMessage(item),
+                    () => performance.mark('a', {detail:item})]) {
+                    try { call(); failed.push('allowed'); }
+                    catch(e) { if (e.name !== 'DataCloneError') failed.push(e.name); }
+                }
+            }
+            w.terminate();
+            c.port1.close();
+            c.port2.close();
+            b.close();
+            const transfer = new ArrayBuffer(16);
+            try { structuredClone([transfer, m], {transfer: [transfer]}); }
+            catch(e) { if (e.name !== 'DataCloneError') failed.push(e.name); }
+            return [transfer.byteLength, failed.join()].join();
+        })()"#).unwrap(), "16,", "{url}");
+    }
+}
+
+#[test]
 fn an_https_frame_also_needs_secure_ancestors() {
     struct Frames;
     impl ResourceProvider for Frames {
@@ -1060,8 +1100,9 @@ fn event_details_do_not_pass_page_objects_or_references_between_extensions() {
               return document.body.dataset.seen;
            }
            const data = JSON.parse('{"text":"sent","__proto__":{"inherited":"no"}}');
+           const shared = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
            [send(data), data.text, send(document.body), send({callback(){}}),
-            send({node: document}), send({buffer: new SharedArrayBuffer(1)}),
+            send({node: document}), send({buffer: shared.buffer}),
             send(new Proxy({}, {})), send({text:'again'})].join('|')"#,
         )
         .unwrap();

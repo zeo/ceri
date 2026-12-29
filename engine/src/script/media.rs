@@ -3771,7 +3771,7 @@ mod tests {
     fn playlist_page() -> (ScriptRuntime, NodeId, PlaylistProvider) {
         let mut rt = stream_page();
         rt.base_url = Some(AppUrl::parse_web("https://media.test/").unwrap());
-        rt.set_web_mode(true, true);
+        rt.set_web_policy(crate::navigation::isolation::PagePolicy::default(), true);
         let provider = PlaylistProvider {
             page: std::thread::current().id(),
             paths: Arc::default(),

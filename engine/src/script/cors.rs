@@ -567,6 +567,14 @@ impl WebFetch {
                 let sent = sent
                     .with_cache_mode(request.cache_mode().clone())
                     .with_credentials(credentials)
+                    .for_mode(
+                        if self.mode == "cors" {
+                            RequestMode::Cors
+                        } else {
+                            request.mode
+                        },
+                        self.crossed,
+                    )
                     .referred_by(request.referral().clone());
                 if self.crossed && self.page.starts_with("chrome-extension://") {
                     sent.framed_by(vec![self.page.clone()])
@@ -622,6 +630,7 @@ impl WebFetch {
         let asked = ResourceRequest::new(url.clone(), "OPTIONS", asked, Vec::new())
             .map_err(|error| runtime_error(error.to_string()))?
             .with_credentials(false)
+            .for_mode(RequestMode::Cors, true)
             .referred_by(request.referral().clone());
         let sent = crate::netlog::send();
         let answer = provider
@@ -714,28 +723,10 @@ impl WebFetch {
         Ok(())
     }
 
-    // a login meant for one origin does not follow a redirect to another
-    pub(super) fn redirect(
-        &mut self,
-        from: &AppUrl,
-        request: ResourceRequest,
-    ) -> Result<ResourceRequest, ScriptError> {
-        if from.origin() == request.url().origin() {
-            return Ok(request);
-        }
-        if from.origin() != self.page {
+    pub(super) fn redirect(&mut self, from: &AppUrl, to: &AppUrl) {
+        if from.origin() != to.origin() && from.origin() != self.page {
             self.origin = "null".to_string();
         }
-        let mut headers = request.headers().clone();
-        headers.remove("authorization");
-        ResourceRequest::new(
-            request.url().clone(),
-            request.method(),
-            headers,
-            request.body().to_vec(),
-        )
-        .map(|next| next.with_cache_mode(request.cache_mode().clone()))
-        .map_err(|error| runtime_error(error.to_string()))
     }
 
     pub(super) fn filter(&self, resolved: ResolvedRuntimeResponse, manual: bool) -> Filtered {
@@ -905,7 +896,7 @@ mod tests {
             None,
             None,
         );
-        runtime.set_web_mode(true, true);
+        runtime.set_web_policy(crate::navigation::isolation::PagePolicy::default(), true);
         runtime
             .execute(
                 r#"

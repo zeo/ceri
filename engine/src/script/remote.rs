@@ -66,6 +66,7 @@ pub(crate) struct WindowLink {
     opener: RefCell<Option<Rc<WindowLink>>>,
     name: RefCell<String>,
     page: RefCell<Option<AppUrl>>,
+    pub(super) policy: RefCell<PagePolicy>,
     frames: RefCell<Vec<Rc<WindowLink>>>,
     inbox: RefCell<VecDeque<Posted>>,
     // where another window sent it, and the referrer to tell there
@@ -255,6 +256,10 @@ impl WindowLink {
         top
     }
 
+    pub(crate) fn delegates_isolation(&self, target: &str) -> bool {
+        self.policy.borrow().delegates_to(&self.origin(), target)
+    }
+
     pub(crate) fn secure_ancestors(&self) -> bool {
         std::iter::successors(self.parent(), |link| link.parent()).all(|link| {
             link.page
@@ -331,6 +336,17 @@ impl WindowLink {
     // whether a page lets the windows around the frame show it
     pub(crate) fn admits(self: &Rc<Self>, page: &FramePage) -> Result<(), String> {
         self.may_frame(&page.url)?;
+        if let Some(from) = self.page.borrow().as_ref()
+            && !self
+                .policy
+                .borrow()
+                .allows_child(from, &page.url, &page.origin_policy)
+        {
+            return Err(format!(
+                "Cross-origin embedder policy refused to frame {}",
+                page.url
+            ));
+        }
         let mut own = Policies::default();
         own.set_self_origin(&page.url.to_string());
         own.add(page.policy.as_deref().unwrap_or_default());
@@ -427,6 +443,7 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn show_address(&self) {
+        self.link.policy.replace(self.policy.clone());
         self.link.show(&self.location.borrow());
     }
 
@@ -761,7 +778,11 @@ impl ScriptRuntime {
             Some(MessageTarget::Origin(origin)) => Some(origin),
             None => Some(own.clone()),
         };
-        let message = self.outgoing_message(arguments.first(), transfer.as_ref(), false, None)?;
+        let message = self.outgoing_message(
+            arguments.first(),
+            transfer.as_ref(),
+            super::messaging::Posting::Other,
+        )?;
         if link.is_closed() {
             return Ok(Value::Undefined);
         }

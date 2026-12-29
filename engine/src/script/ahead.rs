@@ -145,6 +145,8 @@ fn same_request(a: &ResourceRequest, b: &ResourceRequest) -> bool {
         && a.headers() == b.headers()
         && a.body() == b.body()
         && a.cache_mode() == b.cache_mode()
+        && a.mode == b.mode
+        && a.tainted == b.tainted
         && a.sends_credentials() == b.sends_credentials()
         && a.is_top_level() == b.is_top_level()
         && a.framing() == b.framing()

@@ -27,6 +27,8 @@ use std::sync::Arc;
 mod embedded;
 mod frames;
 mod inspector;
+pub(crate) mod isolation;
+use isolation::{Embedder, PagePolicy, RequestMode, ResponsePolicy};
 mod kept;
 mod menu;
 mod opened;
@@ -610,6 +612,8 @@ pub enum ResourceCacheMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceRequest {
+    pub(crate) mode: RequestMode,
+    pub(crate) tainted: bool,
     url: AppUrl,
     method: String,
     headers: BTreeMap<String, String>,
@@ -649,6 +653,8 @@ impl ResourceRequest {
             cache_mode: ResourceCacheMode::Default,
             top_level: false,
             credentials: true,
+            mode: RequestMode::NoCors,
+            tainted: false,
             referral: Referral::default(),
             framing: Vec::new(),
         })
@@ -663,6 +669,8 @@ impl ResourceRequest {
             cache_mode: ResourceCacheMode::Default,
             top_level: false,
             credentials: true,
+            mode: RequestMode::NoCors,
+            tainted: false,
             referral: Referral::default(),
             framing: Vec::new(),
         }
@@ -678,9 +686,48 @@ impl ResourceRequest {
         self
     }
 
+    pub(crate) fn for_mode(mut self, mode: RequestMode, tainted: bool) -> Self {
+        self.mode = mode;
+        self.tainted = tainted;
+        self
+    }
+
     // whether the host may send its cookies and logins with this and keep the ones it answers with
     pub fn with_credentials(mut self, credentials: bool) -> Self {
         self.credentials = credentials;
+        self
+    }
+
+    pub(crate) fn redirected(mut self, target: AppUrl, status: u16) -> Self {
+        let rewrite = match status {
+            303 => !matches!(self.method(), "GET" | "HEAD"),
+            301 | 302 => self.method() == "POST",
+            _ => false,
+        };
+        if rewrite {
+            self.method = "GET".into();
+            self.body = Vec::new();
+            for header in [
+                "content-encoding",
+                "content-language",
+                "content-length",
+                "content-location",
+                "content-type",
+            ] {
+                self.headers.remove(header);
+            }
+        }
+        if self.url.origin() != target.origin() {
+            self.tainted = true;
+            self.headers.remove("authorization");
+        }
+        if let Some(referrer) = self.headers.remove("referer") {
+            let referrer = crate::script::redirected_referrer(referrer, &target);
+            if !referrer.is_empty() {
+                self.headers.insert("referer".to_string(), referrer);
+            }
+        }
+        self.url = target;
         self
     }
 
@@ -1708,6 +1755,7 @@ fn load_provider_request_at(
 }
 
 struct DocumentResponse {
+    origin_policy: ResponsePolicy,
     head: Option<Referring>,
     user_agent: Option<Arc<str>>,
     status: u16,
@@ -1730,6 +1778,7 @@ impl Default for DocumentResponse {
             policy: None,
             frame_options: None,
             opener_policy: None,
+            origin_policy: ResponsePolicy::default(),
             last_modified: None,
             referrer_policy: None,
             redirects: 0,
@@ -1805,6 +1854,7 @@ fn load_document(
 }
 
 pub(crate) struct FramePage {
+    pub(crate) origin_policy: ResponsePolicy,
     pub(crate) user_agent: Option<Arc<str>>,
     pub(crate) url: AppUrl,
     pub(crate) html: String,
@@ -1823,7 +1873,8 @@ pub(crate) fn load_frame_page(
     let sent = crate::netlog::send();
     let started = std::time::Instant::now();
     let mut served = DocumentResponse::default();
-    let loaded = load_document(resources, provider, web_mode, request, &mut served, None);
+    let frame = request.clone().for_mode(RequestMode::Frame, false);
+    let loaded = load_document(resources, provider, web_mode, &frame, &mut served, None);
     let answer = loaded
         .as_ref()
         .map(|loaded| &loaded.resource)
@@ -1848,6 +1899,7 @@ pub(crate) fn load_frame_page(
         NavigationError::ResourceProvider(format!("HTML resource is not UTF-8: {error}"))
     })?;
     Ok(FramePage {
+        origin_policy: served.origin_policy,
         user_agent: served.user_agent,
         url,
         html,
@@ -1906,7 +1958,7 @@ fn load_provider_document_at(
             served.redirects += 1;
             served.crossed_origins |= target.origin() != request.url().origin();
         }
-        let request = redirect_navigation_request(request, target, response.status())?;
+        let request = request.clone().redirected(target, response.status());
         return load_provider_document_at(provider, &request, redirect_depth + 1, served, browser);
     }
     let resource = Resource::new(response.mime_type().to_string(), response.body().to_vec());
@@ -1922,6 +1974,7 @@ fn load_provider_document_at(
     }
     if let Some(served) = served {
         served.status = response.status();
+        served.origin_policy = ResponsePolicy::from_headers(response.headers());
         served.user_agent = response.user_agent.clone();
         served.policy = response.headers().get("content-security-policy").cloned();
         served.frame_options = response.headers().get("x-frame-options").cloned();
@@ -1935,43 +1988,6 @@ fn load_provider_document_at(
             .is_some_and(|value| value.to_ascii_lowercase().contains("no-store"));
     }
     Ok(Some((request.url().clone(), resource)))
-}
-
-fn redirect_navigation_request(
-    request: &ResourceRequest,
-    target: AppUrl,
-    status: u16,
-) -> Result<ResourceRequest, NavigationError> {
-    let rewrite_to_get = match status {
-        303 => !matches!(request.method(), "GET" | "HEAD"),
-        301 | 302 => request.method() == "POST",
-        _ => false,
-    };
-    let (method, body) = if rewrite_to_get {
-        ("GET", Vec::new())
-    } else {
-        (request.method(), request.body().to_vec())
-    };
-    let mut headers = request.headers().clone();
-    if rewrite_to_get {
-        headers.remove("content-length");
-        headers.remove("content-type");
-    }
-    if let Some(referrer) = headers.remove("referer") {
-        let referrer = crate::script::redirected_referrer(referrer, &target);
-        if !referrer.is_empty() {
-            headers.insert("referer".to_string(), referrer);
-        }
-    }
-    let cache_mode = request.cache_mode().clone();
-    let top_level = request.is_top_level();
-    let referral = request.referral().clone();
-    ResourceRequest::new(target, method, headers, body).map(|request| {
-        request
-            .with_cache_mode(cache_mode)
-            .with_top_level(top_level)
-            .referred_by(referral)
-    })
 }
 
 pub(crate) fn is_http_redirect(status: u16) -> bool {
@@ -2383,6 +2399,7 @@ impl ResourceProvider for ExtensionPage {
 }
 
 pub struct Browser {
+    site: fn(&str) -> &str,
     extension_page: Option<Rc<ExtensionPage>>,
     content_scripts: Option<Arc<dyn ContentScripts>>,
     resources: ResourceBundle,
@@ -2808,12 +2825,15 @@ impl Browser {
         document: Rc<RefCell<Document>>,
         url: AppUrl,
         head: Option<Referring>,
+        policy: PagePolicy,
     ) -> Box<ScriptRuntime> {
         let mut runtime = self.new_runtime(document, url, self.host_runtime_info.clone());
         if let Some(head) = head {
             runtime.take_head_reads(head);
         }
-        runtime.set_web_mode(self.web_mode, self.secure_ancestors());
+        if self.web_mode {
+            runtime.set_web_policy(policy, self.secure_ancestors());
+        }
         runtime.set_link(match &self.embedding {
             Some(embedding) => embedding.link.clone(),
             None => self.windows.link.clone(),
@@ -2955,6 +2975,7 @@ impl Browser {
             display: None,
             see_through: false,
             web_mode: false,
+            site: |host| host,
             local_files: false,
             zoom: 1.0,
             muted: false,
@@ -3067,6 +3088,11 @@ impl Browser {
         self.local_storage = Rc::new(RefCell::new(StorageData::load_from_directory(directory)?));
         self.storage_directory = Some(fs::canonicalize(directory)?);
         Ok(self)
+    }
+
+    pub fn with_site_domain(mut self, site: fn(&str) -> &str) -> Self {
+        self.site = site;
+        self
     }
 
     pub fn with_web_mode(mut self, enabled: bool) -> Self {
@@ -3967,6 +3993,7 @@ impl Browser {
             url.clone(),
             document.clone(),
             headers.get("referrer-policy").map(String::as_str),
+            ResponsePolicy::from_headers(headers).page(url, false, self.site),
             self.waker.clone(),
         );
         {
@@ -4145,10 +4172,23 @@ impl Browser {
         };
         let around = self.take_surroundings();
         self.resources = std::mem::take(&mut self.resources).with_new_loads();
-        self.meet_opener_policy(&url, response.opener_policy.as_deref());
+        let embedded = response.origin_policy.embedder != Embedder::None;
+        self.meet_opener_policy(&url, response.opener_policy.as_deref(), embedded);
+        let isolated = match &self.embedding {
+            None => self.opener_policy() == crate::script::window_pairs::OpenerPolicy::Isolated,
+            Some(embedding) => embedding.link.parent().is_some_and(|parent| {
+                parent.delegates_isolation(url.origin())
+                    && self.lends("cross-origin-isolated", url.origin())
+            }),
+        };
+        let policy = response.origin_policy.page(&url, isolated, self.site);
         let streamed = response.head.is_some();
-        let mut runtime =
-            self.alloc_page_runtime(document.clone(), url.clone(), response.head.take());
+        let mut runtime = self.alloc_page_runtime(
+            document.clone(),
+            url.clone(),
+            response.head.take(),
+            policy.clone(),
+        );
         if let Some(agent) = response.user_agent.take() {
             runtime.user_agent = agent;
         }
@@ -4356,7 +4396,12 @@ impl Browser {
             && let Some(provider) = self.content_scripts.as_deref()
         {
             runtime.install_content_scripts(extensions, provider, || {
-                self.new_content_world(document.clone(), url.clone(), layout_inputs.clone())
+                self.new_content_world(
+                    document.clone(),
+                    url.clone(),
+                    layout_inputs.clone(),
+                    policy.clone(),
+                )
             });
         }
         let scripts = PageScripts {
@@ -4523,9 +4568,12 @@ impl Browser {
         document: Rc<RefCell<Document>>,
         url: AppUrl,
         layout_inputs: Rc<RefCell<LayoutInputs>>,
+        policy: PagePolicy,
     ) -> Box<ScriptRuntime> {
         let mut world = self.new_runtime(document, url, None);
-        world.set_web_mode(self.web_mode, self.secure_ancestors());
+        if self.web_mode {
+            world.set_web_policy(policy, self.secure_ancestors());
+        }
         world.show_address();
         world.set_layout_inputs(layout_inputs);
         world.set_socket_waker(self.waker.clone());
@@ -4572,6 +4620,7 @@ impl Browser {
                 page.document.clone(),
                 url.clone(),
                 page.layout_inputs.clone(),
+                page.runtime.policy.clone(),
             )
         });
         let runtime = &mut self.page.as_mut().unwrap().runtime;

@@ -164,7 +164,7 @@ impl ScriptRuntime {
                     )));
                 }
                 let message = arguments.first().cloned().unwrap_or(Value::Undefined);
-                let message = clone_payload(&message, MAX_CLONE_BYTES)?;
+                let message = self.clone_payload(&message)?;
                 if let Some(state) = &self.bridge
                     && state.permits(RELAY)
                     && let Some(data) = relayed(&message)
@@ -186,7 +186,7 @@ impl ScriptRuntime {
         let relayed = self.parse_json(payload)?;
         let name = self.get_property(&relayed, "channel")?.string_value();
         let data = self.get_property(&relayed, "data")?;
-        let message = clone_payload(&data, MAX_CLONE_BYTES)?;
+        let message = self.clone_payload(&data)?;
         self.channels.inbox.push((name, None, message));
         self.deliver_broadcasts()?;
         Ok(1)

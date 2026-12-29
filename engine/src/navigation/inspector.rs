@@ -449,7 +449,7 @@ impl Browser {
     // tells the sessions of a document about to run its scripts, so its frame and context reach
     // them before the scripts it parses and any pause in those, and runs their scripts for it
     pub(super) fn announce_document(&mut self, url: &AppUrl, runtime: &mut ScriptRuntime) {
-        let frame = self.frame_at(Some(url), self.next_document_id);
+        let frame = self.frame_at(Some(url), self.next_document_id, runtime.isolated());
         let context = runtime.inspector_context();
         for session in &mut self.inspection.sessions {
             enter_context(session, context, &frame);
@@ -608,10 +608,32 @@ impl Browser {
         self.frame_at(
             self.current_url.as_ref(),
             self.current_document_id.unwrap_or_default(),
+            self.page
+                .as_ref()
+                .is_some_and(|page| page.runtime.isolated()),
         )
     }
 
-    fn frame_at(&self, url: Option<&AppUrl>, loader: u64) -> Json {
+    fn frame_at(&self, url: Option<&AppUrl>, loader: u64, isolated: bool) -> Json {
+        let security = match url {
+            Some(url) if !url.potentially_trustworthy() => "InsecureScheme",
+            _ if !self.secure_ancestors() => "InsecureAncestor",
+            Some(url) if url.scheme() == "http" => "SecureLocalhost",
+            _ => "Secure",
+        };
+        let (isolation, features): (_, &[&str]) = if isolated {
+            (
+                "Isolated",
+                &["SharedArrayBuffers", "SharedArrayBuffersTransferAllowed"],
+            )
+        } else if self.opener_policy() == crate::script::window_pairs::OpenerPolicy::Isolated
+            && url.is_some_and(AppUrl::potentially_trustworthy)
+            && self.secure_ancestors()
+        {
+            ("NotIsolatedFeatureDisabled", &["SharedArrayBuffers"])
+        } else {
+            ("NotIsolated", &[])
+        };
         json!({
             "id": frame_id(),
             "loaderId": loader.to_string(),
@@ -619,9 +641,9 @@ impl Browser {
             "domainAndRegistry": "",
             "securityOrigin": url.map_or("null", |url| url.origin()),
             "mimeType": "text/html",
-            "secureContextType": "Secure",
-            "crossOriginIsolatedContextType": "NotIsolated",
-            "gatedAPIFeatures": [],
+            "secureContextType": security,
+            "crossOriginIsolatedContextType": isolation,
+            "gatedAPIFeatures": features,
         })
     }
 }

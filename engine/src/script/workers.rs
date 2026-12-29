@@ -170,7 +170,7 @@ impl ExtensionWorker {
         } else {
             WorkerScriptType::Classic
         });
-        runtime.set_web_mode(true, true);
+        runtime.set_web_policy(crate::navigation::isolation::PagePolicy::default(), true);
         runtime.follow_real_time();
         runtime.enter_worker_globals(String::new());
         runtime.set_step_limit(Some(EXTENSION_STEPS));
@@ -306,7 +306,7 @@ impl Drop for WorkerState {
     }
 }
 
-type ProviderCall = Box<dyn FnOnce(&dyn ResourceProvider) + Send>;
+type ProviderCall = Box<dyn FnOnce(&dyn ResourceProvider, &dyn ResourceProvider) + Send>;
 
 // what this runtime's workers ask of its resource provider, which stays on this thread
 pub(super) struct ProviderCalls {
@@ -315,6 +315,7 @@ pub(super) struct ProviderCalls {
 }
 
 struct WorkerResourceProvider {
+    loading_entry: bool,
     sender: Sender<ProviderCall>,
     waker: Option<Waker>,
 }
@@ -328,9 +329,10 @@ impl WorkerResourceProvider {
             NavigationError::ResourceProvider("worker resource bridge is unavailable".to_string())
         };
         let (reply, answer) = sync_channel(1);
+        let entry = self.loading_entry;
         self.sender
-            .send(Box::new(move |provider| {
-                let _ = reply.send(question(provider));
+            .send(Box::new(move |creator, inner| {
+                let _ = reply.send(question(if entry { creator } else { inner }));
             }))
             .map_err(|_| gone())?;
         if let Some(wake) = &self.waker {
@@ -608,6 +610,7 @@ struct WorkerStart {
     referral: crate::navigation::Referral,
     web_mode: bool,
     secure_context: bool,
+    policy: PagePolicy,
     resources: ResourceBundle,
     provider: Option<WorkerResourceProvider>,
     files: filesystem::FileAccess,
@@ -620,18 +623,50 @@ struct WorkerStart {
 
 impl WorkerStart {
     fn load(
-        &self,
+        &mut self,
         provider: Option<&dyn ResourceProvider>,
     ) -> Result<(AppUrl, Vec<u8>), ScriptError> {
-        let (url, resource) = load_as_page(
-            &self.resources,
-            provider,
-            &ResourceRequest::get(self.url.clone()).referred_by(self.referral.clone()),
-            self.page.as_deref(),
-            "same-origin",
-            self.credentials,
-        )?
-        .ok_or_else(|| runtime_error(format!("worker script {} was not found", self.url.path())))?;
+        let request = ResourceRequest::get(self.url.clone()).referred_by(self.referral.clone());
+        let missing = || runtime_error(format!("worker script {} was not found", self.url.path()));
+        let (url, resource) = if let Some(page) = &self.page {
+            let mut web = cors::WebFetch::new(
+                page.clone(),
+                &cors::RequestPolicy {
+                    mode: "same-origin",
+                    credentials: self.credentials,
+                    ..Default::default()
+                },
+                cors::Preflights::default(),
+            );
+            let reply = resolve_runtime_response_with_redirects(
+                &self.resources,
+                provider,
+                &request,
+                FetchRedirectMode::Follow,
+                Some(&mut web),
+                None,
+            )?
+            .filter(|reply| (200..300).contains(&reply.response.status()))
+            .ok_or_else(missing)?;
+            let embedder =
+                crate::navigation::isolation::Embedder::from_headers(reply.response.headers());
+            if self.policy.embedder != Default::default() && embedder == Default::default() {
+                return Err(runtime_error(
+                    "worker response needs a cross-origin embedder policy",
+                ));
+            }
+            self.policy.embedder = embedder;
+            (
+                reply.url,
+                Resource::new(
+                    reply.response.mime_type().to_string(),
+                    reply.response.body().to_vec(),
+                ),
+            )
+        } else {
+            resolve_runtime_request(&self.resources, provider, &request, None)?
+                .ok_or_else(missing)?
+        };
         if !is_javascript(&resource) {
             return Err(runtime_error(format!(
                 "worker script {} has unsupported MIME type {}",
@@ -645,19 +680,21 @@ impl WorkerStart {
     fn run(mut self, commands: &Receiver<WorkerCommand>) -> Result<(), ScriptError> {
         // a worker may sleep in Atomics.wait, and terminate() has to end that sleep
         crate::shared_bytes::allow_blocking(self.stop.clone());
-        let provider = self
-            .provider
-            .take()
-            .map(|provider| Rc::new(provider) as Rc<dyn ResourceProvider>);
+        let provider = self.provider.take();
         let body = match self.body.take() {
             Some(body) => body,
             None => {
-                let (url, body) = self.load(provider.as_deref())?;
+                let (url, body) =
+                    self.load(provider.as_ref().map(|p| p as &dyn ResourceProvider))?;
                 self.address = url.to_string();
                 self.url = url;
                 body
             }
         };
+        let provider = provider.map(|mut provider| {
+            provider.loading_entry = false;
+            Rc::new(provider) as Rc<dyn ResourceProvider>
+        });
         let source = worker_source(body, &self.address)?;
         let document = Document::parse("<html><body></body></html>")
             .map_err(|error| runtime_error(error.to_string()))?;
@@ -673,7 +710,11 @@ impl WorkerStart {
         runtime.worker_sender = Some(self.parent);
         runtime.worker_script_type = Some(self.script_type);
         runtime.user_agent = self.user_agent;
-        runtime.set_web_mode(self.web_mode, self.secure_context);
+        if self.web_mode {
+            runtime.set_web_policy(self.policy, self.secure_context);
+        } else {
+            runtime.install_policy(self.policy);
+        }
         if runtime.secure_context {
             runtime.enter_worker_files(self.files);
             runtime.expose_caches(self.caches);
@@ -799,6 +840,7 @@ impl ScriptRuntime {
                 ProviderCalls { sender, receiver }
             });
             WorkerResourceProvider {
+                loading_entry: true,
                 sender: calls.sender.clone(),
                 waker: parent.waker.clone(),
             }
@@ -826,6 +868,7 @@ impl ScriptRuntime {
                     referral: self.fetch_referral(&cors::RequestPolicy::default()),
                     web_mode: self.web_mode,
                     secure_context: self.secure_context,
+                    policy: self.worker_policy(),
                     resources: self
                         .resources
                         .clone()
@@ -938,8 +981,11 @@ impl ScriptRuntime {
                         "Failed to execute 'postMessage' on 'Worker': 1 argument required, but only 0 present.",
                     ));
                 }
-                let message =
-                    self.outgoing_message(arguments.first(), arguments.get(1), false, None)?;
+                let message = self.outgoing_message(
+                    arguments.first(),
+                    arguments.get(1),
+                    super::messaging::Posting::Other,
+                )?;
                 // a worker that ended hears nothing
                 if let Some(worker) = self.workers.get(&id) {
                     let _ = worker.commands.send(WorkerCommand::Message(message));
@@ -961,7 +1007,11 @@ impl ScriptRuntime {
                 "Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.",
             ));
         }
-        let message = self.outgoing_message(arguments.first(), arguments.get(1), false, None)?;
+        let message = self.outgoing_message(
+            arguments.first(),
+            arguments.get(1),
+            super::messaging::Posting::Other,
+        )?;
         if let Some(parent) = &self.worker_sender {
             parent.send(WorkerEvent::Message(message));
         }
@@ -1203,11 +1253,15 @@ impl ScriptRuntime {
     }
 
     pub(super) fn answer_worker_calls(&mut self) {
-        let (Some(calls), Some(provider)) = (&self.worker_calls, &self.resource_provider) else {
+        let (Some(calls), Some(creator), Some(inner)) = (
+            &self.worker_calls,
+            &self.resource_provider,
+            &self.worker_provider,
+        ) else {
             return;
         };
         while let Ok(call) = calls.receiver.try_recv() {
-            call(&**provider);
+            call(&**creator, &**inner);
         }
     }
 

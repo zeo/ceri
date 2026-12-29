@@ -120,6 +120,7 @@ fn told(policy: &str, from: &AppUrl, to: Option<&AppUrl>) -> String {
 // names the page a request was made from to the server, as far as the policy lets it; every
 // hop of a redirect comes through here on its own
 pub(crate) struct Referring {
+    origin_policy: PagePolicy,
     inner: Rc<dyn ResourceProvider>,
     ahead: Rc<ahead::Ahead>,
     page: LocationHandle,
@@ -133,12 +134,14 @@ impl Referring {
         page: AppUrl,
         document: Rc<RefCell<Document>>,
         policy: Option<&str>,
+        origin_policy: PagePolicy,
         waker: Option<crate::bridge::Waker>,
     ) -> Self {
         let ahead = Rc::new(ahead::Ahead::default());
         ahead.set_waker(waker);
         Self {
             inner,
+            origin_policy,
             ahead,
             page: Rc::new(RefCell::new(page)),
             document,
@@ -147,14 +150,12 @@ impl Referring {
     }
 
     fn signed(&self, request: &ResourceRequest) -> Option<ResourceRequest> {
-        if request.headers().contains_key("referer") {
-            return None;
-        }
-        let policy = match request.referral().1 {
-            "" => self.page_policy(),
-            policy => policy,
-        };
-        Some(sign(request, &self.page.borrow(), policy))
+        sign(
+            request,
+            &self.page.borrow(),
+            || self.page_policy(),
+            &self.origin_policy,
+        )
     }
 
     fn page_policy(&self) -> &'static str {
@@ -167,38 +168,44 @@ impl Referring {
 }
 
 // a request that says where it came from, the page when it names nothing else
-fn sign(request: &ResourceRequest, page: &AppUrl, policy: &str) -> ResourceRequest {
+fn sign(
+    request: &ResourceRequest,
+    page: &AppUrl,
+    fallback: impl FnOnce() -> &'static str,
+    origin_policy: &PagePolicy,
+) -> Option<ResourceRequest> {
+    let omit = origin_policy.omit_credentials(page, request);
+    if request.headers().contains_key("referer") {
+        return omit.then(|| request.clone().with_credentials(false));
+    }
+    let policy = match request.referral().1 {
+        "" => fallback(),
+        policy => policy,
+    };
     let from = request.referral().0.as_deref().unwrap_or(page);
     let referrer = match from.is_web() {
         true => told(policy, from, Some(request.url())),
         false => String::new(),
     };
-    request.clone().led_from(&referrer)
+    Some(
+        request
+            .clone()
+            .led_from(&referrer)
+            .with_credentials(request.sends_credentials() && !omit),
+    )
 }
 
 // the same for other threads, with the page as it was when the request was made
 struct SharedReferring {
+    origin_policy: PagePolicy,
     inner: Arc<dyn ResourceProvider + Send + Sync>,
     page: AppUrl,
     policy: &'static str,
 }
 
-impl SharedReferring {
-    fn signed(&self, request: &ResourceRequest) -> Option<ResourceRequest> {
-        if request.headers().contains_key("referer") {
-            return None;
-        }
-        let policy = match request.referral().1 {
-            "" => self.policy,
-            policy => policy,
-        };
-        Some(sign(request, &self.page, policy))
-    }
-}
-
 impl ResourceProvider for SharedReferring {
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
-        self.inner.provide(url)
+        self.provide_request(&ResourceRequest::get(url.clone()))
     }
 
     fn provide_external(
@@ -212,22 +219,29 @@ impl ResourceProvider for SharedReferring {
         &self,
         request: &ResourceRequest,
     ) -> Result<Option<Resource>, NavigationError> {
-        self.inner
-            .provide_request(self.signed(request).as_ref().unwrap_or(request))
+        if !request.url().is_web() {
+            return self.inner.provide_request(request);
+        }
+        self.provide_response(request).map(|response| {
+            response
+                .map(|reply| Resource::new(reply.mime_type().to_string(), reply.body().to_vec()))
+        })
     }
 
     fn provide_response(
         &self,
         request: &ResourceRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
-        self.inner
-            .provide_response(self.signed(request).as_ref().unwrap_or(request))
+        let signed = sign(request, &self.page, || self.policy, &self.origin_policy);
+        let request = signed.as_ref().unwrap_or(request);
+        let reply = self.inner.provide_response(request)?;
+        self.origin_policy.check(&self.page, request, reply)
     }
 }
 
 impl ResourceProvider for Referring {
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
-        self.inner.provide(url)
+        self.provide_request(&ResourceRequest::get(url.clone()))
     }
 
     fn provide_external(
@@ -244,6 +258,7 @@ impl ResourceProvider for Referring {
     fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
         Some(Arc::new(SharedReferring {
             inner: self.inner.shared()?,
+            origin_policy: self.origin_policy.clone(),
             page: self.page.borrow().clone(),
             policy: self.page_policy(),
         }))
@@ -262,8 +277,13 @@ impl ResourceProvider for Referring {
         &self,
         request: &ResourceRequest,
     ) -> Result<Option<Resource>, NavigationError> {
-        self.inner
-            .provide_request(self.signed(request).as_ref().unwrap_or(request))
+        if !request.url().is_web() {
+            return self.inner.provide_request(request);
+        }
+        self.provide_response(request).map(|response| {
+            response
+                .map(|reply| Resource::new(reply.mime_type().to_string(), reply.body().to_vec()))
+        })
     }
 
     fn provide_response(
@@ -272,13 +292,18 @@ impl ResourceProvider for Referring {
     ) -> Result<Option<ResourceResponse>, NavigationError> {
         let signed = self.signed(request);
         let request = signed.as_ref().unwrap_or(request);
-        match self.ahead.take(request) {
+        let reply = match self.ahead.take(request) {
             Some(answer) => answer,
             None => self.inner.provide_response(request),
-        }
+        }?;
+        self.origin_policy
+            .check(&self.page.borrow(), request, reply)
     }
 
     fn media(&self, url: &AppUrl) -> Option<crate::MediaSource> {
+        if url.is_web() && url.origin() != self.page.borrow().origin() {
+            return None;
+        }
         self.inner.media(url)
     }
 
@@ -308,6 +333,7 @@ impl ScriptRuntime {
             Rc::new(Referring {
                 inner,
                 ahead: self.ahead.clone(),
+                origin_policy: self.policy.clone(),
                 page: self.location.clone(),
                 document: self.document.clone(),
                 policy: self.referrer.policy.clone(),

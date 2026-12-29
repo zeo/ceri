@@ -255,7 +255,7 @@ impl ScriptRuntime {
                 "Failed to construct 'Notification': Notifications which set the renotify flag must specify a non-empty tag.",
             ));
         }
-        let data = clone_payload(&data, MAX_CLONE_BYTES)?;
+        let data = self.clone_payload(&data)?;
         let prototype = match new_target {
             Value::Object(_) => self.prototype_from_constructor(&new_target)?,
             _ => self.intrinsics.notices.prototype.clone(),

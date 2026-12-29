@@ -636,7 +636,8 @@ impl ScriptRuntime {
     fn copied_detail(&mut self, options: &Value) -> Result<Option<Value>, ScriptError> {
         match self.get_property(options, "detail")? {
             Value::Undefined => Ok(None),
-            value => clone_payload(&value, MAX_CLONE_BYTES)
+            value => self
+                .clone_payload(&value)
                 .and_then(CloneValue::into_value)
                 .map(Some),
         }

@@ -652,6 +652,7 @@ impl ScriptRuntime {
                 return None;
             }
             let page = FramePage {
+                origin_policy: Default::default(),
                 user_agent: None,
                 url: url.clone(),
                 html: std::str::from_utf8(resource.body()).ok()?.into(),
@@ -886,6 +887,25 @@ impl ScriptRuntime {
             (id, self.new_frame_proxy(owner, id), link)
         });
         link.set_sandbox(source.sandbox);
+        if self.web_mode {
+            let container = parent.map_or(&self.link, |node| &self.frame_windows[&node].link);
+            let origin = container.origin();
+            let document = self.document.borrow();
+            let rules = document.attribute(owner, "allow").unwrap_or_default();
+            let allowed = !source.opaque
+                && Delegation::parse(rules, &origin, Some(&origin))
+                    .iter()
+                    .find(|it| it.feature == "cross-origin-isolated")
+                    .is_none_or(|it| it.reaches(&origin));
+            link.policy.replace(
+                container
+                    .policy
+                    .borrow()
+                    .child(&origin, page.as_ref(), allowed),
+            );
+        } else {
+            link.policy.replace(self.policy.clone());
+        }
         if let Some(page) = &page {
             link.show(&page.url);
         } else {
@@ -1594,7 +1614,8 @@ impl ScriptRuntime {
         self.with_realm(0, |runtime| {
             runtime.define_frame_members(owner, &inner, &window);
         });
-        let realm = self.create_realm(&inner, window)?;
+        let isolated = self.frame_windows[&owner].link.policy.borrow().isolated;
+        let realm = self.create_realm(&inner, window, isolated)?;
         let intrinsics = self.intrinsics_of(realm);
         intrinsics.hosts["Attr"]
             .borrow_mut()
@@ -1638,6 +1659,9 @@ impl ScriptRuntime {
             let value = match name {
                 "self" | "window" | "frames" => window.clone(),
                 "frameElement" => self.node_value(owner),
+                "crossOriginIsolated" => {
+                    Value::Bool(self.frame_windows[&owner].link.policy.borrow().isolated)
+                }
                 "name" => {
                     let id = self.frame_windows[&owner].target;
                     let get = self.native_function(
@@ -1742,6 +1766,7 @@ impl ScriptRuntime {
     // whether a name a frame's window does not have yet comes with its realm
     fn comes_with_realm(&self, frame: &FrameWindow, key: &str) -> bool {
         frame.realm.is_none()
+            && (key != "SharedArrayBuffer" || frame.link.policy.borrow().isolated)
             && self.exposes_global(key)
             && frame.inner.borrow().property(key).is_none()
             && (realm::WINDOW_MEMBERS.contains(&key)

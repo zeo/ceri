@@ -1515,6 +1515,7 @@ globalThis.__ceriWorkletProcess = function(id, samples, inShape, outShape, names
 #[cfg_attr(debug_assertions, inline(never))]
 fn worklet_thread_main(
     rate: u32,
+    policy: PagePolicy,
     rx: Receiver<WorkletCommand>,
     event_tx: Sender<WorkletEvent>,
     stop: Arc<AtomicBool>,
@@ -1523,6 +1524,7 @@ fn worklet_thread_main(
         return;
     };
     let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.install_policy(policy);
     runtime.audio.worklet_port_out = Some(event_tx.clone());
     let post_fn = runtime.native_function(Native::AudioWorkletPortPost, "__ceriPortPost", 2);
     runtime
@@ -1722,7 +1724,7 @@ fn worklet_exec_process(
 }
 
 impl WorkletHost {
-    fn spawn(rate: u32) -> Result<Self, String> {
+    fn spawn(rate: u32, policy: PagePolicy) -> Result<Self, String> {
         let (tx, rx) = sync_channel(64);
         let (event_tx, event_rx) = channel();
         let ev_tx_thread = event_tx.clone();
@@ -1730,7 +1732,7 @@ impl WorkletHost {
         let stop_thread = stop.clone();
         let thread = std::thread::Builder::new()
             .name("ceri-audio-worklet".to_string())
-            .spawn(move || worklet_thread_main(rate, rx, ev_tx_thread, stop_thread))
+            .spawn(move || worklet_thread_main(rate, policy, rx, ev_tx_thread, stop_thread))
             .map_err(|e| e.to_string())?;
         Ok(Self {
             tx,
@@ -2322,7 +2324,7 @@ impl ScriptRuntime {
             .and_then(|v| v.number().ok())
             .unwrap_or(0.0) as u64;
         let payload = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-        let cloned = clone_payload(&payload, MAX_CLONE_BYTES)?;
+        let cloned = self.clone_payload(&payload)?;
         let _ = sender.send(WorkletEvent::PortMessage {
             processor_id,
             message: cloned,
@@ -2856,7 +2858,7 @@ impl ScriptRuntime {
         let cloned_opts = if matches!(options, Value::Undefined | Value::Null) {
             CloneValue::Object(Vec::new())
         } else {
-            clone_payload(&options, MAX_CLONE_BYTES)?
+            self.clone_payload(&options)?
         };
         let (reply_tx, reply_rx) = channel();
         tx.send(WorkletCommand::CreateProcessor {
@@ -5269,10 +5271,11 @@ impl ScriptRuntime {
                     }
                 };
                 let rate = self.audio.context(context_id).rate;
+                let policy = self.worker_policy();
                 let tx = {
                     let ctx = self.audio.context(context_id);
                     if ctx.worklet_host.is_none() {
-                        match WorkletHost::spawn(rate) {
+                        match WorkletHost::spawn(rate, policy) {
                             Ok(host) => ctx.worklet_host = Some(host),
                             Err(msg) => {
                                 return Ok(Value::Promise(
@@ -5335,7 +5338,7 @@ impl ScriptRuntime {
                     return Ok(Value::Undefined);
                 }
                 let payload = argument(0);
-                let cloned = clone_payload(&payload, MAX_CLONE_BYTES)?;
+                let cloned = self.clone_payload(&payload)?;
                 if let Some(AudioObject::Context(ctx)) = self.audio.get(context_id)
                     && let Some(host) = &ctx.worklet_host
                 {
@@ -6545,7 +6548,7 @@ mod tests {
             let base = AppUrl::parse_web("https://page.test/").unwrap();
             let mut runtime =
                 ScriptRuntime::with_resources(document, ResourceBundle::default(), base);
-            runtime.set_web_mode(true, true);
+            runtime.set_web_policy(crate::navigation::isolation::PagePolicy::default(), true);
             runtime.resource_provider = Some(Rc::new(Tones));
             let device = Rc::new(Pulled::default());
             runtime.set_audio(Some(device.clone()), None);
@@ -6746,7 +6749,8 @@ mod tests {
     #[test]
     fn worklet_host_drop_exits_promptly_when_queue_is_full_or_idle() {
         // full queue with an extra live tx clone must not deadlock join
-        let host = WorkletHost::spawn(48_000).expect("spawn full-queue host");
+        let host =
+            WorkletHost::spawn(48_000, PagePolicy::packaged()).expect("spawn full-queue host");
         let held_tx = host.tx.clone();
         let (busy_tx, _busy_rx) = channel();
         let _ = host.tx.try_send(WorkletCommand::AddModule {
@@ -6782,7 +6786,7 @@ mod tests {
         drop(held_tx);
 
         // idle worker parked in recv with an extra live tx clone must also exit promptly
-        let idle = WorkletHost::spawn(48_000).expect("spawn idle host");
+        let idle = WorkletHost::spawn(48_000, PagePolicy::packaged()).expect("spawn idle host");
         let idle_tx = idle.tx.clone();
         let (ack_tx, ack_rx) = channel();
         idle.tx

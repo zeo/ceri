@@ -251,6 +251,7 @@ impl Browser {
             return Ok(false);
         };
         let page = FramePage {
+            origin_policy: response.origin_policy.clone(),
             user_agent: response.user_agent.clone(),
             url: loaded.url.clone(),
             html: String::from_utf8_lossy(&loaded.resource.body).into_owned(),
@@ -306,7 +307,11 @@ impl Browser {
             mut allow,
         } = load;
         // a frame can't hand on what it doesn't have itself
-        allow.retain(|delegation| self.embedding.is_none() || self.lends_here(&delegation.feature));
+        allow.retain(|delegation| {
+            delegation.feature == "cross-origin-isolated"
+                || self.embedding.is_none()
+                || self.lends_here(&delegation.feature)
+        });
         let site = match &self.embedding {
             Some(embedding) => embedding.site.clone(),
             None => link.top().origin(),
@@ -353,6 +358,7 @@ impl Browser {
             child
         };
         child.web_mode = true;
+        child.site = self.site;
         child.time_zone = self.time_zone.clone();
         child.real_time = self.real_time;
         child.locale = self.locale.clone();
@@ -368,6 +374,7 @@ impl Browser {
         child.fonts = Rc::new(self.fonts.without_web_faces());
         let url = page.url.clone();
         let answer = DocumentResponse {
+            origin_policy: page.origin_policy,
             user_agent: page.user_agent,
             policy: page.policy,
             frame_options: page.frame_options,
