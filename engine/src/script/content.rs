@@ -55,6 +55,7 @@ pub(super) const PORT_COMMANDS: [&str; 4] = [
 pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
     let mut commands = vec![
         "network.fetch",
+        "runtime.openOptionsPage",
         "runtime.setUninstallURL",
         "tabs.query",
         "tabs.get",

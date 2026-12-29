@@ -119,6 +119,7 @@
     listen("permissions.added", event => fire(added, event.payload));
     listen("permissions.removed", event => fire(removed, event.payload));
 
+    runtime.openOptionsPage = method("runtime.openOptionsPage");
     runtime.setUninstallURL = method("runtime.setUninstallURL", url =>
         typeof url === "string" && url.length <= 1023 ? url : undefined
     );

@@ -50,6 +50,10 @@ impl CommandRouter for Host {
                 assert_eq!(call.payload, r#""theme""#);
                 reply.send(Ok(r#"{"theme":"amber"}"#.into()));
             }
+            "runtime.openOptionsPage" => {
+                assert_eq!(call.payload, "null");
+                reply.send(Ok("null".into()));
+            }
             "runtime.setUninstallURL" => {
                 let url: String = serde_json::from_str(&call.payload).unwrap();
                 match url.as_str() {
@@ -1191,6 +1195,31 @@ fn action_settings_report_pinning_and_only_notify_registered_listeners() {
             json!(["action.getUserSettings", null]),
             json!(["action.getUserSettings", null])
         ]
+    );
+}
+
+#[test]
+fn workers_can_request_their_options_page_without_naming_a_url() {
+    let source = "
+    chrome.runtime.onMessage.addListener(async () => {
+        const first = await chrome.runtime.openOptionsPage();
+        const count = await new Promise(resolve =>
+            browser.runtime.openOptionsPage((...args) => resolve(args.length)));
+        let invalid = false;
+        try { chrome.runtime.openOptionsPage('other.html'); }
+        catch (error) { invalid = error instanceof TypeError; }
+        return [typeof first, count, invalid];
+    });";
+    let (mut worker, host) = start(
+        &[("worker.js", source)],
+        false,
+        json!({"options_ui":{"page":"settings.html"}}),
+    )
+    .unwrap();
+    message(&mut worker, 1, "options");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":1, "value":["undefined",0,true]})]
     );
 }
 
