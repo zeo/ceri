@@ -294,6 +294,43 @@ fn the_worker_reads_its_version_and_fresh_platform_values() {
 }
 
 #[test]
+fn message_substitutions_convert_once_in_argument_order() {
+    let code = r#"
+        chrome.runtime.onMessage.addListener(async () => {
+            const m = chrome.i18n.getMessage;
+            let calls = 0;
+            const item = { toString() { return String(++calls); } };
+            const same = m("pair", [item, item]);
+            const shifted = m("pair", [{toString(){throw Error()}}, "next"]);
+            const inaccessible = Object.defineProperty([], 0, {get(){throw Error()}});
+            const errors = [];
+            for (const options of [{escapeLt: 1}, {other: true}, []]) {
+                try { m("pair", "x", options); } catch (e) { errors.push(e.name); }
+            }
+            return [same, calls, shifted, typeof m("pair", inaccessible), errors];
+        });
+    "#;
+    let host = Rc::new(Host::default());
+    let mut worker = ExtensionWorker::new_with_messages(
+        ID,
+        &json!({"name":"Pairs"}),
+        &[("pair".into(), "$1/$1".into())].into(),
+        "worker.js",
+        false,
+        [("worker.js".into(), code.into())].into(),
+        host.clone(),
+    )
+    .unwrap();
+    message(&mut worker, 3, "read");
+    assert_eq!(
+        host.responses.take(),
+        [
+            json!({"id":3, "value":["1/1",2,"next/next","undefined",["TypeError","TypeError","TypeError"]]})
+        ]
+    );
+}
+
+#[test]
 fn worker_messages_expand_once_and_escape_markup_before_substituting() {
     let code = r#"
         chrome.runtime.onMessage.addListener(() => {

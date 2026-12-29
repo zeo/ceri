@@ -9,22 +9,48 @@
     };
     let messages;
     function getMessage(name, substitutions, options) {
-        if (typeof name !== "string") throw new TypeError("Expected a message name");
-        const values = Array.isArray(substitutions) ? substitutions :
-            typeof substitutions === "string" ? [substitutions] : [];
-        if (values.length > 9) return;
+        if (typeof name !== "string" || arguments.length > 3) throw new TypeError("Invalid message arguments");
+        let escapeLt;
+        if (options != null) {
+            if (typeof options !== "object" || Array.isArray(options) ||
+                Object.keys(options).some(key => key !== "escapeLt")) {
+                throw new TypeError("Invalid message options");
+            }
+            if (Object.hasOwn(options, "escapeLt")) {
+                try { escapeLt = options.escapeLt; }
+                catch { throw new TypeError("Invalid message options"); }
+                if (escapeLt != null && typeof escapeLt !== "boolean") {
+                    throw new TypeError("Expected a boolean for escapeLt");
+                }
+            }
+        }
+        const values = [];
+        if (Array.isArray(substitutions)) {
+            const count = substitutions.length;
+            if (count > 9) return;
+            for (let i = 0; i < count; i++) {
+                let value;
+                try { value = substitutions[i]; }
+                catch { return; }
+                if (typeof value === "symbol") continue;
+                try { values.push(String(value)); }
+                catch { continue; }
+            }
+        } else if (typeof substitutions === "string") {
+            values.push(substitutions);
+        }
         const key = name.toLowerCase();
         if (Object.hasOwn(builtIn, key)) return builtIn[key];
         if (!catalog) return "";
         messages ??= JSON.parse(catalog);
         if (!Object.hasOwn(messages, key)) return "";
         let text = messages[key];
-        if (options?.escapeLt) text = text.replace(/</g, "&lt;");
+        if (escapeLt) text = text.replace(/</g, "&lt;");
         if (!text.includes("$")) return text;
         return text.replace(/\${2,}|\$([\s\S]?)/g, (token, slot) => {
             if (slot === undefined) return token.slice(1);
             const index = Number(slot) - 1;
-            return index >= 0 && index < values.length ? String(values[index]) : "";
+            return index >= 0 && index < values.length ? values[index] : "";
         });
     }
 
