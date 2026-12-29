@@ -948,7 +948,7 @@ impl ScriptRuntime {
     ) {
         for (node, (object, _)) in &self.webgl_contexts {
             if let Some(object) = object.upgrade()
-                && (!self.webgl_holds_element(*node) || self.canvas_held(*node, trees))
+                && (!self.webgl_holds_element(*node) || self.tree_held(*node, trees))
             {
                 tracer.mark_object(object);
             }

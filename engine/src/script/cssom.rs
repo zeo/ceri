@@ -86,9 +86,44 @@ impl RuleList {
     }
 }
 
+pub(super) struct AdoptedSheets {
+    target: ArrayHandle,
+    proxy: Option<object::ObjectWeak>,
+}
+
+impl Default for AdoptedSheets {
+    fn default() -> Self {
+        Self {
+            target: heap::alloc_array(Vec::new().into()),
+            proxy: None,
+        }
+    }
+}
+
+impl AdoptedSheets {
+    pub(super) fn proxy(&self) -> Option<ObjectHandle> {
+        self.proxy.as_ref()?.upgrade()
+    }
+
+    fn unsubscribe(&self, root: NodeId) {
+        for sheet in self
+            .target
+            .borrow()
+            .values
+            .as_slice()
+            .iter()
+            .filter_map(ScriptRuntime::sheet_state)
+        {
+            sheet.adopters.borrow_mut().remove(&root);
+        }
+    }
+}
+
 pub(super) struct SheetState {
     // the style element the sheet belongs to; a constructed sheet has none
     owner: Option<NodeId>,
+    document: NodeId,
+    adopters: RefCell<HashSet<NodeId>>,
     // a constructed sheet's rules, and its own disabled flag
     rules: RefCell<Vec<String>>,
     disabled: Cell<bool>,
@@ -391,6 +426,8 @@ impl ScriptRuntime {
             Some(prototype),
             ObjectClass::Sheet(Rc::new(SheetState {
                 owner,
+                document: self.active_root(),
+                adopters: RefCell::default(),
                 rules: RefCell::new(Vec::new()),
                 disabled: Cell::new(false),
                 media: RefCell::new(String::new()),
@@ -526,7 +563,7 @@ impl ScriptRuntime {
             Some(node) => self.document.borrow_mut().set_cssom_rules(node, rules),
             None => {
                 *state.rules.borrow_mut() = rules;
-                self.refresh_every_adopted();
+                self.refresh_adopters(state);
             }
         }
         // a list script holds shows the rules as they are now
@@ -543,12 +580,15 @@ impl ScriptRuntime {
     }
 
     pub(super) fn adopted_texts(&self, root: NodeId) -> Vec<String> {
-        self.adopted_sheets
+        let Some(list) = self.adopted_sheets.get(&root) else {
+            return Vec::new();
+        };
+        list.target
             .borrow()
-            .get(&root)
-            .into_iter()
-            .flatten()
-            .filter_map(|sheet| Self::sheet_state(&Value::Object(sheet.clone())))
+            .values
+            .as_slice()
+            .iter()
+            .filter_map(Self::sheet_state)
             .filter(|state| !state.disabled.get())
             .map(|state| {
                 let text = state.rules.borrow().join("\n");
@@ -560,16 +600,96 @@ impl ScriptRuntime {
             .collect()
     }
 
-    pub(super) fn adopted_sheets_value(&self, root: NodeId) -> Value {
-        let sheets = self
-            .adopted_sheets
-            .borrow()
-            .get(&root)
-            .into_iter()
-            .flatten()
-            .map(|sheet| Value::Object(sheet.clone()))
-            .collect();
-        Self::new_array(sheets)
+    pub(super) fn adopted_sheets_value(&mut self, root: NodeId) -> Value {
+        use super::reflect::{ProxyData, ReflectMethod as M};
+        let list = self.adopted_sheets.entry(root).or_default();
+        if let Some(proxy) = list.proxy() {
+            return Value::Object(proxy);
+        }
+        let target = Value::Array(list.target.clone());
+        let mut handler = JsObject::with_prototype(None, ObjectClass::Ordinary);
+        handler.insert("owner".into(), self.node_value(root));
+        for (name, method, arity) in [
+            ("set", M::Set, 4),
+            ("deleteProperty", M::DeleteProperty, 2),
+            ("defineProperty", M::DefineProperty, 3),
+            ("preventExtensions", M::PreventExtensions, 0),
+        ] {
+            handler.insert(
+                name.to_string(),
+                self.native_function(Native::AdoptedSheets(root, method), name, arity),
+            );
+        }
+        self.has_proxies = true;
+        let proxy = Rc::new(ProxyData {
+            target: RefCell::new(Some(target)),
+            handler: RefCell::new(Some(Value::Object(new_object(handler)))),
+            callable: false,
+            constructor: false,
+            stand_in: false,
+        });
+        let proxy = new_object(JsObject::with_prototype(None, ObjectClass::Proxy(proxy)));
+        self.adopted_sheets.get_mut(&root).unwrap().proxy = Some(proxy.downgrade());
+        Value::Object(proxy)
+    }
+
+    pub(super) fn forget_adopted(&mut self, gone: &HashSet<NodeId>) {
+        self.adopted_sheets.retain(|root, list| {
+            if gone.contains(root) {
+                list.unsubscribe(*root);
+                return false;
+            }
+            true
+        });
+    }
+
+    pub(super) fn trace_adopted(
+        &self,
+        tracer: &mut heap::Tracer,
+        trees: &mut HashMap<NodeId, bool>,
+    ) {
+        for (&root, list) in &self.adopted_sheets {
+            tracer.mark_array(list.target.clone());
+            if let Some(proxy) = list.proxy()
+                && !tracer.defers_node(root)
+                && self.tree_held(root, trees)
+            {
+                tracer.mark_object(proxy);
+            }
+        }
+    }
+
+    fn adoption_document(&self, root: NodeId) -> NodeId {
+        let document = self.document.borrow();
+        let top = document.shadow_including_root(root);
+        if matches!(document.kind(top), Some(NodeKind::Document)) {
+            top
+        } else {
+            self.active_root()
+        }
+    }
+
+    fn replace_adopted(&mut self, root: NodeId, sheets: Vec<Value>) {
+        let list = self.adopted_sheets.entry(root).or_default();
+        list.unsubscribe(root);
+        for sheet in sheets.iter().filter_map(Self::sheet_state) {
+            sheet.adopters.borrow_mut().insert(root);
+        }
+        list.target.borrow_mut().values = sheets.into();
+        self.refresh_adopted(root);
+    }
+
+    fn check_adopted(&mut self, document: NodeId, sheet: &Value) -> Result<(), ScriptError> {
+        let Some(state) = Self::sheet_state(sheet) else {
+            return Err(self.type_error("The value is not a CSSStyleSheet"));
+        };
+        if state.owner.is_some() || state.document != document {
+            return self.css_error(
+                "NotAllowedError",
+                "Only stylesheets constructed in this document can be adopted",
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn set_adopted_sheets(
@@ -577,23 +697,94 @@ impl ScriptRuntime {
         root: NodeId,
         value: Value,
     ) -> Result<(), ScriptError> {
-        let mut sheets = Vec::new();
-        for sheet in self.iterate_to_vec(value)? {
-            let constructed = Self::sheet_state(&sheet).is_some_and(|state| state.owner.is_none());
-            let Value::Object(sheet) = sheet else {
-                return Err(self.type_error("Failed to set the 'adoptedStyleSheets' property: The provided value is not of type 'CSSStyleSheet'."));
-            };
-            if !constructed {
-                return Err(self.throw_value(dom_exception(
-                    "NotAllowedError",
-                    "Failed to set the 'adoptedStyleSheets' property: Can't adopt non-constructed stylesheets.",
-                )));
-            }
-            sheets.push(sheet);
+        let mut sheets = self.iterate_to_vec(value)?;
+        // web idl converts the sequence before adopting its entries in order
+        if sheets
+            .iter()
+            .any(|sheet| Self::sheet_state(sheet).is_none())
+        {
+            return Err(self.type_error("The value is not a CSSStyleSheet"));
         }
-        self.adopted_sheets.borrow_mut().insert(root, sheets);
-        self.refresh_adopted(root);
+        let document = self.adoption_document(root);
+        for (i, sheet) in sheets.iter().enumerate() {
+            if let Err(error) = self.check_adopted(document, sheet) {
+                sheets.truncate(i);
+                self.replace_adopted(root, sheets);
+                return Err(error);
+            }
+        }
+        self.replace_adopted(root, sheets);
         Ok(())
+    }
+
+    pub(super) fn edit_adopted_sheets(
+        &mut self,
+        root: NodeId,
+        method: super::reflect::ReflectMethod,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        use super::reflect::ReflectMethod as M;
+        if matches!(method, M::PreventExtensions) {
+            return Ok(Value::Bool(false));
+        }
+        let key = self.coerce_key(arguments.get(1).cloned().unwrap_or(Value::Undefined))?;
+        let index = object::array_index(&key).map(|i| i as usize);
+        let length = key == "length";
+        if !length && index.is_none() {
+            return self.call_reflect(method, arguments, None);
+        }
+        let mut value = arguments.get(2).cloned().unwrap_or(Value::Undefined);
+        if matches!(method, M::DefineProperty) {
+            let (property, present) = self.descriptor_from(&value)?;
+            let Slot::Data(data) = property.slot else {
+                return Ok(Value::Bool(false));
+            };
+            if (present[0] && property.enumerable == length)
+                || (present[1] && property.configurable == length)
+                || (present[3] && !property.writable)
+            {
+                return Ok(Value::Bool(false));
+            }
+            if !present[2] {
+                return Ok(Value::Bool(true));
+            }
+            value = data;
+        }
+        let delete = matches!(method, M::DeleteProperty);
+        if length && delete {
+            return Ok(Value::Bool(false));
+        }
+        let len = if length {
+            self.parse_array_length(value.clone())? as usize
+        } else {
+            0
+        };
+        let Some(list) = self.adopted_sheets.get(&root) else {
+            return Ok(Value::Bool(false));
+        };
+        let mut sheets = list.target.borrow().values.as_slice().to_vec();
+        match index {
+            None if len > sheets.len() => return Ok(Value::Bool(false)),
+            None if len == sheets.len() => return Ok(Value::Bool(true)),
+            None => sheets.truncate(len),
+            Some(i) if delete => {
+                if i + 1 != sheets.len() {
+                    return Ok(Value::Bool(false));
+                }
+                sheets.pop();
+            }
+            Some(i) if i > sheets.len() => return Ok(Value::Bool(false)),
+            Some(i) => {
+                self.check_adopted(self.adoption_document(root), &value)?;
+                if i == sheets.len() {
+                    sheets.push(value);
+                } else {
+                    sheets[i] = value;
+                }
+            }
+        }
+        self.replace_adopted(root, sheets);
+        Ok(Value::Bool(true))
     }
 
     // a list object of the interface, with the array behind it
@@ -826,8 +1017,10 @@ impl ScriptRuntime {
                     (self.document.borrow_mut()).set_attribute(node, "media", text);
                 }
                 None => {
-                    *state.media.borrow_mut() = text;
-                    self.refresh_every_adopted();
+                    if *state.media.borrow() != text {
+                        *state.media.borrow_mut() = text;
+                        self.refresh_adopters(&state);
+                    }
                 }
             }
         }
@@ -843,9 +1036,8 @@ impl ScriptRuntime {
         Value::Object(list.clone())
     }
 
-    fn refresh_every_adopted(&self) {
-        let roots: Vec<NodeId> = self.adopted_sheets.borrow().keys().copied().collect();
-        for root in roots {
+    fn refresh_adopters(&self, state: &SheetState) {
+        for &root in state.adopters.borrow().iter() {
             self.refresh_adopted(root);
         }
     }
@@ -1289,10 +1481,10 @@ impl ScriptRuntime {
                         .document
                         .borrow_mut()
                         .set_sheet_disabled(node, disabled),
-                    None => {
-                        state.disabled.set(disabled);
-                        self.refresh_every_adopted();
+                    None if state.disabled.replace(disabled) != disabled => {
+                        self.refresh_adopters(&state)
                     }
+                    None => {}
                 }
                 Ok(Value::Undefined)
             }
@@ -1338,6 +1530,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discarded_shadow_trees_release_their_sheets_unless_a_list_or_host_is_held() {
+        let document = Document::parse("<body></body>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .execute(
+                r#"
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync('span { color: red }');
+            const tags = new WeakMap();
+            for (let i=0; i<100; ++i) {
+                const host = document.createElement('div');
+                document.body.append(host);
+                const root = host.attachShadow({mode:'open'});
+                root.adoptedStyleSheets = [sheet];
+                if (i % 2 === 0) tags.set(root.adoptedStyleSheets, i);
+                if (i === 0) window.keptHost = host;
+                if (i === 1) window.keptList = root.adoptedStyleSheets;
+                host.remove();
+            }
+        "#,
+            )
+            .unwrap();
+        runtime.node_ceiling = 0;
+        runtime.relieve_memory();
+        assert_eq!(runtime.adopted_sheets.len(), 2);
+        runtime.execute(r#"
+            sheet.replaceSync('span { color: blue }');
+            if (tags.get(keptHost.shadowRoot.adoptedStyleSheets) !== 0) throw new Error('lost host');
+            if (keptList.pop() !== sheet) throw new Error('lost list');
+            keptHost = null;
+            keptList = null;
+        "#).unwrap();
+        runtime.node_ceiling = 0;
+        runtime.relieve_memory();
+        assert!(runtime.adopted_sheets.is_empty());
+    }
+
+    #[test]
     fn sheets_take_rules_from_script_and_style_the_page() {
         let document = crate::dom::Document::parse(
             r#"<html><head><style id="s">.a { color: red }</style></head><body><p class="a b" id="p">x</p><p id="out"></p></body></html>"#,
@@ -1362,7 +1592,7 @@ mod tests {
                 made.replaceSync(".a { color: blue } @import url(x.css);");
                 document.adoptedStyleSheets = [made];
                 seen.push(made.cssRules.length, document.adoptedStyleSheets[0] === made, made.ownerNode);
-                try { document.adoptedStyleSheets = [sheet]; } catch (error) { seen.push(error.name); }
+                try { document.adoptedStyleSheets = [made, sheet]; } catch (error) { seen.push(error.name); }
                 const fresh = document.createElement("style");
                 seen.push(fresh.sheet);
                 document.getElementById("out").textContent = seen.join("|");

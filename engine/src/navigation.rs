@@ -17191,6 +17191,91 @@ return r.join(' | ');
     }
 
     #[test]
+    fn shared_sheets_follow_the_roots_that_still_adopt_them() {
+        let mut browser = Browser::new(bundle(r#"<span>top</span><div></div><div></div>"#));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let margins = browser.evaluate_script(r#"
+            const roots = [document];
+            for (const host of document.querySelectorAll('div')) {
+                const root = host.attachShadow({mode:'open'});
+                root.innerHTML = '<span>card</span>';
+                roots.push(root);
+            }
+            const shared = new CSSStyleSheet();
+            shared.replaceSync('span { margin-left: 7px }');
+            for (const root of roots) root.adoptedStyleSheets = [shared];
+            const local = new CSSStyleSheet();
+            local.replaceSync('span { margin-left: 9px }');
+            document.adoptedStyleSheets = [shared, local, local];
+            const record = () => roots.map(root => parseInt(getComputedStyle(root.querySelector('span')).marginLeft)).join();
+            const seen = [record()];
+            local.replaceSync('span { margin-left: 12px }');
+            seen.push(record());
+            local.disabled = true;
+            seen.push(record());
+            local.disabled = false;
+            local.media.mediaText = 'print';
+            seen.push(record());
+            local.media.mediaText = 'all';
+            seen.push(record());
+            shared.cssRules[0].style.marginLeft = '19px';
+            seen.push(record());
+            document.adoptedStyleSheets = [shared];
+            local.replaceSync('span { margin-left: 4px }');
+            seen.push(record());
+            roots[1].adoptedStyleSheets = [];
+            shared.replaceSync('span { margin-left: 2px }');
+            seen.push(record());
+            seen.join('|')
+        "#).unwrap();
+        assert_eq!(
+            margins,
+            "9,7,7|12,7,7|7,7,7|7,7,7|12,7,7|12,19,19|19,19,19|2,0,2"
+        );
+    }
+
+    #[test]
+    fn adopted_sheets_are_live_dense_arrays_in_each_tree() {
+        let mut browser = Browser::new(bundle(r#"<style></style><span></span><div></div>"#));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.evaluate_script(r#"
+            const shadow = document.querySelector('div').attachShadow({mode:'closed'});
+            shadow.innerHTML = '<span></span>';
+            const first = new CSSStyleSheet(), second = new CSSStyleSheet();
+            first.replaceSync('span { margin-left: 9px }');
+            second.replaceSync('span { margin-left: 11px }');
+            const check = (v, msg) => { if (!v) throw new Error(msg); };
+            const error = fn => { try { fn(); } catch (e) { return e.name; } };
+            for (const root of [document, shadow]) {
+                const list = root.adoptedStyleSheets;
+                const left = () => getComputedStyle(root.querySelector('span')).marginLeft;
+                check(Array.isArray(list) && list === root.adoptedStyleSheets, 'identity');
+                const count = list.push(first);
+                check(count === 1 && left() === '9px', 'push ' + [count, list.length, left(), root.nodeType]);
+                list[0] = second;
+                check(left() === '11px' && list.pop() === second && left() === '0px', 'change');
+                list.tag = 42;
+                root.adoptedStyleSheets = [first, second];
+                check(root.adoptedStyleSheets === list && list.tag === 42, 'replacement');
+                check(!Reflect.set(list, 3, second) && !Reflect.deleteProperty(list, 0), 'holes');
+                check(!Reflect.set(list, 'length', 3) && list.length === 2, 'growing');
+                check(error(() => { list.length = -1; }) === 'RangeError', 'invalid length');
+                check(!Reflect.preventExtensions(list), 'extensible');
+                check(!Reflect.defineProperty(list, 0, {writable:false}), 'descriptor');
+                check(list.splice(0, 1)[0] === first && list[0] === second, 'splice');
+                check(Reflect.defineProperty(list, 0, {value:first}) && left() === '9px', 'define');
+                check(error(() => list.push({})) === 'TypeError', 'plain object');
+                check(error(() => { root.adoptedStyleSheets = [second, null]; }) === 'TypeError'
+                    && list[0] === first, 'invalid sequence');
+                check(error(() => { root.adoptedStyleSheets = [second, document.styleSheets[0]]; })
+                    === 'NotAllowedError' && list.length === 1 && list[0] === second, 'style element');
+                list.length = 0;
+                check(list.length === 0 && left() === '0px', 'clear');
+            }
+        "#).unwrap();
+    }
+
+    #[test]
     fn rules_from_the_cssom_and_adopted_sheets_style_the_page() {
         let mut browser = Browser::new(bundle(
             r#"<style id="s"></style><p class="css-1" id="p">x</p><p class="made" id="q">y</p><x-card id="card"></x-card><p id="status">idle</p><script>

@@ -2852,7 +2852,7 @@ impl ScriptRuntime {
     ) {
         for (node, (object, _)) in &self.webgpu_contexts {
             if let Some(object) = object.upgrade()
-                && (!self.webgpu_holds_element(*node) || self.canvas_held(*node, trees))
+                && (!self.webgpu_holds_element(*node) || self.tree_held(*node, trees))
             {
                 tracer.mark_object(object);
             }

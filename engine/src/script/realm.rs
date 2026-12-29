@@ -211,6 +211,7 @@ pub(super) enum Native {
         super::viewtransitions::TransitionStep,
     ),
     Cssom(super::cssom::CssomMember),
+    AdoptedSheets(NodeId, super::reflect::ReflectMethod),
     Font(super::fontfaces::FontMember),
     // DOMMatrixReadOnly when true, DOMMatrix otherwise
     MatrixConstructor(bool),
@@ -5579,6 +5580,7 @@ impl ScriptRuntime {
                 self.step_view_transition(transition, *which, argument(&arguments, 0))
             }
             Native::Cssom(member) => self.call_cssom(*member, this, arguments),
+            Native::AdoptedSheets(root, method) => self.edit_adopted_sheets(*root, *method, arguments),
             Native::Font(member) => self.call_font(*member, this, arguments),
             Native::Stream(function) => self.call_stream((**function).clone(), this, arguments),
             Native::Nav(function) => self.call_nav((**function).clone(), this, arguments),

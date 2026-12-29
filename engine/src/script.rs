@@ -2151,7 +2151,7 @@ pub struct ScriptRuntime {
     fonts_ready: Option<PromiseHandle>,
     // the sheet object of each style element, and the constructed sheets each root adopted
     sheet_objects: RefCell<HashMap<NodeId, object::ObjectHandle>>,
-    adopted_sheets: RefCell<HashMap<NodeId, Vec<object::ObjectHandle>>>,
+    adopted_sheets: HashMap<NodeId, cssom::AdoptedSheets>,
     // Web Locks requests, granted ones first in the order they were made
     lock_queue: RefCell<Vec<Rc<navigator_apis::LockRequest>>>,
     next_fetch_id: std::cell::Cell<u32>,
@@ -3690,7 +3690,7 @@ impl ScriptRuntime {
             observers_took: std::time::Duration::ZERO,
             fonts_ready: None,
             sheet_objects: RefCell::new(HashMap::default()),
-            adopted_sheets: RefCell::new(HashMap::default()),
+            adopted_sheets: HashMap::default(),
             lock_queue: RefCell::new(Vec::new()),
             next_fetch_id: std::cell::Cell::new(0),
             random_state: numbers::random_seed(),
@@ -4070,6 +4070,7 @@ impl ScriptRuntime {
         self.custom_states.retain(|node, _| !gone(*node));
         self.custom_version += 1;
         self.internals.retain(|node, _| !gone(*node));
+        self.forget_adopted(&nodes);
         self.form_reported.retain(|node, _| !gone(*node));
         self.design_documents.retain(|node| !gone(*node));
         self.nonces.retain(|node, _| !gone(*node));
@@ -20365,6 +20366,7 @@ impl ScriptRuntime {
         }
         let mut trees = HashMap::default();
         self.trace_canvas_contexts(tracer, &mut trees);
+        self.trace_adopted(tracer, &mut trees);
         self.trace_webgl_contexts(tracer, &mut trees);
         #[cfg(feature = "webgpu")]
         self.trace_webgpu_contexts(tracer, &mut trees);
@@ -20409,11 +20411,6 @@ impl ScriptRuntime {
         }
         for obj in self.sheet_objects.borrow().values() {
             tracer.mark_object(obj.clone());
-        }
-        for list in self.adopted_sheets.borrow().values() {
-            for obj in list {
-                tracer.mark_object(obj.clone());
-            }
         }
         self.wake_locks.trace(tracer);
         self.picture_in_picture.trace(tracer);

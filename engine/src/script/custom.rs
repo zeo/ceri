@@ -120,7 +120,7 @@ impl ScriptRuntime {
         }
     }
 
-    fn active_root(&self) -> NodeId {
+    pub(super) fn active_root(&self) -> NodeId {
         self.frame_of_realm(self.active_realm)
             .and_then(|(owner, _)| self.frame_root(owner))
             .unwrap_or_else(|| self.document.borrow().root())

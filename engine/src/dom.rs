@@ -3756,6 +3756,7 @@ impl Document {
             self.quirks_documents.remove(&node);
             self.frame_policies.remove(&node);
             self.content_css.remove(&node);
+            self.adopted_sheets.remove(&node);
             self.preferred_sheet_titles.borrow_mut().remove(&node);
             if let Some(root) = self.shadow_roots.remove(&node) {
                 self.shadow_hosts.remove(&root);

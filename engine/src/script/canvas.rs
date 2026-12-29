@@ -2460,7 +2460,7 @@ impl ScriptRuntime {
             context.trace(tracer);
             if let Some(object) = context.object.as_ref().and_then(ObjectWeak::upgrade)
                 && !tracer.defers_node(*node)
-                && self.canvas_held(*node, trees)
+                && self.tree_held(*node, trees)
             {
                 tracer.mark_object(object);
             }
@@ -2468,7 +2468,7 @@ impl ScriptRuntime {
         for (node, renderer) in &self.bitmap_renderers {
             if let Some(object) = renderer.object.upgrade()
                 && !tracer.defers_node(*node)
-                && self.canvas_held(*node, trees)
+                && self.tree_held(*node, trees)
             {
                 tracer.mark_object(object);
             }
@@ -2492,22 +2492,25 @@ impl ScriptRuntime {
     // whether anything but its contexts reaches a canvas: it is in the document, or something
     // besides its handle and a context holds a node of its detached tree, which keeps the
     // whole tree; `trees` keeps the answer for each tree's root through one collection
-    pub(super) fn canvas_held(&self, node: NodeId, trees: &mut HashMap<NodeId, bool>) -> bool {
+    pub(super) fn tree_held(&self, node: NodeId, trees: &mut HashMap<NodeId, bool>) -> bool {
         let document = self.document.borrow();
         if document.is_connected(node) {
             return true;
         }
-        let mut root = node;
-        while let Some(parent) = document.parent(root) {
-            root = parent;
-        }
+        let root = document.shadow_including_root(node);
         if let Some(&held) = trees.get(&root) {
             return held;
         }
         let handles = self.node_handles.borrow();
         let held = document.subtree(root).into_iter().any(|member| {
             handles.get(&member).is_some_and(|handle| {
-                Rc::strong_count(handle) > 1 + usize::from(self.context_holds_canvas(member))
+                Rc::strong_count(handle)
+                    > 1 + usize::from(self.context_holds_canvas(member))
+                        + usize::from(
+                            self.adopted_sheets
+                                .get(&member)
+                                .is_some_and(|list| list.proxy().is_some()),
+                        )
             })
         });
         trees.insert(root, held);

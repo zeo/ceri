@@ -411,7 +411,17 @@ impl ScriptRuntime {
                     listeners: Vec::new(),
                     handlers: Vec::new(),
                     attribute_handlers: Vec::new(),
-                    contexts: self.contexts_of(&nodes),
+                    contexts: {
+                        let mut contexts = self.contexts_of(&nodes);
+                        if !self.adopted_sheets.is_empty() {
+                            contexts.extend(
+                                nodes
+                                    .iter()
+                                    .filter_map(|node| self.adopted_sheets.get(node)?.proxy()),
+                            );
+                        }
+                        contexts
+                    },
                     reached: false,
                 });
             }
