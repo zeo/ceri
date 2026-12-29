@@ -982,7 +982,7 @@ impl ScriptRuntime {
             }),
             composed: false,
             trusted,
-            time_stamp: self.clock as f64,
+            time_stamp: self.event_time(false),
             fields: RefCell::new(HashMap::default()),
             state: RefCell::new(DispatchState::default()),
         })
@@ -1011,7 +1011,13 @@ impl ScriptRuntime {
             }),
             composed,
             trusted,
-            time_stamp: self.clock as f64,
+            time_stamp: self.event_time(
+                trusted
+                    && matches!(
+                        interface,
+                        "PointerEvent" | "MouseEvent" | "KeyboardEvent" | "WheelEvent"
+                    ),
+            ),
             fields: RefCell::new(HashMap::default()),
             state: RefCell::new(DispatchState::default()),
         })

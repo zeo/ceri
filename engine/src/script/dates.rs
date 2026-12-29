@@ -623,6 +623,24 @@ impl ScriptRuntime {
 
     // what a timer set now counts its delay from: the script setting it in a window may have
     // run for a while
+    pub(super) fn event_time(&self, input: bool) -> f64 {
+        if !self.page_time.live {
+            return self.clock as f64;
+        }
+        let now = self.page_time.now();
+        // a pointer event and its mouse event share the input time even across a slow listener
+        let time = if input
+            && let Some(start) = self.page_time.live_origin
+            && let Some(at) = crate::host::INPUT_TIME.get()
+        {
+            now.min(at.saturating_duration_since(start).as_micros() as f64 / 1000.0)
+        } else {
+            now
+        };
+        let scale = if self.isolated() { 200.0 } else { 10.0 };
+        (time * scale).floor() / scale
+    }
+
     pub(super) fn timers_from(&self) -> u64 {
         if self.page_time.live {
             self.page_time.now() as u64

@@ -30,6 +30,10 @@ pub(crate) mod uia;
 
 use between::{Between, Held};
 
+thread_local! {
+    pub(crate) static INPUT_TIME: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
 pub use a11y::{
     A11yNode, AccessibilityAction, AccessibilityDiff, AccessibilitySnapshot, LiveAnnouncement,
     LivePoliteness, SharedAccessibility, Toggle, diff_accessibility_snapshots,
@@ -926,6 +930,7 @@ pub(crate) enum EngineWorkerCommand {
     Input {
         request_id: u64,
         event: InputEvent,
+        queued_at: Instant,
     },
     Render {
         request_id: u64,
@@ -1311,7 +1316,11 @@ impl EngineWorker {
 
     pub fn input(&mut self, event: InputEvent) -> Result<u64, String> {
         let request_id = self.next_request();
-        self.queue(EngineWorkerCommand::Input { request_id, event })?;
+        self.queue(EngineWorkerCommand::Input {
+            request_id,
+            event,
+            queued_at: Instant::now(),
+        })?;
         Ok(request_id)
     }
 
@@ -1615,7 +1624,8 @@ fn run_live_engine_worker(
     let mut turn_ended: Option<Instant> = None;
     let mut shown = false;
     let mut moves = PointerMoves::default();
-    let mut pending_motion = 0;
+    const MAX_POINTER_BURST: u8 = 8;
+    let mut pending_pointer = 0;
     while !interrupt::closing() {
         let frame = Duration::from_millis(host.browser.frame_interval());
         // timers, frame callbacks, css animations and the window asking again as each frame
@@ -1668,18 +1678,21 @@ fn run_live_engine_worker(
             .take()
             .or_else(|| queued.borrow_mut().pop_front())
             .map_or_else(|| commands.try_recv(), Ok);
-        // dispatch a queued drag before drawing, but give timers a turn under continuous input
-        let motion = pending_motion < 4
-            && matches!(
-                ready,
-                Ok(EngineWorkerCommand::Input {
-                    event: InputEvent::PointerMove { .. }
-                        | InputEvent::PointerMotion { .. }
-                        | InputEvent::PointerUp { .. },
-                    ..
-                })
-            );
-        pending_motion = if motion { pending_motion + 1 } else { 0 };
+        // let a press, drag and release reach the same frame without starving timers
+        if pending_pointer < MAX_POINTER_BURST
+            && let Ok(clock @ (EngineWorkerCommand::Wake | EngineWorkerCommand::Render { .. })) =
+                &ready
+            && pointer_waiting(&queued, &commands)
+        {
+            woken |= wakes.take(Some(clock));
+            if let EngineWorkerCommand::Render { request_id } = clock {
+                deferred.push_back(*request_id);
+            }
+            continue;
+        }
+        let motion =
+            pending_pointer < MAX_POINTER_BURST && ready.as_ref().is_ok_and(is_pointer_input);
+        pending_pointer = if motion { pending_pointer + 1 } else { 0 };
         let command = match ready {
             Ok(command) => Some(command),
             Err(TryRecvError::Disconnected) => break,
@@ -1869,6 +1882,7 @@ fn run_live_engine_worker(
                 .map(|request_id| EngineWorkerCommand::Render { request_id }),
             other => {
                 if slot_open
+                    && !motion
                     && held.is_none()
                     && let Some(request_id) = deferred.pop_front()
                 {
@@ -1889,7 +1903,11 @@ fn run_live_engine_worker(
         );
         let event = match command {
             Some(EngineWorkerCommand::Shutdown) => break,
-            Some(EngineWorkerCommand::Input { request_id, event }) => {
+            Some(EngineWorkerCommand::Input {
+                request_id,
+                event,
+                queued_at,
+            }) => {
                 host.wheel_taken = taken.remove(&request_id);
                 // others may start, stop or turn a scroll themselves
                 let apart = host.wheel_taken || matches!(event, InputEvent::PointerMove { .. });
@@ -1903,13 +1921,14 @@ fn run_live_engine_worker(
                     last_frame: &mut last_frame,
                     taken: &mut taken,
                 };
-                Some(EngineWorkerEvent::Input {
-                    request_id,
-                    result: match apart {
-                        true => turns.during(host, |host| host.input(event)),
-                        false => host.input(event),
-                    },
-                })
+                let previous = INPUT_TIME.replace(Some(queued_at));
+                let result = if apart {
+                    turns.during(host, |host| host.input(event))
+                } else {
+                    host.input(event)
+                };
+                INPUT_TIME.set(previous);
+                Some(EngineWorkerEvent::Input { request_id, result })
             }
             Some(command) => answer(host, command, &accessibility, &send),
             None => None,
@@ -2247,6 +2266,38 @@ fn is_resize(command: &EngineWorkerCommand) -> bool {
     )
 }
 
+fn is_pointer_input(command: &EngineWorkerCommand) -> bool {
+    is_pointer_move(command)
+        || matches!(
+            command,
+            EngineWorkerCommand::Input {
+                event: InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. },
+                ..
+            }
+        )
+}
+
+// a wake and a frame request can both land in the middle of one drag
+fn pointer_waiting(
+    queued: &RefCell<VecDeque<EngineWorkerCommand>>,
+    commands: &Receiver<EngineWorkerCommand>,
+) -> bool {
+    let mut pending = queued.borrow_mut();
+    for index in 0..2 {
+        if index == pending.len() {
+            let Ok(command) = commands.try_recv() else {
+                return false;
+            };
+            pending.push_back(command);
+        }
+        match &pending[index] {
+            EngineWorkerCommand::Wake | EngineWorkerCommand::Render { .. } => {}
+            other => return is_pointer_input(other),
+        }
+    }
+    false
+}
+
 fn foldable_move(command: &EngineWorkerCommand, moves: &mut PointerMoves) -> bool {
     let EngineWorkerCommand::Input { event, .. } = command else {
         return false;
@@ -2294,14 +2345,24 @@ fn fold_command(
             EngineWorkerCommand::Input {
                 request_id: last_id,
                 event: last,
+                queued_at: last_time,
             },
-            EngineWorkerCommand::Input { request_id, event },
+            EngineWorkerCommand::Input {
+                request_id,
+                event,
+                queued_at,
+            },
         ) => {
             let left = fold_move(last, event);
             if left.is_none() {
                 *last_id = request_id;
+                *last_time = queued_at;
             }
-            left.map(|event| EngineWorkerCommand::Input { request_id, event })
+            left.map(|event| EngineWorkerCommand::Input {
+                request_id,
+                event,
+                queued_at,
+            })
         }
         (_, next) => Some(next),
     }
@@ -2405,7 +2466,9 @@ fn answer(
                     .and_then(|document| encode_pdf(&document)),
             }
         }
-        EngineWorkerCommand::Input { request_id, event } => EngineWorkerEvent::Input {
+        EngineWorkerCommand::Input {
+            request_id, event, ..
+        } => EngineWorkerEvent::Input {
             request_id,
             result: host.input(event),
         },
@@ -9852,8 +9915,124 @@ b
     }
 
     #[test]
-    fn a_drag_already_queued_at_a_frame_boundary_updates_the_next_frame() {
+    fn queued_positions_keep_their_time_while_a_handler_is_busy() {
         let (mut worker, started) = page_running_script(true);
+        worker_script(
+            &mut worker,
+            &format!(
+                r#"
+                window.times = [];
+                addEventListener('pointerdown', e => {{
+                    times.push(e.timeStamp);
+                    {SIGNAL_START}
+                    times.push(new Event('ready').timeStamp);
+                }});
+                for (const name of ['mousedown', 'pointermove', 'mousemove', 'pointerup', 'mouseup'])
+                    addEventListener(name, e => times.push(e.timeStamp));
+                "#
+            ),
+        );
+        let (y, button) = (23., PointerButton::Primary);
+        worker
+            .input(InputEvent::PointerDown { x: 15., y, button })
+            .unwrap();
+        let resume = started.recv_timeout(Duration::from_secs(8)).expect("press");
+        worker.input(InputEvent::PointerMove { x: 24., y }).unwrap();
+        thread::sleep(Duration::from_millis(12));
+        worker.input(InputEvent::PointerMove { x: 38., y }).unwrap();
+        worker
+            .input(InputEvent::PointerUp { x: 38., y, button })
+            .unwrap();
+        thread::sleep(Duration::from_millis(12));
+        resume.send(()).unwrap();
+        let times = worker_script(&mut worker, "JSON.stringify(times)");
+        worker.shutdown();
+        let [
+            down,
+            created,
+            mouse_down,
+            a,
+            mouse_a,
+            b,
+            mouse_b,
+            up,
+            mouse_up,
+        ]: [f64; 9] = serde_json::from_str(&times).unwrap();
+        assert_eq!([down, a, b, up], [mouse_down, mouse_a, mouse_b, mouse_up]);
+        assert!(
+            down <= a && a + 8.0 <= b && b <= up && up + 8.0 <= created,
+            "{times}"
+        );
+    }
+
+    #[test]
+    fn a_drag_already_queued_at_a_frame_boundary_updates_the_next_frame() {
+        queued_drag(false);
+    }
+
+    #[test]
+    fn wake_and_render_requests_do_not_split_a_visible_drag() {
+        queued_drag(true);
+    }
+
+    #[test]
+    fn a_queued_press_reaches_the_frame_while_continuous_clicks_still_let_it_paint() {
+        let (mut worker, started) = page_running_script(true);
+        worker
+            .evaluate(format!(
+                r#"
+            window.order = [];
+            addEventListener("pointermove", e => order.push(e.clientX));
+            addEventListener("pointerdown", () => order.push("down"));
+            addEventListener("pointerup", () => order.push("up"));
+            requestAnimationFrame(() => order.push("paint"));
+            {SIGNAL_START}
+        "#
+            ))
+            .unwrap();
+        let resume = started
+            .recv_timeout(Duration::from_secs(8))
+            .expect("script");
+        let (y, button) = (23., PointerButton::Primary);
+        worker.input(InputEvent::PointerMove { x: 15., y }).unwrap();
+        worker
+            .input(InputEvent::PointerDown { x: 15., y, button })
+            .unwrap();
+        for x in [24., 38., 57.] {
+            worker.input(InputEvent::PointerMove { x, y }).unwrap();
+        }
+        worker.render().unwrap();
+        worker.input(InputEvent::PointerMove { x: 78., y }).unwrap();
+        worker
+            .input(InputEvent::PointerUp { x: 78., y, button })
+            .unwrap();
+        for _ in 0..6 {
+            worker
+                .input(InputEvent::PointerDown { x: 78., y, button })
+                .unwrap();
+            worker
+                .input(InputEvent::PointerUp { x: 78., y, button })
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(35));
+        resume.send(()).unwrap();
+        let order = worker_script(&mut worker, "order.join(',')");
+        worker.shutdown();
+        let (before, after) = order.split_once("paint").unwrap();
+        assert!(before.starts_with("15,down,24,38,57,78,up,"), "{order}");
+        assert!(after.contains("down,up"), "{order}");
+    }
+
+    fn queued_drag(visible: bool) {
+        let (mut worker, started) = page_running_script(true);
+        let frame = |worker: &mut EngineWorker, id| {
+            wait_for(worker, |event| match event {
+                EngineWorkerEvent::Frame { request_id, result } if request_id == id => {
+                    Some(result.unwrap())
+                }
+                _ => None,
+            })
+        };
         worker_script(
             &mut worker,
             &format!(
@@ -9869,6 +10048,10 @@ b
                 "#
             ),
         );
+        if visible {
+            let first = worker.render().unwrap();
+            frame(&mut worker, first).expect("first frame");
+        }
         let (y, button) = (23., PointerButton::Primary);
         worker
             .input(InputEvent::PointerDown { x: 15., y, button })
@@ -9876,7 +10059,14 @@ b
         let resume = started
             .recv_timeout(Duration::from_secs(8))
             .expect("pointer down");
-        for x in [24., 38., 57., 78.] {
+        for x in [24., 38.] {
+            worker.input(InputEvent::PointerMove { x, y }).unwrap();
+        }
+        let next = visible.then(|| {
+            worker.commands.try_send(EngineWorkerCommand::Wake).unwrap();
+            worker.render().unwrap()
+        });
+        for x in [57., 78.] {
             worker.input(InputEvent::PointerMove { x, y }).unwrap();
         }
         worker
@@ -9885,6 +10075,9 @@ b
         // hold the handler until the next animation frame is due
         std::thread::sleep(Duration::from_millis(35));
         resume.send(()).unwrap();
+        if let Some(next) = next {
+            frame(&mut worker, next);
+        }
         worker.input(InputEvent::AdvanceTime(24)).unwrap();
         let order = worker_script(&mut worker, "order.join(',')");
         worker.shutdown();

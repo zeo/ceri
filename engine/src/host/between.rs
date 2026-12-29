@@ -152,6 +152,7 @@ impl Between {
                             delta_x,
                             delta_y,
                         },
+                    ..
                 } if delta_x.is_finite() && delta_y.is_finite() => {
                     if held.taken.contains(request_id) {
                         continue;
