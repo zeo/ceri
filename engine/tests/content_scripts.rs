@@ -2177,3 +2177,333 @@ fn an_extension_can_keep_a_detached_node_until_it_is_reattached() {
         "kept"
     );
 }
+
+#[derive(Default)]
+struct NavigationLog(std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>);
+
+impl ContentScripts for NavigationLog {
+    fn revision(&self) -> u64 {
+        7
+    }
+
+    fn for_page(&self, _: &AppUrl) -> (u64, Vec<ContentScript>) {
+        (self.revision(), vec![])
+    }
+
+    fn navigation_revision(&self) -> Option<u64> {
+        Some(self.revision())
+    }
+
+    fn on_navigation(&self, revision: u64, name: &'static str, detail: serde_json::Value) {
+        assert_eq!(revision, self.revision());
+        self.0.lock().unwrap().push((name, detail));
+    }
+}
+
+impl NavigationLog {
+    fn take(&self) -> Vec<(&'static str, serde_json::Value)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[test]
+fn extension_navigation_tracks_history_without_mistaking_it_for_a_new_document() {
+    let events = Arc::new(NavigationLog::default());
+    let mut browser =
+        Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Site("<p>first</p>")))
+            .with_web_mode(true)
+            .with_content_scripts(events.clone());
+    browser.navigate("https://example.test/").unwrap();
+    browser.advance_time(16).unwrap();
+    let load = events.take();
+    assert_eq!(
+        load.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        [
+            "onBeforeNavigate",
+            "onCommitted",
+            "onDOMContentLoaded",
+            "onCompleted"
+        ]
+    );
+    assert!(load[0].1.get("documentId").is_none());
+    let id = load[1].1["documentId"].as_str().unwrap();
+    assert_eq!(id.len(), 32);
+    assert_eq!(load[1].1["transitionType"], "typed");
+    for (_, detail) in &load[1..] {
+        assert_eq!(detail["frameId"], 0);
+        assert_eq!(detail["parentFrameId"], -1);
+        assert_eq!(detail["documentId"], id);
+        assert_eq!(detail["url"], "https://example.test/");
+    }
+    browser.evaluate_script("history.pushState({},'', '/other#one');history.replaceState({},'', '/edited#two');location.hash='more'").unwrap();
+    browser.advance_time(16).unwrap();
+    assert!(browser.back().unwrap());
+    assert!(browser.back().unwrap());
+    let history = events.take();
+    assert_eq!(
+        history.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        [
+            "onHistoryStateUpdated",
+            "onHistoryStateUpdated",
+            "onReferenceFragmentUpdated",
+            "onReferenceFragmentUpdated",
+            "onHistoryStateUpdated"
+        ]
+    );
+    assert!(history.iter().all(|(_, d)| d["documentId"] == id));
+    assert_eq!(history[0].1["url"], "https://example.test/other#one");
+    assert_eq!(history[2].1["url"], "https://example.test/edited#more");
+    assert_eq!(
+        history[3].1["transitionQualifiers"],
+        serde_json::json!(["forward_back"])
+    );
+    browser.reload().unwrap();
+    browser.advance_time(16).unwrap();
+    let reload = events.take();
+    let committed = &reload
+        .iter()
+        .find(|(name, _)| *name == "onCommitted")
+        .unwrap()
+        .1;
+    assert_ne!(committed["documentId"], id);
+    assert_eq!(committed["transitionType"], "reload");
+}
+
+#[test]
+fn extension_navigation_restores_a_cached_document_without_repeating_dom_ready() {
+    let events = Arc::new(NavigationLog::default());
+    let mut browser =
+        Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Site("<p>first</p>")))
+            .with_web_mode(true)
+            .with_content_scripts(events.clone());
+    browser.navigate("https://example.test/").unwrap();
+    browser.advance_time(16).unwrap();
+    let first = events.take();
+    browser.navigate("https://other.test/").unwrap();
+    browser.advance_time(16).unwrap();
+    events.take();
+    assert!(browser.back().unwrap());
+    browser.advance_time(16).unwrap();
+    let restored = events.take();
+    assert_eq!(
+        restored.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["onBeforeNavigate", "onCommitted", "onCompleted"]
+    );
+    assert_eq!(restored[1].1["documentId"], first[1].1["documentId"]);
+    assert_eq!(
+        restored[1].1["transitionQualifiers"],
+        serde_json::json!(["forward_back"])
+    );
+}
+
+#[test]
+fn extension_navigation_follows_local_foreign_and_nested_frame_lifetimes() {
+    struct Frames;
+    impl ResourceProvider for Frames {
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            let html = match url.path() {
+                "/" => {
+                    r#"<main><iframe id="local" src="/child"></iframe><iframe src="https://other.test/next"></iframe><iframe srcdoc="<p>inline"></iframe></main>"#
+                }
+                "/child" => r#"<iframe src="/nested"></iframe>"#,
+                _ => "<p>loaded</p>",
+            };
+            Ok(Some(Resource::new("text/html", html.as_bytes())))
+        }
+    }
+    let events = Arc::new(NavigationLog::default());
+    let mut browser = Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Frames))
+        .with_web_mode(true)
+        .with_content_scripts(events.clone());
+    browser.navigate("https://example.test/").unwrap();
+    for _ in 0..8 {
+        browser.advance_time(16).unwrap();
+    }
+    let log = events.take();
+    let names = |url: &str| {
+        log.iter()
+            .filter(|(_, d)| d["url"] == url)
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+    };
+    let commit = |url: &str| {
+        &log.iter()
+            .find(|(n, d)| *n == "onCommitted" && d["url"] == url)
+            .unwrap()
+            .1
+    };
+    for url in [
+        "https://example.test/",
+        "https://example.test/child",
+        "https://example.test/nested",
+        "https://other.test/next",
+        "about:srcdoc",
+    ] {
+        assert_eq!(
+            names(url),
+            [
+                "onBeforeNavigate",
+                "onCommitted",
+                "onDOMContentLoaded",
+                "onCompleted"
+            ],
+            "{url}: {log:?}"
+        );
+    }
+    assert_eq!(log[1].0, "onCommitted");
+    assert_eq!(log[1].1["frameId"], 0);
+    assert_eq!(log.last().unwrap().0, "onCompleted");
+    assert_eq!(log.last().unwrap().1["frameId"], 0);
+    let child = commit("https://example.test/child");
+    let top = commit("https://example.test/");
+    assert_eq!(child["parentDocumentId"], top["documentId"]);
+    assert_eq!(
+        commit("https://other.test/next")["parentDocumentId"],
+        top["documentId"]
+    );
+    assert_eq!(
+        commit("https://example.test/nested")["parentDocumentId"],
+        child["documentId"]
+    );
+    let nested = commit("https://example.test/nested");
+    assert_eq!(child["parentFrameId"], 0);
+    assert_eq!(child["transitionType"], "auto_subframe");
+    assert_eq!(nested["parentFrameId"], child["frameId"]);
+    assert_ne!(nested["documentId"], child["documentId"]);
+    browser
+        .evaluate_script(
+            "frames[0].history.pushState({},'', '/update');frames[0].location.hash='anchor'",
+        )
+        .unwrap();
+    browser.advance_time(16).unwrap();
+    let changes = events.take();
+    assert_eq!(
+        changes.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        ["onHistoryStateUpdated", "onReferenceFragmentUpdated"]
+    );
+    assert!(
+        changes
+            .iter()
+            .all(|(_, d)| d["documentId"] == child["documentId"])
+    );
+    browser
+        .evaluate_script("document.getElementById('local').remove()")
+        .unwrap();
+    browser.advance_time(16).unwrap();
+    assert!(
+        events
+            .take()
+            .iter()
+            .any(|(n, d)| *n == "discard" && d["frameId"] == child["frameId"])
+    );
+}
+
+#[test]
+fn extension_navigation_ends_a_missing_page_with_a_single_error() {
+    struct Missing;
+    impl ResourceProvider for Missing {
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            if url.path() == "/empty" {
+                return Err(NavigationError::EmptyResponse);
+            }
+            Ok(None)
+        }
+    }
+    let events = Arc::new(NavigationLog::default());
+    let mut browser = Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Missing))
+        .with_web_mode(true)
+        .with_content_scripts(events.clone());
+    let _ = browser.navigate("https://example.test/unavailable");
+    browser.advance_time(16).unwrap();
+    let log = events.take();
+    assert_eq!(
+        log.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        ["onBeforeNavigate", "onErrorOccurred"]
+    );
+    assert_eq!(log[1].1["url"], "https://example.test/unavailable");
+    assert_eq!(log[1].1["error"], "net::ERR_FILE_NOT_FOUND");
+    assert_eq!(
+        browser.navigate("https://example.test/empty").unwrap(),
+        NavigationStatus::ErrorPage { status: 503 }
+    );
+    let log = events.take();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1].1["error"], "net::ERR_EMPTY_RESPONSE");
+}
+
+#[test]
+fn extension_navigation_identifies_the_document_that_opens_a_tab() {
+    use ceri_engine::{LinkOpener, WindowLine, WindowRequest};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Opened(RefCell<Vec<(String, String)>>);
+
+    impl LinkOpener for Opened {
+        fn open(&self, _: &str) {
+            panic!("missing source document")
+        }
+
+        fn opens_windows(&self) -> bool {
+            true
+        }
+
+        fn open_from(&self, document: Option<&str>, url: &str, _: bool) {
+            self.0
+                .borrow_mut()
+                .push((url.into(), document.unwrap().into()));
+        }
+
+        fn open_window_from(&self, document: Option<&str>, request: &WindowRequest, _: WindowLine) {
+            self.open_from(document, &request.url, false);
+        }
+    }
+
+    let events = Arc::new(NavigationLog::default());
+    let opened = Rc::new(Opened::default());
+    let site = Site(
+        r#"<a id="open" href="/via-link" target="_blank">Open</a>
+        <iframe srcdoc="<script>open('https://example.test/from-frame', '_blank')</script>"></iframe>"#,
+    );
+    let mut browser = Browser::with_resource_provider(ResourceBundle::default(), Rc::new(site))
+        .with_web_mode(true)
+        .with_link_opener(opened.clone())
+        .with_content_scripts(events.clone());
+    browser.navigate("https://example.test/").unwrap();
+    browser.advance_time(16).unwrap();
+    browser
+        .evaluate_script("document.getElementById('open').click()")
+        .unwrap();
+    browser.advance_time(16).unwrap();
+    browser
+        .evaluate_script("open('/button', '_blank')")
+        .unwrap();
+    browser.advance_time(16).unwrap();
+    let log = events.take();
+    let document = |url: &str| {
+        log.iter()
+            .find(|(name, data)| *name == "onCommitted" && data["url"] == url)
+            .unwrap()
+            .1["documentId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        opened.0.take(),
+        [
+            (
+                "https://example.test/from-frame".into(),
+                document("about:srcdoc")
+            ),
+            (
+                "https://example.test/via-link".into(),
+                document("https://example.test/")
+            ),
+            (
+                "https://example.test/button".into(),
+                document("https://example.test/")
+            ),
+        ]
+    );
+}

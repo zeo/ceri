@@ -653,6 +653,9 @@ impl ScriptRuntime {
             state.key.clone_from(&from.record.borrow().key);
         }
         let dropped = self.record_history_entry(&url, &state, replace)?;
+        if let Some(watch) = &mut self.navigation_watch {
+            watch.history(&url, false);
+        }
         let request = if replace {
             NavigationRequest::ReplaceState { url, state }
         } else {

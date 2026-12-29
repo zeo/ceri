@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 // what a browser knows of the page it stands in
 pub(super) struct Embedding {
+    pub(super) observation: Option<Box<super::observe::Observer>>,
     pub(super) link: Rc<WindowLink>,
     // the origin of the outermost page, which storage and cookies are kept apart by
     site: String,
@@ -26,7 +27,7 @@ pub(super) struct Embedding {
     // the first page, which came before the browser did
     first: Option<(LoadedResource, DocumentResponse)>,
     // a page of the origin around the frame, which goes back to it
-    returned: Option<(FramePage, String)>,
+    pub(super) returned: Option<(FramePage, String)>,
     // a page has finished loading since the one around it last looked
     loaded: bool,
 }
@@ -298,6 +299,7 @@ impl Browser {
 
     fn open_embedded(&mut self, load: ForeignLoad) {
         let ForeignLoad {
+            observation,
             owner,
             target,
             link,
@@ -382,6 +384,7 @@ impl Browser {
             ..DocumentResponse::default()
         };
         child.embedding = Some(Embedding {
+            observation,
             link,
             site,
             allow,
@@ -461,10 +464,13 @@ impl Browser {
             let returned = embedding.returned.take();
             let loaded = std::mem::take(&mut embedding.loaded);
             let settled = match returned {
-                Some((back, referrer)) => {
-                    page.runtime
-                        .take_back_frame(owner, frame.target, back, referrer)
-                }
+                Some((back, referrer)) => page.runtime.take_back_frame(
+                    owner,
+                    frame.target,
+                    back,
+                    referrer,
+                    embedding.observation.take(),
+                ),
                 None if loaded => page.runtime.finish_foreign(owner, frame.target),
                 None => return true,
             };

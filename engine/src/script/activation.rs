@@ -363,10 +363,11 @@ impl ScriptRuntime {
             if let Some(save) = saved {
                 self.queue_navigation(NavigationRequest::Save(save));
             } else if new_tab {
-                self.queue_navigation(NavigationRequest::Open {
+                self.open_in_tab(
                     reference,
-                    background: !matches!(event.field("shiftKey"), Some(Value::Bool(true))),
-                });
+                    !matches!(event.field("shiftKey"), Some(Value::Bool(true))),
+                    self.frame_of_node(node),
+                );
             } else if let Some(link) = self.target_link(node, &target) {
                 let url = (self.resolve_node_url(node, &reference))
                     .map_or(reference, |url| url.to_string());
@@ -374,10 +375,7 @@ impl ScriptRuntime {
             } else if let Some(owner) = self.target_frame(node, &target) {
                 self.navigate_frame_address(owner, &reference, Some(node))?;
             } else if target.trim().eq_ignore_ascii_case("_blank") && self.web_mode {
-                self.queue_navigation(NavigationRequest::Open {
-                    reference,
-                    background: false,
-                });
+                self.open_in_tab(reference, false, self.frame_of_node(node));
             } else {
                 self.navigation.next.source = Some(node);
                 self.navigation.next.download = download;

@@ -74,6 +74,12 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
             "alarms.getAll",
         ]);
     }
+    if manifest["permissions"]
+        .as_array()
+        .is_some_and(|permissions| permissions.iter().any(|name| name == "webNavigation"))
+    {
+        commands.extend(["webNavigation.getAllFrames", "webNavigation.getFrame"]);
+    }
     if manifest["manifest_version"] == 3
         && manifest["permissions"]
             .as_array()

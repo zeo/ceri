@@ -205,7 +205,13 @@ impl Browser {
         };
         let opened = page.runtime.take_opened_windows();
         self.windows.closing |= page.runtime.take_close_request();
-        for OpenedWindow { far, from, request } in opened {
+        for OpenedWindow {
+            far,
+            from,
+            request,
+            document,
+        } in opened
+        {
             let Some(opener) = &self.link_opener else {
                 far.close();
                 continue;
@@ -219,7 +225,7 @@ impl Browser {
                 told: Vec::new(),
             };
             pair.tell(self.windows.policy);
-            opener.open_window(&request, other);
+            opener.open_window_from(document.as_deref(), &request, other);
             if let Some(waker) = &self.waker {
                 pair.line.set_waker(waker.clone());
             }

@@ -839,6 +839,82 @@ fn tabs_reload_uses_the_selected_tab_unless_given_an_id() {
 }
 
 #[test]
+fn navigation_events_use_approved_url_filters_and_share_tab_subscriptions() {
+    let code = r##"
+        const log = [];
+        const nav = chrome.webNavigation;
+        if (nav) {
+            const filters = [
+                {}, {url:[]}, {url:[{}]},
+                {url:[{hostEquals:"127.0.0.1"}]}, {url:[{hostEquals:"localhost"}]},
+                {url:[{schemes:["https"]}]}, {url:[{ports:[1]}]},
+                {url:[{pathPrefix:"/pa",hostSuffix:".1"}]},
+                {url:[{urlMatches:"start=1"}]}, {url:[{urlSuffix:"#test"}]},
+                {url:[{queryEquals:"start=1"}]}, {url:[{queryEquals:"?start=1"}]},
+                {url:[{pathContains:"page",queryContains:"?"}]},
+                {url:[{originAndPathMatches:"page$"}]}, {url:[{hostContains:".127"}]},
+                {url:[{pathEquals:"/never"}, {pathEquals:"/page"}]},
+                {url:[{schemes:["http"], ports:[[8080,8085]]}]}
+            ];
+            const listeners = filters.map((filter, i) => {
+                const f = () => log.push(i);
+                nav.onCommitted.addListener(f, filter);
+                return f;
+            });
+            try { nav.onCommitted.addListener(() => {}, {url:[{bad:"value"}]}); }
+            catch(e) { log.push("invalid"); }
+            const other = () => {};
+            chrome.tabs.onUpdated.addListener(other);
+            chrome.runtime.onMessage.addListener(async () => {
+                for (const f of listeners) nav.onCommitted.removeListener(f);
+                chrome.tabs.onUpdated.removeListener(other);
+                return [nav.onCommitted.hasListeners(),log.slice()];
+            });
+        } else {
+            chrome.runtime.onMessage.addListener(async () => typeof nav);
+        }
+    "##;
+    for allowed in [true, false] {
+        let permissions = if allowed {
+            json!(["webNavigation"])
+        } else {
+            json!([])
+        };
+        let (mut worker, host) = start(
+            &[("worker.js", code)],
+            false,
+            json!({"permissions":permissions}),
+        )
+        .unwrap();
+        worker
+            .dispatch(
+                "webNavigation",
+                r##"["onCommitted",{"url":"http://127.0.0.1:8082/page?start=1#test"}]"##,
+            )
+            .unwrap();
+        message(&mut worker, 1, "read");
+        if allowed {
+            assert_eq!(
+                host.responses.take(),
+                [json!({"id":1,"value":[false,["invalid",0,1,2,3,7,8,10,11,12,13,15,16]]})]
+            );
+            assert_eq!(
+                host.tab_events.take(),
+                [
+                    json!(["webNavigation"]),
+                    json!(["onUpdated", "webNavigation"]),
+                    json!(["onUpdated"]),
+                    json!([])
+                ]
+            );
+        } else {
+            assert_eq!(host.responses.take(), [json!({"id":1,"value":"undefined"})]);
+            assert!(host.tab_events.take().is_empty());
+        }
+    }
+}
+
+#[test]
 fn tab_events_keep_their_arguments_and_track_only_listened_to_events() {
     let (mut worker, host) = classic(
         "const log = [];

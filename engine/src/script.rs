@@ -25,6 +25,7 @@ mod collections;
 mod compiler;
 mod console;
 mod content;
+pub(crate) use content::new_document_id;
 mod cookies;
 mod crypto_keys;
 mod extension_fetch;
@@ -1923,7 +1924,8 @@ pub struct ScriptRuntime {
     content_scripts: Vec<crate::ContentScript>,
     pub(crate) content_provider: Option<Arc<dyn crate::ContentScripts>>,
     pub(crate) content_revision: u64,
-    content_document_id: Option<String>,
+    pub(crate) content_document_id: Option<String>,
+    pub(crate) navigation_watch: Option<Box<crate::navigation::observe::Observer>>,
     is_content_script: bool,
     extension_page: bool,
     content_journal: Option<Rc<RefCell<Vec<crate::dom::MutationEntry>>>>,
@@ -2863,6 +2865,7 @@ pub(crate) enum NavigationRequest {
     Open {
         reference: String,
         background: bool,
+        document: Option<String>,
     },
     Save(crate::navigation::SaveRequest),
 }
@@ -3492,6 +3495,7 @@ impl ScriptRuntime {
             content_provider: None,
             content_revision: 0,
             content_document_id: None,
+            navigation_watch: None,
             is_content_script: false,
             extension_page: false,
             content_journal: None,
@@ -7130,6 +7134,14 @@ impl ScriptRuntime {
         event.set_field("newURL", Value::String(change.1.as_str().into()));
         self.dispatch(&event, ListenerTarget::Window)?;
         Ok(Value::Undefined)
+    }
+
+    fn open_in_tab(&mut self, reference: String, background: bool, frame: Option<NodeId>) {
+        self.queue_navigation(NavigationRequest::Open {
+            reference,
+            background,
+            document: self.navigation_document(frame),
+        });
     }
 
     fn queue_navigation(&mut self, request: NavigationRequest) {
@@ -20090,6 +20102,7 @@ impl ScriptRuntime {
             content_provider: _,
             content_revision: _,
             content_document_id: _,
+            navigation_watch: _,
             is_content_script: _,
             extension_page: _,
             content_journal: _,

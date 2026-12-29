@@ -1,12 +1,17 @@
 (function(invoke, listen, emit) {
     "use strict";
     const runtime = chrome.runtime;
-    function event(listeners, watch) {
+    function event(listeners, watch, filter) {
         return {
-            addListener(fn) {
+            addListener(fn, options) {
                 if (typeof fn !== "function") throw new TypeError("Expected a listener function");
                 const first = listeners.size === 0;
-                listeners.add(fn);
+                if (filter) {
+                    if (listeners.has(fn)) return;
+                    listeners.set(fn, arguments.length === 1 ? null : filter(options));
+                } else {
+                    listeners.add(fn);
+                }
                 if (first && watch) watch();
             },
             removeListener(fn) {
@@ -45,7 +50,7 @@
         }
     }
 
-    function method(name, details, count = 1) {
+    function method(name, details, count = 1, nullable = false) {
         return function(...args) {
             const last = args[args.length - 1];
             const callback = typeof last === "function" ? last : null;
@@ -54,7 +59,7 @@
             if (details && args.length <= count) payload = details(...args);
             if (!details && !args.length) payload = null;
             if (payload === undefined) throw new TypeError("Invalid arguments for " + name);
-            const result = invoke(name, payload).then(value => value === null ? undefined : value);
+            const result = invoke(name, payload).then(value => value === null && !nullable ? undefined : value);
             if (!callback) return result;
             result.then(
                 value => value === undefined ? callback() : callback(value),
@@ -427,10 +432,17 @@
     };
 
     const tabEvents = new Map();
+    const navigationEvents = new Map();
     function watchTabs() {
         const names = [];
         for (const [name, listeners] of tabEvents) {
             if (listeners.size) names.push(name);
+        }
+        for (const listeners of navigationEvents.values()) {
+            if (listeners.size) {
+                names.push("webNavigation");
+                break;
+            }
         }
         emit("tabs.watch", names);
     }
@@ -444,6 +456,102 @@
         const listeners = tabEvents.get(name);
         if (listeners) fire(listeners, ...args);
     });
+
+    if (manifest.permissions?.includes("webNavigation")) {
+        function frame(input, all = false) {
+            if (!input || typeof input !== "object" || Array.isArray(input)) return;
+            const details = Object.create(null);
+            for (const [key, value] of Object.entries(input)) {
+                if (key === "documentId" && !all) {
+                    if (typeof value !== "string") return;
+                } else {
+                    if (key !== "tabId" && (all || (key !== "frameId" && key !== "processId"))) return;
+                    if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647) return;
+                }
+                details[key] = value;
+            }
+            if (!all || details.tabId !== undefined) return details;
+        }
+
+        function invalidFilter() {
+            throw new TypeError("Could not add listener");
+        }
+
+        function condition(key, value) {
+            if (key === "schemes") {
+                const schemes = strings(value);
+                if (!schemes) invalidFilter();
+                return url => Array.prototype.includes.call(schemes, url.protocol.slice(0, -1));
+            }
+            if (key === "ports") {
+                if (!Array.isArray(value)) invalidFilter();
+                const ports = value.map(item => {
+                    const range = Array.isArray(item) ? [...item] : [item, item];
+                    if (range.length !== 2 || !range.every(Number.isInteger)) invalidFilter();
+                    return range;
+                });
+                return url => {
+                    const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
+                    return ports.some(([lo, hi]) => lo <= port && port <= hi);
+                };
+            }
+            if (typeof value !== "string") invalidFilter();
+            if (key === "urlMatches" || key === "originAndPathMatches") {
+                const expression = new RegExp(value);
+                return url => expression.test(key === "urlMatches" ? url.href : url.href.split("?")[0]);
+            }
+            const parts = /^(url|host|path|query)(Equals|Prefix|Suffix|Contains)$/.exec(key);
+            if (!parts) invalidFilter();
+            const [, part, match] = parts;
+            if (part === "query" && match !== "Contains" && value.startsWith("?")) value = value.slice(1);
+            return url => {
+                let text = url.href;
+                if (part === "host") text = url.hostname;
+                if (part === "path") text = url.pathname;
+                if (part === "query") text = match === "Contains" ? url.search : url.search.slice(1);
+                if (match === "Equals") return text === value;
+                if (match === "Prefix") return text.startsWith(value);
+                if (match === "Suffix") return text.endsWith(value);
+                return text.includes(value);
+            };
+        }
+
+        function navigationFilter(filter) {
+            if (!filter || typeof filter !== "object" || Array.isArray(filter)) invalidFilter();
+            if (Object.keys(filter).some(key => key !== "url")) invalidFilter();
+            if (filter.url === undefined) return null;
+            if (!Array.isArray(filter.url)) invalidFilter();
+            if (!filter.url.length) return null;
+            const rules = filter.url.map(rule => {
+                if (!rule || typeof rule !== "object" || Array.isArray(rule)) invalidFilter();
+                return Object.entries(rule).map(([key, value]) => condition(key, value));
+            });
+            return url => rules.some(rule => rule.every(test => test(url)));
+        }
+
+        const api = chrome.webNavigation = {
+            getFrame: method("webNavigation.getFrame", frame, 1, true),
+            getAllFrames: method("webNavigation.getAllFrames", input => frame(input, true), 1, true)
+        };
+        for (const name of ["onCreatedNavigationTarget", "onBeforeNavigate", "onCommitted",
+                            "onDOMContentLoaded", "onCompleted",
+                            "onErrorOccurred", "onHistoryStateUpdated", "onReferenceFragmentUpdated"]) {
+            const listeners = new Map();
+            navigationEvents.set(name, listeners);
+            api[name] = event(listeners, watchTabs, navigationFilter);
+        }
+        listen("webNavigation", event => {
+            const [name, detail] = event.payload;
+            const listeners = navigationEvents.get(name);
+            if (!listeners?.size) return;
+            let url;
+            const matches = [];
+            for (const [fn, filter] of listeners) {
+                if (!filter || filter(url ??= new URL(detail.url.split("#")[0]))) matches.push(fn);
+            }
+            fire(matches, detail);
+        });
+    }
 
     const action = manifest.action;
     if (action && typeof action === "object" && !Array.isArray(action)) {

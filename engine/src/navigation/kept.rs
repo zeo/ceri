@@ -211,6 +211,13 @@ impl Browser {
             page.runtime.set_history_position(length, index);
             page.runtime.set_navigation_entries(entries, offset);
         }
+        if let Some(watch) = self
+            .page
+            .as_mut()
+            .and_then(|p| p.runtime.navigation_watch.as_mut())
+        {
+            watch.restore();
+        }
         self.return_to_page();
         if index != target {
             return self.show_entry_of_page(target, state).map(Some);

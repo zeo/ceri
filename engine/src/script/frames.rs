@@ -5,7 +5,7 @@ use super::reflect::ProxyData;
 use super::remote::{Sandbox, WindowLink};
 use super::*;
 use crate::csp::{Directive, Initiator};
-use crate::navigation::FramePage;
+use crate::navigation::{FramePage, observe::Observer};
 
 // how deep scripts may write scripts that write scripts, the limit Chromium has
 const WRITE_DEPTH: usize = 20;
@@ -45,6 +45,7 @@ impl FrameSource {
 
 // a page of another origin that came for a frame, which the browser opens as a page of its own
 pub(crate) struct ForeignLoad {
+    pub(crate) observation: Option<Box<Observer>>,
     pub(crate) owner: NodeId,
     pub(crate) target: u32,
     pub(crate) link: Rc<WindowLink>,
@@ -104,6 +105,7 @@ enum FrameProgress {
 }
 
 pub(super) struct FrameWindow {
+    observation: Option<Box<Observer>>,
     // how windows of other origins know this one, for as long as the iframe stands
     pub(super) link: Rc<WindowLink>,
     // it shows a page of another origin, which runs apart from this one
@@ -396,6 +398,18 @@ impl ScriptRuntime {
         self.frame_windows.values().find(|frame| frame.target == id)
     }
 
+    pub(super) fn navigation_document(&self, frame: Option<NodeId>) -> Option<String> {
+        self.frame_observer(frame)
+            .map(|watch| watch.document.clone())
+    }
+
+    fn frame_observer(&self, parent: Option<NodeId>) -> Option<&Observer> {
+        match parent {
+            Some(owner) => self.frame_windows.get(&owner)?.observation.as_deref(),
+            None => self.navigation_watch.as_deref(),
+        }
+    }
+
     fn frame_source(&self, owner: NodeId) -> FrameSource {
         let document = self.document.borrow();
         let inherited = self
@@ -519,7 +533,7 @@ impl ScriptRuntime {
                     referrer: Referrer::new(self.blank_referrer(), None),
                     ..source
                 };
-                self.install_frame(owner, initial, None, false)?;
+                self.install_frame(owner, initial, None, false, None)?;
             }
             self.request_frame(owner, FrameLoad::Srcdoc(Box::new(source)));
             return Ok(());
@@ -540,7 +554,7 @@ impl ScriptRuntime {
             return Ok(());
         }
         let referrer = source.referrer.text.clone();
-        self.install_frame(owner, source, None, blank)?;
+        self.install_frame(owner, source, None, blank, None)?;
         if let Some(request) = request {
             self.request_frame(owner, FrameLoad::Page(Box::new(request), referrer));
         }
@@ -571,6 +585,7 @@ impl ScriptRuntime {
         else {
             return Ok(());
         };
+        let mut observation = None;
         let (mut source, page) = match load {
             FrameLoad::Attributes => return self.navigate_frame(owner),
             FrameLoad::Srcdoc(source) => {
@@ -579,7 +594,7 @@ impl ScriptRuntime {
                 return Ok(());
             }
             FrameLoad::CommitSrcdoc(source) => {
-                return self.install_frame(owner, *source, None, true);
+                return self.install_frame(owner, *source, None, true, None);
             }
             FrameLoad::Blank(referrer) => {
                 let mut source = self.frame_source(owner);
@@ -589,6 +604,12 @@ impl ScriptRuntime {
             }
             FrameLoad::Page(request, referrer) => {
                 let mut source = self.frame_source(owner);
+                if request.url().is_web()
+                    && let Some(frame) = self.frame_windows.get(&owner)
+                    && let Some(watch) = self.frame_observer(frame.parent)
+                {
+                    observation = Some(watch.child(frame.link.id(), request.url().to_string()));
+                }
                 let asked = request.url().origin().to_string();
                 let mut page = if source.sandboxed {
                     None
@@ -603,9 +624,14 @@ impl ScriptRuntime {
                     } else {
                         super::referrer::redirected_referrer(referrer, &page.url)
                     };
-                    return self.install_foreign(owner, source, page, referrer);
+                    return self.install_foreign(owner, source, page, referrer, observation);
                 }
                 source.opaque = page.is_none();
+                if source.opaque
+                    && let Some(mut pending) = observation.take()
+                {
+                    pending.fail("net::ERR_FAILED");
+                }
                 let policy = page
                     .as_ref()
                     .and_then(|page| page.referrer_policy.as_deref());
@@ -614,7 +640,7 @@ impl ScriptRuntime {
             }
         };
         source.srcdoc = None;
-        self.install_frame(owner, source, page, true)
+        self.install_frame(owner, source, page, true, observation)
     }
 
     // the page a frame asked for, unless a policy or its origin keeps it from the frame
@@ -696,6 +722,7 @@ impl ScriptRuntime {
         mut source: FrameSource,
         page: FramePage,
         referrer: String,
+        observation: Option<Box<Observer>>,
     ) -> Result<(), ScriptError> {
         let viewport = self.frame_viewport(owner);
         let src =
@@ -718,13 +745,14 @@ impl ScriptRuntime {
         let sandbox = source.sandbox;
         source.opaque = true;
         source.srcdoc = None;
-        self.install_frame(owner, source, None, false)?;
+        self.install_frame(owner, source, None, false, None)?;
         let frame = (self.frame_windows.get_mut(&owner)).expect("the frame was just installed");
         frame.foreign = true;
         frame.progress = FrameProgress::Loading;
         frame.link.set_sandbox(sandbox);
         frame.link.show(&page.url);
         self.foreign_loads.push_back(ForeignLoad {
+            observation,
             owner,
             target: frame.target,
             link: frame.link.clone(),
@@ -806,6 +834,7 @@ impl ScriptRuntime {
         target: u32,
         page: FramePage,
         referrer: String,
+        observation: Option<Box<Observer>>,
     ) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
         if self.foreign_target(owner) != Some(target) {
@@ -816,7 +845,7 @@ impl ScriptRuntime {
         source.opaque = source.sandboxed;
         source.referrer = Referrer::new(referrer, page.referrer_policy.as_deref());
         let page = (!source.opaque).then_some(page);
-        self.install_frame(owner, source, page, true)
+        self.install_frame(owner, source, page, true, observation)
     }
 
     // tells windows of other origins which frames this one has now
@@ -848,6 +877,7 @@ impl ScriptRuntime {
         source: FrameSource,
         page: Option<FramePage>,
         load_pending: bool,
+        observation: Option<Box<Observer>>,
     ) -> Result<(), ScriptError> {
         self.leave_frame(owner);
         let parent = self.frame_of_node(owner);
@@ -917,6 +947,19 @@ impl ScriptRuntime {
         };
         if let ObjectClass::Proxy(proxy) = &window.borrow().class {
             proxy.target.replace(Some(target));
+        }
+        let mut observation = observation.or_else(|| {
+            if !load_pending || source.opaque || page.is_some() {
+                return None;
+            }
+            let watch = self.frame_observer(parent)?;
+            Some(watch.child(link.id(), source.url().into()))
+        });
+        if let Some(watch) = &mut observation {
+            let url = page
+                .as_ref()
+                .map_or_else(|| source.url().into(), |page| page.url.to_string());
+            watch.commit(url, "auto_subframe", false);
         }
         let (url, policy) = page.map_or((None, None), |page| (Some(page.url), page.policy));
         let location = match url {
@@ -1000,6 +1043,7 @@ impl ScriptRuntime {
         self.frame_windows.insert(
             owner,
             FrameWindow {
+                observation,
                 link,
                 foreign: false,
                 window,
@@ -1149,6 +1193,13 @@ impl ScriptRuntime {
         if let Some(page) = page {
             let current = page.borrow().clone();
             let url = self.history_url(name, rest.first(), current, Some(owner))?;
+            if let Some(watch) = self
+                .frame_windows
+                .get_mut(&owner)
+                .and_then(|frame| frame.observation.as_mut())
+            {
+                watch.history(&url, false);
+            }
             self.frame_windows[&owner].link.show(&url);
             page.replace(url);
         }
@@ -1216,6 +1267,13 @@ impl ScriptRuntime {
         page.replace(url.clone());
         if let Some(Value::History(history)) = frame.inner.borrow().get("history") {
             history.borrow_mut().state = Value::Null;
+        }
+        if let Some(watch) = self
+            .frame_windows
+            .get_mut(&owner)
+            .and_then(|frame| frame.observation.as_mut())
+        {
+            watch.history(url, false);
         }
         self.fire(
             ListenerTarget::Object(id),
@@ -1998,6 +2056,14 @@ impl ScriptRuntime {
             );
             self.dispatch(&ready, ListenerTarget::Node(root))?;
         }
+        if let Some(watch) = self
+            .frame_windows
+            .get_mut(&owner)
+            .filter(|frame| frame.target == id)
+            .and_then(|frame| frame.observation.as_mut())
+        {
+            watch.parsed();
+        }
         self.finish_frame(owner, id)
     }
 
@@ -2058,6 +2124,9 @@ impl ScriptRuntime {
             return Ok(());
         };
         frame.progress = FrameProgress::Complete;
+        if let Some(watch) = &mut frame.observation {
+            watch.completed();
+        }
         let parent = frame.parent;
         self.dispatch_event(owner, "load")?;
         self.resume_parent_frame(parent);

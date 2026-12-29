@@ -223,6 +223,7 @@ impl ExtensionWorker {
                 | "action"
                 | "action.settings"
                 | "tabs"
+                | "webNavigation"
                 | "permissions.added"
                 | "permissions.removed"
                 | "alarm"

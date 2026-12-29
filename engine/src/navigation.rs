@@ -31,6 +31,7 @@ pub(crate) mod isolation;
 use isolation::{Embedder, PagePolicy, RequestMode, ResponsePolicy};
 mod kept;
 mod menu;
+pub(crate) mod observe;
 mod opened;
 pub use opened::{WindowLine, WindowRequest};
 
@@ -1350,6 +1351,18 @@ pub trait LinkOpener {
     // tells the page that the window closed
     fn open_window(&self, _request: &WindowRequest, _line: WindowLine) {}
 
+    fn open_from(&self, _document: Option<&str>, url: &str, background: bool) {
+        if background {
+            self.open_in_background(url);
+        } else {
+            self.open(url);
+        }
+    }
+
+    fn open_window_from(&self, _document: Option<&str>, request: &WindowRequest, line: WindowLine) {
+        self.open_window(request, line);
+    }
+
     // a page that another opened asks for its window to close
     fn close_window(&self) {}
 }
@@ -1642,6 +1655,7 @@ pub enum NavigationError {
     InvalidResponseMimeType,
     HttpStatus { path: String, status: u16 },
     ResourceNotFound(String),
+    EmptyResponse,
     ResourceProvider(String),
     // a load kept from the element that asked for it
     Refused(String),
@@ -1709,6 +1723,9 @@ impl fmt::Display for NavigationError {
                 write!(formatter, "resource request returned HTTP {status}: {path}")
             }
             Self::ResourceNotFound(path) => write!(formatter, "resource not found: {path}"),
+            Self::EmptyResponse => {
+                formatter.write_str("the server closed the connection without sending a response")
+            }
             Self::ResourceProvider(detail) => {
                 write!(formatter, "resource provider failed: {detail}")
             }
@@ -1738,7 +1755,8 @@ const MAX_NAVIGATION_REDIRECTS: usize = 16;
 fn recovery_status(error: &NavigationError) -> u16 {
     match error {
         NavigationError::HttpStatus { status, .. } => *status,
-        NavigationError::ResourceProvider(_)
+        NavigationError::EmptyResponse
+        | NavigationError::ResourceProvider(_)
         | NavigationError::FilePicker(_)
         | NavigationError::Clipboard(_)
         | NavigationError::Storage(_) => 503,
@@ -2276,6 +2294,12 @@ pub struct ExtensionFrame {
 }
 
 pub trait ContentScripts: Send + Sync {
+    fn navigation_revision(&self) -> Option<u64> {
+        None
+    }
+
+    fn on_navigation(&self, _revision: u64, _name: &'static str, _detail: serde_json::Value) {}
+
     fn frame_manifest(&self, _frame: &ExtensionFrame) -> Option<serde_json::Value> {
         None
     }
@@ -4035,6 +4059,22 @@ impl Browser {
         if self.embedding.is_some() {
             request = request.with_top_level(false);
         }
+        let mut observation = if let Some(embedding) = &mut self.embedding {
+            embedding.observation.take().or_else(|| {
+                self.page
+                    .as_ref()?
+                    .runtime
+                    .navigation_watch
+                    .as_ref()
+                    .map(|watch| watch.next(&requested_url))
+            })
+        } else if self.web_mode && self.extension_page.is_none() && requested_url.is_web() {
+            self.content_scripts
+                .as_ref()
+                .and_then(|client| observe::Observer::top(client, &requested_url))
+        } else {
+            None
+        };
         // a reload asks whether the page changed, and going back shows it as it was
         if let HistoryCommit::Traverse { index, .. } = &commit {
             request = request.with_cache_mode(match self.history_index == Some(*index) {
@@ -4069,6 +4109,14 @@ impl Browser {
             }
             Ok(reply)
         });
+        if let (Err(error), Some(watch)) = (&loaded, &mut observation) {
+            watch.fail(match error {
+                NavigationError::ResourceNotFound(_) => "net::ERR_FILE_NOT_FOUND",
+                NavigationError::EmptyResponse => "net::ERR_EMPTY_RESPONSE",
+                NavigationError::HttpStatus { .. } => "net::ERR_HTTP_RESPONSE_CODE_FAILURE",
+                _ => "net::ERR_FAILED",
+            });
+        }
         let LoadedResource { url, resource } = match loaded {
             Ok(resource) => resource,
             Err(NavigationError::ResourceNotFound(path)) => {
@@ -4086,7 +4134,9 @@ impl Browser {
                 self.commit_new_document(requested_url, commit);
                 return Ok(NavigationStatus::ErrorPage { status });
             }
-            Err(error @ NavigationError::ResourceProvider(_)) => {
+            Err(
+                error @ (NavigationError::EmptyResponse | NavigationError::ResourceProvider(_)),
+            ) => {
                 self.install_error_page(&requested_url, 503, &error.to_string());
                 self.commit_new_document(requested_url, commit);
                 return Ok(NavigationStatus::ErrorPage { status: 503 });
@@ -4108,8 +4158,18 @@ impl Browser {
         let loaded = LoadedResource { url, resource };
         match self.keeps_page(&loaded, &response, commit.state_mut().referrer()) {
             Ok(true) => {}
-            Ok(false) => return Ok(NavigationStatus::Loaded),
+            Ok(false) => {
+                if let Some(embedding) = &mut self.embedding
+                    && embedding.returned.is_some()
+                {
+                    embedding.observation = observation;
+                }
+                return Ok(NavigationStatus::Loaded);
+            }
             Err(refused) => {
+                if let Some(watch) = &mut observation {
+                    watch.fail("net::ERR_BLOCKED_BY_RESPONSE");
+                }
                 self.install_error_page(&loaded.url, 403, &refused);
                 self.commit_new_document(loaded.url, commit);
                 return Ok(NavigationStatus::ErrorPage { status: 403 });
@@ -4379,6 +4439,20 @@ impl Browser {
         });
         runtime.hold_unparsed(&blocking_nodes);
         layout_inputs.borrow_mut().unparsed_sheets = Some(parser);
+        if let Some(mut watch) = observation {
+            let (transition, back) = match &commit {
+                HistoryCommit::Traverse { index, .. } if self.history_index == Some(*index) => {
+                    ("reload", false)
+                }
+                HistoryCommit::Traverse { .. } => ("typed", true),
+                _ if request.method() == "POST" => ("form_submit", false),
+                _ if redirect_depth != 0 => ("link", false),
+                _ => ("typed", false),
+            };
+            watch.commit(url.to_string(), transition, back);
+            runtime.content_document_id = Some(watch.document.clone());
+            runtime.navigation_watch = Some(watch);
+        }
         runtime.load_document_frames();
         if let HistoryCommit::Traverse { state, .. } = &commit {
             runtime
@@ -7881,6 +7955,7 @@ impl Browser {
             NavigationRequest::Open {
                 reference,
                 background,
+                document,
             } => {
                 if self.web_mode {
                     let trimmed = reference.trim();
@@ -7896,11 +7971,7 @@ impl Browser {
                             .and_then(|base| base.resolve(trimmed).ok())
                             .map(|url| url.to_string())
                             .unwrap_or_else(|| trimmed.to_string());
-                        if background {
-                            opener.open_in_background(&target);
-                        } else {
-                            opener.open(&target);
-                        }
+                        opener.open_from(document.as_deref(), &target, background);
                     }
                 } else if outside_app(&reference)
                     && let Some(opener) = &self.link_opener
@@ -7946,6 +8017,9 @@ impl Browser {
             page.runtime
                 .restore_history_entry(&url, state)
                 .map_err(|error| NavigationError::Script(error.to_string()))?;
+            if let Some(watch) = &mut page.runtime.navigation_watch {
+                watch.history(&url, true);
+            }
             let intercepted = page
                 .runtime
                 .finish_traversal(current)

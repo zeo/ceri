@@ -1598,6 +1598,9 @@ impl ScriptRuntime {
         self.load_times.content_start = self.load_times.interactive.max(self.clock as f64);
         self.note_load_times();
         self.dispatch_event(document, "DOMContentLoaded")?;
+        if let Some(watch) = &mut self.navigation_watch {
+            watch.parsed();
+        }
         self.drain_microtasks()?;
         self.load_times.content_end = self.load_times.content_start.max(self.clock as f64);
         self.note_load_times();
@@ -1672,6 +1675,9 @@ impl ScriptRuntime {
         self.load_times.load_start = complete;
         self.note_load_times();
         self.fire(ListenerTarget::Window, "load", HostEventFields::default())?;
+        if let Some(watch) = &mut self.navigation_watch {
+            watch.completed();
+        }
         self.load_times.load_end = complete.max(self.clock as f64);
         self.note_load_times();
         self.fire(
@@ -3299,10 +3305,7 @@ impl ScriptRuntime {
         {
             let href = self.document.borrow().link_reference(node);
             if let Some(url) = href.and_then(|href| self.resolve_document_url(&href)) {
-                self.queue_navigation(NavigationRequest::Open {
-                    reference: url.to_string(),
-                    background: true,
-                });
+                self.open_in_tab(url.to_string(), true, self.frame_of_node(node));
                 handled = true;
             }
         }

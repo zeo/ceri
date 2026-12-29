@@ -60,6 +60,7 @@ pub(crate) struct OpenedWindow {
     // the window whose code opened it
     pub(crate) from: Rc<WindowLink>,
     pub(crate) request: WindowRequest,
+    pub(crate) document: Option<String>,
 }
 
 impl FarSide {
@@ -302,10 +303,7 @@ impl ScriptRuntime {
         let on = |name: &str| feature(name).is_some_and(|value| !matches!(value, "no" | "0"));
         if !self.hands_back_windows || on("noopener") || on("noreferrer") {
             if !blank {
-                self.queue_navigation(NavigationRequest::Open {
-                    reference,
-                    background: false,
-                });
+                self.open_in_tab(reference, false, self.script_frame());
             }
             return Ok(Value::Null);
         }
@@ -361,8 +359,12 @@ impl ScriptRuntime {
                 height: height as f32,
             }),
         };
-        self.opened_windows
-            .push(OpenedWindow { far, from, request });
+        self.opened_windows.push(OpenedWindow {
+            far,
+            from,
+            request,
+            document: self.navigation_document(self.script_frame()),
+        });
         Ok(self.window_of(&window))
     }
 
