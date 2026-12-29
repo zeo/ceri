@@ -729,12 +729,18 @@ fn programmatic_injection_reuses_the_extension_world_and_waits_for_promises() {
         .push("({n: count, id: chrome.runtime.id})".into());
     let first = inject(&mut browser, request).unwrap();
     let id = first[0]["documentId"].as_str().unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(
+        id.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+    );
+    assert_ne!(id, "00000000000000000000000000000000");
     assert_eq!(
         first,
         serde_json::json!([{"frameId":0,"documentId":id,"result":{"n":3,"id":PACKAGE}}])
     );
     let mut delayed = injection("new Promise(r => setTimeout(() => r(++count), 40))");
-    delayed.document_id = Some(id.into());
+    delayed.document_id = Some(id.to_ascii_lowercase());
     let (send, receive) = std::sync::mpsc::channel();
     browser.inject_script(delayed, move |reply| send.send(reply).unwrap());
     assert!(receive.try_recv().is_err());
@@ -1793,7 +1799,7 @@ fn isolated_scripts_receive_messages_only_for_their_live_document() {
     browser.reload().unwrap();
     let second = mail.clients.lock().unwrap().pop().unwrap();
     assert_ne!(first.document_id, second.document_id);
-    assert_eq!(second.document_id.len(), 36);
+    assert_eq!(second.document_id.len(), 32);
     assert!(!send(6, "read"));
     browser.advance_time(16).unwrap();
     assert!((second.message)(json!({"id":6,"message":"async"})));

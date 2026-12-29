@@ -1,6 +1,12 @@
 use super::*;
 use crate::{Capabilities, ContentScript, ContentScripts, Grant, ScriptTiming};
 
+pub(crate) fn new_document_id() -> String {
+    let mut id = random_uuid().replace('-', "");
+    id.make_ascii_uppercase();
+    id
+}
+
 pub(crate) fn extension_address(reference: &str) -> Option<String> {
     const PREFIX: &str = "chrome-extension://";
     let reference = reference.trim();
@@ -202,7 +208,7 @@ impl ScriptRuntime {
             frame.entry.host(),
             provider,
             frame.revision,
-            &random_uuid(),
+            &new_document_id(),
             Some(frame),
         )
     }
@@ -480,7 +486,7 @@ impl ScriptRuntime {
             id,
             provider,
             self.content_revision,
-            self.content_document_id.get_or_insert_with(random_uuid),
+            self.content_document_id.get_or_insert_with(new_document_id),
             None,
         )?;
         self.content_worlds.push(ContentWorld {
@@ -501,10 +507,12 @@ impl ScriptRuntime {
         let _heap = heap::enter(self.heap_id);
         let id = self
             .content_document_id
-            .get_or_insert_with(random_uuid)
+            .get_or_insert_with(new_document_id)
             .clone();
         if self.location.borrow().to_string() != injection.url
-            || injection.document_id.is_some_and(|target| target != id)
+            || injection
+                .document_id
+                .is_some_and(|target| !target.eq_ignore_ascii_case(&id))
         {
             return reply(Err("The target document is no longer active.".into()));
         }
