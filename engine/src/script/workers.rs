@@ -228,6 +228,7 @@ impl ExtensionWorker {
                 | "permissions.added"
                 | "permissions.removed"
                 | "alarm"
+                | "idle"
         ) {
             return Err(runtime_error("unknown extension worker event"));
         }

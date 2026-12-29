@@ -5,6 +5,7 @@
     allow(dead_code, unused_imports)
 )]
 
+mod activity;
 pub mod assets;
 #[cfg(target_os = "linux")]
 pub mod atspi;
@@ -52,6 +53,7 @@ mod update;
 #[cfg(feature = "media")]
 mod video;
 
+pub use activity::{Activity, ActivityMonitor};
 pub use ceri_engine::{
     APP_ORIGIN, AccessibilityDiff, AnalyserTap, AudioDecoderConfig, AudioDecoderQueue,
     AudioDecoderSupport, AudioEncoderConfig, AudioEncoderHost, AudioEncoderSupport, AudioGraph,

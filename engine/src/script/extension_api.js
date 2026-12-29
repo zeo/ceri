@@ -436,6 +436,7 @@
 
     const tabEvents = new Map();
     const navigationEvents = new Map();
+    const idleListeners = new Set();
     function watchTabs() {
         const names = [];
         for (const [name, listeners] of tabEvents) {
@@ -447,6 +448,7 @@
                 break;
             }
         }
+        if (idleListeners.size) names.push("idle");
         emit("tabs.watch", names);
     }
     for (const name of ["onCreated", "onUpdated", "onMoved", "onActivated", "onHighlighted", "onRemoved"]) {
@@ -460,6 +462,22 @@
         if (listeners) fire(listeners, ...args);
     });
 
+    if (manifest.permissions?.includes("idle")) {
+        const interval = seconds =>
+            Number.isInteger(seconds) && seconds >= 15 && seconds <= 2147483647 ? seconds : undefined;
+        chrome.idle = {
+            IdleState: { ACTIVE: "active", IDLE: "idle", LOCKED: "locked" },
+            queryState: method("idle.queryState", interval),
+            setDetectionInterval(seconds) {
+                if (arguments.length !== 1 || interval(seconds) === undefined) {
+                    throw new TypeError("Invalid arguments for idle.setDetectionInterval");
+                }
+                invoke("idle.setDetectionInterval", seconds).catch(error => console.error(error.message));
+            },
+            onStateChanged: event(idleListeners, watchTabs)
+        };
+        listen("idle", event => fire(idleListeners, event.payload));
+    }
     if (manifest.permissions?.includes("webNavigation")) {
         function frame(input, all = false) {
             if (!input || typeof input !== "object" || Array.isArray(input)) return;

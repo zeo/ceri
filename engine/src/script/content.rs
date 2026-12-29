@@ -84,6 +84,9 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
             "alarms.getAll",
         ]);
     }
+    if has("idle") {
+        commands.extend(["idle.queryState", "idle.setDetectionInterval"]);
+    }
     if has("webNavigation") {
         commands.extend(["webNavigation.getAllFrames", "webNavigation.getFrame"]);
     }
