@@ -34903,21 +34903,23 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         }
         return;
     }
-    if style.position.is_out_of_flow() {
-        if let Some(target) = split.as_deref_mut() {
-            target.push_positioned(input.node, &style, &input.parent, line);
+    if style.display != Display::Contents {
+        if style.position.is_out_of_flow() {
+            if let Some(target) = split.as_deref_mut() {
+                target.push_positioned(input.node, &style, &input.parent, line);
+            }
+            return;
         }
-        return;
-    }
-    if style.float != Float::None && !style.position.is_out_of_flow() {
-        place_float(input, &style, line);
-        return;
-    }
-    if !style.display.is_inline_level()
-        && let Some(target) = split.as_deref_mut()
-    {
-        target.place_block(input.node, style, momentary, &input.parent, text, line);
-        return;
+        if style.float != Float::None {
+            place_float(input, &style, line);
+            return;
+        }
+        if !style.display.is_inline_level()
+            && let Some(target) = split.as_deref_mut()
+        {
+            target.place_block(input.node, style, momentary, &input.parent, text, line);
+            return;
+        }
     }
     if matches!(
         style.display,
@@ -34958,8 +34960,8 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         (line_height, above),
         (font_size, line_height),
     ) {
+        _ if style.display == Display::Contents => context.raise,
         LineShift::Raise(raise) => raise,
-        LineShift::Top | LineShift::Bottom if style.display == Display::Contents => context.raise,
         LineShift::Top | LineShift::Bottom => 0.0,
     };
     let child_parent = parent.child(&style, font_size, style.opacity * parent.opacity);
@@ -47687,6 +47689,39 @@ mod tests {
         let p = find_box_by_node(&result.root, doc.find_element_by_id("p").unwrap())
             .expect("p box should exist");
         assert_eq!(p.text[0].color, Color::opaque(255, 0, 0));
+    }
+
+    #[test]
+    fn contents_inside_a_link_shares_the_line_and_has_no_box_of_its_own() {
+        let doc = Document::parse_markup(
+            r#"<body><p id="line">See <a id="link" href="/terms"><span id="flat">Terms</span></a> here</p></body>"#,
+        ).unwrap();
+        let id = |name| doc.find_element_by_id(name).unwrap();
+        for placement in [
+            "",
+            "position: absolute",
+            "float: left",
+            "vertical-align: 40px",
+        ] {
+            let css = format!(
+                "p {{ font-size: 14px; line-height: 20px; text-align: center }}
+                a {{ white-space: nowrap }}
+                #flat {{ display: contents; padding: 8px; {placement} }}"
+            );
+            let result = layout(
+                &doc,
+                &Stylesheet::parse(&css).unwrap(),
+                Size {
+                    width: 500.0,
+                    height: 100.0,
+                },
+            );
+            let line = find_box_by_node(&result.root, id("line")).unwrap();
+            assert_eq!(line.rect.height, 20.0, "{placement}");
+            assert!(result.find_node_boxes(id("flat")).is_empty(), "{placement}");
+            let hit = result.hit_test(250.0, line.rect.y + 10.0).unwrap();
+            assert!(doc.is_inclusive_ancestor(id("link"), hit), "{placement}");
+        }
     }
 
     #[test]
