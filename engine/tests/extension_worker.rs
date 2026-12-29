@@ -959,10 +959,53 @@ fn action_methods_route_badges_titles_and_tab_overrides_to_the_host() {
 }
 
 #[test]
+fn action_icons_snapshot_packaged_paths_and_canvas_pixels() {
+    let code = "
+        chrome.runtime.onMessage.addListener(async () => {
+            const a = chrome.action;
+            const path = {16:'small.png', 32:'/large.png'};
+            const request = a.setIcon({path, tabId:7});
+            path[32] = 'changed.png';
+            await request;
+            await a.setIcon({path:'./plain.png', tabId:null});
+            const data = new Uint8ClampedArray([40,90,170,255]);
+            const pix = new ImageData(data,1,1);
+            const painting = a.setIcon({imageData:pix, path:'other.png'});
+            data[0] = 0;
+            await painting;
+            return await new Promise(resolve => {
+                const imageData = {16:pix, 32:{width:1,height:1,data:[20,40,60,55]}};
+                a.setIcon({imageData,tabId:8}, function(){resolve(arguments.length)});
+            });
+        });";
+    let (mut worker, host) = start(&[("worker.js", code)], false, json!({"action": {}})).unwrap();
+    message(&mut worker, 1, "set");
+    assert_eq!(host.responses.take(), [json!({"id":1, "value":0})]);
+    assert_eq!(
+        Value::Array(host.actions.take()),
+        json!([
+            ["action.setIcon", {"tabId":7,"paths":["/large.png","small.png"]}],
+            ["action.setIcon", {"paths":["./plain.png"]}],
+            ["action.setIcon", {"imageData":{"width":1,"height":1,"data":"KFqq/w=="}}],
+            ["action.setIcon", {"tabId":8,"imageData":{"width":1,"height":1,"data":"FCg8Nw=="}}],
+        ])
+    );
+}
+
+#[test]
 fn invalid_action_arguments_throw_before_reaching_the_host() {
     let code = "
         const a = chrome.action;
         const invalid = [
+            () => a.setIcon({}),
+            () => a.setIcon({path: {}}),
+            () => a.setIcon({path: 10}),
+            () => a.setIcon({path: 'x', extra: 1}),
+            () => a.setIcon({path: 'x', tabId: -1}),
+            () => a.setIcon({imageData: null}),
+            () => a.setIcon({imageData: {width: 1, height: 2, data: [1,2,3,4]}}),
+            () => a.setIcon({imageData: {width: 257, height: 1, data: []}}),
+            () => a.setIcon({imageData: {width: 2, height: 1, data: null}}),
             () => a.getTitle(),
             () => a.getTitle({extra: true}),
             () => a.getBadgeText({tabId: -1}),

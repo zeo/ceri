@@ -422,7 +422,7 @@ pub use host::{
     PrintProvider, RegionPress, SharedAccessibility, Toggle, diff_accessibility_snapshots,
     encode_pdf,
 };
-pub use image::{decode_rgba, icon_png, rasterize_icon};
+pub use image::{decode_base64, decode_rgba, icon_png, rasterize_icon};
 #[cfg(feature = "media")]
 pub use microphone::{
     MicrophoneError, MicrophoneInfo, MicrophoneInput, MicrophoneSound, Microphones,

@@ -90,6 +90,7 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
             "action.getBadgeBackgroundColor",
             "action.setBadgeTextColor",
             "action.getBadgeTextColor",
+            "action.setIcon",
             "action.setTitle",
             "action.getTitle",
             "action.enable",

@@ -482,6 +482,59 @@
                 return payload;
             };
         }
+        function icon(input) {
+            if (!input || typeof input !== "object" || Array.isArray(input)) return;
+            let tabId, path, imageData;
+            for (const key of Object.keys(input)) {
+                if (key === "tabId") tabId = input[key];
+                else if (key === "path") path = input[key];
+                else if (key === "imageData") imageData = input[key];
+                else return;
+            }
+            const payload = tab(tabId);
+            if (!payload) return;
+            if (path != null && typeof path !== "string" && typeof path !== "object") return;
+            const pixels = imageData != null;
+            const source = pixels ? imageData : path;
+            if (!pixels && typeof source === "string") {
+                payload.paths = Object.setPrototypeOf([source], null);
+                return payload;
+            }
+            if (!source || typeof source !== "object" || Array.isArray(source)) return;
+            const single = pixels && "data" in source;
+            const keys = single ? ["32"] : Object.keys(source);
+            if (!keys.length || keys.length > 16) return;
+            const paths = [];
+            let closest = Infinity, chosen;
+            for (const key of keys) {
+                const value = single ? source : source[key];
+                const distance = Math.abs(Number(key) - 32);
+                if (pixels) {
+                    if (!value || typeof value !== "object") return;
+                    const {width, height, data} = value;
+                    if (!Number.isInteger(width) || !Number.isInteger(height) ||
+                        width < 1 || height < 1 || width > 256 || height > 256 ||
+                        !data || data.length !== width * height * 4) return;
+                    if (!chosen || distance < closest) chosen = {width, height, data};
+                } else {
+                    if (distance < closest) paths.unshift(String(value));
+                    else paths.push(String(value));
+                }
+                if (distance < closest) closest = distance;
+            }
+            if (pixels) {
+                const {width, height, data} = chosen;
+                const bytes = new Uint8ClampedArray(width * height * 4);
+                bytes.set(data);
+                payload.imageData = Object.assign(Object.create(null), {
+                    width, height, data: new Uint8Array(bytes.buffer).toBase64()
+                });
+            } else {
+                payload.paths = Object.setPrototypeOf(paths, null);
+            }
+            return payload;
+        }
+
         const query = details();
         const color = details("color");
         chrome.action = {
@@ -494,6 +547,7 @@
             getBadgeBackgroundColor: method("action.getBadgeBackgroundColor", query),
             setBadgeTextColor: method("action.setBadgeTextColor", color),
             getBadgeTextColor: method("action.getBadgeTextColor", query),
+            setIcon: method("action.setIcon", icon),
             setTitle: method("action.setTitle", details("title")),
             getTitle: method("action.getTitle", query),
             enable: method("action.enable", tab),
