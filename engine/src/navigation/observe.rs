@@ -12,7 +12,7 @@ enum Stage {
 }
 
 pub(crate) struct Observer {
-    provider: Arc<dyn ContentScripts>,
+    pub(crate) provider: Arc<dyn ContentScripts>,
     frame: u64,
     parent: Option<(u64, String)>,
     pub(crate) document: String,
@@ -22,6 +22,17 @@ pub(crate) struct Observer {
 }
 
 impl Observer {
+    pub(crate) fn loading_child(&self) -> Option<super::ScriptFrame> {
+        if self.parent.is_none() || self.stage != Stage::Committed {
+            return None;
+        }
+        Some(super::ScriptFrame {
+            frame_id: u32::try_from(self.frame).ok()?,
+            document_id: self.document.clone(),
+            url: self.url.clone(),
+        })
+    }
+
     pub(crate) fn matches(&self, frame: &super::ScriptFrame) -> bool {
         self.frame == u64::from(frame.frame_id)
             && self.document == frame.document_id

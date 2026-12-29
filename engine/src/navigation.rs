@@ -2265,6 +2265,10 @@ pub struct ScriptFrame {
     pub url: String,
 }
 
+impl ScriptFrame {
+    pub const MAX_CHILD_WORLDS: usize = 128;
+}
+
 pub struct ScriptInjection {
     pub extension_id: String,
     pub revision: u64,
@@ -2336,6 +2340,17 @@ pub trait ContentScripts: Send + Sync {
     }
 
     fn for_page(&self, url: &AppUrl) -> (u64, Vec<ContentScript>);
+
+    fn for_child(
+        &self,
+        _top: &AppUrl,
+        _site: &AppUrl,
+        _address: &str,
+        _revision: u64,
+    ) -> Vec<ContentScript> {
+        Vec::new()
+    }
+
     fn revision(&self) -> u64;
 
     fn injection_manifest(
@@ -3403,10 +3418,10 @@ impl Browser {
             return false;
         }
         inputs.borrow_mut().unparsed_sheets = None;
+        runtime.run_content_scripts(ScriptTiming::Idle);
         if let Err(error) = runtime.schedule_page_load() {
             runtime.report(format!("page load events failed: {error}"));
         }
-        runtime.run_content_scripts(ScriptTiming::Idle);
         true
     }
 
@@ -3895,7 +3910,7 @@ impl Browser {
             let mut inputs = page.layout_inputs.borrow_mut();
             let (parsed, _) = page_sheet(
                 &inputs.sheets,
-                &page.document.borrow().content_css,
+                page.document.borrow().content_css(),
                 self.user_stylesheet.as_deref(),
             );
             let merged = Rc::new(parsed);
@@ -4231,16 +4246,27 @@ impl Browser {
             .as_ref()
             .filter(|_| self.web_mode && self.embedding.is_none() && url.is_web())
             .cloned();
-        let (revision, mut extensions) = content_provider
-            .as_ref()
-            .map(|scripts| scripts.for_page(&url))
-            .unwrap_or_default();
+        let (revision, mut extensions) = if let Some(scripts) = &content_provider {
+            scripts.for_page(&url)
+        } else if let (Some(embedding), Some(watch)) = (&self.embedding, &observation)
+            && self.web_mode
+            && self.extension_page.is_none()
+            && url.is_web()
+            && let Some(top) = embedding.link.top().page()
+        {
+            let revision = watch.provider.revision();
+            (
+                revision,
+                watch
+                    .provider
+                    .for_child(&top, &url, &url.to_string(), revision),
+            )
+        } else {
+            (0, Vec::new())
+        };
         if !extensions.is_empty() {
-            document.borrow_mut().content_css = extensions
-                .iter_mut()
-                .flat_map(|script| script.css.drain(..))
-                .map(sealed_sheet)
-                .collect();
+            let root = document.borrow().root();
+            apply_content_css(&mut document.borrow_mut(), root, &mut extensions);
         }
         let (stylesheet_sources, (mut script_sources, blocking_scripts)) = {
             let document = document.borrow();
@@ -4396,7 +4422,7 @@ impl Browser {
         runtime.report_refusals();
         let (parsed_stylesheet, dropped_rules) = page_sheet(
             &sheets,
-            &document.borrow().content_css,
+            document.borrow().content_css(),
             self.user_stylesheet.as_deref(),
         );
         for dropped in dropped_rules {
@@ -4472,7 +4498,6 @@ impl Browser {
             runtime.content_document_id = Some(watch.document.clone());
             runtime.navigation_watch = Some(watch);
         }
-        runtime.load_document_frames();
         if let HistoryCommit::Traverse { state, .. } = &commit {
             runtime
                 .set_history_state(state)
@@ -4485,20 +4510,10 @@ impl Browser {
         // what the page before saves as it is left is there for this one
         self.leave_page_for_another(&around);
         runtime.begin_loading();
-        if !extensions.is_empty()
-            && let Some(provider) = self.content_scripts.as_ref()
-        {
-            runtime.install_content_scripts(extensions, || {
-                self.new_content_world(
-                    document.clone(),
-                    url.clone(),
-                    layout_inputs.clone(),
-                    policy.clone(),
-                    provider,
-                    revision,
-                )
-            });
+        if !extensions.is_empty() {
+            runtime.install_content_scripts(extensions);
         }
+        runtime.load_document_frames();
         let scripts = PageScripts {
             modules: None,
             all: script_sources,
@@ -4646,7 +4661,7 @@ impl Browser {
             }
             let (parsed, _) = page_sheet(
                 &inputs.sheets,
-                &page.document.borrow().content_css,
+                page.document.borrow().content_css(),
                 self.user_stylesheet.as_deref(),
             );
             let merged = Rc::new(parsed);
@@ -4656,35 +4671,6 @@ impl Browser {
                 .as_ref()
                 .map(|css| (SheetIdentity::of(&merged), Some(css.clone())));
         }
-    }
-
-    fn new_content_world(
-        &self,
-        document: Rc<RefCell<Document>>,
-        url: AppUrl,
-        layout_inputs: Rc<RefCell<LayoutInputs>>,
-        policy: PagePolicy,
-        provider: &Arc<dyn ContentScripts>,
-        revision: u64,
-    ) -> Box<ScriptRuntime> {
-        let mut world = self.new_runtime(document, url, None);
-        world.content_provider = Some(provider.clone());
-        world.content_revision = revision;
-        if self.web_mode {
-            world.set_web_policy(policy, self.secure_ancestors());
-        }
-        world.show_address();
-        world.set_layout_inputs(layout_inputs);
-        world.set_socket_waker(self.waker.clone());
-        world.set_viewport_metrics(self.effective_viewport_metrics());
-        world.set_frame_interval(self.frame_interval);
-        world.start_hidden(!self.visible);
-        world.start_focused(self.focused);
-        world.withhold_clipboard();
-        if self.real_time {
-            world.follow_real_time();
-        }
-        world
     }
 
     pub fn evaluate_script(&mut self, source: &str) -> Result<String, String> {
@@ -9060,6 +9046,23 @@ fn sheet_entries(document: &Document) -> impl Iterator<Item = (NodeId, SheetSour
     })
 }
 
+pub(crate) fn apply_content_css(
+    document: &mut Document,
+    root: NodeId,
+    scripts: &mut [ContentScript],
+) -> bool {
+    let sheets: Vec<_> = scripts
+        .iter_mut()
+        .flat_map(|script| script.css.drain(..))
+        .map(sealed_sheet)
+        .collect();
+    if sheets.is_empty() {
+        return false;
+    }
+    document.set_content_css(root, sheets);
+    true
+}
+
 // a sheet's text with whatever it leaves open closed, so that joined to the others in one
 // text it ends where it ends
 fn sealed_sheet(mut text: String) -> String {
@@ -9621,9 +9624,11 @@ pub(crate) fn refresh_stylesheet(
             (!waiting).then_some(source)
         })
         .collect::<Vec<_>>();
+    let first = inputs.sheets_version == u64::MAX;
     inputs.sheets_version = document.version();
     let fonts_changed = document.script_fonts().1 != inputs.fonts_stamp;
-    if inputs.sheets.len() == sources.len()
+    if (!first || document.content_css().is_empty())
+        && inputs.sheets.len() == sources.len()
         && inputs
             .sheets
             .iter()
@@ -9671,7 +9676,7 @@ pub(crate) fn refresh_stylesheet(
         .unparsed_sheets
         .as_ref()
         .and_then(|parser| parser.user_css.as_deref());
-    let (stylesheet, dropped) = page_sheet(&sheets, &document.content_css, user_css);
+    let (stylesheet, dropped) = page_sheet(&sheets, document.content_css(), user_css);
     inputs.notes.extend(
         dropped
             .into_iter()

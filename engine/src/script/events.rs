@@ -1244,7 +1244,9 @@ impl ScriptRuntime {
                 ObjectClass::IndexedDb(ref item) => {
                     item.event_target_id().map(ListenerTarget::Object)
                 }
-                ObjectClass::Proxy(_) => self.frame_target(&object).map(ListenerTarget::Object),
+                ObjectClass::Proxy(ref proxy) => self
+                    .frame_target(&object, proxy)
+                    .map(ListenerTarget::Object),
                 _ => None,
             },
             _ => None,
@@ -1468,6 +1470,9 @@ impl ScriptRuntime {
             ));
         }
         let (capture, once, passive, signal) = self.listener_flags(arguments.get(2))?;
+        if self.detached_window(target).is_some() {
+            return Ok(());
+        }
         let passive = passive.unwrap_or_else(|| self.passive_unless_told(target, &event));
         if signal
             .as_ref()
@@ -2113,10 +2118,12 @@ impl ScriptRuntime {
             let original = source.state.borrow();
             state.dispatching = true;
             state.origin = original.origin;
-            state.target = Some(if matches!(original.target, Some(Value::Document)) {
-                Value::Document
-            } else {
-                self.target_value(path[0])
+            state.target = Some(match &original.target {
+                Some(Value::Document) => Value::Document,
+                Some(Value::Element(node)) if self.shown_document(path[0]) == Some(node.id) => {
+                    self.node_value(node.id)
+                }
+                _ => self.target_value(path[0]),
             });
             state.path = path.iter().map(|&item| self.target_value(item)).collect();
         }
@@ -2163,13 +2170,20 @@ impl ScriptRuntime {
             state.path = path.iter().map(|&item| self.target_value(item)).collect();
         }
         let mut projected = Vec::new();
-        if !self.content_worlds.is_empty()
-            && match target {
-                ListenerTarget::Node(node) => self.frame_of_node(node).is_none(),
-                ListenerTarget::Window => true,
-                ListenerTarget::Object(_) => false,
-            }
-        {
+        let in_world = |item: ListenerTarget, window: Option<u32>| match (item, window) {
+            (ListenerTarget::Object(_), Some(id)) => ListenerTarget::Object(id),
+            _ => item,
+        };
+        if !self.content_worlds.is_empty() {
+            let frame = match target {
+                ListenerTarget::Node(node) => self.frame_of_node(node),
+                ListenerTarget::Window => None,
+                ListenerTarget::Object(id) => {
+                    self.frame_windows.iter().find_map(|(&owner, frame)| {
+                        (frame.target == id && frame.document.is_some()).then_some(owner)
+                    })
+                }
+            };
             let field = match event.interface {
                 "CustomEvent" => Some("detail"),
                 "MessageEvent" => Some("data"),
@@ -2189,8 +2203,28 @@ impl ScriptRuntime {
             };
             for (index, world) in self.content_worlds.iter_mut().enumerate() {
                 let runtime = &mut world.runtime;
+                let window = match frame {
+                    Some(owner) => {
+                        let Some(local) = runtime.frame_windows.get(&owner) else {
+                            continue;
+                        };
+                        Some(local.target)
+                    }
+                    None if matches!(target, ListenerTarget::Object(_)) => continue,
+                    None => None,
+                };
                 let _heap = super::heap::enter(runtime.heap_id);
                 runtime.ready_state.set(self.ready_state.get());
+                let local_path;
+                let path = if window.is_some() {
+                    local_path = path
+                        .iter()
+                        .map(|&item| in_world(item, window))
+                        .collect::<Vec<_>>();
+                    &local_path
+                } else {
+                    &path
+                };
                 if !path.iter().any(|item| {
                     runtime.event_listeners.get(item).is_some_and(|listeners| {
                         listeners
@@ -2212,13 +2246,13 @@ impl ScriptRuntime {
                     let value = event.field(name).unwrap_or(Value::Null);
                     payload = Some(clone_in(&value, context).unwrap_or(CloneValue::Null));
                 }
-                let copy = runtime.project_event(event, &path, field.zip(payload.as_ref()));
+                let copy = runtime.project_event(event, path, field.zip(payload.as_ref()));
                 if let Some(link) = source {
                     copy.set_field("source", runtime.window_of(link));
                 }
                 let base = runtime.temp_roots.len();
                 runtime.temp_roots.push(Value::Event(copy.clone()));
-                projected.push((index, copy, base));
+                projected.push((index, copy, base, window));
             }
         }
         let inhibit_gc = event.interface == "MediaQueryListEvent";
@@ -2254,7 +2288,7 @@ impl ScriptRuntime {
                 if !capture {
                     order.push((0, None));
                 }
-                let mut collect = |runtime: &Self, world| {
+                let mut collect = |runtime: &Self, world, item| {
                     if let Some(listeners) = runtime.event_listeners.get(&item) {
                         order.extend(
                             listeners
@@ -2266,9 +2300,13 @@ impl ScriptRuntime {
                         );
                     }
                 };
-                collect(self, None);
-                for (slot, (index, _, _)) in projected.iter().enumerate() {
-                    collect(&self.content_worlds[*index].runtime, Some(slot));
+                collect(self, None, item);
+                for (slot, (index, _, _, window)) in projected.iter().enumerate() {
+                    collect(
+                        &self.content_worlds[*index].runtime,
+                        Some(slot),
+                        in_world(item, *window),
+                    );
                 }
                 order.sort_unstable_by_key(|entry| entry.0);
                 let mut heard = false;
@@ -2288,7 +2326,7 @@ impl ScriptRuntime {
                         )?;
                         continue;
                     };
-                    let (index, copy, _) = &projected[slot];
+                    let (index, copy, _, window) = &projected[slot];
                     let runtime = &mut self.content_worlds[*index].runtime;
                     let _heap = super::heap::enter(runtime.heap_id);
                     {
@@ -2297,8 +2335,14 @@ impl ScriptRuntime {
                         state.stop = source.stop;
                         state.canceled = source.canceled;
                     }
-                    match runtime.invoke_listeners(copy, item, phase, capture, &event_type, orders)
-                    {
+                    match runtime.invoke_listeners(
+                        copy,
+                        in_world(item, *window),
+                        phase,
+                        capture,
+                        &event_type,
+                        orders,
+                    ) {
                         Ok(invoked) => heard |= invoked,
                         Err(error) => runtime.report_exception(error),
                     }
@@ -2335,7 +2379,7 @@ impl ScriptRuntime {
             self.gc_inhibit -= 1;
         }
         event.finish_dispatch();
-        for (index, copy, base) in projected {
+        for (index, copy, base, _) in projected {
             let runtime = &mut self.content_worlds[index].runtime;
             let _heap = super::heap::enter(runtime.heap_id);
             copy.state.borrow_mut().canceled = event.canceled();
@@ -3075,7 +3119,11 @@ impl ScriptRuntime {
                 "The event is already being dispatched.",
             )));
         }
-        self.dispatch(&event, target)?;
+        if let Some(window) = self.detached_window(target) {
+            event.state.borrow_mut().target = Some(Value::Object(window));
+        } else {
+            self.dispatch(&event, target)?;
+        }
         Ok(Value::Bool(!event.canceled()))
     }
 

@@ -880,7 +880,7 @@ pub struct Document {
     // the same changes for custom element reactions, recorded once an element is defined
     element_changes: Option<Vec<MutationEntry>>,
     content_security_policy: Rc<crate::csp::Policies>,
-    pub(crate) content_css: Vec<String>,
+    content_css: HashMap<NodeId, Vec<String>>,
     meta_referrers: RefCell<MetaReferrers>,
     // the policies of the documents in frames, by their roots
     frame_policies: HashMap<NodeId, Rc<crate::csp::Policies>>,
@@ -1143,7 +1143,7 @@ impl Document {
             content_journals: LiveReferences(Vec::new()),
             element_changes: None,
             content_security_policy: Rc::default(),
-            content_css: Vec::new(),
+            content_css: HashMap::default(),
             meta_referrers: RefCell::default(),
             frame_policies: HashMap::default(),
             blocked_styles: HashSet::default(),
@@ -2598,6 +2598,16 @@ impl Document {
         Some(result)
     }
 
+    pub(crate) fn content_css(&self) -> &[String] {
+        self.content_css
+            .get(&self.root())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn set_content_css(&mut self, root: NodeId, sheets: Vec<String>) {
+        self.content_css.insert(root, sheets);
+    }
+
     pub(crate) fn content_security_policy(&self) -> &Rc<crate::csp::Policies> {
         if self.frame_policies.is_empty() {
             return &self.content_security_policy;
@@ -3673,6 +3683,7 @@ impl Document {
             self.parsed_forms.remove(&node);
             self.quirks_documents.remove(&node);
             self.frame_policies.remove(&node);
+            self.content_css.remove(&node);
             self.preferred_sheet_titles.borrow_mut().remove(&node);
             if let Some(root) = self.shadow_roots.remove(&node) {
                 self.shadow_hosts.remove(&root);

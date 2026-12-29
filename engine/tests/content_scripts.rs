@@ -2519,6 +2519,454 @@ fn extension_navigation_identifies_the_document_that_opens_a_tab() {
 }
 
 #[test]
+fn an_embedded_script_does_not_give_the_page_its_extension_resources() {
+    struct Pages;
+    impl ResourceProvider for Pages {
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            let html = if url.host() == "example.test" {
+                r#"<script>var messages=[];addEventListener('message', e=>messages.push(e.data))</script>
+                   <iframe src="https://other.test/next"></iframe>"#
+            } else {
+                r#"<script>
+                    fetch('chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/file.txt')
+                      .then(()=>parent.postMessage('page read','*'),()=>parent.postMessage('page denied','*'));
+                </script>"#
+            };
+            Ok(Some(Resource::new("text/html", html.as_bytes())))
+        }
+    }
+    impl ContentScripts for Pages {
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn navigation_revision(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn for_page(&self, _: &AppUrl) -> (u64, Vec<ContentScript>) {
+            (1, vec![])
+        }
+        fn for_child(&self, _: &AppUrl, _: &AppUrl, _: &str, _: u64) -> Vec<ContentScript> {
+            vec![script(
+                PACKAGE,
+                ScriptTiming::End,
+                r#"
+                fetch(chrome.runtime.getURL("file.txt")).then(r=>r.text()).then(v=>parent.postMessage(v,'*'));
+            "#,
+            )]
+        }
+        fn resource(&self, document: &AppUrl, revision: u64, address: &str) -> Option<Resource> {
+            assert_eq!(document.host(), "other.test");
+            assert_eq!(revision, 1);
+            assert_eq!(address, format!("chrome-extension://{PACKAGE}/file.txt"));
+            Some(Resource::new("text/plain", b"extension read"))
+        }
+    }
+    let mut browser = Browser::with_resource_provider(Default::default(), Rc::new(Pages))
+        .with_web_mode(true)
+        .with_content_scripts(Arc::new(Pages));
+    browser.navigate("https://example.test/").unwrap();
+    for _ in 0..8 {
+        browser.advance_time(16).unwrap();
+    }
+    assert_eq!(
+        browser
+            .evaluate_script("messages.sort().join(',')")
+            .unwrap(),
+        "extension read,page denied"
+    );
+}
+
+#[test]
+fn extension_styles_are_scoped_to_the_matching_document() {
+    struct Styles;
+    fn style(width: u32) -> ContentScript {
+        ContentScript {
+            js: vec![],
+            css: vec![format!("body {{ padding-right: {width}px !important }}")],
+            ..script("reader", ScriptTiming::Start, "")
+        }
+    }
+    impl ContentScripts for Styles {
+        fn for_page(&self, _: &AppUrl) -> (u64, Vec<ContentScript>) {
+            (1, vec![style(31)])
+        }
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn navigation_revision(&self) -> Option<u64> {
+            Some(self.revision())
+        }
+        fn for_child(
+            &self,
+            _: &AppUrl,
+            site: &AppUrl,
+            address: &str,
+            _: u64,
+        ) -> Vec<ContentScript> {
+            if site.path() == "/next" && address == site.to_string() {
+                vec![style(17)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+    let html = r#"<iframe src="/next"></iframe><iframe srcdoc="<style>body{color:red}</style><body>inline"></iframe>"#;
+    let mut browser = Browser::with_resource_provider(Default::default(), Rc::new(Site(html)))
+        .with_web_mode(true)
+        .with_content_scripts(Arc::new(Styles));
+    browser.navigate("https://example.test/").unwrap();
+    let widths = "[document,frames[0].document,frames[1].document].map(d=>getComputedStyle(d.body).paddingRight).join(',')";
+    for _ in 0..4 {
+        browser.advance_time(16).unwrap();
+    }
+    assert_eq!(browser.evaluate_script(widths).unwrap(), "31px,17px,0px");
+    browser.evaluate_script("frames[0].document.head.appendChild(document.createElement('style')).textContent = 'body{color:green}'").unwrap();
+    assert_eq!(browser.evaluate_script(widths).unwrap(), "31px,17px,0px");
+    browser
+        .evaluate_script("document.querySelector('iframe').srcdoc = '<body>second'")
+        .unwrap();
+    for _ in 0..4 {
+        browser.advance_time(16).unwrap();
+    }
+    assert_eq!(browser.evaluate_script(widths).unwrap(), "31px,0px,0px");
+}
+
+#[test]
+fn isolated_children_hear_their_own_events_and_messages_with_local_window_identity() {
+    struct Listener;
+    impl ContentScripts for Listener {
+        fn for_page(&self, _: &AppUrl) -> (u64, Vec<ContentScript>) {
+            (1, vec![])
+        }
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn navigation_revision(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn for_child(&self, _: &AppUrl, _: &AppUrl, _: &str, _: u64) -> Vec<ContentScript> {
+            vec![script(
+                "listen",
+                ScriptTiming::Start,
+                r#"
+                const doc=document, data=doc.documentElement.dataset;
+                data.seen='';
+                document.addEventListener('readystatechange', e => {
+                    if (e.target===doc && e.currentTarget===doc) data.seen+=document.readyState+' ';
+                });
+                window.addEventListener('DOMContentLoaded', e=>{
+                    if (e.currentTarget===window && e.target===doc) data.seen+='dom ';
+                });
+                window.addEventListener('load',e=>{
+                    if (e.currentTarget===window && e.target===doc) data.seen+='load ';
+                });
+                window.addEventListener('message',e=>{
+                    if (e.source===parent && e.origin===location.origin) {
+                        data.seen+=e.data.key;
+                        e.data.key='local';
+                        e.source.postMessage(data.seen,'*');
+                    }
+                });
+            "#,
+            )]
+        }
+    }
+    let html = r#"<script>
+        var replies=[];
+        window.onmessage=e=>replies.push([e.source===frames[0], e.data].join(':'));
+        </script>
+        <iframe src="/next"></iframe><iframe srcdoc="<body>sibling"></iframe>"#;
+    let mut browser = Browser::with_resource_provider(Default::default(), Rc::new(Site(html)))
+        .with_web_mode(true)
+        .with_content_scripts(Arc::new(Listener));
+    browser.navigate("https://example.test/").unwrap();
+    for _ in 0..4 {
+        browser.advance_time(16).unwrap();
+    }
+    let seen = "Array.from(document.querySelectorAll('iframe'),f=>f.contentDocument.documentElement.dataset.seen).join(',')";
+    let steps = "interactive dom complete load ";
+    assert_eq!(browser.evaluate_script(seen).unwrap(), [steps; 2].join(","));
+    browser
+        .evaluate_script("frames[0].postMessage({key:'sent'},location.origin)")
+        .unwrap();
+    for _ in 0..4 {
+        browser.advance_time(16).unwrap();
+    }
+    assert_eq!(
+        browser.evaluate_script("replies.join()").unwrap(),
+        format!("true:{steps}sent")
+    );
+    assert_eq!(
+        browser.evaluate_script(seen).unwrap(),
+        format!("{steps}sent,{steps}")
+    );
+}
+
+#[test]
+fn blank_frame_scripts_start_before_parent_access_and_do_not_repeat_on_open() {
+    struct Early;
+    impl ContentScripts for Early {
+        fn for_page(&self, _: &AppUrl) -> (u64, Vec<ContentScript>) {
+            (1, vec![])
+        }
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn navigation_revision(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn for_child(&self, _: &AppUrl, _: &AppUrl, url: &str, _: u64) -> Vec<ContentScript> {
+            if url != "about:blank" {
+                return vec![];
+            }
+            let mut first = script(
+                "first",
+                ScriptTiming::Start,
+                r#"
+                globalThis.starts=(globalThis.starts||0)+1;
+                parent.events.push("start " + document.readyState);
+                if (parent.chain && parent.chain < 12) {
+                    parent.chain++;
+                    parent.document.body.append(parent.document.createElement("iframe"));
+                }
+            "#,
+            );
+            first.main_world = true;
+            let mut last = script(
+                "first",
+                ScriptTiming::Idle,
+                "parent.events.push('idle ' + starts)",
+            );
+            last.main_world = true;
+            vec![first, last]
+        }
+    }
+    let html = r#"<script>var events=[]</script><iframe id="box"></iframe>
+        <script>
+          events.push("parent");
+          var doc=document.getElementById("box").contentDocument;
+          events.push("access " + doc.defaultView.starts);
+          doc.open();
+          doc.write("<script>parent.events.push('inline ' + globalThis.starts)<\/script>");
+          doc.close();
+        </script>"#;
+    let mut browser = Browser::with_resource_provider(Default::default(), Rc::new(Site(html)))
+        .with_web_mode(true)
+        .with_content_scripts(Arc::new(Early));
+    browser.navigate("https://example.test/").unwrap();
+    for _ in 0..5 {
+        browser.advance_time(16).unwrap();
+    }
+    assert_eq!(
+        browser.evaluate_script("events.join(',')").unwrap(),
+        "start loading,parent,access 1,inline 1,idle 1"
+    );
+    assert!(
+        browser.console_logs().is_empty(),
+        "{:?}",
+        browser.console_logs()
+    );
+    browser
+        .evaluate_script(
+            r#"
+        events.length=0;
+        var chain=1;
+        const frame=document.createElement("iframe");
+        document.body.append(frame);
+        events.push("parent");
+        frame.remove();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(
+        browser.evaluate_script("events.join(',')").unwrap(),
+        "start loading,parent"
+    );
+    for _ in 0..12 {
+        browser.advance_time(16).unwrap();
+    }
+    assert_eq!(browser.evaluate_script("chain").unwrap(), "12");
+    assert_eq!(
+        browser
+            .evaluate_script("events.filter(x=>x==='idle 1').length")
+            .unwrap(),
+        "11"
+    );
+    assert!(
+        browser.console_logs().is_empty(),
+        "{:?}",
+        browser.console_logs()
+    );
+}
+
+#[test]
+fn a_departing_child_finishes_only_the_scripts_its_window_can_still_run() {
+    struct Change(ScriptTiming);
+    impl ContentScripts for Change {
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn navigation_revision(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn for_page(&self, _: &AppUrl) -> (u64, Vec<ContentScript>) {
+            (1, vec![])
+        }
+        fn for_child(&self, _: &AppUrl, _: &AppUrl, url: &str, _: u64) -> Vec<ContentScript> {
+            if !url.ends_with("/next") {
+                return vec![];
+            }
+            let mut first = script(
+                "reader",
+                self.0,
+                r#"
+                var record=parent.events;
+                record.push(document.readyState);
+                document.addEventListener("DOMContentLoaded",()=>record.push("parsed"));
+                if (parent.removeChildFrame) frameElement.remove();
+                else frameElement.srcdoc="<p>second</p>";
+                record.push(document.readyState);
+            "#,
+            );
+            first.js.push("record.push('next')".into());
+            first.main_world = true;
+            let mut last = script("reader", ScriptTiming::Idle, "record.push('idle')");
+            last.main_world = true;
+            vec![first, last]
+        }
+    }
+    for (timing, remove, expected) in [
+        (ScriptTiming::Start, true, "loading,complete"),
+        (ScriptTiming::Start, false, "loading,complete,next"),
+        (ScriptTiming::End, true, "interactive,complete"),
+        (ScriptTiming::End, false, "interactive,complete,next,idle"),
+    ] {
+        let html = if remove {
+            r#"<script>var events=[],removeChildFrame=true</script><iframe src="/next"></iframe>"#
+        } else {
+            r#"<script>var events=[]</script><iframe src="/next"></iframe>"#
+        };
+        let mut browser = Browser::with_resource_provider(Default::default(), Rc::new(Site(html)))
+            .with_web_mode(true)
+            .with_content_scripts(Arc::new(Change(timing)));
+        browser.navigate("https://example.test/").unwrap();
+        for _ in 0..5 {
+            browser.advance_time(16).unwrap();
+        }
+        assert_eq!(
+            browser.evaluate_script("events.join(',')").unwrap(),
+            expected
+        );
+        assert!(
+            browser.console_logs().is_empty(),
+            "{:?}",
+            browser.console_logs()
+        );
+    }
+}
+
+#[test]
+fn automatic_scripts_follow_each_child_document_and_keep_their_own_globals() {
+    struct Frames;
+    impl ContentScripts for Frames {
+        fn for_page(&self, _: &AppUrl) -> (u64, Vec<ContentScript>) {
+            (self.revision(), vec![])
+        }
+        fn revision(&self) -> u64 {
+            3
+        }
+        fn navigation_revision(&self) -> Option<u64> {
+            Some(self.revision())
+        }
+        fn for_child(
+            &self,
+            top: &AppUrl,
+            site: &AppUrl,
+            address: &str,
+            revision: u64,
+        ) -> Vec<ContentScript> {
+            assert_eq!(top.to_string(), "https://example.test/");
+            assert_eq!(revision, self.revision());
+            if address.starts_with("about:") {
+                assert_eq!(site.to_string(), "https://example.test/");
+            } else {
+                assert_eq!(site.to_string(), address);
+            }
+            if site.host() == "excluded.test" {
+                return Vec::new();
+            }
+            let mut main = script(
+                "reader",
+                ScriptTiming::End,
+                "document.documentElement.dataset.phase += '/' + typeof globalThis.privateCount",
+            );
+            main.main_world = true;
+            vec![
+                script(
+                    "reader",
+                    ScriptTiming::Start,
+                    r#"
+                   globalThis.privateCount=(globalThis.privateCount || 0) + 1;
+                   document.documentElement.dataset.phase=[
+                      document.readyState,!!document.body,chrome.runtime.id,privateCount
+                   ].join(':');
+                "#,
+                ),
+                script(
+                    "reader",
+                    ScriptTiming::End,
+                    r#"
+                   document.documentElement.dataset.phase += '/' + document.readyState + ':' + !!document.body;
+                "#,
+                ),
+                main,
+                script(
+                    "reader",
+                    ScriptTiming::Idle,
+                    r#"
+                   document.documentElement.dataset.phase += '/' + document.readyState + ':' + privateCount;
+                   parent.postMessage(document.documentElement.dataset.phase, '*');
+                "#,
+                ),
+            ]
+        }
+    }
+    let html = r#"<script>var replies=[];addEventListener('message',e=>replies.push(e.data))</script>
+        <iframe src="/next"></iframe><iframe srcdoc="<p>inline</p>"></iframe>
+        <iframe></iframe><iframe src="https://other.test/next"></iframe>
+        <iframe src="https://excluded.test/next"></iframe>"#;
+    let mut browser = Browser::with_resource_provider(Default::default(), Rc::new(Site(html)))
+        .with_web_mode(true)
+        .with_content_scripts(Arc::new(Frames));
+    browser.navigate("https://example.test/").unwrap();
+    let expected = "loading:false:reader:1/interactive:true/undefined/interactive:1";
+    for _ in 0..8 {
+        browser.advance_time(16).unwrap();
+    }
+    assert_eq!(
+        browser
+            .evaluate_script("typeof document.documentElement.dataset.phase")
+            .unwrap(),
+        "undefined"
+    );
+    assert_eq!(browser.evaluate_script("Array.from(document.querySelectorAll('iframe')).slice(0,3).map(f=>f.contentDocument.documentElement.dataset.phase).join(',')").unwrap(),[expected;3].join(","));
+    assert_eq!(
+        browser.evaluate_script("replies.join(',')").unwrap(),
+        [expected; 4].join(",")
+    );
+    browser
+        .evaluate_script("document.querySelector('iframe').srcdoc = '<body>second'")
+        .unwrap();
+    for _ in 0..8 {
+        browser.advance_time(16).unwrap();
+    }
+    assert_eq!(
+        browser.evaluate_script("replies.join(',')").unwrap(),
+        [expected; 5].join(",")
+    );
+}
+
+#[test]
 fn extension_injection_targets_live_documents_across_frame_boundaries() {
     struct Pages;
     impl ResourceProvider for Pages {

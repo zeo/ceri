@@ -3827,7 +3827,7 @@ impl ScriptRuntime {
             ("defaultView", Access::Get) => Value::Window,
             ("readyState", Access::Get) => Value::String(
                 if parsed_document {
-                    "complete"
+                    self.frame_readiness(node)
                 } else {
                     self.ready_state.get()
                 }

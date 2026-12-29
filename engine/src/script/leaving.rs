@@ -136,6 +136,9 @@ impl ScriptRuntime {
             && !std::mem::replace(&mut frame.left, true)
         {
             let (window, root) = (ListenerTarget::Object(frame.target), document.id);
+            if let Err(error) = self.set_frame_readiness(owner, "complete") {
+                self.report_exception(error);
+            }
             self.leave_document(window, root);
         }
     }

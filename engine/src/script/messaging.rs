@@ -601,6 +601,19 @@ impl ScriptRuntime {
         // a message for another origin is dropped, as a browser drops it
         if matches {
             let sender = self.frame_of_realm(self.active_realm);
+            if let Some(page) = self.content_parent.upgrade() {
+                let window = |target: Option<(NodeId, u32)>| match target {
+                    Some((owner, id)) if self.live_frame_target(owner, id) => {
+                        Some(self.frame_windows[&owner].page_window())
+                    }
+                    Some(_) => None,
+                    None => Some(page.clone()),
+                };
+                if let (Some(recipient), Some(source)) = (window(frame), window(sender)) {
+                    recipient.take_message(message, Some(own.clone()), own, source);
+                }
+                return Ok(Value::Undefined);
+            }
             self.queue_delivery(match frame {
                 Some((node, id)) => Destination::Frame(node, id, message, sender),
                 None => Destination::Window(message, sender),

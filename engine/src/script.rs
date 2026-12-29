@@ -1709,6 +1709,7 @@ struct ContentWorld {
 }
 
 struct ContentConnection {
+    _child_world: Option<Rc<()>>,
     bridge: Option<Box<bridge::BridgeState>>,
     events: Arc<Mutex<content::ContentEvents>>,
     channel: Option<Rc<dyn crate::ContentScriptChannel>>,
@@ -1921,6 +1922,7 @@ pub struct ScriptRuntime {
     // the event each running listener was called with, and the realm whose window shows it
     current_events: Vec<(u16, Rc<events::EventRecord>)>,
     image_loads: HashMap<NodeId, images::ImageLoad>,
+    storage_handles: (StorageHandle, StorageHandle),
     content_worlds: Vec<ContentWorld>,
     content_connections: BTreeMap<u16, ContentConnection>,
     content_scripts: Vec<crate::ContentScript>,
@@ -1929,6 +1931,7 @@ pub struct ScriptRuntime {
     pub(crate) content_document_id: Option<String>,
     pub(crate) navigation_watch: Option<Box<crate::navigation::observe::Observer>>,
     is_content_script: bool,
+    starting_child_scripts: bool,
     extension_page: bool,
     content_journal: Option<Rc<RefCell<Vec<crate::dom::MutationEntry>>>>,
     content_insertions: Vec<(NodeId, crate::dom::ScriptSource)>,
@@ -3492,6 +3495,7 @@ impl ScriptRuntime {
             current_events: Vec::new(),
             pictures: pictures::Pictures::default(),
             image_loads: HashMap::default(),
+            storage_handles: (local_storage.clone(), session_storage),
             content_worlds: Vec::new(),
             content_connections: BTreeMap::new(),
             content_scripts: Vec::new(),
@@ -3500,6 +3504,7 @@ impl ScriptRuntime {
             content_document_id: None,
             navigation_watch: None,
             is_content_script: false,
+            starting_child_scripts: false,
             extension_page: false,
             content_journal: None,
             content_insertions: Vec::new(),
@@ -20108,6 +20113,7 @@ impl ScriptRuntime {
             retained_orphans: _,
             orphan_recheck_at: _,
             node_ceiling: _,
+            storage_handles: _,
             content_worlds: _,
             content_connections: _,
             content_scripts: _,
@@ -20116,6 +20122,7 @@ impl ScriptRuntime {
             content_document_id: _,
             navigation_watch: _,
             is_content_script: _,
+            starting_child_scripts: _,
             extension_page: _,
             content_journal: _,
             content_insertions: _,

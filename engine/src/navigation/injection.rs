@@ -148,11 +148,10 @@ impl Browser {
         manifest: &serde_json::Value,
         reply: &mut Option<Reply>,
     ) {
-        let Some(page) = self.page.as_ref() else {
+        let Some(page) = self.page.as_mut() else {
             return;
         };
         if !page.runtime.has_script_frame(frame) {
-            let page = self.page.as_mut().unwrap();
             for embedded in page.embedded.get_mut().values_mut() {
                 embedded
                     .browser_mut()
@@ -163,19 +162,7 @@ impl Browser {
             }
             return;
         }
-        let world = (!injection.main_world
-            && !page.runtime.has_content_world(&injection.extension_id))
-        .then(|| {
-            self.new_content_world(
-                page.document.clone(),
-                self.current_url.clone().unwrap(),
-                page.layout_inputs.clone(),
-                page.runtime.policy.clone(),
-                provider,
-                injection.revision,
-            )
-        });
-        let runtime = &mut self.page.as_mut().unwrap().runtime;
-        runtime.inject_script(injection, frame, world, manifest, reply.take().unwrap());
+        page.runtime
+            .inject_script(injection, frame, provider, manifest, reply.take().unwrap());
     }
 }

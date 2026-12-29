@@ -68,6 +68,7 @@ pub(crate) struct WindowLink {
     page: RefCell<Option<AppUrl>>,
     pub(super) policy: RefCell<PagePolicy>,
     frames: RefCell<Vec<Rc<WindowLink>>>,
+    child_worlds: std::cell::OnceCell<Rc<()>>,
     inbox: RefCell<VecDeque<Posted>>,
     // where another window sent it, and the referrer to tell there
     sent_to: RefCell<Option<(String, String)>>,
@@ -452,6 +453,12 @@ impl ScriptRuntime {
         self.clipboard_withheld = true;
     }
 
+    pub(super) fn reserve_child_world(&self) -> Option<Rc<()>> {
+        let top = self.page_link().top();
+        let worlds = top.child_worlds.get_or_init(Rc::default);
+        (Rc::strong_count(worlds) <= crate::ScriptFrame::MAX_CHILD_WORLDS).then(|| worlds.clone())
+    }
+
     fn page_link(&self) -> Rc<WindowLink> {
         self.content_parent
             .upgrade()
@@ -477,7 +484,7 @@ impl ScriptRuntime {
             return Value::Window;
         }
         if let Some(frame) =
-            (self.frame_windows.values()).find(|frame| Rc::ptr_eq(&frame.link, link))
+            (self.frame_windows.values()).find(|frame| Rc::ptr_eq(&frame.page_window(), link))
         {
             return Value::Object(frame.window.clone());
         }
@@ -772,7 +779,7 @@ impl ScriptRuntime {
         let (target, transfer) = self.message_target(arguments)?;
         // a message that names no origin is for the sender's own
         let source = match self.script_frame() {
-            Some(owner) => self.frame_windows[&owner].link.clone(),
+            Some(owner) => self.frame_windows[&owner].page_window(),
             None => self.page_link(),
         };
         let own = source.origin();

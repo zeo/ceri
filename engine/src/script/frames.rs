@@ -108,6 +108,7 @@ pub(super) struct FrameWindow {
     observation: Option<Box<Observer>>,
     // how windows of other origins know this one, for as long as the iframe stands
     pub(super) link: Rc<WindowLink>,
+    page_window: std::rc::Weak<WindowLink>,
     // it shows a page of another origin, which runs apart from this one
     pub(super) foreign: bool,
     pub(super) window: ObjectHandle,
@@ -124,10 +125,12 @@ pub(super) struct FrameWindow {
     loaded_at: u64,
     pub(super) document: Option<ElementHandle>,
     // made when something first needs it, as it costs the page its compiled code
-    realm: Option<u16>,
+    pub(super) realm: Option<u16>,
     scripts: bool,
     parent: Option<NodeId>,
     progress: FrameProgress,
+    automatic: Option<Vec<crate::ContentScript>>,
+    ready: Rc<Cell<&'static str>>,
     // its document was told that it is being left
     pub(super) left: bool,
     // the scripts it was loaded with, until the load runs them
@@ -144,6 +147,12 @@ pub(super) struct FrameWindow {
 }
 
 impl FrameWindow {
+    pub(super) fn page_window(&self) -> Rc<WindowLink> {
+        self.page_window
+            .upgrade()
+            .unwrap_or_else(|| self.link.clone())
+    }
+
     pub(super) fn page_location(&self) -> Option<&LocationHandle> {
         match &self.location {
             Value::Location(location) => Some(location),
@@ -168,6 +177,17 @@ pub(super) struct FrameScript {
     written: String,
 }
 
+const FRAME_TIMERS: &[&str] = &[
+    "setTimeout",
+    "setInterval",
+    "clearTimeout",
+    "clearInterval",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "requestIdleCallback",
+    "cancelIdleCallback",
+];
+
 #[derive(Clone, Copy)]
 pub(super) enum FrameMethod {
     Get(NodeId, u32),
@@ -188,6 +208,7 @@ pub(super) enum FrameMethod {
     Focus(NodeId),
     GetSelection(NodeId),
     Post(NodeId, u32),
+    Timer(NodeId, u32, &'static str),
     Load(NodeId, u32),
     Loaded(NodeId, u32),
     Fetch(NodeId, u32),
@@ -232,6 +253,12 @@ impl ScriptRuntime {
             return;
         }
         for node in frames.into_iter().rev() {
+            if self.navigation_watch.is_some()
+                && (!self.frame_can_open(node)
+                    || self.document.borrow().frame_hosts.contains(&node))
+            {
+                continue;
+            }
             if let Err(error) = self.navigate_frame(node) {
                 self.report(error.to_string());
             }
@@ -302,7 +329,14 @@ impl ScriptRuntime {
             let id = frame.target;
             self.forget_frame_focus(owner, frame.document.as_ref().map(|handle| handle.id));
             self.held_targets.remove(&id);
-            self.event_targets.remove(&id);
+            if frame.document.is_some()
+                && (frame.link.is_closed() || frame.page_window().is_closed())
+            {
+                // the old proxy can still be the target of an event after removal
+                self.event_targets.insert(id, frame.window.downgrade());
+            } else {
+                self.event_targets.remove(&id);
+            }
             self.event_listeners.remove(&ListenerTarget::Object(id));
             if let Some((realm, document)) = frame.realm.zip(frame.document) {
                 self.retire_realm(realm);
@@ -564,6 +598,9 @@ impl ScriptRuntime {
         self.install_frame(owner, source, None, blank, None)?;
         if let Some(request) = request {
             self.request_frame(owner, FrameLoad::Page(Box::new(request), referrer));
+        } else if blank && self.navigation_watch.is_some() && !self.starting_child_scripts {
+            // a parent can write into a blank page before its queued load
+            self.start_frame_scripts(owner);
         }
         Ok(())
     }
@@ -577,6 +614,9 @@ impl ScriptRuntime {
             frame.progress = FrameProgress::Loading;
             let id = frame.target;
             self.schedule_native_task(Native::Frame(FrameMethod::Fetch(owner, id)));
+            if let Err(error) = self.set_frame_readiness(owner, "complete") {
+                self.report_exception(error);
+            }
         }
     }
 
@@ -987,6 +1027,7 @@ impl ScriptRuntime {
             FrameWindow {
                 observation,
                 link,
+                page_window: std::rc::Weak::new(),
                 foreign: false,
                 window,
                 inner,
@@ -1004,6 +1045,8 @@ impl ScriptRuntime {
                 custom_registry: Value::Undefined,
                 scripts: source.scripts,
                 parent,
+                ready: Rc::new(Cell::new(if load_pending { "loading" } else { "complete" })),
+                automatic: None,
                 progress: if load_pending {
                     FrameProgress::Queued
                 } else {
@@ -1172,6 +1215,7 @@ impl ScriptRuntime {
             FrameWindow {
                 observation: None,
                 link,
+                page_window: Rc::downgrade(&source.link),
                 foreign: false,
                 window,
                 inner,
@@ -1189,6 +1233,8 @@ impl ScriptRuntime {
                 custom_registry: Value::Undefined,
                 scripts: source.scripts,
                 parent: source.parent,
+                ready: source.ready.clone(),
+                automatic: None,
                 progress: FrameProgress::Complete,
                 left: false,
                 markup_scripts: Vec::new(),
@@ -1584,7 +1630,13 @@ impl ScriptRuntime {
         if !self.document.borrow().frame_hosts.contains(&owner) {
             self.navigate_frame(owner)?;
         }
-        let frame = &self.frame_windows[&owner];
+        let Some(frame) = self
+            .frame_windows
+            .get(&owner)
+            .filter(|_| self.document.borrow().frame_hosts.contains(&owner))
+        else {
+            return Ok(Value::Null);
+        };
         Ok(if document {
             frame.document.clone().map_or(Value::Null, Value::Element)
         } else {
@@ -1857,6 +1909,10 @@ impl ScriptRuntime {
                     continue;
                 }
                 "parent" => self.frame_parent_window(owner),
+                _ if FRAME_TIMERS.contains(&name) => {
+                    let method = FrameMethod::Timer(owner, self.frame_windows[&owner].target, name);
+                    self.native_function(Native::Frame(method), name, 1)
+                }
                 "length" | "innerWidth" | "innerHeight" | "scrollX" | "scrollY" | "pageXOffset"
                 | "pageYOffset" => {
                     let (method, title) = match name {
@@ -1954,8 +2010,11 @@ impl ScriptRuntime {
                 || self.global.borrow().hidden.contains(key))
     }
 
-    fn frame_is_loading(&self, root: NodeId, id: u32) -> bool {
-        self.frame_target_of_root(root) == Some(id)
+    pub(super) fn frame_is_loading(&self, owner: NodeId, id: u32) -> bool {
+        self.live_frame_target(owner, id) && {
+            let frame = &self.frame_windows[&owner];
+            frame.next.is_none() && !frame.left
+        }
     }
 
     fn markup_scripts(&self, root: NodeId) -> Vec<NodeId> {
@@ -2122,6 +2181,83 @@ impl ScriptRuntime {
     }
 
     // the scripts of a frame's markup that have yet to run, then the events that end its load
+    pub(super) fn frame_readiness(&self, root: NodeId) -> &'static str {
+        self.frame_owner(root)
+            .map_or("complete", |owner| self.frame_windows[&owner].ready.get())
+    }
+
+    pub(super) fn set_frame_readiness(
+        &mut self,
+        owner: NodeId,
+        state: &'static str,
+    ) -> Result<(), ScriptError> {
+        let frame = &self.frame_windows[&owner];
+        if let Some(root) = frame.document.as_ref().map(|handle| handle.id)
+            && frame.ready.replace(state) != state
+        {
+            let event = self.new_event(
+                "Event",
+                "readystatechange".into(),
+                false,
+                false,
+                false,
+                true,
+            );
+            self.dispatch(&event, ListenerTarget::Node(root))?;
+        }
+        Ok(())
+    }
+
+    fn frame_site(&self, mut owner: NodeId) -> Option<AppUrl> {
+        loop {
+            let frame = self.frame_windows.get(&owner)?;
+            if let Some(page) = frame.page_location() {
+                return Some(page.borrow().clone());
+            }
+            if !matches!(frame.url, "about:blank" | "about:srcdoc") {
+                return None;
+            }
+            let Some(parent) = frame.parent else {
+                return Some(self.location.borrow().clone());
+            };
+            owner = parent;
+        }
+    }
+
+    fn start_frame_scripts(&mut self, owner: NodeId) {
+        let Some(frame) = self.frame_windows.get(&owner) else {
+            return;
+        };
+        if !frame.scripts || frame.left || frame.next.is_some() || frame.automatic.is_some() {
+            return;
+        }
+        let Some(root) = frame.document.as_ref().map(|handle| handle.id) else {
+            return;
+        };
+        let Some(target) = frame
+            .observation
+            .as_ref()
+            .and_then(|watch| watch.loading_child())
+        else {
+            return;
+        };
+        let Some(site) = self.frame_site(owner) else {
+            return;
+        };
+        let id = frame.target;
+        // scripts can insert sibling frames, whose startup waits for their load task
+        self.starting_child_scripts = true;
+        let scripts = self.install_child_scripts(owner, root, id, target, site);
+        self.starting_child_scripts = false;
+        if let Some(frame) = self
+            .frame_windows
+            .get_mut(&owner)
+            .filter(|frame| frame.target == id)
+        {
+            frame.automatic = Some(scripts);
+        }
+    }
+
     fn load_frame(&mut self, owner: NodeId, id: u32) -> Result<(), ScriptError> {
         let Some(frame) = self
             .frame_windows
@@ -2135,15 +2271,26 @@ impl ScriptRuntime {
         if !self.document.borrow().frame_hosts.contains(&owner) {
             return Ok(());
         }
-        let frame = &self.frame_windows[&owner];
+        self.start_frame_scripts(owner);
+        let Some(frame) = self
+            .frame_windows
+            .get_mut(&owner)
+            .filter(|frame| frame.target == id)
+        else {
+            return Ok(());
+        };
         let root = frame.document.as_ref().map(|handle| handle.id);
         if let Some(root) = root {
             let scripts_run = frame.scripts;
+            let mut automatic = frame.automatic.take().unwrap_or_default();
+            if !self.frame_is_loading(owner, id) {
+                return Ok(());
+            }
             if self.document.borrow().has_iframes {
                 self.prepare_frame_trees(&[root]);
             }
             self.load_images_in(root);
-            if scripts_run {
+            let deferred = if scripts_run {
                 let (deferred, blocking): (Vec<_>, Vec<_>) = {
                     let document = self.document.borrow();
                     scripts
@@ -2160,22 +2307,45 @@ impl ScriptRuntime {
                             _ => false,
                         })
                 };
-                for node in blocking.into_iter().chain(deferred) {
-                    if !self.frame_is_loading(root, id) {
+                for node in blocking {
+                    if !self.frame_is_loading(owner, id) {
                         return Ok(());
                     }
                     self.run_markup_script(root, node, 0)?;
                 }
+                deferred
+            } else {
+                Vec::new()
+            };
+            if !self.frame_is_loading(owner, id) {
+                return Ok(());
             }
-            let ready = self.new_event(
-                "Event",
-                "DOMContentLoaded".to_string(),
-                true,
-                false,
-                false,
-                true,
-            );
-            self.dispatch(&ready, ListenerTarget::Node(root))?;
+            self.set_frame_readiness(owner, "interactive")?;
+            for node in deferred {
+                if !self.frame_is_loading(owner, id) {
+                    return Ok(());
+                }
+                self.run_markup_script(root, node, 0)?;
+            }
+            if !self.frame_is_loading(owner, id) {
+                return Ok(());
+            }
+            self.run_document_scripts(&mut automatic, Some((owner, id)), crate::ScriptTiming::End);
+            if self.frame_is_loading(owner, id) {
+                let ready = self.new_event(
+                    "Event",
+                    "DOMContentLoaded".to_string(),
+                    true,
+                    false,
+                    false,
+                    true,
+                );
+                self.dispatch(&ready, ListenerTarget::Node(root))?;
+            }
+            self.run_document_scripts(&mut automatic, Some((owner, id)), crate::ScriptTiming::Idle);
+            if !self.frame_is_loading(owner, id) {
+                return Ok(());
+            }
         }
         if let Some(watch) = self
             .frame_windows
@@ -2196,7 +2366,7 @@ impl ScriptRuntime {
         };
         if let Some(root) = frame.document.as_ref().map(|handle| handle.id) {
             // a script that sent the frame elsewhere leaves this load without an end
-            if !self.frame_is_loading(root, id) || self.frame_windows[&owner].next.is_some() {
+            if !self.frame_is_loading(owner, id) {
                 return Ok(());
             }
             if frame.link.frame_count() != 0
@@ -2223,17 +2393,24 @@ impl ScriptRuntime {
                 .filter(|fragment| !fragment.is_empty());
             if let Some(fragment) = fragment {
                 self.scroll_to_named(root, &fragment)?;
+                if !self.frame_is_loading(owner, id) {
+                    return Ok(());
+                }
+            }
+            self.set_frame_readiness(owner, "complete")?;
+            if !self.frame_is_loading(owner, id) {
+                return Ok(());
             }
             let load = self.new_event("Event", "load".to_string(), false, false, false, true);
             self.dispatch(&load, ListenerTarget::Object(id))?;
-            if self.frame_is_loading(root, id) {
+            if self.frame_is_loading(owner, id) {
                 self.fire(
                     ListenerTarget::Object(id),
                     "pageshow",
                     HostEventFields::default(),
                 )?;
             }
-            if !self.frame_is_loading(root, id) {
+            if !self.frame_is_loading(owner, id) {
                 return Ok(());
             }
         }
@@ -2308,6 +2485,7 @@ impl ScriptRuntime {
                 .frame_windows
                 .get_mut(&owner)
                 .expect("owner has a frame");
+            frame.ready.set("loading");
             frame.markup_scripts.clear();
             frame.written_scripts = 0;
             // a document opened for writing stops the load that would replace it
@@ -2351,7 +2529,7 @@ impl ScriptRuntime {
         let id = frame.target;
         let ran = std::mem::replace(&mut frame.written_scripts, scripts.len());
         for (index, node) in scripts.into_iter().enumerate() {
-            if index >= ran && self.frame_is_loading(root, id) {
+            if index >= ran && self.frame_is_loading(owner, id) {
                 self.run_markup_script(root, node, 0)?;
             }
         }
@@ -2387,11 +2565,33 @@ impl ScriptRuntime {
         )
     }
 
-    pub(super) fn frame_target(&self, object: &ObjectHandle) -> Option<u32> {
-        self.frame_windows
-            .values()
-            .find(|frame| frame.window == *object && frame.document.is_some())
-            .map(|frame| frame.target)
+    pub(super) fn frame_target(&self, window: &ObjectHandle, proxy: &ProxyData) -> Option<u32> {
+        let target = proxy.target.borrow();
+        let Value::Object(inner) = target.as_ref()? else {
+            return None;
+        };
+        let ObjectClass::EventTarget(id) = inner.borrow().class else {
+            return None;
+        };
+        (self
+            .frame_by_target(id)
+            .is_some_and(|frame| frame.window == *window && frame.document.is_some())
+            || self.live_target(id).as_ref() == Some(window))
+        .then_some(id)
+    }
+
+    pub(super) fn detached_window(&self, target: ListenerTarget) -> Option<ObjectHandle> {
+        let ListenerTarget::Object(id) = target else {
+            return None;
+        };
+        let object = self.live_target(id)?;
+        if matches!(object.borrow().class, ObjectClass::Proxy(_)) {
+            return Some(object);
+        }
+        self.frame_windows.iter().find_map(|(node, frame)| {
+            (frame.target == id && !self.document.borrow().frame_hosts.contains(node))
+                .then(|| frame.window.clone())
+        })
     }
 
     pub(super) fn live_frame_target(&self, owner: NodeId, id: u32) -> bool {
@@ -2449,6 +2649,17 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         let (owner, connection) = match method {
+            FrameMethod::Timer(owner, id, name) => {
+                if !self.live_frame_target(owner, id) {
+                    return Ok(if name.starts_with("clear") || name.starts_with("cancel") {
+                        Value::Undefined
+                    } else {
+                        Value::Number(0.0)
+                    });
+                }
+                let timer = self.member_window(name)?;
+                return self.call(timer, arguments);
+            }
             FrameMethod::Load(owner, id) => {
                 self.load_frame(owner, id)?;
                 return Ok(Value::Undefined);
@@ -2585,6 +2796,35 @@ impl ScriptRuntime {
             return Ok(Value::Bool(closed));
         }
         if closed {
+            let inner = &arguments[0];
+            if let Value::Object(object) = inner
+                && let Some(id) = super::events::object_target(object)
+            {
+                if has {
+                    return Ok(Value::Bool(self.has_property(inner, &key)?));
+                }
+                if get {
+                    if let Some(&name) = FRAME_TIMERS.iter().find(|&&name| name == key)
+                        && object.borrow().property(name).is_none()
+                    {
+                        let method = FrameMethod::Timer(owner, id, name);
+                        let timer = self.native_function(Native::Frame(method), name, 1);
+                        self.set_property(inner, name, timer.clone(), false)?;
+                        return Ok(timer);
+                    }
+                    return match key.as_str() {
+                        "window" | "globalThis" | "self" | "frames" => Ok(arguments[2].clone()),
+                        "frameElement" | "parent" | "top" | "opener" | "event" => Ok(Value::Null),
+                        "innerWidth" | "innerHeight" | "length" | "pageXOffset" | "pageYOffset"
+                        | "scrollX" | "scrollY" => Ok(Value::Number(0.0)),
+                        "focus" | "scroll" | "scrollTo" | "scrollBy" | "matchMedia"
+                        | "getSelection" => Ok(Value::Undefined),
+                        _ => self.get_property(inner, &key),
+                    };
+                }
+                self.set_property(inner, &key, arguments[2].clone(), false)?;
+                return Ok(Value::Bool(true));
+            }
             return Ok(if get {
                 Value::Undefined
             } else if has {
@@ -3031,6 +3271,129 @@ mod tests {
                 "{page_policy}{frame_policy}"
             );
         }
+    }
+
+    #[test]
+    fn frame_readiness_follows_the_document_through_load() {
+        let (_, logs) = page(
+            r#"<iframe srcdoc='<script>
+            const mark=(name,e)=>parent.console.log(name,document.readyState,e ? e.bubbles : "-");
+            mark("begin");
+            document.addEventListener("readystatechange", e=>mark("change",e));
+            document.addEventListener("DOMContentLoaded", e=>mark("parsed",e));
+            window.addEventListener("load",e=>mark("load",e));
+        </script><p>Content</p>'></iframe>"#,
+            "",
+        );
+        assert_eq!(
+            logs,
+            [
+                "begin loading -",
+                "change interactive false",
+                "parsed interactive true",
+                "change complete false",
+                "load complete false",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_retained_window_cannot_reach_a_reconnected_frame() {
+        let (_, logs) = page(
+            r#"<iframe id="box" srcdoc="<p>first</p>"></iframe>"#,
+            r#"
+            const box=document.getElementById("box"), w=box.contentWindow, d=w.document;
+            const heard=()=>console.log("unexpected");
+            w.notes=9;
+            w.addEventListener("custom",heard);
+            box.remove();
+            console.log(w.closed,w===w.window,w.self===w,w.frames===w,w.document===d,
+                w.parent===null,w.top===null,w.frameElement===null,d.defaultView===null,d.readyState);
+            console.log(w.notes,w.notes=11,w.notes,typeof w.addEventListener);
+            w.addEventListener("custom",heard);
+            const e=new Event("custom");
+            console.log(w.dispatchEvent(e),e.target===w);
+            w.removeEventListener("custom",heard);
+            document.body.append(box);
+            console.log(w.closed,w!==box.contentWindow,w.document===d,w.document!==box.contentDocument);
+            console.log(w.setTimeout(heard,1),w.setInterval(heard,1),w.requestAnimationFrame(heard));
+            box.contentWindow.dispatchEvent(new Event("custom"));
+        "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "true true true true true true true true true complete",
+                "9 11 11 function",
+                "true true",
+                "true true true true",
+                "0 0 0"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_removed_opaque_frame_never_exposes_its_inner_window() {
+        let (_, logs) = page(
+            r#"<iframe sandbox id="box" srcdoc="<p>inner</p>"></iframe>"#,
+            r#"
+            const box=document.getElementById("box"), w=box.contentWindow;
+            box.remove();
+            console.log(w.closed,typeof w.document,typeof w.addEventListener);
+        "#,
+        );
+        assert_eq!(logs, ["true undefined undefined"]);
+    }
+
+    #[test]
+    fn replaced_documents_stop_before_their_remaining_load_events() {
+        for action in [
+            "parent.document.getElementById(\"box\").remove()",
+            "parent.document.getElementById(\"box\").srcdoc=\"<p>next</p>\"",
+        ] {
+            for early in [true, false] {
+                let (begin, interactive) = if early { (action, "") } else { ("", action) };
+                let (_, logs) = page(
+                    &format!(
+                        r#"<iframe id="box" srcdoc='<script>
+                    const mark=name=>parent.console.log(name,document.readyState);
+                    mark("begin");
+                    {begin};
+                    document.addEventListener("readystatechange",()=>{{
+                        mark("change");
+                        if(document.readyState==="interactive"){{ {interactive}; }}
+                    }});
+                    document.addEventListener("DOMContentLoaded",()=>mark("parsed"));
+                    window.addEventListener("load",()=>mark("load"));
+                </script><body>first'></iframe>"#
+                    ),
+                    "",
+                );
+                let expected = ["begin loading", "change interactive", "change complete"];
+                assert_eq!(
+                    logs,
+                    &expected[..if early { 1 } else { 3 }],
+                    "{action} early={early}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_worlds_share_a_limit_until_their_documents_leave() {
+        let (page, _) = page("<iframe srcdoc='<p>child'></iframe>", "");
+        let child = page.frame_windows.values().next().unwrap();
+        let mut world = ScriptRuntime::new(page.document.clone());
+        world.content_parent = Rc::downgrade(&child.link);
+        let mut slots = (0..crate::ScriptFrame::MAX_CHILD_WORLDS)
+            .map(|_| page.reserve_child_world().unwrap())
+            .collect::<Vec<_>>();
+        assert!(world.reserve_child_world().is_none());
+        slots.pop();
+        let last = world.reserve_child_world().unwrap();
+        assert!(page.reserve_child_world().is_none());
+        drop(last);
+        assert!(page.reserve_child_world().is_some());
     }
 
     #[test]

@@ -137,6 +137,7 @@ pub(super) struct ContentEvents {
 
 type InjectionCallback = Box<dyn FnOnce(Result<String, String>)>;
 
+#[derive(Clone, Copy)]
 enum ClientSite<'a> {
     Top,
     Child(&'a AppUrl, &'a crate::ScriptFrame),
@@ -248,6 +249,7 @@ impl ScriptRuntime {
             frame.revision,
             &new_document_id(),
             ClientSite::Extension(frame),
+            None,
         )
     }
 
@@ -258,6 +260,7 @@ impl ScriptRuntime {
         revision: u64,
         document_id: &str,
         site: ClientSite,
+        child_world: Option<Rc<()>>,
     ) -> Result<(), ScriptError> {
         let queue = Arc::new(Mutex::new(ContentEvents::default()));
         let weak = Arc::downgrade(&queue);
@@ -312,6 +315,7 @@ impl ScriptRuntime {
         self.content_connections.insert(
             self.active_realm,
             ContentConnection {
+                _child_world: child_world,
                 events: queue,
                 channel,
                 bridge: None,
@@ -507,93 +511,134 @@ impl ScriptRuntime {
         ))))
     }
 
-    pub(crate) fn has_content_world(&self, id: &str) -> bool {
-        self.content_worlds.iter().any(|world| world.id == id)
-    }
-
-    fn add_content_world(
-        &mut self,
-        id: &str,
-        mut runtime: Box<Self>,
-        manifest: Option<&serde_json::Value>,
-    ) -> Result<(), ScriptError> {
-        runtime.is_content_script = true;
-        runtime.user_agent = self.user_agent.clone();
-        runtime.content_parent = Rc::downgrade(&self.link);
-        runtime.begin_loading();
-        runtime.inherit_history(self)?;
-        if let Some(manifest) = manifest {
-            let document = self.content_document_id.get_or_insert_with(new_document_id);
-            runtime.connect_document(id, manifest, document, ClientSite::Top)?;
+    fn new_content_world(&self, provider: &Arc<dyn ContentScripts>, revision: u64) -> Box<Self> {
+        let mut world = Box::new(Self::with_resources_and_storage_and_runtime_info(
+            self.document.clone(),
+            self.resources
+                .clone()
+                .expect("a browser page has resources"),
+            self.resource_provider.clone(),
+            self.location.borrow().clone(),
+            self.storage_handles.0.clone(),
+            self.storage_handles.1.clone(),
+            None,
+        ));
+        world.content_provider = Some(provider.clone());
+        world.content_revision = revision;
+        if self.web_mode {
+            world.set_web_policy(self.policy.clone(), self.secure_context);
         }
-        self.content_worlds.push(ContentWorld {
-            id: id.into(),
-            runtime,
-        });
-        Ok(())
+        world.show_address();
+        if let Some(inputs) = &self.layout_inputs {
+            world.set_layout_inputs(inputs.clone());
+        }
+        world.set_socket_waker(self.socket_waker());
+        world.set_viewport_metrics(self.viewport);
+        world.set_frame_interval(self.frame_interval);
+        world.start_hidden(!self.visible);
+        world.start_focused(self.window_focused);
+        world.withhold_clipboard();
+        if self.page_time.live {
+            world.follow_real_time();
+        }
+        world
     }
 
-    fn connect_document(
+    fn attach_content_world(
         &mut self,
         id: &str,
         manifest: &serde_json::Value,
+        owner: Option<NodeId>,
         document: &str,
-        site: ClientSite,
+        site: ClientSite<'_>,
+        (provider, revision): (&Arc<dyn ContentScripts>, u64),
     ) -> Result<(), ScriptError> {
-        let provider = self
-            .content_provider
-            .clone()
-            .ok_or_else(|| runtime_error("Missing content provider"))?;
-        let revision = self.content_revision;
-        self.install_extension_runtime(id, manifest, &provider.messages(id, revision))?;
-        self.install_content_client(id, provider.as_ref(), revision, document, site)
+        let world = self.content_worlds.iter().find(|world| world.id == id);
+        if let Some(world) = world {
+            let realm = match owner {
+                Some(owner) => world
+                    .runtime
+                    .frame_windows
+                    .get(&owner)
+                    .and_then(|frame| frame.realm),
+                None => Some(0),
+            };
+            if realm.is_some_and(|realm| world.runtime.content_connections.contains_key(&realm)) {
+                return Ok(());
+            }
+        }
+        let child_world =
+            if matches!(site, ClientSite::Child(..)) {
+                Some(self.reserve_child_world().ok_or_else(|| {
+                    runtime_error("Too many isolated extension frames in this tab.")
+                })?)
+            } else {
+                None
+            };
+        if world.is_none() {
+            let mut runtime = self.new_content_world(provider, revision);
+            runtime.is_content_script = true;
+            runtime.user_agent = self.user_agent.clone();
+            runtime.content_parent = Rc::downgrade(&self.link);
+            runtime.begin_loading();
+            runtime.inherit_history(self)?;
+            self.content_worlds.push(ContentWorld {
+                id: id.into(),
+                runtime,
+            });
+        }
+        let (target, realm) = self.script_target(id, owner, false)?;
+        let _heap = heap::enter(target.heap_id);
+        target.with_realm(realm, |rt| {
+            rt.install_extension_runtime(id, manifest, &provider.messages(id, revision))?;
+            rt.install_content_client(id, provider.as_ref(), revision, document, site, child_world)
+        })
+    }
+
+    fn script_target(
+        &mut self,
+        extension: &str,
+        owner: Option<NodeId>,
+        main_world: bool,
+    ) -> Result<(&mut Self, u16), ScriptError> {
+        let target = if main_world {
+            &mut *self
+        } else {
+            let world = self
+                .content_worlds
+                .iter_mut()
+                .find(|world| world.id == extension)
+                .ok_or_else(|| runtime_error("No isolated world for this extension."))?;
+            world.runtime.ready_state.set(self.ready_state.get());
+            if let Some(owner) = owner {
+                world
+                    .runtime
+                    .mirror_script_frame(&self.frame_windows, owner)?;
+            }
+            &mut *world.runtime
+        };
+        let _heap = heap::enter(target.heap_id);
+        let realm = match owner {
+            Some(owner) => target
+                .frame_realm(owner)
+                .ok_or_else(|| runtime_error("The target document is no longer active."))?,
+            None => 0,
+        };
+        Ok((target, realm))
     }
 
     pub(crate) fn inject_script(
         &mut self,
         injection: &crate::ScriptInjection,
         frame: &crate::ScriptFrame,
-        new_world: Option<Box<Self>>,
+        provider: &Arc<dyn ContentScripts>,
         manifest: &serde_json::Value,
         reply: InjectionCallback,
     ) {
         let _heap = heap::enter(self.heap_id);
         let extension = &injection.extension_id;
         let owner = self.script_frame_owner(frame);
-        if let Some(world) = new_world
-            && let Err(error) = self.add_content_world(extension, world, None)
-        {
-            return reply(Err(error.to_string()));
-        }
-        let target = if injection.main_world {
-            &mut *self
-        } else {
-            let Some(world) = self
-                .content_worlds
-                .iter_mut()
-                .find(|world| &world.id == extension)
-            else {
-                return reply(Err("No isolated world for this extension.".into()));
-            };
-            world.runtime.ready_state.set(self.ready_state.get());
-            if let Some(owner) = owner
-                && let Err(error) = world
-                    .runtime
-                    .mirror_script_frame(&self.frame_windows, owner)
-            {
-                return reply(Err(error.to_string()));
-            }
-            &mut *world.runtime
-        };
-        let _world_heap = heap::enter(target.heap_id);
-        let realm = match owner {
-            Some(owner) => match target.frame_realm(owner) {
-                Some(realm) => realm,
-                None => return reply(Err("The target document is no longer active.".into())),
-            },
-            None => 0,
-        };
-        if !injection.main_world && !target.content_connections.contains_key(&realm) {
+        if !injection.main_world {
             let Ok(top) = AppUrl::parse_web(&injection.url) else {
                 return reply(Err("The tab has no active document.".into()));
             };
@@ -602,12 +647,22 @@ impl ScriptRuntime {
             } else {
                 ClientSite::Child(&top, frame)
             };
-            if let Err(error) = target.with_realm(realm, |rt| {
-                rt.connect_document(extension, manifest, &frame.document_id, site)
-            }) {
+            if let Err(error) = self.attach_content_world(
+                extension,
+                manifest,
+                owner,
+                &frame.document_id,
+                site,
+                (provider, injection.revision),
+            ) {
                 return reply(Err(error.to_string()));
             }
         }
+        let (target, realm) = match self.script_target(extension, owner, injection.main_world) {
+            Ok(result) => result,
+            Err(error) => return reply(Err(error.to_string())),
+        };
+        let _world_heap = heap::enter(target.heap_id);
         let reply = Rc::new(InjectionReply {
             frame_id: frame.frame_id,
             document: frame.document_id.clone(),
@@ -663,78 +718,155 @@ impl ScriptRuntime {
         self.pump_workers().map(|_| ())
     }
 
-    pub(crate) fn install_content_scripts(
+    pub(crate) fn install_content_scripts(&mut self, scripts: Vec<ContentScript>) {
+        let frame = self
+            .navigation_watch
+            .as_ref()
+            .and_then(|watch| watch.loading_child());
+        self.content_scripts = self.prepare_content_scripts(scripts, None, frame.as_ref());
+    }
+
+    fn prepare_content_scripts(
         &mut self,
-        scripts: Vec<ContentScript>,
-        make_world: impl Fn() -> Box<Self>,
-    ) {
-        for script in scripts {
+        mut scripts: Vec<ContentScript>,
+        local: Option<(NodeId, NodeId, u32)>,
+        frame: Option<&crate::ScriptFrame>,
+    ) -> Vec<ContentScript> {
+        let Some(provider) = self.content_provider.clone().or_else(|| {
+            self.navigation_watch
+                .as_ref()
+                .map(|watch| watch.provider.clone())
+        }) else {
+            return Vec::new();
+        };
+        let top;
+        let (document, site) = if let Some(frame) = frame {
+            let Some(url) = self.link.top().page() else {
+                return Vec::new();
+            };
+            top = url;
+            (frame.document_id.clone(), ClientSite::Child(&top, frame))
+        } else {
+            (
+                self.content_document_id
+                    .get_or_insert_with(new_document_id)
+                    .clone(),
+                ClientSite::Top,
+            )
+        };
+        scripts.retain(|script| {
             if script.js.is_empty() {
-                continue;
+                return false;
             }
             if !script.main_world
-                && !self.has_content_world(&script.extension_id)
-                && let Err(error) = self.add_content_world(
+                && let Err(error) = self.attach_content_world(
                     &script.extension_id,
-                    make_world(),
-                    Some(&script.manifest),
+                    &script.manifest,
+                    local.map(|(owner, _, _)| owner),
+                    &document,
+                    site,
+                    (&provider, self.content_revision),
                 )
             {
                 self.report(format!(
                     "Could not initialize extension {}: {error}",
                     script.extension_id
                 ));
-                continue;
+                return false;
             }
-            self.content_scripts.push(script);
-        }
-        if self
-            .content_scripts
+            true
+        });
+        if scripts
             .iter()
-            .any(|script| script.timing == ScriptTiming::Start)
+            .any(|entry| entry.timing == ScriptTiming::Start)
         {
-            // the parser has reached the root but neither the head nor the body
-            let mut held = Vec::new();
-            {
-                let mut document = self.document.borrow_mut();
-                if let Some(root) = document.document_element() {
-                    for child in document.children(root).to_vec() {
-                        document.remove(child);
-                        held.push((root, child));
-                    }
-                    document.take_orphans();
-                }
-            }
-            self.unparsed.push(held);
-            self.run_content_scripts(ScriptTiming::Start);
+            self.hold_for_content_start(local.map(|(_, root, _)| root));
+            self.run_document_scripts(
+                &mut scripts,
+                local.map(|(owner, _, id)| (owner, id)),
+                ScriptTiming::Start,
+            );
             self.parse_on();
         }
+        scripts
+    }
+
+    fn hold_for_content_start(&mut self, root: Option<NodeId>) {
+        let mut held = Vec::new();
+        let mut document = self.document.borrow_mut();
+        let html = match root {
+            Some(root) => document.document_element_of(root),
+            None => document.document_element(),
+        };
+        if let Some(html) = html {
+            self.retained_orphans.extend(document.take_orphans());
+            for child in document.children(html).to_vec() {
+                document.remove(child);
+                held.push((html, child));
+            }
+            document.take_orphans();
+        }
+        self.unparsed.push(held);
+    }
+
+    pub(super) fn install_child_scripts(
+        &mut self,
+        owner: NodeId,
+        root: NodeId,
+        id: u32,
+        frame: crate::ScriptFrame,
+        site: AppUrl,
+    ) -> Vec<ContentScript> {
+        let (Some(watch), Some(top)) = (&self.navigation_watch, self.link.top().page()) else {
+            return Vec::new();
+        };
+        let mut scripts = watch
+            .provider
+            .for_child(&top, &site, &frame.url, self.content_revision);
+        if scripts.is_empty() {
+            return scripts;
+        }
+        if crate::navigation::apply_content_css(&mut self.document.borrow_mut(), root, &mut scripts)
+        {
+            self.frame_windows[&owner].view.take();
+        }
+        self.prepare_content_scripts(scripts, Some((owner, root, id)), Some(&frame))
     }
 
     pub(crate) fn run_content_scripts(&mut self, timing: ScriptTiming) {
-        if self.content_scripts.is_empty() {
-            return;
-        }
-        for script in std::mem::take(&mut self.content_scripts) {
+        let mut scripts = std::mem::take(&mut self.content_scripts);
+        self.run_document_scripts(&mut scripts, None, timing);
+        self.content_scripts = scripts;
+    }
+
+    pub(super) fn run_document_scripts(
+        &mut self,
+        scripts: &mut Vec<ContentScript>,
+        frame: Option<(NodeId, u32)>,
+        timing: ScriptTiming,
+    ) {
+        for script in std::mem::take(scripts) {
             if script.timing != timing {
-                self.content_scripts.push(script);
+                scripts.push(script);
                 continue;
             }
             for js in script.js {
-                let target = if script.main_world {
-                    &mut *self
-                } else {
-                    let Some(world) = self
-                        .content_worlds
-                        .iter_mut()
-                        .find(|world| world.id == script.extension_id)
-                    else {
-                        break;
-                    };
-                    world.runtime.ready_state.set(self.ready_state.get());
-                    &mut *world.runtime
-                };
-                if let Err(error) = target.execute_reporting(&js) {
+                if let Some((owner, id)) = frame
+                    && !self.live_frame_target(owner, id)
+                {
+                    return;
+                }
+                let result = self
+                    .script_target(
+                        &script.extension_id,
+                        frame.map(|(owner, _)| owner),
+                        script.main_world,
+                    )
+                    .and_then(|(target, realm)| {
+                        let _heap = heap::enter(target.heap_id);
+                        target.with_realm(realm, |rt| rt.execute_reporting(&js))
+                    });
+                if let Err(error) = result {
                     self.report(format!("Extension {}: {error}", script.extension_id));
                 }
                 if !script.main_world
