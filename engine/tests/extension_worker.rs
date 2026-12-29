@@ -208,6 +208,9 @@ impl CommandRouter for Host {
                 let result = match name {
                     "action.getBadgeText" => json!("OFF"),
                     "action.getTitle" => json!("Hub"),
+                    "action.getPopup" => {
+                        json!("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/panel.html")
+                    }
                     "action.getBadgeBackgroundColor" => json!([0, 0, 255, 255]),
                     "action.getBadgeTextColor" => json!([255, 255, 255, 255]),
                     "action.isEnabled" => json!(false),
@@ -730,21 +733,18 @@ fn command_queries_support_promises_and_callbacks_without_storage_permission() {
 }
 
 #[test]
-fn toolbar_actions_deliver_the_clicked_tab_unless_a_popup_owns_the_click() {
+fn toolbar_clicks_reach_workers_even_when_the_manifest_popup_has_been_cleared() {
     let source = "
         const clicks = [];
         chrome.action.onClicked.addListener(tab => clicks.push(tab));
         chrome.runtime.onMessage.addListener((message, sender, reply) => reply(clicks));";
     let tab = json!({"id": 9, "incognito": false});
-    for (action, expected) in [
-        (json!({}), json!([tab])),
-        (json!({"default_popup": "panel.html"}), json!([])),
-    ] {
+    for action in [json!({}), json!({"default_popup": "panel.html"})] {
         let (mut worker, host) =
             start(&[("worker.js", source)], false, json!({"action": action})).unwrap();
         worker.dispatch("action", &tab.to_string()).unwrap();
         message(&mut worker, 1, "clicks");
-        assert_eq!(host.responses.take(), [json!({"id": 1, "value": expected})]);
+        assert_eq!(host.responses.take(), [json!({"id": 1, "value": [tab]})]);
     }
 }
 
@@ -1195,6 +1195,36 @@ fn action_settings_report_pinning_and_only_notify_registered_listeners() {
 }
 
 #[test]
+fn action_popups_route_tab_overrides_and_omit_void_callback_values() {
+    let source = "
+    chrome.runtime.onMessage.addListener(async () => {
+        const a = chrome.action;
+        const path = 'panel.html?from=button#settings';
+        const first = await a.setPopup({popup: path});
+        const reset = await new Promise(resolve =>
+            a.setPopup({tabId: 9, popup: ''}, (...args) => resolve(args.length)));
+        const current = await new Promise(resolve => a.getPopup({tabId: 9}, resolve));
+        return [typeof first, reset, current, await browser.action.getPopup({})];
+    });";
+    let (mut worker, host) = start(&[("worker.js", source)], false, json!({"action": {}})).unwrap();
+    message(&mut worker, 1, "popup");
+    let url = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/panel.html";
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id": 1, "value": ["undefined", 0, url, url]})]
+    );
+    assert_eq!(
+        Value::Array(host.actions.take()),
+        json!([
+            ["action.setPopup", {"popup":"panel.html?from=button#settings"}],
+            ["action.setPopup", {"popup":"", "tabId":9}],
+            ["action.getPopup", {"tabId":9}],
+            ["action.getPopup", {}]
+        ])
+    );
+}
+
+#[test]
 fn action_methods_route_badges_titles_and_tab_overrides_to_the_host() {
     let code = "
         const a = chrome.action;
@@ -1279,7 +1309,14 @@ fn invalid_action_arguments_throw_before_reaching_the_host() {
             () => a.setIcon({imageData: {width: 1, height: 2, data: [1,2,3,4]}}),
             () => a.setIcon({imageData: {width: 257, height: 1, data: []}}),
             () => a.setIcon({imageData: {width: 2, height: 1, data: null}}),
-            () => a.getTitle(),
+            () => a.getPopup(),
+    () => a.getPopup({tabId: '4'}),
+    () => a.getPopup({extra: true}),
+    () => a.setPopup({}),
+    () => a.setPopup({popup: null}),
+    () => a.setPopup({popup: 0}),
+    () => a.setPopup({popup: '', tabId: -1}),
+    () => a.getTitle(),
             () => a.getTitle({extra: true}),
             () => a.getBadgeText({tabId: -1}),
             () => a.getBadgeBackgroundColor({tabId: '4'}),

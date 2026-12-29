@@ -774,12 +774,14 @@
             setIcon: method("action.setIcon", icon),
             setTitle: method("action.setTitle", details("title")),
             getTitle: method("action.getTitle", query),
+        setPopup: method("action.setPopup", details("popup")),
+        getPopup: method("action.getPopup", query),
             enable: method("action.enable", tab),
             disable: method("action.disable", tab),
             isEnabled: method("action.isEnabled", tab)
         };
         listen("action.settings", event => fire(userSettings, event.payload));
-        if (!action.default_popup) listen("action", event => fire(clicks, event.payload));
+        listen("action", event => fire(clicks, event.payload));
     }
 
     if (typeof document !== "undefined") return;

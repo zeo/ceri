@@ -118,6 +118,8 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
             "action.setIcon",
             "action.setTitle",
             "action.getTitle",
+            "action.setPopup",
+            "action.getPopup",
             "action.enable",
             "action.disable",
             "action.isEnabled",
