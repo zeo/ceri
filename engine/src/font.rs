@@ -1,5 +1,5 @@
 use crate::hashing::HashMap;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -2031,7 +2031,7 @@ impl WebFace {
     // how far this face is from a style, by width, then slant, then weight. a width with no
     // face takes the nearest narrower one up to normal and the nearest wider one above it, and
     // only then one from the other side
-    fn distance(&self, style: FontStyle) -> (bool, u16, bool, u16) {
+    fn distance(&self, style: FontStyle) -> (bool, u16, bool, u8, u16) {
         let face = match &self.source {
             FaceSource::Failed => None,
             FaceSource::Ready(face) => Some(face),
@@ -2052,21 +2052,60 @@ impl WebFace {
         } else {
             narrower
         };
+        let wanted = style.weight;
+        let weight = wanted.clamp(light, heavy);
+        let preference = match wanted {
+            0..400 => u8::from(weight > wanted),
+            400..=500 if weight > 500 => 2,
+            _ => u8::from(weight < wanted),
+        };
         (
             other_side > 0,
             wider.max(narrower),
             self.used_for.italic != style.italic,
-            light
-                .saturating_sub(style.weight)
-                .max(style.weight.saturating_sub(heavy)),
+            preference,
+            weight.abs_diff(wanted),
         )
+    }
+}
+
+#[derive(Clone)]
+enum StackSource {
+    Face(FaceSource),
+    Installed {
+        source: Rc<dyn FontSource>,
+        family: String,
+        style: FontStyle,
+        face: OnceCell<Option<Rc<FontFace>>>,
+    },
+}
+
+impl StackSource {
+    fn resolve(&self) -> Option<Rc<FontFace>> {
+        match self {
+            Self::Face(face) => face.resolve(),
+            Self::Installed {
+                source,
+                family,
+                style,
+                face,
+            } => face.get_or_init(|| source.face(family, *style)).clone(),
+        }
+    }
+
+    fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Face(a), Self::Face(b)) => a.same_source(b),
+            (Self::Installed { family: a, .. }, Self::Installed { family: b, .. }) => a == b,
+            _ => false,
+        }
     }
 }
 
 // a face in a stack, limited to an @font-face unicode-range when it has one
 #[derive(Clone)]
 struct StackFace {
-    source: FaceSource,
+    source: StackSource,
     ranges: Rc<[(u32, u32)]>,
     used_for: FaceRange,
 }
@@ -2981,16 +3020,7 @@ impl FontSet {
         {
             return cached.clone();
         }
-        let face = self
-            .web_faces
-            .borrow()
-            .iter()
-            .filter(|web| range_contains(&web.ranges, character))
-            .find_map(|web| {
-                let face = web.source.resolve()?;
-                face.has_glyph(character).then_some(face)
-            })
-            .or_else(|| self.source.as_ref()?.fallback(character, style));
+        let face = self.source.as_ref()?.fallback(character, style);
         self.answers()
             .fallbacks
             .borrow_mut()
@@ -3010,7 +3040,7 @@ impl FontSet {
         }
         let mut faces: Vec<StackFace> = Vec::new();
         let families = font_stack_families(stack);
-        let mut push = |entry: StackFace| {
+        let push = |faces: &mut Vec<StackFace>, entry: StackFace| {
             if !faces.iter().any(|known| {
                 known.source.same_source(&entry.source) && known.ranges == entry.ranges
             }) {
@@ -3033,21 +3063,34 @@ impl FontSet {
                 // a web family shadows the installed name even when its resource fails
                 if generic || !web.is_empty() {
                     for entry in web {
-                        push(entry);
+                        push(&mut faces, entry);
                     }
                     continue;
                 }
             }
-            if let Some(face) = self
-                .source
-                .as_ref()
-                .and_then(|source| source.face(family, style))
-            {
-                push(StackFace {
-                    source: FaceSource::Ready(face),
-                    ranges: Rc::from([]),
-                    used_for: FaceRange::default(),
-                });
+            if let Some(source) = &self.source {
+                // skip missing leaders so the first usable face keeps the ascii fast path
+                let source = if faces.is_empty() {
+                    let Some(face) = source.face(family, style) else {
+                        continue;
+                    };
+                    StackSource::Face(FaceSource::Ready(face))
+                } else {
+                    StackSource::Installed {
+                        source: source.clone(),
+                        family: family.to_owned(),
+                        style,
+                        face: OnceCell::new(),
+                    }
+                };
+                push(
+                    &mut faces,
+                    StackFace {
+                        source,
+                        ranges: Rc::from([]),
+                        used_for: FaceRange::default(),
+                    },
+                );
             }
         }
         let faces: FaceList = faces.into();
@@ -3068,36 +3111,20 @@ impl FontSet {
     // the places of the web faces that set a text in a style: of a family's faces nearest to
     // it, those used for any of the characters
     pub(crate) fn faces_for_text(&self, family: &str, style: FontStyle, text: &str) -> Vec<usize> {
-        let web_faces = self.web_faces.borrow();
-        let matching = || {
-            web_faces
-                .iter()
-                .enumerate()
-                .filter(|(_, web)| web.family == family)
-        };
-        let Some(nearest) = matching().map(|(_, web)| web.distance(style)).min() else {
-            return Vec::new();
-        };
-        matching()
-            .filter(|(_, web)| web.distance(style) == nearest)
+        let faces = self.web_faces.borrow();
+        matching_faces(&faces, family, style)
             .filter(|(_, web)| text.chars().any(|c| range_contains(&web.ranges, c)))
             .map(|(index, _)| index)
             .collect()
     }
 
-    // the @font-face faces of a family, nearest to the style first, each covering only its
-    // unicode-range
     fn web_faces_for(&self, family: &str, style: FontStyle) -> Vec<StackFace> {
-        let web_faces = self.web_faces.borrow();
-        let mut matching = web_faces
-            .iter()
-            .filter(|web| web.family == family)
-            .collect::<Vec<_>>();
-        matching.sort_by_key(|web| web.distance(style));
-        matching
-            .into_iter()
+        let faces = self.web_faces.borrow();
+        matching_faces(&faces, family, style)
+            .rev()
+            .map(|(_, web)| web)
             .map(|web| StackFace {
-                source: web.source.clone(),
+                source: StackSource::Face(web.source.clone()),
                 ranges: web.ranges.clone(),
                 used_for: web.used_for,
             })
@@ -3106,6 +3133,22 @@ impl FontSet {
 }
 
 // slants an outline as a synthetic italic does, about a fifth of the height
+fn matching_faces<'a>(
+    faces: &'a [WebFace],
+    family: &'a str,
+    style: FontStyle,
+) -> impl DoubleEndedIterator<Item = (usize, &'a WebFace)> {
+    let named = faces
+        .iter()
+        .enumerate()
+        .filter(move |(_, web)| web.family == family);
+    let selected = named
+        .clone()
+        .min_by_key(|(_, web)| web.distance(style))
+        .map(|(_, web)| web.used_for);
+    named.filter(move |(_, web)| Some(web.used_for) == selected)
+}
+
 fn oblique(mut outline: Outline) -> Outline {
     for contour in &mut outline.contours {
         for point in contour {
@@ -4367,6 +4410,123 @@ pub(crate) mod tests {
             sender: None,
             loader: Box::new(move |_| Poll::Ready(loader())),
         }
+    }
+
+    #[test]
+    fn installed_families_are_opened_only_as_the_stack_needs_them() {
+        struct Installed {
+            names: RefCell<Vec<String>>,
+            face: Rc<FontFace>,
+        }
+        impl FontSource for Installed {
+            fn face(&self, family: &str, _: FontStyle) -> Option<Rc<FontFace>> {
+                self.names.borrow_mut().push(family.into());
+                (family == "first").then(|| self.face.clone())
+            }
+        }
+        let source = Rc::new(Installed {
+            names: RefCell::default(),
+            face: Rc::new(FontFace::parse(synthetic_font()).unwrap()),
+        });
+        let fonts = FontSet::from_source(source.clone());
+        let stack = intern_font_stack("Absent, First, Later");
+        assert_eq!(fonts.measure("AA", stack, 100.0, FontStyle::NORMAL), 120.0);
+        fonts.line_height(stack, 16.0);
+        assert_eq!(&*source.names.borrow(), &["absent", "first"]);
+        for _ in 0..2 {
+            fonts.face_for('B', stack, FontStyle::NORMAL);
+        }
+        assert_eq!(
+            &*source.names.borrow(),
+            &["absent", "first", "later", "serif"]
+        );
+    }
+
+    #[test]
+    fn a_missing_glyph_does_not_fetch_unrelated_web_families() {
+        let fonts = FontSet::from_source(Rc::new(SingleFaceSource {
+            regular: Rc::new(FontFace::parse(synthetic_font()).unwrap()),
+            bold: None,
+        }));
+        let calls = Rc::new(Cell::new(0));
+        for n in 0..32 {
+            let count = calls.clone();
+            let family = format!("Other{n}");
+            fonts.add_lazy_web_face(
+                &family,
+                weights(400, 400),
+                vec![],
+                in_place(&family, move || {
+                    count.set(count.get() + 1);
+                    None
+                }),
+                &LoadedFaces::default(),
+            );
+        }
+        fonts.face_for('B', intern_font_stack("First"), FontStyle::NORMAL);
+        assert_eq!(calls.get(), 0);
+        fonts.face_for('B', intern_font_stack("Other7"), FontStyle::NORMAL);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn matching_chooses_one_weight_and_checks_later_ranges_first() {
+        let fonts = FontSet::builtin();
+        let first = Rc::new(FontFace::parse(synthetic_font()).unwrap());
+        let later = Rc::new(FontFace::parse(synthetic_font()).unwrap());
+        let range = vec![(0, 127)];
+        for weight in [300, 500, 700] {
+            fonts.add_web_face(
+                "Sample",
+                weights(weight, weight),
+                range.clone(),
+                first.clone(),
+            );
+        }
+        fonts.add_web_face("Sample", weights(500, 500), range, later.clone());
+        let stack = intern_font_stack("Sample");
+        let matches = |value| fonts.faces_for_text("sample", weight(value), "A");
+        assert_eq!(matches(350), [0]);
+        assert_eq!(matches(400), [1, 3]);
+        assert_eq!(matches(550), [2]);
+        let face = fonts.face_for('A', stack, weight(500)).unwrap();
+        assert!(Rc::ptr_eq(&face.face, &later));
+    }
+
+    #[test]
+    fn a_pending_font_only_requests_matching_weights_and_ranges() {
+        let fonts = FontSet::from_source(Rc::new(SingleFaceSource {
+            regular: Rc::new(FontFace::parse(synthetic_font()).unwrap()),
+            bold: None,
+        }));
+        let requested = Rc::new(RefCell::new(Vec::new()));
+        for (name, value, range) in [
+            ("regular", 400, (0, 0x7f)),
+            ("bold", 700, (0, 0x7f)),
+            ("cjk", 400, (0x4e00, 0x9fff)),
+        ] {
+            let log = requested.clone();
+            fonts.add_lazy_web_face(
+                "Sample",
+                weights(value, value),
+                vec![range],
+                WebFontSource {
+                    key: name.to_owned(),
+                    sender: None,
+                    loader: Box::new(move |_| {
+                        log.borrow_mut().push(name);
+                        Poll::Pending
+                    }),
+                },
+                &LoadedFaces::default(),
+            );
+        }
+        let stack = intern_font_stack("Sample, system-ui");
+        fonts.measure("AA", stack, 100.0, FontStyle::NORMAL);
+        fonts.line_height(stack, 16.0);
+        assert_eq!(&*requested.borrow(), &["regular"]);
+        fonts.measure("AA", stack, 100.0, weight(700));
+        assert_eq!(&*requested.borrow(), &["regular", "bold"]);
     }
 
     #[test]

@@ -96,8 +96,7 @@ pub struct SystemFonts {
     #[cfg(target_os = "windows")]
     direct: RefCell<HashMap<&'static str, Vec<IndexedFace>>>,
     loaded: RefCell<HashMap<PathBuf, Option<Rc<FontFace>>>>,
-    // what each character fell back to, so the search runs once per character
-    fallbacks: RefCell<HashMap<char, Option<PathBuf>>>,
+    fallbacks: RefCell<HashMap<(char, u16, bool), Option<PathBuf>>>,
 }
 
 impl SystemFonts {
@@ -421,7 +420,8 @@ impl FontSource for SystemFonts {
 
     // the platform's broad-coverage families first, then any installed face that has it
     fn fallback(&self, character: char, style: FontStyle) -> Option<Rc<FontFace>> {
-        if let Some(path) = self.fallbacks.borrow().get(&character).cloned() {
+        let key = (character, style.weight, style.italic);
+        if let Some(path) = self.fallbacks.borrow().get(&key).cloned() {
             return path.and_then(|path| self.load(&path));
         }
         let covers = |path: &Path| {
@@ -441,7 +441,7 @@ impl FontSource for SystemFonts {
                     .find(|face| covers(&face.path))
                     .map(|face| face.path.clone())
             });
-        self.fallbacks.borrow_mut().insert(character, found.clone());
+        self.fallbacks.borrow_mut().insert(key, found.clone());
         found.and_then(|path| self.load(&path))
     }
 
@@ -1372,6 +1372,29 @@ mod tests {
         let second = SystemFonts::lazy();
         assert!(Arc::ptr_eq(shared_index(), shared_index()));
         assert_eq!(first.families(), second.families());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn covered_text_skips_unknown_families_and_fallbacks_keep_their_style() {
+        use std::rc::Rc;
+
+        let scans = Arc::new(AtomicUsize::new(0));
+        let fonts = Rc::new(lazy_with_counter(scans.clone(), Vec::new()));
+        let set = ceri_engine::FontSet::from_source(fonts.clone());
+        let stack = ceri_engine::intern_font_stack("system-ui, Unavailable Family, sans-serif");
+        assert!(set.measure("New Tab", stack, 16.0, FontStyle::NORMAL) > 0.0);
+        assert_eq!(scans.load(Ordering::SeqCst), 0);
+        for (weight, italic) in [(400, false), (700, false), (400, true), (400, false)] {
+            let style = FontStyle {
+                weight,
+                italic,
+                ..FontStyle::NORMAL
+            };
+            let selected = fonts.fallback('A', style).unwrap();
+            let expected = fonts.face("segoe ui", style).unwrap();
+            assert!(Rc::ptr_eq(&selected, &expected));
+        }
     }
 
     #[cfg(target_os = "windows")]
