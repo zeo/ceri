@@ -3432,6 +3432,38 @@ mod tests {
     }
 
     #[test]
+    fn built_in_function_properties_belong_to_each_frame() {
+        let (_, logs) = page(
+            "<iframe id=a></iframe><iframe id=b></iframe>",
+            r#"const x = a.contentWindow.Array.prototype.map;
+               const y = b.contentWindow.Array.prototype.map;
+               const local = Array.prototype.map;
+               console.log(x !== y, x !== local, Object.getPrototypeOf(x) === a.contentWindow.Function.prototype);
+               console.log(Object.getOwnPropertyNames(x).join());
+               for (const k of ["length", "name"]) {
+                   const d = Object.getOwnPropertyDescriptor(x, k);
+                   console.log(d.value, d.writable, d.enumerable, d.configurable);
+               }
+               Object.defineProperty(x, "name", {value:"mine"});
+               delete x.length;
+               Object.freeze(y);
+               console.log(x.name, Object.hasOwn(x, "length"), y.name, y.length, Object.isFrozen(y));
+               console.log(local.name, local.length, Object.isFrozen(local), x.call([3], n => n * 3)[0]);"#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "true true true",
+                "length,name",
+                "1 false false true",
+                "map false false true",
+                "mine false map 1 true",
+                "map 1 false 9"
+            ]
+        );
+    }
+
+    #[test]
     fn window_event_is_the_event_a_listener_of_that_window_hears() {
         let (_, logs) = page(
             r#"<b id="b"></b><span id="host"></span><iframe id="f"></iframe>"#,

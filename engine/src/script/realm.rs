@@ -5,8 +5,9 @@
 use super::ast::{EvalContext, FunctionKind};
 use super::compiler::{BindingKind, CallerScope, Code, Compiler, EvalCode, ScopeRole};
 use super::object::{
-    ArrayIteration, ArrayIterationKind, JsObject, ObjectClass, ObjectHandle, Property,
-    SYMBOL_PREFIX, Slot, array_index, is_private_key, is_symbol_key, new_object,
+    ATTR_CONFIGURABLE, ArrayIteration, ArrayIterationKind, JsObject, ObjectClass, ObjectHandle,
+    ObjectTemplate, Property, SYMBOL_PREFIX, Shape, Slot, array_index, is_private_key,
+    is_symbol_key, new_object,
 };
 use super::operations::{
     is_callable, is_primitive, number_to_string, same_value, symbol_description,
@@ -1339,24 +1340,46 @@ pub(super) struct Builder {
 
 impl Builder {
     pub(super) fn function(&self, native: Native, name: &str, length: u32) -> ObjectHandle {
-        let mut object = JsObject::with_prototype(
-            Some(self.function_prototype.clone()),
-            ObjectClass::Native(Rc::new(native)),
-        );
-        object.define(
-            "length".to_string(),
-            Property {
-                writable: false,
-                ..Property::hidden(Value::Number(f64::from(length)))
-            },
-        );
-        object.define(
-            "name".to_string(),
-            Property {
-                writable: false,
-                ..Property::hidden(Value::String(name.to_string().into()))
-            },
-        );
+        thread_local! {
+            static FUNCTION: Rc<Shape> = Shape::root()
+                .with_key_attrs("length", ATTR_CONFIGURABLE)
+                .with_key_attrs("name", ATTR_CONFIGURABLE);
+        }
+        let prototype = Some(self.function_prototype.clone());
+        let class = ObjectClass::Native(Rc::new(native));
+        let build = |key, prototype, class| {
+            JsObject::from_shape_with_class(
+                FUNCTION.with(Rc::clone),
+                vec![
+                    Slot::Data(Value::Number(f64::from(length))),
+                    Slot::Data(Value::String(key)),
+                ],
+                prototype,
+                class,
+            )
+        };
+        let object = if self.tracked.is_some() {
+            // only the fixed built-ins of a new realm enter this cache
+            thread_local! {
+                static BUILTINS: RefCell<HashMap<JsStr, (u32, ObjectTemplate)>> = RefCell::default();
+            }
+            BUILTINS.with_borrow_mut(|templates| {
+                if let Some((arity, template)) = templates.get(name) {
+                    if *arity == length {
+                        return JsObject::from_template(template, prototype, class);
+                    }
+                    return build(name.into(), prototype, class);
+                }
+                let key = JsStr::from(name);
+                let mut object = build(key.clone(), prototype, class);
+                if let Some(template) = object.template() {
+                    templates.insert(key, (length, template));
+                }
+                object
+            })
+        } else {
+            build(name.into(), prototype, class)
+        };
         let handle = new_object(object);
         if let Some(tracked) = &self.tracked {
             tracked.borrow_mut().push(handle.clone());
@@ -1365,21 +1388,20 @@ impl Builder {
     }
 
     pub(super) fn method(&self, target: &ObjectHandle, key: &str, native: Native, length: u32) {
-        let name = match symbol_description(key) {
-            Some(description) if is_symbol_key(key) => format!("[{description}]"),
-            _ => key.to_string(),
+        let function = match symbol_description(key) {
+            Some(description) => self.function(native, &format!("[{description}]"), length),
+            None => self.function(native, key, length),
         };
-        let function = self.function(native, &name, length);
         target
             .borrow_mut()
-            .define(key.to_string(), Property::hidden(Value::Object(function)));
+            .define_key(key, Property::hidden(Value::Object(function)));
     }
 
     pub(super) fn value(&self, target: &ObjectHandle, key: &str, value: Value) {
         // a toStringTag is configurable but not writable
         let writable = key != "@@toStringTag";
-        target.borrow_mut().define(
-            key.to_string(),
+        target.borrow_mut().define_key(
+            key,
             Property {
                 writable,
                 ..Property::hidden(value)
@@ -1395,14 +1417,14 @@ impl Builder {
         setter: Option<Native>,
     ) {
         let name = match symbol_description(key) {
-            Some(description) if is_symbol_key(key) => format!("[{description}]"),
-            _ => key.to_string(),
+            Some(description) => format!("get [{description}]"),
+            None => format!("get {key}"),
         };
-        let get = Value::Object(self.function(getter, &format!("get {name}"), 0));
+        let get = Value::Object(self.function(getter, &name, 0));
         let set =
             setter.map(|setter| Value::Object(self.function(setter, &format!("set {key}"), 1)));
-        target.borrow_mut().define(
-            key.to_string(),
+        target.borrow_mut().define_key(
+            key,
             Property {
                 slot: Slot::accessor(Some(get), set),
                 enumerable: false,
@@ -1421,12 +1443,11 @@ impl Builder {
         prototype: &ObjectHandle,
     ) -> ObjectHandle {
         let constructor = self.function(native, name, length);
-        constructor.borrow_mut().define(
-            "prototype".to_string(),
-            fixed(Value::Object(prototype.clone())),
-        );
-        prototype.borrow_mut().define(
-            "constructor".to_string(),
+        constructor
+            .borrow_mut()
+            .define_key("prototype", fixed(Value::Object(prototype.clone())));
+        prototype.borrow_mut().define_key(
+            "constructor",
             Property::hidden(Value::Object(constructor.clone())),
         );
         // an interface object inherits its parent's statics, but nothing from Object

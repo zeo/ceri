@@ -2240,8 +2240,8 @@ fn define_member(build: &Builder, prototype: &ObjectHandle, entry: &'static (&'s
     let (getter, setter) = match kind {
         Method(length) | OwnCall(length) | SvgCall(length) => {
             let function = build.function(Native::Dom(member(Access::Call)), name, length);
-            prototype.borrow_mut().define(
-                name.to_string(),
+            prototype.borrow_mut().define_key(
+                name,
                 Property {
                     enumerable: true,
                     ..Property::data(Value::Object(function))
@@ -2258,8 +2258,8 @@ fn define_member(build: &Builder, prototype: &ObjectHandle, entry: &'static (&'s
     let set = setter.then(|| {
         Value::Object(build.function(Native::Dom(member(Access::Set)), &format!("set {name}"), 1))
     });
-    prototype.borrow_mut().define(
-        name.to_string(),
+    prototype.borrow_mut().define_key(
+        name,
         Property {
             slot: Slot::accessor(get, set),
             enumerable: true,
