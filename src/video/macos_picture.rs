@@ -888,7 +888,22 @@ pub(in super::super) fn open_video_encoder(
     if MediaCodec::from_rfc6381(&config.codec) != Some(MediaCodec::H264) {
         return Err(format!("unsupported video encoder codec: {}", config.codec));
     }
-    Ok(Box::new(encoder_session(config)?))
+    Ok(Box::new(start_encoder(config)?))
+}
+
+fn start_encoder(config: &VideoEncoderConfig) -> Result<Encoder, String> {
+    // tiny canvas recordings can time out before the first frame reaches the software retry
+    if config.hardware_acceleration == HardwareAcceleration::NoPreference
+        && config.width <= 128
+        && config.height <= 128
+    {
+        let mut software = config.clone();
+        software.hardware_acceleration = HardwareAcceleration::PreferSoftware;
+        if let Ok(encoder) = encoder_session(&software) {
+            return Ok(encoder);
+        }
+    }
+    encoder_session(config)
 }
 
 fn encoder_session(config: &VideoEncoderConfig) -> Result<Encoder, String> {
@@ -1108,6 +1123,23 @@ impl VideoPacketEncoder for Encoder {
         self.config.bitrate = Some(bitrate);
         Ok(true)
     }
+}
+
+#[test]
+fn a_small_canvas_can_start_in_software_without_overriding_an_explicit_preference() {
+    let mut config = VideoEncoderConfig::new("avc1.42e01e", 64, 64);
+    let software = start_encoder(&config).unwrap();
+    assert_eq!(
+        software.config.hardware_acceleration,
+        HardwareAcceleration::PreferSoftware
+    );
+    drop(software);
+    config.hardware_acceleration = HardwareAcceleration::PreferHardware;
+    let requested = start_encoder(&config).unwrap();
+    assert_eq!(
+        requested.config.hardware_acceleration,
+        HardwareAcceleration::PreferHardware
+    );
 }
 
 #[test]
