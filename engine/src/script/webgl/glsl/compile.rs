@@ -763,6 +763,14 @@ impl Compiler {
         Op::All(codes.into_iter().flatten().collect())
     }
 
+    fn has_place(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Ident(_) => true,
+            ExprKind::Field(inner, _) | ExprKind::Index(inner, _) => Self::has_place(inner),
+            _ => false,
+        }
+    }
+
     fn place(&mut self, expr: &Expr) -> Result<Place> {
         self.line = expr.line;
         match &expr.kind {
@@ -770,7 +778,7 @@ impl Compiler {
                 let Some(var) = self.lookup(name).cloned() else {
                     return self.fail(format!("'{name}' : undeclared identifier"));
                 };
-                self.note_builtin(var.slot);
+                self.note_reference(var.slot);
                 let readonly = match var.storage {
                     _ if var.constant || var.builtin_readonly => Some(name.clone()),
                     Storage::Uniform | Storage::Attribute => Some(name.clone()),
@@ -942,16 +950,7 @@ impl Compiler {
                 let Some(var) = self.lookup(name).cloned() else {
                     return self.fail(format!("'{name}' : undeclared identifier"));
                 };
-                self.note_builtin(var.slot);
-                if let Some(interface) = self
-                    .inputs
-                    .iter_mut()
-                    .chain(self.uniforms.iter_mut())
-                    .chain(self.outputs.iter_mut())
-                    .find(|interface| interface.slot == var.slot)
-                {
-                    interface.used = true;
-                }
+                self.note_reference(var.slot);
                 Ok(Value {
                     ty: var.ty,
                     slot: var.slot,
@@ -1641,16 +1640,16 @@ impl Compiler {
         let user = self.functions.get(name).cloned();
         for (index, argument) in arguments.iter().enumerate() {
             let modf = user.is_none() && name == "modf" && self.version >= 300 && index == 1;
-            let out_parameter = modf
-                || user.as_ref().is_some_and(|overloads| {
-                    overloads.iter().any(|function| {
-                        function.parameters.len() == arguments.len()
-                            && matches!(function.parameters[index].1, Storage::Out | Storage::InOut)
-                    })
-                });
-            if out_parameter {
+            let out_parameter = user.as_ref().is_some_and(|overloads| {
+                overloads.iter().any(|function| {
+                    function.parameters.len() == arguments.len()
+                        && matches!(function.parameters[index].1, Storage::Out | Storage::InOut)
+                })
+            });
+            // overloads of the same arity can disagree on the direction of an argument
+            if modf || (out_parameter && Self::has_place(argument)) {
                 let place = self.place(argument)?;
-                if let Some(name) = &place.readonly {
+                if modf && let Some(name) = &place.readonly {
                     return self.fail(format!("'{name}' : l-value required for an out parameter"));
                 }
                 let (reading, writing) = Self::split(place);
@@ -1691,8 +1690,10 @@ impl Compiler {
                 return self.fail(format!("'{name}' : no matching overloaded function found"));
             };
             let function = function.clone();
-            for ((_, storage, _), place) in function.parameters.iter().zip(&places) {
-                if matches!(storage, Storage::Out | Storage::InOut) && place.is_none() {
+            for ((_, storage, _), place) in function.parameters.iter().zip(&mut places) {
+                if !matches!(storage, Storage::Out | Storage::InOut) {
+                    *place = None;
+                } else if place.as_ref().is_none_or(|place| place.readonly.is_some()) {
                     return self.fail(format!("'{name}' : l-value required for an out parameter"));
                 }
             }
@@ -2566,7 +2567,16 @@ pub(crate) fn compile(source: &str, stage: Stage, extensions_allowed: &[&str]) -
 }
 
 impl Compiler {
-    fn note_builtin(&mut self, slot: usize) {
+    fn note_reference(&mut self, slot: usize) {
+        if let Some(interface) = self
+            .inputs
+            .iter_mut()
+            .chain(self.uniforms.iter_mut())
+            .chain(self.outputs.iter_mut())
+            .find(|interface| interface.slot == slot)
+        {
+            interface.used = true;
+        }
         if let Some((&name, _)) = self.builtins.iter().find(|(_, found)| **found == slot)
             && !self.used_builtins.contains(&name)
         {

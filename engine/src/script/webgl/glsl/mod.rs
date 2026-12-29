@@ -110,6 +110,87 @@ mod tests {
     }
 
     #[test]
+    fn only_the_selected_overload_requires_writable_arguments() {
+        assert_eq!(
+            fragment(
+                "float weight(float v) { return v * 0.5; }
+                 float weight(out vec2 v) { v = vec2(0.75); return 0.125; }
+                 void main() {
+                     vec2 a;
+                     float b = weight(a);
+                     const float c = 0.25;
+                     gl_FragColor = vec4(weight(1.0), weight(c), weight((a + a).x), b);
+                 }"
+            ),
+            [0.5, 0.125, 0.75, 0.125]
+        );
+        assert_eq!(
+            fragment(
+                "float source;
+                 float weight(out vec2 v) { v = vec2(0.75); return 0.125; }
+                 float weight(float v) { source = 0.5; return v; }
+                 void main() {
+                     source = 0.75;
+                     float before = weight(source);
+                     gl_FragColor = vec4(before, source, 0.0, 1.0);
+                 }"
+            ),
+            [0.75, 0.5, 0.0, 1.0]
+        );
+        let module = compile(
+            "#version 300 es\nprecision highp float; out vec4 color;
+             float weight(vec2 v) { return v.x; }
+             float weight(inout float v) { v += 0.25; return v; }
+             void main() {
+                 float a[2]; a[0] = 0.25; a[1] = 0.75;
+                 int index = 0;
+                 float b = weight(a[index++]);
+                 color = vec4(b, a[0], a[1], float(index));
+             }",
+            Stage::Fragment,
+            &[],
+        )
+        .unwrap_or_else(|log| panic!("{log}"));
+        let textures = NoTextures;
+        let mut machine = module.machine(&module.initial, &textures);
+        module.run(&mut machine);
+        assert_eq!(
+            floats(&machine, module.outputs[0].slot, 4, 0),
+            [0.5, 0.5, 0.75, 1.0]
+        );
+
+        let module = compile(
+            "uniform float weight;
+             void set(out vec2 v) { v = vec2(0.5); }
+             void set(float v) { gl_FragColor = vec4(v); }
+             void main() { set(weight); }",
+            Stage::Fragment,
+            &[],
+        )
+        .unwrap_or_else(|log| panic!("{log}"));
+        assert!(module.uniforms[0].used);
+
+        for invalid in ["vec2(0.5)", "fixedValue", "value.xx"] {
+            let source = format!(
+                "void set(float v) {{}}
+                 void set(inout vec2 v) {{ v *= 2.0; }}
+                 void main() {{
+                     const vec2 fixedValue = vec2(1.0);
+                     vec2 value;
+                     set({invalid});
+                     gl_FragColor = vec4(0.0);
+                 }}"
+            );
+            assert!(
+                compile(&source, Stage::Fragment, &[])
+                    .err()
+                    .unwrap()
+                    .contains("l-value")
+            );
+        }
+    }
+
+    #[test]
     fn modf_splits_a_number_into_its_whole_part_and_fraction() {
         let module = compile(
             "#version 300 es\nprecision highp float; out vec4 color; void main() { vec3 whole; vec2 part = modf(vec2(2.75, -1.5), whole.zx); color = vec4(part, whole.zx); }",
