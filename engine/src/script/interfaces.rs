@@ -3446,12 +3446,19 @@ impl ScriptRuntime {
         };
         let source = self.coerce_string(arg.clone())?;
         let root = root.unwrap_or_else(|| self.document.borrow().root());
-        let selectors =
-            crate::css::with_exact_names(self.is_xml(root), || self.selector_list(&source))?;
+        let xml = self.is_xml(root);
+        let selectors = crate::css::with_exact_names(xml, || self.selector_list(&source))?;
         let state = self.query_state(&source);
         let document = self.document.borrow();
         let select = || {
             let _query = crate::css::sibling_query();
+            if !xml && let Some(nodes) = document.indexed_matches(root, &selectors, &state) {
+                return if all {
+                    self.node_list(nodes.to_vec())
+                } else {
+                    self.optional_node(nodes.first().copied())
+                };
+            }
             let mut matches = document.matching_within(root, &selectors, &state);
             if all {
                 self.node_list(matches.collect())

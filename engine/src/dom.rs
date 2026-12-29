@@ -4565,6 +4565,32 @@ impl Document {
                 .any(|selector| selector.matches(self, node, None, state))
     }
 
+    pub(crate) fn indexed_matches(
+        &self,
+        scope: NodeId,
+        selectors: &[crate::css::Selector],
+        state: &crate::css::StyleState,
+    ) -> Option<&[NodeId]> {
+        let [selector] = selectors else { return None };
+        let id = selector.subject_id()?;
+        let ids = self.element_ids.get()?;
+        if id.is_empty() || self.quirks_documents.contains(&self.root()) {
+            return None;
+        }
+        let nodes = ids.0.get(id).map_or(&[][..], Vec::as_slice);
+        match nodes {
+            [node]
+                if self.ancestors(*node).any(|parent| parent == scope)
+                    && self.matches_selectors_in(*node, selectors, state) =>
+            {
+                Some(nodes)
+            }
+            [] | [_] => Some(&[]),
+            // duplicate ids need the current tree order
+            _ => None,
+        }
+    }
+
     pub(crate) fn matching_within<'a>(
         &'a self,
         scope: NodeId,

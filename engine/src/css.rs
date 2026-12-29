@@ -21035,6 +21035,10 @@ impl Selector {
     }
 
     // the class and attribute blooms that every element one of the selectors matches holds
+    pub(crate) fn subject_id(&self) -> Option<&str> {
+        self.parts.last()?.compound.id.as_deref()
+    }
+
     pub(crate) fn blooms_of_any(selectors: &[Self]) -> (u64, u64) {
         selectors
             .iter()

@@ -9186,13 +9186,17 @@ impl ScriptRuntime {
         if element.attr("disabled").is_some() {
             return true;
         }
-        document.ancestors(node).any(|ancestor| {
-            document.element(ancestor).is_some_and(|candidate| {
-                candidate.name == "fieldset"
-                    && candidate.attr("disabled").is_some()
-                    && !inside_first_legend(&document, ancestor, node)
-            })
-        })
+        let mut child = node;
+        for ancestor in document.ancestors(node) {
+            if document.element(ancestor).is_some_and(|candidate| {
+                candidate.name == "fieldset" && candidate.attr("disabled").is_some()
+            }) && !is_first_legend(&document, ancestor, child)
+            {
+                return true;
+            }
+            child = ancestor;
+        }
+        false
     }
 
     fn is_readonly(&self, node: NodeId) -> bool {
@@ -18132,15 +18136,17 @@ pub(crate) fn native_control(modifiers: KeyModifiers, key: &str) -> KeyModifiers
 }
 
 // whether a node sits inside the first legend child of a fieldset
-fn inside_first_legend(document: &Document, fieldset: NodeId, node: NodeId) -> bool {
-    document
-        .element_children(fieldset)
-        .find(|&child| {
-            document
-                .element(child)
-                .is_some_and(|element| element.name == "legend")
-        })
-        .is_some_and(|legend| document.is_inclusive_ancestor(legend, node))
+fn is_first_legend(document: &Document, fieldset: NodeId, child: NodeId) -> bool {
+    let legend = |id| {
+        document
+            .element(id)
+            .is_some_and(|element| element.name == "legend")
+    };
+    legend(child)
+        && document
+            .element_children(fieldset)
+            .find(|&node| legend(node))
+            == Some(child)
 }
 
 fn click_detail_for(event: &str, detail: u32) -> u32 {
@@ -20643,6 +20649,67 @@ mod tests {
         check();
         doc.borrow().stand_at(home);
         check();
+    }
+
+    #[test]
+    fn only_a_first_direct_legend_exempts_its_controls_from_each_disabled_fieldset() {
+        let doc = document(
+            r#"<fieldset disabled>
+            <div><legend><input id=indirect></legend></div>
+            <legend><span><input id=first></span><input id=explicit disabled>
+                <fieldset disabled><legend><input id=twice></legend><input id=inner></fieldset>
+            </legend>
+            <legend><input id=second></legend>
+            <fieldset disabled><legend><input id=outside></legend></fieldset>
+            <input id=direct>
+        </fieldset>"#,
+        );
+        let runtime = ScriptRuntime::new(doc.clone());
+        let disabled = |id| runtime.is_disabled(doc.borrow().find_element_by_id(id).unwrap());
+        for id in ["first", "twice"] {
+            assert!(!disabled(id), "{id}");
+        }
+        for id in [
+            "explicit", "inner", "second", "outside", "indirect", "direct",
+        ] {
+            assert!(disabled(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn warm_id_queries_still_check_scopes_state_and_tree_order() {
+        let doc =
+            document("<!doctype html><main id=root><input id=x></main><aside id=out></aside>");
+        let mut runtime = ScriptRuntime::new(doc);
+        runtime.execute(r##"
+            const root = document.getElementById("root");
+            const x = document.getElementById("x");
+            const out = document.getElementById("out");
+            function check(ok, message) { if (!ok) throw new Error(message); }
+            check(root.querySelector(":scope > #x") === x, "child");
+            check(!root.querySelector("#root") && !root.querySelector("#out"), "scope");
+            check(!root.querySelector("#x:disabled"), "enabled");
+            x.disabled = true;
+            check(root.querySelector("#x:disabled") === x, "disabled");
+            const y = document.createElement("b");
+            y.id = "x";
+            root.prepend(y);
+            const both = root.querySelectorAll("#x");
+            check(both.length === 2 && both[0] === y && both[1] === x, "duplicates");
+            root.append(y);
+            check(root.querySelector("#x") === x && both[0] === y, "moved");
+            y.id = "y";
+            check(!root.querySelector("b#x") && root.querySelector("#y") === y, "renamed");
+            y.remove();
+            check(!document.querySelector("#y"), "detached");
+            const shadow = out.attachShadow({mode:"open"});
+            shadow.append(y);
+            check(!document.querySelector("#y") && shadow.querySelector("#y") === y, "shadow");
+            check(document.querySelectorAll("#absent,#x").length === 1, "list");
+            let invalid = false;
+            try { root.querySelector("#absent["); } catch (e) { invalid = e.name === "SyntaxError"; }
+            check(invalid, "syntax");
+        "##).unwrap();
     }
 
     struct StaticModuleLoader {
