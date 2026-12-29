@@ -1998,6 +1998,14 @@ impl Module {
             *fuel = remaining;
         }
         drop(guard);
+        Self::check_host_results(result, func_type)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn check_host_results(
+        result: Result<Vec<Val>, String>,
+        func_type: &FuncType,
+    ) -> Result<Vec<Val>, String> {
         let results = result?;
         if results.len() != func_type.results.len()
             || results
@@ -2008,6 +2016,21 @@ impl Module {
             return Err("WebAssembly host function returned invalid result types".to_string());
         }
         Ok(results)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn return_values(
+        stack: &mut Vec<Val>,
+        base: usize,
+        result: Result<Vec<Val>, String>,
+    ) -> Result<(), String> {
+        let results = result?;
+        if results.len() > MAX_WASM_STACK - base {
+            return Err("WebAssembly operand stack limit exceeded".to_string());
+        }
+        stack.truncate(base);
+        stack.extend(results);
+        Ok(())
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -2068,60 +2091,42 @@ impl Module {
 
         loop {
             while active.pc < code.len() {
-                if *fuel == 0 {
-                    return Err("WebAssembly execution fuel exhausted".to_string());
-                }
-                if *fuel & 0x3fff == 0 && crate::shared_bytes::stopped() {
-                    return Err(EXECUTION_STOPPED.to_string());
+                if *fuel & 0x3fff == 0 {
+                    if *fuel == 0 {
+                        return Err("WebAssembly execution fuel exhausted".to_string());
+                    }
+                    if crate::shared_bytes::stopped() {
+                        return Err(EXECUTION_STOPPED.to_string());
+                    }
                 }
                 *fuel -= 1;
-                match &code[active.pc] {
+                let callee = match &code[active.pc] {
                     Instr::I32Binary {
                         op,
                         left,
                         right,
                         output,
                     } => {
-                        let b = right.read(&active.locals, &mut stack);
-                        let a = left.read(&active.locals, &mut stack);
-                        let value = eval_i32(*op, a, b)?;
-                        match *output {
-                            I32Output::Stack => push_val(&mut stack, Val::I32(value))?,
-                            I32Output::Set(i) => active.locals[i as usize] = Val::I32(value),
-                            I32Output::Tee(i) => {
-                                active.locals[i as usize] = Val::I32(value);
-                                push_val(&mut stack, Val::I32(value))?;
-                            }
-                        }
+                        exec_i32(*op, *left, *right, *output, &mut active.locals, &mut stack)?;
                         active.pc += 1;
+                        continue;
                     }
-                    Instr::Call(callee) => {
-                        if let Some(next_code) = self.call_callee(
-                            *callee,
-                            depth,
-                            fuel,
-                            &mut stack,
-                            &mut frames,
-                            &mut active,
-                        )? {
-                            code = next_code;
-                        }
-                    }
+                    Instr::Call(callee) => *callee,
                     Instr::CallIndirect {
                         type_index,
                         table_index,
                     } => {
-                        if let Some(next_code) = self.exec_call_indirect(
+                        let entry = self.indirect_target(
                             *type_index,
                             *table_index,
-                            depth,
-                            fuel,
-                            &mut stack,
-                            &mut frames,
-                            &mut active,
-                        )? {
-                            code = next_code;
+                            pop_i32(&mut stack) as u32 as usize,
+                        )?;
+                        if entry.owner_id != self.inner.id {
+                            Self::call_foreign(&entry, depth + frames.depth + 1, fuel, &mut stack)?;
+                            active.pc += 1;
+                            continue;
                         }
+                        entry.func_index
                     }
                     Instr::Unreachable
                     | Instr::Nop
@@ -2140,11 +2145,18 @@ impl Module {
                             &mut active.labels,
                             &mut active.pc,
                         )?;
+                        continue;
                     }
                     instr => {
                         self.exec_step(instr, &mut active.locals, &mut stack)?;
                         active.pc += 1;
+                        continue;
                     }
+                };
+                if let Some(next_code) =
+                    self.call_callee(callee, depth, fuel, &mut stack, &mut frames, &mut active)?
+                {
+                    code = next_code;
                 }
             }
             if frames.depth == 0 {
@@ -2162,18 +2174,12 @@ impl Module {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    #[allow(clippy::too_many_arguments)]
-    fn exec_call_indirect<'a>(
-        &'a self,
+    fn indirect_target(
+        &self,
         type_index: u32,
         table_index: u32,
-        depth: usize,
-        fuel: &mut u64,
-        stack: &mut Vec<Val>,
-        frames: &mut Calls,
-        active: &mut ExecFrame,
-    ) -> Result<Option<&'a [Instr]>, String> {
-        let elem_index = pop_i32(stack) as u32 as usize;
+        elem_index: usize,
+    ) -> Result<Rc<TableEntry>, String> {
         let entry = {
             let store = self.store.borrow();
             let table = store.tables[table_index as usize].borrow();
@@ -2197,18 +2203,25 @@ impl Module {
         if &entry.func_type != expected_type {
             return Err("WebAssembly indirect call signature mismatch".to_string());
         }
-        if entry.owner_id == self.inner.id {
-            return self.call_callee(entry.func_index, depth, fuel, stack, frames, active);
-        }
-        let next_depth = depth + frames.depth + 1;
+        Ok(entry)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_foreign(
+        entry: &TableEntry,
+        next_depth: usize,
+        fuel: &mut u64,
+        stack: &mut Vec<Val>,
+    ) -> Result<(), String> {
+        let expected_type = &entry.func_type;
         if next_depth > MAX_WASM_CALL_DEPTH {
             return Err("WebAssembly call stack limit exceeded".to_string());
         }
         let base_stack = stack.len() - expected_type.params.len();
-        let args = stack.split_off(base_stack);
+        let args = &stack[base_stack..];
         let results = match &entry.target {
             TableTarget::Imported(callback) => {
-                Self::invoke_host(callback, expected_type, &args, next_depth, fuel)?
+                Self::invoke_host(callback, expected_type, args, next_depth, fuel)
             }
             TableTarget::Defined { inner, store } => {
                 let Some(store) = store.upgrade() else {
@@ -2218,14 +2231,10 @@ impl Module {
                     inner: Rc::clone(inner),
                     store,
                 };
-                callee_module.execute(entry.func_index, &args, next_depth, fuel)?
+                callee_module.execute(entry.func_index, args, next_depth, fuel)
             }
         };
-        for val in results {
-            push_val(stack, val)?;
-        }
-        active.pc += 1;
-        Ok(None)
+        Self::return_values(stack, base_stack, results)
     }
 
     // outline instruction groups in debug builds so one stack frame never sums all opcodes
@@ -3016,11 +3025,14 @@ impl Module {
         let base_stack = stack.len() - callee_type.params.len();
         match callee_entry {
             FuncEntry::Imported(callback) => {
-                let args = stack.split_off(base_stack);
-                let results = Self::invoke_host(callback, callee_type, &args, next_depth, fuel)?;
-                for val in results {
-                    push_val(stack, val)?;
-                }
+                let results = Self::invoke_host(
+                    callback,
+                    callee_type,
+                    &stack[base_stack..],
+                    next_depth,
+                    fuel,
+                );
+                Self::return_values(stack, base_stack, results)?;
                 active.pc += 1;
                 Ok(None)
             }
@@ -3177,6 +3189,30 @@ fn exec_control(
             exec_branch(top, stack, labels, pc);
         }
         _ => unreachable!("non-control instruction"),
+    }
+    Ok(())
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline)]
+fn exec_i32(
+    op: I32Binary,
+    left: I32Input,
+    right: I32Input,
+    output: I32Output,
+    locals: &mut [Val],
+    stack: &mut Vec<Val>,
+) -> Result<(), String> {
+    let b = right.read(locals, stack);
+    let a = left.read(locals, stack);
+    let value = eval_i32(op, a, b)?;
+    match output {
+        I32Output::Stack => push_val(stack, Val::I32(value))?,
+        I32Output::Set(i) => locals[i as usize] = Val::I32(value),
+        I32Output::Tee(i) => {
+            locals[i as usize] = Val::I32(value);
+            push_val(stack, Val::I32(value))?;
+        }
     }
     Ok(())
 }
@@ -7615,12 +7651,12 @@ mod tests {
     #[test]
     fn host_reentrancy_respects_call_depth_limit_without_stack_overflow() {
         // func 0: imported env.step(i32) -> i32
-        // func 1 (exported "bounce"): if (n == 0) 0 else env.step(n - 1) + 1
+        // bounce calls step directly, indirect uses the same function through a table
         let mut imp_step = name_bytes("env");
         imp_step.extend_from_slice(&name_bytes("step"));
         imp_step.extend_from_slice(&[0x00, 0x00]); // func type 0
 
-        let bounce_body = vec![
+        let mut bounce_body = vec![
             0x20, 0x00, // local.get 0
             0x45, // i32.eqz
             0x04, 0x7f, // if (result i32)
@@ -7629,67 +7665,80 @@ mod tests {
             0x20, 0x00, // local.get 0
             0x41, 0x01, // i32.const 1
             0x6b, // i32.sub
-            0x10, 0x00, // call 0 (env.step)
-            0x41, 0x01, // i32.const 1
-            0x6a, // i32.add
-            0x0b, // end
         ];
+        let mut indirect = bounce_body.clone();
+        bounce_body.extend_from_slice(&[0x10, 0x00]);
+        indirect.extend_from_slice(&[0x41, 0, 0x11, 0, 0]);
+        for body in [&mut bounce_body, &mut indirect] {
+            body.extend_from_slice(&[0x41, 0x01, 0x6a, 0x0b]);
+        }
 
         let bytes = assemble(&[
             section(1, &vec_bytes(&[func_type(&[0x7f], &[0x7f])])),
             section(2, &vec_bytes(&[imp_step])),
-            section(3, &vec_bytes(&[vec![0]])),
-            section(7, &vec_bytes(&[export_entry("bounce", 0, 1)])),
-            section(10, &vec_bytes(&[body_bytes(&[], &bounce_body)])),
+            section(3, &vec_bytes(&[vec![0], vec![0]])),
+            section(4, &vec_bytes(&[vec![0x70, 0, 1]])),
+            section(
+                7,
+                &vec_bytes(&[export_entry("bounce", 0, 1), export_entry("indirect", 0, 2)]),
+            ),
+            section(9, &vec_bytes(&[vec![0, 0x41, 0, 0x0b, 1, 0]])),
+            section(
+                10,
+                &vec_bytes(&[body_bytes(&[], &bounce_body), body_bytes(&[], &indirect)]),
+            ),
         ]);
 
-        // run on a tight 1 MiB stack to prove outlined debug frames survive max reentrant depth
+        // exercise direct and table calls on the same tight stack in debug builds
         let handle = std::thread::Builder::new()
             .name("wasm-reentrant-stack-check".to_string())
             .stack_size(1024 * 1024)
             .spawn(move || {
-                let slot: Rc<RefCell<Option<Module>>> = Rc::new(RefCell::new(None));
-                let slot_for_host = slot.clone();
-                let mut imports = Imports::default();
-                imports.add_func(
-                    "env",
-                    "step",
-                    vec![ValueType::I32],
-                    vec![ValueType::I32],
-                    move |args| {
-                        let borrowed = slot_for_host.borrow();
-                        let module = borrowed.as_ref().expect("module initialized");
-                        module.call("bounce", args)
-                    },
-                );
-                let module =
-                    Module::instantiate_with_imports(&bytes, &imports).expect("instantiate");
-                *slot.borrow_mut() = Some(module);
+                for export in ["bounce", "indirect"] {
+                    let slot: Rc<RefCell<Option<Module>>> = Rc::new(RefCell::new(None));
+                    let slot_for_host = slot.clone();
+                    let mut imports = Imports::default();
+                    imports.add_func(
+                        "env",
+                        "step",
+                        vec![ValueType::I32],
+                        vec![ValueType::I32],
+                        move |args| {
+                            let borrowed = slot_for_host.borrow();
+                            let module = borrowed.as_ref().expect("module initialized");
+                            module.call(export, args)
+                        },
+                    );
+                    let module =
+                        Module::instantiate_with_imports(&bytes, &imports).expect("instantiate");
+                    *slot.borrow_mut() = Some(module);
 
-                let ok = slot
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .call("bounce", &[Val::I32(64)])
-                    .expect("64 reentrant levels should fit in 1 MiB debug stack");
-                assert_eq!(ok, vec![Val::I32(64)]);
+                    let ok = slot
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .call(export, &[Val::I32(64)])
+                        .expect("64 reentrant levels should fit in 1 MiB debug stack");
+                    assert_eq!(ok, vec![Val::I32(64)]);
 
-                let err = slot
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .call("bounce", &[Val::I32(400)])
-                    .expect_err("reentrancy above MAX_WASM_CALL_DEPTH must trap");
-                assert!(err.contains("call stack limit"), "unexpected err: {err}");
+                    let err = slot
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .call(export, &[Val::I32(400)])
+                        .expect_err("reentrancy above MAX_WASM_CALL_DEPTH must trap");
+                    assert!(err.contains("call stack limit"), "unexpected err: {err}");
 
-                // depth guard must unwind cleanly after trap
-                let after = slot
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .call("bounce", &[Val::I32(8)])
-                    .expect("subsequent call after trap should succeed");
-                assert_eq!(after, vec![Val::I32(8)]);
+                    // depth guard must unwind cleanly after trap
+                    let after = slot
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .call(export, &[Val::I32(8)])
+                        .expect("subsequent call after trap should succeed");
+                    assert_eq!(after, vec![Val::I32(8)]);
+                    slot.borrow_mut().take();
+                }
             })
             .expect("spawn reentrancy check thread");
         handle
