@@ -338,12 +338,13 @@ impl ScriptRuntime {
         replacement: &Value,
         matched: &[u16],
         position: usize,
-        subject: &[u16],
+        (text, subject): (&JsStr, &[u16]),
         captures: &[Option<Vec<u16>>],
         groups: Value,
     ) -> Result<Vec<u16>, ScriptError> {
         if is_callable(replacement) {
-            let mut arguments = vec![Value::String(JsStr::from_utf16(matched))];
+            let mut arguments = Vec::with_capacity(captures.len() + 4);
+            arguments.push(Value::String(JsStr::from_utf16(matched)));
             for capture in captures {
                 arguments.push(match capture {
                     Some(capture) => Value::String(JsStr::from_utf16(capture)),
@@ -351,7 +352,7 @@ impl ScriptRuntime {
                 });
             }
             arguments.push(Value::Number(position as f64));
-            arguments.push(Value::String(JsStr::from_utf16(subject)));
+            arguments.push(Value::String(text.clone()));
             if !matches!(groups, Value::Undefined) {
                 arguments.push(groups);
             }
@@ -646,7 +647,7 @@ impl ScriptRuntime {
                 &replacement,
                 &search,
                 position,
-                &subject,
+                (&text, &subject),
                 &[],
                 Value::Undefined,
             )?;
@@ -1375,6 +1376,29 @@ mod tests {
             document.borrow().element_text_content(out).as_deref(),
             Some("\u{1f600} été né|ne été ne|aé|\u{1f600}b|2|55357|55357|-aé|aaé")
         );
+    }
+
+    #[test]
+    fn replacement_callbacks_see_the_original_code_units_and_offsets() {
+        let doc = crate::dom::Document::parse("<body></body>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(doc)));
+        runtime.execute(r#"
+            const source = 'a_\u{1f310}_\ud800_';
+            const check = () => {
+                let hits = 0;
+                function replace(match, offset, original) {
+                    if (match !== '_' || original !== source || original.charCodeAt(5) !== 0xd800 ||
+                        offset !== [1,4,6][hits++]) throw new Error('callback arguments');
+                    return '!';
+                }
+                return replace;
+            };
+            const custom = /_/g;
+            custom.exec = function (text) { return RegExp.prototype.exec.call(this, text); };
+            for (const result of [source.replaceAll('_', check()), source.replace(custom, check())]) {
+                if (result !== 'a!\u{1f310}!\ud800!') throw new Error('result');
+            }
+        "#).unwrap();
     }
 
     #[test]

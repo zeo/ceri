@@ -1296,7 +1296,7 @@ impl ScriptRuntime {
                 &replacement,
                 &matched,
                 position,
-                &subject,
+                (&text, &subject),
                 &captures,
                 groups,
             )?;
