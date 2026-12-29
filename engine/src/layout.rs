@@ -8254,7 +8254,7 @@ impl LayoutDocument {
 
     pub(crate) fn is_frame_at(&self, x: f32, y: f32) -> bool {
         hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
-            .is_some_and(|hit| hit.within.tag == "iframe")
+            .is_some_and(|hit| hit.within.is_frame())
     }
 
     // a node's box when it scrolls, with where in the viewport its content shows
@@ -38408,6 +38408,7 @@ fn margins_pass_through(node: Subject<'_>, style: &Style) -> bool {
                 | "input"
                 | "button"
                 | "img"
+                | "frame"
                 | "iframe"
                 | "progress"
                 | "meter"
@@ -39398,6 +39399,10 @@ impl LayoutBox {
             (_, _, true) => PaintDiff::RectOrTextOnly,
             (_, _, false) => PaintDiff::Visual,
         }
+    }
+
+    pub(crate) fn is_frame(&self) -> bool {
+        matches!(self.tag.as_str(), "frame" | "iframe")
     }
 
     pub(crate) fn is_document(&self) -> bool {

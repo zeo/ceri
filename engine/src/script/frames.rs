@@ -172,6 +172,8 @@ pub(super) enum FrameMethod {
     Set(NodeId, u32),
     Has(NodeId, u32),
     Length(NodeId),
+    Name(NodeId, u32),
+    SetName(NodeId, u32),
     Width(NodeId),
     Height(NodeId),
     Event(NodeId),
@@ -211,7 +213,8 @@ impl ScriptRuntime {
             for &root in roots {
                 document.walk_subtree(root, |node| {
                     if document.element(node).is_some_and(|el| {
-                        el.name == "iframe" && el.namespace == crate::dom::Namespace::Html
+                        matches!(el.name.as_str(), "frame" | "iframe")
+                            && el.namespace == crate::dom::Namespace::Html
                     }) && !document.frame_hosts.contains(&node)
                         && self.frame_can_open(node)
                     {
@@ -243,9 +246,14 @@ impl ScriptRuntime {
     pub(super) fn frame_source_changed(&mut self, owner: NodeId, name: &str) {
         {
             let doc = self.document.borrow();
-            if !doc.frame_hosts.contains(&owner)
-                || (name.eq_ignore_ascii_case("src") && doc.attribute(owner, "srcdoc").is_some())
-            {
+            if !doc.frame_hosts.contains(&owner) {
+                return;
+            }
+            if doc.element(owner).is_some_and(|el| el.name == "frame") {
+                if name.eq_ignore_ascii_case("srcdoc") {
+                    return;
+                }
+            } else if name.eq_ignore_ascii_case("src") && doc.attribute(owner, "srcdoc").is_some() {
                 return;
             }
         }
@@ -394,7 +402,11 @@ impl ScriptRuntime {
             top: inherited.top && allows("allow-top-navigation"),
             top_by_user: inherited.top_by_user && allows("allow-top-navigation-by-user-activation"),
         };
-        let srcdoc = document.attribute(owner, "srcdoc").map(str::to_owned);
+        let srcdoc = document
+            .element(owner)
+            .filter(|el| el.name == "iframe")
+            .and_then(|el| el.attr("srcdoc"))
+            .map(str::to_owned);
         let src = if srcdoc.is_some() {
             String::new()
         } else {
@@ -1216,15 +1228,7 @@ impl ScriptRuntime {
         if is("_top") || is("_blank") {
             return None;
         }
-        let document = self.document.borrow();
-        self.frame_windows
-            .keys()
-            .copied()
-            .find(|&owner| {
-                !target.is_empty()
-                    && document.frame_hosts.contains(&owner)
-                    && document.attribute(owner, "name") == Some(target)
-            })
+        self.frame_named(target)
             .or_else(|| self.frame_of_node(node))
     }
 
@@ -1455,6 +1459,15 @@ impl ScriptRuntime {
     }
 
     // an element of a frame's document its window is named by
+    pub(super) fn named_child_window(&self, name: &str) -> Option<Value> {
+        if self.document.borrow().frame_hosts.len() != self.frame_windows.len() {
+            self.name_frames(None);
+        }
+        self.link
+            .child_frame(name)
+            .map(|child| self.window_of(&child))
+    }
+
     pub(super) fn frame_named_property(&self, realm: u16, name: &str) -> Option<Value> {
         let (owner, _) = self.frame_of_realm(realm)?;
         self.frame_element_named(owner, name)
@@ -1558,13 +1571,21 @@ impl ScriptRuntime {
             let value = match name {
                 "self" | "window" | "frames" => window.clone(),
                 "frameElement" => self.node_value(owner),
-                "name" => Value::String(
-                    self.document
-                        .borrow()
-                        .attribute(owner, "name")
-                        .unwrap_or_default()
-                        .into(),
-                ),
+                "name" => {
+                    let id = self.frame_windows[&owner].target;
+                    let get = self.native_function(
+                        Native::Frame(FrameMethod::Name(owner, id)),
+                        "get name",
+                        0,
+                    );
+                    let set = self.native_function(
+                        Native::Frame(FrameMethod::SetName(owner, id)),
+                        "set name",
+                        1,
+                    );
+                    members.push((name, Slot::accessor(Some(get), Some(set))));
+                    continue;
+                }
                 "parent" => self.frame_parent_window(owner),
                 "length" | "innerWidth" | "innerHeight" | "scrollX" | "scrollY" | "pageXOffset"
                 | "pageYOffset" => {
@@ -2179,6 +2200,21 @@ impl ScriptRuntime {
                 };
                 return Ok(Value::Number(f64::from(side.round())));
             }
+            FrameMethod::Name(owner, id) => {
+                return Ok(if self.live_frame_target(owner, id) {
+                    Value::String(self.frame_windows[&owner].link.name().into())
+                } else {
+                    Value::Undefined
+                });
+            }
+            FrameMethod::SetName(owner, id) => {
+                let value = arguments.into_iter().next().unwrap_or(Value::Undefined);
+                let name = self.coerce_string(value)?;
+                if self.live_frame_target(owner, id) {
+                    self.frame_windows[&owner].link.rename(name);
+                }
+                return Ok(Value::Undefined);
+            }
             FrameMethod::Length(owner) => {
                 let count = self
                     .frame_windows
@@ -2402,6 +2438,71 @@ mod tests {
         }
         let logs = runtime.logs().to_vec();
         (runtime, logs)
+    }
+
+    #[test]
+    fn frame_getters_check_the_receiver_and_follow_the_attached_window() {
+        let (_, logs) = page(
+            "<body></body>",
+            r#"
+            for (const [type,tag,other] of [[HTMLFrameElement,'frame','iframe'],[HTMLIFrameElement,'iframe','frame']]) {
+                const f = document.createElement(tag), foreign = document.createElement(other);
+                const get = name => Object.getOwnPropertyDescriptor(type.prototype, name).get;
+                console.log(f instanceof type, f instanceof HTMLElement, f.contentWindow, f.contentDocument);
+                for (const key of ['contentWindow','contentDocument']) {
+                    for (const wrong of [foreign, document, document.body]) {
+                        try { get(key).call(wrong); console.log('accepted'); }
+                        catch (e) { if (e.name !== 'TypeError') console.log(e.name); }
+                    }
+                }
+                f.name = 'reader';
+                document.body.append(f);
+                const w = get('contentWindow').call(f);
+                console.log(w === window.reader, window.frames[0] === w, w.frameElement === f,
+                    get('contentDocument').call(f).defaultView === w, f.tabIndex);
+                f.name = 'changed';
+                console.log(window.reader === w, 'changed' in window, w.name);
+                w.name = 'renamed';
+                console.log(window.renamed === w, 'reader' in window, f.name, w.name);
+                f.remove();
+                console.log('renamed' in window, window.frames.length, f.contentWindow);
+            }
+        "#,
+        );
+        let once = [
+            "true true null null",
+            "true true true true 0",
+            "true false reader",
+            "true false changed renamed",
+            "false 0 null",
+        ];
+        assert_eq!(logs, once.repeat(2));
+    }
+
+    #[test]
+    fn legacy_frames_reflect_their_attributes_and_respect_opaque_documents() {
+        let (_, logs) = page(
+            "<body></body>",
+            r#"
+            const f = document.createElement('frame');
+            f.frameBorder = '1';
+            f.scrolling = 'yes';
+            f.noResize = true;
+            f.marginHeight = null;
+            f.marginWidth = '8';
+            console.log(f.getAttribute('frameborder'), f.getAttribute('scrolling'), f.hasAttribute('noresize'),
+                f.getAttribute('marginheight') === '', f.getAttribute('marginwidth'));
+            f.noResize = false;
+            f.setAttribute('sandbox', '');
+            document.body.append(f);
+            console.log(f.hasAttribute('noresize'), f.contentDocument, f.contentWindow !== null);
+            try { console.log(f.contentWindow.document); } catch (e) { console.log(e.name); }
+        "#,
+        );
+        assert_eq!(
+            logs,
+            ["1 yes true true 8", "false null true", "SecurityError"]
+        );
     }
 
     #[test]

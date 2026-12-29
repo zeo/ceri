@@ -386,6 +386,7 @@ impl ScriptRuntime {
                             | "video"
                             | "audio"
                             | "canvas"
+                            | "frame"
                             | "iframe"
                             | "object"
                             | "embed"

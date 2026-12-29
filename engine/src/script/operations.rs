@@ -1521,15 +1521,6 @@ impl ScriptRuntime {
                 if !self.has_property(&Value::Object(prototype.clone()), key)?
                     && let Some(named) = self.window_named_property(key)
                 {
-                    if let Value::Element(handle) = &named
-                        && self
-                            .document
-                            .borrow()
-                            .element(handle.id)
-                            .is_some_and(|e| e.name == "iframe" && e.attr("name") == Some(key))
-                    {
-                        return self.frame_content(handle.id, false);
-                    }
                     return Ok(named);
                 }
                 self.ordinary_get(prototype, key, &Value::Window)

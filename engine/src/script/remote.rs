@@ -111,6 +111,14 @@ impl WindowLink {
         self.name.borrow().clone()
     }
 
+    pub(super) fn has_name(&self, name: &str) -> bool {
+        !name.is_empty() && *self.name.borrow() == name
+    }
+
+    pub(super) fn rename(&self, name: String) {
+        self.name.replace(name);
+    }
+
     pub(crate) fn page(&self) -> Option<AppUrl> {
         self.page.borrow().clone()
     }
@@ -127,10 +135,7 @@ impl WindowLink {
         let frames = self.frames.borrow();
         match super::runtime_array_property_index(key) {
             Some(index) => frames.get(index).cloned(),
-            None => frames
-                .iter()
-                .find(|frame| !key.is_empty() && *frame.name.borrow() == key)
-                .cloned(),
+            None => frames.iter().find(|frame| frame.has_name(key)).cloned(),
         }
     }
 

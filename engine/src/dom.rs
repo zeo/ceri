@@ -1335,7 +1335,9 @@ impl Document {
                 self.has_images_or_media = self.has_images_or_media || element.is_image_or_media();
                 listed = self.runtime_candidates.is_some() && element.runtime_list().is_some();
                 match element.name.as_str() {
-                    "iframe" if !self.has_iframes && element.namespace == Namespace::Html => {
+                    "frame" | "iframe"
+                        if !self.has_iframes && element.namespace == Namespace::Html =>
+                    {
                         self.has_iframes = true;
                     }
                     "q" => self.has_quote_element = true,
@@ -4653,7 +4655,7 @@ impl Element {
             "video" => Some(3),
             "img" => Some(4),
             "image" if self.namespace == Namespace::Svg => Some(4),
-            "iframe" if self.namespace == Namespace::Html => Some(5),
+            "frame" | "iframe" if self.namespace == Namespace::Html => Some(5),
             _ => None,
         }
     }

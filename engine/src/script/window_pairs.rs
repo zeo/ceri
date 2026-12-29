@@ -383,10 +383,10 @@ impl ScriptRuntime {
         self.set_property(&location, "href", Value::String(reference.into()), true)
     }
 
-    fn frame_named(&self, name: &str) -> Option<NodeId> {
+    pub(super) fn frame_named(&self, name: &str) -> Option<NodeId> {
         let document = self.document.borrow();
-        (self.frame_windows.keys().copied()).find(|&owner| {
-            document.frame_hosts.contains(&owner) && document.attribute(owner, "name") == Some(name)
+        self.frame_windows.iter().find_map(|(&owner, frame)| {
+            (document.frame_hosts.contains(&owner) && frame.link.has_name(name)).then_some(owner)
         })
     }
 }

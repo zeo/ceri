@@ -41,7 +41,7 @@ pub(super) struct FramePicture {
 }
 
 fn collect_frames<'a>(layout: &'a LayoutBox, frames: &mut Vec<&'a LayoutBox>) {
-    if layout.tag == "iframe"
+    if layout.is_frame()
         && layout.visible
         && !layout.backgrounds.first().is_some_and(|it| it.replaces)
     {

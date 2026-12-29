@@ -108,6 +108,7 @@ enum Reflect {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Kind {
     ReadOnly,
+    FrameContent(&'static str),
     ReadWrite,
     Method(u32),
     Reflect(&'static str),
@@ -146,8 +147,9 @@ pub(super) enum Kind {
 
 use super::svg_dom::SvgKind;
 use Kind::{
-    Animated, Count, Enumerated, Flag, Handler, Integer, Live, Method, Nullable, Own, OwnCall,
-    OwnSet, ReadOnly, ReadWrite, Reference, References, Reflect as Attr, SvgCall, SvgOwn, Url,
+    Animated, Count, Enumerated, Flag, FrameContent, Handler, Integer, Live, Method, Nullable, Own,
+    OwnCall, OwnSet, ReadOnly, ReadWrite, Reference, References, Reflect as Attr, SvgCall, SvgOwn,
+    Url,
 };
 use SvgKind::{
     AspectRatio, Enumeration, Length, Lengths, Number, Numbers, Points, Rect, Text, Texts,
@@ -1504,6 +1506,22 @@ static INTERFACES: &[Interface] = &[
         ],
     },
     Interface {
+        name: "HTMLFrameElement",
+        parent: "HTMLElement",
+        members: &[
+            ("name", Attr("name")),
+            ("scrolling", Attr("scrolling")),
+            ("src", Url("src")),
+            ("frameBorder", Attr("frameborder")),
+            ("longDesc", Url("longdesc")),
+            ("noResize", Flag("noresize")),
+            ("contentDocument", FrameContent("frame")),
+            ("contentWindow", FrameContent("frame")),
+            ("marginHeight", Attr("marginheight")),
+            ("marginWidth", Attr("marginwidth")),
+        ],
+    },
+    Interface {
         name: "HTMLIFrameElement",
         parent: "HTMLElement",
         members: &[
@@ -1526,8 +1544,8 @@ static INTERFACES: &[Interface] = &[
             ("allow", Attr("allow")),
             ("sandbox", ReadWrite),
             ("srcdoc", Attr("srcdoc")),
-            ("contentWindow", ReadOnly),
-            ("contentDocument", ReadOnly),
+            ("contentWindow", FrameContent("iframe")),
+            ("contentDocument", FrameContent("iframe")),
         ],
     },
     Interface {
@@ -2231,7 +2249,7 @@ fn define_member(build: &Builder, prototype: &ObjectHandle, entry: &'static (&'s
             );
             return;
         }
-        ReadOnly | Own | Live(..) | Animated(..) | SvgOwn => (true, false),
+        ReadOnly | FrameContent(_) | Own | Live(..) | Animated(..) | SvgOwn => (true, false),
         _ => (true, true),
     };
     let get = getter.then(|| {
@@ -2464,6 +2482,7 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "details" => "HTMLDetailsElement",
                 "dialog" => "HTMLDialogElement",
                 "template" => "HTMLTemplateElement",
+                "frame" => "HTMLFrameElement",
                 "iframe" => "HTMLIFrameElement",
                 "a" => "HTMLAnchorElement",
                 "img" => "HTMLImageElement",
@@ -2580,6 +2599,7 @@ fn is_known_html_element(name: &str) -> bool {
             | "meta"
             | "title"
             | "base"
+            | "frame"
             | "iframe"
             | "video"
             | "audio"
@@ -3152,6 +3172,18 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         match member.entry.1 {
+            FrameContent(tag) => {
+                let handle = self.this_node(&this, member)?;
+                if !self
+                    .document
+                    .borrow()
+                    .element(handle.id)
+                    .is_some_and(|el| el.namespace == Namespace::Html && el.name == tag)
+                {
+                    return Err(self.type_error("Illegal invocation"));
+                }
+                return self.frame_content(handle.id, member.name() == "contentDocument");
+            }
             Own | OwnSet | OwnCall(_) => {
                 let handle = self.this_node(&this, member)?;
                 return self.html_member(member.name(), &handle, member.access, &arguments);
@@ -3580,9 +3612,6 @@ impl ScriptRuntime {
                     document.remove_attribute(node, "disabled");
                 }
                 Value::Undefined
-            }
-            ("contentWindow", Access::Get) | ("contentDocument", Access::Get) if !on_document => {
-                self.frame_content(node, member.name() == "contentDocument")?
             }
             ("fonts", Access::Get) if on_document => self.with_realm(0, Self::font_set),
             ("requestFullscreen", Access::Call) => self.request_fullscreen(node)?,

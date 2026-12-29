@@ -6081,7 +6081,7 @@ fn fades_without_layer(layout_box: &LayoutBox) -> bool {
             <= 1
         && !matches!(
             layout_box.tag.as_str(),
-            "img" | "canvas" | "video" | "svg" | "iframe"
+            "img" | "canvas" | "video" | "svg" | "frame" | "iframe"
         )
         && layout_box.overflow == Overflow::Visible
 }
@@ -8577,7 +8577,7 @@ fn can_split_rect_or_text(layout_box: &LayoutBox) -> bool {
         && !layout_box.is_document()
         && !matches!(
             layout_box.tag.as_str(),
-            "img" | "canvas" | "video" | "iframe"
+            "img" | "canvas" | "video" | "frame" | "iframe"
         )
         && layout_box.caption_insets() == (0.0, 0.0)
         && layout_box.legend_gap().is_none()
@@ -12196,7 +12196,7 @@ fn paint_box_surface_with_runs(
     }
     if matches!(
         layout_box.tag.as_str(),
-        "img" | "canvas" | "video" | "iframe"
+        "img" | "canvas" | "video" | "frame" | "iframe"
     ) && let Some(layer) = images
         .iter()
         .find(|layer| layer.background.is_none() && layer.node == layout_box.node)
@@ -12814,7 +12814,7 @@ fn paint_box_surface_multi(
     };
     if matches!(
         layout_box.tag.as_str(),
-        "img" | "canvas" | "video" | "iframe"
+        "img" | "canvas" | "video" | "frame" | "iframe"
     ) && let Some(layer) = images
         .iter()
         .find(|layer| layer.background.is_none() && layer.node == layout_box.node)
@@ -15314,7 +15314,7 @@ fn whole_sized(rect: Rect, scale: f32) -> Rect {
 }
 
 fn replaced_placement(layout: &LayoutBox, content: Rect, image: &Image, scale: f32) -> Rect {
-    if layout.tag == "iframe" {
+    if layout.is_frame() {
         return content;
     }
     let fitted = fitted_placement(

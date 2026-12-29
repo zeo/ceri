@@ -23407,6 +23407,41 @@ b</code></pre>
     }
 
     #[test]
+    fn a_legacy_frame_paints_its_document_and_receives_the_pointer() {
+        let mut browser = Browser::new(bundle("<body style='margin:0'>"));
+        let size = Size {
+            width: 120.0,
+            height: 100.0,
+        };
+        browser.set_viewport(size, 1.0);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser
+            .evaluate_script(
+                r#"
+            const f = document.createElement('frame');
+            f.style.cssText = 'width:80px;height:60px;margin-left:10px';
+            f.setAttribute('srcdoc', '<p>ignored</p>');
+            document.body.append(f);
+            const child = f.contentDocument;
+            child.body.style.cssText = 'margin:0;background:lime;height:60px;cursor:pointer';
+            f.contentWindow.addEventListener('mousemove', e => console.log(e.clientX, e.clientY));
+            f.setAttribute('srcdoc', '<p>also ignored</p>');
+        "#,
+            )
+            .unwrap();
+        browser.advance_time(10).unwrap();
+        assert_eq!(
+            pixel_at(&browser.paint(size).unwrap(), 25, 30),
+            [0, 255, 0, 255]
+        );
+        browser
+            .dispatch_at(size, 25.0, 30.0, "pointermove")
+            .unwrap();
+        assert_eq!(browser.cursor, crate::css::Cursor::Pointer);
+        assert_eq!(logs(&browser), ["15 30"]);
+    }
+
+    #[test]
     fn an_iframe_hears_the_pointer_in_its_own_document_and_scrolls_under_the_wheel() {
         let page = r#"<style>html{height:300px}body{margin:0}</style><input id=o style="position:absolute;left:0;top:0;width:80px;height:20px;box-sizing:border-box"><iframe id=f style="position:absolute;left:100px;top:50px;width:200px;height:200px;border:0" srcdoc="<style>body{margin:0;height:600px}div{position:absolute;left:10px;top:10px;width:80px;height:30px;border:2px solid;cursor:pointer}div:hover{background:rgb(0,200,0)}</style><div id=i></div><a id=a href='&num;x' style='position:absolute;left:100px;top:60px'>link</a>"></iframe>"#;
         let mut browser = Browser::new(bundle(page));

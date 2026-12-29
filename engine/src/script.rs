@@ -766,10 +766,7 @@ pub(crate) fn valid_element_local_name(name: &str) -> bool {
 
 // the names an element gives the window it is in
 fn window_names(element: &crate::dom::Element) -> impl Iterator<Item = &str> {
-    let named = matches!(
-        element.name.as_str(),
-        "embed" | "form" | "iframe" | "img" | "object"
-    );
+    let named = matches!(element.name.as_str(), "embed" | "form" | "img" | "object");
     element
         .attr("id")
         .into_iter()
@@ -8778,6 +8775,12 @@ impl ScriptRuntime {
 
     // an element the document names the window by, or every one that shares the name
     fn window_named_property(&self, name: &str) -> Option<Value> {
+        // a child keeps its window name when its element's name attribute changes
+        if !self.frame_windows.is_empty()
+            && let Some(child) = self.named_child_window(name)
+        {
+            return Some(child);
+        }
         self.named_property_under(self.document_node(), name)
     }
 
@@ -8978,7 +8981,7 @@ impl ScriptRuntime {
         parsed.unwrap_or(
             if matches!(
                 element.name.as_str(),
-                "a" | "area" | "button" | "input" | "select" | "textarea" | "iframe"
+                "a" | "area" | "button" | "input" | "select" | "textarea" | "frame" | "iframe"
             ) || (cfg!(feature = "media")
                 && matches!(element.name.as_str(), "audio" | "video")
                 && element.attr("controls").is_some())
