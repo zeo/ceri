@@ -910,6 +910,7 @@ pub struct Document {
     has_quote_element: bool,
     // true once any <base> element is created in the document, avoiding base walks otherwise
     has_base_element: bool,
+    has_html_title: bool,
     // custom properties registered via register_property (CSS.registerProperty)
     registered_properties: Vec<crate::css::PropertyRegistration>,
     // active view transition snapshot state machine, boxed to keep document compact
@@ -1163,6 +1164,7 @@ impl Document {
             has_inline_scroll_timeline: false,
             has_quote_element: false,
             has_base_element: false,
+            has_html_title: false,
             registered_properties: Vec::new(),
             view_transition: None,
             next_view_transition_id: 1,
@@ -1346,6 +1348,7 @@ impl Document {
                     }
                     "q" => self.has_quote_element = true,
                     "base" => self.has_base_element = true,
+                    "title" if element.namespace == Namespace::Html => self.has_html_title = true,
                     "select" => self.has_select = true,
                     "bdo" | "bdi" => self.has_bidi_content = true,
                     "style" | "link" => is_sheet_candidate = true,
@@ -3477,13 +3480,37 @@ impl Document {
         self.title_of(self.root.get())
     }
 
+    pub(crate) fn svg_document_root(&self, document: NodeId) -> Option<NodeId> {
+        self.document_element_of(document).filter(|&node| {
+            self.element(node)
+                .is_some_and(|e| e.namespace == Namespace::Svg && e.name == "svg")
+        })
+    }
+
+    pub(crate) fn title_element(&self, document: NodeId) -> Option<NodeId> {
+        if let Some(svg) = self.svg_document_root(document) {
+            return self.element_children(svg).find(|&node| {
+                self.element(node)
+                    .is_some_and(|e| e.namespace == Namespace::Svg && e.name == "title")
+            });
+        }
+        if !self.has_html_title {
+            return None;
+        }
+        self.descendants(document).find(|&node| {
+            self.element(node)
+                .is_some_and(|e| e.namespace == Namespace::Html && e.name == "title")
+        })
+    }
+
     pub fn title_of(&self, document: NodeId) -> Option<String> {
-        let title = self.descendants(document).find(|&id| {
-            self.element(id)
-                .is_some_and(|element| element.name == "title")
-        })?;
-        let text = self.text_content(title);
-        let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = self.title_element(document)?;
+        let text: String = self
+            .children(title)
+            .iter()
+            .filter_map(|&node| self.text(node))
+            .collect();
+        let title = text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
         (!title.is_empty()).then_some(title)
     }
 

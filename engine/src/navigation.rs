@@ -21688,6 +21688,54 @@ b</code></pre>
     }
 
     #[test]
+    fn document_titles_ignore_inline_svg_and_only_use_direct_text() {
+        let mut browser =
+            Browser::new(bundle("<body><svg><title>Icon</title></svg><p>Article</p>"));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"
+            const seen=[document.title];
+            document.title = 'Page';
+            const title = document.head.querySelector('title');
+            seen.push(document.title,document.querySelector('svg title').textContent);
+            const later = document.createElement('title');
+            later.append('  next', document.createElement('span'), '\t', 'title\u00a0  x');
+            later.children[0].textContent='hidden';
+            document.body.appendChild(later);
+            seen.push(document.title);
+            if (title) title.remove();
+            seen.push(document.title);
+            document.title = 'Renamed';
+            seen.push(later.textContent, document.querySelectorAll('title').length);
+            later.remove();
+            document.head.remove();
+            document.title='No head';
+            seen.push(document.title);
+            seen.join('|')
+        "#
+                )
+                .unwrap(),
+            "|Page|Icon|Page|next title\u{a0} x|Renamed|2|"
+        );
+    }
+
+    #[test]
+    fn standalone_svg_titles_are_direct_children_of_the_root() {
+        let mut browser = Browser::new(bundle("<body></body>"));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(browser.evaluate_script(r#"
+            const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+            svg.innerHTML = '<g><title>Group</title></g>';
+            document.replaceChild(svg,document.documentElement);
+            const original=document.title;
+            document.title='Drawing';
+            [original,document.title,svg.firstChild.localName,svg.querySelector('g title').textContent].join('|')
+        "#).unwrap(),"|Drawing|title|Group");
+    }
+
+    #[test]
     fn scrolling_into_view_keeps_scroll_margin_and_scroll_padding_clear() {
         let mut browser = Browser::new(bundle(
             r##"<style>

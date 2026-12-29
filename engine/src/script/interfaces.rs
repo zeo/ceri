@@ -3806,23 +3806,26 @@ impl ScriptRuntime {
             }
             ("title", Access::Set) if on_document => {
                 let title = self.coerce_string(first.clone())?;
-                let existing = {
-                    let document = self.document.borrow();
-                    document.descendants(node).find(|&candidate| {
-                        document
-                            .element(candidate)
-                            .is_some_and(|element| element.name == "title")
-                    })
-                };
+                let existing = self.document.borrow().title_element(node);
                 let element = match existing {
                     Some(element) => element,
                     None => {
-                        let created = self.document.borrow_mut().create_element("title");
-                        let head = self.document.borrow().head_of(node);
-                        let parent = head
-                            .or_else(|| self.document.borrow().document_element_of(node))
-                            .unwrap_or(node);
-                        self.insert_node(parent, created, None)?;
+                        let (parent, created, before) = {
+                            let mut document = self.document.borrow_mut();
+                            if let Some(svg) = document.svg_document_root(node) {
+                                let created = document.create_element_ns(Namespace::Svg, "title");
+                                (svg, created, document.children(svg).first().copied())
+                            } else if let Some(head) = document.head_of(node)
+                                && document
+                                    .element(head)
+                                    .is_some_and(|e| e.namespace == Namespace::Html)
+                            {
+                                (head, document.create_element("title"), None)
+                            } else {
+                                return Ok(Some(Value::Undefined));
+                            }
+                        };
+                        self.insert_node(parent, created, before)?;
                         created
                     }
                 };
