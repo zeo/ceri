@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::object::{Property, Slot};
 use super::ranges::{SelectionSnapshot, new_selection};
 use super::referrer::Referrer;
@@ -17,11 +19,12 @@ pub(super) enum FrameLoad {
     Srcdoc(Box<FrameSource>),
     CommitSrcdoc(Box<FrameSource>),
     // with what the document learns of the one that asked for it
-    Blank(String),
+    Blank(String, Cow<'static, str>),
     Page(Box<ResourceRequest>, String),
 }
 
 pub(super) struct FrameSource {
+    blank: Option<Cow<'static, str>>,
     srcdoc: Option<String>,
     request: Option<ResourceRequest>,
     // sandboxed into an origin of its own
@@ -34,11 +37,21 @@ pub(super) struct FrameSource {
 }
 
 impl FrameSource {
-    fn url(&self) -> &'static str {
+    fn blank_url(src: &str) -> Option<Cow<'static, str>> {
+        if src.is_empty() || src == "about:blank" {
+            return Some(Cow::Borrowed("about:blank"));
+        }
+        if !crate::ScriptFrame::is_blank_url(src) {
+            return None;
+        }
+        crate::weburl::Url::parse(src, None).map(|url| Cow::Owned(url.to_string()))
+    }
+
+    fn url(&self) -> Cow<'static, str> {
         if self.srcdoc.is_some() {
-            "about:srcdoc"
+            Cow::Borrowed("about:srcdoc")
         } else {
-            "about:blank"
+            self.blank.clone().unwrap_or(Cow::Borrowed("about:blank"))
         }
     }
 }
@@ -117,7 +130,7 @@ pub(super) struct FrameWindow {
     connection: u32,
     pub(super) target: u32,
     initial: bool,
-    about: Option<&'static str>,
+    about: Option<Cow<'static, str>>,
     page: Option<LocationHandle>,
     pub(super) location: std::cell::OnceCell<Value>,
     policy: Option<String>,
@@ -163,7 +176,7 @@ impl FrameWindow {
 
     fn address(&self) -> String {
         self.page_location().map_or_else(
-            || self.about.expect("a frame address").to_string(),
+            || self.about.as_deref().expect("a frame address").to_string(),
             |page| page.borrow().to_string(),
         )
     }
@@ -494,7 +507,8 @@ impl ScriptRuntime {
         };
         let mut request = None;
         let mut foreign = false;
-        if !src.is_empty() && !src.eq_ignore_ascii_case("about:blank") {
+        let blank = FrameSource::blank_url(&src);
+        if blank.is_none() {
             request = self
                 .resolve_node_url(owner, &src)
                 .and_then(|url| self.location.borrow().resolve(&url.to_string()).ok())
@@ -523,6 +537,7 @@ impl ScriptRuntime {
             None => self.blank_referrer(),
         };
         FrameSource {
+            blank,
             srcdoc,
             request,
             sandboxed,
@@ -574,6 +589,7 @@ impl ScriptRuntime {
         if source.srcdoc.is_some() {
             if !self.document.borrow().frame_hosts.contains(&owner) {
                 let initial = FrameSource {
+                    blank: None,
                     srcdoc: None,
                     request: None,
                     referrer: Referrer::new(self.blank_referrer(), None),
@@ -585,15 +601,19 @@ impl ScriptRuntime {
             return Ok(());
         }
         let request = source.request.take();
-        let (blank, fragment, initial) = {
+        let (fragment, initial) = {
             let document = self.document.borrow();
-            let src = document.attribute(owner, "src").unwrap_or_default().trim();
             (
-                src.is_empty() || src.eq_ignore_ascii_case("about:blank"),
-                src.contains('#'),
+                document
+                    .attribute(owner, "src")
+                    .is_some_and(|src| src.contains('#')),
                 !document.frame_hosts.contains(&owner),
             )
         };
+        // a fragment on the initial empty document does not start a new load
+        let blank = source.blank.as_deref().is_some_and(|url| {
+            !(initial && fragment && !url.split('#').next().unwrap_or_default().contains('?'))
+        });
         if fragment
             && let Some(request) = &request
             && self.navigate_frame_fragment(owner, request.url())?
@@ -655,8 +675,10 @@ impl ScriptRuntime {
             FrameLoad::CommitSrcdoc(source) => {
                 return self.install_frame(owner, *source, None, true, None);
             }
-            FrameLoad::Blank(referrer) => {
+            FrameLoad::Blank(referrer, blank) => {
                 let mut source = self.frame_source(owner);
+                source.blank = Some(blank);
+                source.srcdoc = None;
                 source.referrer = Referrer::new(referrer, None);
                 source.opaque = source.sandboxed;
                 (source, None)
@@ -1288,7 +1310,7 @@ impl ScriptRuntime {
                 connection: id,
                 target: id,
                 initial: false,
-                about: source.about,
+                about: source.about.clone(),
                 page: source.page.clone(),
                 location: Default::default(),
                 policy: source.policy.clone(),
@@ -1571,9 +1593,11 @@ impl ScriptRuntime {
         {
             return Ok(());
         }
-        if reference.eq_ignore_ascii_case("about:blank") {
+        if !reference.is_empty()
+            && let Some(blank) = FrameSource::blank_url(reference)
+        {
             let referrer = self.referrer_to(link, None);
-            self.request_frame(owner, FrameLoad::Blank(referrer));
+            self.request_frame(owner, FrameLoad::Blank(referrer, blank));
             return Ok(());
         }
         let base = base.unwrap_or_else(|| self.location.borrow().clone());
@@ -1724,7 +1748,10 @@ impl ScriptRuntime {
         let frame = self.frame_windows.get(&owner)?;
         let root = frame.document.as_ref()?.id;
         if frame.page_location().is_none()
-            && frame.about == Some("about:blank")
+            && frame
+                .about
+                .as_deref()
+                .is_some_and(crate::ScriptFrame::is_blank_url)
             && self
                 .document
                 .borrow()
@@ -2290,7 +2317,7 @@ impl ScriptRuntime {
             if let Some(page) = frame.page_location() {
                 return Some(page.borrow().clone());
             }
-            frame.about?;
+            frame.about.as_ref()?;
             let Some(parent) = frame.parent else {
                 return Some(self.location.borrow().clone());
             };
@@ -2855,15 +2882,17 @@ impl ScriptRuntime {
                 if let Some(page) = frame.page_location() {
                     return Self::member_location(page, name);
                 }
+                let url = frame.about.as_deref().expect("a frame address");
+                let (base, hash) = url.split_at(url.find('#').unwrap_or(url.len()));
+                let (base, search) = base.split_at(base.find('?').unwrap_or(base.len()));
                 return Ok(Value::String(
                     match name {
-                        "href" => frame.about.expect("a frame address"),
+                        "href" => url,
                         "protocol" => "about:",
                         "origin" => "null",
-                        "pathname" => frame
-                            .about
-                            .expect("a frame address")
-                            .trim_start_matches("about:"),
+                        "pathname" => base.trim_start_matches("about:"),
+                        "search" if search.len() > 1 => search,
+                        "hash" if hash.len() > 1 => hash,
                         _ => "",
                     }
                     .into(),
@@ -3502,6 +3531,44 @@ mod tests {
         "#,
         );
         assert_eq!(logs, ["opaque", "true undefined"]);
+    }
+
+    #[test]
+    fn blank_addresses_keep_their_query_and_fragment() {
+        let (_, logs) = page(
+            "<body></body>",
+            r#"
+            for (const src of ['about:blank#here', 'about:blank?x#part', 'ABOUT:blank?', 'about:BLANK']) {
+                const f = document.createElement('iframe');
+                f.src = src;
+                f.onload = () => console.log('load', f.contentDocument.URL);
+                document.body.append(f);
+                const loc = f.contentWindow.location;
+                console.log([loc.href, loc.pathname, loc.search, loc.hash].join('|'));
+            }
+        "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "about:blank#here|blank||#here",
+                "load about:blank?x#part",
+                "about:blank?x#part|blank|?x|#part",
+                "load about:blank?",
+                "about:blank?|blank||",
+                "load about:BLANK",
+                "about:BLANK|BLANK||",
+            ]
+        );
+        for address in [
+            "about:blanket",
+            "about://blank",
+            "about:blank/child",
+            "about:srcdoc?x",
+            "https://app.test/about:blank",
+        ] {
+            assert!(!crate::ScriptFrame::is_inherited_url(address), "{address}");
+        }
     }
 
     #[test]

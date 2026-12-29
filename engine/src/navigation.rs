@@ -2267,6 +2267,18 @@ pub struct ScriptFrame {
 
 impl ScriptFrame {
     pub const MAX_CHILD_WORLDS: usize = 128;
+
+    pub fn is_inherited_url(address: &str) -> bool {
+        let base = address.split('#').next().unwrap_or_default();
+        base == "about:srcdoc" || Self::is_blank_url(base)
+    }
+
+    pub(crate) fn is_blank_url(address: &str) -> bool {
+        address
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|base| base.eq_ignore_ascii_case("about:blank"))
+    }
 }
 
 pub struct ScriptInjection {

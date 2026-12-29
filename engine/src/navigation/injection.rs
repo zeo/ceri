@@ -129,9 +129,10 @@ impl Browser {
     fn injection_site(&self, frame: &ScriptFrame) -> Option<AppUrl> {
         let page = self.page.as_ref()?;
         if page.runtime.has_script_frame(frame) {
-            return match frame.url.as_str() {
-                "about:blank" | "about:srcdoc" => self.current_url.clone(),
-                _ => AppUrl::parse_web(&frame.url).ok(),
+            return if ScriptFrame::is_inherited_url(&frame.url) {
+                self.current_url.clone()
+            } else {
+                AppUrl::parse_web(&frame.url).ok()
             };
         }
         page.embedded
