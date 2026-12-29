@@ -20802,7 +20802,7 @@ impl Selector {
         if nesting.is_none() || source.len() > MAX_SELECTOR_LENGTH {
             return Err("selector is nested too deep".to_string());
         }
-        let source = source.trim();
+        let source = source.trim_start();
         if source.is_empty() {
             return Err("empty selector".to_string());
         }
@@ -23481,8 +23481,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                 let name = parse_selector_name(source, cursor)?;
                 skip_selector_whitespace(source, cursor);
                 let name = selector_case(name);
-                let attribute = if *cursor < source.len() && source.as_bytes()[*cursor] == b']' {
-                    *cursor += 1;
+                let attribute = if *cursor == source.len() || source.as_bytes()[*cursor] == b']' {
                     AttributeSelector::Exists(name)
                 } else {
                     let rest = &source[*cursor..];
@@ -23513,10 +23512,6 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         *cursor += 1;
                         skip_selector_whitespace(source, cursor);
                     }
-                    if *cursor >= source.len() || source.as_bytes()[*cursor] != b']' {
-                        return Err(format!("unterminated attribute selector: {source}"));
-                    }
-                    *cursor += 1;
                     AttributeSelector::Match {
                         name,
                         operator,
@@ -23524,6 +23519,13 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         ignore_case,
                     }
                 };
+                // css closes a simple block at the end of the token stream
+                if let Some(&next) = source.as_bytes().get(*cursor) {
+                    if next != b']' {
+                        return Err(format!("invalid attribute selector: {source}"));
+                    }
+                    *cursor += 1;
+                }
                 selector.attributes.push(attribute);
             }
             b'*' => {
@@ -23709,20 +23711,17 @@ fn parse_attribute_value(source: &str, cursor: &mut usize) -> Result<String, Str
     let Some(&first) = source.as_bytes().get(*cursor) else {
         return Err(format!("attribute selector has no value: {source}"));
     };
-    let quote = matches!(first, b'\'' | b'"').then_some(first as char);
-    if quote.is_some() {
-        *cursor += 1;
+    if !matches!(first, b'\'' | b'"') {
+        return parse_selector_name(source, cursor);
     }
+    *cursor += 1;
     let mut value = String::new();
     while let Some(character) = source[*cursor..].chars().next() {
-        match (character, quote) {
-            (found, Some(quote)) if found == quote => {
-                *cursor += 1;
-                return Ok(value);
-            }
-            (found, None) if found.is_ascii_whitespace() || found == ']' => break,
-            ('\\', _) => {
-                *cursor += 1;
+        *cursor += character.len_utf8();
+        match character {
+            found if found == first as char => break,
+            '\n' | '\r' | '\x0c' => return Err(format!("newline in attribute value: {source}")),
+            '\\' => {
                 let hex = source[*cursor..]
                     .chars()
                     .take_while(char::is_ascii_hexdigit)
@@ -23736,30 +23735,24 @@ fn parse_attribute_value(source: &str, cursor: &mut usize) -> Result<String, Str
                             .filter(|_| code != 0)
                             .unwrap_or('\u{fffd}'),
                     );
-                    if let Some(space) = source[*cursor..].chars().next()
-                        && space.is_ascii_whitespace()
-                    {
-                        *cursor += space.len_utf8();
+                    if source[*cursor..].starts_with("\r\n") {
+                        *cursor += 2;
+                    } else if source[*cursor..].starts_with([' ', '\t', '\n', '\r', '\x0c']) {
+                        *cursor += 1;
                     }
                 } else if let Some(escaped) = source[*cursor..].chars().next() {
                     *cursor += escaped.len_utf8();
-                    // an escaped newline inside a string continues it
-                    if escaped != '\n' {
+                    if escaped == '\r' && source[*cursor..].starts_with('\n') {
+                        *cursor += 1;
+                    } else if !matches!(escaped, '\n' | '\r' | '\x0c') {
                         value.push(escaped);
                     }
                 }
             }
-            (other, _) => {
-                value.push(other);
-                *cursor += other.len_utf8();
-            }
+            other => value.push(other),
         }
     }
-    match quote {
-        Some(_) => Err(format!("unterminated attribute value: {source}")),
-        None if value.is_empty() => Err(format!("attribute selector has no value: {source}")),
-        None => Ok(value),
-    }
+    Ok(value)
 }
 
 // the stops by the property they set, shorthands first so a longhand beside one wins
@@ -33159,6 +33152,7 @@ fn parse_function_argument(source: &str, cursor: &mut usize) -> Result<String, S
     }
     let open = *cursor;
     let mut depth = 0usize;
+    let mut brackets = 0usize;
     let mut quote = None;
     let mut index = open;
     while index < source.len() {
@@ -33173,9 +33167,13 @@ fn parse_function_argument(source: &str, cursor: &mut usize) -> Result<String, S
             quote = Some(byte);
         } else if byte == b'\\' {
             index += 1;
-        } else if byte == b'(' {
+        } else if byte == b'[' {
+            brackets += 1;
+        } else if byte == b']' {
+            brackets = brackets.saturating_sub(1);
+        } else if brackets == 0 && byte == b'(' {
             depth += 1;
-        } else if byte == b')' {
+        } else if brackets == 0 && byte == b')' {
             depth = depth.saturating_sub(1);
             if depth == 0 {
                 *cursor = index + 1;
@@ -33229,10 +33227,14 @@ pub(crate) fn split_selector_list(source: &str) -> Result<Vec<&str>, String> {
         }
         index += 1;
     }
-    if quote.is_some() || bracket_depth != 0 {
+    if quote.is_some() && bracket_depth == 0 {
         return Err(format!("unterminated selector list: {source}"));
     }
-    let selector = source[start..].trim();
+    let selector = if quote.is_some() {
+        source[start..].trim_start()
+    } else {
+        source[start..].trim()
+    };
     if selector.is_empty() {
         return Err(format!("selector list has an empty entry: {source}"));
     }

@@ -22474,6 +22474,30 @@ mod tests {
     }
 
     #[test]
+    fn attribute_selectors_close_at_end_of_input_but_still_require_valid_tokens() {
+        let doc = document(r#"<button data-action="save" data-empty=""></button>"#);
+        let mut runtime = ScriptRuntime::new(doc);
+        let result = runtime
+            .evaluate_script(
+                r#"const button = document.querySelector("button");
+            const checks = [
+                '[data-action', '[data-action=save', '[data-action="save"', '[data-action="save',
+                '[data-action=SAVE i', '[data-action="save"/*', ':is([data-action=save',
+                '[data-empty="', '[data-action="sa\\\r\nve"]', '[data-action="save ',
+                '[data-action="other"', ':is([data-action=save)', '[data-action=',
+                '[data-action=1', '[data-action=save,button', '[data-action=save)',
+                '[data-action=save extra', '[data-action="sa\nve"]', ':not([data-action=save)'
+            ];
+            checks.map(s => {
+                try { return button.matches(s) && document.querySelector(s) === button ? 1 : 0; }
+                catch (e) { return e.name === 'SyntaxError' ? 'E' : '?'; }
+            }).join('')"#,
+            )
+            .unwrap();
+        assert_eq!(result, "111111111000EEEEEEE");
+    }
+
+    #[test]
     fn query_selector_distinguishes_identifier_starts_escapes_and_comments() {
         let doc = document(r#"<div class="active" id="123"></div>"#);
         let mut runtime = ScriptRuntime::new(doc);
