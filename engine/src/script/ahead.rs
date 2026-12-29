@@ -474,6 +474,15 @@ mod tests {
             }
             let (status, mime_type, body) = match path.as_str() {
                 "/" => (200, "text/html", self.page.clone()),
+                "/other.js" | "/another.js" => {
+                    headers.insert("location".to_string(), "/graph/other.js".to_string());
+                    (302, "text/plain", String::new())
+                }
+                "/alias.json" => {
+                    headers.insert("location".to_string(), "/graph/item.json".to_string());
+                    (302, "text/plain", String::new())
+                }
+                "/graph/item.json" => (200, "application/json", "{}".into()),
                 "/graph/alias.js" => {
                     headers.insert("location".to_string(), "/graph/shared.js".to_string());
                     (302, "text/plain", String::new())
@@ -536,6 +545,15 @@ mod tests {
                 "import './leaf.js?ms=1'; import './shared.js'; log.push('fast');".into()
             }
             "graph/shared" => "log.push('shared');".into(),
+            "graph/other" => r#"
+                import './leaf.js';
+                const meta = import.meta;
+                if (Object.getPrototypeOf(meta) !== null) log.push('prototype');
+                function same() { return meta === import.meta; }
+                log.push([meta.url.endsWith('/graph/other.js'), meta.tag, same()].join(','));
+                meta.tag = 'set';
+                export {meta};
+            "#.into(),
             "graph/leaf" => "log.push('leaf');".into(),
             "graph/blocked" => {
                 "import 'https://other.test/refused.js'; import './slow.js?ms=1'; log.push('blocked');".into()
@@ -1404,11 +1422,12 @@ mod tests {
     }
 
     #[test]
-    fn a_redirected_module_reached_through_an_earlier_branch_runs_once() {
+    fn module_requests_share_by_original_url_across_redirects() {
         let site = Site::new(
             "<script>window.log = [];</script>
              <script type=module>
-                import '/graph/slow.js?ms=130';
+                import '/graph/slow.js?ms=1';
+                import '/graph/alias.js';
                 import '/graph/alias.js';
                 log.push('root');
              </script>",
@@ -1423,10 +1442,85 @@ mod tests {
         }
         assert_eq!(
             browser.evaluate_script("log.join('|')").unwrap(),
-            "shared|slow|root"
+            "shared|slow|shared|root"
         );
         assert_eq!(site.asked("alias.js"), 1);
-        assert_eq!(site.asked("shared.js"), 1);
+        assert_eq!(site.asked("shared.js"), 2);
+    }
+
+    #[test]
+    fn redirected_modules_share_the_response_base_but_keep_their_own_metadata() {
+        let site = Site::new(
+            r#"<script>window.log = [];</script>
+            <script type=module src="/other.js"></script>
+            <script type=module>
+                import {meta} from '/other.js';
+                import {meta as direct} from '/graph/other.js';
+                import.meta.tag = 'first';
+                log.push(meta === direct);
+            </script>
+            <script type=module>
+                log.push(typeof import.meta.tag);
+                import('/another.js').then(async another => {
+                    const again = await import('/another.js');
+                    log.push(another === again, 'done');
+                }).catch(e => log.push(e.message, 'done'));
+            </script>"#,
+        );
+        let mut browser = site.open();
+        let log = settle(&mut browser, "log.includes('done')");
+        assert_eq!(
+            log,
+            "leaf|true,,true|true,,true|false|undefined|true,,true|true|done"
+        );
+        assert_eq!(site.asked("/graph/leaf.js"), 1);
+        assert_eq!(site.asked("/another.js"), 1);
+    }
+
+    #[test]
+    fn redirected_json_imports_use_their_requested_url_and_type() {
+        let site = Site::new(
+            r#"<script>window.log = [];</script>
+            <script type=module>
+                import via from '/alias.json' with { type: 'json' };
+                import direct from '/graph/item.json' with { type: 'json' };
+                import text from '/alias.json' with { type: 'text' };
+                log.push(via === direct, text);
+                import('/alias.json', { with: { type: 'json' } }).then(m => {
+                    log.push(m.default === via, 'done');
+                }).catch(e => log.push(e.message, 'done'));
+            </script>"#,
+        );
+        let mut browser = site.open();
+        assert_eq!(
+            settle(&mut browser, "log.includes('done')"),
+            "false|{}|true|done"
+        );
+        assert_eq!(site.asked("/alias.json"), 2);
+    }
+
+    #[test]
+    fn a_module_added_later_reuses_its_requested_address() {
+        let site = Site::new(
+            r#"<script>window.log = [];</script>
+            <script type=module>
+                const tag = document.createElement('script');
+                tag.type = 'module';
+                tag.src = '/other.js';
+                tag.onload = async () => {
+                    await import('/other.js');
+                    await import('/graph/other.js');
+                    log.push('done');
+                };
+                document.head.appendChild(tag);
+            </script>"#,
+        );
+        let mut browser = site.open();
+        assert_eq!(
+            settle(&mut browser, "log.includes('done')"),
+            "leaf|true,,true|true,,true|done"
+        );
+        assert_eq!(site.asked("site.test/other.js"), 1);
     }
 
     #[test]

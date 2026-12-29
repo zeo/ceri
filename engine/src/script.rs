@@ -2173,14 +2173,13 @@ pub struct ScriptRuntime {
     bridge: Option<Box<bridge::BridgeState>>,
     // the module map of the active realm, as each document has its own
     modules: Box<modules::ModuleMap>,
-    resolved_module_urls: HashMap<String, AppUrl>,
     next_async_eval_order: u64,
     wasm_state: wasm_api::WasmRuntimeState,
     async_waits: Vec<atomics::AsyncWait>,
     media_recorder: mediarecorder::MediaRecorderRuntimeState,
     test262_module_source: Option<ObjectHandle>,
     // one import.meta object per module, so what a module stores on it stays there
-    import_metas: HashMap<String, ObjectHandle>,
+    import_metas: HashMap<modules::ModuleId, ObjectHandle>,
     workers: HashMap<u32, workers::WorkerState>,
     worker_calls: Option<workers::ProviderCalls>,
     // set in a worker's own runtime
@@ -3690,7 +3689,6 @@ impl ScriptRuntime {
             collation: std::cell::OnceCell::new(),
             host_runtime_info,
             modules: Box::default(),
-            resolved_module_urls: HashMap::default(),
             next_async_eval_order: 0,
             wasm_state: wasm_api::WasmRuntimeState::default(),
             async_waits: Vec::new(),
@@ -5180,16 +5178,11 @@ impl ScriptRuntime {
                 "dynamic import is unavailable without resources",
             ));
         }
-        let cached_url = self
-            .resolved_module_urls
-            .get(&url.to_string())
-            .cloned()
-            .unwrap_or_else(|| url.clone());
         let cache_key = match import_type {
-            None => cached_url.to_string(),
-            Some(DynamicImportType::Json) => format!("json:{cached_url}"),
-            Some(DynamicImportType::Text) => format!("text:{cached_url}"),
-            Some(DynamicImportType::Bytes) => format!("bytes:{cached_url}"),
+            None => url.to_string(),
+            Some(DynamicImportType::Json) => format!("json:{url}"),
+            Some(DynamicImportType::Text) => format!("text:{url}"),
+            Some(DynamicImportType::Bytes) => format!("bytes:{url}"),
         };
         if let Some(cached) = self.modules.cache.get(&cache_key).cloned() {
             let promises = if import_type.is_none() {
@@ -5218,8 +5211,11 @@ impl ScriptRuntime {
             .as_ref()
             .map(|found| found.as_ref().map(|(_, found)| found));
         resources.note_found(started, page.as_deref(), &url, "script", found);
-        let (_, resource) =
+        let (response_url, resource) =
             loaded?.ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
+        if response_url.is_local() && import_type.is_some() {
+            return Err(runtime_error("a local page cannot import a file as data"));
+        }
         match import_type {
             None => {
                 if !is_javascript(&resource) {
@@ -5238,8 +5234,13 @@ impl ScriptRuntime {
                     page: self.cors_page(),
                     failed: false,
                 };
-                let result =
-                    self.load_and_start_module_graph(&source, url, None, &mut loader, defer_phase);
+                let result = self.load_and_start_module_graph(
+                    &source,
+                    response_url,
+                    Some(cache_key),
+                    &mut loader,
+                    defer_phase,
+                );
                 self.report_refusals();
                 result
             }
@@ -5251,36 +5252,24 @@ impl ScriptRuntime {
                         resource.mime_type()
                     )));
                 }
-                let key = format!("json:{url}");
-                if let Some(cached) = self.modules.cache.get(&key) {
-                    return Ok((cached.clone(), Vec::new()));
-                }
                 let source = String::from_utf8(resource.body().to_vec())
                     .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
                 let value = self.parse_json(&source)?;
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), value);
-                let ns = ModuleNamespace::with_key(key.as_str(), values);
-                self.modules.cache.insert(key, ns.clone());
+                let ns = ModuleNamespace::with_key(cache_key.as_str(), values);
+                self.modules.cache.insert(cache_key, ns.clone());
                 Ok((ns, Vec::new()))
             }
             Some(DynamicImportType::Text) => {
-                let key = format!("text:{url}");
-                if let Some(cached) = self.modules.cache.get(&key) {
-                    return Ok((cached.clone(), Vec::new()));
-                }
                 let source = modules::decode_utf8_text(resource.body().to_vec());
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), Value::String(source.into()));
-                let ns = ModuleNamespace::with_key(key.as_str(), values);
-                self.modules.cache.insert(key, ns.clone());
+                let ns = ModuleNamespace::with_key(cache_key.as_str(), values);
+                self.modules.cache.insert(cache_key, ns.clone());
                 Ok((ns, Vec::new()))
             }
             Some(DynamicImportType::Bytes) => {
-                let key = format!("bytes:{url}");
-                if let Some(cached) = self.modules.cache.get(&key) {
-                    return Ok((cached.clone(), Vec::new()));
-                }
                 let bytes = resource.body().to_vec();
                 let length = bytes.len();
                 let buffer = Rc::new(RefCell::new(ByteBuffer::from(bytes)));
@@ -5288,8 +5277,8 @@ impl ScriptRuntime {
                 let value = typed::new_typed(typed::ElementKind::Uint8, buffer, 0, length);
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), value);
-                let ns = ModuleNamespace::with_key(key.as_str(), values);
-                self.modules.cache.insert(key, ns.clone());
+                let ns = ModuleNamespace::with_key(cache_key.as_str(), values);
+                self.modules.cache.insert(cache_key, ns.clone());
                 Ok((ns, Vec::new()))
             }
         }
@@ -20140,7 +20129,6 @@ impl ScriptRuntime {
             host_runtime_info: _,
             bridge: _,
             modules: _,
-            resolved_module_urls: _,
             next_async_eval_order: _,
             wasm_state: _,
             async_waits: _,

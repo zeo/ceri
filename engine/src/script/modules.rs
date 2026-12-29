@@ -7,6 +7,24 @@ use super::*;
 
 const ASYNC_EVAL_DONE: u64 = u64::MAX;
 
+// nested code shares its module's allocation, even when two modules have the same base url
+#[derive(Clone)]
+pub(super) struct ModuleId(pub(super) Rc<AppUrl>);
+
+impl PartialEq for ModuleId {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ModuleId {}
+
+impl std::hash::Hash for ModuleId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&Rc::as_ptr(&self.0), state);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModuleStatus {
     Linked,
@@ -209,11 +227,9 @@ impl ModuleDownloads {
                 continue;
             };
             let request = asked.to_string();
-            let loaded = runtime.resolved_module_urls.get(&request).unwrap_or(&asked);
-            let key = loaded.to_string();
             if asked.is_web()
-                && key != root
-                && !runtime.modules.cache.contains_key(&key)
+                && request != root
+                && !runtime.modules.cache.contains_key(&request)
                 && requested.insert(request.clone())
             {
                 pending.push(ModuleRequest {
@@ -237,12 +253,7 @@ impl ModuleDownloads {
         let mut i = 0;
         while i < self.pending.len() {
             let item = &self.pending[i];
-            if runtime.modules.cache.contains_key(&item.url)
-                || runtime
-                    .resolved_module_urls
-                    .get(&item.url)
-                    .is_some_and(|url| runtime.modules.cache.contains_key(&url.to_string()))
-            {
+            if runtime.modules.cache.contains_key(&item.url) {
                 self.pending.swap_remove(i);
                 continue;
             }
@@ -261,17 +272,8 @@ impl ModuleDownloads {
                     return true;
                 }
             };
-            runtime
-                .resolved_module_urls
-                .insert(request.url, url.clone());
-            let key = url.to_string();
-            if key == self.key
-                || self.fetched.contains_key(&key)
-                || runtime.modules.cache.contains_key(&key)
-            {
-                continue;
-            }
-            self.requested.insert(key.clone());
+            // the request identifies the module, the response locates its dependencies
+            let key = request.url;
             self.pending.extend(Self::dependencies(
                 runtime,
                 loader,
@@ -1009,14 +1011,9 @@ impl ScriptRuntime {
         let mapped = self.import_map.resolve(&pending.specifier, base);
         let target = mapped.as_deref().unwrap_or(&pending.specifier);
         let url = base.resolve(target).ok().filter(AppUrl::is_web)?;
-        let loaded = self.resolved_module_urls.get(&url.to_string());
-        let key = loaded.unwrap_or(&url).to_string();
+        let key = url.to_string();
         let policies = self.content_security_policy();
-        let check = policies.url(
-            Directive::ScriptElem,
-            &url.to_string(),
-            Initiator::default(),
-        );
+        let check = policies.url(Directive::ScriptElem, &key, Initiator::default());
         if self.modules.cache.contains_key(&key) || check.is_err() {
             return None;
         }
@@ -1168,8 +1165,8 @@ impl ScriptRuntime {
         bytes: Vec<u8>,
         url: AppUrl,
         kind: &ast::ImportKind,
+        key: String,
     ) -> Result<(), ScriptError> {
-        let key = module_cache_key(&url, kind);
         let value = match kind {
             ast::ImportKind::Json => {
                 let text = String::from_utf8(bytes)
@@ -1293,10 +1290,8 @@ impl ScriptRuntime {
                     continue;
                 };
                 let request = asked.to_string();
-                let loaded = self.resolved_module_urls.get(&request);
-                let key = module_cache_key(loaded.unwrap_or(&asked), kind);
-                if !graph.records.contains_key(&key)
-                    && !self.modules.cache.contains_key(&key)
+                if !graph.records.contains_key(&request)
+                    && !self.modules.cache.contains_key(&request)
                     && !graph.pending_scripts.contains_key(&request)
                     && loader.read_ahead(&url, target).is_some()
                 {
@@ -1341,13 +1336,9 @@ impl ScriptRuntime {
             let mapped = self.import_map.resolve(&specifier, &url);
             let target_ref = mapped.as_deref().unwrap_or(&specifier);
             let candidate_url = url.resolve(target_ref).ok();
-            let known = candidate_url.as_ref().map(|requested| {
-                let url = self
-                    .resolved_module_urls
-                    .get(&requested.to_string())
-                    .unwrap_or(requested);
-                module_cache_key(url, &kind)
-            });
+            let known = candidate_url
+                .as_ref()
+                .map(|requested| module_cache_key(requested, &kind));
             let dependency = if let Some(dep) = &known
                 && (graph.records.contains_key(dep) || self.modules.cache.contains_key(dep))
             {
@@ -1373,11 +1364,8 @@ impl ScriptRuntime {
                 if dependency_url.is_local() && kind != ast::ImportKind::Script {
                     return Err(runtime_error("a local page cannot import a file as data"));
                 }
-                if let Some(resolved_req) = candidate_url {
-                    self.resolved_module_urls
-                        .insert(resolved_req.to_string(), dependency_url.clone());
-                }
-                let dep = module_cache_key(&dependency_url, &kind);
+                let dep =
+                    module_cache_key(candidate_url.as_ref().unwrap_or(&dependency_url), &kind);
                 if !graph.records.contains_key(&dep) && !self.modules.cache.contains_key(&dep) {
                     if matches!(kind, ast::ImportKind::Script) {
                         let dependency_source = String::from_utf8(bytes).map_err(|_| {
@@ -1391,7 +1379,13 @@ impl ScriptRuntime {
                             loader,
                         )?;
                     } else {
-                        self.instantiate_synthetic(graph, bytes, dependency_url, &kind)?;
+                        self.instantiate_synthetic(
+                            graph,
+                            bytes,
+                            dependency_url,
+                            &kind,
+                            dep.clone(),
+                        )?;
                     }
                 }
                 dep

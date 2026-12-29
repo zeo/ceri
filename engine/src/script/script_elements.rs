@@ -356,6 +356,7 @@ impl ScriptRuntime {
         let policies = self.script_policies(node);
         let page = self.cors_page();
         let asks = cors::ElementLoad::of(&self.document.borrow(), node).added_later();
+        let module = matches!(source, ScriptSource::ExternalModule(_));
         let load = |reference: &str,
                     asks: &cors::ElementLoad,
                     runtime: &mut Self|
@@ -368,11 +369,15 @@ impl ScriptRuntime {
                 Some(_) => base.clone(),
                 None => base.resolve(reference).ok()?,
             };
-            let key = written.is_some().then(|| reference.to_string());
-            let shown = key.clone().unwrap_or_else(|| url.to_string());
+            let shown = if written.is_some() {
+                reference.to_string()
+            } else {
+                url.to_string()
+            };
             if !runtime.permits_script(node, None, Some(&shown)) {
                 return None;
             }
+            let key = (module || written.is_some()).then_some(shown);
             let loaded = match written {
                 Some(resource) => asks
                     .admit(&url, resource.body())

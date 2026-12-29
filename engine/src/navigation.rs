@@ -8451,9 +8451,9 @@ impl Browser {
                     let key = Some(reference.trim().to_string());
                     (base.clone(), key, Resource::new(mime_type, body))
                 } else {
-                    let url = base.resolve(reference)?;
-                    let (url, resource) = load(&url, &asks.module())?;
-                    (url, None, resource)
+                    let request = base.resolve(reference)?;
+                    let (url, resource) = load(&request, &asks.module())?;
+                    (url, Some(request.to_string()), resource)
                 };
                 if !is_javascript(&resource) {
                     return Err(NavigationError::UnsupportedMimeType {

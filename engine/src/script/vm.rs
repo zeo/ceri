@@ -9554,19 +9554,24 @@ impl ScriptRuntime {
                 let url = self.frames[top].code.url.get().cloned();
                 let meta = match url {
                     Some(url) => {
-                        let key = url.to_string();
+                        let key = modules::ModuleId(url.clone());
                         match self.import_metas.get(&key) {
                             Some(meta) => meta.clone(),
                             None => {
-                                let meta = self.new_plain_object();
-                                meta.borrow_mut()
-                                    .insert("url".to_string(), Value::String(key.as_str().into()));
+                                let meta = new_object(JsObject::with_prototype(
+                                    None,
+                                    ObjectClass::Ordinary,
+                                ));
+                                meta.borrow_mut().insert(
+                                    "url".to_string(),
+                                    Value::String(url.to_string().into()),
+                                );
                                 self.import_metas.insert(key, meta.clone());
                                 meta
                             }
                         }
                     }
-                    None => self.new_plain_object(),
+                    None => new_object(JsObject::with_prototype(None, ObjectClass::Ordinary)),
                 };
                 self.vm_stack.push(Value::Object(meta));
             }

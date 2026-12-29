@@ -684,6 +684,8 @@ impl WorkerStart {
         // a worker may sleep in Atomics.wait, and terminate() has to end that sleep
         crate::shared_bytes::allow_blocking(self.stop.clone());
         let provider = self.provider.take();
+        let key =
+            matches!(self.script_type, WorkerScriptType::Module).then(|| self.address.clone());
         let body = match self.body.take() {
             Some(body) => body,
             None => {
@@ -745,7 +747,7 @@ impl WorkerStart {
                     page: runtime.cors_page(),
                     failed: false,
                 };
-                runtime.execute_module_reporting(&source, self.url, None, &mut loader)
+                runtime.execute_module_reporting(&source, self.url, key, &mut loader)
             }
         };
         if let Err(error) = started {
