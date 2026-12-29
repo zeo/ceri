@@ -786,31 +786,16 @@ enum Instr {
     },
     Unreachable,
     Nop,
-    Block {
-        params: u32,
-        results: u32,
-        end_pc: u32,
+    Unless {
+        condition: I32Input,
+        pc: u32,
     },
-    Loop {
-        params: u32,
+    Br(Branch),
+    BrIf {
+        condition: I32Input,
+        target: Branch,
     },
-    If {
-        params: u32,
-        results: u32,
-        else_pc: Option<u32>,
-        end_pc: u32,
-    },
-    Else {
-        end_pc: u32,
-    },
-    End,
-    Br(u32),
-    BrIf(u32),
-    BrTable {
-        targets: Box<[u32]>,
-        default: u32,
-    },
-    Return,
+    BrTable(Box<[Branch]>),
     Call(u32),
     CallIndirect {
         type_index: u32,
@@ -1471,7 +1456,8 @@ fn validate_module(
         }
         let (code, targets) = decode_and_validate(&body, type_index, &validation_ctx, remaining)?;
         remaining -= code.len();
-        reservation.release(bound - code.len() * size_of::<Instr>() - targets * size_of::<u32>());
+        reservation
+            .release(bound - code.len() * size_of::<Instr>() - targets * size_of::<Branch>());
         defined_functions.push(DefinedFunction {
             locals: body.locals,
             code: code.into_boxed_slice(),
@@ -1965,7 +1951,6 @@ impl Module {
     fn build_initial_frame(
         function_index: u32,
         initial_func: &DefinedFunction,
-        func_type: &FuncType,
         arguments: &[Val],
     ) -> ExecFrame {
         let mut locals = Vec::with_capacity(arguments.len() + initial_func.locals.len());
@@ -1974,12 +1959,6 @@ impl Module {
         ExecFrame {
             func_index: function_index,
             locals,
-            labels: vec![ExecLabel {
-                kind: FrameKind::Function,
-                branch_pc: initial_func.code.len(),
-                branch_arity: func_type.results.len(),
-                stack_height: 0,
-            }],
             pc: 0,
         }
     }
@@ -2059,12 +2038,6 @@ impl Module {
         active
             .locals
             .extend(callee_func.locals.iter().copied().map(Val::default_for));
-        active.labels.push(ExecLabel {
-            kind: FrameKind::Function,
-            branch_pc: callee_func.code.len(),
-            branch_arity: callee_type.results.len(),
-            stack_height: base_stack,
-        });
         &callee_func.code
     }
 
@@ -2086,8 +2059,7 @@ impl Module {
         let mut code: &[Instr] = &initial_func.code;
         let mut stack: Vec<Val> = Vec::new();
         let mut frames = Calls::default();
-        let mut active =
-            Self::build_initial_frame(function_index, initial_func, func_type, arguments);
+        let mut active = Self::build_initial_frame(function_index, initial_func, arguments);
 
         loop {
             while active.pc < code.len() {
@@ -2128,23 +2100,36 @@ impl Module {
                         }
                         entry.func_index
                     }
-                    Instr::Unreachable
-                    | Instr::Nop
-                    | Instr::Block { .. }
-                    | Instr::Loop { .. }
-                    | Instr::If { .. }
-                    | Instr::Else { .. }
-                    | Instr::End
-                    | Instr::Br(_)
-                    | Instr::BrIf(_)
-                    | Instr::BrTable { .. }
-                    | Instr::Return => {
-                        exec_control(
-                            &code[active.pc],
-                            &mut stack,
-                            &mut active.labels,
-                            &mut active.pc,
-                        )?;
+                    Instr::Unreachable => {
+                        return Err("WebAssembly unreachable instruction trapped".to_string());
+                    }
+                    Instr::Nop => {
+                        active.pc += 1;
+                        continue;
+                    }
+                    Instr::Unless { condition, pc } => {
+                        active.pc = if condition.read(&active.locals, &mut stack) == 0 {
+                            *pc as usize
+                        } else {
+                            active.pc + 1
+                        };
+                        continue;
+                    }
+                    Instr::Br(target) => {
+                        active.pc = target.jump(&mut stack);
+                        continue;
+                    }
+                    Instr::BrIf { condition, target } => {
+                        active.pc = if condition.read(&active.locals, &mut stack) != 0 {
+                            target.jump(&mut stack)
+                        } else {
+                            active.pc + 1
+                        };
+                        continue;
+                    }
+                    Instr::BrTable(targets) => {
+                        let selector = pop_i32(&mut stack) as u32 as usize;
+                        active.pc = targets[selector.min(targets.len() - 1)].jump(&mut stack);
                         continue;
                     }
                     instr => {
@@ -2163,7 +2148,6 @@ impl Module {
                 return Ok(stack);
             }
             active.locals.clear();
-            active.labels.clear();
             frames.depth -= 1;
             std::mem::swap(&mut active, &mut frames.callers[frames.depth]);
             code = match self.inner.entry(active.func_index) {
@@ -2239,6 +2223,7 @@ impl Module {
 
     // outline instruction groups in debug builds so one stack frame never sums all opcodes
     #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn exec_step(
         &self,
         instr: &Instr,
@@ -2389,6 +2374,7 @@ impl Module {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn exec_var_const(
         &self,
         instr: &Instr,
@@ -2438,6 +2424,7 @@ impl Module {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn exec_memory(
         &self,
         instr: &Instr,
@@ -2524,6 +2511,7 @@ impl Module {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn exec_store(
         &self,
         instr: &Instr,
@@ -3081,120 +3069,8 @@ fn checked_copy_bounds(
     Ok((s_end as usize, d_end as usize))
 }
 
-fn exec_branch(depth_idx: u32, stack: &mut Vec<Val>, labels: &mut Vec<ExecLabel>, pc: &mut usize) {
-    let target_idx = labels.len() - 1 - depth_idx as usize;
-    let target = labels[target_idx];
-    let keep_start = stack.len() - target.branch_arity;
-    if keep_start != target.stack_height {
-        for i in 0..target.branch_arity {
-            stack[target.stack_height + i] = stack[keep_start + i].clone();
-        }
-        stack.truncate(target.stack_height + target.branch_arity);
-    }
-    if target.kind == FrameKind::Loop {
-        labels.truncate(target_idx + 1);
-    } else {
-        labels.truncate(target_idx);
-    }
-    *pc = target.branch_pc;
-}
-
 #[cfg_attr(debug_assertions, inline(never))]
-fn exec_control(
-    instr: &Instr,
-    stack: &mut Vec<Val>,
-    labels: &mut Vec<ExecLabel>,
-    pc: &mut usize,
-) -> Result<(), String> {
-    match instr {
-        Instr::Unreachable => {
-            return Err("WebAssembly unreachable instruction trapped".to_string());
-        }
-        Instr::Nop => *pc += 1,
-        Instr::Block {
-            params,
-            results,
-            end_pc,
-        } => {
-            let stack_height = stack.len() - *params as usize;
-            labels.push(ExecLabel {
-                kind: FrameKind::Block,
-                branch_pc: *end_pc as usize + 1,
-                branch_arity: *results as usize,
-                stack_height,
-            });
-            *pc += 1;
-        }
-        Instr::Loop { params } => {
-            let stack_height = stack.len() - *params as usize;
-            labels.push(ExecLabel {
-                kind: FrameKind::Loop,
-                branch_pc: *pc + 1,
-                branch_arity: *params as usize,
-                stack_height,
-            });
-            *pc += 1;
-        }
-        Instr::If {
-            params,
-            results,
-            else_pc,
-            end_pc,
-        } => {
-            let cond = pop_i32(stack);
-            let stack_height = stack.len() - *params as usize;
-            if cond != 0 {
-                labels.push(ExecLabel {
-                    kind: FrameKind::If,
-                    branch_pc: *end_pc as usize + 1,
-                    branch_arity: *results as usize,
-                    stack_height,
-                });
-                *pc += 1;
-            } else if let Some(else_idx) = else_pc {
-                labels.push(ExecLabel {
-                    kind: FrameKind::If,
-                    branch_pc: *end_pc as usize + 1,
-                    branch_arity: *results as usize,
-                    stack_height,
-                });
-                *pc = *else_idx as usize + 1;
-            } else {
-                *pc = *end_pc as usize + 1;
-            }
-        }
-        Instr::Else { end_pc } => {
-            labels.pop();
-            *pc = *end_pc as usize + 1;
-        }
-        Instr::End => {
-            labels.pop();
-            *pc += 1;
-        }
-        Instr::Br(target) => exec_branch(*target, stack, labels, pc),
-        Instr::BrIf(target) => {
-            if pop_i32(stack) != 0 {
-                exec_branch(*target, stack, labels, pc);
-            } else {
-                *pc += 1;
-            }
-        }
-        Instr::BrTable { targets, default } => {
-            let selector = pop_i32(stack) as u32 as usize;
-            let target = targets.get(selector).copied().unwrap_or(*default);
-            exec_branch(target, stack, labels, pc);
-        }
-        Instr::Return => {
-            let top = (labels.len() - 1) as u32;
-            exec_branch(top, stack, labels, pc);
-        }
-        _ => unreachable!("non-control instruction"),
-    }
-    Ok(())
-}
-
-#[cfg_attr(debug_assertions, inline(never))]
-#[cfg_attr(not(debug_assertions), inline)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn exec_i32(
     op: I32Binary,
     left: I32Input,
@@ -3507,12 +3383,21 @@ fn exec_conv_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
     push_val(stack, out)
 }
 
-#[derive(Clone, Copy)]
-struct ExecLabel {
-    kind: FrameKind,
-    branch_pc: usize,
-    branch_arity: usize,
-    stack_height: usize,
+#[derive(Clone, Copy, Debug)]
+struct Branch {
+    pc: u32,
+    discard: u32,
+    keep: u32,
+}
+
+impl Branch {
+    fn jump(self, stack: &mut Vec<Val>) -> usize {
+        if self.discard != 0 {
+            let from = stack.len() - self.keep as usize;
+            stack.drain(from - self.discard as usize..from);
+        }
+        self.pc as usize
+    }
 }
 
 #[derive(Default)]
@@ -3525,7 +3410,6 @@ struct Calls {
 struct ExecFrame {
     func_index: u32,
     locals: Vec<Val>,
-    labels: Vec<ExecLabel>,
     pc: usize,
 }
 
@@ -4670,7 +4554,8 @@ struct CtrlFrame<'a> {
     height: usize,
     unreachable: bool,
     start_pc: usize,
-    else_pc: Option<usize>,
+    label: u32,
+    has_else: bool,
 }
 
 impl<'a> CtrlFrame<'a> {
@@ -4689,6 +4574,8 @@ struct Validator<'a> {
     vals: Vec<Option<ValueType>>,
     ctrl: Vec<CtrlFrame<'a>>,
     branch_targets: usize,
+    labels: Vec<u32>,
+    fold_from: usize,
     code: Vec<Instr>,
 }
 
@@ -4749,6 +4636,32 @@ impl<'a> Validator<'a> {
             return Err("WebAssembly branch label out of range".to_string());
         }
         Ok(self.ctrl[self.ctrl.len() - 1 - depth].label_types())
+    }
+
+    // after popping the branch arguments, the validator knows exactly which values to discard
+    fn branch(&self, depth: u32) -> Branch {
+        let frame = &self.ctrl[self.ctrl.len() - 1 - depth as usize];
+        Branch {
+            pc: frame.label,
+            discard: self.vals.len().saturating_sub(frame.height) as u32,
+            keep: frame.label_types().len() as u32,
+        }
+    }
+
+    fn resolve_labels(&mut self) {
+        for instr in &mut self.code {
+            match instr {
+                Instr::Br(branch) | Instr::BrIf { target: branch, .. } => {
+                    branch.pc = self.labels[branch.pc as usize];
+                }
+                Instr::BrTable(targets) => {
+                    for target in targets {
+                        target.pc = self.labels[target.pc as usize];
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn read_memarg(&self, reader: &mut Reader<'_>, max_align: u32) -> Result<MemArg, String> {
@@ -4842,33 +4755,19 @@ impl<'a> Validator<'a> {
         self.pop_types(params)?;
         let height = self.vals.len();
         self.push_types(params);
-        let start_pc = self.code.len();
-        let (kind, placeholder) = match opcode {
-            0x02 => (
-                FrameKind::Block,
-                Instr::Block {
-                    params: params.len() as u32,
-                    results: results.len() as u32,
-                    end_pc: 0,
-                },
-            ),
-            0x03 => (
-                FrameKind::Loop,
-                Instr::Loop {
-                    params: params.len() as u32,
-                },
-            ),
-            _ => (
-                FrameKind::If,
-                Instr::If {
-                    params: params.len() as u32,
-                    results: results.len() as u32,
-                    else_pc: None,
-                    end_pc: 0,
-                },
-            ),
+        let kind = match opcode {
+            0x02 => FrameKind::Block,
+            0x03 => FrameKind::Loop,
+            _ => {
+                let condition = self.i32_input();
+                self.code.push(Instr::Unless { condition, pc: 0 });
+                FrameKind::If
+            }
         };
-        self.code.push(placeholder);
+        let start_pc = self.code.len();
+        let label = self.labels.len() as u32;
+        self.labels.push(0);
+        self.fold_from = start_pc;
         self.ctrl.push(CtrlFrame {
             kind,
             params,
@@ -4876,35 +4775,46 @@ impl<'a> Validator<'a> {
             height,
             unreachable: false,
             start_pc,
-            else_pc: None,
+            label,
+            has_else: false,
         });
         Ok(())
     }
 
     #[inline(never)]
     fn decode_else(&mut self) -> Result<(), String> {
-        let (results, params, height, start_pc) = {
+        let (results, params, height, start_pc, label) = {
             let frame = self
                 .ctrl
                 .last()
                 .ok_or_else(|| "unexpected WebAssembly else instruction".to_string())?;
-            if frame.kind != FrameKind::If || frame.else_pc.is_some() {
+            if frame.kind != FrameKind::If || frame.has_else {
                 return Err("unexpected WebAssembly else instruction".to_string());
             }
-            (frame.results, frame.params, frame.height, frame.start_pc)
+            (
+                frame.results,
+                frame.params,
+                frame.height,
+                frame.start_pc,
+                frame.label,
+            )
         };
         self.pop_types(results)?;
         if self.vals.len() != height {
             return Err("WebAssembly if branch left extra values on the stack".to_string());
         }
         let else_pc = self.code.len();
-        self.code.push(Instr::Else { end_pc: 0 });
-        if let Instr::If { else_pc: slot, .. } = &mut self.code[start_pc] {
-            *slot = Some(else_pc as u32);
+        self.code.push(Instr::Br(Branch {
+            pc: label,
+            discard: 0,
+            keep: 0,
+        }));
+        if let Instr::Unless { pc, .. } = &mut self.code[start_pc - 1] {
+            *pc = else_pc as u32 + 1;
         }
         let frame = self.ctrl.last_mut().expect("if frame");
         frame.unreachable = false;
-        frame.else_pc = Some(else_pc);
+        frame.has_else = true;
         self.push_types(params);
         Ok(())
     }
@@ -4918,7 +4828,7 @@ impl<'a> Validator<'a> {
         // verify block results and exact stack height at frame exit
         let results = frame.results;
         let height = frame.height;
-        if frame.kind == FrameKind::If && frame.else_pc.is_none() && frame.params != frame.results {
+        if frame.kind == FrameKind::If && !frame.has_else && frame.params != frame.results {
             return Err(
                 "WebAssembly if without else must have identical param and result types"
                     .to_string(),
@@ -4930,32 +4840,24 @@ impl<'a> Validator<'a> {
         }
         let popped = self.ctrl.pop().expect("frame");
         let end_pc = self.code.len() as u32;
-        self.code.push(Instr::End);
-        match popped.kind {
-            FrameKind::Block => {
-                if let Instr::Block { end_pc: slot, .. } = &mut self.code[popped.start_pc] {
-                    *slot = end_pc;
-                }
-            }
-            FrameKind::Loop => {}
-            FrameKind::If => {
-                if let Instr::If { end_pc: slot, .. } = &mut self.code[popped.start_pc] {
-                    *slot = end_pc;
-                }
-                if let Some(else_idx) = popped.else_pc
-                    && let Instr::Else { end_pc: slot } = &mut self.code[else_idx]
-                {
-                    *slot = end_pc;
-                }
-            }
-            FrameKind::Function => {
-                if !reader.is_empty() {
-                    return Err(
-                        "WebAssembly function body has trailing instructions after end".to_string(),
-                    );
-                }
-            }
+        self.labels[popped.label as usize] = if popped.kind == FrameKind::Loop {
+            popped.start_pc as u32
+        } else {
+            end_pc
+        };
+        if popped.kind == FrameKind::If
+            && !popped.has_else
+            && let Instr::Unless { pc, .. } = &mut self.code[popped.start_pc - 1]
+        {
+            *pc = end_pc;
         }
+        if popped.kind == FrameKind::Function && !reader.is_empty() {
+            return Err(
+                "WebAssembly function body has trailing instructions after end".to_string(),
+            );
+        }
+        // a jump can land here without executing the preceding instruction
+        self.fold_from = self.code.len();
         self.push_types(results);
         Ok(())
     }
@@ -4963,25 +4865,22 @@ impl<'a> Validator<'a> {
     #[inline(never)]
     fn decode_br_table(&mut self, reader: &mut Reader<'_>) -> Result<(), String> {
         let count = reader.read_vector_length()?;
-        let mut targets = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            targets.push(reader.read_u32()?);
+        let mut depths = Vec::with_capacity(count as usize + 1);
+        for _ in 0..=count {
+            depths.push(reader.read_u32()?);
         }
-        let default = reader.read_u32()?;
         self.pop_expect(ValueType::I32)?;
-        let expected = self.label_types(default)?;
-        for &target in &targets {
-            let target_types = self.label_types(target)?;
-            if target_types != expected {
+        let expected = self.label_types(depths[0])?;
+        self.pop_types(expected)?;
+        let mut targets = Vec::with_capacity(depths.len());
+        for depth in depths {
+            if self.label_types(depth)? != expected {
                 return Err("WebAssembly br_table targets have mismatched label types".to_string());
             }
+            targets.push(self.branch(depth));
         }
-        self.pop_types(expected)?;
         self.branch_targets += targets.len();
-        self.code.push(Instr::BrTable {
-            targets: targets.into_boxed_slice(),
-            default,
-        });
+        self.code.push(Instr::BrTable(targets.into_boxed_slice()));
         self.mark_unreachable()
     }
 
@@ -5003,7 +4902,7 @@ impl<'a> Validator<'a> {
                 let target = reader.read_u32()?;
                 let expected = self.label_types(target)?;
                 self.pop_types(expected)?;
-                self.code.push(Instr::Br(target));
+                self.code.push(Instr::Br(self.branch(target)));
                 self.mark_unreachable()
             }
             0x0d => {
@@ -5011,15 +4910,18 @@ impl<'a> Validator<'a> {
                 let expected = self.label_types(target)?;
                 self.pop_expect(ValueType::I32)?;
                 self.pop_types(expected)?;
+                let target = self.branch(target);
                 self.push_types(expected);
-                self.code.push(Instr::BrIf(target));
+                let condition = self.i32_input();
+                self.code.push(Instr::BrIf { condition, target });
                 Ok(())
             }
             0x0e => self.decode_br_table(reader),
             0x0f => {
                 let expected = self.ctrl[0].results;
                 self.pop_types(expected)?;
-                self.code.push(Instr::Return);
+                self.code
+                    .push(Instr::Br(self.branch((self.ctrl.len() - 1) as u32)));
                 self.mark_unreachable()
             }
             0x10 => {
@@ -5126,7 +5028,8 @@ impl<'a> Validator<'a> {
                 if tee {
                     self.push_val(Some(ty));
                 }
-                if let Some(Instr::I32Binary { output, .. }) = self.code.last_mut()
+                if self.code.len() > self.fold_from
+                    && let Some(Instr::I32Binary { output, .. }) = self.code.last_mut()
                     && matches!(output, I32Output::Stack)
                 {
                     *output = if tee {
@@ -5325,6 +5228,9 @@ impl<'a> Validator<'a> {
 
     // only fold adjacent producers, never look past a control or side effect
     fn i32_input(&mut self) -> I32Input {
+        if self.code.len() <= self.fold_from {
+            return I32Input::Stack;
+        }
         let input = match self.code.last() {
             Some(Instr::LocalGet(i)) => I32Input::Local(*i),
             Some(Instr::I32Const(n)) => I32Input::Const(*n),
@@ -5989,6 +5895,8 @@ fn decode_and_validate(
         locals,
         vals: Vec::new(),
         branch_targets: 0,
+        labels: vec![0],
+        fold_from: 0,
         ctrl: vec![CtrlFrame {
             kind: FrameKind::Function,
             params: &func_type.params,
@@ -5996,7 +5904,8 @@ fn decode_and_validate(
             height: 0,
             unreachable: false,
             start_pc: 0,
-            else_pc: None,
+            label: 0,
+            has_else: false,
         }],
         code: Vec::new(),
     };
@@ -6027,6 +5936,7 @@ fn decode_and_validate(
     if !v.ctrl.is_empty() {
         return Err("WebAssembly function body has unclosed control block".to_string());
     }
+    v.resolve_labels();
     Ok((v.code, v.branch_targets))
 }
 
@@ -7127,6 +7037,70 @@ mod tests {
             m.call("trunc_trap", &[Val::F64(-2_147_483_648.0)]).unwrap(),
             vec![Val::I32(i32::MIN)]
         );
+    }
+
+    #[test]
+    fn branches_discard_only_their_own_stack_values_and_preserve_join_points() {
+        let bytes = memory_module(
+            &[0, 1],
+            false,
+            &[
+                // each table entry keeps the same result at a different stack height
+                (
+                    "table",
+                    &[I32],
+                    &[I32],
+                    vec![
+                        0x02, I32, 0x41, 5, 0x02, I32, 0x41, 7, 0x41, 11, 0x20, 0, 0x0e, 1, 0, 1,
+                        0x0b, 0x6a, 0x0b,
+                    ],
+                ),
+                (
+                    "caller",
+                    &[I32],
+                    &[I32],
+                    vec![0x41, 23, 0x20, 0, 0x10, 0, 0x6a],
+                ),
+                (
+                    "select",
+                    &[I32],
+                    &[I32],
+                    vec![
+                        0x02, I32, 0x41, 3, 0x20, 0, 0x0d, 0, 0x1a, 0x41, 9, 0x0b, 0x41, 1, 0x6a,
+                    ],
+                ),
+                (
+                    "set",
+                    &[I32],
+                    &[I32],
+                    vec![
+                        0x02, I32, 0x41, 3, 0x20, 0, 0x0d, 0, 0x41, 1, 0x6a, 0x0b, 0x21, 0, 0x20, 0,
+                    ],
+                ),
+                (
+                    "ret",
+                    &[I32],
+                    &[I32],
+                    vec![0x41, 8, 0x02, 0x40, 0x41, 3, 0x20, 0, 0x0f, 0x0b],
+                ),
+            ],
+        );
+        let m = Module::instantiate(&bytes).unwrap();
+        for n in [0, 1, -1, 32] {
+            for (name, value) in [
+                ("table", if n == 0 { 16 } else { 11 }),
+                ("caller", if n == 0 { 39 } else { 34 }),
+                ("select", if n == 0 { 10 } else { 4 }),
+                ("set", if n == 0 { 4 } else { 3 }),
+                ("ret", n),
+            ] {
+                assert_eq!(
+                    m.call(name, &[Val::I32(n)]).unwrap(),
+                    vec![Val::I32(value)],
+                    "{name}({n})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -9897,7 +9871,7 @@ mod tests {
     }
 
     #[test]
-    fn reused_call_frames_reset_local_values_and_labels() {
+    fn reused_call_frames_reset_local_values() {
         let increment = body_bytes(&[(1, I32)], &[0x20, 0, 0x41, 1, 0x6a, 0x22, 0, 0x0f]);
         let caller = body_bytes(&[], &[0x10, 0, 0x10, 0, 0x6a]);
         let bytes = assemble(&[
