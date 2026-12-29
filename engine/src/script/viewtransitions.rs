@@ -132,6 +132,7 @@ impl ScriptRuntime {
             callback: Value::builtin(Builtin::native(step(&transition, TransitionStep::Run))),
             arguments: Vec::new(),
             kind: TaskKind::AnimationFrame,
+            handle: None,
         });
         let value = Value::Object(object);
         self.view_transition = Some((value.clone(), transition));

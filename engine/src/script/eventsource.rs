@@ -376,6 +376,7 @@ impl ScriptRuntime {
             callback: Value::builtin(Builtin::native(Native::SourceReconnect(id))),
             arguments: Vec::new(),
             kind: TaskKind::Timeout,
+            handle: None,
         });
         Ok(())
     }

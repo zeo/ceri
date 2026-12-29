@@ -5153,8 +5153,7 @@ impl ScriptRuntime {
                 self.schedule_task(vec![first], TaskKind::Idle)?
             }
             WindowMethod::CancelIdleCallback => {
-                let id = self.coerce_number(first)? as u64;
-                self.cancel_task(id);
+                self.cancel_task(first, TaskHandle::Idle(self.active_realm))?;
                 Value::Undefined
             }
             WindowMethod::IdleTimeRemaining => {

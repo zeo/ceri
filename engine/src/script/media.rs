@@ -2567,12 +2567,11 @@ impl ScriptRuntime {
                 Value::Number(id as f64)
             }
             ("cancelVideoFrameCallback", Call) => {
-                let id = self.coerce_number(first)? as u64;
+                let id = self.cancel_task(first, TaskHandle::VideoFrame(node))?;
                 let element = self.media.elements.get_mut(&node).expect("inserted above");
                 element
                     .frame_callbacks
                     .retain(|(waiting, _)| *waiting != id);
-                self.cancel_task(id);
                 Value::Undefined
             }
             ("getVideoPlaybackQuality", Call) => {
@@ -2622,6 +2621,7 @@ impl ScriptRuntime {
                 callback,
                 arguments: vec![Value::Number(now as f64), metadata.clone()],
                 kind: TaskKind::Timeout,
+                handle: Some(TaskHandle::VideoFrame(node)),
             });
         }
     }
@@ -3583,6 +3583,36 @@ mod tests {
     use crate::sound::{AudioChunk, AudioInfo, AudioReader};
     use crate::video::{VideoFrame, VideoReader};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn only_the_requesting_video_can_cancel_a_queued_frame_callback() {
+        let document = Document::parse("<video id=a></video><video id=b></video>").unwrap();
+        let node = document.find_element_by_id("a").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .execute(
+                r#"
+            const seen = [];
+            const a = document.getElementById("a");
+            const b = document.getElementById("b");
+            const first = a.requestVideoFrameCallback(() => seen.push("first"));
+            const second = a.requestVideoFrameCallback(() => seen.push("second"));
+        "#,
+            )
+            .unwrap();
+        runtime.run_video_frame_callbacks(node);
+        runtime
+            .execute(
+                r#"
+            clearTimeout(first);
+            b.cancelVideoFrameCallback(first);
+            a.cancelVideoFrameCallback(2 ** 32 + second);
+        "#,
+            )
+            .unwrap();
+        runtime.advance_time(16).unwrap();
+        assert_eq!(runtime.evaluate_script("seen.join()").unwrap(), "first");
+    }
 
     struct ChurnDecoder {
         active_video: Arc<AtomicUsize>,

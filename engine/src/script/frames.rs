@@ -411,7 +411,9 @@ impl ScriptRuntime {
             self.retired_since_collection = self.retired_since_collection.saturating_add(1);
         }
         self.tasks.retain(|task| {
-            !matches!(&task.callback, Value::Object(callback)
+            !matches!(task.handle,
+                Some(TaskHandle::Timer(owner) | TaskHandle::AnimationFrame(owner) | TaskHandle::Idle(owner)) if owner == realm)
+            && !matches!(&task.callback, Value::Object(callback)
                 if callback.borrow().realm == realm)
         });
         let of_it = |callback: &Value| matches!(callback, Value::Object(callback) if callback.borrow().realm == realm);
@@ -2933,9 +2935,42 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
+    pub(super) fn call_window_timer(
+        &mut self,
+        this: Value,
+        default: u16,
+        timer: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let realm = match this {
+            Value::Null | Value::Undefined => default,
+            Value::Window => 0,
+            Value::Object(window) => {
+                let Some((&owner, frame)) = self
+                    .frame_windows
+                    .iter()
+                    .find(|(_, frame)| frame.window == window)
+                else {
+                    return Err(self.type_error("Illegal invocation"));
+                };
+                if frame.document.is_none() {
+                    return Err(self.throw_value(dom_exception(
+                        "SecurityError",
+                        "Blocked access to a cross-origin frame.",
+                    )));
+                }
+                self.frame_realm(owner)
+                    .ok_or_else(|| self.type_error("Illegal invocation"))?
+            }
+            _ => return Err(self.type_error("Illegal invocation")),
+        };
+        self.with_realm(realm, |runtime| runtime.call(timer, arguments))
+    }
+
     pub(super) fn call_frame_method(
         &mut self,
         method: FrameMethod,
+        this: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         let (owner, connection) = match method {
@@ -2947,8 +2982,11 @@ impl ScriptRuntime {
                         Value::Number(0.0)
                     });
                 }
-                let timer = self.member_window(name)?;
-                return self.call(timer, arguments);
+                let realm = self.frame_windows[&owner]
+                    .realm
+                    .unwrap_or(self.active_realm);
+                let timer = self.window_member_value(name)?;
+                return self.call_window_timer(this, realm, timer, arguments);
             }
             FrameMethod::Load(owner, id) => {
                 self.load_frame(owner, id)?;

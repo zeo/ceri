@@ -5354,11 +5354,14 @@ impl ScriptRuntime {
             }
             Native::Event(member) => self.call_event_member(*member, this, arguments),
             Native::Window(method) => self.call_window_method(*method, this, arguments),
+            Native::Global(builtin) if builtin.is_window_timer() => {
+                self.call_window_timer(this, 0, Value::Builtin(builtin.clone()), arguments)
+            }
             Native::Global(builtin) => match &**builtin {
                 Builtin::Native(native) => self.call_native(native, this, arguments),
                 _ => self.call_builtin(builtin.clone(), arguments),
             },
-            Native::Frame(method) => self.call_frame_method(*method, arguments),
+            Native::Frame(method) => self.call_frame_method(*method, this, arguments),
             Native::Remote(method) => self.call_remote_method(*method, arguments),
             Native::Console(method) => self.call_console(*method, arguments),
             Native::Helper(member) => self.call_iterator_helper(*member, this, arguments),

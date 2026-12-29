@@ -420,6 +420,7 @@ impl ScriptRuntime {
             callback: Value::builtin(Builtin::native(native(NavFunction::RunTask(task.clone())))),
             arguments: Vec::new(),
             kind: TaskKind::Posted(posting),
+            handle: None,
         });
         task.result.clone()
     }

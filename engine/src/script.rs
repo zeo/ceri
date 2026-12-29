@@ -1522,6 +1522,22 @@ enum Builtin {
 }
 
 impl Builtin {
+    fn is_window_timer(&self) -> bool {
+        use geometry::WindowMethod::{CancelIdleCallback, RequestIdleCallback};
+        match self {
+            Self::SetTimeout
+            | Self::SetInterval
+            | Self::ClearTimeout
+            | Self::RequestAnimationFrame
+            | Self::CancelAnimationFrame => true,
+            Self::Native(native) => matches!(
+                &**native,
+                Native::Window(RequestIdleCallback | CancelIdleCallback)
+            ),
+            _ => false,
+        }
+    }
+
     fn native(native: Native) -> Self {
         Self::Native(Rc::new(native))
     }
@@ -3084,8 +3100,17 @@ struct SmoothScroll {
     duration: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskHandle {
+    Timer(u16),
+    AnimationFrame(u16),
+    Idle(u16),
+    VideoFrame(NodeId),
+}
+
 struct ScheduledTask {
     id: u64,
+    handle: Option<TaskHandle>,
     due: u64,
     callback: Value,
     arguments: Vec<Value>,
@@ -4359,8 +4384,16 @@ impl ScriptRuntime {
     }
 
     fn global_this_value(&self) -> Value {
-        self.active_extra_realm()
-            .map_or(Value::Window, |realm| realm.this_value.clone())
+        self.realm_this_value(self.active_realm)
+    }
+
+    fn realm_this_value(&self, realm: u16) -> Value {
+        if realm == 0 {
+            return Value::Window;
+        }
+        self.extra_realms[realm as usize - 1]
+            .as_ref()
+            .map_or(Value::Window, |extra| extra.this_value.clone())
     }
 
     // what global declarations are made on: in a frame, not the window its code sees
@@ -6374,6 +6407,7 @@ impl ScriptRuntime {
             callback: Value::Undefined,
             arguments: Vec::new(),
             kind: TaskKind::SmoothScroll,
+            handle: None,
         });
     }
 
@@ -6461,6 +6495,7 @@ impl ScriptRuntime {
                 callback: Value::Undefined,
                 arguments: Vec::new(),
                 kind: TaskKind::Scroll,
+                handle: None,
             });
         }
         self.scrolled.push(node);
@@ -7262,6 +7297,10 @@ impl ScriptRuntime {
                 TaskKind::Scroll | TaskKind::SmoothScroll => Vec::new(),
             };
             let callback = task.callback.clone();
+            let receiver = match task.handle {
+                Some(TaskHandle::Timer(owner)) => self.realm_this_value(owner),
+                _ => Value::Undefined,
+            };
             let idle = matches!(task.kind, TaskKind::Idle);
             if let TaskKind::Interval(period) = task.kind {
                 let period = period.max(1);
@@ -7281,7 +7320,7 @@ impl ScriptRuntime {
             let prev_gc = self.gc_safepoint_allowed;
             self.gc_safepoint_allowed = self.outermost();
             self.in_idle_callback = idle;
-            let outcome = self.call(callback, arguments);
+            let outcome = self.call_function(callback, receiver, arguments);
             self.gc_safepoint_allowed = prev_gc;
             if let Err(error) = outcome {
                 self.report_exception(error);
@@ -13540,14 +13579,14 @@ impl ScriptRuntime {
                     ));
                 }
                 let signal = self.new_abort_signal();
-                self.schedule_task(
-                    vec![
-                        Value::builtin(Builtin::AbortSignalAbortWith(signal.clone())),
-                        Value::Number(delay.trunc()),
-                        dom_exception("TimeoutError", "signal timed out"),
-                    ],
+                let due = self.timers_from().saturating_add(delay as u64);
+                self.enqueue_task(
+                    due,
+                    Value::builtin(Builtin::AbortSignalAbortWith(signal.clone())),
+                    vec![dom_exception("TimeoutError", "signal timed out")],
                     TaskKind::Timeout,
-                )?;
+                    None,
+                );
                 Ok(Value::AbortSignal(signal))
             }
             Builtin::AbortSignalAny => self.any_signal("AbortSignal", &arguments),
@@ -13568,26 +13607,17 @@ impl ScriptRuntime {
                 self.queue_internal_microtask(callback);
                 Ok(Value::Undefined)
             }
-            Builtin::ClearTimeout => {
-                let id = arguments
-                    .first()
-                    .map(Value::number)
-                    .transpose()?
-                    .unwrap_or(0.0) as u64;
-                self.cancel_task(id);
+            Builtin::ClearTimeout | Builtin::CancelAnimationFrame => {
+                let value = arguments.into_iter().next().unwrap_or(Value::Undefined);
+                let handle = match builtin {
+                    Builtin::ClearTimeout => TaskHandle::Timer(self.active_realm),
+                    _ => TaskHandle::AnimationFrame(self.active_realm),
+                };
+                self.cancel_task(value, handle)?;
                 Ok(Value::Undefined)
             }
             Builtin::RequestAnimationFrame => {
                 self.schedule_task(arguments, TaskKind::AnimationFrame)
-            }
-            Builtin::CancelAnimationFrame => {
-                let id = arguments
-                    .first()
-                    .map(Value::number)
-                    .transpose()?
-                    .unwrap_or(0.0) as u64;
-                self.cancel_task(id);
-                Ok(Value::Undefined)
             }
             Builtin::CeriInvoke => self.ceri_invoke(&arguments),
             Builtin::CeriListen => self.ceri_listen(&arguments),
@@ -14902,68 +14932,82 @@ impl ScriptRuntime {
     }
 
     fn schedule_callback(&mut self, callback: Value, arguments: Vec<Value>) {
+        self.enqueue_task(self.clock, callback, arguments, TaskKind::Timeout, None);
+    }
+
+    fn enqueue_task(
+        &mut self,
+        due: u64,
+        callback: Value,
+        arguments: Vec<Value>,
+        kind: TaskKind,
+        handle: Option<TaskHandle>,
+    ) -> u64 {
         let id = self.next_task_id;
         self.next_task_id = self.next_task_id.saturating_add(1);
         self.tasks.push(ScheduledTask {
             id,
-            due: self.clock,
+            due,
             callback,
             arguments,
-            kind: TaskKind::Timeout,
+            kind,
+            handle,
         });
+        id
     }
 
     fn schedule_task(
         &mut self,
         arguments: Vec<Value>,
-        kind: TaskKind,
+        mut kind: TaskKind,
     ) -> Result<Value, ScriptError> {
-        let callback = arguments.first().cloned().unwrap_or(Value::Undefined);
+        let mut arguments = arguments.into_iter();
+        let callback = arguments.next().unwrap_or(Value::Undefined);
         if !is_callable(&callback) {
             return Err(runtime_error("scheduled task must be a function"));
         }
-        let delay = match kind {
-            TaskKind::Timeout | TaskKind::Interval(_) => arguments
-                .get(1)
-                .map(Value::number)
-                .transpose()?
-                .map_or(0, delay_milliseconds),
-            TaskKind::AnimationFrame => self.frame_interval,
-            TaskKind::Idle if self.in_idle_callback => self.frame_interval,
-            TaskKind::Idle | TaskKind::Scroll | TaskKind::SmoothScroll | TaskKind::Posted(_) => 0,
+        let realm = self.active_realm;
+        let (due, handle, arguments) = match kind {
+            TaskKind::Timeout | TaskKind::Interval(_) => {
+                let timeout = self.coerce_number(arguments.next().unwrap_or(Value::Undefined))?;
+                let delay = operations::to_int32_number(timeout).max(0) as u64;
+                if let TaskKind::Interval(period) = &mut kind {
+                    *period = delay;
+                }
+                (
+                    self.timers_from().saturating_add(delay),
+                    TaskHandle::Timer(realm),
+                    arguments.collect(),
+                )
+            }
+            TaskKind::AnimationFrame => (
+                self.clock.saturating_add(self.frame_interval),
+                TaskHandle::AnimationFrame(realm),
+                Vec::new(),
+            ),
+            TaskKind::Idle => {
+                let delay = if self.in_idle_callback {
+                    self.frame_interval
+                } else {
+                    0
+                };
+                (
+                    self.clock.saturating_add(delay),
+                    TaskHandle::Idle(realm),
+                    Vec::new(),
+                )
+            }
+            _ => unreachable!("only window callbacks have public task handles"),
         };
-        let kind = match kind {
-            TaskKind::Interval(_) => TaskKind::Interval(delay),
-            kind => kind,
-        };
-        let from = match kind {
-            TaskKind::Timeout | TaskKind::Interval(_) | TaskKind::Posted(_) => self.timers_from(),
-            TaskKind::AnimationFrame
-            | TaskKind::Idle
-            | TaskKind::Scroll
-            | TaskKind::SmoothScroll => self.clock,
-        };
-        let id = self.next_task_id;
-        self.next_task_id = self.next_task_id.saturating_add(1);
-        self.tasks.push(ScheduledTask {
-            id,
-            due: from.saturating_add(delay),
-            callback,
-            arguments: arguments.into_iter().skip(2).collect(),
-            kind,
-        });
+        let id = self.enqueue_task(due, callback, arguments, kind, Some(handle));
         Ok(Value::Number(id as f64))
     }
 
-    // a page may cancel any id, zero among them, which is no task of its own
-    pub(super) fn cancel_task(&mut self, id: u64) {
-        self.tasks.retain(|task| {
-            task.id != id
-                || matches!(
-                    task.kind,
-                    TaskKind::Scroll | TaskKind::SmoothScroll | TaskKind::Posted(_)
-                )
-        });
+    fn cancel_task(&mut self, value: Value, handle: TaskHandle) -> Result<u64, ScriptError> {
+        let id = u64::from(operations::to_uint32_number(self.coerce_number(value)?));
+        self.tasks
+            .retain(|task| task.id != id || task.handle != Some(handle));
+        Ok(id)
     }
 
     // the animation frames asked for from next_frame on wait for the frame after this one
@@ -15278,14 +15322,6 @@ fn scroll_behavior(value: &Value) -> Option<bool> {
         Value::String(text) if &**text == "smooth" => Some(true),
         Value::String(text) if &**text == "instant" => Some(false),
         _ => None,
-    }
-}
-
-fn delay_milliseconds(value: f64) -> u64 {
-    if !value.is_finite() || value <= 0.0 {
-        0
-    } else {
-        value.floor() as u64
     }
 }
 
@@ -28123,6 +28159,162 @@ mod tests {
         assert_eq!(
             runtime.logs(),
             ["microtask,urgent,second,existing,loaded 256,new,tick"]
+        );
+    }
+
+    #[test]
+    fn cancellation_only_affects_the_requested_callback_type() {
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(
+            Document::parse("<body></body>").unwrap(),
+        )));
+        runtime
+            .execute(
+                r#"
+            const seen = [];
+            const note = name => () => seen.push(name);
+            const video = document.createElement("video");
+            const timer = setTimeout(note("timer"), 2);
+            cancelAnimationFrame(timer);
+            cancelIdleCallback(timer);
+            video.cancelVideoFrameCallback(timer);
+            const interval = setInterval(() => {
+                seen.push("interval");
+                clearTimeout(interval);
+            }, 3);
+            cancelAnimationFrame(interval);
+            const frame = requestAnimationFrame(note("frame"));
+            clearInterval(frame);
+            cancelIdleCallback(frame);
+            const idle = requestIdleCallback(note("idle"));
+            clearTimeout(idle);
+            cancelAnimationFrame(idle);
+            const unused = setTimeout(note("unused"), 2);
+            clearInterval(unused);
+            const signal = AbortSignal.timeout(2);
+            clearTimeout(unused + 1);
+            cancelAnimationFrame(requestAnimationFrame(note("cancelled")));
+            cancelIdleCallback(requestIdleCallback(note("cancelled")));
+        "#,
+            )
+            .unwrap();
+        runtime.advance_time(64).unwrap();
+        assert_eq!(
+            runtime.evaluate_script("seen.sort().join()").unwrap(),
+            "frame,idle,interval,timer"
+        );
+        assert_eq!(runtime.evaluate_script("signal.aborted").unwrap(), "true");
+    }
+
+    #[test]
+    fn timers_belong_to_the_window_that_scheduled_them() {
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(
+            Document::parse("<body></body>").unwrap(),
+        )));
+        runtime
+            .execute(
+                r#"
+            const seen = [];
+            const box = document.createElement("iframe");
+            document.body.append(box);
+            const w = box.contentWindow;
+            w.clearTimeout(setTimeout(() => seen.push("parent"), 1));
+            clearTimeout(w.setTimeout(() => seen.push("child"), 1));
+            w.clearInterval(w.setTimeout(() => seen.push("cancelled"), 1));
+            const id = w.setInterval(() => {
+                seen.push("interval");
+                w.clearInterval(id);
+            }, 1);
+            clearInterval(id);
+            cancelAnimationFrame(w.requestAnimationFrame(() => seen.push("frame")));
+            w.cancelIdleCallback(requestIdleCallback(() => seen.push("idle")));
+        "#,
+            )
+            .unwrap();
+        runtime.advance_time(64).unwrap();
+        assert_eq!(
+            runtime.evaluate_script("seen.sort().join()").unwrap(),
+            "child,frame,idle,interval,parent"
+        );
+        runtime
+            .execute(
+                r#"
+            w.setTimeout(() => seen.push("detached"), 1);
+            box.remove();
+        "#,
+            )
+            .unwrap();
+        runtime.advance_time(64).unwrap();
+        assert_eq!(runtime.evaluate_script("seen.length").unwrap(), "5");
+    }
+
+    #[test]
+    fn timers_use_the_receiver_window_even_when_borrowed() {
+        let doc = Document::parse("<iframe id=box></iframe>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(doc)));
+        runtime
+            .execute(
+                r#"
+            const seen = [];
+            const w = document.getElementById("box").contentWindow;
+            function record() {
+                "use strict";
+                seen.push(this === window ? "main" : this === w ? "frame" : "other");
+            }
+            setTimeout.call(w, record, 1);
+            w.setTimeout.call(window, record, 2);
+            w.setTimeout.call(null, record, 3);
+            clearTimeout(w.setTimeout.call(window, record, 4));
+            for (const fn of [setTimeout, w.cancelAnimationFrame, requestIdleCallback]) {
+                try { fn.call({}, record); } catch (e) { seen.push(e.name); }
+            }
+        "#,
+            )
+            .unwrap();
+        runtime.advance_time(32).unwrap();
+        assert_eq!(
+            runtime.evaluate_script("seen.join()").unwrap(),
+            "TypeError,TypeError,TypeError,frame,main,frame"
+        );
+    }
+
+    #[test]
+    fn timer_arguments_use_numeric_conversion_before_scheduling_or_canceling() {
+        let mut runtime = ScriptRuntime::new(document("<body></body>"));
+        runtime
+            .execute(
+                r#"
+            const seen = [];
+            const note = value => seen.push(value);
+            setTimeout(note, new Event("input"), "event");
+            setTimeout(note, {valueOf() { note("delay"); return "4294967303.5"; }}, "later");
+            const id = setInterval(note, [12], "canceled");
+            clearTimeout({[Symbol.toPrimitive](hint) { note(hint); return id + 4294967296; }});
+            const frame = requestAnimationFrame(() => note("frame"));
+            cancelAnimationFrame({valueOf: () => frame});
+            const signal = AbortSignal.timeout(4294967297);
+            for (const schedule of [setTimeout, setInterval]) {
+                try { schedule(note, {valueOf() { throw "stop"; }}); } catch (e) { note(e); }
+            }
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.evaluate_script("seen.join()").unwrap(),
+            "delay,number,stop,stop"
+        );
+        runtime.advance_time(6).unwrap();
+        assert_eq!(
+            runtime.evaluate_script("seen.join()").unwrap(),
+            "delay,number,stop,stop,event"
+        );
+        runtime.advance_time(1).unwrap();
+        assert_eq!(runtime.evaluate_script("seen.at(-1)").unwrap(), "later");
+        runtime.advance_time(32).unwrap();
+        assert_eq!(
+            runtime
+                .evaluate_script("[seen.length, signal.aborted].join()")
+                .unwrap(),
+            "6,false"
         );
     }
 

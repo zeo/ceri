@@ -1553,6 +1553,7 @@ impl ScriptRuntime {
             callback: Value::builtin(Builtin::native(native)),
             arguments: Vec::new(),
             kind: TaskKind::Timeout,
+            handle: None,
         });
     }
 
