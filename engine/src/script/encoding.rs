@@ -265,30 +265,26 @@ impl ScriptRuntime {
                 let Value::TypedArray(destination) = argument(&arguments, 1) else {
                     return Err(self.type_error("The destination must be a Uint8Array"));
                 };
-                let (buffer, start, end) = {
-                    let destination = destination.borrow();
-                    (
-                        destination.buffer.clone(),
-                        destination.start,
-                        destination.end,
-                    )
-                };
-                let capacity = end - start;
-                let mut written = 0;
-                let mut read = 0;
-                for character in text.chars() {
-                    let length = character.len_utf8();
-                    if written + length > capacity {
-                        break;
-                    }
-                    let mut encoded = [0u8; 4];
-                    character.encode_utf8(&mut encoded);
-                    buffer
-                        .borrow_mut()
-                        .write(start + written, &encoded[..length]);
-                    written += length;
-                    read += character.len_utf16();
+                let destination = destination.borrow();
+                if destination.kind != ElementKind::Uint8 {
+                    return Err(self.type_error("The destination must be a Uint8Array"));
                 }
+                let buffer = &destination.buffer;
+                if self.is_immutable_buffer(buffer) {
+                    return Err(self.type_error("The destination is immutable"));
+                }
+                if buffer.borrow().max.is_some() && !buffer.borrow().detached {
+                    return Err(self.type_error("The destination must have a fixed-size buffer"));
+                }
+                let range = super::typed::byte_range(&destination);
+                let written = text.floor_char_boundary(range.len());
+                let prefix = &text[..written];
+                let read = if prefix.is_ascii() {
+                    written
+                } else {
+                    prefix.encode_utf16().count()
+                };
+                buffer.borrow_mut().write(range.start, prefix.as_bytes());
                 Ok(self.object_from_entries(vec![
                     ("read".to_string(), Value::Number(read as f64)),
                     ("written".to_string(), Value::Number(written as f64)),
@@ -392,6 +388,42 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_into_checks_the_view_after_converting_the_source() {
+        let doc = crate::dom::Document::parse("<body></body>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(doc)));
+        runtime.execute(r#"
+            const encoder = new TextEncoder();
+            const text = 'A\u{1f310}\u00e9x';
+            const expected = encoder.encode(text);
+            for (const [size, units, bytes] of [[0,0,0],[4,1,1],[5,3,5],[6,3,5],[7,4,7],[8,5,8],[9,5,8]]) {
+                const target = new Uint8Array(size + 2).fill(64);
+                const result = encoder.encodeInto(text, target.subarray(1, size + 1));
+                if (result.read !== units || result.written !== bytes) throw new Error('size ' + size);
+                for (let i=0; i<target.length; i++) {
+                    if (target[i] !== (i>0 && i<=bytes ? expected[i-1] : 64)) throw new Error('offset');
+                }
+            }
+            const destination = new Uint8Array(8);
+            const detached = encoder.encodeInto({
+                toString() { structuredClone(destination.buffer, {transfer:[destination.buffer]}); return 'abc'; }
+            }, destination);
+            if (detached.read || detached.written) throw new Error('detached');
+            for (const target of [new Int8Array(4), new Uint8ClampedArray(4),
+                     new Uint16Array(4), new Float32Array(2),
+                     new Uint8Array(new ArrayBuffer(4, {maxByteLength:8})),
+                     new Uint8Array(new ArrayBuffer(4).transferToImmutable())]) {
+                let called = false;
+                try {
+                    encoder.encodeInto({toString(){ called = true; return 'abc'; }}, target);
+                    throw new Error('accepted ' + target.constructor.name);
+                } catch (error) {
+                    if (!called || error.name !== 'TypeError' || target[0] !== 0) throw error;
+                }
+            }
+        "#).unwrap();
+    }
 
     #[test]
     fn decoders_handle_invalid_and_partial_input() {
