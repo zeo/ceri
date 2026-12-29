@@ -4112,6 +4112,49 @@ fn structured_clone_separates_object_and_array_pools_and_rejects_sab_transfer() 
 }
 
 #[test]
+fn webassembly_memory_buffers_can_be_copied_but_only_growth_detaches_them() {
+    let document = Document::parse("").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+        (async () => {
+            const memory = new WebAssembly.Memory({initial: 1, maximum: 2});
+            const buffer = memory.buffer;
+            const view = new Uint8Array(buffer);
+            view[0] = 29;
+            const port = new MessageChannel().port1;
+            const ordinary = new ArrayBuffer(16);
+            const results = [];
+            for (const run of [
+                () => buffer.transfer(),
+                () => buffer.transferToFixedLength(),
+                () => structuredClone(buffer, {transfer: [ordinary, buffer]}),
+                () => port.postMessage(buffer, [buffer]),
+                () => new ReadableStream({type: 'bytes', start(c) { c.enqueue(view); }}),
+                () => new ReadableStream({type: 'bytes'}).getReader({mode: 'byob'}).read(view),
+                () => new OfflineAudioContext(1, 100, 44100).decodeAudioData(buffer),
+            ]) {
+                try { await run(); results.push("detached"); }
+                catch (error) { results.push(error.name); }
+            }
+            const copy = new Uint8Array(structuredClone(buffer));
+            results.push(ordinary.byteLength, buffer.byteLength, copy[0]);
+            copy[0] = 11;
+            results.push(memory.grow(0), buffer.byteLength, new Uint8Array(memory.buffer)[0]);
+            console.log(results.join());
+        })();
+    "#,
+        )
+        .unwrap();
+    runtime.advance_time(1000).unwrap();
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,DataCloneError,0,65536,29,1,0,29"
+    );
+}
+
+#[test]
 fn webassembly_core_api_memory_table_global_simd_and_limits() {
     let document = Document::parse("").expect("document");
     let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
@@ -4179,7 +4222,7 @@ fn webassembly_core_api_memory_table_global_simd_and_limits() {
               let maxGrowErr = "";
               try { mem.grow(1); } catch (e) { maxGrowErr = e.name; }
               let hostLimitErr = "";
-              try { new WebAssembly.Memory({ initial: 2000 }); } catch (e) { hostLimitErr = e.name; }
+              try { new WebAssembly.Memory({ initial: 32768 }); } catch (e) { hostLimitErr = e.name; }
               out.push([oldPages0, detached0, preserved, oldPages1, mem.buffer.byteLength / 65536, maxGrowErr, hostLimitErr].join(","));
 
               // global: i32, i64 (bigint), mutable & immutable, valueof

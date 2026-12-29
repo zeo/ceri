@@ -3486,7 +3486,7 @@ impl JsObject {
                 ObjectClass::ImageData => intrinsics.dom.prototype("ImageData"),
                 ObjectClass::ImageBitmap(_) => intrinsics.hosts["ImageBitmap"].clone(),
                 ObjectClass::Wasm(object) => match object.as_ref() {
-                    super::wasm_api::WasmObject::Module(_) => intrinsics.wasm.module.clone(),
+                    super::wasm_api::WasmObject::Module { .. } => intrinsics.wasm.module.clone(),
                     super::wasm_api::WasmObject::Memory(_) => intrinsics.wasm.memory.clone(),
                     _ => intrinsics.object_prototype.clone(),
                 },

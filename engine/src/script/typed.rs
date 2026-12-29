@@ -1480,6 +1480,9 @@ impl ScriptRuntime {
                 if buffer.borrow().detached {
                     return Err(self.type_error("Cannot transfer a detached ArrayBuffer"));
                 }
+                if buffer.borrow().wasm.is_some() {
+                    return Err(self.type_error("Cannot transfer a WebAssembly memory buffer"));
+                }
                 if self.is_immutable_buffer(&buffer) {
                     return Err(self.type_error("Cannot transfer an immutable ArrayBuffer"));
                 }

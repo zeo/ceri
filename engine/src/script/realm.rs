@@ -5590,9 +5590,10 @@ impl ScriptRuntime {
                 if let Some(Value::Bytes(buffer)) = arguments.first()
                     && !self.is_shared_buffer(buffer)
                 {
-                    let mut borrowed = buffer.borrow_mut();
-                    borrowed.bytes.clear();
-                    borrowed.detached = true;
+                    if buffer.borrow().wasm.is_some() {
+                        return Err(self.type_error("Cannot detach a WebAssembly memory buffer"));
+                    }
+                    buffer.borrow_mut().detach();
                 }
                 Ok(Value::Undefined)
             }

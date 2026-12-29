@@ -336,6 +336,13 @@ impl ScriptRuntime {
         }
     }
 
+    fn transfer_view_buffer(&mut self, view: &View) -> Result<BytesHandle, ScriptError> {
+        if view.buffer.borrow().wasm.is_some() {
+            return Err(self.type_error("Cannot transfer a WebAssembly memory buffer"));
+        }
+        Ok(transfer(&view.buffer))
+    }
+
     pub(super) fn byte_enqueue(
         &mut self,
         stream: &Rc<RefCell<Readable>>,
@@ -344,7 +351,7 @@ impl ScriptRuntime {
         if view.buffer.borrow().detached {
             return Err(self.type_error("The chunk's buffer is detached"));
         }
-        let transferred = transfer(&view.buffer);
+        let transferred = self.transfer_view_buffer(&view)?;
         let head = byte_source(&mut stream.borrow_mut())
             .pending
             .front()
@@ -539,7 +546,7 @@ impl ScriptRuntime {
         view: View,
         minimum: usize,
     ) -> Result<PromiseHandle, ScriptError> {
-        let buffer = transfer(&view.buffer);
+        let buffer = self.transfer_view_buffer(&view)?;
         let buffer_length = buffer.borrow().len();
         let descriptor = PullInto {
             buffer,
@@ -723,7 +730,7 @@ impl ScriptRuntime {
         if filled + view.length > length {
             return Err(self.range_error("The region specified by view is larger than byobRequest"));
         }
-        let moved = transfer(&view.buffer);
+        let moved = self.transfer_view_buffer(&view)?;
         {
             let mut borrowed = stream.borrow_mut();
             byte_source(&mut borrowed)

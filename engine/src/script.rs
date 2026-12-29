@@ -936,11 +936,12 @@ type BytesHandle = Rc<RefCell<ByteBuffer>>;
 
 // an ArrayBuffer's bytes, with the most it may grow to when resizable and whether a transfer
 // took its contents
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct ByteBuffer {
     bytes: Vec<u8>,
-    // none for the bytes of a WebAssembly memory, which move in and out of it
     held: heap::Held,
+    // a live view keeps its memory reservation and cannot be detached by script
+    wasm: Option<Rc<RefCell<wasm::Memory>>>,
     max: Option<usize>,
     detached: bool,
     // a SharedArrayBuffer keeps its bytes here, where other threads reach them, and leaves
@@ -985,6 +986,7 @@ impl From<Vec<u8>> for ByteBuffer {
 impl ByteBuffer {
     fn detach(&mut self) -> Vec<u8> {
         self.detached = true;
+        self.wasm = None;
         self.held = heap::Held::default();
         std::mem::take(&mut self.bytes)
     }
@@ -992,6 +994,7 @@ impl ByteBuffer {
     fn shared(store: Arc<SharedBytes>, max: Option<usize>, fixed_len: Option<usize>) -> Self {
         ByteBuffer {
             max,
+            held: heap::Held::new(fixed_len.unwrap_or_else(|| store.len())),
             shared: Some(SharedView { store, fixed_len }),
             ..ByteBuffer::default()
         }
@@ -15583,22 +15586,26 @@ enum TransferItem {
     Canvas(NodeId),
 }
 
-// a transfer hands a buffer's bytes or bitmap's pixels to the copy, leaving the original detached
-fn detach_buffers(items: Vec<TransferItem>) {
-    for item in items {
-        match item {
-            TransferItem::Buffer(buffer) => {
-                buffer.borrow_mut().detach();
-            }
-            TransferItem::ImageBitmap(bitmap) => {
-                bitmap.pixels.borrow_mut().take();
-            }
-            TransferItem::Port(_) | TransferItem::Canvas(_) => {}
-        }
-    }
-}
-
 impl ScriptRuntime {
+    // a transfer hands a buffer's bytes or bitmap's pixels to the copy, leaving the original detached
+    fn detach_buffers(&mut self, items: Vec<TransferItem>) -> Result<(), ScriptError> {
+        for item in items {
+            match item {
+                TransferItem::Buffer(buffer) => {
+                    if buffer.borrow().wasm.is_some() {
+                        return Err(self.type_error("Cannot transfer a WebAssembly memory buffer"));
+                    }
+                    buffer.borrow_mut().detach();
+                }
+                TransferItem::ImageBitmap(bitmap) => {
+                    bitmap.pixels.borrow_mut().take();
+                }
+                TransferItem::Port(_) | TransferItem::Canvas(_) => {}
+            }
+        }
+        Ok(())
+    }
+
     // arraybuffers, imagebitmaps and ports a postMessage transfer list or { transfer } bag hands over
     // structuredClone takes only the options bag
     fn transfer_buffers(

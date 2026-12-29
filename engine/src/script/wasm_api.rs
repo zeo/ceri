@@ -165,7 +165,10 @@ impl WasmMember {
 
 #[derive(Clone)]
 pub(super) enum WasmObject {
-    Module(Arc<CompiledModule>),
+    Module {
+        compiled: Arc<CompiledModule>,
+        _held: heap::Held,
+    },
     Instance(Rc<WasmInstanceState>),
     Memory(Rc<WasmMemoryState>),
     Table(Rc<WasmTableState>),
@@ -173,11 +176,18 @@ pub(super) enum WasmObject {
 }
 
 impl WasmObject {
+    fn module(compiled: Arc<CompiledModule>) -> Self {
+        Self::Module {
+            _held: heap::Held::new(compiled.held_bytes()),
+            compiled,
+        }
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         match self {
             Self::Instance(inst) => inst.trace(tracer),
             Self::Table(table) => table.trace(tracer),
-            Self::Module(_) | Self::Memory(_) | Self::Global(_) => {}
+            Self::Module { .. } | Self::Memory(_) | Self::Global(_) => {}
         }
     }
 }
@@ -191,34 +201,31 @@ pub(super) struct WasmMemoryState {
 }
 
 impl WasmMemoryState {
-    fn from_core(memory: Rc<RefCell<Memory>>, initial_pages: u32) -> Result<Rc<Self>, String> {
-        let actual_pages = memory.borrow().pages_count();
+    fn from_core(memory: Rc<RefCell<Memory>>) -> Rc<Self> {
+        let pages = memory.borrow().pages_count();
         let shared = memory.borrow().shared_store().cloned();
         let buffer = match &shared {
-            Some(store) => Self::shared_buffer(store, actual_pages),
-            None => {
-                let mut initial_bytes = Vec::new();
-                memory.borrow_mut().swap_bytes(&mut initial_bytes);
-                Rc::new(RefCell::new(ByteBuffer {
-                    bytes: initial_bytes,
-                    held: super::heap::Held::default(),
-                    max: None,
-                    detached: false,
-                    shared: None,
-                }))
-            }
+            Some(store) => Self::shared_buffer(store, pages),
+            None => Self::take_buffer(&memory),
         };
-        let _ = initial_pages;
-        Ok(Rc::new(Self {
+        Rc::new(Self {
             memory,
             shared,
             buffer: RefCell::new(buffer),
-            last_pages: Cell::new(actual_pages),
+            last_pages: Cell::new(pages),
             in_wasm: Cell::new(false),
+        })
+    }
+
+    fn take_buffer(memory: &Rc<RefCell<Memory>>) -> BytesHandle {
+        let mut bytes = Vec::new();
+        memory.borrow_mut().swap_bytes(&mut bytes);
+        Rc::new(RefCell::new(ByteBuffer {
+            wasm: Some(memory.clone()),
+            ..bytes.into()
         }))
     }
 
-    // a fixed-length SharedArrayBuffer over the pages the memory has now
     fn shared_buffer(store: &Arc<SharedBytes>, pages: u32) -> BytesHandle {
         let length = pages as usize * PAGE_SIZE;
         Rc::new(RefCell::new(ByteBuffer::shared(
@@ -229,56 +236,27 @@ impl WasmMemoryState {
     }
 
     fn sync_js_to_wasm(&self) {
-        // wasm and script both reach a shared memory in its store, so nothing moves
-        if self.in_wasm.get() || self.shared.is_some() {
+        if self.shared.is_some() || self.in_wasm.replace(true) {
             return;
         }
-        let expected = self.last_pages.get() as usize * PAGE_SIZE;
-        let buf = self.buffer.borrow();
-        let mut data = buf.borrow_mut();
-        if !data.detached && data.bytes.len() == expected {
-            // swap ownership of the backing buffer in o(1) instead of copying multi-megabyte wasm heaps
-            self.memory.borrow_mut().swap_bytes(&mut data.bytes);
-        } else if expected > 0 {
-            let mut fallback = vec![0u8; expected];
-            self.memory.borrow_mut().swap_bytes(&mut fallback);
-        }
-        self.in_wasm.set(true);
+        let buffer = self.buffer.borrow();
+        self.memory
+            .borrow_mut()
+            .swap_bytes(&mut buffer.borrow_mut().bytes);
     }
 
     fn sync_wasm_to_js(&self) {
-        if !self.in_wasm.get() {
+        if !self.in_wasm.replace(false) {
             return;
         }
-        self.in_wasm.set(false);
         let pages = self.memory.borrow().pages_count();
-        let mut fresh = Vec::new();
-        self.memory.borrow_mut().swap_bytes(&mut fresh);
         if pages != self.last_pages.get() {
-            {
-                let old = self.buffer.borrow();
-                let mut old_mut = old.borrow_mut();
-                old_mut.detached = true;
-                old_mut.bytes.clear();
-            }
-            let next = Rc::new(RefCell::new(ByteBuffer {
-                bytes: fresh,
-                held: super::heap::Held::default(),
-                max: None,
-                detached: false,
-                shared: None,
-            }));
-            *self.buffer.borrow_mut() = next;
-            self.last_pages.set(pages);
-            return;
-        }
-        let buf = self.buffer.borrow();
-        let mut data = buf.borrow_mut();
-        if data.detached {
-            // keep backing inside wasm if js detached the exposed arraybuffer externally
-            self.memory.borrow_mut().swap_bytes(&mut fresh);
+            self.detach_and_replace_buffer(pages);
         } else {
-            data.bytes = fresh;
+            let buffer = self.buffer.borrow();
+            self.memory
+                .borrow_mut()
+                .swap_bytes(&mut buffer.borrow_mut().bytes);
         }
     }
 
@@ -287,22 +265,8 @@ impl WasmMemoryState {
             return;
         }
         self.in_wasm.set(false);
-        let mut fresh = Vec::new();
-        self.memory.borrow_mut().swap_bytes(&mut fresh);
-        {
-            let old = self.buffer.borrow();
-            let mut old_mut = old.borrow_mut();
-            old_mut.detached = true;
-            old_mut.bytes.clear();
-        }
-        let next = Rc::new(RefCell::new(ByteBuffer {
-            bytes: fresh,
-            held: super::heap::Held::default(),
-            max: None,
-            detached: false,
-            shared: None,
-        }));
-        *self.buffer.borrow_mut() = next;
+        let old = self.buffer.replace(Self::take_buffer(&self.memory));
+        old.borrow_mut().detach();
         self.last_pages.set(new_pages);
     }
 
@@ -365,6 +329,8 @@ impl WasmGlobalState {
 }
 
 pub(super) struct WasmInstanceState {
+    // keep the backing buffers available for calls after imported wrappers are collected
+    imported_memories: Vec<Rc<WasmMemoryState>>,
     // keeps the core module store alive while table entries hold weak store references
     module: Rc<WasmCoreModule>,
     exports: RefCell<Option<ObjectHandle>>,
@@ -847,11 +813,11 @@ fn extract_funcref_from_import(import: ImportValue, ft: &FuncType) -> Result<Fun
     // type 0: ft, type 1: () -> funcref
     let mut type_sec = vec![2, 0x60];
     push_u32_leb(&mut type_sec, ft.params.len() as u32);
-    for &p in &ft.params {
+    for &p in ft.params.iter() {
         type_sec.push(value_type_byte(p));
     }
     push_u32_leb(&mut type_sec, ft.results.len() as u32);
-    for &r in &ft.results {
+    for &r in ft.results.iter() {
         type_sec.push(value_type_byte(r));
     }
     type_sec.extend_from_slice(&[0x60, 0, 1, 0x70]);
@@ -890,11 +856,11 @@ fn build_funcref_trampoline(fr: FuncRef, ft: &FuncType) -> Result<WasmCoreModule
     let mut bytes = Vec::from(*b"\0asm\x01\x00\x00\x00");
     let mut type_sec = vec![1, 0x60];
     push_u32_leb(&mut type_sec, ft.params.len() as u32);
-    for &p in &ft.params {
+    for &p in ft.params.iter() {
         type_sec.push(value_type_byte(p));
     }
     push_u32_leb(&mut type_sec, ft.results.len() as u32);
-    for &r in &ft.results {
+    for &r in ft.results.iter() {
         type_sec.push(value_type_byte(r));
     }
     push_section(&mut bytes, 1, &type_sec);
@@ -980,7 +946,7 @@ fn wasm_func_of(value: &Value) -> Option<Rc<WasmFuncState>> {
 
 pub(super) fn clone_wasm_object(object: &WasmObject) -> Option<CloneValue> {
     match object {
-        WasmObject::Module(module) => Some(CloneValue::WasmModule(module.clone())),
+        WasmObject::Module { compiled, .. } => Some(CloneValue::WasmModule(compiled.clone())),
         WasmObject::Memory(memory) => Some(CloneValue::WasmMemory {
             view: SharedView {
                 store: memory.shared.clone()?,
@@ -994,14 +960,13 @@ pub(super) fn clone_wasm_object(object: &WasmObject) -> Option<CloneValue> {
 
 pub(super) fn revive_wasm_module(module: Arc<CompiledModule>) -> Value {
     Value::Object(new_object(JsObject::with_class(ObjectClass::Wasm(
-        Rc::new(WasmObject::Module(module)),
+        Rc::new(WasmObject::module(module)),
     ))))
 }
 
 pub(super) fn revive_wasm_memory(view: &SharedView, max_pages: u32) -> Result<Value, ScriptError> {
     let memory = Memory::from_shared(view.store.clone(), max_pages);
-    let state =
-        WasmMemoryState::from_core(Rc::new(RefCell::new(memory)), 0).map_err(data_clone_error)?;
+    let state = WasmMemoryState::from_core(Rc::new(RefCell::new(memory)));
     Ok(Value::Object(new_object(JsObject::with_class(
         ObjectClass::Wasm(Rc::new(WasmObject::Memory(state))),
     ))))
@@ -1237,7 +1202,7 @@ impl ScriptRuntime {
         let proto = prototype.unwrap_or_else(|| self.intrinsics.wasm.module.clone());
         Ok(Value::Object(new_object(JsObject::with_prototype(
             Some(proto),
-            ObjectClass::Wasm(Rc::new(WasmObject::Module(state))),
+            ObjectClass::Wasm(Rc::new(WasmObject::module(state))),
         ))))
     }
 
@@ -1483,6 +1448,7 @@ impl ScriptRuntime {
         let core = Rc::new(core_res.map_err(|err| self.classify_instantiate_error(err))?);
 
         let inst_state = Rc::new(WasmInstanceState {
+            imported_memories,
             module: core.clone(),
             exports: RefCell::new(None),
             exported_func_wrappers: RefCell::new(Vec::new()),
@@ -1532,14 +1498,14 @@ impl ScriptRuntime {
                             self.throw_error("RuntimeError", "missing exported memory")
                         })?;
                         // reuse existing memory wrapper if this memory was imported
-                        let state = if let Some(existing) = imported_memories
+                        let state = if let Some(existing) = inst_state
+                            .imported_memories
                             .iter()
                             .find(|m| Rc::ptr_eq(&m.memory, &core_mem))
                         {
                             existing.clone()
                         } else {
-                            let s = WasmMemoryState::from_core(core_mem, 0)
-                                .map_err(|e| self.throw_error("RuntimeError", e))?;
+                            let s = WasmMemoryState::from_core(core_mem);
                             self.wasm_state.register_memory(&s);
                             s
                         };
@@ -1634,7 +1600,7 @@ impl ScriptRuntime {
             let js_arg = arguments.get(i).cloned().unwrap_or(Value::Undefined);
             wasm_args.push(self.js_to_wasm_val(js_arg, ty)?);
         }
-        for &ty in &func.func_type.results {
+        for &ty in func.func_type.results.iter() {
             if ty == ValueType::V128 {
                 return Err(self.type_error(
                     "v128 values cannot be converted between WebAssembly and JavaScript",
@@ -1714,7 +1680,10 @@ impl ScriptRuntime {
                 let first = arguments.first().cloned().unwrap_or(Value::Undefined);
                 let import_obj = arguments.get(1).cloned().unwrap_or(Value::Undefined);
                 let res = if let Some(obj) = wasm_object_of(&first)
-                    && let WasmObject::Module(mod_state) = obj.as_ref()
+                    && let WasmObject::Module {
+                        compiled: mod_state,
+                        ..
+                    } = obj.as_ref()
                 {
                     self.instantiate_wasm_module(mod_state, import_obj, None)
                 } else {
@@ -1723,7 +1692,11 @@ impl ScriptRuntime {
                         let Some(obj) = wasm_object_of(&module_val) else {
                             unreachable!("compile_wasm_module returns WasmObject::Module");
                         };
-                        let WasmObject::Module(mod_state) = obj.as_ref() else {
+                        let WasmObject::Module {
+                            compiled: mod_state,
+                            ..
+                        } = obj.as_ref()
+                        else {
                             unreachable!("compile_wasm_module returns WasmObject::Module");
                         };
                         let instance_val =
@@ -1834,7 +1807,11 @@ impl ScriptRuntime {
         let Some(obj) = wasm_object_of(&first) else {
             return Err(self.type_error("Argument 0 must be a WebAssembly.Module"));
         };
-        let WasmObject::Module(mod_state) = obj.as_ref() else {
+        let WasmObject::Module {
+            compiled: mod_state,
+            ..
+        } = obj.as_ref()
+        else {
             return Err(self.type_error("Argument 0 must be a WebAssembly.Module"));
         };
         match member {
@@ -2091,7 +2068,11 @@ impl ScriptRuntime {
                         "WebAssembly.Instance(): Argument 0 must be a WebAssembly.Module",
                     ));
                 };
-                let WasmObject::Module(mod_state) = obj.as_ref() else {
+                let WasmObject::Module {
+                    compiled: mod_state,
+                    ..
+                } = obj.as_ref()
+                else {
                     return Err(self.type_error(
                         "WebAssembly.Instance(): Argument 0 must be a WebAssembly.Module",
                     ));
@@ -2147,8 +2128,7 @@ impl ScriptRuntime {
             Memory::new(limits)
         }
         .map_err(|e| self.range_error(e))?;
-        let state = WasmMemoryState::from_core(Rc::new(RefCell::new(core_mem)), initial)
-            .map_err(|e| self.range_error(e))?;
+        let state = WasmMemoryState::from_core(Rc::new(RefCell::new(core_mem)));
         self.wasm_state.register_memory(&state);
         let proto = prototype.unwrap_or_else(|| self.intrinsics.wasm.memory.clone());
         Ok(Value::Object(new_object(JsObject::with_prototype(
@@ -2302,7 +2282,7 @@ fn make_js_host_callback(callback: Value, func_type: FuncType) -> wasm::HostFn {
                 return Err(JS_HOST_THROW_SENTINEL.to_string());
             }
         };
-        let converted = match func_type.results.as_slice() {
+        let converted = match func_type.results.as_ref() {
             [] => Ok(Vec::new()),
             [ty] => rt.js_to_wasm_val(js_result, *ty).map(|v| vec![v]),
             many => rt.iterate_to_vec(js_result).and_then(|items| {

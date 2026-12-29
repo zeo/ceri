@@ -4040,7 +4040,10 @@ impl ScriptRuntime {
             let error = self.make_error("TypeError", "decodeAudioData requires an ArrayBuffer");
             return Value::Promise(self.rejected_promise_value(error));
         }
-        if bytes.borrow().detached || self.is_immutable_buffer(&bytes) {
+        if bytes.borrow().detached
+            || bytes.borrow().wasm.is_some()
+            || self.is_immutable_buffer(&bytes)
+        {
             let error = dom_exception("DataCloneError", "Cannot detach the audio buffer");
             let failure = argument(2);
             if is_callable(&failure) {

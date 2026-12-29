@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::shared_bytes::{AtomicOp, SharedBytes, WaitOutcome, plain_atomic};
+use crate::shared_bytes::{
+    AtomicOp, Budget, Reservation, STORES, SharedBytes, WaitOutcome, plain_atomic,
+};
 
 static NEXT_MODULE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -44,15 +46,25 @@ impl Drop for HostCallGuard {
     }
 }
 
-const MAX_WASM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WASM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WASM_VECTOR: u32 = 100_000;
-const MAX_WASM_FUNCTIONS: usize = 10_000;
-const MAX_WASM_LOCALS: usize = 100_000;
+const MAX_WASM_FUNCTIONS: usize = 64_000;
+const MAX_WASM_LOCALS: usize = 50_000;
+const MAX_WASM_ARITY: u32 = 1_000;
+const MAX_FUNCTION_BYTES: usize = 7_654_321;
+const MAX_MODULE_ELEMENTS: usize = 1_000_000;
+const MAX_MODULE_LOCALS: usize = 4_000_000;
+const MAX_MODULE_INSTRUCTIONS: usize = 12_000_000;
+static COMPILED_BYTES: Budget = Budget::new(if usize::BITS >= 64 {
+    512 << 20
+} else {
+    128 << 20
+});
 const MAX_WASM_CALL_DEPTH: usize = 256;
 const MAX_WASM_STACK: usize = 1_000_000;
 const MAX_WASM_TABLES: usize = 100;
 const MAX_WASM_TABLE_ELEMENTS: u32 = 100_000;
-const MAX_WASM_MEMORY_PAGES: u32 = 1024;
+const MAX_WASM_MEMORY_PAGES: u32 = if usize::BITS >= 64 { 12_288 } else { 1024 };
 const SPEC_MAX_MEMORY_PAGES: u32 = 65_536;
 const PAGE_SIZE: usize = 65_536;
 pub(crate) const DEFAULT_WASM_FUEL: u64 = 50_000_000;
@@ -146,8 +158,8 @@ impl PartialEq for Val {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FuncType {
-    pub(crate) params: Vec<ValueType>,
-    pub(crate) results: Vec<ValueType>,
+    pub(crate) params: Arc<[ValueType]>,
+    pub(crate) results: Arc<[ValueType]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,8 +211,9 @@ pub(crate) enum ExportKind {
 const OUT_OF_BOUNDS: &str = "WebAssembly memory access out of bounds";
 pub(crate) const WAIT_STOPPED: &str = "WebAssembly atomic wait ended with its thread";
 
-#[derive(Clone)]
+#[derive(Debug)]
 pub(crate) struct Memory {
+    reservation: Reservation,
     // left empty by a shared memory, so its accesses miss here and go on to the store
     data: Vec<u8>,
     max_pages: Option<u32>,
@@ -210,11 +223,30 @@ pub(crate) struct Memory {
 impl Memory {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(limits: Limits) -> Result<Self, String> {
-        Ok(Self {
-            data: vec![0; Self::initial_bytes(limits)?],
+        let bytes = Self::initial_bytes(limits)?;
+        let mut memory = Self {
+            reservation: STORES.reservation(),
+            data: Vec::new(),
             max_pages: limits.max,
             shared: None,
-        })
+        };
+        if !memory.resize(bytes) {
+            return Err("WebAssembly memory allocation failed".to_string());
+        }
+        Ok(memory)
+    }
+
+    fn resize(&mut self, len: usize) -> bool {
+        let extra = len - self.data.len();
+        if !self.reservation.grow(extra) {
+            return false;
+        }
+        if self.data.try_reserve_exact(extra).is_err() {
+            self.reservation.release(extra);
+            return false;
+        }
+        self.data.resize(len, 0);
+        true
     }
 
     // a shared memory never moves, so the room for its maximum is taken at once
@@ -232,6 +264,7 @@ impl Memory {
     // another handle on a shared memory, for the thread its store was sent to
     pub(crate) fn from_shared(store: Arc<SharedBytes>, max_pages: u32) -> Self {
         Self {
+            reservation: STORES.reservation(),
             data: Vec::new(),
             max_pages: Some(max_pages),
             shared: Some(store),
@@ -329,8 +362,7 @@ impl Memory {
         let Some(new_len) = (new_pages as usize).checked_mul(PAGE_SIZE) else {
             return -1;
         };
-        self.data.resize(new_len, 0);
-        old as i32
+        if self.resize(new_len) { old as i32 } else { -1 }
     }
 
     fn check(&self, addr: u64, len: usize) -> Result<(), String> {
@@ -421,8 +453,8 @@ struct TableEntry {
     target: TableTarget,
 }
 
-#[derive(Clone)]
 pub(crate) struct Table {
+    reservation: Reservation,
     elem_type: ValueType,
     elements: Vec<Val>,
     max: Option<u32>,
@@ -444,11 +476,16 @@ impl Table {
         if limits.min > MAX_WASM_TABLE_ELEMENTS {
             return Err("WebAssembly table initial size exceeds host limit".to_string());
         }
-        Ok(Self {
+        let mut table = Self {
+            reservation: STORES.reservation(),
             elem_type,
-            elements: vec![Val::default_for(elem_type); limits.min as usize],
+            elements: Vec::new(),
             max: limits.max,
-        })
+        };
+        if table.grow(limits.min, Val::default_for(elem_type)) < 0 {
+            return Err("WebAssembly table allocation failed".to_string());
+        }
+        Ok(table)
     }
 
     fn limits(&self) -> Limits {
@@ -471,6 +508,14 @@ impl Table {
             .unwrap_or(MAX_WASM_TABLE_ELEMENTS)
             .min(MAX_WASM_TABLE_ELEMENTS);
         if new_len > cap {
+            return -1;
+        }
+        let extra = delta as usize * size_of::<Val>();
+        if !self.reservation.grow(extra) {
+            return -1;
+        }
+        if self.elements.try_reserve_exact(delta as usize).is_err() {
+            self.reservation.release(extra);
             return -1;
         }
         self.elements.resize(new_len as usize, init);
@@ -530,7 +575,10 @@ impl Imports {
         self.entries.insert(
             (module.into(), name.into()),
             ImportValue::Function {
-                func_type: FuncType { params, results },
+                func_type: FuncType {
+                    params: params.into(),
+                    results: results.into(),
+                },
                 callback: Rc::new(callback),
             },
         );
@@ -1017,6 +1065,7 @@ struct ValidatedModule {
 }
 
 pub(crate) struct CompiledModule {
+    reservation: Reservation,
     parsed: Box<ParsedModule>,
     validated: ValidatedModule,
 }
@@ -1037,9 +1086,41 @@ impl std::fmt::Debug for CompiledModule {
 
 impl CompiledModule {
     pub(crate) fn compile(bytes: &[u8]) -> Result<Arc<Self>, String> {
+        let mut reservation = COMPILED_BYTES.reservation();
+        if !reservation.grow(bytes.len()) {
+            return Err("WebAssembly compiled module budget exceeded".to_string());
+        }
         let mut parsed = parse_module(bytes)?;
-        let validated = validate_module(&mut parsed)?;
-        Ok(Arc::new(Self { parsed, validated }))
+        // binary size covers the retained names, data and value types but not their containers
+        let metadata = size_of::<Self>()
+            + size_of::<ParsedModule>()
+            + parsed.types.len() * (size_of::<FuncType>() + 4 * size_of::<usize>())
+            + parsed.parsed_imports.len() * size_of::<ParsedImport>()
+            + parsed.defined_func_types.len() * (size_of::<DefinedFunction>() + size_of::<u32>())
+            + parsed.defined_globals.len() * (size_of::<ParsedGlobal>() + size_of::<GlobalType>())
+            + parsed.custom_sections.capacity() * size_of::<(String, Vec<u8>)>()
+            + parsed.parsed_data.len() * size_of::<ParsedData>()
+            + parsed.parsed_elems.len() * size_of::<ParsedElem>()
+            + parsed
+                .parsed_elems
+                .iter()
+                .map(|e| e.init.len())
+                .sum::<usize>()
+                * size_of::<ConstExpr>()
+            + parsed.exports.len() * (2 * size_of::<Export>() + 4 * size_of::<usize>());
+        if !reservation.grow(metadata) {
+            return Err("WebAssembly compiled module budget exceeded".to_string());
+        }
+        let validated = validate_module(&mut parsed, &mut reservation)?;
+        Ok(Arc::new(Self {
+            parsed,
+            validated,
+            reservation,
+        }))
+    }
+
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.reservation.bytes()
     }
 
     pub(crate) fn imports(&self) -> &[ParsedImport] {
@@ -1090,7 +1171,10 @@ struct LinkedResources {
 #[cfg_attr(debug_assertions, inline(never))]
 fn parse_module(bytes: &[u8]) -> Result<Box<ParsedModule>, String> {
     if bytes.len() > MAX_WASM_BYTES {
-        return Err("WebAssembly module exceeds the 16 MiB limit".to_string());
+        return Err(format!(
+            "WebAssembly module exceeds the {} MiB limit",
+            MAX_WASM_BYTES >> 20
+        ));
     }
     let mut reader = Reader::new(bytes);
     if reader.read_bytes::<4>()? != *b"\0asm" {
@@ -1133,6 +1217,9 @@ fn parse_module(bytes: &[u8]) -> Result<Box<ParsedModule>, String> {
         }
         match section_id {
             0 => {
+                if parsed.custom_sections.len() >= MAX_WASM_VECTOR as usize {
+                    return Err("WebAssembly module has too many custom sections".to_string());
+                }
                 let name = section.read_name()?;
                 parsed
                     .custom_sections
@@ -1173,7 +1260,10 @@ fn parse_module(bytes: &[u8]) -> Result<Box<ParsedModule>, String> {
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
-fn validate_module(parsed: &mut ParsedModule) -> Result<ValidatedModule, String> {
+fn validate_module(
+    parsed: &mut ParsedModule,
+    reservation: &mut Reservation,
+) -> Result<ValidatedModule, String> {
     // build index spaces and validate module-level declarations before linking imports
     let mut func_type_indices: Vec<u32> = Vec::new();
     let mut table_types: Vec<TableType> = Vec::new();
@@ -1329,9 +1419,17 @@ fn validate_module(parsed: &mut ParsedModule) -> Result<ValidatedModule, String>
     };
     let raw_bodies = std::mem::take(&mut parsed.raw_bodies);
     let defined_func_types = std::mem::take(&mut parsed.defined_func_types);
+    let mut remaining = MAX_MODULE_INSTRUCTIONS;
     let mut defined_functions = Vec::with_capacity(raw_bodies.len());
     for (body, type_index) in raw_bodies.into_iter().zip(defined_func_types) {
-        let code = decode_and_validate(&body, type_index, &validation_ctx)?;
+        // a byte can produce at most one instruction or one branch target
+        let bound = body.code.len() * size_of::<Instr>();
+        if !reservation.grow(bound + body.locals.capacity() * size_of::<ValueType>()) {
+            return Err("WebAssembly compiled module budget exceeded".to_string());
+        }
+        let (code, targets) = decode_and_validate(&body, type_index, &validation_ctx, remaining)?;
+        remaining -= code.len();
+        reservation.release(bound - code.len() * size_of::<Instr>() - targets * size_of::<u32>());
         defined_functions.push(DefinedFunction {
             locals: body.locals,
             code: code.into_boxed_slice(),
@@ -1813,7 +1911,7 @@ impl Module {
                 arguments.len()
             ));
         }
-        for (arg, &expected) in arguments.iter().zip(&func_type.params) {
+        for (arg, &expected) in arguments.iter().zip(func_type.params.iter()) {
             if arg.val_type() != expected {
                 return Err("WebAssembly argument type mismatch".to_string());
             }
@@ -1862,7 +1960,7 @@ impl Module {
         if results.len() != func_type.results.len()
             || results
                 .iter()
-                .zip(&func_type.results)
+                .zip(func_type.results.iter())
                 .any(|(val, &expected)| val.val_type() != expected)
         {
             return Err("WebAssembly host function returned invalid result types".to_string());
@@ -4468,22 +4566,22 @@ struct ValidationCtx<'a> {
     data_count: Option<u32>,
 }
 
-struct CtrlFrame {
+struct CtrlFrame<'a> {
     kind: FrameKind,
-    params: Vec<ValueType>,
-    results: Vec<ValueType>,
+    params: &'a [ValueType],
+    results: &'a [ValueType],
     height: usize,
     unreachable: bool,
     start_pc: usize,
     else_pc: Option<usize>,
 }
 
-impl CtrlFrame {
-    fn label_types(&self) -> &[ValueType] {
+impl<'a> CtrlFrame<'a> {
+    fn label_types(&self) -> &'a [ValueType] {
         if self.kind == FrameKind::Loop {
-            &self.params
+            self.params
         } else {
-            &self.results
+            self.results
         }
     }
 }
@@ -4492,7 +4590,8 @@ struct Validator<'a> {
     ctx: &'a ValidationCtx<'a>,
     locals: Vec<ValueType>,
     vals: Vec<Option<ValueType>>,
-    ctrl: Vec<CtrlFrame>,
+    ctrl: Vec<CtrlFrame<'a>>,
+    branch_targets: usize,
     code: Vec<Instr>,
 }
 
@@ -4547,14 +4646,12 @@ impl<'a> Validator<'a> {
         Ok(())
     }
 
-    fn label_types(&self, depth: u32) -> Result<Vec<ValueType>, String> {
+    fn label_types(&self, depth: u32) -> Result<&'a [ValueType], String> {
         let depth = depth as usize;
         if depth >= self.ctrl.len() {
             return Err("WebAssembly branch label out of range".to_string());
         }
-        Ok(self.ctrl[self.ctrl.len() - 1 - depth]
-            .label_types()
-            .to_vec())
+        Ok(self.ctrl[self.ctrl.len() - 1 - depth].label_types())
     }
 
     fn read_memarg(&self, reader: &mut Reader<'_>, max_align: u32) -> Result<MemArg, String> {
@@ -4633,9 +4730,9 @@ impl<'a> Validator<'a> {
         if opcode == 0x04 {
             self.pop_expect(ValueType::I32)?;
         }
-        self.pop_types(&params)?;
+        self.pop_types(params)?;
         let height = self.vals.len();
-        self.push_types(&params);
+        self.push_types(params);
         let start_pc = self.code.len();
         let (kind, placeholder) = match opcode {
             0x02 => (
@@ -4685,14 +4782,9 @@ impl<'a> Validator<'a> {
             if frame.kind != FrameKind::If || frame.else_pc.is_some() {
                 return Err("unexpected WebAssembly else instruction".to_string());
             }
-            (
-                frame.results.clone(),
-                frame.params.clone(),
-                frame.height,
-                frame.start_pc,
-            )
+            (frame.results, frame.params, frame.height, frame.start_pc)
         };
-        self.pop_types(&results)?;
+        self.pop_types(results)?;
         if self.vals.len() != height {
             return Err("WebAssembly if branch left extra values on the stack".to_string());
         }
@@ -4704,7 +4796,7 @@ impl<'a> Validator<'a> {
         let frame = self.ctrl.last_mut().expect("if frame");
         frame.unreachable = false;
         frame.else_pc = Some(else_pc);
-        self.push_types(&params);
+        self.push_types(params);
         Ok(())
     }
 
@@ -4712,29 +4804,18 @@ impl<'a> Validator<'a> {
     fn decode_end(&mut self, reader: &Reader<'_>) -> Result<(), String> {
         let frame = self
             .ctrl
-            .pop()
+            .last()
             .ok_or_else(|| "unexpected WebAssembly end instruction".to_string())?;
         // verify block results and exact stack height at frame exit
-        let results = frame.results.clone();
+        let results = frame.results;
         let height = frame.height;
-        let unreachable = frame.unreachable;
         if frame.kind == FrameKind::If && frame.else_pc.is_none() && frame.params != frame.results {
             return Err(
                 "WebAssembly if without else must have identical param and result types"
                     .to_string(),
             );
         }
-        // temporarily re-push frame so pop_types honors its height & unreachable flag
-        self.ctrl.push(CtrlFrame {
-            kind: frame.kind,
-            params: frame.params,
-            results: results.clone(),
-            height,
-            unreachable,
-            start_pc: frame.start_pc,
-            else_pc: frame.else_pc,
-        });
-        self.pop_types(&results)?;
+        self.pop_types(results)?;
         if self.vals.len() != height {
             return Err("WebAssembly function left values on the stack".to_string());
         }
@@ -4766,7 +4847,7 @@ impl<'a> Validator<'a> {
                 }
             }
         }
-        self.push_types(&results);
+        self.push_types(results);
         Ok(())
     }
 
@@ -4786,7 +4867,8 @@ impl<'a> Validator<'a> {
                 return Err("WebAssembly br_table targets have mismatched label types".to_string());
             }
         }
-        self.pop_types(&expected)?;
+        self.pop_types(expected)?;
+        self.branch_targets += targets.len();
         self.code.push(Instr::BrTable {
             targets: targets.into_boxed_slice(),
             default,
@@ -4811,7 +4893,7 @@ impl<'a> Validator<'a> {
             0x0c => {
                 let target = reader.read_u32()?;
                 let expected = self.label_types(target)?;
-                self.pop_types(&expected)?;
+                self.pop_types(expected)?;
                 self.code.push(Instr::Br(target));
                 self.mark_unreachable()
             }
@@ -4819,15 +4901,15 @@ impl<'a> Validator<'a> {
                 let target = reader.read_u32()?;
                 let expected = self.label_types(target)?;
                 self.pop_expect(ValueType::I32)?;
-                self.pop_types(&expected)?;
-                self.push_types(&expected);
+                self.pop_types(expected)?;
+                self.push_types(expected);
                 self.code.push(Instr::BrIf(target));
                 Ok(())
             }
             0x0e => self.decode_br_table(reader),
             0x0f => {
-                let expected = self.ctrl[0].results.clone();
-                self.pop_types(&expected)?;
+                let expected = self.ctrl[0].results;
+                self.pop_types(expected)?;
                 self.code.push(Instr::Return);
                 self.mark_unreachable()
             }
@@ -5745,8 +5827,12 @@ fn decode_and_validate(
     body: &RawBody,
     type_index: u32,
     ctx: &ValidationCtx<'_>,
-) -> Result<Vec<Instr>, String> {
+    remaining: usize,
+) -> Result<(Vec<Instr>, usize), String> {
     let func_type = &ctx.types[type_index as usize];
+    if func_type.params.len() + body.locals.len() > MAX_WASM_LOCALS {
+        return Err("WebAssembly function has too many locals".to_string());
+    }
     let mut locals = Vec::with_capacity(func_type.params.len() + body.locals.len());
     locals.extend_from_slice(&func_type.params);
     locals.extend_from_slice(&body.locals);
@@ -5755,10 +5841,11 @@ fn decode_and_validate(
         ctx,
         locals,
         vals: Vec::new(),
+        branch_targets: 0,
         ctrl: vec![CtrlFrame {
             kind: FrameKind::Function,
-            params: func_type.params.clone(),
-            results: func_type.results.clone(),
+            params: &func_type.params,
+            results: &func_type.results,
             height: 0,
             unreachable: false,
             start_pc: 0,
@@ -5769,6 +5856,12 @@ fn decode_and_validate(
 
     let mut reader = Reader::new(&body.code);
     while !reader.is_empty() {
+        if v.code.len() >= remaining {
+            return Err("WebAssembly module has too many instructions".to_string());
+        }
+        if v.vals.len() > MAX_WASM_STACK || v.ctrl.len() > MAX_WASM_VECTOR as usize {
+            return Err("WebAssembly validation stack limit exceeded".to_string());
+        }
         let opcode = reader.read_u8()?;
         match opcode {
             0x00..=0x11 => v.decode_control(opcode, &mut reader)?,
@@ -5787,23 +5880,20 @@ fn decode_and_validate(
     if !v.ctrl.is_empty() {
         return Err("WebAssembly function body has unclosed control block".to_string());
     }
-    Ok(v.code)
+    Ok((v.code, v.branch_targets))
 }
 
-fn read_block_type(
+fn read_block_type<'a>(
     reader: &mut Reader<'_>,
-    types: &[FuncType],
-) -> Result<(Vec<ValueType>, Vec<ValueType>), String> {
+    types: &'a [FuncType],
+) -> Result<(&'a [ValueType], &'a [ValueType]), String> {
     let first = reader.peek_u8()?;
     match first {
         0x40 => {
             reader.read_u8()?;
-            Ok((Vec::new(), Vec::new()))
+            Ok((&[], &[]))
         }
-        0x6f | 0x70 | 0x7b..=0x7f => {
-            let ty = read_value_type(reader)?;
-            Ok((Vec::new(), vec![ty]))
-        }
+        0x6f | 0x70 | 0x7b..=0x7f => Ok((&[], std::slice::from_ref(read_value_type_ref(reader)?))),
         _ => {
             let index = reader.read_s33()?;
             if index < 0 {
@@ -5812,7 +5902,7 @@ fn read_block_type(
             let func_type = types
                 .get(index as usize)
                 .ok_or_else(|| "WebAssembly block refers to a missing type".to_string())?;
-            Ok((func_type.params.clone(), func_type.results.clone()))
+            Ok((&func_type.params, &func_type.results))
         }
     }
 }
@@ -5992,7 +6082,10 @@ fn parse_type_section(reader: &mut Reader<'_>, types: &mut Vec<FuncType>) -> Res
         }
         let params = read_value_types(reader)?;
         let results = read_value_types(reader)?;
-        types.push(FuncType { params, results });
+        types.push(FuncType {
+            params: params.into(),
+            results: results.into(),
+        });
     }
     Ok(())
 }
@@ -6102,6 +6195,7 @@ fn parse_element_section(
 ) -> Result<(), String> {
     let count = reader.read_vector_length()?;
     elems.reserve(count as usize);
+    let mut remaining = MAX_MODULE_ELEMENTS;
     for _ in 0..count {
         let flags = reader.read_u32()?;
         let (mode, elem_type, uses_exprs) = match flags {
@@ -6185,6 +6279,9 @@ fn parse_element_section(
             }
         };
         let item_count = reader.read_vector_length()?;
+        remaining = remaining
+            .checked_sub(item_count as usize)
+            .ok_or_else(|| "WebAssembly module has too many element initializers".to_string())?;
         let mut init = Vec::with_capacity(item_count as usize);
         if uses_exprs {
             for _ in 0..item_count {
@@ -6210,8 +6307,12 @@ fn parse_code_section(reader: &mut Reader<'_>, bodies: &mut Vec<RawBody>) -> Res
         return Err("WebAssembly module has too many functions".to_string());
     }
     bodies.reserve(count as usize);
+    let mut remaining = MAX_MODULE_LOCALS;
     for _ in 0..count {
         let body_size = reader.read_u32()? as usize;
+        if body_size > MAX_FUNCTION_BYTES {
+            return Err("WebAssembly function body is too large".to_string());
+        }
         let mut body = reader.take(body_size)?;
         let declaration_count = body.read_vector_length()?;
         let mut locals = Vec::new();
@@ -6221,6 +6322,9 @@ fn parse_code_section(reader: &mut Reader<'_>, bodies: &mut Vec<RawBody>) -> Res
             if locals.len().saturating_add(count) > MAX_WASM_LOCALS {
                 return Err("WebAssembly function has too many locals".to_string());
             }
+            remaining = remaining
+                .checked_sub(count)
+                .ok_or_else(|| "WebAssembly module has too many locals".to_string())?;
             locals.extend(std::iter::repeat_n(value_type, count));
         }
         let code = body.remaining().to_vec();
@@ -6266,6 +6370,9 @@ fn parse_data_section(
 
 fn read_value_types(reader: &mut Reader<'_>) -> Result<Vec<ValueType>, String> {
     let count = reader.read_vector_length()?;
+    if count > MAX_WASM_ARITY {
+        return Err("WebAssembly function has too many parameters or results".to_string());
+    }
     (0..count).map(|_| read_value_type(reader)).collect()
 }
 
@@ -6280,14 +6387,18 @@ fn read_ref_type(reader: &mut Reader<'_>) -> Result<ValueType, String> {
 }
 
 fn read_value_type(reader: &mut Reader<'_>) -> Result<ValueType, String> {
+    read_value_type_ref(reader).copied()
+}
+
+fn read_value_type_ref(reader: &mut Reader<'_>) -> Result<&'static ValueType, String> {
     match reader.read_u8()? {
-        0x7f => Ok(ValueType::I32),
-        0x7e => Ok(ValueType::I64),
-        0x7d => Ok(ValueType::F32),
-        0x7c => Ok(ValueType::F64),
-        0x7b => Ok(ValueType::V128),
-        0x70 => Ok(ValueType::FuncRef),
-        0x6f => Ok(ValueType::ExternRef),
+        0x7f => Ok(&ValueType::I32),
+        0x7e => Ok(&ValueType::I64),
+        0x7d => Ok(&ValueType::F32),
+        0x7c => Ok(&ValueType::F64),
+        0x7b => Ok(&ValueType::V128),
+        0x70 => Ok(&ValueType::FuncRef),
+        0x6f => Ok(&ValueType::ExternRef),
         other => Err(format!("unsupported WebAssembly value type 0x{other:02x}")),
     }
 }
@@ -6592,6 +6703,123 @@ mod tests {
         .unwrap();
         assert_eq!(first.get_global("z").unwrap(), Val::I32(9));
         assert_eq!(first.read_memory(0, 0, 1).unwrap(), [55]);
+    }
+
+    #[test]
+    fn validation_keeps_large_memory_declarations_without_allocating_them() {
+        let huge = assemble(&[section(5, &[1, 0, 0x80, 0x80, 4])]);
+        let compiled = CompiledModule::compile(&huge).unwrap();
+        assert!(compiled.held_bytes() < PAGE_SIZE);
+        assert!(compiled.instantiate(&Imports::default()).is_err());
+        let invalid = assemble(&[section(5, &[1, 0, 0x81, 0x80, 4])]);
+        assert!(CompiledModule::compile(&invalid).is_err());
+        if usize::BITS >= 64 {
+            assert_eq!(
+                Memory::initial_bytes(Limits {
+                    min: 8192,
+                    max: None
+                })
+                .unwrap(),
+                512 << 20
+            );
+        }
+    }
+
+    #[test]
+    fn many_small_functions_fit_but_compact_declarations_cannot_expand_without_limit() {
+        let make = |count, body| {
+            assemble(&[
+                section(1, &vec_bytes(&[func_type(&[], &[])])),
+                section(3, &vec_bytes(&vec![vec![0]; count])),
+                section(10, &vec_bytes(&vec![body; count])),
+            ])
+        };
+        let many = make(12_070, body_bytes(&[], &[]));
+        let code = CompiledModule::compile(&many).unwrap();
+        assert_eq!(code.validated.defined_functions.len(), 12_070);
+        let full = make(
+            MAX_MODULE_LOCALS / MAX_WASM_LOCALS + 1,
+            body_bytes(&[(MAX_WASM_LOCALS as u32, 0x7f)], &[]),
+        );
+        assert!(
+            CompiledModule::compile(&full)
+                .unwrap_err()
+                .contains("too many locals")
+        );
+    }
+
+    #[test]
+    fn allocation_limits_follow_the_last_owner_and_reject_overflow() {
+        static LIMIT: Budget = Budget::new(1024);
+        let mut first = LIMIT.reservation();
+        assert!(first.grow(900));
+        let kept = Arc::new(first);
+        let worker = kept.clone();
+        drop(kept);
+        let mut next = LIMIT.reservation();
+        assert!(!next.grow(125));
+        assert!(!next.grow(usize::MAX));
+        assert!(next.grow(124));
+        assert!(!next.grow(1));
+        drop(worker);
+        assert!(next.grow(900));
+        next.release(200);
+        assert!(next.grow(200));
+    }
+
+    #[test]
+    fn block_types_and_cloned_signatures_share_their_values() {
+        let types = [FuncType {
+            params: vec![ValueType::I32; 1000].into(),
+            results: vec![ValueType::I64; 1000].into(),
+        }];
+        let (params, results) = read_block_type(&mut Reader::new(&[0]), &types).unwrap();
+        let entry = types[0].clone();
+        assert!(std::ptr::eq(params, entry.params.as_ref()));
+        assert!(std::ptr::eq(results, entry.results.as_ref()));
+    }
+
+    #[test]
+    fn signatures_locals_and_function_bodies_obey_the_web_limits() {
+        let types = |params, results| {
+            section(
+                1,
+                &vec_bytes(&[func_type(&vec![0x7f; params], &vec![0x7f; results])]),
+            )
+        };
+        let compile =
+            |params, results| CompiledModule::compile(&assemble(&[types(params, results)]));
+        compile(1000, 1000).unwrap();
+        assert!(compile(1001, 0).is_err());
+        assert!(compile(0, 1001).is_err());
+        let locals = |count| {
+            assemble(&[
+                types(1, 0),
+                section(3, &[1, 0]),
+                section(10, &vec_bytes(&[body_bytes(&[(count, 0x7f)], &[])])),
+            ])
+        };
+        CompiledModule::compile(&locals(49_999)).unwrap();
+        assert!(CompiledModule::compile(&locals(50_000)).is_err());
+
+        let mut code = vec![1];
+        leb_u32(7_654_322, &mut code);
+        let err = CompiledModule::compile(&assemble(&[section(10, &code)])).unwrap_err();
+        assert!(err.contains("function body is too large"));
+    }
+
+    #[test]
+    fn table_growth_reserves_space_only_for_successful_allocations() {
+        let mut table = Table::new(Limits {
+            min: 2,
+            max: Some(4),
+        })
+        .unwrap();
+        assert_eq!(table.reservation.bytes(), 2 * size_of::<Val>());
+        assert_eq!(table.grow(3, Val::FuncRef(None)), -1);
+        assert_eq!(table.reservation.bytes(), 2 * size_of::<Val>());
+        assert_eq!(table.grow(2, Val::FuncRef(None)), 2);
+        assert_eq!(table.reservation.bytes(), 4 * size_of::<Val>());
     }
 
     #[test]

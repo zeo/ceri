@@ -43,7 +43,78 @@ pub(crate) enum WaitOutcome {
     Stopped,
 }
 
+// a reservation follows the backing allocation, even when other workers keep it alive
+#[derive(Debug)]
+pub(crate) struct Budget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct Reservation {
+    budget: &'static Budget,
+    bytes: usize,
+}
+
+impl Budget {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    pub(crate) fn reservation(&'static self) -> Reservation {
+        Reservation {
+            budget: self,
+            bytes: 0,
+        }
+    }
+}
+
+impl Reservation {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn grow(&mut self, extra: usize) -> bool {
+        if extra == 0 {
+            return true;
+        }
+        let result = self
+            .budget
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(extra)
+                    .filter(|&next| next <= self.budget.limit)
+            });
+        if result.is_err() {
+            return false;
+        }
+        self.bytes += extra;
+        true
+    }
+
+    pub(crate) fn release(&mut self, bytes: usize) {
+        self.bytes -= bytes;
+        self.budget.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.release(self.bytes);
+    }
+}
+
+pub(crate) static STORES: Budget = Budget::new(if usize::BITS >= 64 {
+    1024 << 20
+} else {
+    256 << 20
+});
+
 pub(crate) struct SharedBytes {
+    _reservation: Reservation,
     base: NonNull<u8>,
     capacity: usize,
     len: AtomicUsize,
@@ -84,9 +155,14 @@ impl SharedBytes {
         if len > capacity || capacity > isize::MAX as usize - STORE_ALIGN {
             return None;
         }
+        let mut reservation = STORES.reservation();
+        if !reservation.grow(capacity) {
+            return None;
+        }
         // SAFETY: the layout has a size of at least one byte
         let base = NonNull::new(unsafe { alloc_zeroed(Self::layout(capacity)) })?;
         Some(Arc::new(Self {
+            _reservation: reservation,
             base,
             capacity,
             len: AtomicUsize::new(len),

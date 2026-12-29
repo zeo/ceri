@@ -251,7 +251,7 @@ impl ScriptRuntime {
                 ..CloneContext::new(MAX_CLONE_BYTES)
             },
         )?;
-        detach_buffers(items);
+        self.detach_buffers(items)?;
         let ports = ports
             .into_iter()
             .filter_map(|id| self.release_port(id))
