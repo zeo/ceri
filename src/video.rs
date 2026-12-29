@@ -5656,11 +5656,14 @@ mod platform {
     const STATE_PAUSED: c_int = 3;
     const STATE_PLAYING: c_int = 4;
     const STATE_CHANGE_FAILURE: c_int = 0;
+    const STATE_CHANGE_ASYNC: c_int = 2;
     const FORMAT_TIME: c_int = 3;
     const SEEK_FLUSH: c_int = 1;
     const SEEK_ACCURATE: c_int = 2;
     const MAP_READ: c_int = 1;
     const MESSAGE_ERROR: c_int = 1 << 1;
+    const MESSAGE_WARNING: c_int = 1 << 2;
+    const PARSE_ERROR_DELAYED_LINK: c_int = 7;
     const CLOCK_TIME_NONE: u64 = u64::MAX;
     const NANOSECONDS: f64 = 1e9;
     // how long a pipeline may sit without a frame, an end or an error before it counts as stuck
@@ -5713,6 +5716,12 @@ mod platform {
     }
 
     #[repr(C)]
+    struct Message {
+        object: MiniObject,
+        kind: c_int,
+    }
+
+    #[repr(C)]
     struct GError {
         domain: u32,
         code: c_int,
@@ -5730,7 +5739,6 @@ mod platform {
         g_object_set: unsafe extern "C" fn(Object, *const c_char, ...),
         g_object_unref: unsafe extern "C" fn(Object),
         g_error_free: unsafe extern "C" fn(*mut GError),
-        g_free: unsafe extern "C" fn(*mut c_void),
         gst_object_unref: unsafe extern "C" fn(Object),
         gst_mini_object_unref: unsafe extern "C" fn(Object),
         gst_element_set_state: unsafe extern "C" fn(Object, c_int) -> c_int,
@@ -5742,6 +5750,8 @@ mod platform {
         gst_pad_get_current_caps: unsafe extern "C" fn(Object) -> Object,
         gst_bus_pop_filtered: unsafe extern "C" fn(Object, c_int) -> Object,
         gst_message_parse_error: unsafe extern "C" fn(Object, *mut *mut GError, *mut *mut c_char),
+        gst_message_parse_warning: unsafe extern "C" fn(Object, *mut *mut GError, *mut *mut c_char),
+        gst_parse_error_quark: unsafe extern "C" fn() -> u32,
         gst_app_sink_try_pull_sample: unsafe extern "C" fn(Object, u64) -> Object,
         gst_app_sink_is_eos: unsafe extern "C" fn(Object) -> c_int,
         gst_sample_get_buffer: unsafe extern "C" fn(Object) -> *mut Buffer,
@@ -5797,7 +5807,6 @@ mod platform {
                     g_object_set,
                     g_object_unref,
                     g_error_free,
-                    g_free,
                     gst_object_unref,
                     gst_mini_object_unref,
                     gst_element_set_state,
@@ -5809,6 +5818,8 @@ mod platform {
                     gst_pad_get_current_caps,
                     gst_bus_pop_filtered,
                     gst_message_parse_error,
+                    gst_message_parse_warning,
+                    gst_parse_error_quark,
                     gst_app_sink_try_pull_sample,
                     gst_app_sink_is_eos,
                     gst_sample_get_buffer,
@@ -5931,16 +5942,27 @@ mod platform {
                     (gst.g_object_unref)(stream);
                 }
                 (gst.gst_object_unref)(source);
-                if (gst.gst_element_set_state)(pipeline, STATE_PAUSED) == STATE_CHANGE_FAILURE
-                    || (gst.gst_element_get_state)(
+                let start = Instant::now();
+                let mut state = (gst.gst_element_set_state)(pipeline, STATE_PAUSED);
+                while state == STATE_CHANGE_ASYNC {
+                    state = (gst.gst_element_get_state)(
                         pipeline,
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
-                        STALL.as_nanos() as u64,
-                    ) == STATE_CHANGE_FAILURE
-                {
+                        POLL,
+                    );
+                    if state == STATE_CHANGE_ASYNC {
+                        if let Some(error) = opened.error(true) {
+                            return Err(error);
+                        }
+                        if start.elapsed() >= STALL {
+                            return Err("gstreamer timed out opening the media".to_string());
+                        }
+                    }
+                }
+                if state == STATE_CHANGE_FAILURE {
                     return Err(opened
-                        .error()
+                        .error(true)
                         .unwrap_or_else(|| "gstreamer could not open the media".to_string()));
                 }
                 Ok(opened)
@@ -5990,28 +6012,47 @@ mod platform {
                 == STATE_CHANGE_FAILURE
             {
                 return Err(self
-                    .error()
+                    .error(false)
                     .unwrap_or_else(|| "gstreamer could not play the media".to_string()));
             }
             Ok(())
         }
 
-        fn error(&self) -> Option<String> {
+        fn error(&self, opening: bool) -> Option<String> {
             let gst = self.gst;
-            // SAFETY: the bus is alive until Drop, and the message and its parts are released
+            // decodebin can finish exposing its pads without linking the requested track
+            let filter = if opening {
+                MESSAGE_ERROR | MESSAGE_WARNING
+            } else {
+                MESSAGE_ERROR
+            };
+            // the bus owns each message until popped, then the parsed error belongs to us
             unsafe {
-                let message = (gst.gst_bus_pop_filtered)(self.bus, MESSAGE_ERROR);
-                if message.is_null() {
-                    return None;
+                loop {
+                    let message = (gst.gst_bus_pop_filtered)(self.bus, filter);
+                    if message.is_null() {
+                        return None;
+                    }
+                    let warning = (*message.cast::<Message>()).kind == MESSAGE_WARNING;
+                    let parse = if warning {
+                        gst.gst_message_parse_warning
+                    } else {
+                        gst.gst_message_parse_error
+                    };
+                    let mut error = std::ptr::null_mut();
+                    parse(message, &mut error, std::ptr::null_mut());
+                    (gst.gst_mini_object_unref)(message);
+                    if !warning
+                        || (!error.is_null()
+                            && (*error).domain == (gst.gst_parse_error_quark)()
+                            && (*error).code == PARSE_ERROR_DELAYED_LINK)
+                    {
+                        return Some(take_error(gst, error));
+                    }
+                    if !error.is_null() {
+                        (gst.g_error_free)(error);
+                    }
                 }
-                let mut error = std::ptr::null_mut();
-                let mut debug = std::ptr::null_mut();
-                (gst.gst_message_parse_error)(message, &mut error, &mut debug);
-                if !debug.is_null() {
-                    (gst.g_free)(debug.cast());
-                }
-                (gst.gst_mini_object_unref)(message);
-                Some(take_error(gst, error))
             }
         }
 
@@ -6072,7 +6113,7 @@ mod platform {
                     if (gst.gst_app_sink_is_eos)(self.sink) != 0 {
                         return Ok(None);
                     }
-                    if let Some(error) = self.error() {
+                    if let Some(error) = self.error(false) {
                         return Err(error);
                     }
                     if started.elapsed() > STALL {
@@ -6207,6 +6248,24 @@ mod platform {
                 })
             })
         }
+    }
+
+    #[test]
+    fn gstreamer_rejects_an_absent_track_even_when_another_sink_keeps_playing() {
+        let source = |bytes: &'static [u8]| MediaSource::Bytes {
+            body: MediaBytes::Static(bytes),
+            mime_type: "video/webm".into(),
+        };
+        // consume the picture stream so the demuxer cannot signal an unlinked source
+        let both = "decodebin name=decoder ! audioconvert ! appsink name=sink sync=false \
+                    decoder. ! video/x-raw ! fakesink sync=false";
+        let voiced = source(include_bytes!("../tests/fixtures/voiced.webm"));
+        let silent = source(include_bytes!("../tests/fixtures/reel.webm"));
+        let pipeline = Pipeline::open(&voiced, both).unwrap();
+        assert!(pipeline.negotiated(LAYOUT).is_some());
+        let started = Instant::now();
+        assert!(Pipeline::open(&silent, both).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
