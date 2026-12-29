@@ -22,6 +22,13 @@ pub(crate) struct Observer {
 }
 
 impl Observer {
+    pub(crate) fn matches(&self, frame: &super::ScriptFrame) -> bool {
+        self.frame == u64::from(frame.frame_id)
+            && self.document == frame.document_id
+            && self.url == frame.url
+            && !matches!(self.stage, Stage::Requested | Stage::Failed)
+    }
+
     pub(super) fn top(provider: &Arc<dyn ContentScripts>, url: &AppUrl) -> Option<Box<Self>> {
         provider.navigation_revision()?;
         Some(Self::start(provider, 0, None, url.to_string()))

@@ -452,12 +452,18 @@ impl ScriptRuntime {
         self.clipboard_withheld = true;
     }
 
+    fn page_link(&self) -> Rc<WindowLink> {
+        self.content_parent
+            .upgrade()
+            .unwrap_or_else(|| self.link.clone())
+    }
+
     pub(super) fn parent_window(&self) -> Value {
-        (self.link.parent()).map_or(Value::Window, |link| self.window_of(&link))
+        (self.page_link().parent()).map_or(Value::Window, |link| self.window_of(&link))
     }
 
     pub(super) fn top_window(&self) -> Value {
-        self.window_of(&self.link.top())
+        self.window_of(&self.page_link().top())
     }
 
     // the object this page knows a window by, the same one every time
@@ -767,10 +773,7 @@ impl ScriptRuntime {
         // a message that names no origin is for the sender's own
         let source = match self.script_frame() {
             Some(owner) => self.frame_windows[&owner].link.clone(),
-            None => self
-                .content_parent
-                .upgrade()
-                .unwrap_or_else(|| self.link.clone()),
+            None => self.page_link(),
         };
         let own = source.origin();
         let target = match target {

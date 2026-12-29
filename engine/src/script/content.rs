@@ -137,7 +137,14 @@ pub(super) struct ContentEvents {
 
 type InjectionCallback = Box<dyn FnOnce(Result<String, String>)>;
 
+enum ClientSite<'a> {
+    Top,
+    Child(&'a AppUrl, &'a crate::ScriptFrame),
+    Extension(&'a crate::ExtensionFrame),
+}
+
 pub(super) struct InjectionReply {
+    frame_id: u32,
     document: String,
     callback: RefCell<Option<InjectionCallback>>,
 }
@@ -156,7 +163,8 @@ impl InjectionReply {
         }
         let document = &self.document;
         reply(Ok(format!(
-            r#"[{{"frameId":0,"documentId":"{document}","result":{result}}}]"#
+            r#"{{"frameId":{},"documentId":"{document}","result":{result}}}"#,
+            self.frame_id
         )));
     }
 }
@@ -171,34 +179,58 @@ impl Drop for InjectionReply {
 
 impl ScriptRuntime {
     pub(super) fn set_content_active(&self, active: bool) {
-        let Some(connection) = &self.content_connection else {
-            return;
-        };
-        let mut batch = connection.events.lock().unwrap();
-        batch.resting = !active;
-        if !active {
-            batch.messages.retain(|(name, _)| *name != "message");
-            batch.bytes = batch
-                .messages
-                .iter()
-                .map(|(_, payload)| payload.len())
-                .sum();
-        }
-        drop(batch);
-        if let Some(channel) = &connection.channel {
-            channel.set_active(active);
+        for connection in self.content_connections.values() {
+            let mut batch = connection.events.lock().unwrap();
+            batch.resting = !active;
+            if !active {
+                batch.messages.retain(|(name, _)| *name != "message");
+                batch.bytes = batch
+                    .messages
+                    .iter()
+                    .map(|(_, payload)| payload.len())
+                    .sum();
+            }
+            drop(batch);
+            if let Some(channel) = &connection.channel {
+                channel.set_active(active);
+            }
         }
     }
 
     pub(super) fn pump_content_events(&mut self) -> Result<usize, ScriptError> {
-        let Some(connection) = &self.content_connection else {
-            return Ok(0);
-        };
-        let batch = std::mem::take(&mut *connection.events.lock().unwrap());
+        let ready = self
+            .content_connections
+            .iter()
+            .filter_map(|(&realm, connection)| {
+                let mut batch = connection.events.lock().unwrap();
+                let bridge = if realm == 0 {
+                    &self.bridge
+                } else {
+                    &connection.bridge
+                };
+                if batch.messages.is_empty()
+                    && !batch.overflow
+                    && (realm == self.active_realm || !bridge.as_ref().is_some_and(|b| b.pending()))
+                {
+                    return None;
+                }
+                Some((realm, std::mem::take(&mut *batch)))
+            })
+            .collect::<Vec<_>>();
+        let mut count = 0;
+        for (realm, batch) in ready {
+            if self.content_connections.contains_key(&realm) {
+                count += self.with_realm(realm, |rt| rt.dispatch_content_events(batch))?;
+            }
+        }
+        Ok(count)
+    }
+
+    fn dispatch_content_events(&mut self, batch: ContentEvents) -> Result<usize, ScriptError> {
         if batch.overflow {
             self.report("Extension event queue full");
         }
-        let mut processed = 0;
+        let mut processed = self.settle_command_replies()?;
         for (name, payload) in batch.messages {
             processed += self.dispatch_host_event(name, &payload)?;
         }
@@ -215,7 +247,7 @@ impl ScriptRuntime {
             provider,
             frame.revision,
             &new_document_id(),
-            Some(frame),
+            ClientSite::Extension(frame),
         )
     }
 
@@ -225,7 +257,7 @@ impl ScriptRuntime {
         provider: &dyn ContentScripts,
         revision: u64,
         document_id: &str,
-        frame: Option<&crate::ExtensionFrame>,
+        site: ClientSite,
     ) -> Result<(), ScriptError> {
         let queue = Arc::new(Mutex::new(ContentEvents::default()));
         let weak = Arc::downgrade(&queue);
@@ -262,25 +294,35 @@ impl ScriptRuntime {
             changed: changed.clone(),
             message: Arc::new(move |payload| enqueue("message", payload.to_string())),
         };
-        let channel = match frame {
-            Some(info) => provider.open_frame_channel(info, client),
-            None => provider.open_channel(id, &self.location.borrow(), revision, client),
+        let channel = match site {
+            ClientSite::Extension(info) => provider.open_frame_channel(info, client),
+            ClientSite::Child(top, frame) => {
+                provider.open_child_channel(id, top, frame, revision, client)
+            }
+            ClientSite::Top => provider.open_channel(id, &self.location.borrow(), revision, client),
         };
         let router: Option<Rc<dyn crate::CommandRouter>> = match &channel {
             Some(channel) => Some(channel.clone()),
-            None if frame.is_none() => {
+            None if matches!(site, ClientSite::Top) => {
                 provider.storage(id, &self.location.borrow(), revision, changed)
             }
             None => None,
         };
         let storage = router.is_some() && provider.has_storage(id);
-        if router.is_some() {
-            self.content_connection = Some(ContentConnection {
+        self.content_connections.insert(
+            self.active_realm,
+            ContentConnection {
                 events: queue,
                 channel,
-            });
+                bridge: None,
+            },
+        );
+        let result =
+            self.install_extension_client(id, router, storage, provider.messaging(id), None);
+        if result.is_err() {
+            self.content_connections.remove(&self.active_realm);
         }
-        self.install_extension_client(id, router, storage, provider.messaging(id), None)
+        result
     }
 
     pub(crate) fn install_extension_page(
@@ -472,29 +514,18 @@ impl ScriptRuntime {
     fn add_content_world(
         &mut self,
         id: &str,
-        manifest: &serde_json::Value,
-        provider: &dyn ContentScripts,
         mut runtime: Box<Self>,
+        manifest: Option<&serde_json::Value>,
     ) -> Result<(), ScriptError> {
         runtime.is_content_script = true;
         runtime.user_agent = self.user_agent.clone();
         runtime.content_parent = Rc::downgrade(&self.link);
-        runtime.content_provider = self.content_provider.clone();
-        runtime.content_revision = self.content_revision;
         runtime.begin_loading();
         runtime.inherit_history(self)?;
-        runtime.install_extension_runtime(
-            id,
-            manifest,
-            &provider.messages(id, self.content_revision),
-        )?;
-        runtime.install_content_client(
-            id,
-            provider,
-            self.content_revision,
-            self.content_document_id.get_or_insert_with(new_document_id),
-            None,
-        )?;
+        if let Some(manifest) = manifest {
+            let document = self.content_document_id.get_or_insert_with(new_document_id);
+            runtime.connect_document(id, manifest, document, ClientSite::Top)?;
+        }
         self.content_worlds.push(ContentWorld {
             id: id.into(),
             runtime,
@@ -502,29 +533,35 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    fn connect_document(
+        &mut self,
+        id: &str,
+        manifest: &serde_json::Value,
+        document: &str,
+        site: ClientSite,
+    ) -> Result<(), ScriptError> {
+        let provider = self
+            .content_provider
+            .clone()
+            .ok_or_else(|| runtime_error("Missing content provider"))?;
+        let revision = self.content_revision;
+        self.install_extension_runtime(id, manifest, &provider.messages(id, revision))?;
+        self.install_content_client(id, provider.as_ref(), revision, document, site)
+    }
+
     pub(crate) fn inject_script(
         &mut self,
-        injection: crate::ScriptInjection,
+        injection: &crate::ScriptInjection,
+        frame: &crate::ScriptFrame,
         new_world: Option<Box<Self>>,
         manifest: &serde_json::Value,
-        provider: &dyn ContentScripts,
         reply: InjectionCallback,
     ) {
         let _heap = heap::enter(self.heap_id);
-        let id = self
-            .content_document_id
-            .get_or_insert_with(new_document_id)
-            .clone();
-        if self.location.borrow().to_string() != injection.url
-            || injection
-                .document_id
-                .is_some_and(|target| !target.eq_ignore_ascii_case(&id))
-        {
-            return reply(Err("The target document is no longer active.".into()));
-        }
         let extension = &injection.extension_id;
+        let owner = self.script_frame_owner(frame);
         if let Some(world) = new_world
-            && let Err(error) = self.add_content_world(extension, manifest, provider, world)
+            && let Err(error) = self.add_content_world(extension, world, None)
         {
             return reply(Err(error.to_string()));
         }
@@ -539,13 +576,46 @@ impl ScriptRuntime {
                 return reply(Err("No isolated world for this extension.".into()));
             };
             world.runtime.ready_state.set(self.ready_state.get());
+            if let Some(owner) = owner
+                && let Err(error) = world
+                    .runtime
+                    .mirror_script_frame(&self.frame_windows, owner)
+            {
+                return reply(Err(error.to_string()));
+            }
             &mut *world.runtime
         };
+        let _world_heap = heap::enter(target.heap_id);
+        let realm = match owner {
+            Some(owner) => match target.frame_realm(owner) {
+                Some(realm) => realm,
+                None => return reply(Err("The target document is no longer active.".into())),
+            },
+            None => 0,
+        };
+        if !injection.main_world && !target.content_connections.contains_key(&realm) {
+            let Ok(top) = AppUrl::parse_web(&injection.url) else {
+                return reply(Err("The tab has no active document.".into()));
+            };
+            let site = if frame.frame_id == 0 {
+                ClientSite::Top
+            } else {
+                ClientSite::Child(&top, frame)
+            };
+            if let Err(error) = target.with_realm(realm, |rt| {
+                rt.connect_document(extension, manifest, &frame.document_id, site)
+            }) {
+                return reply(Err(error.to_string()));
+            }
+        }
         let reply = Rc::new(InjectionReply {
-            document: id,
+            frame_id: frame.frame_id,
+            document: frame.document_id.clone(),
             callback: RefCell::new(Some(reply)),
         });
-        if let Err(error) = target.run_injection(&injection.js, reply) {
+        let result = target.with_realm(realm, |rt| rt.run_injection(&injection.js, reply));
+        drop(_world_heap);
+        if let Err(error) = result {
             self.report(format!("Extension {extension}: {error}"));
         }
         if !injection.main_world
@@ -596,7 +666,6 @@ impl ScriptRuntime {
     pub(crate) fn install_content_scripts(
         &mut self,
         scripts: Vec<ContentScript>,
-        provider: &dyn ContentScripts,
         make_world: impl Fn() -> Box<Self>,
     ) {
         for script in scripts {
@@ -607,9 +676,8 @@ impl ScriptRuntime {
                 && !self.has_content_world(&script.extension_id)
                 && let Err(error) = self.add_content_world(
                     &script.extension_id,
-                    &script.manifest,
-                    provider,
                     make_world(),
+                    Some(&script.manifest),
                 )
             {
                 self.report(format!(

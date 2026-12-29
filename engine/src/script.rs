@@ -1709,6 +1709,7 @@ struct ContentWorld {
 }
 
 struct ContentConnection {
+    bridge: Option<Box<bridge::BridgeState>>,
     events: Arc<Mutex<content::ContentEvents>>,
     channel: Option<Rc<dyn crate::ContentScriptChannel>>,
 }
@@ -1921,7 +1922,7 @@ pub struct ScriptRuntime {
     current_events: Vec<(u16, Rc<events::EventRecord>)>,
     image_loads: HashMap<NodeId, images::ImageLoad>,
     content_worlds: Vec<ContentWorld>,
-    content_connection: Option<ContentConnection>,
+    content_connections: BTreeMap<u16, ContentConnection>,
     content_scripts: Vec<crate::ContentScript>,
     pub(crate) content_provider: Option<Arc<dyn crate::ContentScripts>>,
     pub(crate) content_revision: u64,
@@ -3492,7 +3493,7 @@ impl ScriptRuntime {
             pictures: pictures::Pictures::default(),
             image_loads: HashMap::default(),
             content_worlds: Vec::new(),
-            content_connection: None,
+            content_connections: BTreeMap::new(),
             content_scripts: Vec::new(),
             content_provider: None,
             content_revision: 0,
@@ -20108,7 +20109,7 @@ impl ScriptRuntime {
             orphan_recheck_at: _,
             node_ceiling: _,
             content_worlds: _,
-            content_connection: _,
+            content_connections: _,
             content_scripts: _,
             content_provider: _,
             content_revision: _,
@@ -20408,6 +20409,11 @@ impl ScriptRuntime {
         self.debugger.trace(tracer);
         if let Some(state) = &self.bridge {
             state.trace(tracer);
+        }
+        for connection in self.content_connections.values() {
+            if let Some(state) = &connection.bridge {
+                state.trace(tracer);
+            }
         }
         self.modules.trace(tracer);
         if let Some(source) = &self.test262_module_source {

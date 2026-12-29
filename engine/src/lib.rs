@@ -444,8 +444,8 @@ pub use navigation::{
     MediaStatus, NavigationError, NavigationFailure, NavigationStatus, PathPickerKind,
     PathPickerRequest, PickerFileType, Resource, ResourceBundle, ResourceCacheMode,
     ResourceProvider, ResourceRequest, ResourceResponse, SaveRequest, ScreenWake, ScriptDialogs,
-    ScriptInjection, ScriptTiming, SocketConnector, SocketStream, SocketTransport, UserPreferences,
-    WindowLine, WindowRequest, external_url, mime_type_for,
+    ScriptFrame, ScriptInjection, ScriptTiming, SocketConnector, SocketStream, SocketTransport,
+    UserPreferences, WindowLine, WindowRequest, external_url, mime_type_for,
 };
 pub use paint::Canvas;
 #[cfg(all(feature = "windowed", target_os = "windows"))]

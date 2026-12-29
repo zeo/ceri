@@ -899,6 +899,7 @@ pub(crate) enum EngineWorkerCommand {
     Inject {
         request_id: u64,
         injection: Box<crate::ScriptInjection>,
+        frames: Vec<crate::ScriptFrame>,
     },
     SetScroll {
         x: f32,
@@ -1238,10 +1239,19 @@ impl EngineWorker {
     }
 
     pub fn inject_script(&mut self, injection: crate::ScriptInjection) -> Result<u64, String> {
+        self.inject_frames(injection, vec![])
+    }
+
+    pub fn inject_frames(
+        &mut self,
+        injection: crate::ScriptInjection,
+        frames: Vec<crate::ScriptFrame>,
+    ) -> Result<u64, String> {
         let request_id = self.next_request();
         self.queue(EngineWorkerCommand::Inject {
             request_id,
             injection: Box::new(injection),
+            frames,
         })?;
         Ok(request_id)
     }
@@ -2401,15 +2411,17 @@ fn answer(
         EngineWorkerCommand::Inject {
             request_id,
             injection,
+            frames,
         } => {
             let send = send.clone();
             host.dirty = true;
-            host.browser.inject_script(*injection, move |result| {
-                send(EngineWorkerEvent::Evaluated {
-                    id: request_id,
-                    result,
+            host.browser
+                .inject_frames(*injection, frames, move |result| {
+                    send(EngineWorkerEvent::Evaluated {
+                        id: request_id,
+                        result,
+                    });
                 });
-            });
             return None;
         }
         EngineWorkerCommand::Evaluate { request_id, source } => EngineWorkerEvent::Evaluated {

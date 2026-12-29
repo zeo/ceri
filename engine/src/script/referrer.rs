@@ -4,7 +4,7 @@ use crate::navigation::{ExternalReport, ExternalRequest, Referral, SocketConnect
 const LONGEST: usize = 4096;
 
 // where a document says it was opened from, and what its server lets the next ones know
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Referrer {
     pub(super) text: String,
     // shared with the provider that names the page to servers

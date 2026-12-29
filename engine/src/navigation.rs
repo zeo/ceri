@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 mod embedded;
 mod frames;
+mod injection;
 mod inspector;
 pub(crate) mod isolation;
 use isolation::{Embedder, PagePolicy, RequestMode, ResponsePolicy};
@@ -2257,6 +2258,13 @@ pub enum ScriptTiming {
     Idle,
 }
 
+#[derive(Clone, Debug)]
+pub struct ScriptFrame {
+    pub frame_id: u32,
+    pub document_id: String,
+    pub url: String,
+}
+
 pub struct ScriptInjection {
     pub extension_id: String,
     pub revision: u64,
@@ -2305,6 +2313,17 @@ pub trait ContentScripts: Send + Sync {
     }
 
     fn frame_resource(&self, _frame: &ExtensionFrame, _url: &AppUrl) -> Option<Resource> {
+        None
+    }
+
+    fn open_child_channel(
+        &self,
+        _id: &str,
+        _top: &AppUrl,
+        _frame: &ScriptFrame,
+        _revision: u64,
+        _client: ContentScriptClient,
+    ) -> Option<Rc<dyn ContentScriptChannel>> {
         None
     }
 
@@ -4467,14 +4486,16 @@ impl Browser {
         self.leave_page_for_another(&around);
         runtime.begin_loading();
         if !extensions.is_empty()
-            && let Some(provider) = self.content_scripts.as_deref()
+            && let Some(provider) = self.content_scripts.as_ref()
         {
-            runtime.install_content_scripts(extensions, provider, || {
+            runtime.install_content_scripts(extensions, || {
                 self.new_content_world(
                     document.clone(),
                     url.clone(),
                     layout_inputs.clone(),
                     policy.clone(),
+                    provider,
+                    revision,
                 )
             });
         }
@@ -4643,8 +4664,12 @@ impl Browser {
         url: AppUrl,
         layout_inputs: Rc<RefCell<LayoutInputs>>,
         policy: PagePolicy,
+        provider: &Arc<dyn ContentScripts>,
+        revision: u64,
     ) -> Box<ScriptRuntime> {
         let mut world = self.new_runtime(document, url, None);
+        world.content_provider = Some(provider.clone());
+        world.content_revision = revision;
         if self.web_mode {
             world.set_web_policy(policy, self.secure_ancestors());
         }
@@ -4660,56 +4685,6 @@ impl Browser {
             world.follow_real_time();
         }
         world
-    }
-
-    pub fn inject_script(
-        &mut self,
-        injection: ScriptInjection,
-        reply: impl FnOnce(Result<String, String>) + 'static,
-    ) {
-        let Some(page) = self.page.as_ref() else {
-            return reply(Err("No page in this tab.".into()));
-        };
-        let Some(url) = self
-            .current_url()
-            .filter(|url| url.to_string() == injection.url)
-        else {
-            return reply(Err("The tab navigated before the script ran.".into()));
-        };
-        let Some(provider) = page.runtime.content_provider.clone().filter(|provider| {
-            page.runtime.content_revision == injection.revision
-                && provider.revision() == injection.revision
-        }) else {
-            return reply(Err("Extension access changed. Reload this tab.".into()));
-        };
-        let Some(manifest) =
-            provider.injection_manifest(&injection.extension_id, url, injection.revision)
-        else {
-            return reply(Err("The extension cannot script this page.".into()));
-        };
-        let world = (!injection.main_world
-            && !page.runtime.has_content_world(&injection.extension_id))
-        .then(|| {
-            self.new_content_world(
-                page.document.clone(),
-                url.clone(),
-                page.layout_inputs.clone(),
-                page.runtime.policy.clone(),
-            )
-        });
-        let runtime = &mut self.page.as_mut().unwrap().runtime;
-        runtime.inject_script(
-            injection,
-            world,
-            &manifest,
-            provider.as_ref(),
-            Box::new(reply),
-        );
-        if let Err(error) = self.process_pending_navigation()
-            && let Some(page) = &mut self.page
-        {
-            page.runtime.report(error.to_string());
-        }
     }
 
     pub fn evaluate_script(&mut self, source: &str) -> Result<String, String> {

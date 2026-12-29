@@ -2190,6 +2190,16 @@ impl ContentScripts for NavigationLog {
         (self.revision(), vec![])
     }
 
+    fn injection_manifest(
+        &self,
+        id: &str,
+        url: &AppUrl,
+        revision: u64,
+    ) -> Option<serde_json::Value> {
+        (id == PACKAGE && revision == self.revision() && url.host() != "blocked.test")
+            .then(|| serde_json::json!({"manifest_version":3,"name":"Frames","version":"1"}))
+    }
+
     fn navigation_revision(&self) -> Option<u64> {
         Some(self.revision())
     }
@@ -2505,5 +2515,144 @@ fn extension_navigation_identifies_the_document_that_opens_a_tab() {
                 document("https://example.test/")
             ),
         ]
+    );
+}
+
+#[test]
+fn extension_injection_targets_live_documents_across_frame_boundaries() {
+    struct Pages;
+    impl ResourceProvider for Pages {
+        fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            let html = match url.path() {
+                "/" => {
+                    r#"<iframe id="own" src="/child"></iframe><iframe src="https://other.test/next"></iframe><iframe srcdoc="<p>inline"></iframe><iframe></iframe><iframe src="https://blocked.test/no"></iframe>"#
+                }
+                "/child" => r#"<iframe src="/nested"></iframe>"#,
+                _ => "<p>initial</p>",
+            };
+            Ok(Some(Resource::new("text/html", html.as_bytes())))
+        }
+    }
+    let events = Arc::new(NavigationLog::default());
+    let mut browser = Browser::with_resource_provider(Default::default(), Rc::new(Pages))
+        .with_web_mode(true)
+        .with_content_scripts(events.clone());
+    browser.navigate("https://example.test/").unwrap();
+    for _ in 0..8 {
+        browser.advance_time(16).unwrap();
+    }
+    let mut frames = events
+        .take()
+        .into_iter()
+        .filter(|(name, _)| *name == "onCommitted")
+        .map(|(_, item)| ceri_engine::ScriptFrame {
+            frame_id: item["frameId"].as_u64().unwrap() as u32,
+            document_id: item["documentId"].as_str().unwrap().into(),
+            url: item["url"].as_str().unwrap().into(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 7);
+    let execute = |browser: &mut Browser,
+                   main_world: bool,
+                   frames: &[ceri_engine::ScriptFrame],
+                   source: &str| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut request = injection(source);
+        request.revision = 7;
+        request.main_world = main_world;
+        browser.inject_frames(request, frames.to_vec(), move |reply| {
+            send.send(reply).unwrap()
+        });
+        for _ in 0..4 {
+            browser.advance_time(16).unwrap();
+        }
+        let result = receive.try_recv().expect("frame replies")?;
+        serde_json::from_str::<serde_json::Value>(&result).map_err(|error| error.to_string())
+    };
+    assert!(execute(&mut browser, true, &frames, "window.ran=true").is_err());
+    assert_eq!(browser.evaluate_script("typeof ran").unwrap(), "undefined");
+    frames.retain(|f| !f.url.contains("blocked.test"));
+    let isolated = execute(&mut browser, false, &frames,
+        "globalThis.seen = 3; document.body.dataset.test=String(location.href); Promise.resolve([location.href, window===top, chrome.runtime.id])").unwrap();
+    let main = execute(
+        &mut browser,
+        true,
+        &frames,
+        "[document.body.dataset.test, typeof globalThis.seen, location.href]",
+    )
+    .unwrap();
+    let second = execute(&mut browser, false, &frames, "++globalThis.seen").unwrap();
+    for (i, frame) in frames.iter().enumerate() {
+        for values in [&isolated, &main, &second] {
+            assert_eq!(values[i]["frameId"], frame.frame_id, "{values}");
+            assert_eq!(values[i]["documentId"], frame.document_id);
+        }
+        assert_eq!(
+            isolated[i]["result"],
+            serde_json::json!([frame.url, frame.frame_id == 0, PACKAGE]),
+            "{isolated}"
+        );
+        assert_eq!(
+            main[i]["result"],
+            serde_json::json!([frame.url, "undefined", frame.url]),
+            "{main}"
+        );
+        assert_eq!(second[i]["result"], 4);
+    }
+    let mut stale = frames.clone();
+    stale[1].url.push_str("#different");
+    assert!(execute(&mut browser, false, &stale, "++globalThis.seen").is_err());
+    let child = frames
+        .iter()
+        .find(|frame| frame.url.ends_with("/child"))
+        .unwrap();
+    browser
+        .evaluate_script("document.getElementById('own').src='/replacement'")
+        .unwrap();
+    for _ in 0..4 {
+        browser.advance_time(16).unwrap();
+    }
+    let (_, committed) = events
+        .take()
+        .into_iter()
+        .find(|(name, item)| {
+            *name == "onCommitted" && item["url"] == "https://example.test/replacement"
+        })
+        .expect("replacement loaded");
+    assert_eq!(committed["frameId"], child.frame_id);
+    assert_ne!(committed["documentId"], child.document_id);
+    let replacement = ceri_engine::ScriptFrame {
+        frame_id: child.frame_id,
+        document_id: committed["documentId"].as_str().unwrap().into(),
+        url: committed["url"].as_str().unwrap().into(),
+    };
+    assert!(
+        execute(
+            &mut browser,
+            false,
+            std::slice::from_ref(child),
+            "++globalThis.seen"
+        )
+        .is_err()
+    );
+    assert_eq!(execute(&mut browser,false,std::slice::from_ref(&replacement),
+        "new Promise(resolve => setTimeout(() => resolve([typeof globalThis.seen,location.href]), 1))")
+        .unwrap()[0]["result"],serde_json::json!(["undefined",replacement.url]));
+    browser
+        .evaluate_script("document.getElementById('own').remove()")
+        .unwrap();
+    browser.advance_time(16).unwrap();
+    assert!(
+        execute(
+            &mut browser,
+            false,
+            &[frames[0].clone(), replacement],
+            "++globalThis.seen"
+        )
+        .is_err()
+    );
+    assert_eq!(
+        execute(&mut browser, false, &frames[..1], "globalThis.seen").unwrap()[0]["result"],
+        4
     );
 }

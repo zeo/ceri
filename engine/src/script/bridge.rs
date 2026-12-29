@@ -48,6 +48,10 @@ pub(super) struct BridgeState {
 
 impl BridgeState {
     // the app's events are for the pages its grants name, not for whatever else gets shown here
+    pub(super) fn pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub(super) fn trusts_page(&self) -> bool {
         (self.bridge.capabilities).reaches(&self.bridge.window, &self.origin)
     }
@@ -100,7 +104,7 @@ impl ScriptRuntime {
         waker: Option<Waker>,
     ) {
         let (sender, receiver) = channel();
-        self.bridge = Some(Box::new(BridgeState {
+        let state = Some(Box::new(BridgeState {
             bridge,
             origin,
             waker,
@@ -112,6 +116,36 @@ impl ScriptRuntime {
             listeners: Vec::new(),
             object: RefCell::new(None),
         }));
+        if self.is_content_script && self.active_realm != 0 {
+            self.content_connections
+                .get_mut(&self.active_realm)
+                .expect("frame client")
+                .bridge = state;
+        } else {
+            self.bridge = state;
+        }
+    }
+
+    fn command_bridge(&self) -> Option<&BridgeState> {
+        if self.is_content_script && self.active_realm != 0 {
+            self.content_connections
+                .get(&self.active_realm)?
+                .bridge
+                .as_deref()
+        } else {
+            self.bridge.as_deref()
+        }
+    }
+
+    fn command_bridge_mut(&mut self) -> Option<&mut BridgeState> {
+        if self.is_content_script && self.active_realm != 0 {
+            self.content_connections
+                .get_mut(&self.active_realm)?
+                .bridge
+                .as_deref_mut()
+        } else {
+            self.bridge.as_deref_mut()
+        }
     }
 
     // one object for the page's lifetime, so window.ceri === window.ceri
@@ -119,7 +153,7 @@ impl ScriptRuntime {
         if self.is_extension() {
             return Value::Undefined;
         }
-        let Some(state) = self.bridge.as_ref() else {
+        let Some(state) = self.command_bridge() else {
             return Value::Undefined;
         };
         if let Some(object) = state.object.borrow().as_ref() {
@@ -206,7 +240,7 @@ impl ScriptRuntime {
                 ));
             }
         };
-        let Some(state) = self.bridge.as_mut() else {
+        let Some(state) = self.command_bridge_mut() else {
             let error = CommandError::new("bridge-unavailable", "the host bridge is unavailable");
             return Ok(Value::Promise(
                 self.rejected_promise_value(self.bridge_error(&error)),
@@ -261,7 +295,7 @@ impl ScriptRuntime {
     pub(super) fn settle_command_replies(&mut self) -> Result<usize, ScriptError> {
         let mut settled = 0;
         loop {
-            let Some(state) = self.bridge.as_mut() else {
+            let Some(state) = self.command_bridge_mut() else {
                 return Ok(settled);
             };
             let Ok((id, result)) = state.receiver.try_recv() else {
@@ -300,7 +334,7 @@ impl ScriptRuntime {
         if !is_callable(&callback) {
             return Err(self.type_error("ceri.listen requires a callback"));
         }
-        let Some(state) = self.bridge.as_mut() else {
+        let Some(state) = self.command_bridge_mut() else {
             let error = CommandError::new("bridge-unavailable", "the host bridge is unavailable");
             return Ok(Value::Promise(
                 self.rejected_promise_value(self.bridge_error(&error)),
@@ -327,7 +361,7 @@ impl ScriptRuntime {
     }
 
     pub(super) fn ceri_unlisten(&mut self, id: u64) {
-        if let Some(state) = self.bridge.as_mut() {
+        if let Some(state) = self.command_bridge_mut() {
             state.listeners.retain(|(listener, _, _)| *listener != id);
         }
     }
@@ -338,7 +372,7 @@ impl ScriptRuntime {
             .map(Value::string_value)
             .unwrap_or_default();
         let payload = self.payload_text(arguments.get(1))?;
-        let Some(state) = self.bridge.as_ref().filter(|state| state.trusts_page()) else {
+        let Some(state) = self.command_bridge().filter(|state| state.trusts_page()) else {
             return Ok(Value::Promise(self.fulfilled_promise(Value::Undefined)));
         };
         let router = state.bridge.router.clone();
@@ -356,7 +390,7 @@ impl ScriptRuntime {
         }
         let mut single: Option<Value> = None;
         let mut many: Vec<Value> = Vec::new();
-        if let Some(state) = self.bridge.as_ref() {
+        if let Some(state) = self.command_bridge() {
             for (_, listened, callback) in &state.listeners {
                 if listened == name {
                     if many.is_empty() {
