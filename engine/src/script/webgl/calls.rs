@@ -6,8 +6,64 @@ use super::context::{self, Attachment, AttribArray, Capability, Setter};
 use super::texture::{Format, Kind as TexelKind, Level, SAMPLE_COUNT, Texture, texel_count};
 use super::*;
 use crate::script::typed::{ElementKind, byte_range, new_typed};
+use std::ops::Range;
 
 type Location = Option<(u32, u32, usize)>;
+
+struct BufferView {
+    buffer: BytesHandle,
+    bytes: Range<usize>,
+    element: usize,
+}
+
+impl BufferView {
+    fn new(value: &Value) -> Option<Self> {
+        let (buffer, bytes, element) = match value {
+            Value::Bytes(buffer) => (buffer.clone(), 0..buffer.borrow().len(), 1),
+            Value::TypedArray(view) => {
+                let view = view.borrow();
+                (view.buffer.clone(), byte_range(&view), view.kind.size())
+            }
+            Value::Object(object) => {
+                let object = object.borrow();
+                let ObjectClass::DataView(view) = &object.class else {
+                    return None;
+                };
+                let bytes = super::super::typed::view_range(
+                    &view.buffer.borrow(),
+                    view.start,
+                    view.end,
+                    view.tracking,
+                    1,
+                )
+                .map_or(0..0, |(start, end)| start..end);
+                (view.buffer.clone(), bytes, 1)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            buffer,
+            bytes,
+            element,
+        })
+    }
+
+    // apply element offsets before taking a snapshot of shared webassembly memory
+    fn select(mut self, offset: usize, length: usize) -> Option<Self> {
+        let range = elements(self.bytes.len() / self.element, offset, length)?;
+        let at = self.bytes.start;
+        self.bytes = at + range.start * self.element..at + range.end * self.element;
+        Some(self)
+    }
+}
+
+fn elements(count: usize, offset: usize, length: usize) -> Option<Range<usize>> {
+    let remaining = count.checked_sub(offset)?;
+    if length > remaining {
+        return None;
+    }
+    Some(offset..if length == 0 { count } else { offset + length })
+}
 
 enum Arg {
     Null,
@@ -219,44 +275,19 @@ impl ScriptRuntime {
         }
     }
 
-    // the bytes of a view or buffer and the size of its elements
-    fn view_bytes(value: &Value) -> Option<(Vec<u8>, usize, Option<ElementKind>)> {
-        match value {
-            Value::Bytes(bytes) => Some((bytes.borrow().to_vec(), 1, None)),
-            Value::TypedArray(array) => {
-                let array = array.borrow();
-                let bytes = array
-                    .buffer
-                    .borrow()
-                    .slice(byte_range(&array))
-                    .unwrap_or_default()
-                    .into_owned();
-                Some((bytes, array.kind.size(), Some(array.kind)))
-            }
-            Value::Object(object) => match &object.borrow().class {
-                ObjectClass::DataView(view) => {
-                    let crate::script::object::DataViewRange {
-                        buffer,
-                        start,
-                        end,
-                        tracking,
-                    } = &**view;
-                    let buffer = buffer.borrow();
-                    let range =
-                        super::super::typed::view_range(&buffer, *start, *end, *tracking, 1);
-                    Some((
-                        range
-                            .and_then(|(start, end)| buffer.slice(start..end))
-                            .unwrap_or_default()
-                            .into_owned(),
-                        1,
-                        None,
-                    ))
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+    fn gl_view(
+        &mut self,
+        arguments: &[Value],
+        index: usize,
+        method: &str,
+        interface: &str,
+    ) -> Result<Option<BufferView>, ScriptError> {
+        let offset = usize::try_from(self.gl_i64(arguments, 3)?).unwrap_or(usize::MAX);
+        let length = self.gl_u32(arguments, 4)? as usize;
+        let Some(view) = BufferView::new(&arguments[index]) else {
+            return Err(self.type_error(format!("Failed to execute '{method}' on '{interface}': parameter {} is not of type 'ArrayBufferView'.", index + 1)));
+        };
+        Ok(view.select(offset, length))
     }
 
     // a sequence of numbers or a typed array of the expected kind, as the uniform and
@@ -277,8 +308,12 @@ impl ScriptRuntime {
                 if kind != expected {
                     return Err(self.type_error(format!("Failed to execute '{method}' on '{interface}': parameter 2 is not of type '{}'.", expected.name())));
                 }
-                let (bytes, _, _) = Self::view_bytes(value).expect("a typed array has bytes");
-                bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect()
+                let Some(view) = BufferView::new(value).and_then(|v| v.select(offset, length)) else {
+                    return Ok(None);
+                };
+                let buffer = view.buffer.borrow();
+                let bytes = buffer.slice(view.bytes).unwrap_or_default();
+                return Ok(Some(bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect()));
             }
             Value::Array(_) | Value::Object(_) => {
                 let values = self.iterate_to_vec(value.clone())?;
@@ -294,15 +329,14 @@ impl ScriptRuntime {
             }
             _ => return Err(self.type_error(format!("Failed to execute '{method}' on '{interface}': The provided value cannot be converted to a sequence."))),
         };
-        if offset > words.len() || (length > 0 && offset + length > words.len()) {
+        let Some(range) = elements(words.len(), offset, length) else {
             return Ok(None);
-        }
-        let end = if length == 0 {
-            words.len()
-        } else {
-            offset + length
         };
-        Ok(Some(words[offset..end].to_vec()))
+        Ok(Some(if range.len() == words.len() {
+            words
+        } else {
+            words[range].to_vec()
+        }))
     }
 
     fn gl_shader_precision(kind: u32) -> Option<[i32; 3]> {
@@ -1112,30 +1146,13 @@ impl ScriptRuntime {
             "bufferSubData" => {
                 let target = self.gl_u32(arguments, 0)?;
                 let offset = self.gl_i64(arguments, 1)?;
-                let Some((bytes, element, _)) = Self::view_bytes(&arguments[2]) else {
-                    return Err(self.type_error(format!("Failed to execute '{name}' on '{interface}': parameter 3 is not of type 'ArrayBuffer'.")));
-                };
-                let source_offset = if arguments.len() > 3 {
-                    self.gl_u32(arguments, 3)? as usize * element
-                } else {
-                    0
-                };
-                let length = if arguments.len() > 4 {
-                    self.gl_u32(arguments, 4)? as usize * element
-                } else {
-                    0
-                };
-                let gl = &mut context.borrow_mut().gl;
-                if source_offset > bytes.len() || source_offset + length > bytes.len() {
-                    gl.error(INVALID_VALUE);
+                let Some(view) = self.gl_view(arguments, 2, name, interface)? else {
+                    gl!().error(INVALID_VALUE);
                     return undefined;
-                }
-                let end = if length == 0 {
-                    bytes.len()
-                } else {
-                    source_offset + length
                 };
-                gl.buffer_sub_data(target, offset, &bytes[source_offset..end]);
+                let buffer = view.buffer.borrow();
+                let bytes = buffer.slice(view.bytes).unwrap_or_default();
+                gl!().buffer_sub_data(target, offset, &bytes);
                 undefined
             }
             "copyBufferSubData" => {
@@ -1190,46 +1207,28 @@ impl ScriptRuntime {
             "getBufferSubData" => {
                 let target = self.gl_u32(arguments, 0)?;
                 let offset = self.gl_i64(arguments, 1)?;
-                let Value::TypedArray(view) = arguments[2].clone() else {
+                if matches!(arguments[2], Value::Bytes(_)) {
                     return Err(self.type_error(format!("Failed to execute '{name}' on '{interface}': parameter 3 is not of type 'ArrayBufferView'.")));
-                };
-                let element = view.borrow().kind.size();
-                let destination_offset = if arguments.len() > 3 {
-                    self.gl_u32(arguments, 3)? as usize * element
-                } else {
-                    0
-                };
-                let length = if arguments.len() > 4 {
-                    self.gl_u32(arguments, 4)? as usize * element
-                } else {
-                    0
-                };
+                }
+                let view = self.gl_view(arguments, 2, name, interface)?;
                 let gl = &mut context.borrow_mut().gl;
                 let Some(id) = gl.data_target(target) else {
                     return undefined;
                 };
-                let view = view.borrow();
-                let range = byte_range(&view);
-                if offset < 0 || destination_offset > range.len() {
+                let Some(view) = view else {
                     gl.error(INVALID_VALUE);
                     return undefined;
-                }
-                let length = if length == 0 {
-                    range.len() - destination_offset
-                } else {
-                    length
                 };
                 let source = &gl.buffers[&id].data;
-                if destination_offset + length > range.len()
-                    || offset as usize + length > source.len()
-                {
+                let bytes = usize::try_from(offset)
+                    .ok()
+                    .and_then(|at| source.get(at..))
+                    .and_then(|tail| tail.get(..view.bytes.len()));
+                let Some(bytes) = bytes else {
                     gl.error(INVALID_VALUE);
                     return undefined;
-                }
-                let start = range.start + destination_offset;
-                view.buffer
-                    .borrow_mut()
-                    .write(start, &source[offset as usize..offset as usize + length]);
+                };
+                view.buffer.borrow_mut().write(view.bytes.start, bytes);
                 undefined
             }
             "blendColor" => {
@@ -3792,30 +3791,16 @@ impl ScriptRuntime {
                 context.borrow_mut().gl.error(INVALID_VALUE);
                 return Ok(Value::Undefined);
             }
-            value @ (Value::Bytes(_) | Value::TypedArray(_) | Value::Object(_)) => {
-                let Some((bytes, element, _)) = Self::view_bytes(value) else {
-                    return Err(self.type_error(format!("Failed to execute '{name}' on '{interface}': parameter 2 is not of type 'ArrayBuffer'.")));
-                };
-                let offset = if arguments.len() > 3 {
-                    self.gl_u32(arguments, 3)? as usize * element
-                } else {
-                    0
-                };
-                let length = if arguments.len() > 4 {
-                    self.gl_u32(arguments, 4)? as usize * element
-                } else {
-                    0
-                };
-                if offset > bytes.len() || offset + length > bytes.len() {
+            Value::Bytes(_) | Value::TypedArray(_) | Value::Object(_) => {
+                let Some(view) = self.gl_view(arguments, 1, name, interface)? else {
                     context.borrow_mut().gl.error(INVALID_VALUE);
                     return Ok(Value::Undefined);
-                }
-                let end = if length == 0 {
-                    bytes.len()
-                } else {
-                    offset + length
                 };
-                bytes[offset..end].to_vec()
+                view.buffer
+                    .borrow()
+                    .slice(view.bytes)
+                    .unwrap_or_default()
+                    .into_owned()
             }
             _ => {
                 let size = self.gl_i64(arguments, 1)?;
@@ -3889,6 +3874,16 @@ impl ScriptRuntime {
         let kind = self.gl_u32(arguments, index + 1)?;
         let source = arguments.get(index + 2).cloned().unwrap_or(Value::Null);
         let source_offset = arguments.get(index + 3).cloned();
+        let required = |gl: &context::Context| {
+            super::texture::pixel_size(format, kind).map_or(0, |(pixel, _)| {
+                gl.unpack.needed(
+                    width.max(0) as u32,
+                    height.max(0) as u32,
+                    depth.max(0) as u32,
+                    pixel,
+                )
+            })
+        };
         // the pixels: bytes from a view, texels from an image source, or nothing
         let pixels = match &source {
             Value::Null | Value::Undefined if !short => Pixels::None,
@@ -3908,7 +3903,9 @@ impl ScriptRuntime {
                     gl.error(INVALID_VALUE);
                     return Ok(Value::Undefined);
                 }
-                Pixels::Bytes(buffer.data[offset as usize..].to_vec())
+                let start = offset as usize;
+                let end = start.saturating_add(required(gl)).min(buffer.data.len());
+                Pixels::Bytes(buffer.data[start..end].to_vec())
             }
             Value::TypedArray(view) if !short => {
                 let view_kind = view.borrow().kind;
@@ -3916,19 +3913,25 @@ impl ScriptRuntime {
                     context.borrow_mut().gl.error(INVALID_OPERATION);
                     return Ok(Value::Undefined);
                 }
-                let (bytes, element, _) =
-                    Self::view_bytes(&source).expect("a typed array has bytes");
                 let offset = match source_offset {
-                    Some(value) => self.coerce_uint32(value)? as usize * element,
+                    Some(value) => self.coerce_uint32(value)? as usize,
                     None => 0,
                 };
-                if offset > bytes.len() {
+                let Some(view) = BufferView::new(&source).and_then(|v| v.select(offset, 0)) else {
                     context.borrow_mut().gl.error(INVALID_VALUE);
                     return Ok(Value::Undefined);
-                }
-                Pixels::Bytes(bytes[offset..].to_vec())
+                };
+                let start = view.bytes.start;
+                let length = required(&context.borrow().gl).min(view.bytes.len());
+                Pixels::Bytes(
+                    view.buffer
+                        .borrow()
+                        .slice(start..start + length)
+                        .unwrap_or_default()
+                        .into_owned(),
+                )
             }
-            Value::Object(_) if !short && Self::view_bytes(&source).is_some() => {
+            Value::Object(_) if !short && BufferView::new(&source).is_some() => {
                 context.borrow_mut().gl.error(INVALID_OPERATION);
                 return Ok(Value::Undefined);
             }
@@ -4054,20 +4057,18 @@ impl ScriptRuntime {
         match &arguments[6] {
             Value::TypedArray(view) => {
                 let element = view.borrow().kind;
-                let offset = if arguments.len() > 7 { self.gl_u32(arguments, 7)? as usize * element.size() } else { 0 };
+                let offset = self.gl_u32(arguments,7)? as usize;
                 if !view_fits(element, kind) {
                     context.borrow_mut().gl.error(INVALID_OPERATION);
                     return Ok(Value::Undefined);
                 }
-                let (mut bytes, _, _) = Self::view_bytes(&arguments[6]).expect("a typed array has bytes");
-                if offset > bytes.len() {
+                let Some(view) = BufferView::new(&arguments[6]).and_then(|v| v.select(offset, 0)) else {
                     context.borrow_mut().gl.error(INVALID_VALUE);
                     return Ok(Value::Undefined);
-                }
-                context.borrow_mut().gl.read_pixels(x, y, width, height, format, kind, &mut bytes[offset..]);
-                let view = view.borrow();
-                let range = byte_range(&view);
-                view.buffer.borrow_mut().write(range.start, &bytes);
+                };
+                let mut buffer = view.buffer.borrow_mut();
+                context.borrow_mut().gl.read_rows(x, y, width, height, format, kind, view.bytes.len(),
+                    |at, row| {buffer.write(view.bytes.start + at, row);});
                 Ok(Value::Undefined)
             }
             Value::Number(_) => {
@@ -4078,11 +4079,11 @@ impl ScriptRuntime {
                     gl.error(INVALID_OPERATION);
                     return Ok(Value::Undefined);
                 }
-                let mut bytes = gl.buffers[&pack].data.clone();
-                if offset as usize > bytes.len() {
+                if offset as usize > gl.buffers[&pack].data.len() {
                     gl.error(INVALID_OPERATION);
                     return Ok(Value::Undefined);
                 }
+                let mut bytes = std::mem::take(&mut gl.buffers.get_mut(&pack).expect("bound").data);
                 gl.read_pixels(x, y, width, height, format, kind, &mut bytes[offset as usize..]);
                 gl.buffers.get_mut(&pack).expect("bound").data = bytes;
                 Ok(Value::Undefined)

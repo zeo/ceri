@@ -2038,6 +2038,24 @@ impl Context {
         kind: u32,
         out: &mut [u8],
     ) {
+        self.read_rows(x, y, width, height, format, kind, out.len(), |at, row| {
+            out[at..at + row.len()].copy_from_slice(row);
+        });
+    }
+
+    // only write the pixels touched by this read, even when another worker shares the view
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_rows(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        kind: u32,
+        available: usize,
+        mut write: impl FnMut(usize, &[u8]),
+    ) {
         if width < 0 || height < 0 {
             self.error(INVALID_VALUE);
             return;
@@ -2087,29 +2105,29 @@ impl Context {
         };
         let (row, _, start) = self.pack.strides(width as u32, height as u32, pixel);
         let needed = self.pack.needed(width as u32, height as u32, 1, pixel);
-        if needed > out.len() {
+        if needed > available {
             self.error(INVALID_OPERATION);
             return;
         }
-        for dy in 0..height {
-            let sy = y + dy;
-            if sy < 0 || sy >= level.height as i32 {
-                continue;
-            }
-            for dx in 0..width {
-                let sx = x + dx;
-                if sx < 0 || sx >= level.width as i32 {
-                    continue;
-                }
-                let at = start + dy as usize * row + dx as usize * pixel;
+        let x0 = x.saturating_neg().max(0);
+        let y0 = y.saturating_neg().max(0);
+        let x1 = width.min((level.width as i32).saturating_sub(x));
+        let y1 = height.min((level.height as i32).saturating_sub(y));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let mut bytes = vec![0; (x1 - x0) as usize * pixel];
+        for dy in y0..y1 {
+            for (dx, dest) in (x0..x1).zip(bytes.chunks_exact_mut(pixel)) {
                 pack_pixel(
-                    level.texel(sx as u32, sy as u32, 0),
+                    level.texel((x + dx) as u32, (y + dy) as u32, 0),
                     source,
                     format,
                     kind,
-                    &mut out[at..at + pixel],
+                    dest,
                 );
             }
+            write(start + dy as usize * row + x0 as usize * pixel, &bytes);
         }
     }
 

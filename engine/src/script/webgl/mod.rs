@@ -1209,6 +1209,103 @@ mod tests {
     }
 
     #[test]
+    fn webgl2_offsets_start_at_the_view_in_units_of_its_elements() {
+        let document = Rc::new(RefCell::new(
+            crate::dom::Document::parse("<body></body>").unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.execute(r##"
+            const gl = document.createElement('canvas').getContext('webgl2');
+            const program = gl.createProgram();
+            function attach(type, code) {
+                const shader = gl.createShader(type);
+                gl.shaderSource(shader, '#version 300 es\n' + code);
+                gl.compileShader(shader);
+                gl.attachShader(program, shader);
+            }
+            attach(gl.VERTEX_SHADER, 'uniform mat3 basis; void main(){ gl_Position = vec4(basis[0],1.); }');
+            attach(gl.FRAGMENT_SHADER, 'precision highp float; uniform vec4 tint; out vec4 color; void main(){ color = tint; }');
+            gl.linkProgram(program);
+            gl.useProgram(program);
+            const tint = gl.getUniformLocation(program, 'tint');
+            const basis = gl.getUniformLocation(program, 'basis');
+            const floats = new Float32Array([0,1,2,3,4,5,6,7,8,9,10,11,12,13]).subarray(2,13);
+            gl.uniform4fv(tint, floats, 3, 4);
+            gl.uniformMatrix3fv(basis, false, floats, 2, 0);
+            const out = [gl.getUniform(program, tint), gl.getUniform(program, basis), gl.getError()];
+            gl.uniform4fv(tint, floats, 8, 4);
+            out.push(gl.getError());
+
+            const t = gl.ARRAY_BUFFER;
+            gl.bindBuffer(t, gl.createBuffer());
+            const data = new Uint16Array([500,15,16,17,18,19,20,600]);
+            gl.bufferData(t, data.subarray(1,7), gl.STATIC_DRAW, 1, 4);
+            gl.bufferSubData(t, 2, data.subarray(1,7), 4, 2);
+            const dst = new Uint16Array(6);
+            gl.getBufferSubData(t, 0, dst, 1, 4);
+            out.push(dst, gl.getError());
+            gl.bufferSubData(t, 2, new DataView(data.buffer, 2, 10), 2, 4);
+            const bytes = new Uint8Array(8);
+            gl.getBufferSubData(t, 0, new DataView(bytes.buffer, 1, 6), 1, 4);
+            out.push(bytes, gl.getError());
+            gl.bufferSubData(t, 0, data, 4294967296, 1);
+            out.push(gl.getError());
+            gl.bufferData(t, data, gl.STATIC_DRAW, 8, 0);
+            out.push(gl.getBufferParameter(t, gl.BUFFER_SIZE), gl.getError());
+            document.body.title = out.join('|');
+        "##).unwrap();
+        let body = document.borrow().body().unwrap();
+        assert_eq!(
+            document.borrow().attribute(body, "title").unwrap(),
+            "5,6,7,8|4,5,6,7,8,9,10,11,12|0|1281|0,16,19,20,19,0|0|0,0,16,0,16,0,0,0|0|1281|0|0"
+        );
+    }
+
+    #[test]
+    fn pixel_transfers_respect_view_bounds_and_preserve_padding() {
+        let document = Rc::new(RefCell::new(
+            crate::dom::Document::parse("<body></body>").unwrap(),
+        ));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+            const gl = document.createElement('canvas').getContext('webgl2');
+            gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            const src = new Uint8Array(64).subarray(5,25);
+            src.set([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16], 3);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, src, 3);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+            const dst = new Uint8Array(30).fill(91);
+            gl.pixelStorei(gl.PACK_ROW_LENGTH, 3);
+            gl.pixelStorei(gl.PACK_SKIP_PIXELS, 1);
+            gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, dst.subarray(2,28), 2);
+            const out = [dst.join(), gl.getError()];
+            gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0);
+            gl.pixelStorei(gl.PACK_ROW_LENGTH, 0);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, src, 3);
+            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, gl.createBuffer());
+            gl.bufferData(gl.PIXEL_PACK_BUFFER, 32, gl.STREAM_READ);
+            gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 8);
+            gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 8, dst, 4, 8);
+            out.push(dst.subarray(4,12), gl.getError());
+            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+            gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, dst.subarray(2,18), 1);
+            out.push(gl.getError());
+            document.body.title = out.join('|');
+        "#,
+            )
+            .unwrap();
+        let body = document.borrow().body().unwrap();
+        assert_eq!(
+            document.borrow().attribute(body, "title").unwrap(),
+            "91,91,91,91,91,91,91,91,1,2,3,4,5,6,7,8,91,91,91,91,9,10,11,12,13,14,15,16,91,91|0|1,2,3,4,0,0,0,0|0|1282"
+        );
+    }
+
+    #[test]
     fn script_draws_reads_back_and_shares_webgl_pixels() {
         let document = crate::dom::Document::parse(r#"<canvas id="c" width="4" height="4"></canvas><canvas id="d" width="4" height="4"></canvas><p id="out"></p>"#).expect("document should parse");
         let document = Rc::new(RefCell::new(document));
