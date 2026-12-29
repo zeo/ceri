@@ -896,7 +896,7 @@ impl<'d> TreeBuilder<'d> {
         self.attach(place, id);
         let mut target = id;
         if tag == Tag::Template {
-            target = self.document.allocate(NodeKind::Fragment);
+            target = self.document.allocate_inner(NodeKind::Fragment, false);
             self.document.template_contents.insert(id, target);
             self.saw_shadow_template |= self
                 .document

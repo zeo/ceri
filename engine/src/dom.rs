@@ -3025,9 +3025,8 @@ impl Document {
         if self.element(host).is_none() || self.shadow_roots.contains_key(&host) {
             return None;
         }
-        let root = self.allocate(NodeKind::Fragment);
+        let root = self.allocate_inner(NodeKind::Fragment, false);
         self.selector_version = next_stamp();
-        self.orphans.retain(|&orphan| orphan != root);
         self.shadow_roots.insert(host, root);
         self.shadow_hosts.insert(root, (host, open));
         self.data_mut(host)?.hosts = true;
@@ -3412,8 +3411,7 @@ impl Document {
         if self.element(id)?.name != "template" {
             return None;
         }
-        let content = self.allocate(NodeKind::Fragment);
-        self.orphans.retain(|&orphan| orphan != content);
+        let content = self.allocate_inner(NodeKind::Fragment, false);
         self.template_contents.insert(id, content);
         Some(content)
     }
@@ -5897,7 +5895,7 @@ mod tests {
             .expect("fragment");
         let template = document.children(fragment)[1];
         let content = document.template_content(template).unwrap();
-        assert_eq!(document.take_orphans(), vec![other, fragment, content]);
+        assert_eq!(document.take_orphans(), vec![other, fragment]);
         assert_eq!(document.text_content(content), "c");
     }
 

@@ -24704,6 +24704,54 @@ mod tests {
     }
 
     #[test]
+    fn template_contents_live_and_die_with_their_owners() {
+        let doc = document(r#"<main id="mount"></main>"#);
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime
+            .execute(
+                r#"
+            const mount = document.getElementById('mount');
+            mount.innerHTML = '<template><i>card</i><template><b>nested</b></template></template>';
+            const shadow = mount.attachShadow({mode:'open'});
+            shadow.innerHTML = '<template><span>inside</span></template>';
+        "#,
+            )
+            .unwrap();
+        let (template, content, nested) = {
+            let doc = doc.borrow();
+            let mount = doc.find_element_by_id("mount").unwrap();
+            let template = doc.children(mount)[0];
+            let content = doc.template_content(template).unwrap();
+            let children = doc.children(content);
+            assert_eq!(children.len(), 2);
+            (
+                template,
+                content,
+                doc.template_content(children[1]).unwrap(),
+            )
+        };
+        runtime.node_ceiling = 0;
+        runtime.relieve_memory();
+        assert!(doc.borrow().contains(content) && doc.borrow().contains(nested));
+        runtime
+            .execute(
+                r#"
+            const copy = document.importNode(mount.firstChild.content, true);
+            if (copy.firstChild.textContent !== 'card') throw new Error('copy');
+            if (copy.lastChild.content.textContent !== 'nested') throw new Error('nested');
+            if (shadow.firstChild.content.textContent !== 'inside') throw new Error('shadow');
+            mount.firstChild.remove();
+        "#,
+            )
+            .unwrap();
+        runtime.node_ceiling = 0;
+        runtime.relieve_memory();
+        for node in [template, content, nested] {
+            assert!(!doc.borrow().contains(node));
+        }
+    }
+
+    #[test]
     fn detached_inner_html_keeps_root_listeners_and_drops_replaced_descendants() {
         let document = document(
             r#"<main id="mount"><section id="gone"><button id="old">old</button></section><p id="status">idle</p></main>"#,
