@@ -101,6 +101,11 @@ pub(super) enum OffscreenMember {
     TransferToImageBitmap,
 }
 
+pub(super) struct Offscreen {
+    pub(super) element: ElementHandle,
+    pub(super) target: u32,
+}
+
 pub(super) struct OffscreenInterfaces {
     prototype: ObjectHandle,
 }
@@ -170,7 +175,7 @@ impl ScriptRuntime {
     pub(super) fn offscreen_element(value: &Value) -> Option<ElementHandle> {
         match value {
             Value::Object(object) => match &object.borrow().class {
-                ObjectClass::Offscreen(handle) => Some(handle.clone()),
+                ObjectClass::Offscreen(canvas) => Some(canvas.element.clone()),
                 _ => None,
             },
             _ => None,
@@ -266,11 +271,10 @@ impl ScriptRuntime {
             document.set_attribute(node, "height", height.to_string());
             node
         };
-        let handle = self.node_handle(node);
-        let object = new_object(JsObject::with_prototype(
-            Some(prototype),
-            ObjectClass::Offscreen(handle),
-        ));
+        let element = self.node_handle(node);
+        let object = self.new_target_with_class(prototype, |target| {
+            ObjectClass::Offscreen(Rc::new(Offscreen { element, target }))
+        });
         (node, Value::Object(object))
     }
 
@@ -478,6 +482,38 @@ mod tests {
     fn page(html: &str) -> ScriptRuntime {
         let document = crate::dom::Document::parse(html).expect("document should parse");
         ScriptRuntime::new(Rc::new(RefCell::new(document)))
+    }
+
+    #[test]
+    fn offscreen_canvases_receive_their_own_events_and_webgl_notifications() {
+        let mut runtime = page("");
+        runtime.execute(r#"
+            const c = new OffscreenCanvas(2, 2);
+            const other = new OffscreenCanvas(1, 1);
+            const seen = [c instanceof EventTarget, c.oncontextlost === null];
+            c.oncontextlost = function(e) { seen.push(this === c && e.target === c); };
+            c.addEventListener("contextlost", () => seen.push("once"), {once: true});
+            const removed = () => seen.push("removed");
+            c.addEventListener("contextlost", removed);
+            c.removeEventListener("contextlost", removed);
+            other.dispatchEvent(new Event("contextlost"));
+            c.dispatchEvent(new Event("contextlost"));
+            c.dispatchEvent(new Event("contextlost"));
+            const ext = c.getContext("webgl2").getExtension("WEBGL_lose_context");
+            c.addEventListener("webglcontextlost", e => {
+                seen.push(e instanceof WebGLContextEvent, e.target === c, e.cancelable, e.statusMessage === "");
+                e.preventDefault();
+                ext.restoreContext();
+            });
+            c.addEventListener("webglcontextrestored", e => seen.push(e.type, e.currentTarget === c, e.cancelable));
+            ext.loseContext();
+            seen.push("queued");
+        "#).unwrap();
+        runtime.advance_time(10).unwrap();
+        assert_eq!(
+            runtime.evaluate_script("seen.join()").unwrap(),
+            "true,true,true,once,true,queued,true,true,true,true,webglcontextrestored,true,false"
+        );
     }
 
     #[test]

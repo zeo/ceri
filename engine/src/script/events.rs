@@ -262,6 +262,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         ],
     },
     EventInterface {
+        name: "WebGLContextEvent",
+        parent: "Event",
+        members: &[("statusMessage", Text)],
+    },
+    EventInterface {
         name: "CloseEvent",
         parent: "Event",
         members: &[("wasClean", Flag), ("code", Number(0.0)), ("reason", Text)],
@@ -602,6 +607,7 @@ impl Listener {
 pub(super) fn object_target(object: &ObjectHandle) -> Option<u32> {
     match object.borrow().class {
         ObjectClass::EventTarget(id) => Some(id),
+        ObjectClass::Offscreen(ref canvas) => Some(canvas.target),
         _ => None,
     }
 }
@@ -1216,6 +1222,7 @@ impl ScriptRuntime {
             }
             Value::Object(object) => match object.borrow().class {
                 ObjectClass::EventTarget(id) => Some(ListenerTarget::Object(id)),
+                ObjectClass::Offscreen(ref canvas) => Some(ListenerTarget::Object(canvas.target)),
                 ObjectClass::WebCodecs(ref inner) => {
                     inner.event_target_id().map(ListenerTarget::Object)
                 }
@@ -1264,12 +1271,17 @@ impl ScriptRuntime {
 
     // a fresh object that can hold listeners, with the given prototype
     pub(super) fn new_event_target(&mut self, prototype: ObjectHandle) -> ObjectHandle {
+        self.new_target_with_class(prototype, ObjectClass::EventTarget)
+    }
+
+    pub(super) fn new_target_with_class(
+        &mut self,
+        prototype: ObjectHandle,
+        class: impl FnOnce(u32) -> ObjectClass,
+    ) -> ObjectHandle {
         self.next_event_target += 1;
         let id = self.next_event_target;
-        let object = new_object(JsObject::with_prototype(
-            Some(prototype),
-            ObjectClass::EventTarget(id),
-        ));
+        let object = new_object(JsObject::with_prototype(Some(prototype), class(id)));
         self.event_targets.insert(id, object.downgrade());
         object
     }

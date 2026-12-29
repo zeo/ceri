@@ -2707,7 +2707,10 @@ impl Tracer {
                     self.trace_value(arg);
                 }
             }
-            ObjectClass::Offscreen(handle) => self.trace_element(handle),
+            ObjectClass::Offscreen(canvas) => {
+                self.trace_target(canvas.target);
+                self.trace_element(&canvas.element);
+            }
             ObjectClass::Navigation(record) => self.mark_object(record.1.clone()),
             ObjectClass::Gamepad(record) => record.trace(self),
             ObjectClass::CryptoKey(key) => key.trace(self),

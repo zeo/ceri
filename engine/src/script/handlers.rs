@@ -77,6 +77,7 @@ const HANDLERS: &[(&str, &[&str])] = &[
     ("NavigationHistoryEntry", &["ondispose"]),
     ("Notification", &["onclick", "onshow", "onerror", "onclose"]),
     ("OfflineAudioContext", &["oncomplete"]),
+    ("OffscreenCanvas", &["oncontextlost", "oncontextrestored"]),
     ("Performance", &["onresourcetimingbufferfull"]),
     ("PermissionStatus", &["onchange"]),
     ("PictureInPictureWindow", &["onresize"]),

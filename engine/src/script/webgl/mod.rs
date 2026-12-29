@@ -19,6 +19,7 @@ use std::rc::Weak;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum GlMember {
+    ContextEvent(bool),
     // an index into METHODS
     Method(u16),
     Canvas,
@@ -85,7 +86,6 @@ pub(crate) struct Options {
 pub(crate) struct GlContext {
     pub(crate) gl: Context,
     canvas: Value,
-    node: NodeId,
     options: Options,
     // the script object of each live WebGL object, so a binding query returns the same one
     wrappers: HashMap<u32, ObjectHandle>,
@@ -852,7 +852,6 @@ impl ScriptRuntime {
         let context = Rc::new(RefCell::new(GlContext {
             gl,
             canvas,
-            node,
             options,
             wrappers: HashMap::default(),
             extensions: HashMap::default(),
@@ -990,6 +989,19 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         let object = Self::webgl_of(&this);
         match member {
+            GlMember::ContextEvent(lost) => {
+                if let Some(target) = self.listener_target(&arguments[0]) {
+                    let name = if lost {
+                        "webglcontextlost"
+                    } else {
+                        "webglcontextrestored"
+                    };
+                    let event =
+                        self.new_event("WebGLContextEvent", name.into(), false, lost, false, true);
+                    self.dispatch(&event, target)?;
+                }
+                return Ok(Value::Undefined);
+            }
             GlMember::InfoName | GlMember::InfoSize | GlMember::InfoType => {
                 let Some(GlObject::Info { name, size, kind }) = object.as_deref() else {
                     return Err(self.type_error("Illegal invocation"));
@@ -1099,7 +1111,7 @@ impl ScriptRuntime {
         context: &Rc<RefCell<GlContext>>,
         lose: bool,
     ) -> Result<Value, ScriptError> {
-        let node = {
+        let canvas = {
             let mut state = context.borrow_mut();
             if state.gl.lost == lose {
                 state.gl.error(INVALID_OPERATION);
@@ -1125,18 +1137,12 @@ impl ScriptRuntime {
                 );
                 state.extensions.clear();
             }
-            matches!(state.canvas, Value::Element(_)).then_some(state.node)
+            state.canvas.clone()
         };
-        if let Some(node) = node {
-            self.dispatch_node_event(
-                node,
-                if lose {
-                    "webglcontextlost"
-                } else {
-                    "webglcontextrestored"
-                },
-            )?;
-        }
+        self.schedule_callback(
+            Value::builtin(Builtin::native(Native::WebGl(GlMember::ContextEvent(lose)))),
+            vec![canvas],
+        );
         Ok(Value::Undefined)
     }
 }

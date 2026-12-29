@@ -317,7 +317,7 @@ pub(super) enum ObjectClass {
     DisplayNames(Rc<super::displaynames::DisplayOptions>),
     DurationFormat(Rc<super::durationformat::DurationOptions>),
     // an OffscreenCanvas and the canvas element it keeps alive
-    Offscreen(super::ElementHandle),
+    Offscreen(Rc<super::offscreen::Offscreen>),
     Canvas2d(Rc<super::canvas::Context2d>),
     // an ElementInternals or CustomStateSet and the custom element it belongs to, held weakly
     // as the element usually keeps its internals in a property of its own

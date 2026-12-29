@@ -15881,11 +15881,11 @@ fn clone_object_class(
             context.has_shared_or_cycle = true;
             CloneValue::Handed(index)
         }
-        ObjectClass::Offscreen(handle) => {
+        ObjectClass::Offscreen(offscreen) => {
             let index = context
                 .canvases
                 .iter()
-                .position(|canvas| *canvas == handle.id)
+                .position(|canvas| *canvas == offscreen.element.id)
                 .ok_or_else(|| {
                     data_clone_error(
                         "An OffscreenCanvas could not be cloned because it was not transferred.",

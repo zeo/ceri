@@ -1522,7 +1522,6 @@ struct IntlHostIntrinsics {
     locales: super::locale::LocaleInterfaces,
     display_names: super::displaynames::DisplayInterfaces,
     duration_formats: super::durationformat::DurationInterfaces,
-    offscreen: super::offscreen::OffscreenInterfaces,
     url_patterns: super::urlpattern::PatternInterfaces,
     xpath: super::xpath::XPathInterfaces,
     disposables: super::disposables::DisposableInterfaces,
@@ -1565,6 +1564,7 @@ struct PlatformWebApiIntrinsics {
     wasm: super::wasm_api::WasmInterfaces,
     webgpu: super::webgpu::WebGpuInterfaces,
     webcodecs: super::webcodecs::WebCodecsInterfaces,
+    offscreen: super::offscreen::OffscreenInterfaces,
     indexed_db: super::indexeddb::Prototypes,
     caches: super::caches::Prototypes,
     media_recorder: super::mediarecorder::MediaRecorderInterfaces,
@@ -3305,7 +3305,6 @@ fn init_intl_and_hosts(
     let locales = super::locale::create(build, object_prototype, &intl);
     let display_names = super::displaynames::create(build, object_prototype, &intl);
     let duration_formats = super::durationformat::create(build, object_prototype, &intl);
-    let offscreen = super::offscreen::create(build, object_prototype, globals);
     let url_patterns = super::urlpattern::create(build, object_prototype, globals);
     let xpath = super::xpath::create(build, object_prototype, globals);
     let (disposables, disposable_globals) = super::disposables::create(build, object_prototype);
@@ -3341,7 +3340,6 @@ fn init_intl_and_hosts(
         locales,
         display_names,
         duration_formats,
-        offscreen,
         url_patterns,
         xpath,
         disposables,
@@ -3478,6 +3476,7 @@ fn init_platform_web_apis(
     let mse = super::media::mse::create(build, event_target_prototype, object_prototype, globals);
     let wasm = super::wasm_api::create(build, object_prototype, error_prototype, error, globals);
     let webgpu = super::webgpu::create(build, object_prototype, globals);
+    let offscreen = super::offscreen::create(build, event_target_prototype, globals);
     let webcodecs =
         super::webcodecs::create(build, object_prototype, event_target_prototype, globals);
     let caches = super::caches::create(build, object_prototype, globals);
@@ -3505,6 +3504,7 @@ fn init_platform_web_apis(
         mse,
         wasm,
         webgpu,
+        offscreen,
         webcodecs,
         indexed_db,
         caches,
@@ -3749,7 +3749,7 @@ fn create_intrinsics_inner(
         locales: intl.locales,
         display_names: intl.display_names,
         duration_formats: intl.duration_formats,
-        offscreen: intl.offscreen,
+        offscreen: platform.offscreen,
         url_patterns: intl.url_patterns,
         xpath: intl.xpath,
         typed_om: prim.typed_om,
