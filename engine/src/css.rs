@@ -21009,6 +21009,10 @@ impl Selector {
     }
 
     // the class and attribute blooms that every element one of the selectors matches holds
+    pub(crate) fn subject_tag(&self) -> Option<&str> {
+        self.parts.last()?.compound.tag.as_deref()
+    }
+
     pub(crate) fn subject_id(&self) -> Option<&str> {
         self.parts.last()?.compound.id.as_deref()
     }

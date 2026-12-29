@@ -4413,11 +4413,8 @@ impl Document {
         lists
     }
 
-    pub fn find_element_by_id(&self, id: &str) -> Option<NodeId> {
-        if id.is_empty() {
-            return None;
-        }
-        let ids = self.element_ids.get_or_init(|| {
+    fn element_id_index(&self) -> &ElementIds {
+        self.element_ids.get_or_init(|| {
             let mut ids = ElementIds::default();
             for (i, slot) in self.slots.iter().enumerate() {
                 if let Some(NodeKind::Element(element)) = slot.node.as_ref().map(|node| &node.kind)
@@ -4430,7 +4427,14 @@ impl Document {
                 }
             }
             ids
-        });
+        })
+    }
+
+    pub fn find_element_by_id(&self, id: &str) -> Option<NodeId> {
+        if id.is_empty() {
+            return None;
+        }
+        let ids = self.element_id_index();
         let nodes = ids.0.get(id)?;
         let root = self.root();
         let mut matches = nodes
@@ -4595,6 +4599,9 @@ impl Document {
         let selectors = crate::css::Selector::parse_list(selector).ok()?;
         let state = crate::css::StyleState::default();
         let _query = crate::css::sibling_query();
+        if let Some(nodes) = self.indexed_matches(scope, &selectors, &state) {
+            return nodes.first().copied();
+        }
         self.matching_within(scope, &selectors, &state).next()
     }
 
@@ -4606,6 +4613,9 @@ impl Document {
         let selectors = crate::css::Selector::parse_list(selector).ok()?;
         let state = crate::css::StyleState::default();
         let _query = crate::css::sibling_query();
+        if let Some(nodes) = self.indexed_matches(scope, &selectors, &state) {
+            return Some(nodes.to_vec());
+        }
         Some(self.matching_within(scope, &selectors, &state).collect())
     }
 
@@ -4630,10 +4640,14 @@ impl Document {
     ) -> Option<&[NodeId]> {
         let [selector] = selectors else { return None };
         let id = selector.subject_id()?;
-        let ids = self.element_ids.get()?;
         if id.is_empty() || self.quirks_documents.contains(&self.root()) {
             return None;
         }
+        let ids = if scope == self.root() {
+            self.element_id_index()
+        } else {
+            self.element_ids.get()?
+        };
         let nodes = ids.0.get(id).map_or(&[][..], Vec::as_slice);
         match nodes {
             [node]
@@ -4654,10 +4668,15 @@ impl Document {
         selectors: &'a [crate::css::Selector],
         state: &'a crate::css::StyleState,
     ) -> impl Iterator<Item = NodeId> + 'a {
+        let tag = match selectors {
+            [selector] => selector.subject_tag(),
+            _ => None,
+        };
         let (classes, attributes) = crate::css::Selector::blooms_of_any(selectors);
         self.descendants(scope).filter(move |&node| {
             self.element(node).is_some_and(|element| {
-                element.class_bloom() & classes == classes
+                tag.is_none_or(|tag| element.name == tag)
+                    && element.class_bloom() & classes == classes
                     && element.attr_bloom() & attributes == attributes
             }) && self.matches_selectors_in(node, selectors, state)
         })
@@ -5654,6 +5673,43 @@ mod tests {
             document.attribute(button, "style"),
             Some("background-color: #fff")
         );
+    }
+
+    #[test]
+    fn document_id_queries_index_misses_and_keep_tree_order_after_edits() {
+        let mut document =
+            Document::parse("<!doctype html><main><i id=first></i><b id=last></b></main>").unwrap();
+        let main = document.find_element_by_selector("main").unwrap();
+        assert!(
+            document
+                .find_element_by_selector_within(main, "#missing")
+                .is_none()
+        );
+        assert!(document.element_ids.get().is_none());
+        assert!(document.find_element_by_selector("#missing").is_none());
+        assert!(document.element_ids.get().is_some());
+        let first = document.find_element_by_selector("main > i#first").unwrap();
+        let last = document.find_element_by_selector("#last").unwrap();
+        assert!(document.find_element_by_selector("b#first").is_none());
+        assert!(
+            document
+                .find_element_by_selector_within(first, "#first")
+                .is_none()
+        );
+
+        assert!(document.set_attribute(last, "id", "first".into()));
+        assert_eq!(
+            document.find_elements_by_selector("#first").unwrap(),
+            [first, last]
+        );
+        document.append_child(main, first).unwrap();
+        assert_eq!(document.find_element_by_selector("#first"), Some(last));
+        document.remove_attribute(last, "id");
+        assert_eq!(
+            document.find_elements_by_selector("#first").unwrap(),
+            [first]
+        );
+        assert!(document.find_element_by_selector("#last").is_none());
     }
 
     #[test]
