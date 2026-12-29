@@ -7087,15 +7087,26 @@ fn parse_mp4_trak(
     }))
 }
 
+#[derive(Default)]
+struct DecodeTimes {
+    video: Vec<i64>,
+    audio: Vec<i64>,
+}
+
+struct Mp4Fragment<'a> {
+    video: &'a mut Vec<EncodedVideoChunk>,
+    audio: &'a mut Vec<EncodedAudioChunk>,
+    duration: &'a mut u64,
+    decode: Option<&'a mut DecodeTimes>,
+}
+
 #[cfg_attr(debug_assertions, inline(never))]
 fn parse_mp4_moof(
     moof_offset: usize,
     moof_body: &[u8],
     full_file: &[u8],
     tracks: &mut std::collections::HashMap<u32, Mp4FragmentTrackState>,
-    video_chunks: &mut Vec<EncodedVideoChunk>,
-    audio_chunks: &mut Vec<EncodedAudioChunk>,
-    movie_duration_us: &mut u64,
+    mut output: Mp4Fragment<'_>,
 ) -> Result<(), String> {
     let moof_boxes = iter_mp4_boxes(moof_body)?;
     let mut implicit_data_offset = moof_offset as u64;
@@ -7183,7 +7194,7 @@ fn parse_mp4_moof(
                 | (u32::from(trun.body[2]) << 8)
                 | u32::from(trun.body[3]);
             let sample_count = read_be_u32(trun.body, 4)? as usize;
-            let total_so_far = video_chunks.len().saturating_add(audio_chunks.len());
+            let total_so_far = output.video.len().saturating_add(output.audio.len());
             if sample_count > MAX_DEMUX_SAMPLES
                 || total_so_far.saturating_add(sample_count) > MAX_DEMUX_SAMPLES
             {
@@ -7268,18 +7279,31 @@ fn parse_mp4_moof(
                     .ok_or_else(|| "mp4 fragment sample extends past end of file".to_string())?;
                 let pts_us = ticks_to_us(track.dts_ticks.saturating_add(cts), track.timescale)
                     .saturating_add(track.edit_offset_us);
+                if let Some(times) = &mut output.decode {
+                    let dts = if cts == 0 {
+                        pts_us
+                    } else {
+                        ticks_to_us(track.dts_ticks, track.timescale)
+                            .saturating_add(track.edit_offset_us)
+                    };
+                    if track.is_video {
+                        times.video.push(dts);
+                    } else {
+                        times.audio.push(dts);
+                    }
+                }
                 let dur_us = ticks_to_us(i64::from(dur), track.timescale).max(0) as u64;
                 track.dts_ticks = track.dts_ticks.saturating_add(i64::from(dur));
                 cursor = cursor
                     .checked_add(u64::from(size))
                     .ok_or_else(|| "mp4 fragment data cursor overflow".to_string())?;
-                *movie_duration_us =
-                    (*movie_duration_us).max((pts_us.max(0) as u64).saturating_add(dur_us));
+                *output.duration =
+                    (*output.duration).max((pts_us.max(0) as u64).saturating_add(dur_us));
                 let data = MediaBytes::from(full_file[start..end].to_vec());
                 if track.is_video {
                     // iso 14496-12 sample_flags: bit 16 is non-sync, bits 24..25 == 1 means depends-on-others
                     let is_key = (sflags & 0x0001_0000) == 0 && ((sflags >> 24) & 0x03) != 1;
-                    video_chunks.push(EncodedVideoChunk {
+                    output.video.push(EncodedVideoChunk {
                         kind: if is_key {
                             EncodedChunkKind::Key
                         } else {
@@ -7290,7 +7314,7 @@ fn parse_mp4_moof(
                         data,
                     });
                 } else {
-                    audio_chunks.push(EncodedAudioChunk {
+                    output.audio.push(EncodedAudioChunk {
                         kind: EncodedChunkKind::Key,
                         timestamp_us: pts_us,
                         duration_us: Some(dur_us),
@@ -7320,9 +7344,12 @@ fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
             moof.body,
             bytes,
             &mut tracks,
-            &mut media.video_chunks,
-            &mut media.audio_chunks,
-            &mut media.duration_us,
+            Mp4Fragment {
+                video: &mut media.video_chunks,
+                audio: &mut media.audio_chunks,
+                duration: &mut media.duration_us,
+                decode: None,
+            },
         )?;
     }
     Ok(media)
