@@ -1115,13 +1115,22 @@ impl ScriptRuntime {
                         _ => 0,
                     };
                     set("button", Value::Number(f64::from(button)));
-                    set("which", Value::Number(f64::from(button + 1)));
+                    let which = match event_type {
+                        "mousemove" if pointer.buttons == 0 => 0,
+                        "mousemove" => pointer.button + 1,
+                        _ => button + 1,
+                    };
+                    set("which", Value::Number(f64::from(which)));
                     set("buttons", Value::Number(f64::from(pointer.buttons)));
                     let detail = click_detail_for(event_type, self.click_detail);
                     set("detail", Value::Number(f64::from(detail)));
                     if interface == "PointerEvent" {
                         set("pointerId", Value::Number(1.0));
                         set("pointerType", Value::String("mouse".into()));
+                        set(
+                            "pressure",
+                            Value::Number(if pointer.buttons == 0 { 0.0 } else { 0.5 }),
+                        );
                         set("isPrimary", Value::Bool(true));
                     }
                     if interface == "WheelEvent" {

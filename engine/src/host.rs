@@ -76,6 +76,25 @@ fn button_mask(button: PointerButton) -> u8 {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct PointerMoves {
+    initial: u8,
+}
+
+impl PointerMoves {
+    pub fn replaceable(&mut self, event: &InputEvent) -> bool {
+        match event {
+            // let gestures cross the drag threshold and establish direction before folding moves
+            InputEvent::PointerDown { .. } => self.initial = 2,
+            InputEvent::PointerUp { .. } => self.initial = 0,
+            InputEvent::PointerMove { .. } if self.initial > 0 => self.initial -= 1,
+            InputEvent::PointerMove { .. } => return true,
+            _ => {}
+        }
+        false
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     Resize(Size),
@@ -1595,6 +1614,7 @@ fn run_live_engine_worker(
     // when those scripts last gave the window a turn, and whether a frame came since
     let mut turn_ended: Option<Instant> = None;
     let mut shown = false;
+    let mut moves = PointerMoves::default();
     while !interrupt::closing() {
         let frame = Duration::from_millis(host.browser.frame_interval());
         // timers, frame callbacks, css animations and the window asking again as each frame
@@ -1673,7 +1693,7 @@ fn run_live_engine_worker(
                 .or_else(|| commands.try_recv().ok())
         };
         let mut command = match command {
-            Some(mut command) if is_pointer_move(&command) => {
+            Some(mut command) if foldable_move(&command, &mut moves) => {
                 while let Some(next) = next() {
                     if let Some(next) = fold_command(&mut command, next) {
                         held = Some(next);
@@ -2210,6 +2230,13 @@ fn is_resize(command: &EngineWorkerCommand) -> bool {
             ..
         }
     )
+}
+
+fn foldable_move(command: &EngineWorkerCommand, moves: &mut PointerMoves) -> bool {
+    let EngineWorkerCommand::Input { event, .. } = command else {
+        return false;
+    };
+    moves.replaceable(event) || matches!(event, InputEvent::PointerMotion { .. })
 }
 
 fn is_pointer_move(command: &EngineWorkerCommand) -> bool {
@@ -9760,6 +9787,53 @@ b
             resume.send(()).unwrap();
             wait_for_exit(alive);
         }
+    }
+
+    #[test]
+    fn a_drag_behind_a_busy_script_keeps_the_start_and_latest_positions() {
+        let (mut worker, started) = page_running_script(true);
+        worker
+            .evaluate(format!(
+                r#"
+            window.positions=[];
+            for(const type of ['pointermove','pointerdown','pointerup','mousemove']) {{
+                window.addEventListener(type, e=>positions.push(
+                    [e.type,e.clientX,e.buttons,e.pressure,e.which].join(':')
+                ));
+            }}
+            {SIGNAL_START}
+        "#
+            ))
+            .unwrap();
+        let resume = started
+            .recv_timeout(Duration::from_secs(8))
+            .expect("script started");
+        let (y, button) = (23., PointerButton::Primary);
+        worker
+            .input(InputEvent::PointerDown { x: 15., y, button })
+            .unwrap();
+        for x in [24., 38., 57., 78.] {
+            worker.input(InputEvent::PointerMove { x, y }).unwrap();
+        }
+        worker
+            .input(InputEvent::PointerUp { x: 78., y, button })
+            .unwrap();
+        for x in [80., 91.] {
+            worker.input(InputEvent::PointerMove { x, y }).unwrap();
+        }
+        resume.send(()).unwrap();
+        let got = worker_script(&mut worker, "positions.join('|')");
+        assert_eq!(
+            got,
+            concat!(
+                "pointerdown:15:1:0.5:1|",
+                "pointermove:24:1:0.5:0|mousemove:24:1::1|",
+                "pointermove:38:1:0.5:0|mousemove:38:1::1|",
+                "pointermove:78:1:0.5:0|mousemove:78:1::1|",
+                "pointerup:78:0:0:1|pointermove:91:0:0:0|mousemove:91:0::0"
+            )
+        );
+        worker.shutdown();
     }
 
     #[test]
