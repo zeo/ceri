@@ -7,7 +7,7 @@ use crate::navigation::{
 use crate::paint::Canvas;
 pub use crate::script::KeyModifiers;
 use crate::script::{Incoming, PauseSource};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,7 @@ mod automation;
 pub(crate) mod between;
 pub mod gpu;
 pub mod image_decoder;
+pub(crate) mod interrupt;
 pub mod pdf;
 #[cfg(all(target_os = "windows", feature = "windowed"))]
 pub(crate) mod uia;
@@ -931,8 +932,28 @@ pub(crate) enum EngineWorkerCommand {
         payload: String,
     },
     Inspector(crate::devtools::Inbound),
-    ConfirmClose(Box<dyn FnOnce(bool) + Send>),
+    ConfirmClose {
+        request_id: u64,
+        answer: Box<dyn FnOnce(bool) + Send>,
+    },
+    StopLoading {
+        request_id: u64,
+    },
     Shutdown,
+}
+
+impl EngineWorkerCommand {
+    fn interrupt(&self) -> Option<u64> {
+        match *self {
+            Self::Navigate { request_id, .. }
+            | Self::GoBack { request_id }
+            | Self::GoForward { request_id }
+            | Self::Reload { request_id }
+            | Self::ConfirmClose { request_id, .. }
+            | Self::StopLoading { request_id } => Some(request_id),
+            _ => None,
+        }
+    }
 }
 
 struct WorkerThreadGuard {
@@ -960,9 +981,10 @@ fn worker_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 pub struct EngineWorker {
+    interrupt: Arc<interrupt::Interrupt>,
     commands: SyncSender<EngineWorkerCommand>,
     events: Receiver<EngineWorkerEvent>,
-    next_request_id: u64,
+    next_request_id: Cell<u64>,
     // the window's entry in the devtools target list, while devtools are served
     _devtools: Option<crate::devtools::Registration>,
     accessibility: Arc<a11y::SharedAccessibility>,
@@ -981,6 +1003,8 @@ impl EngineWorker {
         let worker_a11y = accessibility.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let worker_alive = alive.clone();
+        let interrupt = Arc::new(interrupt::Interrupt::default());
+        let signal = interrupt.clone();
         thread::Builder::new()
             .name("ceri-engine".to_string())
             .stack_size(ENGINE_STACK)
@@ -998,6 +1022,9 @@ impl EngineWorker {
                             return;
                         }
                     };
+                    if browser.is_web_mode() {
+                        signal.watch();
+                    }
                     let _ = ready.send(Ok(()));
                     let mut host = EngineHost::new(browser, viewport);
                     run_engine_worker(&mut host, command_receiver, events, worker_a11y);
@@ -1013,7 +1040,8 @@ impl EngineWorker {
             Ok(Ok(())) => Ok(Self {
                 commands,
                 events: event_receiver,
-                next_request_id: 1,
+                next_request_id: Cell::new(1),
+                interrupt,
                 _devtools: None,
                 accessibility,
                 alive,
@@ -1057,6 +1085,8 @@ impl EngineWorker {
             .map(|registration| registration.id.clone());
         let alive = Arc::new(AtomicBool::new(true));
         let worker_alive = alive.clone();
+        let interrupt = Arc::new(interrupt::Interrupt::default());
+        let signal = interrupt.clone();
         let worker = thread::Builder::new()
             .name("ceri-engine".to_string())
             .stack_size(ENGINE_STACK)
@@ -1081,6 +1111,9 @@ impl EngineWorker {
                     let wakes = Arc::new(Wakes::default());
                     let waking = wakes.clone();
                     browser.set_waker(Arc::new(move || waking.send(&wake)));
+                    if browser.is_web_mode() {
+                        signal.watch();
+                    }
                     let _ = ready.send(Ok(()));
                     let mut host = EngineHost::new(browser, viewport);
                     run_live_engine_worker(
@@ -1127,7 +1160,8 @@ impl EngineWorker {
             Ok(Ok(())) => Ok(Self {
                 commands,
                 events: event_receiver,
-                next_request_id: 1,
+                next_request_id: Cell::new(1),
+                interrupt,
                 _devtools: devtools,
                 accessibility,
                 alive,
@@ -1307,28 +1341,48 @@ impl EngineWorker {
             .map_err(|_| "engine worker stopped".to_string())
     }
 
+    pub fn stop_loading(&self) {
+        let request_id = self.next_request();
+        if self
+            .queue(EngineWorkerCommand::StopLoading { request_id })
+            .is_err()
+        {
+            self.interrupt.stop_current();
+        }
+    }
+
     // ends the worker once the page has heard that it is closed; the flag clears when it has
     pub fn shutdown(self) -> Arc<AtomicBool> {
+        self.interrupt.request(u64::MAX);
         let _ = self.commands.try_send(EngineWorkerCommand::Shutdown);
         self.alive
     }
 
     // asks the page whether it may be closed; the answer comes on the worker's thread
     pub fn confirm_close(&self, answer: impl FnOnce(bool) + Send + 'static) -> Result<(), String> {
-        self.queue(EngineWorkerCommand::ConfirmClose(Box::new(answer)))
+        self.queue(EngineWorkerCommand::ConfirmClose {
+            request_id: self.next_request(),
+            answer: Box::new(answer),
+        })
     }
 
     fn queue(&self, command: EngineWorkerCommand) -> Result<(), String> {
+        let interrupt = command.interrupt();
         match self.commands.try_send(command) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(id) = interrupt {
+                    self.interrupt.request(id);
+                }
+                Ok(())
+            }
             Err(TrySendError::Full(_)) => Err("engine worker queue is full".to_string()),
             Err(TrySendError::Disconnected(_)) => Err("engine worker is unavailable".to_string()),
         }
     }
 
-    fn next_request(&mut self) -> u64 {
-        let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1);
+    fn next_request(&self) -> u64 {
+        let request_id = self.next_request_id.get();
+        self.next_request_id.set(request_id.saturating_add(1));
         request_id
     }
 }
@@ -1386,6 +1440,7 @@ impl NavTracker {
 
 // the window is gone, so a page whose storage cannot be saved has nobody left to tell
 fn close_page(host: &mut EngineHost) {
+    interrupt::accept(u64::MAX);
     if let Err(error) = host.browser.close_page() {
         eprintln!("ceri: the page's storage was not saved: {error}");
     }
@@ -1403,7 +1458,7 @@ fn run_engine_worker(
         move |event| events.send(event).is_ok()
     };
     while let Ok(command) = commands.recv() {
-        if matches!(command, EngineWorkerCommand::Shutdown) {
+        if interrupt::closing() || matches!(command, EngineWorkerCommand::Shutdown) {
             break;
         }
         let is_nav_cmd = matches!(
@@ -1540,7 +1595,7 @@ fn run_live_engine_worker(
     // when those scripts last gave the window a turn, and whether a frame came since
     let mut turn_ended: Option<Instant> = None;
     let mut shown = false;
-    loop {
+    while !interrupt::closing() {
         let frame = Duration::from_millis(host.browser.frame_interval());
         // timers, frame callbacks, css animations and the window asking again as each frame
         // lands all tick apart, so a page renders at most once per frame slot
@@ -1654,6 +1709,8 @@ fn run_live_engine_worker(
                 | EngineWorkerCommand::GoBack { .. }
                 | EngineWorkerCommand::GoForward { .. }
                 | EngineWorkerCommand::Reload { .. }
+                | EngineWorkerCommand::StopLoading { .. }
+                | EngineWorkerCommand::ConfirmClose { .. }
                 | EngineWorkerCommand::Shutdown,
             ) => false,
             Some(EngineWorkerCommand::PrintPdf { .. }) => true,
@@ -2116,6 +2173,9 @@ impl PausedQueue {
 impl PauseSource for PausedQueue {
     fn next(&self) -> Incoming {
         loop {
+            if interrupt::closing() {
+                return Incoming::Closed;
+            }
             let Ok(command) = self.commands.recv() else {
                 return Incoming::Closed;
             };
@@ -2211,6 +2271,9 @@ fn answer(
     accessibility: &a11y::SharedAccessibility,
     send: &(impl Fn(EngineWorkerEvent) -> bool + Clone + 'static),
 ) -> Option<EngineWorkerEvent> {
+    if let Some(id) = command.interrupt() {
+        interrupt::accept(id);
+    }
     Some(match command {
         EngineWorkerCommand::Navigate { request_id, url } => EngineWorkerEvent::Navigated {
             request_id,
@@ -2379,11 +2442,11 @@ fn answer(
             }
             return None;
         }
-        EngineWorkerCommand::ConfirmClose(answer) => {
+        EngineWorkerCommand::ConfirmClose { answer, .. } => {
             answer(host.browser.confirm_leaving());
             return None;
         }
-        EngineWorkerCommand::Shutdown => return None,
+        EngineWorkerCommand::StopLoading { .. } | EngineWorkerCommand::Shutdown => return None,
     })
 }
 
@@ -9524,6 +9587,233 @@ b
         assert!(!crate::css::is_print_media());
     }
 
+    fn page_running_script(live: bool) -> (EngineWorker, Receiver<Sender<()>>) {
+        struct Site(Sender<Sender<()>>);
+        impl ResourceProvider for Site {
+            fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                if url.path() == "/started" {
+                    let (resume, wait) = mpsc::channel();
+                    self.0.send(resume).unwrap();
+                    wait.recv_timeout(Duration::from_secs(8)).expect("resume");
+                    return Ok(Some(Resource::new("text/plain", b"ready".to_vec())));
+                }
+                if url.path() == "/busy" {
+                    let html = format!(
+                        "<title>busy</title><script>{SIGNAL_START} for(let n=0;n<10000000;n++){{}} window.finished=true;</script>"
+                    );
+                    return Ok(Some(Resource::new("text/html", html.into_bytes())));
+                }
+                Ok(Some(Resource::new(
+                    "text/html",
+                    b"<title>page</title>".to_vec(),
+                )))
+            }
+        }
+        let (signals, started) = mpsc::channel();
+        let create = move || {
+            Ok(
+                Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Site(signals)))
+                    .with_web_mode(true),
+            )
+        };
+        let size = Size {
+            width: 120.0,
+            height: 100.0,
+        };
+        let mut worker = if live {
+            EngineWorker::spawn_live(size, create, Arc::new(|| {}))
+        } else {
+            EngineWorker::spawn(size, create)
+        }
+        .unwrap();
+        let nav = worker.navigate("https://run.test/first").unwrap();
+        wait_for(&mut worker, |event| match event {
+            EngineWorkerEvent::Navigated { request_id, result } if request_id == nav => {
+                Some(result)
+            }
+            _ => None,
+        })
+        .unwrap();
+        (worker, started)
+    }
+
+    const SIGNAL_START: &str = r#"
+        const begun = new XMLHttpRequest();
+        begun.open("GET", "/started", false);
+        begun.send();
+    "#;
+
+    #[test]
+    fn stop_interrupts_busy_script_and_wasm_and_leaves_the_page_usable() {
+        for live in [false, true] {
+            let (mut worker, started) = page_running_script(live);
+            for task in [
+                "try { for(let n=0;n<10000000;n++){} } catch(e) { window.rescued = true }",
+                "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+                    0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,7,8,1,4,115,112,105,110,
+                    0,0,10,9,1,7,0,3,64,12,0,11,11
+                ]))).exports.spin()",
+            ] {
+                let id = worker
+                    .evaluate(format!("(()=>{{ {SIGNAL_START} {task} }})()"))
+                    .unwrap();
+                let resume = started
+                    .recv_timeout(Duration::from_secs(8))
+                    .expect("script started");
+                worker.stop_loading();
+                resume.send(()).unwrap();
+                let error = wait_for(&mut worker, |event| match event {
+                    EngineWorkerEvent::Evaluated { id: reply, result } if id == reply => {
+                        Some(result)
+                    }
+                    _ => None,
+                })
+                .unwrap_err();
+                assert!(
+                    error.contains("interrupt") || error.contains("ended with its thread"),
+                    "{error}"
+                );
+                assert_eq!(
+                    worker_script(&mut worker, "typeof window.rescued + ':' + (40 + 2)"),
+                    "undefined:42"
+                );
+            }
+            worker.stop_loading();
+            assert_eq!(
+                worker_script(&mut worker, "for(let i=0;i<50000;i++){}; 42"),
+                "42"
+            );
+            worker.shutdown();
+        }
+    }
+
+    #[test]
+    fn stop_during_initial_scripts_leaves_the_document_responsive() {
+        for live in [false, true] {
+            let (mut worker, started) = page_running_script(live);
+            worker.navigate("https://run.test/busy").unwrap();
+            let resume = started
+                .recv_timeout(Duration::from_secs(8))
+                .expect("script started");
+            worker.stop_loading();
+            resume.send(()).unwrap();
+            assert_eq!(
+                worker_script(
+                    &mut worker,
+                    "location.pathname + ':' + typeof window.finished"
+                ),
+                "/busy:undefined"
+            );
+            worker.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_used_page_can_be_asked_to_close_even_when_its_script_is_busy() {
+        for live in [false, true] {
+            let (mut worker, started) = page_running_script(live);
+            worker.evaluate(format!("(()=>{{ {SIGNAL_START} for(let n=0;n<10000000;n++){{}} window.finished=true; }})()")).unwrap();
+            let resume = started
+                .recv_timeout(Duration::from_secs(8))
+                .expect("script started");
+            let (tx, agreed) = mpsc::channel();
+            worker
+                .confirm_close(move |answer| tx.send(answer).unwrap())
+                .unwrap();
+            resume.send(()).unwrap();
+            assert!(agreed.recv_timeout(Duration::from_secs(8)).expect("answer"));
+            assert_eq!(
+                worker_script(&mut worker, "typeof window.finished"),
+                "undefined"
+            );
+            worker.shutdown();
+        }
+    }
+
+    #[test]
+    fn navigating_and_closing_a_running_page_preempt_its_script() {
+        for live in [false, true] {
+            let (mut worker, started) = page_running_script(live);
+            let busy = format!("(()=>{{ {SIGNAL_START} for(let n=0;n<10000000;n++){{}} }})()");
+            worker.evaluate(&busy).unwrap();
+            let resume = started
+                .recv_timeout(Duration::from_secs(8))
+                .expect("script started");
+            let next = worker.navigate("https://run.test/next").unwrap();
+            resume.send(()).unwrap();
+            wait_for(&mut worker, |event| match event {
+                EngineWorkerEvent::Navigated { request_id, result } if request_id == next => {
+                    Some(result)
+                }
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(
+                worker_script(&mut worker, "for(let i=0;i<50000;i++){}; location.pathname"),
+                "/next"
+            );
+            worker.evaluate(&busy).unwrap();
+            let resume = started
+                .recv_timeout(Duration::from_secs(8))
+                .expect("script started");
+            let alive = worker.shutdown();
+            resume.send(()).unwrap();
+            wait_for_exit(alive);
+        }
+    }
+
+    #[test]
+    fn stop_interrupts_chains_of_short_microtasks() {
+        let (mut worker, started) = page_running_script(true);
+        worker
+            .evaluate(format!(
+                "(()=>{{ {SIGNAL_START}
+            window.count=0;
+            function again() {{ if(++count<100000) queueMicrotask(again) }}
+            again();
+        }})()"
+            ))
+            .unwrap();
+        let resume = started
+            .recv_timeout(Duration::from_secs(8))
+            .expect("script started");
+        worker.stop_loading();
+        resume.send(()).unwrap();
+        assert_eq!(
+            worker_script(&mut worker, "count > 0 && count < 100000"),
+            "true"
+        );
+        worker.shutdown();
+    }
+
+    #[test]
+    fn a_full_queue_cannot_prevent_a_tab_from_closing() {
+        let (mut worker, started) = page_running_script(true);
+        worker
+            .evaluate(format!(
+                "(()=>{{ {SIGNAL_START} for(let n=0;n<10000000;n++){{}} }})()"
+            ))
+            .unwrap();
+        let resume = started
+            .recv_timeout(Duration::from_secs(8))
+            .expect("script started");
+        while worker.evaluate("0").is_ok() {}
+        let alive = worker.shutdown();
+        resume.send(()).unwrap();
+        wait_for_exit(alive);
+    }
+
+    fn wait_for_exit(alive: Arc<AtomicBool>) {
+        let start = Instant::now();
+        while alive.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "worker stayed open"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn worker_web_mode_supports_history_evaluate_user_css_and_scroll() {
         struct WebPages;
@@ -10340,13 +10630,13 @@ b
         EngineWorker::spawn_live(view, page, Arc::new(|| {})).expect("a worker")
     }
 
-    fn font_script(worker: &mut EngineWorker, script: &str) -> String {
-        worker.evaluate(script).expect("evaluate");
+    fn worker_script(worker: &mut EngineWorker, script: &str) -> String {
+        let sent = worker.evaluate(script).expect("evaluate");
         wait_for(worker, |event| match event {
-            EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+            EngineWorkerEvent::Evaluated { id, result } if id == sent => Some(result),
             _ => None,
         })
-        .expect("the log")
+        .expect("script result")
     }
 
     #[test]
@@ -10362,12 +10652,15 @@ b
         worker.navigate("https://font.test/").unwrap();
         assert!(wait_for(&mut worker, state));
         assert_eq!(
-            font_script(&mut worker, "document.readyState"),
+            worker_script(&mut worker, "document.readyState"),
             "interactive"
         );
         drop(blocked);
         assert!(!wait_for(&mut worker, state));
-        assert_eq!(font_script(&mut worker, "document.readyState"), "complete");
+        assert_eq!(
+            worker_script(&mut worker, "document.readyState"),
+            "complete"
+        );
         worker.shutdown();
     }
 
@@ -10385,8 +10678,8 @@ b
             } => Some(frame.canvas.rgba_pixels().to_vec()),
             _ => None,
         };
-        let initial = font_script(&mut worker, "log.join()");
-        let pending = font_script(
+        let initial = worker_script(&mut worker, "log.join()");
+        let pending = worker_script(
                 &mut worker,
                 "face.load().then(f => single = f === face);
                  document.fonts.load('20px Slow', 'A').then(fs => group = fs.length === 1 && fs[0] === face);
@@ -10405,7 +10698,7 @@ b
         worker.render().expect("render");
         assert!(wait_for(&mut worker, picture) != before);
         let log = loop {
-            let log = font_script(&mut worker, "log.join()");
+            let log = worker_script(&mut worker, "log.join()");
             if log.contains("load,") {
                 break log;
             }
@@ -10413,7 +10706,7 @@ b
         };
         assert_eq!(log, "36,loading,loading,ready,30,load,30");
         assert_eq!(
-            font_script(&mut worker, "[face.status, single, group].join()"),
+            worker_script(&mut worker, "[face.status, single, group].join()"),
             "loaded,true,true"
         );
         worker.shutdown();
@@ -10426,7 +10719,7 @@ b
         let mut worker = font_worker(site);
         let blocked = arrives.lock().unwrap();
         worker.navigate("https://font.test/script").unwrap();
-        let pending = font_script(
+        let pending = worker_script(
             &mut worker,
             "const set = document.fonts;
              const face = new FontFace('Chosen', 'url(/slow.woff2)');
@@ -10446,7 +10739,7 @@ b
         assert_eq!(pending, "unloaded,true,0,loading,loading");
         let started = Instant::now();
         loop {
-            let state = font_script(&mut worker, "[face.status, spare.status, ...chosen].join()");
+            let state = worker_script(&mut worker, "[face.status, spare.status, ...chosen].join()");
             if state == "loaded,loaded,true,true,true" {
                 break;
             }

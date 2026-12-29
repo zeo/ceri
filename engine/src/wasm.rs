@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::shared_bytes::{
     AtomicOp, Budget, Reservation, STORES, SharedBytes, WaitOutcome, plain_atomic,
@@ -68,6 +68,70 @@ const MAX_WASM_MEMORY_PAGES: u32 = if usize::BITS >= 64 { 12_288 } else { 1024 }
 const SPEC_MAX_MEMORY_PAGES: u32 = 65_536;
 const PAGE_SIZE: usize = 65_536;
 pub(crate) const DEFAULT_WASM_FUEL: u64 = 50_000_000;
+
+const WEB_WINDOW: Duration = Duration::from_secs(20);
+const WEB_FUEL_PER_MS: u64 = 60_000;
+const WEB_FUEL: u64 = WEB_WINDOW.as_millis() as u64 * WEB_FUEL_PER_MS;
+
+thread_local! {
+    static WEB_CALL: Cell<Option<WebCall>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct WebCall {
+    deadline: Instant,
+    credit: u64,
+}
+
+struct WebCallGuard;
+
+impl Drop for WebCallGuard {
+    fn drop(&mut self) {
+        WEB_CALL.set(None);
+    }
+}
+
+impl WebCall {
+    fn start(now: Instant) -> Self {
+        Self {
+            deadline: now + WEB_WINDOW,
+            credit: 0,
+        }
+    }
+
+    // an idle worker may serve many tasks in one call, but a busy loop never earns time
+    fn waited(&mut self, start: Instant, end: Instant) {
+        let idle = end.saturating_duration_since(start);
+        if idle < Duration::from_millis(1) || start >= self.deadline {
+            return;
+        }
+        let earned = idle.min(WEB_WINDOW);
+        let left = self.deadline.duration_since(start);
+        self.deadline = end + (left + earned).min(WEB_WINDOW);
+        self.credit = (self.credit + earned.as_millis() as u64 * WEB_FUEL_PER_MS).min(WEB_FUEL);
+    }
+}
+
+#[inline(never)]
+fn poll_execution(fuel: &mut u64) -> Result<(), String> {
+    if crate::host::interrupt::stopped() {
+        return Err(EXECUTION_STOPPED.to_string());
+    }
+    if let Some(mut call) = WEB_CALL.get() {
+        if Instant::now() >= call.deadline {
+            return Err("WebAssembly execution time limit exceeded".to_string());
+        }
+        if *fuel == 0 && WASM_ACTIVE_FUEL.get().is_none() {
+            *fuel = std::mem::take(&mut call.credit);
+            WEB_CALL.set(Some(call));
+        }
+        crate::host::between::pause();
+    }
+    if *fuel == 0 {
+        return Err("WebAssembly execution fuel exhausted".to_string());
+    }
+    Ok(())
+}
 const CANON_F32_NAN: u32 = 0x7FC0_0000;
 const CANON_F64_NAN: u64 = 0x7FF8_0000_0000_0000;
 
@@ -1746,6 +1810,22 @@ impl Module {
         self.invoke_values_with_fuel(function_index, arguments, DEFAULT_WASM_FUEL)
     }
 
+    pub(crate) fn invoke_web(
+        &self,
+        function_index: u32,
+        arguments: &[Val],
+    ) -> Result<Vec<Val>, String> {
+        if !crate::host::interrupt::watching() && !crate::shared_bytes::can_block() {
+            return self.invoke_values(function_index, arguments);
+        }
+        if WEB_CALL.get().is_some() || WASM_ACTIVE_FUEL.get().is_some() {
+            return self.invoke_values_with_fuel(function_index, arguments, WEB_FUEL);
+        }
+        WEB_CALL.set(Some(WebCall::start(Instant::now())));
+        let _guard = WebCallGuard;
+        self.invoke_values_with_fuel(function_index, arguments, WEB_FUEL)
+    }
+
     pub(crate) fn invoke_values_with_fuel(
         &self,
         function_index: u32,
@@ -2064,12 +2144,7 @@ impl Module {
         loop {
             while active.pc < code.len() {
                 if *fuel & 0x3fff == 0 {
-                    if *fuel == 0 {
-                        return Err("WebAssembly execution fuel exhausted".to_string());
-                    }
-                    if crate::shared_bytes::stopped() {
-                        return Err(EXECUTION_STOPPED.to_string());
-                    }
+                    poll_execution(fuel)?;
                 }
                 *fuel -= 1;
                 let callee = match &code[active.pc] {
@@ -2603,7 +2678,16 @@ impl Module {
                 };
                 // a negative timeout waits without end
                 let timeout = u64::try_from(timeout).ok().map(Duration::from_nanos);
-                Val::I32(match shared.wait(addr as usize, width, expected, timeout) {
+                let start = WEB_CALL.get().map(|_| Instant::now());
+                let outcome = shared.wait(addr as usize, width, expected, timeout);
+                if let Some(start) = start
+                    && matches!(outcome, Some(WaitOutcome::Woken | WaitOutcome::TimedOut))
+                    && let Some(mut call) = WEB_CALL.get()
+                {
+                    call.waited(start, Instant::now());
+                    WEB_CALL.set(Some(call));
+                }
+                Val::I32(match outcome {
                     Some(WaitOutcome::Woken) => 0,
                     Some(WaitOutcome::NotEqual) => 1,
                     Some(WaitOutcome::TimedOut) => 2,
@@ -8389,6 +8473,43 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(error, EXECUTION_STOPPED);
+    }
+
+    #[test]
+    fn only_a_real_worker_wait_replenishes_a_bounded_web_call() {
+        let start = Instant::now();
+        let mut call = WebCall::start(start);
+        let busy = start + Duration::from_secs(8);
+        call.waited(busy, busy + Duration::from_micros(20));
+        assert_eq!(call.credit, 0);
+        assert_eq!(call.deadline, start + WEB_WINDOW);
+        let wake = busy + Duration::from_secs(2);
+        call.waited(busy, wake);
+        assert_eq!(call.deadline, start + WEB_WINDOW + Duration::from_secs(4));
+        assert_eq!(call.credit, WEB_FUEL_PER_MS * 2000);
+        let much_later = wake + Duration::from_secs(200);
+        call.waited(wake, much_later);
+        assert_eq!(call.deadline, much_later + WEB_WINDOW);
+        assert_eq!(call.credit, WEB_FUEL);
+
+        WEB_CALL.set(Some(call));
+        let _guard = WebCallGuard;
+        let mut fuel = 0;
+        {
+            let _nested = HostCallGuard::enter(1, 0);
+            assert!(poll_execution(&mut fuel).unwrap_err().contains("fuel"));
+        }
+        poll_execution(&mut fuel).unwrap();
+        assert_eq!(fuel, WEB_FUEL);
+        assert!(poll_execution(&mut 0).unwrap_err().contains("fuel"));
+        call.deadline = start;
+        call.waited(start, much_later);
+        WEB_CALL.set(Some(call));
+        assert!(
+            poll_execution(&mut fuel)
+                .unwrap_err()
+                .contains("time limit")
+        );
     }
 
     #[test]

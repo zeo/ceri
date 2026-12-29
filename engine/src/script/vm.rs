@@ -2229,8 +2229,15 @@ impl ScriptRuntime {
     }
 
     fn enter_nested_run(&mut self) {
-        if self.extension_page && self.nested_runs == 0 {
-            self.set_step_limit(Some(super::workers::EXTENSION_STEPS));
+        if self.nested_runs == 0 {
+            if self.extension_page {
+                self.set_step_limit(Some(super::workers::EXTENSION_STEPS));
+            } else if self.interrupted
+                && self.step_limit.is_none()
+                && crate::host::interrupt::watching()
+            {
+                self.interrupted = false;
+            }
         }
         self.nested_runs += 1;
         self.young_floors.truncate(self.nested_runs - 1);
@@ -2247,22 +2254,28 @@ impl ScriptRuntime {
             .map_or(u64::MAX, |limit| limit.saturating_add(1));
         if sampling {
             target = target.min(self.steps.saturating_add(1024));
-        } else if self.gc_inhibit == 0 {
+        } else if self.gc_inhibit == 0 || self.web_mode {
             target = target.min(self.steps.saturating_add(32_768));
         }
         target
     }
 
+    fn check_interrupt(&mut self) -> Result<(), ScriptError> {
+        if crate::host::interrupt::stopped() {
+            self.interrupted = true;
+            return Err(super::runtime_error("script execution interrupted"));
+        }
+        if self.interrupted || self.step_limit.is_some_and(|limit| self.steps > limit) {
+            self.interrupted = true;
+            return Err(super::runtime_error("script exceeded its step limit"));
+        }
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn hit_safepoint(&mut self, sampling: bool) -> Result<u64, ScriptError> {
-        if self.step_limit.is_some_and(|limit| self.steps > limit) || crate::shared_bytes::stopped()
-        {
-            self.interrupted = true;
-        }
-        if self.interrupted {
-            return Err(super::runtime_error("script exceeded its step limit"));
-        }
+        self.check_interrupt()?;
         if sampling {
             self.sample_script();
         }
@@ -2306,13 +2319,7 @@ impl ScriptRuntime {
         if sampling && self.steps.is_multiple_of(1024) {
             self.sample_script();
         }
-        if self.step_limit.is_some_and(|limit| self.steps > limit) || crate::shared_bytes::stopped()
-        {
-            self.interrupted = true;
-        }
-        if self.interrupted {
-            return Err(super::runtime_error("script exceeded its step limit"));
-        }
+        self.check_interrupt()?;
         self.debug_step();
         let top = self.frames.len() - 1;
         let pc = self.frames[top].pc;

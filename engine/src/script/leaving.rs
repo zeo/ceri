@@ -7,6 +7,7 @@ impl ScriptRuntime {
     // asks the page and its iframes whether they may be left; the reader decides when one of
     // them objects, once the page has been used and there is somebody to ask
     pub(crate) fn confirm_leaving(&mut self) -> bool {
+        let _leaving = crate::host::interrupt::leaving();
         let _heap = heap::enter(self.heap_id);
         let requested = self.pending_navigation.take();
         // alert and the like stay silent meanwhile
@@ -94,6 +95,7 @@ impl ScriptRuntime {
     // the last events of a page and its iframes, or for one that rests the last until it is
     // shown again
     pub(crate) fn leave_page(&mut self, rests: bool) {
+        let _leaving = crate::host::interrupt::leaving();
         let _heap = heap::enter(self.heap_id);
         if std::mem::replace(&mut self.left, true) {
             return;

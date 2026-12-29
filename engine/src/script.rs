@@ -14295,6 +14295,11 @@ impl ScriptRuntime {
         let mut content_turns = 0;
         let mut observer_turns = 0;
         loop {
+            if (executed + observer_turns) % 256 == 255 && crate::host::interrupt::stopped() {
+                self.microtasks.clear();
+                self.observers_turn = None;
+                break;
+            }
             if self
                 .fullscreen_element
                 .is_some_and(|node| !self.document.borrow().is_connected(node))

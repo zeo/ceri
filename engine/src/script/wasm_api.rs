@@ -4,9 +4,8 @@ use super::operations::{is_callable, is_primitive, plain_object, to_int32_number
 use super::realm::{Builder, Native};
 use super::*;
 use crate::wasm::{
-    self, CompiledModule, DEFAULT_WASM_FUEL, ExportKind, FuncRef, FuncType, Global, GlobalType,
-    ImportDesc, ImportValue, Imports, Limits, Memory, Module as WasmCoreModule, Table, Val,
-    ValueType,
+    self, CompiledModule, ExportKind, FuncRef, FuncType, Global, GlobalType, ImportDesc,
+    ImportValue, Imports, Limits, Memory, Module as WasmCoreModule, Table, Val, ValueType,
 };
 
 const SPEC_MAX_MEMORY_PAGES: u32 = 65_536;
@@ -1620,9 +1619,13 @@ impl ScriptRuntime {
         self.wasm_state.sync_all_js_to_wasm();
         self.wasm_state.host_exception = None;
         let result = {
+            let web = self.web_mode && self.step_limit.is_none() && !self.is_extension();
             let _guard = ActiveRuntimeGuard::enter(self);
-            func.module
-                .invoke_values_with_fuel(func.func_index, &wasm_args, DEFAULT_WASM_FUEL)
+            if web {
+                func.module.invoke_web(func.func_index, &wasm_args)
+            } else {
+                func.module.invoke_values(func.func_index, &wasm_args)
+            }
         };
         self.wasm_state.sync_all_wasm_to_js();
         self.temp_roots.truncate(root_base);
