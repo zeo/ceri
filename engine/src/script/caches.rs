@@ -600,10 +600,7 @@ fn answer_of(response: &ResponseHandle) -> Result<Answer, &'static str> {
     {
         return Err("Vary header contains *");
     }
-    let body = response.body.borrow();
-    let read = ScriptRuntime::script_body(&response.stream)
-        .is_some_and(|stream| ScriptRuntime::stream_is_taken(&stream));
-    if body.consumed || body.disturbed || body.locked || read {
+    if ScriptRuntime::unusable_response(response) {
         return Err("Response body is already used");
     }
     Ok(Answer {
@@ -1028,7 +1025,6 @@ impl ScriptRuntime {
             self.finish_part(batch);
             return Ok(());
         };
-        response.body.borrow_mut().disturbed = true;
         let read = self.collect_body(&stream, streams::BodyKind::Bytes, String::new())?;
         if let Value::Promise(read) = read {
             self.await_step(batch, index, read, Stage::Read, Stage::Broken)?;
@@ -1119,7 +1115,7 @@ fn response_of(store: &CacheStore, entry: &Entry) -> Option<Value> {
         answer.status_text,
         answer.mime_type,
         headers_handle(answer.headers, true),
-        store.read(entry)?,
+        Some(store.read(entry)?),
         ResponseMetadata {
             redirected: answer.redirected,
             response_type: answer.response_type,

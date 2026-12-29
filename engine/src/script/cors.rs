@@ -792,14 +792,14 @@ pub(super) struct Filtered {
 }
 
 impl Filtered {
-    pub(super) fn value(self) -> Value {
+    pub(super) fn value(self, head: bool) -> Value {
         Value::Response(Rc::new(response_data(
             self.url,
             self.status,
             String::new(),
             self.mime,
             headers_handle(self.headers, false),
-            self.body,
+            (!head).then_some(self.body),
             ResponseMetadata {
                 redirected: self.redirected,
                 response_type: self.kind,

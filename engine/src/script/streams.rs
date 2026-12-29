@@ -142,6 +142,7 @@ pub(super) enum StreamFunction {
 
 #[derive(Clone, Copy)]
 pub(super) enum BodyKind {
+    FormData,
     Text,
     Json,
     Bytes,
@@ -498,6 +499,7 @@ pub(super) struct Reader {
 }
 
 pub(super) struct TeeState {
+    clone_second: bool,
     reader: Rc<RefCell<Reader>>,
     original: Rc<RefCell<Readable>>,
     branches: RefCell<Vec<Rc<RefCell<Readable>>>>,
@@ -982,17 +984,51 @@ impl ScriptRuntime {
     }
 
     // the stream a body was made from when script gave one, rather than bytes
-    pub(super) fn script_body(holder: &ReadableStreamHandle) -> Option<Rc<RefCell<Readable>>> {
+    fn attached_body(holder: &ReadableStreamHandle) -> Option<Rc<RefCell<Readable>>> {
         let object = holder.borrow().object.clone()?;
-        let stream = match &object.borrow().class {
-            ObjectClass::Stream(StreamHandle::Readable(stream)) => stream.clone(),
-            _ => return None,
-        };
+        match &object.borrow().class {
+            ObjectClass::Stream(StreamHandle::Readable(stream)) => Some(stream.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn script_body(holder: &ReadableStreamHandle) -> Option<Rc<RefCell<Readable>>> {
+        let stream = Self::attached_body(holder)?;
         let own = matches!(&stream.borrow().source, Source::Body(body) if Rc::ptr_eq(body, &holder.borrow().body));
         (!own).then_some(stream)
     }
 
     // reads a stream body to its end and answers as the body method asked
+    pub(super) fn body_used(holder: &ReadableStreamHandle) -> bool {
+        if let Some(stream) = Self::script_body(holder) {
+            return stream.borrow().disturbed;
+        }
+        let holder = holder.borrow();
+        let body = holder.body.borrow();
+        body.consumed || body.disturbed
+    }
+
+    pub(super) fn unusable_response(response: &ResponseHandle) -> bool {
+        if let Some(stream) = Self::script_body(&response.stream) {
+            return Self::stream_is_taken(&stream);
+        }
+        let body = response.body.borrow();
+        body.consumed || body.disturbed || body.locked
+    }
+
+    pub(super) fn clone_response_stream(
+        &mut self,
+        holder: &ReadableStreamHandle,
+        copy: &ReadableStreamHandle,
+    ) -> Result<(), ScriptError> {
+        if let Some(stream) = Self::attached_body(holder) {
+            let [first, second] = self.tee(&stream, true)?;
+            holder.borrow_mut().object = Some(first);
+            copy.borrow_mut().object = Some(second);
+        }
+        Ok(())
+    }
+
     pub(super) fn collect_body(
         &mut self,
         stream: &Rc<RefCell<Readable>>,
@@ -1055,6 +1091,7 @@ impl ScriptRuntime {
         self.release_reader(&collect.reader);
         let bytes = std::mem::take(&mut *collect.bytes.borrow_mut());
         let outcome = match collect.kind {
+            BodyKind::FormData => form_data_from_body(&bytes, &collect.mime_type),
             BodyKind::Text => Ok(Value::String(
                 String::from_utf8_lossy(&bytes).into_owned().into(),
             )),
@@ -1695,7 +1732,11 @@ impl ScriptRuntime {
         }
     }
 
-    fn tee(&mut self, stream: &Rc<RefCell<Readable>>) -> Result<Value, ScriptError> {
+    fn tee(
+        &mut self,
+        stream: &Rc<RefCell<Readable>>,
+        clone_second: bool,
+    ) -> Result<[ObjectHandle; 2], ScriptError> {
         let reader = match self.acquire_reader(stream)? {
             Value::Object(object) => match &object.borrow().class {
                 ObjectClass::Stream(StreamHandle::Reader(reader)) => reader.clone(),
@@ -1704,6 +1745,7 @@ impl ScriptRuntime {
             _ => unreachable!("acquire_reader makes a reader"),
         };
         let tee = Rc::new(TeeState {
+            clone_second,
             reader,
             original: stream.clone(),
             branches: RefCell::new(Vec::new()),
@@ -1714,8 +1756,7 @@ impl ScriptRuntime {
             cancel_promise: Self::pending_promise(),
         });
         let bytes = stream.borrow().bytes.is_some();
-        let mut values = Vec::new();
-        for index in 0..2 {
+        Ok(std::array::from_fn(|index| {
             let source = Source::Tee(tee.clone(), index);
             let state = if bytes {
                 byte_state(source)
@@ -1725,9 +1766,11 @@ impl ScriptRuntime {
             let (value, branch) = self.new_readable(state, None);
             branch.borrow_mut().started = true;
             tee.branches.borrow_mut().push(branch);
-            values.push(value);
-        }
-        Ok(Self::new_array(values))
+            let Value::Object(object) = value else {
+                unreachable!()
+            };
+            object
+        }))
     }
 
     fn tee_pull(&mut self, tee: &Rc<TeeState>) -> Result<(), ScriptError> {
@@ -1800,6 +1843,22 @@ impl ScriptRuntime {
                 0,
                 length,
             )
+        } else if tee.clone_second && !tee.canceled[1].get() {
+            let cloned = self
+                .outgoing_message(Some(&chunk), None, messaging::Posting::Clone)
+                .and_then(|message| self.incoming_message(message));
+            match cloned {
+                Ok((copy, _)) => copy,
+                Err(error) => {
+                    let reason = self.take_thrown(error);
+                    for branch in &branches {
+                        self.error_readable(branch, reason.clone());
+                    }
+                    let canceled = self.cancel_readable(&tee.original, reason)?;
+                    self.resolve_promise(&tee.cancel_promise, Value::Promise(canceled))?;
+                    return Ok(());
+                }
+            }
         } else {
             chunk.clone()
         };
@@ -1937,7 +1996,7 @@ impl ScriptRuntime {
             }
             F::Tee => {
                 let stream = self.readable_of(&this)?;
-                self.tee(&stream)
+                Ok(Self::new_array(self.tee(&stream,false)?.map(Value::Object).into()))
             }
             F::Values => {
                 let stream = self.readable_of(&this)?;
@@ -4084,6 +4143,121 @@ mod tests {
             "stopped"
         );
     }
+    #[test]
+    fn response_clones_fork_the_body_and_keep_independent_read_state() {
+        assert_eq!(
+            run(r#"
+            const bytes = text => new TextEncoder().encode(text);
+            const stream = ReadableStream.from([bytes('{"a":'), bytes('42}')]);
+            const a = new Response(stream, {headers:{'X-a':'1'}});
+            const b = a.clone(), c=b.clone();
+            b.headers.set('X-a','2');
+            const r = [stream.locked, a.body===stream, a.bodyUsed, b.bodyUsed, c.bodyUsed];
+            const reader = a.body.getReader();
+            r.push(a.bodyUsed);
+            reader.releaseLock();
+            r.push((await c.json()).a, c.bodyUsed, a.bodyUsed, await a.text(), b.bodyUsed,
+                (await b.bytes()).length, a.headers.get('X-a'), b.headers.get('X-a'), b.bodyUsed);
+            return r.join('|');
+        "#),
+            r#"true|false|false|false|false|false|42|true|false|{"a":42}|false|8|1|2|true"#
+        );
+        assert_eq!(
+            run(r#"
+            const r = new Response('body');
+            const old = r.body, copy = r.clone();
+            return [r.body === old, old.locked, r.bodyUsed, await r.text(), await copy.text()].join('|');
+        "#),
+            "false|true|false|body|body"
+        );
+        assert_eq!(
+            run(r#"
+            const source = new ReadableStream({start(c){ c.error(new Error('offline')); }});
+            const a = new Response(source), b = a.clone();
+            return (await Promise.all([a,b].map(r=>r.text().then(()=>1,()=>-1)))).join('|');
+        "#),
+            "-1|-1"
+        );
+    }
+
+    #[test]
+    fn stream_bodies_reject_locked_and_disturbed_sources_and_bodyless_statuses() {
+        assert_eq!(
+            run(r#"
+            const test = fn => {try{fn();return 'allowed'}catch(e){return e.name}};
+            const stream = new ReadableStream({start(c){c.enqueue(new Uint8Array([5]));c.close()}});
+            const results = [204,205,304].map(status => test(()=>new Response(stream,{status})));
+            const response = new Response(stream);
+            const reader = stream.getReader();
+            results.push(test(()=>new Response(stream)),test(()=>response.clone()),response.bodyUsed);
+            await reader.read();
+            reader.releaseLock();
+            results.push(test(()=>new Response(stream)),test(()=>response.clone()),response.bodyUsed);
+            return results.join('|');
+        "#),
+            "TypeError|TypeError|TypeError|TypeError|TypeError|false|TypeError|TypeError|true"
+        );
+    }
+
+    #[test]
+    fn cloned_form_streams_can_be_canceled_or_decoded_separately() {
+        assert_eq!(
+            run(r#"
+            const a = new Response(ReadableStream.from([new TextEncoder().encode('key=two+words')]),
+                {headers:{'Content-Type':'application/x-www-form-urlencoded'}});
+            const b = a.clone();
+            const canceled = b.body.cancel();
+            const data = await a.formData();
+            await canceled;
+            return [data.get('key'), a.bodyUsed,b.bodyUsed].join('|');
+        "#),
+            "two words|true|true"
+        );
+    }
+
+    #[test]
+    fn response_clones_do_not_share_mutable_chunks_but_stream_tee_does() {
+        assert_eq!(
+            run(r#"
+            function source() {return ReadableStream.from([new Uint8Array([19,2])]);}
+            const a = new Response(source()), b = a.clone();
+            async function pair(left, right) {
+                const first = (await left.getReader().read()).value;
+                first[0] = 9;
+                const second = (await right.getReader().read()).value;
+                return [first === second, second[0]];
+            }
+            return [await pair(a.body,b.body), await pair(...source().tee())].join('|');
+        "#),
+            "false,19|true,9"
+        );
+        assert_eq!(
+            run(r#"
+            const a = new Response(ReadableStream.from([()=>42]));
+            const b = a.clone();
+            return (await Promise.all([a,b].map(x=>x.text().then(()=>1,e=>e.name)))).join('|');
+        "#),
+            "DataCloneError|DataCloneError"
+        );
+    }
+
+    #[test]
+    fn null_bodies_stay_null_when_cloned_and_can_be_read_repeatedly() {
+        assert_eq!(
+            run(r#"
+            const out=[];
+            for(const a of [new Response(),new Response(null), new Response(null,{status:204}),
+                Response.error(), Response.redirect('https://app.ceri.invalid/')]) {
+                out.push(a.body===null && a.clone().body===null && await a.text()==='' && await a.text()==='' && !a.bodyUsed);
+            }
+            const empty=new Response('');
+            out.push(empty.body!==null,await empty.text(),empty.bodyUsed);
+            return out.join('|');
+        "#),
+            "true|true|true|true|true|true||true"
+        );
+    }
+
     #[test]
     fn responses_read_streams_and_blobs_hand_out_streams() {
         assert_eq!(

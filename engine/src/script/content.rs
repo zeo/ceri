@@ -566,7 +566,7 @@ impl ScriptRuntime {
             "OK".into(),
             mime,
             headers_handle(headers, false),
-            bytes,
+            Some(bytes),
             ResponseMetadata {
                 redirected: false,
                 response_type: "basic".to_string(),

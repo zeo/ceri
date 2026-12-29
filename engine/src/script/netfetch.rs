@@ -113,6 +113,7 @@ pub(super) type ArrivingBody = (Rc<RefCell<Readable>>, Rc<Cell<bool>>);
 pub(super) struct PendingFetch {
     id: u32,
     url: String,
+    head: bool,
     events: Receiver<ExternalEvent>,
     promise: PromiseHandle,
     // the response's body once the head has come
@@ -271,7 +272,7 @@ impl ScriptRuntime {
                     }
                     self.note_load(load);
                     let outcome = reply
-                        .map(cors::Filtered::value)
+                        .map(|response| response.value(fetch.asked.request.method() == "HEAD"))
                         .ok_or_else(|| "Failed to fetch".to_string());
                     (fetch.asker, fetch.promise, outcome)
                 }
@@ -358,6 +359,7 @@ impl ScriptRuntime {
         self.fetches.borrow_mut().push(PendingFetch {
             id,
             url,
+            head: external.method() == "HEAD",
             events,
             promise: promise.clone(),
             body: None,
@@ -405,17 +407,19 @@ impl ScriptRuntime {
                             String::new(),
                             mime_type,
                             headers_handle(headers, false),
-                            Vec::new(),
+                            (!fetch.head).then(Vec::new),
                             ResponseMetadata {
                                 redirected: false,
                                 response_type: "cors".to_string(),
                             },
                         ));
-                        let (stream, readable, canceled) = self.network_stream();
-                        if let Value::Object(stream) = stream {
-                            response.stream.borrow_mut().object = Some(stream);
+                        if !response.null_body {
+                            let (stream, readable, canceled) = self.network_stream();
+                            if let Value::Object(stream) = stream {
+                                response.stream.borrow_mut().object = Some(stream);
+                            }
+                            fetch.body = Some((readable, canceled));
                         }
-                        fetch.body = Some((readable, canceled));
                         self.settle_promise(
                             &fetch.promise,
                             PromiseOutcome::Fulfilled(Value::Response(response)),

@@ -2939,6 +2939,7 @@ struct ResponseData {
     status_text: String,
     mime_type: String,
     headers: HeadersHandle,
+    null_body: bool,
     body: ResponseBodyHandle,
     stream: ReadableStreamHandle,
     redirected: bool,
@@ -8154,7 +8155,8 @@ impl ScriptRuntime {
                 "redirected" => Ok(Value::Bool(response.redirected)),
                 "statusText" => Ok(Value::String(response.status_text.clone().into())),
                 "headers" => Ok(Value::Headers(response.headers.clone())),
-                "bodyUsed" => Ok(Value::Bool(response_body_used(&response.body))),
+                "bodyUsed" => Ok(Value::Bool(Self::body_used(&response.stream))),
+                "body" if response.null_body => Ok(Value::Null),
                 "body" => Ok(self.body_stream(&response.stream)),
                 "clone" => Ok(Value::builtin(Builtin::ResponseClone(response))),
                 "text" => Ok(Value::builtin(Builtin::ResponseText(response))),
@@ -8193,7 +8195,7 @@ impl ScriptRuntime {
                 "destination" => Ok(Value::String("".into())),
                 "isHistoryNavigation" | "isReloadNavigation" => Ok(Value::Bool(false)),
                 "duplex" => Ok(Value::String("half".into())),
-                "bodyUsed" => Ok(Value::Bool(response_body_used(&request.body))),
+                "bodyUsed" => Ok(Value::Bool(Self::body_used(&request.stream))),
                 "signal" => Ok(request
                     .signal
                     .clone()
@@ -11418,15 +11420,6 @@ impl ScriptRuntime {
             .unwrap_or(Value::Undefined)
             .resolve();
         // a stream body is kept as the response's own and read when a body method asks
-        if let (Some(streams::StreamHandle::Readable(_)), Value::Object(stream)) =
-            (Self::handle_of(&body), &body)
-        {
-            let response = self.construct_response_parts(Value::Null, init, None)?;
-            if let Value::Response(made) = &response {
-                made.stream.borrow_mut().object = Some(stream.clone());
-            }
-            return Ok(response);
-        }
         self.construct_response_parts(body, init, None)
     }
 
@@ -11480,7 +11473,18 @@ impl ScriptRuntime {
             }
         }
         let body_present = !matches!(body, Value::Undefined | Value::Null);
-        let (body, body_mime_type) = body_init_bytes(body)?;
+        let (body, body_mime_type, stream) = match (Self::handle_of(&body), body) {
+            (Some(streams::StreamHandle::Readable(source)), Value::Object(object)) => {
+                if Self::stream_is_taken(&source) {
+                    return Err(runtime_error("response body is already used"));
+                }
+                (Vec::new(), None, Some(object))
+            }
+            (_, value) => {
+                let (bytes, mime) = body_init_bytes(value)?;
+                (bytes, mime, None)
+            }
+        };
         if body_present && matches!(status, 101 | 103 | 204 | 205 | 304) {
             return Err(runtime_error(
                 "Response body is not allowed for this status",
@@ -11493,18 +11497,20 @@ impl ScriptRuntime {
             headers.insert("content-type".to_string(), mime_type);
         }
         let mime_type = headers.get("content-type").cloned().unwrap_or_default();
-        Ok(Value::Response(Rc::new(response_data(
+        let response = response_data(
             String::new(),
             status,
             status_text,
             mime_type,
             headers_handle_with_cookies(headers, set_cookies, true),
-            body,
+            body_present.then_some(body),
             ResponseMetadata {
                 redirected: false,
                 response_type: "default".to_string(),
             },
-        ))))
+        );
+        response.stream.borrow_mut().object = stream;
+        Ok(Value::Response(Rc::new(response)))
     }
 
     fn new_abort_signal(&mut self) -> AbortSignalHandle {
@@ -12863,7 +12869,6 @@ impl ScriptRuntime {
             },
             Builtin::ResponseUint8(response) if Self::script_body(&response.stream).is_some() => {
                 let stream = Self::script_body(&response.stream).expect("checked above");
-                response.body.borrow_mut().disturbed = true;
                 self.collect_body(
                     &stream,
                     streams::BodyKind::Uint8,
@@ -13331,7 +13336,7 @@ impl ScriptRuntime {
                 String::new(),
                 String::new(),
                 headers_handle(BTreeMap::new(), false),
-                Vec::new(),
+                None,
                 ResponseMetadata {
                     redirected: false,
                     response_type: "error".to_string(),
@@ -13383,7 +13388,7 @@ impl ScriptRuntime {
                     String::new(),
                     String::new(),
                     headers_handle(headers, false),
-                    Vec::new(),
+                    None,
                     ResponseMetadata {
                         redirected: false,
                         response_type: "default".to_string(),
@@ -13391,8 +13396,7 @@ impl ScriptRuntime {
                 ))))
             }
             Builtin::ResponseClone(response) => {
-                let body = response.body.borrow();
-                if body.consumed || body.disturbed || body.locked {
+                if Self::unusable_response(&response) {
                     return Err(runtime_error("response body is already used"));
                 }
                 let headers = {
@@ -13409,17 +13413,24 @@ impl ScriptRuntime {
                     response.status_text.clone(),
                     response.mime_type.clone(),
                     headers,
-                    body.bytes[body.cursor..].to_vec(),
+                    (!response.null_body).then(|| {
+                        if response.stream.borrow().object.is_some() {
+                            Vec::new()
+                        } else {
+                            let body = response.body.borrow();
+                            body.bytes[body.cursor..].to_vec()
+                        }
+                    }),
                     ResponseMetadata {
                         redirected: response.redirected,
                         response_type: response.response_type.clone(),
                     },
                 );
+                self.clone_response_stream(&response.stream, &cloned.stream)?;
                 Ok(Value::Response(Rc::new(cloned)))
             }
             Builtin::ResponseText(response) if Self::script_body(&response.stream).is_some() => {
                 let stream = Self::script_body(&response.stream).expect("checked above");
-                response.body.borrow_mut().disturbed = true;
                 self.collect_body(&stream, streams::BodyKind::Text, response.mime_type.clone())
             }
             Builtin::ResponseText(response) => match self.consume_response_body(&response) {
@@ -13430,7 +13441,6 @@ impl ScriptRuntime {
             },
             Builtin::ResponseJson(response) if Self::script_body(&response.stream).is_some() => {
                 let stream = Self::script_body(&response.stream).expect("checked above");
-                response.body.borrow_mut().disturbed = true;
                 self.collect_body(&stream, streams::BodyKind::Json, response.mime_type.clone())
             }
             Builtin::ResponseJson(response) => {
@@ -13446,7 +13456,6 @@ impl ScriptRuntime {
             }
             Builtin::ResponseBytes(response) if Self::script_body(&response.stream).is_some() => {
                 let stream = Self::script_body(&response.stream).expect("checked above");
-                response.body.borrow_mut().disturbed = true;
                 self.collect_body(
                     &stream,
                     streams::BodyKind::Bytes,
@@ -13461,7 +13470,6 @@ impl ScriptRuntime {
             },
             Builtin::ResponseBlob(response) if Self::script_body(&response.stream).is_some() => {
                 let stream = Self::script_body(&response.stream).expect("checked above");
-                response.body.borrow_mut().disturbed = true;
                 self.collect_body(
                     &stream,
                     streams::BodyKind::Blob,
@@ -13477,6 +13485,16 @@ impl ScriptRuntime {
                 )))),
                 Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
             },
+            Builtin::ResponseFormData(response)
+                if Self::script_body(&response.stream).is_some() =>
+            {
+                let stream = Self::script_body(&response.stream).expect("checked above");
+                self.collect_body(
+                    &stream,
+                    streams::BodyKind::FormData,
+                    response.mime_type.clone(),
+                )
+            }
             Builtin::ResponseFormData(response) => {
                 let body = match self.consume_response_body(&response) {
                     Ok(body) => body,
@@ -14678,6 +14696,7 @@ impl ScriptRuntime {
         load.readable = own || policy.mode != "no-cors";
         load.timed = own || timing_allowed(shared.as_deref(), page.as_deref());
         self.note_load(load);
+        let head = request.method() == "HEAD";
         let response = match resolved {
             Ok(Some(response)) => response,
             Ok(None) => {
@@ -14687,7 +14706,7 @@ impl ScriptRuntime {
                     String::new(),
                     String::new(),
                     headers_handle(BTreeMap::new(), false),
-                    Vec::new(),
+                    (!head).then(Vec::new),
                     ResponseMetadata {
                         redirected: false,
                         response_type: "basic".to_string(),
@@ -14709,7 +14728,7 @@ impl ScriptRuntime {
         }
         if let Some(web) = &web {
             let manual = matches!(policy.redirect, FetchRedirectMode::Manual);
-            return Ok(web.filter(response, manual).value());
+            return Ok(web.filter(response, manual).value(head));
         }
         let cross_origin = self.web_mode
             && self
@@ -14722,7 +14741,7 @@ impl ScriptRuntime {
             String::new(),
             response.response.mime_type().to_string(),
             headers_handle(response.response.headers().clone(), false),
-            response.response.into_body(),
+            (!head).then(|| response.response.into_body()),
             ResponseMetadata {
                 redirected: response.redirected,
                 response_type: if cross_origin { "cors" } else { "basic" }.to_string(),
@@ -14780,7 +14799,7 @@ impl ScriptRuntime {
             "OK".to_string(),
             mime,
             headers_handle(headers, false),
-            if method == "HEAD" { Vec::new() } else { bytes },
+            (method != "HEAD").then_some(bytes),
             ResponseMetadata {
                 redirected: false,
                 response_type: "basic".to_string(),
@@ -14855,7 +14874,7 @@ impl ScriptRuntime {
                 String::new(),
                 response.mime_type().to_string(),
                 headers_handle(response.headers().clone(), false),
-                response.into_body(),
+                (request.method() != "HEAD").then(|| response.into_body()),
                 ResponseMetadata {
                     redirected: false,
                     response_type: "cors".to_string(),
@@ -14870,6 +14889,9 @@ impl ScriptRuntime {
     }
 
     fn consume_response_body(&self, response: &ResponseHandle) -> Result<Vec<u8>, ScriptError> {
+        if response.null_body {
+            return Ok(Vec::new());
+        }
         let mut body = response.body.borrow_mut();
         if body.consumed || body.disturbed || body.locked {
             return Err(runtime_error("response body is already used"));
@@ -17643,10 +17665,15 @@ fn response_data(
     status_text: String,
     mime_type: String,
     headers: HeadersHandle,
-    bytes: Vec<u8>,
+    bytes: Option<Vec<u8>>,
     metadata: ResponseMetadata,
 ) -> ResponseData {
-    let body = response_body(bytes);
+    let null_body = bytes.is_none() || matches!(status, 0 | 101 | 103 | 204 | 205 | 304);
+    let body = response_body(if null_body {
+        Vec::new()
+    } else {
+        bytes.unwrap_or_default()
+    });
     let stream = Rc::new(RefCell::new(ReadableStreamData {
         body: body.clone(),
         object: None,
@@ -17658,15 +17685,11 @@ fn response_data(
         mime_type,
         headers,
         body,
+        null_body,
         stream,
         redirected: metadata.redirected,
         response_type: metadata.response_type,
     }
-}
-
-fn response_body_used(body: &ResponseBodyHandle) -> bool {
-    let body = body.borrow();
-    body.consumed || body.disturbed || body.locked
 }
 
 fn read_result(value: Value, done: bool) -> Value {
