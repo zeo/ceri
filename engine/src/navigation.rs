@@ -11,7 +11,7 @@ use crate::paint::Canvas;
 use crate::script::cors::ElementLoad;
 use crate::script::{
     Arrival, EntryRecord, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers, LayoutInputs,
-    Load, LoadLog, ModuleDownloads, ModuleSourceLoader, NavigationRequest, Referring,
+    Load, LoadLog, ModuleDownloads, ModuleSourceLoader, NavigationRequest, Referring, ScriptBase,
     ScriptRuntime, StorageData, StorageHandle, ViewportMetrics, runtime_error,
 };
 use std::cell::{Cell, RefCell};
@@ -1769,7 +1769,7 @@ fn load_provider_request_at(
     provider: &dyn ResourceProvider,
     request: &ResourceRequest,
     redirect_depth: usize,
-) -> Result<Option<(AppUrl, Resource)>, NavigationError> {
+) -> Result<Option<LoadedResource>, NavigationError> {
     load_provider_document_at(provider, request, redirect_depth, None, None)
 }
 
@@ -1823,47 +1823,33 @@ fn load_document(
             ));
         };
         return load_provider_document_at(provider, request, 0, Some(served), browser)?
-            .map(|(url, resource)| LoadedResource { url, resource })
             .ok_or_else(|| NavigationError::ResourceNotFound(url.path().to_string()));
     }
     if web_mode || url.is_custom_origin() {
         if let Some(provider) = provider
-            && let Some((loaded_url, resource)) =
+            && let Some(loaded) =
                 load_provider_document_at(provider, request, 0, Some(served), browser)?
         {
-            return Ok(LoadedResource {
-                url: loaded_url,
-                resource,
-            });
+            return Ok(loaded);
         }
         return Err(NavigationError::ResourceNotFound(url.path().to_string()));
     }
     match resources.load(url) {
-        Ok(resource) => Ok(LoadedResource {
-            url: url.clone(),
-            resource,
-        }),
+        Ok(resource) => Ok(LoadedResource::new(url.clone(), resource)),
         Err(NavigationError::ResourceNotFound(path)) => {
             if let Some(provider) = provider
-                && let Some((loaded_url, resource)) =
-                    load_provider_request_at(provider, request, 0)?
+                && let Some(loaded) = load_provider_request_at(provider, request, 0)?
             {
-                return Ok(LoadedResource {
-                    url: loaded_url,
-                    resource,
-                });
+                return Ok(loaded);
             }
             if is_extensionless_path(url.path())
                 && let Some(provider) = provider
             {
                 let shell_url = url.with_path("/index.html")?;
-                if let Some((_, resource)) =
+                if let Some(LoadedResource { resource, .. }) =
                     load_provider_request_at(provider, &ResourceRequest::get(shell_url), 0)?
                 {
-                    return Ok(LoadedResource {
-                        url: url.clone(),
-                        resource,
-                    });
+                    return Ok(LoadedResource::new(url.clone(), resource));
                 }
             }
             Err(NavigationError::ResourceNotFound(path))
@@ -1907,7 +1893,7 @@ pub(crate) fn load_frame_page(
         }
         Ok(reply)
     });
-    let LoadedResource { url, resource } = loaded?;
+    let LoadedResource { url, resource, .. } = loaded?;
     if !is_html(&resource) {
         return Err(NavigationError::ResourceProvider(format!(
             "unsupported frame resource: {}",
@@ -1935,7 +1921,7 @@ fn load_provider_document_at(
     redirect_depth: usize,
     mut served: Option<&mut DocumentResponse>,
     browser: Option<&Browser>,
-) -> Result<Option<(AppUrl, Resource)>, NavigationError> {
+) -> Result<Option<LoadedResource>, NavigationError> {
     let response = if request.is_top_level()
         && request.method() == "GET"
         && request.url().is_web()
@@ -1973,12 +1959,18 @@ fn load_provider_document_at(
             });
         };
         let target = request.url().resolve(location)?;
+        let crossed = target.origin() != request.url().origin();
         if let Some(served) = served.as_deref_mut() {
             served.redirects += 1;
-            served.crossed_origins |= target.origin() != request.url().origin();
+            served.crossed_origins |= crossed;
         }
         let request = request.clone().redirected(target, response.status());
-        return load_provider_document_at(provider, &request, redirect_depth + 1, served, browser);
+        let mut loaded =
+            load_provider_document_at(provider, &request, redirect_depth + 1, served, browser)?;
+        if let Some(resource) = &mut loaded {
+            resource.crossed_origins |= crossed;
+        }
+        return Ok(loaded);
     }
     let resource = Resource::new(response.mime_type().to_string(), response.body().to_vec());
     let own_page = served.is_some()
@@ -2006,7 +1998,7 @@ fn load_provider_document_at(
         served.no_store = (response.headers().get("cache-control"))
             .is_some_and(|value| value.to_ascii_lowercase().contains("no-store"));
     }
-    Ok(Some((request.url().clone(), resource)))
+    Ok(Some(LoadedResource::new(request.url().clone(), resource)))
 }
 
 pub(crate) fn is_http_redirect(status: u16) -> bool {
@@ -2016,6 +2008,17 @@ pub(crate) fn is_http_redirect(status: u16) -> bool {
 struct LoadedResource {
     url: AppUrl,
     resource: Resource,
+    crossed_origins: bool,
+}
+
+impl LoadedResource {
+    fn new(url: AppUrl, resource: Resource) -> Self {
+        Self {
+            url,
+            resource,
+            crossed_origins: false,
+        }
+    }
 }
 
 // parsing can yield while a sheet or script is on its way
@@ -4163,7 +4166,7 @@ impl Browser {
                 _ => "net::ERR_FAILED",
             });
         }
-        let LoadedResource { url, resource } = match loaded {
+        let loaded = match loaded {
             Ok(resource) => resource,
             Err(NavigationError::ResourceNotFound(path)) => {
                 self.install_error_page(
@@ -4195,13 +4198,12 @@ impl Browser {
             return Ok(NavigationStatus::Loaded);
         }
         // a redirect may not land a document on the files origin either
-        if url.is_files() {
+        if loaded.url.is_files() {
             return Err(NavigationError::WrongOrigin);
         }
-        if url.origin() != requested_url.origin() {
-            commit.state_mut().redirect_referrer(&url);
+        if loaded.url.origin() != requested_url.origin() {
+            commit.state_mut().redirect_referrer(&loaded.url);
         }
-        let loaded = LoadedResource { url, resource };
         match self.keeps_page(&loaded, &response, commit.state_mut().referrer()) {
             Ok(true) => {}
             Ok(false) => {
@@ -4221,7 +4223,7 @@ impl Browser {
                 return Ok(NavigationStatus::ErrorPage { status: 403 });
             }
         }
-        let LoadedResource { url, resource } = loaded;
+        let LoadedResource { url, resource, .. } = loaded;
         if !is_html(&resource) {
             self.install_error_page(
                 &url,
@@ -8413,17 +8415,26 @@ impl Browser {
             )
         };
         let ran = match source {
-            ScriptSource::Inline(source) => runtime.execute_reporting(source),
+            ScriptSource::Inline(source) => runtime
+                .execute_reporting_at(source, Some(ScriptBase::Address(Rc::new(base.clone())))),
             ScriptSource::External(reference) => {
-                let (label, resource) = if let Some((mime_type, body)) =
+                let (label, resource, script_base) = if let Some((mime_type, body)) =
                     crate::image::decode_data_url(reference.trim())
                 {
                     asks.admit(base, &body).map_err(NavigationError::Refused)?;
-                    ("data:".to_string(), Resource::new(mime_type, body))
+                    (
+                        "data:".to_string(),
+                        Resource::new(mime_type, body),
+                        ScriptBase::Opaque,
+                    )
                 } else {
                     let url = base.resolve(reference)?;
-                    let (_, resource) = load(&url, &asks)?;
-                    (url.path().to_string(), resource)
+                    let (response, resource, opaque) = load(&url, &asks)?;
+                    (
+                        url.path().to_string(),
+                        resource,
+                        ScriptBase::external(response, opaque),
+                    )
                 };
                 if !is_javascript(&resource) {
                     return Err(NavigationError::UnsupportedMimeType {
@@ -8433,7 +8444,7 @@ impl Browser {
                 }
                 let source = String::from_utf8(resource.body)
                     .map_err(|_| NavigationError::InvalidUtf8(label))?;
-                runtime.execute_reporting(&source)
+                runtime.execute_reporting_at(&source, Some(script_base))
             }
             ScriptSource::ImportMap(source) => {
                 runtime.add_import_map(source, base);
@@ -8452,7 +8463,7 @@ impl Browser {
                     (base.clone(), key, Resource::new(mime_type, body))
                 } else {
                     let request = base.resolve(reference)?;
-                    let (url, resource) = load(&request, &asks.module())?;
+                    let (url, resource, _) = load(&request, &asks.module())?;
                     (url, Some(request.to_string()), resource)
                 };
                 if !is_javascript(&resource) {
@@ -8562,7 +8573,7 @@ pub(crate) fn load_for_element(
     url: &AppUrl,
     asks: &ElementLoad,
     kind: Option<&'static str>,
-) -> Result<(AppUrl, Resource), NavigationError> {
+) -> Result<(AppUrl, Resource, bool), NavigationError> {
     let started = std::time::Instant::now();
     let loaded = fetch_for_element(resources, provider, page, url, asks, kind);
     let initiator = if kind.is_some() { "script" } else { "link" };
@@ -8570,13 +8581,13 @@ pub(crate) fn load_for_element(
     load.blocking = asks.blocking();
     let answer = loaded
         .as_ref()
-        .map(|(_, resource)| resource)
+        .map(|(_, resource, _)| resource)
         .map_err(load_status);
     resources.note_load(load, page, url, asks.request().is_some(), answer);
-    let (url, resource) = loaded?;
+    let (url, resource, opaque) = loaded?;
     asks.admit(&url, resource.body())
         .map_err(NavigationError::Refused)?;
-    Ok((url, resource))
+    Ok((url, resource, opaque))
 }
 
 fn fetch_for_element(
@@ -8586,7 +8597,7 @@ fn fetch_for_element(
     url: &AppUrl,
     asks: &ElementLoad,
     kind: Option<&'static str>,
-) -> Result<(AppUrl, Resource), NavigationError> {
+) -> Result<(AppUrl, Resource, bool), NavigationError> {
     let request = ResourceRequest::get(url.clone()).referred_by(asks.referral().clone());
     match page.zip(asks.request()) {
         Some((page, (mode, credentials))) => {
@@ -8606,13 +8617,18 @@ fn fetch_for_element(
                 credentials,
             )
             .map_err(|error| NavigationError::Refused(error.message))?
+            .map(|(url, resource)| (url, resource, false))
             .ok_or_else(|| NavigationError::ResourceNotFound(url.path().to_string()))
         }
         None => {
             let sent = crate::netlog::send();
             let loaded = find_subresource_in(resources, provider, &request);
             crate::netlog::record(sent, &request, kind, || recorded(url, &loaded));
-            loaded.map(|loaded| (loaded.url, loaded.resource))
+            loaded.map(|loaded| {
+                let opaque =
+                    page.is_some_and(|origin| url.origin() != origin || loaded.crossed_origins);
+                (loaded.url, loaded.resource, opaque)
+            })
         }
     }
 }
@@ -8828,7 +8844,7 @@ impl ModuleLoader<'_> {
             .resolve(reference)
             .map_err(|error| runtime_error(error.to_string()))?;
         crate::script::permit_module(self.policies, &url)?;
-        let (url, resource) = load_for_element(
+        let (url, resource, _) = load_for_element(
             self.resources,
             self.provider,
             self.page.as_deref(),
@@ -8960,6 +8976,7 @@ impl SheetLoader<'_> {
             original.as_ref().unwrap_or(asks),
             None,
         )
+        .map(|(url, resource, _)| (url, resource))
     }
 
     fn external(
@@ -9495,19 +9512,12 @@ fn find_subresource_in(
 ) -> Result<LoadedResource, NavigationError> {
     let url = request.url();
     match resources.load_subresource(url) {
-        Ok(resource) => Ok(LoadedResource {
-            url: url.clone(),
-            resource,
-        }),
+        Ok(resource) => Ok(LoadedResource::new(url.clone(), resource)),
         Err(NavigationError::ResourceNotFound(path)) => {
             if let Some(provider) = provider
-                && let Some((loaded_url, resource)) =
-                    load_provider_request_at(provider, request, 0)?
+                && let Some(loaded) = load_provider_request_at(provider, request, 0)?
             {
-                return Ok(LoadedResource {
-                    url: loaded_url,
-                    resource,
-                });
+                return Ok(loaded);
             }
             Err(NavigationError::ResourceNotFound(path))
         }

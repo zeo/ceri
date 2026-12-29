@@ -2710,7 +2710,7 @@ impl ScriptRuntime {
         let fallback_this = self.global_this_value();
         let frame = self.frames.last_mut().expect("a frame is running");
         frame.mark_scopes_escaped();
-        let caller_url = frame.code.url.get().cloned();
+        let caller_base = frame.code.base.get().cloned();
         let (this, new_target) = if frame.code.kind == FunctionKind::Arrow {
             (
                 if frame.code.uses_lexical_this {
@@ -2728,8 +2728,8 @@ impl ScriptRuntime {
         let (strict, context) = (frame.code.strict, frame.code.eval_context);
         let scope = frame.scope.clone();
         let (code, scope) = self.instantiate_eval(source, strict, context, scope)?;
-        if let Some(url) = caller_url {
-            code.set_url(&url);
+        if let Some(base) = caller_base {
+            code.set_base(&base);
         }
         if self.frames.len() >= MAX_FRAMES {
             return Err(self.range_error("Maximum call stack size exceeded"));
@@ -9551,9 +9551,9 @@ impl ScriptRuntime {
                 self.vm_stack.push(home);
             }
             Op::ImportMeta => {
-                let url = self.frames[top].code.url.get().cloned();
-                let meta = match url {
-                    Some(url) => {
+                let base = self.frames[top].code.base.get().cloned();
+                let meta = match base {
+                    Some(ScriptBase::Address(url)) => {
                         let key = modules::ModuleId(url.clone());
                         match self.import_metas.get(&key) {
                             Some(meta) => meta.clone(),
@@ -9571,7 +9571,7 @@ impl ScriptRuntime {
                             }
                         }
                     }
-                    None => new_object(JsObject::with_prototype(None, ObjectClass::Ordinary)),
+                    _ => new_object(JsObject::with_prototype(None, ObjectClass::Ordinary)),
                 };
                 self.vm_stack.push(Value::Object(meta));
             }
@@ -10847,13 +10847,8 @@ impl ScriptRuntime {
             Op::DynamicImport(phase) => {
                 let options = self.pop();
                 let specifier = self.pop();
-                let url = self.frames[top]
-                    .code
-                    .url
-                    .get()
-                    .map(|url| (**url).clone())
-                    .or_else(|| self.base_url.clone());
-                let promise = self.dynamic_import_promise(url, specifier, options, phase);
+                let base = self.frames[top].code.base.get().cloned();
+                let promise = self.dynamic_import_promise(base, specifier, options, phase);
                 self.vm_stack.push(promise);
                 Ok(None)
             }

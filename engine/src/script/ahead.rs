@@ -478,6 +478,15 @@ mod tests {
                     headers.insert("location".to_string(), "/graph/other.js".to_string());
                     (302, "text/plain", String::new())
                 }
+                "/moved.js" | "/returned.js" => {
+                    let target = match (path.as_str(), open) {
+                        ("/moved.js", _) => "/first/load.js",
+                        (_, true) => "https://site.test/opaque/load.js",
+                        _ => "https://open.test/returned.js",
+                    };
+                    headers.insert("location".to_string(), target.to_string());
+                    (302, "text/plain", String::new())
+                }
                 "/alias.json" => {
                     headers.insert("location".to_string(), "/graph/item.json".to_string());
                     (302, "text/plain", String::new())
@@ -553,6 +562,10 @@ mod tests {
                 log.push([meta.url.endsWith('/graph/other.js'), meta.tag, same()].join(','));
                 meta.tag = 'set';
                 export {meta};
+            "#.into(),
+            "first/load" | "later/load" | "opaque/load" | "cors/load" => r#"
+                runs.push(() => import('./part.js'));
+                runs.push(() => eval("import('./second.js')"));
             "#.into(),
             "graph/leaf" => "log.push('leaf');".into(),
             "graph/blocked" => {
@@ -1419,6 +1432,60 @@ mod tests {
             );
             assert_eq!(site.asked("refused.js"), 0);
         }
+    }
+
+    #[test]
+    fn classic_scripts_resolve_later_imports_against_their_response_url() {
+        let site = Site::new(
+            r#"
+            <script>const log = [], runs = [() => import('./inline.js')];</script>
+            <script src="/moved.js"></script>
+            <script>
+                const added = document.createElement('script');
+                added.src = '/later/load.js';
+                added.onload = async () => {
+                    const base = document.createElement('base');
+                    base.href = '/changed/';
+                    document.head.appendChild(base);
+                    for (const run of runs) await run();
+                    log.push('done');
+                };
+                document.head.appendChild(added);
+            </script>
+        "#,
+        );
+        let mut browser = site.open();
+        assert_eq!(
+            settle(&mut browser, "log.includes('done')"),
+            "inline|first/part|first/second|later/part|later/second|done"
+        );
+    }
+
+    #[test]
+    fn opaque_classic_scripts_cannot_reveal_their_base_through_an_import() {
+        let site = Site::new(
+            r#"
+            <script>const log = [], runs = [];</script>
+            <script src="https://open.test/opaque/load.js"></script>
+            <script src="/returned.js"></script>
+            <script crossorigin src="https://open.test/cors/load.js"></script>
+            <script>
+                (async () => {
+                    for (const run of runs) {
+                        try { await run(); } catch (e) { log.push(e.name); }
+                    }
+                    log.push('done');
+                })();
+            </script>
+        "#,
+        );
+        let mut browser = site.open();
+        assert_eq!(
+            settle(&mut browser, "log.includes('done')"),
+            "TypeError|TypeError|TypeError|TypeError|cors/part|cors/second|done"
+        );
+        assert_eq!(site.asked("opaque/part.js"), 0);
+        assert_eq!(site.asked("opaque/second.js"), 0);
     }
 
     #[test]

@@ -389,10 +389,7 @@ impl Browser {
             site,
             allow,
             first: Some((
-                LoadedResource {
-                    url: page.url,
-                    resource: Resource::new("text/html", page.html),
-                },
+                LoadedResource::new(page.url, Resource::new("text/html", page.html)),
                 answer,
             )),
             returned: None,

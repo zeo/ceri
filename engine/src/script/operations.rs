@@ -4004,7 +4004,7 @@ impl ScriptRuntime {
 
     pub(super) fn dynamic_import_promise(
         &mut self,
-        base_url: Option<AppUrl>,
+        base: Option<ScriptBase>,
         specifier: Value,
         options: Value,
         phase: u8,
@@ -4044,11 +4044,20 @@ impl ScriptRuntime {
                     }
                 }
             }
+            if matches!(base, Some(ScriptBase::Opaque))
+                && crate::weburl::Url::parse(&specifier_str, None).is_none()
+            {
+                return Err(self.type_error("cannot resolve a relative module without a base URL"));
+            }
             Ok((specifier_str, type_attribute))
         })();
         match parsed {
             Ok((specifier, type_attribute)) => {
                 let result = Self::pending_promise();
+                let base_url = match base {
+                    Some(ScriptBase::Address(url)) => Some((*url).clone()),
+                    _ => self.base_url.clone(),
+                };
                 let pending = Rc::new(super::modules::PendingDynamicImport {
                     base_url,
                     specifier,

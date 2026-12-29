@@ -310,6 +310,9 @@ impl ScriptRuntime {
         self.with_realm(realm, |runtime| {
             let outer = runtime.current_script.replace(node);
             let outcome = compiler::compile_script_cached(text).and_then(|code| {
+                if let Some(base) = runtime.node_base(node) {
+                    code.set_url(&Rc::new(base));
+                }
                 runtime.register_script(&code, "", false);
                 runtime.run_script_code(code)
             });
@@ -360,7 +363,7 @@ impl ScriptRuntime {
         let load = |reference: &str,
                     asks: &cors::ElementLoad,
                     runtime: &mut Self|
-         -> Option<(AppUrl, Option<String>, String)> {
+         -> Option<(AppUrl, Option<String>, String, bool)> {
             let reference = reference.trim();
             let written = crate::image::decode_data_url(reference)
                 .or_else(|| runtime.object_url(reference))
@@ -381,7 +384,7 @@ impl ScriptRuntime {
             let loaded = match written {
                 Some(resource) => asks
                     .admit(&url, resource.body())
-                    .map(|()| (url, resource))
+                    .map(|()| (url, resource, true))
                     .map_err(NavigationError::Refused),
                 None => crate::navigation::load_for_element(
                     &resources,
@@ -392,7 +395,7 @@ impl ScriptRuntime {
                     Some("Script"),
                 ),
             };
-            let (url, resource) = match loaded {
+            let (url, resource, opaque) = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     runtime.report(format!("script failed to load: {error}"));
@@ -408,7 +411,7 @@ impl ScriptRuntime {
                 return None;
             }
             let text = String::from_utf8(resource.body().to_vec()).ok()?;
-            Some((url, key, text))
+            Some((url, key, text, opaque))
         };
         let mut loader = ModuleLoader {
             resources: &resources,
@@ -419,17 +422,18 @@ impl ScriptRuntime {
         };
         let outcome = match source {
             ScriptSource::External(reference) => {
-                let Some((url, key, text)) = load(&reference, &asks, self) else {
+                let Some((url, key, text, opaque)) = load(&reference, &asks, self) else {
                     return false;
                 };
                 self.set_script_origin(key.unwrap_or_else(|| url.to_string()), 0, 0);
                 let outer = self.current_script.replace(node);
-                let outcome = self.execute_reporting(&text);
+                let outcome =
+                    self.execute_reporting_at(&text, Some(ScriptBase::external(url, opaque)));
                 self.current_script = outer;
                 outcome
             }
             ScriptSource::ExternalModule(reference) => {
-                let Some((url, key, text)) = load(&reference, &asks.module(), self) else {
+                let Some((url, key, text, _)) = load(&reference, &asks.module(), self) else {
                     return false;
                 };
                 self.execute_module_reporting(&text, url, key, &mut loader)
@@ -656,7 +660,7 @@ impl ScriptRuntime {
             &asks,
             None,
         ) {
-            Ok((_, resource)) => {
+            Ok((_, resource, _)) => {
                 directive != crate::csp::Directive::StyleElem
                     || crate::navigation::is_css(&resource)
             }

@@ -2201,6 +2201,22 @@ pub struct ScriptRuntime {
     node_ceiling: usize,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum ScriptBase {
+    Address(Rc<AppUrl>),
+    Opaque,
+}
+
+impl ScriptBase {
+    pub(crate) fn external(url: AppUrl, opaque: bool) -> Self {
+        if opaque {
+            Self::Opaque
+        } else {
+            Self::Address(Rc::new(url))
+        }
+    }
+}
+
 pub(crate) trait ModuleSourceLoader {
     // sends for a module that load_module will be asked for
     fn read_ahead(&self, _referrer: &AppUrl, _reference: &str) -> Option<u64> {
@@ -5050,12 +5066,23 @@ impl ScriptRuntime {
     // a page script that throws or fails to parse is reported as uncaught, as browsers do,
     // and the scripts after it still run
     pub(crate) fn execute_reporting(&mut self, source: &str) -> Result<(), ScriptError> {
+        self.execute_reporting_at(source, None)
+    }
+
+    pub(crate) fn execute_reporting_at(
+        &mut self,
+        source: &str,
+        base: Option<ScriptBase>,
+    ) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let compiled = compiler::compile_script_cached(source);
         if let Err(error) = &compiled {
             self.note_unparsed(source, error.offset);
         }
         let outcome = compiled.and_then(|code| {
+            if let Some(base) = base {
+                code.set_base(&base);
+            }
             self.register_script(&code, "", false);
             self.run_script_code(code)
         });

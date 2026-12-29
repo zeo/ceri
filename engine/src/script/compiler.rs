@@ -578,8 +578,7 @@ pub(super) struct Code {
     pub(super) uses_home: bool,
     // true for top-level script and module bodies
     pub(super) is_script: bool,
-    // the module URL this code was compiled in, shared by every closure of this code
-    pub(super) url: std::cell::OnceCell<Rc<super::AppUrl>>,
+    pub(super) base: std::cell::OnceCell<super::ScriptBase>,
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "windows", target_os = "linux")
@@ -594,12 +593,18 @@ pub(super) struct Code {
 
 impl Code {
     pub(super) fn set_url(&self, url: &Rc<super::AppUrl>) {
-        let _ = self.url.set(url.clone());
+        self.set_base(&super::ScriptBase::Address(url.clone()));
+    }
+
+    pub(super) fn set_base(&self, base: &super::ScriptBase) {
+        if self.base.set(base.clone()).is_err() {
+            return;
+        }
         for child in &self.children {
-            child.set_url(url);
+            child.set_base(base);
         }
         for class in &self.classes {
-            class.constructor.set_url(url);
+            class.constructor.set_base(base);
         }
     }
 
@@ -669,7 +674,7 @@ impl Code {
             uses_lexical_this: self.uses_lexical_this,
             uses_home: self.uses_home,
             is_script: self.is_script,
-            url: std::cell::OnceCell::new(),
+            base: std::cell::OnceCell::new(),
             #[cfg(all(
                 target_arch = "x86_64",
                 any(target_os = "windows", target_os = "linux")
@@ -2322,7 +2327,7 @@ impl Compiler {
             uses_lexical_this,
             uses_home,
             is_script: state.is_global,
-            url: std::cell::OnceCell::new(),
+            base: std::cell::OnceCell::new(),
             #[cfg(all(
                 target_arch = "x86_64",
                 any(target_os = "windows", target_os = "linux")
@@ -7300,8 +7305,8 @@ mod tests {
         );
 
         let second = compile_script_cached(source).unwrap();
-        assert!(second.url.get().is_none());
-        assert!(second.children[0].url.get().is_none());
+        assert!(second.base.get().is_none());
+        assert!(second.children[0].base.get().is_none());
         assert_eq!(second.breakpoints.get(), 0);
         assert!(!second.children[0].ics[0].is_array_length());
         assert!(
@@ -7361,7 +7366,7 @@ mod tests {
         let second = compile_script_cached(source).unwrap();
         assert_eq!(second.ops.len(), ops_len);
         assert_eq!(second.names.len(), names_len);
-        assert!(second.url.get().is_none());
+        assert!(second.base.get().is_none());
 
         let broken = "function broken_uncached_fn( { return 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9; }";
         assert!(broken.len() >= CODE_CACHE_MIN_BYTES);
