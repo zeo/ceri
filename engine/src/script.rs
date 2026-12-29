@@ -1849,6 +1849,7 @@ pub struct ScriptRuntime {
     // which every call shares
     computed_style_handlers:
         HashMap<(NodeId, Option<crate::css::PseudoElement>), geometry::ComputedStyleShared>,
+    computed_style_recheck_at: usize,
     // managed arena heap id for this runtime, destroyed cleanly when the runtime drops
     heap_id: u16,
     gc_safepoint_allowed: bool,
@@ -3475,6 +3476,7 @@ impl ScriptRuntime {
             computed_styles: None,
             computed_style_template: None,
             computed_style_handlers: HashMap::default(),
+            computed_style_recheck_at: 1024,
             heap_id,
             gc_safepoint_allowed: false,
             gc_inhibit: 0,
@@ -4044,6 +4046,9 @@ impl ScriptRuntime {
     }
 
     fn forget_nodes(&mut self, nodes: &[NodeId]) {
+        if nodes.len() >= self.computed_style_recheck_at / 4 {
+            self.prune_computed_style_handlers();
+        }
         let nodes = nodes.iter().copied().collect::<HashSet<_>>();
         let gone = |node: NodeId| nodes.contains(&node);
         self.node_handles
@@ -19921,6 +19926,7 @@ impl ScriptRuntime {
             computed_styles: _,
             computed_style_template: _,
             computed_style_handlers: _,
+            computed_style_recheck_at: _,
             heap_id: _,
             gc_safepoint_allowed: _,
             gc_inhibit: _,

@@ -4499,15 +4499,7 @@ impl ScriptRuntime {
         let framed = in_frame.is_some();
         let stamp = in_frame.unwrap_or_else(|| stamp_of(self));
         if !self.computed_style_handlers.contains_key(&(node, pseudo)) {
-            let handler = self.computed_style_handler(node, pseudo);
-            self.computed_style_handlers.insert(
-                (node, pseudo),
-                ComputedStyleShared {
-                    handler,
-                    declaration: new_object(JsObject::default()),
-                    filled_at: None,
-                },
-            );
+            self.cache_computed_style_handler(node, pseudo);
         }
         let shared = &self.computed_style_handlers[&(node, pseudo)];
         let declaration = shared.declaration.clone();
@@ -4632,24 +4624,7 @@ impl ScriptRuntime {
     ) -> Value {
         let handler = match self.computed_style_handlers.get(&(node, pseudo)) {
             Some(shared) => shared.handler.clone(),
-            None => {
-                let handler = self.computed_style_handler(node, pseudo);
-                // elements a page made only to measure would otherwise keep their handlers
-                if self.computed_style_handlers.len() >= 1024 {
-                    let document = self.document.borrow();
-                    self.computed_style_handlers
-                        .retain(|&(node, _), _| document.is_connected(node));
-                }
-                self.computed_style_handlers.insert(
-                    (node, pseudo),
-                    ComputedStyleShared {
-                        handler: handler.clone(),
-                        declaration: new_object(JsObject::default()),
-                        filled_at: None,
-                    },
-                );
-                handler
-            }
+            None => self.cache_computed_style_handler(node, pseudo),
         };
         let target = Value::Object(new_object(JsObject::default()));
         let proxy = Rc::new(ProxyData {
@@ -4666,11 +4641,25 @@ impl ScriptRuntime {
         )))
     }
 
-    fn computed_style_handler(
+    pub(super) fn prune_computed_style_handlers(&mut self) {
+        let document = self.document.borrow();
+        self.computed_style_handlers
+            .retain(|&(node, _), _| document.is_connected(node));
+        self.computed_style_recheck_at = (self.computed_style_handlers.len() * 2).max(1024);
+        if self.computed_style_handlers.capacity() > self.computed_style_recheck_at * 2 {
+            self.computed_style_handlers
+                .shrink_to(self.computed_style_recheck_at);
+        }
+    }
+
+    fn cache_computed_style_handler(
         &mut self,
         node: NodeId,
         pseudo: Option<crate::css::PseudoElement>,
     ) -> ObjectHandle {
+        if self.computed_style_handlers.len() >= self.computed_style_recheck_at {
+            self.prune_computed_style_handlers();
+        }
         let mut handler = JsObject::default();
         handler.reserve(6);
         for (name, trap, arity) in [
@@ -4694,7 +4683,16 @@ impl ScriptRuntime {
                 )),
             );
         }
-        new_object(handler)
+        let handler = new_object(handler);
+        self.computed_style_handlers.insert(
+            (node, pseudo),
+            ComputedStyleShared {
+                handler: handler.clone(),
+                declaration: new_object(JsObject::default()),
+                filled_at: None,
+            },
+        );
+        handler
     }
 
     // a media query list from script, kept so a change in the answer fires its change event
@@ -6806,6 +6804,31 @@ mod tests {
             )
             .expect("script should succeed");
         assert_eq!(read, "flex|rgb(255, 0, 0)|rgb(255, 0, 0)|700");
+    }
+
+    #[test]
+    fn large_live_style_caches_do_not_sweep_on_every_lookup() {
+        let document = Rc::new(RefCell::new(Document::parse("<body>").unwrap()));
+        let mut runtime = ScriptRuntime::new(document);
+        let result = runtime
+            .evaluate_script(
+                r#"const rows = [];
+             function addRow() {
+                 const row = document.body.appendChild(document.createElement('span'));
+                 rows.push(row);
+                 return getComputedStyle(row);
+             }
+             const first = addRow();
+             while (rows.length < 1024) addRow();
+             rows[0].remove();
+             addRow();
+             rows[1].remove();
+             addRow();
+             first.display"#,
+            )
+            .unwrap();
+        assert_eq!(result, "");
+        assert_eq!(runtime.computed_style_handlers.len(), 1025);
     }
 
     #[test]
