@@ -1265,8 +1265,6 @@ mod tests {
         runtime.content_worlds.push(ContentWorld {
             id: "reader".into(),
             runtime: world,
-            events: None,
-            channel: None,
         });
         runtime.advance_time(0).unwrap();
         assert_eq!(runtime.content_worlds[0].runtime.logs(), ["image"]);

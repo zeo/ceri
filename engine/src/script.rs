@@ -1701,7 +1701,10 @@ type CheckedControls = (
 struct ContentWorld {
     id: String,
     runtime: Box<ScriptRuntime>,
-    events: Option<Arc<Mutex<content::ContentEvents>>>,
+}
+
+struct ContentConnection {
+    events: Arc<Mutex<content::ContentEvents>>,
     channel: Option<Rc<dyn crate::ContentScriptChannel>>,
 }
 
@@ -1909,6 +1912,7 @@ pub struct ScriptRuntime {
     current_events: Vec<(u16, Rc<events::EventRecord>)>,
     image_loads: HashMap<NodeId, images::ImageLoad>,
     content_worlds: Vec<ContentWorld>,
+    content_connection: Option<ContentConnection>,
     content_scripts: Vec<crate::ContentScript>,
     pub(crate) content_provider: Option<Arc<dyn crate::ContentScripts>>,
     pub(crate) content_revision: u64,
@@ -1918,6 +1922,8 @@ pub struct ScriptRuntime {
     content_journal: Option<Rc<RefCell<Vec<crate::dom::MutationEntry>>>>,
     content_insertions: Vec<(NodeId, crate::dom::ScriptSource)>,
     content_images: Vec<NodeId>,
+    content_frames: Vec<NodeId>,
+    content_parent: std::rc::Weak<remote::WindowLink>,
     link_loads: HashMap<NodeId, (u64, String)>,
     next_link_generation: u64,
     // the classic script element running, which document.currentScript names
@@ -3490,6 +3496,7 @@ impl ScriptRuntime {
             pictures: pictures::Pictures::default(),
             image_loads: HashMap::default(),
             content_worlds: Vec::new(),
+            content_connection: None,
             content_scripts: Vec::new(),
             content_provider: None,
             content_revision: 0,
@@ -3499,6 +3506,8 @@ impl ScriptRuntime {
             content_journal: None,
             content_insertions: Vec::new(),
             content_images: Vec::new(),
+            content_frames: Vec::new(),
+            content_parent: std::rc::Weak::new(),
             link_loads: HashMap::default(),
             next_link_generation: 0,
             current_script: None,
@@ -8528,14 +8537,14 @@ impl ScriptRuntime {
             + self.settle_async_waits();
         for index in 0..self.content_worlds.len() {
             let world = &mut self.content_worlds[index];
-            match world.pump() {
+            match world.runtime.pump() {
                 Ok(count) => processed += count,
                 Err(error) => world.runtime.report(error.to_string()),
             }
             self.take_content_navigation(index)?;
         }
         self.drain_microtasks()?;
-        Ok(processed + self.present_offscreens())
+        Ok(processed + self.present_offscreens() + self.pump_content_events()?)
     }
 
     fn element_node_name_js(&self, handle: &ElementHandle) -> JsStr {
@@ -19962,6 +19971,7 @@ impl ScriptRuntime {
             orphan_recheck_at: _,
             node_ceiling: _,
             content_worlds: _,
+            content_connection: _,
             content_scripts: _,
             content_provider: _,
             content_revision: _,
@@ -19971,6 +19981,8 @@ impl ScriptRuntime {
             content_journal: _,
             content_insertions: _,
             content_images: _,
+            content_frames: _,
+            content_parent: _,
             link_loads: _,
             next_link_generation: _,
         } = self;

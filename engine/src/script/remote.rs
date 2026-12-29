@@ -61,6 +61,7 @@ pub(crate) struct WindowLink {
     id: LinkId,
     // where it is, for one that another browser runs
     far: Option<FarPlace>,
+    owner: Option<NodeId>,
     parent: RefCell<Option<Weak<WindowLink>>>,
     opener: RefCell<Option<Rc<WindowLink>>>,
     name: RefCell<String>,
@@ -76,8 +77,9 @@ pub(crate) struct WindowLink {
 }
 
 impl WindowLink {
-    pub(super) fn within(parent: &Rc<Self>, name: String) -> Rc<Self> {
+    pub(super) fn within(parent: &Rc<Self>, owner: NodeId, name: String) -> Rc<Self> {
         Rc::new(Self {
+            owner: Some(owner),
             parent: RefCell::new(Some(Rc::downgrade(parent))),
             name: RefCell::new(name),
             ..Self::default()
@@ -103,7 +105,7 @@ impl WindowLink {
         Some((side.upgrade()?, *id))
     }
 
-    pub(super) fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         self.id.0
     }
 
@@ -121,6 +123,14 @@ impl WindowLink {
 
     pub(crate) fn page(&self) -> Option<AppUrl> {
         self.page.borrow().clone()
+    }
+
+    pub(super) fn owned_frame(&self, owner: NodeId) -> Option<Rc<Self>> {
+        self.frames
+            .borrow()
+            .iter()
+            .find(|frame| frame.owner == Some(owner))
+            .cloned()
     }
 
     pub(super) fn frames(&self) -> Vec<Rc<Self>> {
@@ -436,7 +446,12 @@ impl ScriptRuntime {
 
     // the object this page knows a window by, the same one every time
     pub(super) fn window_of(&self, link: &Rc<WindowLink>) -> Value {
-        if Rc::ptr_eq(link, &self.link) {
+        if Rc::ptr_eq(link, &self.link)
+            || self
+                .content_parent
+                .upgrade()
+                .is_some_and(|parent| Rc::ptr_eq(link, &parent))
+        {
             return Value::Window;
         }
         if let Some(frame) =
@@ -734,17 +749,20 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         let (target, transfer) = self.message_target(arguments)?;
         // a message that names no origin is for the sender's own
-        let own = self.link.origin();
+        let source = match self.script_frame() {
+            Some(owner) => self.frame_windows[&owner].link.clone(),
+            None => self
+                .content_parent
+                .upgrade()
+                .unwrap_or_else(|| self.link.clone()),
+        };
+        let own = source.origin();
         let target = match target {
             Some(MessageTarget::Any) => None,
             Some(MessageTarget::Origin(origin)) => Some(origin),
             None => Some(own.clone()),
         };
         let message = self.outgoing_message(arguments.first(), transfer.as_ref(), false, None)?;
-        let source = match self.script_frame() {
-            Some(owner) => self.frame_windows[&owner].link.clone(),
-            None => self.link.clone(),
-        };
         if link.is_closed() {
             return Ok(Value::Undefined);
         }

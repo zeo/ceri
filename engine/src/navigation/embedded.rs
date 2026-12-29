@@ -253,7 +253,10 @@ impl Browser {
         let page = FramePage {
             url: loaded.url.clone(),
             html: String::from_utf8_lossy(&loaded.resource.body).into_owned(),
-            policy: response.policy.clone(),
+            policy: response
+                .policy
+                .clone()
+                .or_else(|| self.extension_page.as_ref()?.policy().map(str::to_owned)),
             frame_options: response.frame_options.clone(),
             referrer_policy: response.referrer_policy.clone(),
         };
@@ -263,6 +266,32 @@ impl Browser {
         }
         embedding.returned = Some((page, referrer.to_string()));
         Ok(false)
+    }
+
+    fn extension_frame(&self, url: &AppUrl, link: &WindowLink) -> Option<Browser> {
+        let runtime = &self.page.as_ref()?.runtime;
+        let scripts = runtime.content_provider.as_ref()?;
+        let info = super::ExtensionFrame {
+            document: self.current_url()?.clone(),
+            entry: url.clone(),
+            revision: runtime.content_revision,
+            frame_id: link.id(),
+        };
+        if scripts.revision() != info.revision {
+            return None;
+        }
+        let page = Rc::new(super::ExtensionPage {
+            entry: url.clone(),
+            manifest: scripts.frame_manifest(&info)?,
+            messages: scripts.messages(url.host(), info.revision),
+            source: super::ExtensionSource::Frame {
+                info,
+                scripts: scripts.clone(),
+            },
+        });
+        let mut child = Browser::with_resource_provider(Default::default(), page.clone());
+        child.extension_page = Some(page);
+        Some(child)
     }
 
     fn open_embedded(&mut self, load: ForeignLoad) {
@@ -277,44 +306,58 @@ impl Browser {
         } = load;
         // a frame can't hand on what it doesn't have itself
         allow.retain(|delegation| self.embedding.is_none() || self.lends_here(&delegation.feature));
-        let mut child = Browser::new(self.resources.clone());
         let site = match &self.embedding {
             Some(embedding) => embedding.site.clone(),
             None => link.top().origin(),
         };
-        child.resource_provider = self.resource_provider.clone().map(|inner| {
-            Rc::new(Framed {
-                inner,
-                link: link.clone(),
-            }) as Rc<dyn ResourceProvider>
-        });
+        let mut child = if page.url.scheme() == "chrome-extension" {
+            let Some(frame) = self.extension_frame(&page.url, &link) else {
+                if let Some(page) = &mut self.page
+                    && let Err(error) = page.runtime.finish_foreign(owner, target)
+                {
+                    page.runtime.report(error.to_string());
+                }
+                return;
+            };
+            allow.clear();
+            frame
+        } else {
+            let mut child = Browser::new(self.resources.clone());
+            child.resource_provider = self.resource_provider.clone().map(|inner| {
+                Rc::new(Framed {
+                    inner,
+                    link: link.clone(),
+                }) as Rc<dyn ResourceProvider>
+            });
+            child.file_picker = self.file_picker.clone();
+            child.clipboard_provider = self.clipboard_provider.clone();
+            child.script_dialogs = self.script_dialogs.clone();
+            child.media_controls = self.media_controls.clone();
+            child.audio_device = self.audio_device.clone();
+            child.media_decoder = self.media_decoder.clone();
+            child.media_encoder = self.media_encoder.clone();
+            #[cfg(feature = "media")]
+            {
+                child.microphones = self.microphones.clone();
+            }
+            child.gamepads = self.gamepads.clone();
+            child.screen_wake = self.screen_wake.clone();
+            if link.sandbox().popups {
+                child.link_opener = self.link_opener.clone();
+            }
+            child.user_stylesheet = self.user_stylesheet.clone();
+            child.storage_directory = self.storage_directory.clone();
+            child.web_local_storages = self.web_local_storages.clone();
+            child.web_session_storages = self.web_session_storages.clone();
+            child
+        };
         child.web_mode = true;
-        child.file_picker = self.file_picker.clone();
-        child.clipboard_provider = self.clipboard_provider.clone();
-        child.script_dialogs = self.script_dialogs.clone();
-        child.media_controls = self.media_controls.clone();
-        child.audio_device = self.audio_device.clone();
-        child.media_decoder = self.media_decoder.clone();
-        child.media_encoder = self.media_encoder.clone();
-        #[cfg(feature = "media")]
-        {
-            child.microphones = self.microphones.clone();
-        }
-        child.gamepads = self.gamepads.clone();
-        child.screen_wake = self.screen_wake.clone();
-        if link.sandbox().popups {
-            child.link_opener = self.link_opener.clone();
-        }
         child.time_zone = self.time_zone.clone();
         child.real_time = self.real_time;
         child.locale = self.locale.clone();
         child.display = self.display;
         child.see_through = true;
         child.muted = self.muted;
-        child.user_stylesheet = self.user_stylesheet.clone();
-        child.storage_directory = self.storage_directory.clone();
-        child.web_local_storages = self.web_local_storages.clone();
-        child.web_session_storages = self.web_session_storages.clone();
         child.waker = self.waker.clone();
         child.frame_interval = self.frame_interval;
         child.visible = self.visible;

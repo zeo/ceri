@@ -438,14 +438,14 @@ pub use layout::{LayoutDocument, Rect, Size, ThumbDrag, layout};
 pub use native_http::{NativeHttpProvider, request_external};
 pub use navigation::{
     APP_ORIGIN, AppUrl, Browser, ClipboardProvider, ContentScript, ContentScriptChannel,
-    ContentScriptClient, ContentScripts, DocumentHead, ExternalEvent, ExternalReport,
-    ExternalRequest, FILES_ORIGIN, FilePicker, FilePickerRequest, FileSelection, GamepadReading,
-    Gamepads, LinkOpener, MediaCommand, MediaControls, MediaPanel, MediaReport, MediaStatus,
-    NavigationError, NavigationFailure, NavigationStatus, PathPickerKind, PathPickerRequest,
-    PickerFileType, Resource, ResourceBundle, ResourceCacheMode, ResourceProvider, ResourceRequest,
-    ResourceResponse, SaveRequest, ScreenWake, ScriptDialogs, ScriptInjection, ScriptTiming,
-    SocketConnector, SocketStream, SocketTransport, UserPreferences, WindowLine, WindowRequest,
-    external_url, mime_type_for,
+    ContentScriptClient, ContentScripts, DocumentHead, ExtensionFrame, ExternalEvent,
+    ExternalReport, ExternalRequest, FILES_ORIGIN, FilePicker, FilePickerRequest, FileSelection,
+    GamepadReading, Gamepads, LinkOpener, MediaCommand, MediaControls, MediaPanel, MediaReport,
+    MediaStatus, NavigationError, NavigationFailure, NavigationStatus, PathPickerKind,
+    PathPickerRequest, PickerFileType, Resource, ResourceBundle, ResourceCacheMode,
+    ResourceProvider, ResourceRequest, ResourceResponse, SaveRequest, ScreenWake, ScriptDialogs,
+    ScriptInjection, ScriptTiming, SocketConnector, SocketStream, SocketTransport, UserPreferences,
+    WindowLine, WindowRequest, external_url, mime_type_for,
 };
 pub use paint::Canvas;
 #[cfg(all(feature = "windowed", target_os = "windows"))]

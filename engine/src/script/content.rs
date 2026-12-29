@@ -156,50 +156,67 @@ impl Drop for InjectionReply {
     }
 }
 
-impl ContentWorld {
-    pub(super) fn set_active(&self, active: bool) {
-        if let Some(channel) = &self.channel {
-            if let Some(events) = &self.events {
-                let mut batch = events.lock().unwrap();
-                batch.resting = !active;
-                if !active {
-                    batch.messages.retain(|(name, _)| *name != "message");
-                    batch.bytes = batch
-                        .messages
-                        .iter()
-                        .map(|(_, payload)| payload.len())
-                        .sum();
-                }
-            }
+impl ScriptRuntime {
+    pub(super) fn set_content_active(&self, active: bool) {
+        let Some(connection) = &self.content_connection else {
+            return;
+        };
+        let mut batch = connection.events.lock().unwrap();
+        batch.resting = !active;
+        if !active {
+            batch.messages.retain(|(name, _)| *name != "message");
+            batch.bytes = batch
+                .messages
+                .iter()
+                .map(|(_, payload)| payload.len())
+                .sum();
+        }
+        drop(batch);
+        if let Some(channel) = &connection.channel {
             channel.set_active(active);
         }
     }
 
-    pub(super) fn pump(&mut self) -> Result<usize, ScriptError> {
-        let mut processed = self.runtime.pump()?;
-        if let Some(events) = &self.events {
-            // take one batch so listener writes wait for the next turn
-            let batch = std::mem::take(&mut *events.lock().unwrap());
-            if batch.overflow {
-                self.runtime.report("Extension event queue full");
-            }
-            for (name, payload) in batch.messages {
-                processed += self.runtime.dispatch_host_event(name, &payload)?;
-            }
+    pub(super) fn pump_content_events(&mut self) -> Result<usize, ScriptError> {
+        let Some(connection) = &self.content_connection else {
+            return Ok(0);
+        };
+        let batch = std::mem::take(&mut *connection.events.lock().unwrap());
+        if batch.overflow {
+            self.report("Extension event queue full");
+        }
+        let mut processed = 0;
+        for (name, payload) in batch.messages {
+            processed += self.dispatch_host_event(name, &payload)?;
         }
         Ok(processed)
     }
 
-    fn install_apis(
+    pub(crate) fn install_frame_client(
         &mut self,
+        provider: &dyn ContentScripts,
+        frame: &crate::ExtensionFrame,
+    ) -> Result<(), ScriptError> {
+        self.install_content_client(
+            frame.entry.host(),
+            provider,
+            frame.revision,
+            &random_uuid(),
+            Some(frame),
+        )
+    }
+
+    fn install_content_client(
+        &mut self,
+        id: &str,
         provider: &dyn ContentScripts,
         revision: u64,
         document_id: &str,
+        frame: Option<&crate::ExtensionFrame>,
     ) -> Result<(), ScriptError> {
-        let runtime = &mut self.runtime;
         let queue = Arc::new(Mutex::new(ContentEvents::default()));
         let weak = Arc::downgrade(&queue);
-        let wake = runtime.socket_waker();
+        let wake = self.socket_waker();
         let enqueue = move |name: &'static str, payload: String| {
             let Some(queue) = weak.upgrade() else {
                 return false;
@@ -232,29 +249,27 @@ impl ContentWorld {
             changed: changed.clone(),
             message: Arc::new(move |payload| enqueue("message", payload.to_string())),
         };
-        let router: Option<Rc<dyn crate::CommandRouter>> = {
-            let url = runtime.location.borrow();
-            self.channel = provider.open_channel(&self.id, &url, revision, client);
-            match &self.channel {
-                Some(channel) => Some(channel.clone()),
-                None => provider.storage(&self.id, &url, revision, changed),
-            }
+        let channel = match frame {
+            Some(info) => provider.open_frame_channel(info, client),
+            None => provider.open_channel(id, &self.location.borrow(), revision, client),
         };
-        let storage = router.is_some() && provider.has_storage(&self.id);
+        let router: Option<Rc<dyn crate::CommandRouter>> = match &channel {
+            Some(channel) => Some(channel.clone()),
+            None if frame.is_none() => {
+                provider.storage(id, &self.location.borrow(), revision, changed)
+            }
+            None => None,
+        };
+        let storage = router.is_some() && provider.has_storage(id);
         if router.is_some() {
-            self.events = Some(queue);
+            self.content_connection = Some(ContentConnection {
+                events: queue,
+                channel,
+            });
         }
-        runtime.install_extension_client(
-            &self.id,
-            router,
-            storage,
-            provider.messaging(&self.id),
-            None,
-        )
+        self.install_extension_client(id, router, storage, provider.messaging(id), None)
     }
-}
 
-impl ScriptRuntime {
     pub(crate) fn install_extension_page(
         &mut self,
         id: &str,
@@ -449,6 +464,7 @@ impl ScriptRuntime {
         mut runtime: Box<Self>,
     ) -> Result<(), ScriptError> {
         runtime.is_content_script = true;
+        runtime.content_parent = Rc::downgrade(&self.link);
         runtime.content_provider = self.content_provider.clone();
         runtime.content_revision = self.content_revision;
         runtime.begin_loading();
@@ -458,18 +474,17 @@ impl ScriptRuntime {
             manifest,
             &provider.messages(id, self.content_revision),
         )?;
-        let mut world = ContentWorld {
-            id: id.into(),
-            runtime,
-            events: None,
-            channel: None,
-        };
-        world.install_apis(
+        runtime.install_content_client(
+            id,
             provider,
             self.content_revision,
             self.content_document_id.get_or_insert_with(random_uuid),
+            None,
         )?;
-        self.content_worlds.push(world);
+        self.content_worlds.push(ContentWorld {
+            id: id.into(),
+            runtime,
+        });
         Ok(())
     }
 
@@ -660,6 +675,7 @@ impl ScriptRuntime {
     pub(super) fn drain_content_scripts(&mut self) -> Result<bool, ScriptError> {
         let mut ran = false;
         let mut inserted = Vec::new();
+        let mut frames = Vec::new();
         for index in 0..self.content_worlds.len() {
             let runtime = &mut self.content_worlds[index].runtime;
             if runtime.has_mutations() || runtime.mutation_records_waiting() {
@@ -670,7 +686,12 @@ impl ScriptRuntime {
                 ran = true;
             }
             inserted.append(&mut runtime.content_insertions);
+            frames.append(&mut runtime.content_frames);
             self.take_content_navigation(index)?;
+        }
+        if !frames.is_empty() {
+            self.load_content_frames(frames)?;
+            ran = true;
         }
         ran |= self.drain_content_images();
         self.run_element_reactions()?;

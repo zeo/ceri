@@ -29,6 +29,38 @@ struct Scripts {
 }
 
 impl ContentScripts for Scripts {
+    fn frame_manifest(&self, frame: &ceri_engine::ExtensionFrame) -> Option<serde_json::Value> {
+        assert!(frame.frame_id > 0);
+        assert_eq!(frame.entry.path(), "/box/page.html");
+        let mut manifest =
+            self.injection_manifest(frame.entry.host(), &frame.document, frame.revision)?;
+        if frame.entry.to_string().ends_with("?locked") {
+            manifest["content_security_policy"] =
+                serde_json::json!({"extension_pages": "frame-ancestors 'self'"});
+        }
+        Some(manifest)
+    }
+
+    fn frame_resource(
+        &self,
+        frame: &ceri_engine::ExtensionFrame,
+        url: &AppUrl,
+    ) -> Option<Resource> {
+        assert_eq!(url.origin(), frame.entry.origin());
+        match url.path() {
+            "/box/skin.css" => Some(Resource::new("text/css", b"body { padding-top: 19px }")),
+            "/private.js" => Some(Resource::new("text/javascript", br#"
+                addEventListener('message', e => {
+                    if (e.source === parent && e.origin === 'https://example.test') {
+                        parent.postMessage({report: [e.data.text,chrome.runtime.id,location.search,
+                            typeof notPermitted, typeof chrome.tabs, getComputedStyle(document.body).paddingTop].join(',')}, e.origin);
+                    }
+                }, {once:true});
+            "#)),
+            _ => None,
+        }
+    }
+
     fn injection_manifest(
         &self,
         id: &str,
@@ -67,6 +99,15 @@ impl ContentScripts for Scripts {
             "cards/first%20theme.json?tag=blue%20sky" => Some(Resource::new(
                 "application/json",
                 br#"{"theme":"blue"}"#.to_vec(),
+            )),
+            "box/page.html?tab=7" | "box/page.html?locked" => Some(Resource::new(
+                "text/html",
+                br#"<link rel="stylesheet" href="skin.css"><body>
+                <script>window.notPermitted = true</script><script src="/private.js"></script>"#,
+            )),
+            "box/readme.txt" => Some(Resource::new(
+                "text/plain",
+                b"<script>parent.postMessage('bad','*')</script>",
             )),
             "icon.png" | "tile.png" => {
                 let pixel = if path == "icon.png" {
@@ -258,6 +299,141 @@ fn open(html: &'static str, entries: fn(u64) -> Vec<ContentScript>) -> (Browser,
     );
     browser.advance_time(16).unwrap();
     (browser, scripts)
+}
+
+#[test]
+fn isolated_scripts_can_message_a_frame_without_borrowing_page_wrappers() {
+    let (mut browser, _) = open("<body><p>Article</p>", |_| {
+        vec![script(
+            PACKAGE,
+            ScriptTiming::End,
+            r#"
+            const box = document.createElement('iframe');
+            const data = document.body.dataset;
+            window.addEventListener('message', e => {
+                if (e.source === box.contentWindow && e.data.reply) {
+                    data.reply = [e.origin, e.data.reply, box.contentDocument === null].join('|');
+                    e.data.reply = 'changed';
+                }
+            });
+            box.onload = () => box.contentWindow.postMessage({text:'hello'}, location.origin);
+            box.srcdoc = "<script>addEventListener('message', e => { if (e.source === parent) parent.postMessage({reply:e.data.text}, '*') })</script>";
+            document.body.append(box);
+        "#,
+        )]
+    });
+    for _ in 0..6 {
+        browser.pump().unwrap();
+        browser.advance_time(16).unwrap();
+    }
+    assert_eq!(
+        browser
+            .evaluate_script("[frames.length, document.body.dataset.reply].join('|')")
+            .unwrap(),
+        "1|https://example.test|hello|true"
+    );
+}
+
+#[test]
+fn extension_frame_loads_its_private_assets_and_exchanges_messages_across_origins() {
+    let (mut browser, _) = open("<body><p>Article</p>", |_| {
+        vec![script(
+            PACKAGE,
+            ScriptTiming::End,
+            r#"
+            const box = document.createElement('iframe');
+            window.addEventListener('message', e => {
+                if (e.source === box.contentWindow && e.origin === chrome.runtime.getURL('').slice(0, -1)) {
+                    document.body.dataset.reply = e.data.report;
+                    e.data.report = 'changed';
+                }
+            });
+            box.onload = () => {
+                box.contentWindow.postMessage({text:'other'}, 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/');
+                box.contentWindow.postMessage({text:'hello'}, chrome.runtime.getURL('*'));
+            };
+            box.src = chrome.runtime.getURL('box/page.html?tab=7');
+            setTimeout(() => document.body.append(box), 5);
+        "#,
+        )]
+    });
+    for _ in 0..15 {
+        browser.pump().unwrap();
+        browser.advance_time(16).unwrap();
+    }
+    assert_eq!(
+        browser.evaluate_script("[frames.length, document.querySelector('iframe').contentDocument === null, document.body.dataset.reply].join('|')").unwrap(),
+        format!("1|true|hello,{PACKAGE},?tab=7,undefined,undefined,19px")
+    );
+    assert_eq!(
+        browser.evaluate_script("typeof chrome").unwrap(),
+        "undefined"
+    );
+}
+
+#[test]
+fn extension_frame_respects_the_parent_policy_and_never_opens_private_pages() {
+    for (html, path, sandbox, retired) in [
+        ("<body>", "box/hidden.html", false, false),
+        ("<body>", "box/page.html?locked", false, false),
+        ("<body>", "box/readme.txt", false, false),
+        ("<body>", "box/page.html?tab=7", true, false),
+        ("<body>", "box/page.html?tab=7", false, true),
+        (
+            "<meta http-equiv='Content-Security-Policy' content=\"frame-src 'none'\"><body>",
+            "box/page.html?tab=7",
+            false,
+            false,
+        ),
+    ] {
+        let (mut browser, scripts) = open(html, |_| Vec::new());
+        if retired {
+            scripts.revision.store(2, Ordering::Relaxed);
+        }
+        let url = format!("chrome-extension://{PACKAGE}/{path}");
+        browser
+            .evaluate_script(&format!(
+                r#"
+            window.replies = 0;
+            addEventListener('message', () => replies++);
+            const box = document.createElement('iframe');
+            box.onload = () => box.contentWindow.postMessage({{text:'hello'}}, '*');
+            if ({sandbox}) box.setAttribute('sandbox','allow-scripts');
+            box.src = '{url}';
+            document.body.appendChild(box);
+        "#
+            ))
+            .unwrap();
+        for _ in 0..10 {
+            browser.pump().unwrap();
+            browser.advance_time(16).unwrap();
+        }
+        assert_eq!(
+            browser.evaluate_script("replies").unwrap(),
+            "0",
+            "{html} {path} {sandbox} {retired}"
+        );
+    }
+}
+
+#[test]
+fn extension_url_parsing_keeps_queries_and_rejects_other_authorities() {
+    let url = format!("chrome-extension://{PACKAGE}/dir/frame.html?tab=4#link");
+    let parsed = AppUrl::parse_extension(&url).unwrap();
+    assert_eq!(parsed.to_string(), url);
+    assert_eq!(parsed.origin(), format!("chrome-extension://{PACKAGE}"));
+    assert_eq!(parsed.resolve("../panel.js").unwrap().path(), "/panel.js");
+    assert!(AppUrl::parse_web(&url).is_err());
+    for input in [
+        format!("chrome-extension://{PACKAGE}:44/a.html"),
+        format!("chrome-extension://user@{PACKAGE}/a.html"),
+        format!("chrome-extension://{PACKAGE}/a\\\\b.html"),
+        format!("chrome-extension://{PACKAGE}q/a.html"),
+        format!("https://{PACKAGE}/a.html"),
+        "chrome-extension://abc/a.html".to_owned(),
+    ] {
+        assert!(AppUrl::parse_extension(&input).is_none(), "{input}");
+    }
 }
 
 fn injection(source: &str) -> ScriptInjection {

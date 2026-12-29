@@ -124,9 +124,31 @@ impl AppUrl {
         })
     }
 
+    fn extension_id(id: &str) -> bool {
+        id.len() == 32 && id.bytes().all(|byte| (b'a'..=b'p').contains(&byte))
+    }
+
+    pub fn parse_extension(input: &str) -> Option<Self> {
+        let target = input.strip_prefix("chrome-extension://")?;
+        let (id, _) = target.split_once('/')?;
+        if !Self::extension_id(id) || target.contains(['\\', '\0']) {
+            return None;
+        }
+        let url = crate::weburl::Url::parse(input, None)?;
+        if url.hostname() != id || url.port().is_some() {
+            return None;
+        }
+        Some(Self {
+            files: false,
+            custom_origin: Some(url.origin()),
+            path: url.pathname(),
+            query: url.query().unwrap_or_default().into(),
+            fragment: url.hash().strip_prefix('#').unwrap_or_default().into(),
+        })
+    }
+
     pub fn extension_script(id: &str, path: &str) -> Option<Self> {
-        if id.len() != 32
-            || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte))
+        if !Self::extension_id(id)
             || path.contains(['\\', '\0'])
             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
         {
@@ -2182,7 +2204,30 @@ pub struct ContentScriptClient {
     pub message: Arc<dyn Fn(serde_json::Value) -> bool + Send + Sync>,
 }
 
+pub struct ExtensionFrame {
+    pub document: AppUrl,
+    pub entry: AppUrl,
+    pub revision: u64,
+    pub frame_id: u64,
+}
+
 pub trait ContentScripts: Send + Sync {
+    fn frame_manifest(&self, _frame: &ExtensionFrame) -> Option<serde_json::Value> {
+        None
+    }
+
+    fn frame_resource(&self, _frame: &ExtensionFrame, _url: &AppUrl) -> Option<Resource> {
+        None
+    }
+
+    fn open_frame_channel(
+        &self,
+        _frame: &ExtensionFrame,
+        _client: ContentScriptClient,
+    ) -> Option<Rc<dyn ContentScriptChannel>> {
+        None
+    }
+
     fn for_page(&self, url: &AppUrl) -> (u64, Vec<ContentScript>);
     fn revision(&self) -> u64;
 
@@ -2236,8 +2281,24 @@ struct ExtensionPage {
     entry: AppUrl,
     messages: BTreeMap<String, String>,
     manifest: serde_json::Value,
-    files: BTreeMap<String, Vec<u8>>,
-    router: Rc<dyn crate::CommandRouter>,
+    source: ExtensionSource,
+}
+
+enum ExtensionSource {
+    Popup {
+        files: BTreeMap<String, Vec<u8>>,
+        router: Rc<dyn crate::CommandRouter>,
+    },
+    Frame {
+        info: ExtensionFrame,
+        scripts: Arc<dyn ContentScripts>,
+    },
+}
+
+impl ExtensionPage {
+    fn policy(&self) -> Option<&str> {
+        self.manifest["content_security_policy"]["extension_pages"].as_str()
+    }
 }
 
 impl ResourceProvider for ExtensionPage {
@@ -2245,14 +2306,19 @@ impl ResourceProvider for ExtensionPage {
         if url.origin() != self.entry.origin() {
             return Err(NavigationError::WrongOrigin);
         }
+        let files = match &self.source {
+            ExtensionSource::Frame { info, scripts } => {
+                return Ok(scripts.frame_resource(info, url));
+            }
+            ExtensionSource::Popup { files, .. } => files,
+        };
         let path = url
             .path()
             .strip_prefix('/')
             .ok_or(NavigationError::WrongOrigin)?;
         let path = String::from_utf8(crate::weburl::percent_decode(path))
             .map_err(|_| NavigationError::InvalidPercentEncoding)?;
-        Ok(self
-            .files
+        Ok(files
             .get(&path)
             .map(|body| Resource::new(mime_type_for(Path::new(&path)), body.clone())))
     }
@@ -2925,8 +2991,7 @@ impl Browser {
             entry: url,
             messages,
             manifest,
-            files,
-            router,
+            source: ExtensionSource::Popup { files, router },
         });
         let mut browser = Self::with_resource_provider(ResourceBundle::default(), page.clone())
             .with_web_mode(true);
@@ -3873,7 +3938,10 @@ impl Browser {
     ) -> Result<NavigationStatus, NavigationError> {
         let requested_url = request.url().clone();
         if let Some(page) = &self.extension_page
-            && (requested_url.origin() != page.entry.origin() || request.method() != "GET")
+            && (requested_url.origin() != page.entry.origin()
+                || request.method() != "GET"
+                || matches!(&page.source, ExtensionSource::Frame { .. })
+                    && requested_url.path() != page.entry.path())
         {
             return Err(NavigationError::WrongOrigin);
         }
@@ -4033,14 +4101,25 @@ impl Browser {
         self.configure_page_runtime(&mut runtime, url.origin(), true, true, inspecting);
         if let Some(page) = &self.extension_page {
             runtime.enter_extension_page();
-            runtime
-                .install_extension_page(
+            match &page.source {
+                ExtensionSource::Popup { router, .. } => runtime.install_extension_page(
                     page.entry.host(),
                     &page.manifest,
                     &page.messages,
-                    page.router.clone(),
-                )
-                .map_err(script_error)?;
+                    router.clone(),
+                ),
+                ExtensionSource::Frame { info, scripts } => {
+                    runtime
+                        .install_extension_runtime(
+                            page.entry.host(),
+                            &page.manifest,
+                            &page.messages,
+                        )
+                        .map_err(script_error)?;
+                    runtime.install_frame_client(scripts.as_ref(), info)
+                }
+            }
+            .map_err(script_error)?;
         }
         runtime.set_last_modified(response.last_modified.as_deref());
         runtime.set_referrer(
@@ -6537,9 +6616,10 @@ impl Browser {
         policies.set_self_origin(url.origin());
         if let Some(page) = &self.extension_page {
             policies.add("default-src 'self'; connect-src 'self' http: https:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; worker-src 'none'");
-            if let Some(policy) =
-                page.manifest["content_security_policy"]["extension_pages"].as_str()
-            {
+            if matches!(&page.source, ExtensionSource::Frame { .. }) {
+                policies.add("connect-src 'self'");
+            }
+            if let Some(policy) = page.policy() {
                 policies.add(policy);
             }
         }

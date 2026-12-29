@@ -216,7 +216,7 @@ impl ScriptRuntime {
                         matches!(el.name.as_str(), "frame" | "iframe")
                             && el.namespace == crate::dom::Namespace::Html
                     }) && !document.frame_hosts.contains(&node)
-                        && self.frame_can_open(node)
+                        && (self.is_content_script || self.frame_can_open(node))
                     {
                         frames.push(node);
                     }
@@ -225,11 +225,25 @@ impl ScriptRuntime {
             }
         }
         // the walk meets the last frame first, and frames load in the order they stand in
+        if self.is_content_script {
+            self.content_frames.extend(frames.into_iter().rev());
+            return;
+        }
         for node in frames.into_iter().rev() {
             if let Err(error) = self.navigate_frame(node) {
                 self.report(error.to_string());
             }
         }
+    }
+
+    pub(super) fn load_content_frames(&mut self, owners: Vec<NodeId>) -> Result<(), ScriptError> {
+        let mut seen = std::collections::HashSet::new();
+        for owner in owners {
+            if seen.insert(owner) && self.frame_can_open(owner) {
+                self.navigate_frame(owner)?;
+            }
+        }
+        Ok(())
     }
 
     fn frame_can_open(&self, owner: NodeId) -> bool {
@@ -257,7 +271,9 @@ impl ScriptRuntime {
                 return;
             }
         }
-        if let Err(error) = self.navigate_frame(owner) {
+        if self.is_content_script {
+            self.content_frames.push(owner);
+        } else if let Err(error) = self.navigate_frame(owner) {
             self.report(error.to_string());
         }
     }
@@ -425,6 +441,17 @@ impl ScriptRuntime {
                 .filter(|url| {
                     let same = url.origin() == self.location.borrow().origin();
                     !sandboxed && (same || self.web_mode && url.is_web())
+                })
+                .or_else(|| {
+                    if !self.web_mode
+                        || self.content_provider.is_none()
+                        || !self.location.borrow().is_web()
+                        || self.frame_of_node(owner).is_some()
+                        || document.attribute(owner, "sandbox").is_some()
+                    {
+                        return None;
+                    }
+                    AppUrl::parse_extension(&src)
                 })
                 .map(ResourceRequest::get);
             foreign = request.is_none();
@@ -598,13 +625,41 @@ impl ScriptRuntime {
         let allowed =
             |url: &AppUrl| policies.url(Directive::Frame, &url.to_string(), Initiator::default());
         let web = |url: &AppUrl| self.web_mode && url.is_web();
-        let within = request.url().origin() == parent.origin() || web(request.url());
+        let package = request.url().scheme() == "chrome-extension";
+        let within = package || request.url().origin() == parent.origin() || web(request.url());
         if !within || !self.permits(allowed(request.url())) {
             return None;
         }
         if let Err(refused) = link.may_frame(request.url()) {
             self.report(refused);
             return None;
+        }
+        if package {
+            if !self.web_mode
+                || !parent.is_web()
+                || !Rc::ptr_eq(&link, &self.link)
+                || self.document.borrow().attribute(owner, "sandbox").is_some()
+            {
+                return None;
+            }
+            let url = request.url();
+            let resource = self.content_provider.as_ref()?.resource(
+                &parent,
+                self.content_revision,
+                &url.to_string(),
+            )?;
+            if resource.mime_type() != "text/html" {
+                return None;
+            }
+            let page = FramePage {
+                url: url.clone(),
+                html: std::str::from_utf8(resource.body()).ok()?.into(),
+                policy: None,
+                frame_options: None,
+                referrer_policy: None,
+            };
+            link.admits(&page).ok()?;
+            return Some(page);
         }
         let resources = self.resources.clone().unwrap_or_default();
         let loaded = crate::navigation::load_frame_page(
@@ -826,7 +881,7 @@ impl ScriptRuntime {
                 .unwrap_or_default()
                 .to_string();
             let container = parent.map_or(&self.link, |node| &self.frame_windows[&node].link);
-            let link = WindowLink::within(container, name);
+            let link = WindowLink::within(container, owner, name);
             (id, self.new_frame_proxy(owner, id), link)
         });
         link.set_sandbox(source.sandbox);
@@ -1312,6 +1367,14 @@ impl ScriptRuntime {
         owner: NodeId,
         document: bool,
     ) -> Result<Value, ScriptError> {
+        if self.is_content_script
+            && !document
+            && self.document.borrow().frame_hosts.contains(&owner)
+            && let Some(parent) = self.content_parent.upgrade()
+            && let Some(link) = parent.owned_frame(owner)
+        {
+            return Ok(self.window_of(&link));
+        }
         if !self.frame_can_open(owner) {
             return Ok(Value::Null);
         }

@@ -228,6 +228,9 @@ impl Url {
             "http" | "https" | "ws" | "wss" | "ftp" => {
                 format!("{}://{}", self.scheme, self.host())
             }
+            "chrome-extension" if !self.hostname().is_empty() && self.port.is_none() => {
+                format!("chrome-extension://{}", self.hostname())
+            }
             "blob" => match Url::parse(&self.pathname(), None) {
                 Some(inner) if matches!(inner.scheme.as_str(), "http" | "https") => inner.origin(),
                 _ => "null".to_string(),
