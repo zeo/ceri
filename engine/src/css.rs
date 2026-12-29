@@ -9075,6 +9075,38 @@ impl ClassKeys {
 struct SelectorKeys {
     classes: std::cell::OnceCell<ClassKeys>,
     uses: std::cell::OnceCell<HashMap<String, KeyUse>>,
+    // the compounds that carry :hover, or none where one sits inside another pseudo-class
+    // and what it restyles is not worked out
+    hovers: Option<Vec<HoverUse>>,
+    // per-:has() anchor invalidation specs for ancestor and sibling pruning
+    has_anchors: Vec<HasAnchor>,
+    // what an attribute change must touch for a sibling selector to see it, as the document
+    // names its changes
+    sibling_uses: Vec<SiblingUse>,
+    reads_unversioned: bool,
+    unversioned_above: bool,
+    asks_around_host: Around,
+    marks: [bool; MARK_KEYS.len()],
+    reach: SelectorReach,
+}
+
+impl SelectorKeys {
+    fn new(part: &ParsedSheet) -> Self {
+        let mut keys = Self {
+            hovers: hover_uses(&part.rules, &part.scope_chains),
+            has_anchors: has_anchors(&part.rules, &part.scope_chains),
+            ..Self::default()
+        };
+        for selector in all_rule_selectors(&part.rules, &part.scope_chains) {
+            keys.reads_unversioned = keys.reads_unversioned || selector.reads_unversioned();
+            keys.unversioned_above = keys.unversioned_above || selector.reads_unversioned_above();
+            keys.asks_around_host = keys.asks_around_host.max(selector.asks_around_host());
+            selector.record_marks(&mut keys.marks);
+            selector.sibling_uses(&mut keys.sibling_uses);
+            keys.reach = keys.reach.max(selector.reach());
+        }
+        keys
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -9098,7 +9130,7 @@ impl KeyGroup {
         let mut group = |part: &ParsedSheet| {
             let mut last = part.keys.borrow_mut();
             let cache = last.upgrade().unwrap_or_else(|| {
-                let fresh = Rc::default();
+                let fresh = Rc::new(SelectorKeys::new(part));
                 *last = Rc::downgrade(&fresh);
                 fresh
             });
@@ -9184,11 +9216,6 @@ pub struct Stylesheet {
     registered_properties: BTreeMap<String, PropertyRegistration>,
     // a number no differently parsed sheet has
     identity: u64,
-    // the compounds that carry :hover, or none where one sits inside another pseudo-class
-    // and what it restyles is not worked out
-    hovers: Option<Vec<HoverUse>>,
-    // per-:has() anchor invalidation specs for ancestor and sibling pruning
-    has_anchors: Option<Vec<HasAnchor>>,
     // each media query list the rules are under, once, so a kept cascade can stand while
     // none of their answers changes, whatever size the viewport takes
     media: Vec<Rc<crate::media::MediaQueryList>>,
@@ -9217,9 +9244,6 @@ pub struct Stylesheet {
     // how far a write can move which elements the rules declaring custom properties match
     custom_props_reach: SelectorReach,
     reach: SelectorReach,
-    // what an attribute change must touch for a sibling selector to see it, as the document
-    // names its changes
-    sibling_uses: Vec<SiblingUse>,
     cascades: RefCell<Cascades>,
     // the pseudo-elements some rule styles, so the rest are not cascaded for nothing
     styled_pseudo_elements: Vec<PseudoElement>,
@@ -9324,8 +9348,9 @@ fn hover_uses(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<
 
 fn media_lists(rules: &[Rule]) -> Vec<Rc<crate::media::MediaQueryList>> {
     let mut lists: Vec<Rc<crate::media::MediaQueryList>> = Vec::new();
+    let mut seen = crate::hashing::HashSet::default();
     let mut push = |list: &Rc<crate::media::MediaQueryList>| {
-        if !lists.iter().any(|known| Rc::ptr_eq(known, list)) {
+        if seen.insert(Rc::as_ptr(list)) {
             lists.push(list.clone());
         }
     };
@@ -9553,7 +9578,7 @@ fn collect_selector_has_anchors(
     }
 }
 
-fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<Vec<HasAnchor>> {
+fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Vec<HasAnchor> {
     let mut anchors = Vec::new();
     for rule in rules {
         for selector in rule.selectors.iter() {
@@ -9582,7 +9607,7 @@ fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option
             }
         }
     }
-    Some(anchors)
+    anchors
 }
 
 fn next_identity() -> u64 {
@@ -9590,20 +9615,8 @@ fn next_identity() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn unversioned_descendants(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> bool {
-    let scoped = scope_chains.iter().any(|chain| !chain.is_empty());
-    // a scope's own selectors decide for everything inside it
-    all_rule_selectors(rules, scope_chains).any(|selector| {
-        scoped && selector.reads_unversioned() || selector.reads_unversioned_above()
-    })
-}
-
 // the changes a selector can see, each with its element
 type SelectorChange<'a> = (NodeId, &'a [String]);
-
-fn reads_unversioned(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> bool {
-    all_rule_selectors(rules, scope_chains).any(Selector::reads_unversioned)
-}
 
 // what of an element's surroundings a compound reads
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -9614,21 +9627,6 @@ enum Around {
     Place,
     // what its siblings are, what it holds or what holds it
     Anything,
-}
-
-fn asks_around_host(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Around {
-    all_rule_selectors(rules, scope_chains)
-        .map(Selector::asks_around_host)
-        .max()
-        .unwrap_or_default()
-}
-
-fn reads_marks(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> [bool; MARK_KEYS.len()] {
-    let mut marks = [false; MARK_KEYS.len()];
-    for selector in all_rule_selectors(rules, scope_chains) {
-        selector.record_marks(&mut marks);
-    }
-    marks
 }
 
 // how far past an element's own subtree a change to its attributes can restyle, so a layout
@@ -9642,13 +9640,6 @@ pub(crate) enum SelectorReach {
     Siblings,
     // :has() can restyle an ancestor's sibling, so a change can reach anything
     Anywhere,
-}
-
-fn selector_reach(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> SelectorReach {
-    all_rule_selectors(rules, scope_chains)
-        .map(Selector::reach)
-        .max()
-        .unwrap_or_default()
 }
 
 fn holds(element: &Element, class_part: &str) -> bool {
@@ -9807,14 +9798,6 @@ impl SiblingUse {
                 .iter()
                 .any(|change| change == "*" && !self.keys.is_empty() || self.keys.contains(change))
     }
-}
-
-fn sibling_uses(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Vec<SiblingUse> {
-    let mut uses = Vec::new();
-    for selector in all_rule_selectors(rules, scope_chains) {
-        selector.sibling_uses(&mut uses);
-    }
-    uses
 }
 
 fn styled_pseudo_elements(rules: &[Rule]) -> Vec<PseudoElement> {
@@ -12038,19 +12021,29 @@ impl Stylesheet {
         let has_registered_properties = !registered_properties.is_empty();
         let has_scroll_timelines = rules_use_scroll_timelines(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
+        let parts = || indexes.keys.iter().map(|group| &group.cache);
+        let reads_unversioned = parts().any(|keys| keys.reads_unversioned);
+        let mut reads_marks = [false; MARK_KEYS.len()];
+        for keys in parts() {
+            for (read, mark) in reads_marks.iter_mut().zip(keys.marks) {
+                *read |= mark;
+            }
+        }
         Self {
             identity: next_identity(),
-            hovers: hover_uses(&rules, &scope_chains),
-            has_anchors: has_anchors(&rules, &scope_chains),
             media: media_lists(&rules),
-            reads_unversioned: reads_unversioned(&rules, &scope_chains),
-            unversioned_descendants: unversioned_descendants(&rules, &scope_chains),
-            asks_around_host: asks_around_host(&rules, &scope_chains),
-            reads_marks: reads_marks(&rules, &scope_chains),
+            reads_unversioned,
+            unversioned_descendants: (reads_unversioned
+                && scope_chains.iter().any(|c| !c.is_empty()))
+                || parts().any(|keys| keys.unversioned_above),
+            asks_around_host: parts()
+                .map(|keys| keys.asks_around_host)
+                .max()
+                .unwrap_or_default(),
+            reads_marks,
             custom_props_read_unversioned,
             custom_props_reach,
-            reach: selector_reach(&rules, &scope_chains),
-            sibling_uses: sibling_uses(&rules, &scope_chains),
+            reach: parts().map(|keys| keys.reach).max().unwrap_or_default(),
             cascades: RefCell::default(),
             rules,
             keyframes,
@@ -16871,7 +16864,7 @@ impl Stylesheet {
                     continue;
                 };
                 for sheet in [self, ua] {
-                    for hover in sheet.hovers.as_ref()? {
+                    for hover in sheet.hovers()? {
                         let fits = hover.tag.as_deref().is_none_or(|tag| tag == element.name)
                             && hover
                                 .id
@@ -16896,6 +16889,35 @@ impl Stylesheet {
     }
 
     // which marks selectors ask for, by MARK_KEYS
+    fn hovers(&self) -> Option<impl Iterator<Item = &HoverUse>> {
+        let groups = &self.indexes.keys;
+        if groups.is_empty() || groups.iter().any(|group| group.cache.hovers.is_none()) {
+            return None;
+        }
+        Some(
+            groups
+                .iter()
+                .flat_map(|group| group.cache.hovers.iter().flatten()),
+        )
+    }
+
+    fn has_anchors(&self) -> Option<impl Iterator<Item = &HasAnchor>> {
+        self.indexes.keys.first()?;
+        Some(
+            self.indexes
+                .keys
+                .iter()
+                .flat_map(|group| &group.cache.has_anchors),
+        )
+    }
+
+    fn sibling_uses(&self) -> impl Iterator<Item = &SiblingUse> {
+        self.indexes
+            .keys
+            .iter()
+            .flat_map(|group| &group.cache.sibling_uses)
+    }
+
     fn reads_marks(&self) -> [bool; MARK_KEYS.len()] {
         let shadows = self.shadow_sheets.borrow();
         with_user_agent_sheet(|ua| {
@@ -17093,7 +17115,7 @@ impl Stylesheet {
         with_user_agent_sheet(|ua| {
             let anchors: Vec<&HasAnchor> = [self, ua]
                 .iter()
-                .filter_map(|sheet| sheet.has_anchors.as_ref())
+                .filter_map(|sheet| sheet.has_anchors())
                 .flatten()
                 .collect();
             let least = document.node_count() / MUCH;
@@ -17136,14 +17158,7 @@ impl Stylesheet {
         mut answers: Option<(&mut HasAnswers, &StyleState)>,
     ) -> Option<Vec<NodeId>> {
         with_user_agent_sheet(|ua| {
-            let sheets = [self, ua];
-            let anchors: Vec<&HasAnchor> = sheets
-                .iter()
-                .map(|sheet| sheet.has_anchors.as_ref())
-                .collect::<Option<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect();
+            let anchors: Vec<_> = self.has_anchors()?.chain(ua.has_anchors()?).collect();
             if anchors.is_empty() || written.is_empty() {
                 return Some(Vec::new());
             }
@@ -17475,8 +17490,8 @@ impl Stylesheet {
                 {
                     return false;
                 }
-                if self.sibling_uses.iter().any(|u| u.reads(changed))
-                    || ua.sibling_uses.iter().any(|u| u.reads(changed))
+                if self.sibling_uses().any(|u| u.reads(changed))
+                    || ua.sibling_uses().any(|u| u.reads(changed))
                 {
                     return false;
                 }
@@ -17689,10 +17704,8 @@ impl Stylesheet {
         self.key_restyle_roots(document, changed, &mut roots, &mut painted);
         let asked_by_has = with_user_agent_sheet(|ua| {
             [self, ua].iter().any(|sheet| {
-                sheet.has_anchors.as_ref().is_none_or(|anchors| {
-                    anchors
-                        .iter()
-                        .any(|anchor| keyed.iter().any(|(key, _)| anchor.keys_overlap(key)))
+                sheet.has_anchors().is_none_or(|mut anchors| {
+                    anchors.any(|anchor| keyed.iter().any(|(key, _)| anchor.keys_overlap(key)))
                 })
             })
         });
@@ -17889,7 +17902,9 @@ impl Stylesheet {
         relisted: &[NodeId],
         since: u64,
     ) -> Option<Vec<NodeId>> {
-        if self.sibling_uses.is_empty() && with_user_agent_sheet(|ua| ua.sibling_uses.is_empty()) {
+        if self.sibling_uses().next().is_none()
+            && with_user_agent_sheet(|ua| ua.sibling_uses().next().is_none())
+        {
             return Some(Vec::new());
         }
         let changes = document.selector_changes_since(since)?;
@@ -17904,7 +17919,7 @@ impl Stylesheet {
         relisted: &[NodeId],
     ) -> Vec<NodeId> {
         with_user_agent_sheet(|ua| {
-            let uses: Vec<&SiblingUse> = self.sibling_uses.iter().chain(&ua.sibling_uses).collect();
+            let uses: Vec<&SiblingUse> = self.sibling_uses().chain(ua.sibling_uses()).collect();
             // gathered per parent so bulk child writes stay linear
             // with the one child asked for, which is no sibling of itself, or none for several
             let mut parents: HashMap<NodeId, HashMap<usize, Option<NodeId>>> = HashMap::default();
@@ -18090,6 +18105,39 @@ impl Stylesheet {
 
     // all but what each element was last styled with, which a change that brings its own
     // transition moves from
+    pub(crate) fn keep_parsed_parts_during(&self, swap: impl FnOnce()) {
+        // the next page has already parsed its sheets when the old page clears the caches
+        let incoming = KEPT_INDEXES.with_borrow_mut(|indexes| {
+            let at = indexes
+                .0
+                .iter()
+                .position(|saved| Rc::ptr_eq(&saved.indexes, &self.indexes))?;
+            indexes.0.remove(at)
+        });
+        let Some(incoming) = incoming else {
+            return swap();
+        };
+        let parts = incoming
+            .parts
+            .iter()
+            .map(|part| part.as_ptr())
+            .collect::<crate::hashing::HashSet<_>>();
+        let mut kept = KeptParts::default();
+        let mut remaining = KeptParts::YOUNG;
+        let cache = KEPT_PARTS.take();
+        for (hash, entries) in cache.old.into_iter().chain(cache.young) {
+            for entry in entries {
+                if entry.text.len() <= remaining && parts.contains(&Rc::as_ptr(&entry.parsed)) {
+                    remaining -= entry.text.len();
+                    kept.insert(hash, entry);
+                }
+            }
+        }
+        swap();
+        KEPT_PARTS.set(kept);
+        KEPT_INDEXES.with_borrow_mut(|indexes| indexes.0.push_back(incoming));
+    }
+
     pub(crate) fn forget_cascades(&self) {
         let mut cascades = self.cascades.borrow_mut();
         let mut entries = std::mem::take(&mut cascades.entries);
@@ -43876,6 +43924,115 @@ mod tests {
         assert!(second.reads_class("class:other"));
         drop(second);
         assert!(keys.upgrade().is_none());
+    }
+
+    #[test]
+    fn selector_dependencies_follow_the_current_combination_of_stylesheets() {
+        let stable = ".empty:empty, .list:has(> input:checked) { color: red }
+                      .tile:hover + b { color: blue }";
+        let scoped = "@scope (.root) to (.end) { .a + .b { color: red } }";
+        let inner = "p:is(:hover, .on) { height: 7px }";
+        let parse =
+            |a: &str, b: &str| Stylesheet::parse_parts([Cow::Borrowed(a), Cow::Borrowed(b)]).0;
+        let plain = parse(stable, "");
+        assert!(plain.reads_unversioned);
+        assert!(!plain.unversioned_descendants);
+        let combined = parse(scoped, stable);
+        assert!(combined.unversioned_descendants);
+        assert!(Rc::ptr_eq(
+            &plain.indexes.keys[0].cache,
+            &combined.indexes.keys[1].cache
+        ));
+        let nested = parse(stable, inner);
+        assert!(nested.hovers().is_none());
+        assert!(!nested.unversioned_descendants);
+        let repeated = parse(stable, stable);
+        assert_eq!(repeated.hovers().unwrap().count(), 2);
+        assert_eq!(repeated.has_anchors().unwrap().count(), 2);
+        assert_eq!(
+            repeated.sibling_uses().count(),
+            2 * plain.sibling_uses().count()
+        );
+        for (a, b) in [
+            (scoped, stable),
+            (stable, scoped),
+            (inner, stable),
+            (stable, stable),
+        ] {
+            let apart = parse(a, b);
+            let joined = Stylesheet::parse(&format!("{a}\n{b}")).unwrap();
+            assert_eq!(apart.reads_marks, joined.reads_marks);
+            assert_eq!(apart.reach, joined.reach);
+            assert_eq!(apart.asks_around_host, joined.asks_around_host);
+            assert_eq!(
+                apart.unversioned_descendants,
+                joined.unversioned_descendants
+            );
+            assert_eq!(apart.sibling_uses().count(), joined.sibling_uses().count());
+        }
+    }
+
+    #[test]
+    fn repeated_media_conditions_keep_their_first_occurrence() {
+        let a = "@media screen { .a { color: red } .b { color: blue } }";
+        let b = "@media print { .a { color: black } }";
+        let read =
+            |parts: &[&str]| Stylesheet::parse_parts(parts.iter().copied().map(Cow::Borrowed)).0;
+        let once = read(&[a, b]);
+        let repeated = read(&[a, b, a]);
+        assert!(!once.media.is_empty());
+        assert_eq!(once.media.len(), repeated.media.len());
+        assert!(
+            once.media
+                .iter()
+                .zip(&repeated.media)
+                .all(|(a, b)| Rc::ptr_eq(a, b))
+        );
+    }
+
+    #[test]
+    fn the_first_edit_reuses_only_the_new_pages_unchanged_rules() {
+        let cached = |text: &str| {
+            KEPT_PARTS.with_borrow(|parts| {
+                parts
+                    .young
+                    .values()
+                    .chain(parts.old.values())
+                    .flatten()
+                    .find(|entry| &*entry.text == text)
+                    .map(|entry| Rc::downgrade(&entry.parsed))
+            })
+        };
+        let old = "b { color: red }";
+        let stable = "main { height: 7px }";
+        let mut resources = crate::ResourceBundle::default();
+        resources
+            .insert(
+                "/index.html",
+                "text/html",
+                format!("<style>{old}</style><b>first</b>"),
+            )
+            .unwrap();
+        resources.insert("/next","text/html",format!("<style>{stable}</style><style id=tail>main {{ width: 11px }}</style><main>next</main>")).unwrap();
+        let mut browser = crate::Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let past = cached(old).unwrap();
+        browser.navigate("https://app.ceri.invalid/next").unwrap();
+        assert!(past.upgrade().is_none());
+        let present = cached(stable).unwrap();
+        let style = browser
+            .evaluate_script(
+                r#"
+            document.getElementById('tail').textContent = 'main { width: 20px }';
+            const view = getComputedStyle(document.querySelector('main'));
+            view.width + ' ' + view.height
+        "#,
+            )
+            .unwrap();
+        assert_eq!(style, "20px 7px");
+        assert!(present.ptr_eq(&cached(stable).unwrap()));
+        browser.rest();
+        assert!(present.upgrade().is_none());
     }
 
     #[test]

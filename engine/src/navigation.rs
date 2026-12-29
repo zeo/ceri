@@ -4576,7 +4576,10 @@ impl Browser {
                 Some(css.clone()),
             )
         }));
-        self.put_page_away(around);
+        layout_inputs
+            .borrow()
+            .stylesheet
+            .keep_parsed_parts_during(|| self.put_page_away(around));
         let unfinished = (!done).then_some(rest);
         self.page = Some(Page {
             storable: !response.no_store,
