@@ -44,7 +44,7 @@ pub(super) fn create(
         );
     }
     prototype.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("MessagePort".into())),
     );
     let port = build.constructor(Native::PortConstructor, "MessagePort", 0, &prototype);
@@ -54,7 +54,7 @@ pub(super) fn create(
         ObjectClass::Ordinary,
     ));
     channel_prototype.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("MessageChannel".into())),
     );
     let channel = build.constructor(

@@ -279,7 +279,7 @@ impl ScriptRuntime {
         if is_primitive(&constructor) {
             return Err(self.type_error("The promise constructor is not an object"));
         }
-        let species = self.get_property(&constructor, "@@species")?;
+        let species = self.get_property(&constructor, symbol_key!(species))?;
         if matches!(species, Value::Undefined | Value::Null) {
             return Ok(intrinsic);
         }

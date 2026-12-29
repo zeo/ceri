@@ -1399,7 +1399,7 @@ impl Builder {
 
     pub(super) fn value(&self, target: &ObjectHandle, key: &str, value: Value) {
         // a toStringTag is configurable but not writable
-        let writable = key != "@@toStringTag";
+        let writable = key != symbol_key!(toStringTag);
         target.borrow_mut().define_key(
             key,
             Property {
@@ -1690,7 +1690,7 @@ fn init_object_function_symbol(
         build.method(function_prototype, key, native, length);
     }
     function_prototype.borrow_mut().define(
-        "@@hasInstance".to_string(),
+        symbol_key!(hasInstance).to_string(),
         fixed(Value::Object(build.function(
             Native::FunctionHasInstance,
             "[Symbol.hasInstance]",
@@ -1759,7 +1759,7 @@ fn init_object_function_symbol(
     build.method(&symbol_prototype, "valueOf", Native::SymbolValueOf, 0);
     let symbol_to_primitive = build.function(Native::SymbolToPrimitive, "[Symbol.toPrimitive]", 1);
     symbol_prototype.borrow_mut().define(
-        "@@toPrimitive".to_string(),
+        symbol_key!(toPrimitive).to_string(),
         Property {
             slot: Slot::Data(Value::Object(symbol_to_primitive)),
             enumerable: false,
@@ -1775,7 +1775,7 @@ fn init_object_function_symbol(
     );
     build.value(
         &symbol_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("Symbol".to_string().into()),
     );
     let symbol = build.constructor(Native::SymbolConstructor, "Symbol", 0, &symbol_prototype);
@@ -1800,7 +1800,9 @@ fn init_object_function_symbol(
     ] {
         symbol.borrow_mut().define(
             name.to_string(),
-            fixed(Value::Symbol(format!("@@{name}").into())),
+            fixed(Value::Symbol(
+                format!("{SYMBOL_PREFIX}:Symbol.{name}").into(),
+            )),
         );
     }
     globals.push(("Symbol", Value::Object(symbol)));
@@ -1902,7 +1904,7 @@ fn init_errors_and_primitives(
     }
     build.value(
         &dom_exception_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("DOMException".into()),
     );
     globals.push(("DOMException", Value::Object(dom_exception)));
@@ -2036,11 +2038,16 @@ fn init_iterators_arrays_generators(
     globals: &mut Vec<(&'static str, Value)>,
 ) -> Box<IterArrayIntrinsics> {
     let iterator_prototype = plain(object_prototype);
-    build.method(&iterator_prototype, "@@iterator", Native::IteratorSelf, 0);
+    build.method(
+        &iterator_prototype,
+        symbol_key!(iterator),
+        Native::IteratorSelf,
+        0,
+    );
     let async_iterator_prototype = plain(object_prototype);
     build.method(
         &async_iterator_prototype,
-        "@@asyncIterator",
+        symbol_key!(asyncIterator),
         Native::IteratorSelf,
         0,
     );
@@ -2057,7 +2064,11 @@ fn init_iterators_arrays_generators(
     );
     let array_values = Value::Object(build.function(Native::ArrayValues, "values", 0));
     build.value(&array_prototype, "values", array_values.clone());
-    build.value(&array_prototype, "@@iterator", array_values.clone());
+    build.value(
+        &array_prototype,
+        symbol_key!(iterator),
+        array_values.clone(),
+    );
     build.method(&array_prototype, "keys", Native::ArrayKeys, 0);
     build.method(&array_prototype, "entries", Native::ArrayEntries, 0);
     for (key, method, length) in super::arrays::ARRAY_METHODS {
@@ -2087,7 +2098,7 @@ fn init_iterators_arrays_generators(
             .define(key.to_string(), Property::data(Value::Bool(true)));
     }
     array_prototype.borrow_mut().define(
-        "@@unscopables".to_string(),
+        symbol_key!(unscopables).to_string(),
         Property {
             slot: Slot::Data(Value::Object(unscopables)),
             enumerable: false,
@@ -2100,7 +2111,7 @@ fn init_iterators_arrays_generators(
     let _ = (Builtin::NumberIsFinite, Builtin::ArrayIsArray);
     build.method(&array, "from", Native::ArrayFrom, 1);
     build.method(&array, "of", Native::ArrayOf, 0);
-    build.getter(&array, "@@species", Native::IteratorSelf, None);
+    build.getter(&array, symbol_key!(species), Native::IteratorSelf, None);
     build.method(
         &array,
         "fromAsync",
@@ -2119,7 +2130,7 @@ fn init_iterators_arrays_generators(
     );
     build.value(
         &array_iterator_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("Array Iterator".into()),
     );
 
@@ -2129,7 +2140,7 @@ fn init_iterators_arrays_generators(
     build.method(&generator_prototype, "throw", Native::GeneratorThrow, 1);
     build.value(
         &generator_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("Generator".to_string().into()),
     );
     let generator_function_prototype = plain(function_prototype);
@@ -2142,7 +2153,7 @@ fn init_iterators_arrays_generators(
     );
     build.value(
         &generator_function_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("GeneratorFunction".into()),
     );
     let generator_function = build.constructor(
@@ -2183,7 +2194,7 @@ fn init_iterators_arrays_generators(
     );
     build.value(
         &async_generator_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("AsyncGenerator".to_string().into()),
     );
     let async_generator_function_prototype = plain(function_prototype);
@@ -2196,7 +2207,7 @@ fn init_iterators_arrays_generators(
     );
     build.value(
         &async_generator_function_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("AsyncGeneratorFunction".into()),
     );
     let async_generator_function = build.constructor(
@@ -2218,7 +2229,7 @@ fn init_iterators_arrays_generators(
     let async_function_prototype = plain(function_prototype);
     build.value(
         &async_function_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("AsyncFunction".to_string().into()),
     );
     let async_function = build.constructor(
@@ -2263,7 +2274,7 @@ fn init_promise_regexp_builtins(
     let promise_prototype = plain(object_prototype);
     build.value(
         &promise_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("Promise".to_string().into()),
     );
     use super::promises::PromiseFunction as P;
@@ -2309,7 +2320,7 @@ fn init_promise_regexp_builtins(
     }
     build.getter(
         &promise_constructor,
-        "@@species",
+        symbol_key!(species),
         promise_native(P::Species),
         None,
     );
@@ -2323,7 +2334,7 @@ fn init_promise_regexp_builtins(
     );
     build.value(
         &regexp_string_iterator_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("RegExp String Iterator".to_string().into()),
     );
     let regexp_prototype = plain(object_prototype);
@@ -2341,7 +2352,7 @@ fn init_promise_regexp_builtins(
     );
     build.getter(
         &regexp,
-        "@@species",
+        symbol_key!(species),
         Native::RegExp(super::regexp::RegExpMethod::Species),
         None,
     );
@@ -2357,7 +2368,11 @@ fn init_promise_regexp_builtins(
         math.borrow_mut()
             .define(key.to_string(), fixed(Value::Number(*value)));
     }
-    build.value(&math, "@@toStringTag", Value::String("Math".into()));
+    build.value(
+        &math,
+        symbol_key!(toStringTag),
+        Value::String("Math".into()),
+    );
     globals.push(("Math", Value::Object(math)));
 
     let json = plain(object_prototype);
@@ -2365,18 +2380,30 @@ fn init_promise_regexp_builtins(
     build.method(&json, "stringify", Native::JsonStringify, 3);
     build.method(&json, "rawJSON", Native::JsonRawJson, 1);
     build.method(&json, "isRawJSON", Native::JsonIsRawJson, 1);
-    build.value(&json, "@@toStringTag", Value::String("JSON".into()));
+    build.value(
+        &json,
+        symbol_key!(toStringTag),
+        Value::String("JSON".into()),
+    );
     globals.push(("JSON", Value::Object(json)));
 
     let atomics = plain(object_prototype);
     for (key, op, length) in super::atomics::ATOMICS_METHODS {
         build.method(&atomics, key, Native::Atomics(*op), *length);
     }
-    build.value(&atomics, "@@toStringTag", Value::String("Atomics".into()));
+    build.value(
+        &atomics,
+        symbol_key!(toStringTag),
+        Value::String("Atomics".into()),
+    );
     globals.push(("Atomics", Value::Object(atomics)));
 
     let console = plain(object_prototype);
-    build.value(&console, "@@toStringTag", Value::String("console".into()));
+    build.value(
+        &console,
+        symbol_key!(toStringTag),
+        Value::String("console".into()),
+    );
     for (key, method) in super::console::CONSOLE_METHODS {
         build.method(&console, key, Native::Console(*method), 0);
     }
@@ -2408,7 +2435,7 @@ fn init_collections_and_dates(
     );
     build.value(
         &collection_iterator_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("Map Iterator".into()),
     );
     let set_iterator_prototype = plain(iterator_prototype);
@@ -2420,7 +2447,7 @@ fn init_collections_and_dates(
     );
     build.value(
         &set_iterator_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("Set Iterator".into()),
     );
     let string_iterator_prototype = plain(iterator_prototype);
@@ -2432,7 +2459,7 @@ fn init_collections_and_dates(
     );
     build.value(
         &string_iterator_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("String Iterator".into()),
     );
 
@@ -2469,21 +2496,25 @@ fn init_collections_and_dates(
         0,
     ));
     build.value(&map_prototype, "entries", map_entries.clone());
-    build.value(&map_prototype, "@@iterator", map_entries);
+    build.value(&map_prototype, symbol_key!(iterator), map_entries);
     build.getter(
         &map_prototype,
         "size",
         Native::Collection(C::Size(CollectionKind::Map)),
         None,
     );
-    build.value(&map_prototype, "@@toStringTag", Value::String("Map".into()));
+    build.value(
+        &map_prototype,
+        symbol_key!(toStringTag),
+        Value::String("Map".into()),
+    );
     let map = build.constructor(
         Native::Collection(C::Constructor(CollectionKind::Map)),
         "Map",
         0,
         &map_prototype,
     );
-    build.getter(&map, "@@species", Native::IteratorSelf, None);
+    build.getter(&map, symbol_key!(species), Native::IteratorSelf, None);
     build.method(&map, "groupBy", Native::Collection(C::GroupBy(true)), 2);
     globals.push(("Map", Value::Object(map)));
 
@@ -2516,21 +2547,25 @@ fn init_collections_and_dates(
     ));
     build.value(&set_prototype, "values", set_values.clone());
     build.value(&set_prototype, "keys", set_values.clone());
-    build.value(&set_prototype, "@@iterator", set_values);
+    build.value(&set_prototype, symbol_key!(iterator), set_values);
     build.getter(
         &set_prototype,
         "size",
         Native::Collection(C::Size(CollectionKind::Set)),
         None,
     );
-    build.value(&set_prototype, "@@toStringTag", Value::String("Set".into()));
+    build.value(
+        &set_prototype,
+        symbol_key!(toStringTag),
+        Value::String("Set".into()),
+    );
     let set = build.constructor(
         Native::Collection(C::Constructor(CollectionKind::Set)),
         "Set",
         0,
         &set_prototype,
     );
-    build.getter(&set, "@@species", Native::IteratorSelf, None);
+    build.getter(&set, symbol_key!(species), Native::IteratorSelf, None);
     globals.push(("Set", Value::Object(set)));
 
     let weak_map_prototype = plain(object_prototype);
@@ -2550,7 +2585,7 @@ fn init_collections_and_dates(
     }
     build.value(
         &weak_map_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("WeakMap".into()),
     );
     let weak_map = build.constructor(
@@ -2571,7 +2606,7 @@ fn init_collections_and_dates(
     }
     build.value(
         &weak_set_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("WeakSet".into()),
     );
     let weak_set = build.constructor(
@@ -2591,7 +2626,7 @@ fn init_collections_and_dates(
     );
     build.value(
         &weak_ref_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("WeakRef".into()),
     );
     let weak_ref = build.constructor(
@@ -2616,7 +2651,7 @@ fn init_collections_and_dates(
     );
     build.value(
         &registry_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("FinalizationRegistry".into()),
     );
     let registry = build.constructor(
@@ -2636,7 +2671,7 @@ fn init_collections_and_dates(
         build.method(&date_prototype, key, Native::Date(*method), *length);
     }
     date_prototype.borrow_mut().define(
-        "@@toPrimitive".to_string(),
+        symbol_key!(toPrimitive).to_string(),
         Property {
             writable: false,
             ..Property::hidden(Value::Object(build.function(
@@ -2695,13 +2730,13 @@ fn init_typed_buffers_and_codecs(
     }
     let typed_values = Value::Object(build.function(Native::Typed(T::Values), "values", 0));
     build.value(&typed_prototype, "values", typed_values.clone());
-    build.value(&typed_prototype, "@@iterator", typed_values);
+    build.value(&typed_prototype, symbol_key!(iterator), typed_values);
     for (key, method) in [
         ("buffer", T::Buffer),
         ("byteLength", T::ByteLength),
         ("byteOffset", T::ByteOffset),
         ("length", T::Length),
-        ("@@toStringTag", T::ToStringTag),
+        (symbol_key!(toStringTag), T::ToStringTag),
     ] {
         build.getter(&typed_prototype, key, Native::Typed(method), None);
     }
@@ -2713,7 +2748,12 @@ fn init_typed_buffers_and_codecs(
     );
     build.method(&typed_constructor, "from", Native::Typed(T::From), 1);
     build.method(&typed_constructor, "of", Native::Typed(T::Of), 0);
-    build.getter(&typed_constructor, "@@species", Native::IteratorSelf, None);
+    build.getter(
+        &typed_constructor,
+        symbol_key!(species),
+        Native::IteratorSelf,
+        None,
+    );
     let mut typed_prototypes = Vec::new();
     let mut typed_constructors = Vec::new();
     for (kind, name) in ELEMENT_KINDS {
@@ -2780,7 +2820,7 @@ fn init_typed_buffers_and_codecs(
     }
     build.value(
         &array_buffer_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("ArrayBuffer".into()),
     );
     let array_buffer = build.constructor(
@@ -2790,7 +2830,12 @@ fn init_typed_buffers_and_codecs(
         &array_buffer_prototype,
     );
     build.method(&array_buffer, "isView", Native::Typed(T::BufferIsView), 1);
-    build.getter(&array_buffer, "@@species", Native::IteratorSelf, None);
+    build.getter(
+        &array_buffer,
+        symbol_key!(species),
+        Native::IteratorSelf,
+        None,
+    );
     let array_buffer_constructor = array_buffer.clone();
     globals.push(("ArrayBuffer", Value::Object(array_buffer)));
 
@@ -2820,7 +2865,7 @@ fn init_typed_buffers_and_codecs(
     }
     build.value(
         &shared_array_buffer_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("SharedArrayBuffer".into()),
     );
     let shared_array_buffer = build.constructor(
@@ -2831,7 +2876,7 @@ fn init_typed_buffers_and_codecs(
     );
     build.getter(
         &shared_array_buffer,
-        "@@species",
+        symbol_key!(species),
         Native::IteratorSelf,
         None,
     );
@@ -2861,7 +2906,7 @@ fn init_typed_buffers_and_codecs(
     }
     build.value(
         &data_view_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("DataView".into()),
     );
     let data_view = build.constructor(
@@ -2883,7 +2928,7 @@ fn init_typed_buffers_and_codecs(
     build.method(&bigint_prototype, "valueOf", Native::BigIntValueOf, 0);
     build.value(
         &bigint_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("BigInt".into()),
     );
     let bigint = build.constructor(Native::BigIntCall, "BigInt", 1, &bigint_prototype);
@@ -2895,7 +2940,7 @@ fn init_typed_buffers_and_codecs(
     let text_encoder_prototype = plain(object_prototype);
     build.value(
         &text_encoder_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("TextEncoder".into()),
     );
     build.method(
@@ -2926,7 +2971,7 @@ fn init_typed_buffers_and_codecs(
     let text_decoder_prototype = plain(object_prototype);
     build.value(
         &text_decoder_prototype,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("TextDecoder".into()),
     );
     build.method(
@@ -2974,7 +3019,11 @@ fn init_intl_and_hosts(
 ) -> Box<IntlHostIntrinsics> {
     use super::intl::IntlMethod as I;
     let intl = plain(object_prototype);
-    build.value(&intl, "@@toStringTag", Value::String("Intl".into()));
+    build.value(
+        &intl,
+        symbol_key!(toStringTag),
+        Value::String("Intl".into()),
+    );
     build.method(
         &intl,
         "getCanonicalLocales",
@@ -3094,7 +3143,7 @@ fn init_intl_and_hosts(
         );
         build.value(
             &prototype,
-            "@@toStringTag",
+            symbol_key!(toStringTag),
             Value::String(format!("Intl.{name}").into()),
         );
         let function = build.constructor(Native::Intl(Rc::new(constructor)), name, 0, &prototype);
@@ -3117,7 +3166,11 @@ fn init_intl_and_hosts(
             }
             _ => plain(object_prototype),
         };
-        build.value(&prototype, "@@toStringTag", Value::String((*name).into()));
+        build.value(
+            &prototype,
+            symbol_key!(toStringTag),
+            Value::String((*name).into()),
+        );
         let constructor = build.constructor(Native::IllegalConstructor, name, 0, &prototype);
         globals.push((name, Value::Object(constructor)));
         hosts.insert(*name, prototype);
@@ -3125,7 +3178,7 @@ fn init_intl_and_hosts(
     let transfer = plain(object_prototype);
     build.value(
         &transfer,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("DataTransfer".into()),
     );
     let constructor = build.constructor(
@@ -3180,7 +3233,7 @@ fn init_intl_and_hosts(
     let headers_proto = plain(object_prototype);
     build.value(
         &headers_proto,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("Headers".into()),
     );
     for (name, member, length) in [
@@ -3201,9 +3254,10 @@ fn init_intl_and_hosts(
     headers_proto
         .borrow_mut()
         .define("entries".to_string(), Property::hidden(entries_fn.clone()));
-    headers_proto
-        .borrow_mut()
-        .define("@@iterator".to_string(), Property::hidden(entries_fn));
+    headers_proto.borrow_mut().define(
+        symbol_key!(iterator).to_string(),
+        Property::hidden(entries_fn),
+    );
     hosts.insert("Headers", headers_proto);
     for (interface, parent) in HOST_CLASSES {
         let proto = hosts
@@ -3215,7 +3269,11 @@ fn init_intl_and_hosts(
                 .borrow_mut()
                 .set_prototype(Some(hosts[parent].clone()));
         }
-        build.value(&proto, "@@toStringTag", Value::String((*interface).into()));
+        build.value(
+            &proto,
+            symbol_key!(toStringTag),
+            Value::String((*interface).into()),
+        );
         let constructor = build.constructor(
             Native::HostConstructor(interface),
             interface,
@@ -3245,7 +3303,7 @@ fn init_intl_and_hosts(
     }
     build.method(
         &hosts["CSSStyleDeclaration"],
-        "@@iterator",
+        symbol_key!(iterator),
         Native::ArrayValues,
         0,
     );
@@ -3257,7 +3315,7 @@ fn init_intl_and_hosts(
         .expect("entries was just defined");
     form_data
         .borrow_mut()
-        .define("@@iterator".to_string(), Property::hidden(entries));
+        .define(symbol_key!(iterator).to_string(), Property::hidden(entries));
     hosts.insert("DOMException", dom_exception_prototype.clone());
     for (interface, names) in HOST_GETTERS {
         for name in *names {
@@ -3349,7 +3407,11 @@ fn init_intl_and_hosts(
     for (key, method, length) in super::reflect::REFLECT_METHODS {
         build.method(&reflect, key, Native::Reflect(*method), *length);
     }
-    build.value(&reflect, "@@toStringTag", Value::String("Reflect".into()));
+    build.value(
+        &reflect,
+        symbol_key!(toStringTag),
+        Value::String("Reflect".into()),
+    );
     globals.push(("Reflect", Value::Object(reflect)));
     let proxy = build.function(
         Native::Reflect(super::reflect::ReflectMethod::ProxyConstructor),
@@ -3651,9 +3713,9 @@ fn create_intrinsics_inner(
     let (regexp_split_slot, regexp_split_fn) = {
         let obj = prom_re.regexp_prototype.borrow();
         let slot = obj
-            .slot_position("@@split")
+            .slot_position(symbol_key!(split))
             .expect("RegExp.prototype[@@split] slot");
-        match obj.slot_ref("@@split") {
+        match obj.slot_ref(symbol_key!(split)) {
             Some(Slot::Data(Value::Object(h))) => (slot, h.downgrade()),
             _ => unreachable!("RegExp.prototype[@@split] installed"),
         }
@@ -5360,7 +5422,7 @@ impl ScriptRuntime {
                 let method = self.host_member(&this, interface, name)?;
                 self.call_function(method, this, arguments)
             }
-            Native::CaretRect => self.host_member(&this, "CaretPosition", "@@caretRect"),
+            Native::CaretRect => self.host_member(&this, "CaretPosition", "\u{10ffff}#caretRect"),
             Native::String(method) => self.call_string_method_slice(*method, &this, &arguments),
             // an index nothing was put at leaves a method as undefined
             Native::Array(method) => self
@@ -6751,7 +6813,7 @@ impl ScriptRuntime {
                 if ObjectHandle::ptr_eq(object, &self.intrinsics.array_constructor)
         );
         let custom_ctor = !is_default_array && Self::is_constructor(&this);
-        let iter_method = self.get_property(&first, "@@iterator")?;
+        let iter_method = self.get_property(&first, symbol_key!(iterator))?;
         if !matches!(iter_method, Value::Undefined | Value::Null) {
             if !is_callable(&iter_method) {
                 return Err(self.type_error("Symbol.iterator is not a function"));
@@ -8375,7 +8437,7 @@ impl ScriptRuntime {
             _ => "Object",
         };
         // primitives read the tag through their prototype, as ToObject would
-        let tag = self.get_property(this, "@@toStringTag")?;
+        let tag = self.get_property(this, symbol_key!(toStringTag))?;
         if let Value::String(tag) = tag {
             return Ok(format!("[object {tag}]"));
         }

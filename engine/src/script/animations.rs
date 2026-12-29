@@ -302,7 +302,11 @@ pub(super) fn create(
             Some(parent.clone()),
             ObjectClass::Ordinary,
         ));
-        build.value(&target, "@@toStringTag", Value::String(name.into()));
+        build.value(
+            &target,
+            symbol_key!(toStringTag),
+            Value::String(name.into()),
+        );
         let constructor = build.constructor(native, name, length, &target);
         globals.push((name, Value::Object(constructor)));
         Members { build, target }

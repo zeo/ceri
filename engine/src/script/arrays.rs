@@ -224,7 +224,7 @@ impl ScriptRuntime {
             }
         }
         if !super::operations::is_primitive(&constructor) {
-            constructor = match self.get_property(&constructor, "@@species")? {
+            constructor = match self.get_property(&constructor, symbol_key!(species))? {
                 Value::Null => Value::Undefined,
                 species => species,
             };
@@ -865,7 +865,7 @@ impl ScriptRuntime {
         if super::operations::is_primitive(value) {
             return Ok(false);
         }
-        let spreadable = self.get_property(value, "@@isConcatSpreadable")?;
+        let spreadable = self.get_property(value, symbol_key!(isConcatSpreadable))?;
         if !matches!(spreadable, Value::Undefined) {
             return Ok(spreadable.truthy());
         }

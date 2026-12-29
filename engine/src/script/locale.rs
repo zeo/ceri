@@ -508,7 +508,7 @@ pub(super) fn create(
             .define(name.to_string(), Property::hidden(Value::Object(function)));
     }
     prototype.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property {
             writable: false,
             ..Property::hidden(Value::String("Intl.Locale".into()))

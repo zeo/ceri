@@ -519,7 +519,7 @@ pub(super) fn create(
             );
         }
         prototype.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(interface.name.into()))

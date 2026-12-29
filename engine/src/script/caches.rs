@@ -58,7 +58,11 @@ pub(super) fn create(
         for &(key, length) in methods {
             build.method(&prototype, key, Native::Caches(interface, key), length);
         }
-        build.value(&prototype, "@@toStringTag", Value::String(interface.into()));
+        build.value(
+            &prototype,
+            symbol_key!(toStringTag),
+            Value::String(interface.into()),
+        );
         let constructor = build.constructor(Native::IllegalConstructor, interface, 0, &prototype);
         globals.push((interface, Value::Object(constructor)));
         prototypes.insert(interface, prototype);
@@ -749,7 +753,7 @@ impl ScriptRuntime {
                         "{failed}The provided value cannot be converted to a sequence."
                     )));
                 }
-                let iterator = self.get_property(&arguments[0], "@@iterator")?;
+                let iterator = self.get_property(&arguments[0], symbol_key!(iterator))?;
                 if !operations::is_callable(&iterator) {
                     return Err(self.type_error(format!(
                         "{failed}The provided value cannot be converted to a sequence."

@@ -420,7 +420,7 @@ pub(super) fn create(
         );
     }
     prototype.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("Worker".into())),
     );
     let constructor = build.constructor(Native::WorkerConstructor, "Worker", 1, &prototype);
@@ -1146,7 +1146,11 @@ impl ScriptRuntime {
                 Some(parent),
                 ObjectClass::Ordinary,
             ));
-            build.value(&prototype, "@@toStringTag", Value::String(name.into()));
+            build.value(
+                &prototype,
+                symbol_key!(toStringTag),
+                Value::String(name.into()),
+            );
             let constructor = build.constructor(native, name, 0, &prototype);
             constructors.push((name, Value::Object(constructor)));
             prototype

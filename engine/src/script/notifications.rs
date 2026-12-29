@@ -90,7 +90,7 @@ pub(super) fn create(
         accessor(build, &prototype, name, member);
     }
     prototype.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("Notification".into())),
     );
     let constructor = build.constructor(Native::NoticeConstructor, "Notification", 1, &prototype);

@@ -74,7 +74,7 @@ pub(super) fn create(
             );
         }
         prototype.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 slot: Slot::Data(Value::String(kind.name().into())),
                 enumerable: false,

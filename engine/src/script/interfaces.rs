@@ -2310,7 +2310,7 @@ pub(super) fn create(
             }
         }
         prototype.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(interface.name.into()))
@@ -2415,7 +2415,7 @@ pub(super) fn create(
     ));
     build.value(
         &image_data,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Value::String("ImageData".into()),
     );
     let constructor = build.constructor(
@@ -4906,7 +4906,7 @@ impl ScriptRuntime {
                         ]);
                         if let Value::Object(object) = &position {
                             object.borrow_mut().define(
-                                "@@caretRect".to_string(),
+                                "\u{10ffff}#caretRect".to_string(),
                                 Property::hidden(self.rect_object(rect)),
                             );
                         }

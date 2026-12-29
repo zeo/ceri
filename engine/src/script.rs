@@ -1,5 +1,14 @@
 pub(crate) use select::Choices;
 
+macro_rules! symbol_key {
+    () => {
+        "\u{10ffff}@@"
+    };
+    ($name:ident) => {
+        concat!(symbol_key!(), ":Symbol.", stringify!($name))
+    };
+}
+
 mod activation;
 mod added;
 mod ahead;
@@ -8060,7 +8069,9 @@ impl ScriptRuntime {
                 "set" => Ok(Value::builtin(Builtin::FormDataSet(form_data))),
                 "keys" => Ok(Value::builtin(Builtin::FormDataKeys(form_data))),
                 "values" => Ok(Value::builtin(Builtin::FormDataValues(form_data))),
-                "entries" | "@@iterator" => Ok(Value::builtin(Builtin::FormDataEntries(form_data))),
+                "entries" | symbol_key!(iterator) => {
+                    Ok(Value::builtin(Builtin::FormDataEntries(form_data)))
+                }
                 "forEach" => Ok(Value::builtin(Builtin::FormDataForEach(form_data))),
                 _ => Err(runtime_error(format!(
                     "FormData has no property {property}"
@@ -8253,7 +8264,7 @@ impl ScriptRuntime {
                 "namedItem" if nodes.is_collection() => {
                     Ok(Value::builtin(Builtin::NodeListNamedItem(nodes)))
                 }
-                "@@iterator" => Ok(Value::builtin(Builtin::NodeListValues(nodes))),
+                symbol_key!(iterator) => Ok(Value::builtin(Builtin::NodeListValues(nodes))),
                 "forEach" | "keys" | "values" | "entries" if nodes.is_collection() => Err(
                     runtime_error(format!("HTMLCollection has no property {property}")),
                 ),
@@ -8338,7 +8349,7 @@ impl ScriptRuntime {
                 }
                 Ok(strings::unit_at(&string, index as usize).unwrap_or(Value::Undefined))
             }
-            Value::FormData(form_data) if index.property_key() == "@@iterator" => {
+            Value::FormData(form_data) if index.property_key() == symbol_key!(iterator) => {
                 Ok(Value::builtin(Builtin::FormDataEntries(form_data)))
             }
             Value::Bytes(bytes) => {
@@ -11248,7 +11259,7 @@ impl ScriptRuntime {
     // the parts of a blob or file, from any object that can be iterated
     fn blob_parts(&mut self, interface: &str, parts: Value) -> Result<Vec<BlobPart>, ScriptError> {
         let iterable = !operations::is_primitive(&parts)
-            && !no_value(&self.get_property(&parts, "@@iterator")?.resolve());
+            && !no_value(&self.get_property(&parts, symbol_key!(iterator))?.resolve());
         if !iterable {
             return Err(self.type_error(format!(
                 "Failed to construct '{interface}': The provided value cannot be converted to a sequence."
@@ -15087,9 +15098,9 @@ impl ScriptRuntime {
             "entries" => Ok(Value::builtin(Builtin::TokenListWalk(Box::new((
                 handle, kind, "entries",
             ))))),
-            "values" | "@@iterator" => Ok(Value::builtin(Builtin::TokenListWalk(Box::new((
-                handle, kind, "values",
-            ))))),
+            "values" | symbol_key!(iterator) => Ok(Value::builtin(Builtin::TokenListWalk(
+                Box::new((handle, kind, "values")),
+            ))),
             _ => object::array_index(property)
                 .and_then(|index| {
                     self.token_list_values(&handle, attr)

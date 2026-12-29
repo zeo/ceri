@@ -86,7 +86,7 @@ impl ScriptRuntime {
         if matches!(items, Value::Undefined | Value::Null) {
             return Err(self.type_error("Array.fromAsync requires an iterable or array-like value"));
         }
-        let async_method = self.get_property(&items, "@@asyncIterator")?;
+        let async_method = self.get_property(&items, symbol_key!(asyncIterator))?;
         let source =
             if !matches!(async_method, Value::Undefined | Value::Null) {
                 if !is_callable(&async_method) {
@@ -100,7 +100,7 @@ impl ScriptRuntime {
                 let next = self.get_property(&iterator, "next")?;
                 Source::Async(iterator, next)
             } else {
-                let sync_method = self.get_property(&items, "@@iterator")?;
+                let sync_method = self.get_property(&items, symbol_key!(iterator))?;
                 if !matches!(sync_method, Value::Undefined | Value::Null) {
                     if !is_callable(&sync_method) {
                         return Err(self.type_error("Symbol.iterator is not a function"));

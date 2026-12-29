@@ -335,7 +335,12 @@ pub(super) fn define_members(build: &Builder, hosts: &HashMap<&'static str, Obje
         }
         if list {
             define(build, hosts, interface, LIST);
-            build.method(&hosts[interface], "@@iterator", Native::ArrayValues, 0);
+            build.method(
+                &hosts[interface],
+                symbol_key!(iterator),
+                Native::ArrayValues,
+                0,
+            );
         }
     }
     define(

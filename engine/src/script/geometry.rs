@@ -4434,7 +4434,7 @@ impl ScriptRuntime {
             .get("values")
             .cloned();
         if let Some(values) = values {
-            entries.push(("@@iterator".to_string(), Property::hidden(values)));
+            entries.push((symbol_key!(iterator).to_string(), Property::hidden(values)));
         }
         entries.push((
             "getPropertyValue".to_string(),
@@ -4725,7 +4725,7 @@ impl ScriptRuntime {
                         )),
                     );
                     prototype.define(
-                        "@@toStringTag".to_string(),
+                        symbol_key!(toStringTag).to_string(),
                         Property::hidden(Value::String("MediaQueryList".into())),
                     );
                 }

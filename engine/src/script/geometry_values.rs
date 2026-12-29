@@ -46,7 +46,7 @@ fn method(build: &Builder, target: &ObjectHandle, name: &str, member: ShapeMembe
 
 fn tag(target: &ObjectHandle, name: &str) {
     target.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String(name.into())),
     );
 }

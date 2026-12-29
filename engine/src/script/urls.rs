@@ -207,7 +207,7 @@ pub(super) fn create(
         interface_member(&url, name, Slot::Data(Value::Object(function)));
     }
     url.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("URL".into())),
     );
     let url_constructor = build.constructor(Native::UrlConstructor, "URL", 1, &url);
@@ -237,10 +237,10 @@ pub(super) fn create(
     if let Some(entries) = entries {
         params
             .borrow_mut()
-            .define("@@iterator".to_string(), Property::hidden(entries));
+            .define(symbol_key!(iterator).to_string(), Property::hidden(entries));
     }
     params.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("URLSearchParams".into())),
     );
     let params_constructor = build.constructor(
@@ -366,7 +366,7 @@ impl ScriptRuntime {
         let pairs = if matches!(init, Value::Undefined) {
             Vec::new()
         } else if !super::operations::is_primitive(&init) {
-            let iterator = self.get_property(&init, "@@iterator")?;
+            let iterator = self.get_property(&init, symbol_key!(iterator))?;
             if matches!(iterator, Value::Undefined | Value::Null) {
                 let mut pairs = Vec::new();
                 for (name, value) in self.own_enumerable_entries(&init)? {

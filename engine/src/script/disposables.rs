@@ -110,9 +110,9 @@ pub(super) fn create(
             function
         };
         let (dispose_name, dispose_key) = if asynchronous {
-            ("disposeAsync", "@@asyncDispose")
+            ("disposeAsync", symbol_key!(asyncDispose))
         } else {
-            ("dispose", "@@dispose")
+            ("dispose", symbol_key!(dispose))
         };
         let dispose = method(dispose_name, DisposableMember::Dispose, 0);
         prototype.borrow_mut().define(
@@ -129,7 +129,11 @@ pub(super) fn create(
             native(DisposableMember::Disposed),
             None,
         );
-        build.value(&prototype, "@@toStringTag", Value::String(name.into()));
+        build.value(
+            &prototype,
+            symbol_key!(toStringTag),
+            Value::String(name.into()),
+        );
         let constructor =
             build.constructor(native(DisposableMember::Constructor), name, 0, &prototype);
         (prototype, (name, Value::Object(constructor)))
@@ -207,10 +211,10 @@ impl ScriptRuntime {
         let mut call = Call::Method;
         let mut method = Value::Undefined;
         if asynchronous {
-            method = self.get_property(&value, "@@asyncDispose")?;
+            method = self.get_property(&value, symbol_key!(asyncDispose))?;
         }
         if is_nullish(&method) {
-            method = self.get_property(&value, "@@dispose")?;
+            method = self.get_property(&value, symbol_key!(dispose))?;
             if asynchronous {
                 call = Call::SyncFallback;
             }

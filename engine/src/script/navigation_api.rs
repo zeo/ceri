@@ -275,7 +275,7 @@ pub(super) fn create(
             build.method(&prototype, key, Native::Navigation(member), length);
         }
         prototype.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property::hidden(Value::String(name.into())),
         );
         let constructor = build.constructor(Native::IllegalConstructor, name, 0, &prototype);

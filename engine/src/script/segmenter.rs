@@ -85,7 +85,7 @@ pub(super) fn create(
         0,
     );
     segmenter.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property {
             writable: false,
             ..Property::hidden(Value::String("Intl.Segmenter".into()))
@@ -95,13 +95,13 @@ pub(super) fn create(
     method(&segments, "containing", SegmenterMember::Containing, 1);
     let iterate = build.function(native(SegmenterMember::Iterate), "[Symbol.iterator]", 0);
     segments.borrow_mut().define(
-        "@@iterator".to_string(),
+        symbol_key!(iterator).to_string(),
         Property::hidden(Value::Object(iterate)),
     );
     let cursor = plain(iterator_prototype);
     method(&cursor, "next", SegmenterMember::Next, 0);
     cursor.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property {
             writable: false,
             ..Property::hidden(Value::String("Segmenter String Iterator".into()))

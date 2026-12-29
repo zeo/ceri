@@ -246,9 +246,6 @@ pub(super) fn to_uint32_number(value: f64) -> u32 {
 
 // the description a symbol was created with; well-known symbols read as Symbol.name
 pub(super) fn symbol_description(key: &str) -> Option<String> {
-    if let Some(name) = key.strip_prefix("@@") {
-        return Some(format!("Symbol.{name}"));
-    }
     let rest = key.strip_prefix(super::object::SYMBOL_PREFIX)?;
     rest.split_once(':')
         .map(|(_, description)| description.to_string())
@@ -436,7 +433,7 @@ impl ScriptRuntime {
             | Value::AbortController(_)
             | Value::AbortSignal(_)
             | Value::Promise(_) => {
-                let exotic = self.get_property(&value, "@@toPrimitive")?;
+                let exotic = self.get_property(&value, symbol_key!(toPrimitive))?;
                 if !matches!(exotic, Value::Undefined | Value::Null) {
                     let hint_name = match hint {
                         Hint::Default => "default",
@@ -967,7 +964,7 @@ impl ScriptRuntime {
             return Err(self.type_error("Right-hand side of 'instanceof' is not an object"));
         }
         if matches!(constructor, Value::Object(_)) {
-            let checker = self.get_property(constructor, "@@hasInstance")?;
+            let checker = self.get_property(constructor, symbol_key!(hasInstance))?;
             if !matches!(checker, Value::Undefined | Value::Null)
                 && !self.is_default_has_instance(&checker)
             {
@@ -3936,7 +3933,7 @@ impl ScriptRuntime {
                 }
                 let hidden = Property::hidden(Value::Undefined).attrs();
                 shape = shape.with_key_attrs("length", hidden);
-                shape = shape.with_key_attrs("@@iterator", hidden);
+                shape = shape.with_key_attrs(symbol_key!(iterator), hidden);
                 shape =
                     shape.with_key_attrs("callee", if has_callee { hidden } else { ATTR_ACCESSOR });
                 if length < CACHED_LENGTHS {
@@ -4109,7 +4106,7 @@ impl ScriptRuntime {
             );
         }
         object.define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 slot: Slot::Data(Value::String("Deferred Module".to_string().into())),
                 enumerable: false,
@@ -4144,7 +4141,7 @@ impl ScriptRuntime {
                 );
             }
             object.define(
-                "@@toStringTag".to_string(),
+                symbol_key!(toStringTag).to_string(),
                 Property {
                     slot: Slot::Data(Value::String("Module".to_string().into())),
                     enumerable: false,
@@ -4176,7 +4173,7 @@ impl ScriptRuntime {
             );
         }
         object.define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 slot: Slot::Data(Value::String("Module".to_string().into())),
                 enumerable: false,
@@ -4467,7 +4464,7 @@ impl ScriptRuntime {
             | Value::Number(_)
             | Value::Symbol(_)
             | Value::BigInt(_) => {
-                let method = self.get_property(&value, "@@iterator")?;
+                let method = self.get_property(&value, symbol_key!(iterator))?;
                 if !is_callable(&method) {
                     return Err(self.not_iterable(callsite, &value));
                 }
@@ -4532,7 +4529,7 @@ impl ScriptRuntime {
 
     pub(super) fn get_async_iterator(&mut self, value: Value) -> Result<Value, ScriptError> {
         if !matches!(value, Value::Undefined | Value::Null) {
-            let method = self.get_property(&value, "@@asyncIterator")?;
+            let method = self.get_property(&value, symbol_key!(asyncIterator))?;
             if !matches!(method, Value::Undefined | Value::Null) {
                 if !is_callable(&method) {
                     return Err(self.type_error("Symbol.asyncIterator is not a function"));
@@ -4809,7 +4806,7 @@ impl ScriptRuntime {
         if !array.borrow().properties().is_empty() {
             return Ok(false);
         }
-        let method = self.get_property(value, "@@iterator")?;
+        let method = self.get_property(value, symbol_key!(iterator))?;
         if !matches!(&method, Value::Object(object) if matches!(object.borrow().class, ObjectClass::Native(ref native) if matches!(**native, Native::ArrayValues)))
         {
             return Ok(false);

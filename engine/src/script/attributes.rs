@@ -75,7 +75,7 @@ pub(super) fn define_members(build: &Builder, attr: &ObjectHandle, map: &ObjectH
             length,
         );
     }
-    build.method(map, "@@iterator", Native::ArrayValues, 0);
+    build.method(map, symbol_key!(iterator), Native::ArrayValues, 0);
 }
 
 fn text(value: &str) -> Value {

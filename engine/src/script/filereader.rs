@@ -75,7 +75,7 @@ pub(super) fn create(
         );
     }
     prototype.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("FileReader".into())),
     );
     let constructor = build.constructor(Native::ReaderConstructor, "FileReader", 0, &prototype);

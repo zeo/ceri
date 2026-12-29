@@ -647,7 +647,11 @@ pub(super) fn create(
             Some(parent.clone()),
             ObjectClass::Ordinary,
         ));
-        build.value(&prototype, "@@toStringTag", Value::String(name.into()));
+        build.value(
+            &prototype,
+            symbol_key!(toStringTag),
+            Value::String(name.into()),
+        );
         prototype
     };
     let methods = |target: &ObjectHandle, members: &[(&str, F, u32)]| {
@@ -659,7 +663,7 @@ pub(super) fn create(
             );
             if matches!(member, F::Entries) {
                 target.borrow_mut().define(
-                    "@@asyncIterator".to_string(),
+                    symbol_key!(asyncIterator).to_string(),
                     Property::hidden(Value::Object(function)),
                 );
             }

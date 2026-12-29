@@ -80,7 +80,7 @@ pub(in crate::script) fn create(
             Some(target.clone()),
             ObjectClass::Ordinary,
         ));
-        build.value(&proto, "@@toStringTag", Value::String(name.into()));
+        build.value(&proto, symbol_key!(toStringTag), Value::String(name.into()));
         let constructor = build.constructor(ctor, name, 0, &proto);
         globals.push((name, Value::Object(constructor.clone())));
         (proto, constructor)
@@ -121,7 +121,11 @@ pub(in crate::script) fn create(
         Some(object_prototype.clone()),
         ObjectClass::Ordinary,
     ));
-    build.value(&ranges, "@@toStringTag", Value::String("TimeRanges".into()));
+    build.value(
+        &ranges,
+        symbol_key!(toStringTag),
+        Value::String("TimeRanges".into()),
+    );
     build.getter(&ranges, "length", native(RangeCount), None);
     build.method(&ranges, "end", native(Boundary("end")), 1);
     build.method(&ranges, "start", native(Boundary("start")), 1);

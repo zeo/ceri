@@ -68,7 +68,7 @@ pub(super) fn create(
             ObjectClass::Ordinary,
         ));
         object.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(tag.into()))

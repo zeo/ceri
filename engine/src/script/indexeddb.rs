@@ -155,7 +155,11 @@ pub(super) fn create(
         for &(key, length) in methods {
             build.method(&prototype, key, Native::IndexedDb(interface, key), length);
         }
-        build.value(&prototype, "@@toStringTag", Value::String(interface.into()));
+        build.value(
+            &prototype,
+            symbol_key!(toStringTag),
+            Value::String(interface.into()),
+        );
         let constructor = build.constructor(Native::IllegalConstructor, interface, 0, &prototype);
         if interface == "IDBKeyRange" {
             for (key, length) in [
@@ -168,7 +172,7 @@ pub(super) fn create(
             }
         }
         if interface == "DOMStringList" {
-            build.value(&prototype, "@@iterator", array_values.clone());
+            build.value(&prototype, symbol_key!(iterator), array_values.clone());
         }
         globals.push((interface, Value::Object(constructor)));
         prototypes.insert(interface, prototype);
@@ -957,8 +961,8 @@ impl ScriptRuntime {
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
         let names = argument(arguments, 0);
-        let listed =
-            !is_primitive(&names) && is_callable(&self.get_property(&names, "@@iterator")?);
+        let listed = !is_primitive(&names)
+            && is_callable(&self.get_property(&names, symbol_key!(iterator))?);
         let mut wanted = Vec::new();
         for name in if listed {
             self.iterate_to_vec(names)?

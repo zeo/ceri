@@ -106,9 +106,10 @@ pub(super) fn create(
         ] {
             let function = method(build, &prototype, key, Native::Collection(native), length);
             if key == iterator {
-                prototype
-                    .borrow_mut()
-                    .define("@@iterator".to_string(), Property::hidden(function));
+                prototype.borrow_mut().define(
+                    symbol_key!(iterator).to_string(),
+                    Property::hidden(function),
+                );
             }
         }
         accessor(
@@ -119,7 +120,7 @@ pub(super) fn create(
             None,
         );
         prototype.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(name.into()))

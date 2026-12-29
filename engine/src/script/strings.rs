@@ -80,7 +80,7 @@ pub(super) const STRING_METHODS: &[(&str, StringMethod, u32)] = &[
     ("trimRight", StringMethod::TrimEnd, 0),
     ("trimStart", StringMethod::TrimStart, 0),
     ("trimLeft", StringMethod::TrimStart, 0),
-    ("@@iterator", StringMethod::Iterator, 0),
+    (symbol_key!(iterator), StringMethod::Iterator, 0),
     ("anchor", StringMethod::Html(0), 1),
     ("big", StringMethod::Html(1), 0),
     ("blink", StringMethod::Html(2), 0),
@@ -543,11 +543,11 @@ impl ScriptRuntime {
             }
         }
         let symbol = match method {
-            M::Match => "@@match",
-            M::MatchAll => "@@matchAll",
-            M::Replace | M::ReplaceAll => "@@replace",
-            M::Search => "@@search",
-            _ => "@@split",
+            M::Match => symbol_key!(match),
+            M::MatchAll => symbol_key!(matchAll),
+            M::Replace | M::ReplaceAll => symbol_key!(replace),
+            M::Search => symbol_key!(search),
+            _ => symbol_key!(split),
         };
         let protocol = self.get_property(&pattern, symbol)?;
         if !matches!(protocol, Value::Undefined | Value::Null) {
@@ -1103,9 +1103,9 @@ impl ScriptRuntime {
                 };
                 let regexp = self.new_regexp(&pattern, flags)?;
                 let symbol = match method {
-                    M::Match => "@@match",
-                    M::MatchAll => "@@matchAll",
-                    _ => "@@search",
+                    M::Match => symbol_key!(match),
+                    M::MatchAll => symbol_key!(matchAll),
+                    _ => symbol_key!(search),
                 };
                 let protocol = self.get_property(&regexp, symbol)?;
                 if !is_callable(&protocol) {
@@ -1219,7 +1219,7 @@ impl ScriptRuntime {
         if !matches!(value, Value::Object(_)) {
             return Ok(false);
         }
-        let matcher = self.get_property(value, "@@match")?;
+        let matcher = self.get_property(value, symbol_key!(match))?;
         if !matches!(matcher, Value::Undefined) {
             return Ok(matcher.truthy());
         }

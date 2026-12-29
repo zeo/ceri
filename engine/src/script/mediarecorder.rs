@@ -537,7 +537,7 @@ pub(super) fn create(
     );
     define_method(build, &media_stream, "clone", M::MediaStreamClone, 0);
     media_stream.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("MediaStream".into())),
     );
     let ms_ctor = build.constructor(
@@ -588,7 +588,7 @@ pub(super) fn create(
         Some(M::SetTrackHint),
     );
     media_stream_track.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("MediaStreamTrack".into())),
     );
     let track_ctor = build.constructor(
@@ -606,7 +606,7 @@ pub(super) fn create(
     define_accessor(build, &blob_event, "data", M::BlobEventData, None);
     define_accessor(build, &blob_event, "timecode", M::BlobEventTimecode, None);
     blob_event.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("BlobEvent".into())),
     );
     let blob_event_ctor = build.constructor(
@@ -656,7 +656,7 @@ pub(super) fn create(
         0,
     );
     media_recorder.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("MediaRecorder".into())),
     );
     let rec_ctor = build.constructor(

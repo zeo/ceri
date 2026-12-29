@@ -574,7 +574,7 @@ pub(super) fn create(
     };
     let tag = |target: &ObjectHandle, name: &str| {
         target.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(name.into()))
@@ -590,7 +590,7 @@ pub(super) fn create(
     method(&readable, "pipeTo", F::PipeTo, 1);
     method(&readable, "pipeThrough", F::PipeThrough, 1);
     let values = build.function(native(F::Values), "values", 0);
-    for key in ["values", "@@asyncIterator"] {
+    for key in ["values", symbol_key!(asyncIterator)] {
         readable.borrow_mut().define(
             key.to_string(),
             Property::hidden(Value::Object(values.clone())),
@@ -1826,9 +1826,9 @@ impl ScriptRuntime {
         if let Some(StreamHandle::Readable(_)) = Self::handle_of(&source) {
             return Ok(source);
         }
-        let method = self.get_property(&source, "@@asyncIterator")?;
+        let method = self.get_property(&source, symbol_key!(asyncIterator))?;
         let iterator = if matches!(method, Value::Undefined | Value::Null) {
-            let method = self.get_property(&source, "@@iterator")?;
+            let method = self.get_property(&source, symbol_key!(iterator))?;
             if !is_callable(&method) {
                 return Err(self.type_error("ReadableStream.from: the argument is not iterable"));
             }

@@ -1333,7 +1333,7 @@ pub(super) fn create(
                 ObjectClass::Ordinary,
             ));
             prototype.borrow_mut().define(
-                "@@toStringTag".to_string(),
+                symbol_key!(toStringTag).to_string(),
                 Property {
                     writable: false,
                     ..Property::hidden(Value::String(name.into()))
@@ -1395,7 +1395,7 @@ pub(super) fn create(
         accessor(prototype, "length", M::Length, None);
         let iterate = build.function(Native::StyleOm(M::Iterate), "values", 0);
         prototype.borrow_mut().define(
-            "@@iterator".to_string(),
+            symbol_key!(iterator).to_string(),
             Property::hidden(Value::Object(iterate)),
         );
     };
@@ -1460,7 +1460,7 @@ pub(super) fn create(
     accessor(&readonly, "size", M::Size, None);
     let entries = build.function(Native::StyleOm(M::Entries), "entries", 0);
     readonly.borrow_mut().define(
-        "@@iterator".to_string(),
+        symbol_key!(iterator).to_string(),
         Property::hidden(Value::Object(entries)),
     );
     let (map, _) = class("StylePropertyMap", Some(&readonly), 0, false);

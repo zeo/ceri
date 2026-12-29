@@ -161,7 +161,7 @@ pub(super) fn define_members(build: &Builder, internals: &ObjectHandle, states: 
     }
     states
         .borrow_mut()
-        .define("@@iterator".to_string(), Property::hidden(values));
+        .define(symbol_key!(iterator).to_string(), Property::hidden(values));
 }
 
 fn target(this: &Value, states: bool) -> Option<ElementHandle> {

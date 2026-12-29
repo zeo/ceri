@@ -554,7 +554,7 @@ impl ScriptRuntime {
         if super::operations::is_primitive(&constructor) {
             return Err(self.type_error("constructor property is not an object"));
         }
-        let species = self.get_property(&constructor, "@@species")?;
+        let species = self.get_property(&constructor, symbol_key!(species))?;
         if matches!(species, Value::Undefined | Value::Null) {
             return Ok(Value::Object(default));
         }
@@ -779,7 +779,7 @@ impl ScriptRuntime {
             }
             Value::Object(_) | Value::Array(_) => {
                 let prototype = self.prototype_from_constructor_or(&nt, &default_proto)?;
-                let iter_method = self.get_property(&first, "@@iterator")?;
+                let iter_method = self.get_property(&first, symbol_key!(iterator))?;
                 let values = if !matches!(iter_method, Value::Undefined | Value::Null) {
                     if !is_callable(&iter_method) {
                         return Err(self.type_error("Symbol.iterator is not a function"));
@@ -1865,7 +1865,7 @@ impl ScriptRuntime {
                     return Err(self
                         .type_error("TypedArray.from requires an array-like or iterable object"));
                 }
-                let iter_method = self.get_property(&first, "@@iterator")?;
+                let iter_method = self.get_property(&first, symbol_key!(iterator))?;
                 if !matches!(iter_method, Value::Undefined | Value::Null) {
                     if !is_callable(&iter_method) {
                         return Err(self.type_error("Symbol.iterator is not a function"));

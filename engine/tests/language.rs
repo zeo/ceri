@@ -506,6 +506,35 @@ fn classes_follow_the_specification() {
 }
 
 #[test]
+fn at_prefixed_strings_and_symbols_are_distinct_property_keys() {
+    check(&[
+        (
+            "ordinary strings survive enumeration and JSON",
+            r#"
+                const o = { "@@ui_locale": "en", "@@iterator": 7, "@@": 3, [Symbol.iterator]: 9 };
+                console.log(Object.keys(o).join(), Reflect.ownKeys(o).length);
+                const symbols = Object.getOwnPropertySymbols(o);
+                console.log(symbols.length, symbols[0] === Symbol.iterator, o[symbols[0]]);
+                console.log(JSON.stringify(o));
+            "#,
+            "@@ui_locale,@@iterator,@@ 4\n1 true 9\n{\"@@ui_locale\":\"en\",\"@@iterator\":7,\"@@\":3}",
+        ),
+        (
+            "string keys do not replace well-known symbols",
+            r#"
+                const a = [1, 2];
+                a["@@iterator"] = null;
+                a["@@toStringTag"] = "Pretend";
+                console.log([...a].join(), Object.prototype.toString.call(a));
+                const s = Symbol.iterator;
+                console.log(String(s), s.description, Symbol.keyFor(s), s === Symbol.for("Symbol.iterator"));
+            "#,
+            "1,2 [object Array]\nSymbol(Symbol.iterator) Symbol.iterator undefined false",
+        ),
+    ]);
+}
+
+#[test]
 fn objects_and_builtins_behave_like_the_spec() {
     check(&[
         (

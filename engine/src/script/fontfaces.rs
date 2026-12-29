@@ -111,7 +111,7 @@ pub(super) fn create(
     };
     let tag = |target: &ObjectHandle, name: &str| {
         target.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(name.into()))
@@ -152,7 +152,7 @@ pub(super) fn create(
         method(&set, name, member, length);
     }
     let values = build.function(native(M::Values), "values", 0);
-    for key in ["values", "keys", "entries", "@@iterator"] {
+    for key in ["values", "keys", "entries", symbol_key!(iterator)] {
         set.borrow_mut().define(
             key.to_string(),
             Property::hidden(Value::Object(values.clone())),

@@ -87,7 +87,7 @@ pub(super) fn create(
         ObjectClass::Ordinary,
     ));
     shared.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("XMLHttpRequestEventTarget".into())),
     );
     globals.push((
@@ -129,7 +129,7 @@ pub(super) fn create(
         );
     }
     request.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("XMLHttpRequest".into())),
     );
     let constructor = build.constructor(Native::XhrConstructor, "XMLHttpRequest", 0, &request);
@@ -152,7 +152,7 @@ pub(super) fn create(
         ObjectClass::Ordinary,
     ));
     upload.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("XMLHttpRequestUpload".into())),
     );
     let constructor = build.constructor(

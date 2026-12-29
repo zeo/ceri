@@ -284,7 +284,7 @@ pub(super) fn define_members(
     ] {
         method(build, target, key, native(member), length);
     }
-    build.method(list, "@@iterator", Native::ArrayValues, 0);
+    build.method(list, symbol_key!(iterator), Native::ArrayValues, 0);
 }
 
 // what an input event tells of a pasted or dropped text

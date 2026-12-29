@@ -266,7 +266,7 @@ pub(super) fn create(
     };
     let tag = |target: &ObjectHandle, name: &str| {
         target.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(name.into()))

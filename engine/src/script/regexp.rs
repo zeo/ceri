@@ -36,11 +36,11 @@ pub(super) const REGEXP_METHODS: &[(&str, RegExpMethod, u32)] = &[
     ("exec", RegExpMethod::Exec, 1),
     ("test", RegExpMethod::Test, 1),
     ("toString", RegExpMethod::ToString, 0),
-    ("@@match", RegExpMethod::Match, 1),
-    ("@@matchAll", RegExpMethod::MatchAll, 1),
-    ("@@replace", RegExpMethod::Replace, 2),
-    ("@@search", RegExpMethod::Search, 1),
-    ("@@split", RegExpMethod::Split, 2),
+    (symbol_key!(match), RegExpMethod::Match, 1),
+    (symbol_key!(matchAll), RegExpMethod::MatchAll, 1),
+    (symbol_key!(replace), RegExpMethod::Replace, 2),
+    (symbol_key!(search), RegExpMethod::Search, 1),
+    (symbol_key!(split), RegExpMethod::Split, 2),
 ];
 
 pub(super) const REGEXP_GETTERS: &[(&str, RegExpMethod)] = &[
@@ -318,7 +318,7 @@ impl ScriptRuntime {
         {
             return Self::slot_is_regexp_method(heap, slot, RegExpMethod::Species);
         }
-        ctor.property("@@species")
+        ctor.property(symbol_key!(species))
             .is_some_and(|p| Self::slot_is_regexp_method(heap, p.slot, RegExpMethod::Species))
     }
 
@@ -331,7 +331,7 @@ impl ScriptRuntime {
         if super::operations::is_primitive(&constructor) {
             return Err(self.type_error("RegExp constructor is not an object"));
         }
-        let species = self.get_property(&constructor, "@@species")?;
+        let species = self.get_property(&constructor, symbol_key!(species))?;
         if matches!(species, Value::Undefined | Value::Null) {
             return Ok(intrinsic);
         }

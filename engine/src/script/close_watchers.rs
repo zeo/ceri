@@ -85,7 +85,7 @@ pub(super) fn create(
         );
     }
     prototype.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("CloseWatcher".into())),
     );
     let constructor = build.constructor(Native::WatcherConstructor, "CloseWatcher", 0, &prototype);

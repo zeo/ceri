@@ -2364,10 +2364,15 @@ impl JsObject {
             return false;
         };
         // realm creates Array.prototype with "values" at 0 and "@@iterator" at 1
-        let index = if self.shape.keys.get(1).is_some_and(|k| &**k == "@@iterator") {
+        let index = if self
+            .shape
+            .keys
+            .get(1)
+            .is_some_and(|k| &**k == symbol_key!(iterator))
+        {
             1
         } else {
-            let Some(pos) = self.shape.position("@@iterator") else {
+            let Some(pos) = self.shape.position(symbol_key!(iterator)) else {
                 return false;
             };
             pos
@@ -2381,10 +2386,15 @@ impl JsObject {
     #[inline]
     pub(super) fn regexp_split_intact(&self, heap: &super::heap::Heap) -> bool {
         // realm installs REGEXP_METHODS in order, placing "@@split" at slot 7
-        let index = if self.shape.keys.get(7).is_some_and(|k| &**k == "@@split") {
+        let index = if self
+            .shape
+            .keys
+            .get(7)
+            .is_some_and(|k| &**k == symbol_key!(split))
+        {
             7
         } else {
-            let Some(pos) = self.shape.position("@@split") else {
+            let Some(pos) = self.shape.position(symbol_key!(split)) else {
                 return false;
             };
             pos
@@ -4169,10 +4179,10 @@ impl JsObject {
 }
 
 // symbol-keyed properties share the string key space under a prefix no source string uses
-pub(super) const SYMBOL_PREFIX: &str = "\u{10ffff}@@";
+pub(super) const SYMBOL_PREFIX: &str = symbol_key!();
 
 pub(super) fn is_symbol_key(key: &str) -> bool {
-    key.starts_with(SYMBOL_PREFIX) || key.starts_with("@@")
+    key.starts_with(SYMBOL_PREFIX)
 }
 
 // private names and engine-internal slots share another prefix and are never enumerated

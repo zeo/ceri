@@ -1164,7 +1164,7 @@ pub(super) fn create(
         let prototype = new_object(JsObject::with_prototype(Some(base), ObjectClass::Ordinary));
         define_audio_members(build, class, &prototype);
         prototype.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property::hidden(Value::String(name.into())),
         );
         let constructor =

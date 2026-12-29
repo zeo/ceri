@@ -107,7 +107,7 @@ pub(super) fn create(
     }
     let tag = |target: &ObjectHandle, name: &str| {
         target.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property::hidden(Value::String(name.into())),
         );
     };
@@ -364,7 +364,7 @@ impl ScriptRuntime {
         if !matches!(source, Value::String(_)) && is_primitive(&source) {
             return Err(self.type_error("Iterator.from requires an object or a string"));
         }
-        let method = self.get_property(&source, "@@iterator")?;
+        let method = self.get_property(&source, symbol_key!(iterator))?;
         let iterator = if matches!(method, Value::Undefined | Value::Null) {
             source
         } else {
@@ -391,7 +391,7 @@ impl ScriptRuntime {
             if is_primitive(&item) {
                 return Err(self.type_error("Iterator.concat requires iterable objects"));
             }
-            let method = self.get_property(&item, "@@iterator")?;
+            let method = self.get_property(&item, symbol_key!(iterator))?;
             if !is_callable(&method) {
                 return Err(self.type_error("Iterator.concat requires iterable objects"));
             }
@@ -543,7 +543,7 @@ impl ScriptRuntime {
         if is_primitive(&mapped) {
             return Err(self.type_error("flatMap callback must return an iterator or an iterable"));
         }
-        let method = self.get_property(&mapped, "@@iterator")?;
+        let method = self.get_property(&mapped, symbol_key!(iterator))?;
         let inner = if matches!(method, Value::Undefined | Value::Null) {
             mapped
         } else {

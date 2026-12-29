@@ -49,7 +49,7 @@ pub(super) fn create(
             Property::hidden(Value::Object(function)),
         );
         prototype.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(name.into()))

@@ -3459,7 +3459,7 @@ pub(super) fn create_text_tracks(
     };
     let tag = |proto: &ObjectHandle, name: &str| {
         proto.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property::hidden(Value::String(name.into())),
         );
     };
@@ -3481,7 +3481,7 @@ pub(super) fn create_text_tracks(
         1,
     );
     let list_values = build.function(native(TextTrackMember::ListValues), "values", 0);
-    for key in ["values", "@@iterator"] {
+    for key in ["values", symbol_key!(iterator)] {
         text_track_list.borrow_mut().define(
             key.to_string(),
             Property::hidden(Value::Object(list_values.clone())),
@@ -3536,7 +3536,7 @@ pub(super) fn create_text_tracks(
         1,
     );
     let cue_values = build.function(native(TextTrackMember::CueListValues), "values", 0);
-    for key in ["values", "@@iterator"] {
+    for key in ["values", symbol_key!(iterator)] {
         text_track_cue_list.borrow_mut().define(
             key.to_string(),
             Property::hidden(Value::Object(cue_values.clone())),

@@ -2543,7 +2543,7 @@ impl ScriptRuntime {
         if !self.has_property(object, key)? {
             return Ok(false);
         }
-        let unscopables = self.get_property(object, "@@unscopables")?;
+        let unscopables = self.get_property(object, symbol_key!(unscopables))?;
         if super::operations::is_primitive(&unscopables) {
             return Ok(true);
         }

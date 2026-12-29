@@ -3920,7 +3920,8 @@ extern "sysv64-unwind" fn helper_instanceof_leaf(
             if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
                 return 0;
             }
-            if !checked_has_instance && let Some(prop) = borrowed.property("@@hasInstance") {
+            if !checked_has_instance && let Some(prop) = borrowed.property(symbol_key!(hasInstance))
+            {
                 match prop.slot {
                     Slot::Data(Value::Undefined | Value::Null) => {}
                     Slot::Data(Value::Object(checker)) => {

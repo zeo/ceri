@@ -308,7 +308,11 @@ pub(super) fn create(
             _ => (Native::IllegalConstructor, 0),
         };
         let constructor = build.constructor(native, name, length, &prototype);
-        build.value(&prototype, "@@toStringTag", Value::String(name.into()));
+        build.value(
+            &prototype,
+            symbol_key!(toStringTag),
+            Value::String(name.into()),
+        );
         globals.push((name, Value::Object(constructor)));
         prototypes.push(prototype);
     }

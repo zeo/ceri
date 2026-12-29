@@ -469,7 +469,7 @@ pub(super) fn create(
     let namespace = plain(object_prototype);
     define_prop(
         &namespace,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Property {
             writable: false,
             ..Property::hidden(Value::String("WebAssembly".into()))
@@ -496,7 +496,7 @@ pub(super) fn create(
     let module = plain(&abstract_module_source_proto);
     define_prop(
         &module,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Property {
             writable: false,
             ..Property::hidden(Value::String("WebAssembly.Module".into()))
@@ -528,7 +528,7 @@ pub(super) fn create(
     let instance = plain(object_prototype);
     define_prop(
         &instance,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Property {
             writable: false,
             ..Property::hidden(Value::String("WebAssembly.Instance".into()))
@@ -560,7 +560,7 @@ pub(super) fn create(
     let memory = plain(object_prototype);
     define_prop(
         &memory,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Property {
             writable: false,
             ..Property::hidden(Value::String("WebAssembly.Memory".into()))
@@ -594,7 +594,7 @@ pub(super) fn create(
     let table = plain(object_prototype);
     define_prop(
         &table,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Property {
             writable: false,
             ..Property::hidden(Value::String("WebAssembly.Table".into()))
@@ -634,7 +634,7 @@ pub(super) fn create(
     let global = plain(object_prototype);
     define_prop(
         &global,
-        "@@toStringTag",
+        symbol_key!(toStringTag),
         Property {
             writable: false,
             ..Property::hidden(Value::String("WebAssembly.Global".into()))

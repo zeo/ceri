@@ -592,7 +592,10 @@ impl ScriptRuntime {
                     let opener = link.opener();
                     return Ok(opener.map_or(Value::Null, |opener| self.window_of(&opener)));
                 }
-                "then" | "@@toStringTag" | "@@hasInstance" | "@@isConcatSpreadable" => {
+                "then"
+                | symbol_key!(toStringTag)
+                | symbol_key!(hasInstance)
+                | symbol_key!(isConcatSpreadable) => {
                     return Ok(Value::Undefined);
                 }
                 _ if known => {

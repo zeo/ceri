@@ -218,7 +218,7 @@ pub(super) fn create(
     };
     let tag = |target: &ObjectHandle, name: &str| {
         target.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(name.into()))
@@ -340,7 +340,7 @@ pub(super) fn create(
             method(&prototype, "appendRule", M::AppendRule, 1);
             method(&prototype, "deleteRule", M::DeleteKeyframe, 1);
             method(&prototype, "findRule", M::FindRule, 1);
-            build.method(&prototype, "@@iterator", Native::ArrayValues, 0);
+            build.method(&prototype, symbol_key!(iterator), Native::ArrayValues, 0);
         }
         expose(interface, &prototype);
         rules.push((interface, prototype));
@@ -349,7 +349,7 @@ pub(super) fn create(
         let prototype = plain(object_prototype);
         accessor(&prototype, "length", M::Count, None);
         method(&prototype, "item", M::Item, 1);
-        build.method(&prototype, "@@iterator", Native::ArrayValues, 0);
+        build.method(&prototype, symbol_key!(iterator), Native::ArrayValues, 0);
         expose(name, &prototype);
         prototype
     };

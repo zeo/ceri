@@ -76,7 +76,7 @@ fn plain_date(heap: &Heap, value: &Value) -> Option<f64> {
             })
         )
     };
-    (is_native("@@toPrimitive", DateMethod::ToPrimitive)
+    (is_native(symbol_key!(toPrimitive), DateMethod::ToPrimitive)
         && is_native("valueOf", DateMethod::GetTime))
     .then_some(time)
 }
@@ -170,7 +170,7 @@ fn plain_instance_of(
     ) {
         return None;
     }
-    let checker = plain_get(heap, function, "@@hasInstance")?;
+    let checker = plain_get(heap, function, symbol_key!(hasInstance))?;
     if !rt.is_default_has_instance(&checker) {
         return None;
     }

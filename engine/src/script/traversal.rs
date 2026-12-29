@@ -136,7 +136,7 @@ pub(super) fn create(
     }
     for (target, tag) in [(&walker, "TreeWalker"), (&iterator, "NodeIterator")] {
         target.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property::hidden(Value::String(tag.into())),
         );
         let constructor = build.constructor(Native::IllegalConstructor, tag, 0, target);

@@ -73,7 +73,7 @@ pub(super) fn create(
             .define(name.to_string(), Property::hidden(Value::Object(function)));
     }
     prototype.borrow_mut().define(
-        "@@toStringTag".to_string(),
+        symbol_key!(toStringTag).to_string(),
         Property {
             writable: false,
             ..Property::hidden(Value::String("Path2D".into()))
@@ -161,7 +161,10 @@ impl ScriptRuntime {
         let listed = match radii {
             None | Some(Value::Undefined) => vec![Value::Number(0.0)],
             Some(value @ (Value::Array(_) | Value::Object(_)))
-                if !matches!(self.get_property(value, "@@iterator")?, Value::Undefined) =>
+                if !matches!(
+                    self.get_property(value, symbol_key!(iterator))?,
+                    Value::Undefined
+                ) =>
             {
                 self.iterate_to_vec(value.clone())?
             }

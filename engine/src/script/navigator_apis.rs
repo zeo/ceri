@@ -160,7 +160,7 @@ pub(super) fn create(
             ObjectClass::Ordinary,
         ));
         object.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(tag.into()))
@@ -193,7 +193,7 @@ pub(super) fn create(
         build.getter(list, "length", native(none(mimes, "length")), None);
         method(list, "item", none(mimes, "item"), 1);
         method(list, "namedItem", none(mimes, "namedItem"), 1);
-        build.method(list, "@@iterator", Native::ArrayValues, 0);
+        build.method(list, symbol_key!(iterator), Native::ArrayValues, 0);
     }
     let user_activation = plain(object_prototype, "UserActivation");
     for (name, function) in [

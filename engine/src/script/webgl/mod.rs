@@ -602,7 +602,7 @@ pub(super) fn create(
             ObjectClass::Ordinary,
         ));
         prototype.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(name.into()))
@@ -696,7 +696,7 @@ pub(super) fn create(
             ObjectClass::Ordinary,
         ));
         prototype.borrow_mut().define(
-            "@@toStringTag".to_string(),
+            symbol_key!(toStringTag).to_string(),
             Property {
                 writable: false,
                 ..Property::hidden(Value::String(extension_interface(name).into()))
