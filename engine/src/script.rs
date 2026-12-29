@@ -17538,31 +17538,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let suffix = format!("{}-{}", std::process::id(), STORAGE_FORMAT_VERSION);
     let temporary = parent.join(format!(".{file_name}.{suffix}.tmp"));
-    let backup = parent.join(format!(".{file_name}.{suffix}.bak"));
-    fs::write(&temporary, bytes)?;
-    if path.exists() {
-        if backup.exists() {
-            let _ = fs::remove_file(&temporary);
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "storage backup path already exists",
-            ));
-        }
-        fs::rename(path, &backup)?;
-        match fs::rename(&temporary, path) {
-            Ok(()) => {
-                let _ = fs::remove_file(backup);
-                Ok(())
-            }
-            Err(error) => {
-                let _ = fs::rename(&backup, path);
-                let _ = fs::remove_file(&temporary);
-                Err(error)
-            }
-        }
-    } else {
-        fs::rename(&temporary, path)
+    if let Err(error) = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
     }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -20600,6 +20580,19 @@ mod tests {
     use crate::navigation::NavigationError;
 
     #[test]
+    fn failed_storage_save_leaves_the_existing_directory_in_place() {
+        let directory =
+            std::env::temp_dir().join(format!("ceri-storage-target-{}", std::process::id()));
+        let target = directory.join("storage.bin");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("kept"), b"old").unwrap();
+        assert!(atomic_write(&target, b"new").is_err());
+        assert_eq!(fs::read(target.join("kept")).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn pages_saving_one_storage_file_at_once_all_succeed() {
         let directory =
             std::env::temp_dir().join(format!("ceri-storage-writers-{}", std::process::id()));
@@ -20608,7 +20601,13 @@ mod tests {
             .map(|writer| {
                 let path = path.clone();
                 std::thread::spawn(move || {
-                    (0..40).try_for_each(|_| atomic_write(&path, &[writer; 4096]))
+                    (0..40).try_for_each(|_| {
+                        atomic_write(&path, &[writer; 4096])?;
+                        let bytes = fs::read(&path)?;
+                        assert_eq!(bytes.len(), 4096);
+                        assert!(bytes.iter().all(|&byte| byte == bytes[0]));
+                        Ok::<_, io::Error>(())
+                    })
                 })
             })
             .collect();
