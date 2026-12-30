@@ -2289,9 +2289,16 @@ enum StackSource {
 }
 
 impl StackSource {
-    fn resolve(&self) -> Option<Rc<FontFace>> {
+    fn resolve(&self, pending: &mut bool) -> Option<Rc<FontFace>> {
         match self {
-            Self::Face(face) => face.resolve(),
+            Self::Face(FaceSource::Lazy(face)) if *pending => face.loaded.get()?.clone(),
+            Self::Face(face) => {
+                let ready = face.resolve();
+                if ready.is_none() && face.status() == FaceStatus::Loading {
+                    *pending = true;
+                }
+                ready
+            }
             Self::Installed {
                 source,
                 family,
@@ -2319,11 +2326,11 @@ struct StackFace {
 }
 
 impl StackFace {
-    fn covers(&self, character: char) -> Option<Rc<FontFace>> {
+    fn covers(&self, character: char, pending: &mut bool) -> Option<Rc<FontFace>> {
         if !range_contains(&self.ranges, character) {
             return None;
         }
-        let face = self.source.resolve()?;
+        let face = self.source.resolve(pending)?;
         face.has_glyph(character).then_some(face)
     }
 }
@@ -3225,7 +3232,7 @@ impl FontSet {
                 && text
                     .bytes()
                     .all(|b| range_contains(&entry.ranges, b as char))
-                && let Some(base) = entry.source.resolve()
+                && let Some(base) = entry.source.resolve(&mut false)
             {
                 let face = base.instance(style, entry.used_for);
                 if face.features == FontFeatureSettings::default()
@@ -3537,8 +3544,10 @@ impl FontSet {
         faces: &[StackFace],
         choose: impl FnOnce(&Rc<FontFace>, FaceRange) -> ChosenFace,
     ) -> Option<ChosenFace> {
+        // a pending face may cover this glyph, so only try ready fallbacks until it settles
+        let mut pending = false;
         for entry in faces {
-            if let Some(face) = entry.covers(character) {
+            if let Some(face) = entry.covers(character, &mut pending) {
                 return Some(choose(&face, entry.used_for));
             }
         }
@@ -3612,15 +3621,17 @@ impl FontSet {
     fn primary_from(&self, faces: &[StackFace]) -> Option<PrimaryFace> {
         // prefer the first available face covering space so unused unicode-range subsets do not
         // load solely to answer line metrics
-        faces
-            .iter()
-            .filter(|entry| range_contains(&entry.ranges, ' '))
-            .find_map(|entry| entry.source.resolve().map(|face| (face, entry.used_for)))
-            .or_else(|| {
-                faces
-                    .iter()
-                    .find_map(|entry| entry.source.resolve().map(|face| (face, entry.used_for)))
-            })
+        let mut pending = false;
+        for matches in [true, false] {
+            for entry in faces {
+                if range_contains(&entry.ranges, ' ') == matches
+                    && let Some(face) = entry.source.resolve(&mut pending)
+                {
+                    return Some((face, entry.used_for));
+                }
+            }
+        }
+        None
     }
 
     fn fallback(&self, character: char, style: FontStyle) -> Option<Rc<FontFace>> {
@@ -5186,6 +5197,58 @@ pub(crate) mod tests {
         assert_eq!(&*requested.borrow(), &["regular"]);
         fonts.measure("AA", stack, 100.0, weight(700));
         assert_eq!(&*requested.borrow(), &["regular", "bold"]);
+    }
+
+    #[test]
+    fn pending_faces_defer_downloads_but_allow_loaded_and_installed_fallbacks() {
+        let local = Rc::new(FontFace::parse(synthetic_font()).unwrap());
+        let fonts = FontSet::from_source(Rc::new(SingleFaceSource {
+            regular: local.clone(),
+            bold: None,
+        }));
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let finish = Rc::new(Cell::new(false));
+        for (name, ranges) in [
+            ("First", vec![]),
+            ("Second", vec![]),
+            ("Letters", vec![(0x41, 0x5a)]),
+        ] {
+            let log = calls.clone();
+            let finish = finish.clone();
+            fonts.add_lazy_web_face(
+                name,
+                weights(400, 400),
+                ranges,
+                WebFontSource {
+                    key: name.to_owned(),
+                    sender: None,
+                    loader: Box::new(move |_| {
+                        log.borrow_mut().push(name);
+                        if finish.get() && name == "First" {
+                            Poll::Ready(None)
+                        } else {
+                            Poll::Pending
+                        }
+                    }),
+                },
+                &LoadedFaces::default(),
+            );
+        }
+        let cached = Rc::new(FontFace::parse(synthetic_font()).unwrap());
+        fonts.add_web_face("Cached", weights(400, 400), vec![], cached.clone());
+        let stack = intern_font_stack("First, Second, Letters, Cached, system-ui");
+        let glyph = |stack| fonts.face_for('A', stack, FontStyle::NORMAL).unwrap().face;
+        assert!(Rc::ptr_eq(&glyph(stack), &cached));
+        assert!(Rc::ptr_eq(
+            &glyph(intern_font_stack("First, Second, system-ui")),
+            &local
+        ));
+        fonts.line_height(stack, 20.0);
+        assert_eq!(&*calls.borrow(), &["First"]);
+        finish.set(true);
+        assert!(fonts.settle_web_faces(false, std::iter::empty()));
+        assert!(Rc::ptr_eq(&glyph(stack), &cached));
+        assert_eq!(&*calls.borrow(), &["First", "First", "Second"]);
     }
 
     #[test]
