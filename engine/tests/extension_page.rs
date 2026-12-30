@@ -401,6 +401,41 @@ fn popup_messaging_reaches_its_worker_without_storage_access() {
 }
 
 #[test]
+fn a_popup_needs_both_manifest_and_document_permission_to_run_wasm() {
+    let code = r#"
+        let result = typeof window.WebAssembly;
+        if (typeof WebAssembly !== 'undefined') {
+            const module = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]));
+            result = new WebAssembly.Instance(module) instanceof WebAssembly.Instance;
+        }
+        try { eval('42'); } catch (e) { result += ':' + e.name; }
+        document.body.dataset.result = result;
+    "#;
+    for (allow, meta, expected) in [
+        (false, "", "undefined:EvalError"),
+        (true, "", "true:EvalError"),
+        (
+            true,
+            r#"<meta http-equiv="Content-Security-Policy" content="script-src 'self'">"#,
+            "undefined:EvalError",
+        ),
+    ] {
+        let mut settings = manifest();
+        if allow {
+            settings["content_security_policy"] =
+                json!({"extension_pages":"script-src 'self' 'wasm-unsafe-eval'"});
+        }
+        let (mut host, _) = open(settings, &format!("{meta}<body>"), code);
+        assert_eq!(
+            host.browser_mut()
+                .evaluate_script("document.body.dataset.result")
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn packaged_scripts_cannot_run_inline_code_or_start_other_workers() {
     let (mut host, _) = open(
         manifest(),

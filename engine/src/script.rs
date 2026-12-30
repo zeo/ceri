@@ -4937,7 +4937,7 @@ impl ScriptRuntime {
         filesystem::is_picker(name)
             || matches!(
                 name,
-                "WebAssembly" | "Worker" | "SharedWorker" | "WebSocket" | "EventSource"
+                "Worker" | "SharedWorker" | "WebSocket" | "EventSource"
             )
     }
 
@@ -4947,7 +4947,7 @@ impl ScriptRuntime {
         self.global
             .borrow_mut()
             .values
-            .retain(|name, _| !Self::hidden_in_extension_page(name));
+            .retain(|name, _| self.exposes_global(name) && !Self::hidden_in_extension_page(name));
     }
 
     fn exposes_navigator_member(&self, name: &str) -> bool {
@@ -4955,6 +4955,9 @@ impl ScriptRuntime {
     }
 
     fn exposes_global(&self, name: &str) -> bool {
+        if name == "WebAssembly" && (self.extension_page || self.extension_scripts.is_some()) {
+            return self.content_security_policy().wasm().is_ok();
+        }
         if name == "SharedArrayBuffer" {
             return self.isolated();
         }

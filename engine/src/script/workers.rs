@@ -155,7 +155,11 @@ impl ExtensionWorker {
             .ok_or_else(|| runtime_error("invalid extension worker URL"))?;
         let scripts = ExtensionScripts(Rc::new(sources));
         let source = scripts.source(entry)?;
-        let document = Document::parse("").map_err(|error| runtime_error(error.to_string()))?;
+        let mut document = Document::parse("").map_err(|error| runtime_error(error.to_string()))?;
+        let mut policies = crate::csp::Policies::default();
+        policies.set_self_origin(url.origin());
+        policies.add_extension(manifest, false);
+        document.set_content_security_policy(Rc::new(policies));
         let mut runtime = ScriptRuntime::with_context(
             Rc::new(RefCell::new(document)),
             None,
@@ -554,8 +558,7 @@ pub(super) fn hidden_in_extension(name: &str) -> bool {
     filesystem::is_picker(name)
         || matches!(
             name,
-            "WebAssembly"
-                | "caches"
+            "caches"
                 | "Worker"
                 | "FileReaderSync"
                 | "XMLHttpRequest"
@@ -1145,7 +1148,7 @@ impl ScriptRuntime {
             values.insert(name.to_string(), Value::Window);
         }
         if self.extension_scripts.is_some() {
-            values.retain(|name, _| !hidden_in_extension(name));
+            values.retain(|name, _| self.exposes_global(name) && !hidden_in_extension(name));
         } else {
             values.insert("name".to_string(), Value::String(name.into()));
             for (name, builtin) in [

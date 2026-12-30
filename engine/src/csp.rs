@@ -441,7 +441,38 @@ pub(crate) struct Initiator<'a> {
     pub(crate) parser_inserted: bool,
 }
 
+/// whether an mv3 extension explicitly requests webassembly in its script policy
+pub fn extension_allows_wasm(manifest: &serde_json::Value) -> bool {
+    if manifest["manifest_version"] != 3 {
+        return false;
+    }
+    let Some(text) = manifest["content_security_policy"]["extension_pages"].as_str() else {
+        return false;
+    };
+    text.split(',').all(|part| {
+        Policy::parse(part).is_some_and(|policy| {
+            matches!(policy.governing(Directive::Eval), Some(("script-src", sources))
+                if sources.contains(&Source::WasmUnsafeEval) && !sources.contains(&Source::UnsafeEval))
+        })
+    })
+}
+
 impl Policies {
+    pub(crate) fn add_extension(&mut self, manifest: &serde_json::Value, embedded: bool) {
+        let scripts = if !embedded && extension_allows_wasm(manifest) {
+            "script-src 'self' 'wasm-unsafe-eval'"
+        } else {
+            "script-src 'self'"
+        };
+        self.add(&format!("default-src 'self'; connect-src 'self' http: https:; {scripts}; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; worker-src 'none'"));
+        if embedded {
+            self.add("connect-src 'self'");
+        }
+        if let Some(policy) = manifest["content_security_policy"]["extension_pages"].as_str() {
+            self.add(policy);
+        }
+    }
+
     pub(crate) fn set_self_origin(&mut self, origin_url: &str) {
         if let Some(parsed) = Target::parse(origin_url) {
             let port = parsed.effective_port();

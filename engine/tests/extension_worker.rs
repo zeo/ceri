@@ -857,6 +857,59 @@ fn worker_messages_expand_once_and_escape_markup_before_substituting() {
 }
 
 #[test]
+fn extension_workers_only_compile_wasm_with_an_explicit_script_policy() {
+    let code = r#"
+        chrome.runtime.onMessage.addListener((message, sender, reply) => {
+            if (typeof WebAssembly === 'undefined') {
+                reply([typeof self.WebAssembly, typeof globalThis.WebAssembly]);
+                return;
+            }
+            const bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,5,1,1,102,0,0,10,6,1,4,0,65,42,11]);
+            let blocked;
+            try { new Function('return 42'); } catch (e) { blocked = e.name; }
+            WebAssembly.instantiate(bytes).then(({instance}) => reply([instance.exports.f(), blocked]));
+            return true;
+        });"#;
+    for (policy, allowed) in [
+        (
+            "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+            true,
+        ),
+        (
+            "SCRIPT-SRC 'wasm-unsafe-eval' 'self'; default-src 'none'",
+            true,
+        ),
+        ("script-src 'self'", false),
+        ("script-src 'self' 'unsafe-eval'", false),
+        ("script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'", false),
+        ("default-src 'self' 'wasm-unsafe-eval'", false),
+        (
+            "script-src 'self'; script-src 'self' 'wasm-unsafe-eval'",
+            false,
+        ),
+        (
+            "script-src 'self' 'wasm-unsafe-eval', script-src 'self'",
+            false,
+        ),
+        ("img-src 'wasm-unsafe-eval'; script-src 'self'", false),
+    ] {
+        let config = json!({"content_security_policy":{"extension_pages":policy}});
+        let (mut worker, host) = start(&[("worker.js", code)], false, config).unwrap();
+        message(&mut worker, 1, "run");
+        let value = if allowed {
+            json!([42, "EvalError"])
+        } else {
+            json!(["undefined", "undefined"])
+        };
+        assert_eq!(
+            host.responses.take(),
+            [json!({"id":1,"value":value})],
+            "{policy}"
+        );
+    }
+}
+
+#[test]
 fn worker_globals_are_isolated_from_pages_and_host_commands() {
     let (mut worker, host) = classic(
         "const denied = fn => { try { fn(); return false; } catch { return true; } };

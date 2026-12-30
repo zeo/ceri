@@ -394,6 +394,7 @@ pub use audio::{
 pub use bridge::{
     Capabilities, CommandCall, CommandError, CommandReply, CommandResult, CommandRouter, Grant,
 };
+pub use csp::extension_allows_wasm;
 pub use css::{Color, ColorScheme, Cursor, Display, Stylesheet};
 pub use deflate::{gzip, zlib_compress, zlib_compress_thorough};
 pub use devtools::{devtools_serving, serve_devtools};
