@@ -4462,17 +4462,22 @@ impl Document {
                 }
             }
         } else {
-            for node in self.descendants(self.root.get()) {
-                push_node(node);
+            let mut trees = vec![self.root.get()];
+            while let Some(tree) = trees.pop() {
+                for node in self.descendants(tree) {
+                    if let Some(shadow) = self.shadow_root(node) {
+                        trees.push(shadow);
+                    }
+                    push_node(node);
+                }
             }
         }
-        for text in self
-            .adopted_sheets
-            .get(&self.root.get())
-            .into_iter()
-            .flatten()
-        {
-            stylesheets.push((self.root.get(), StylesheetSource::Cssom(text.clone())));
+        for (&tree, sheets) in &self.adopted_sheets {
+            if self.is_connected(tree) {
+                for text in sheets {
+                    stylesheets.push((tree, StylesheetSource::Cssom(text.clone())));
+                }
+            }
         }
         stylesheets
     }

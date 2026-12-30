@@ -9553,19 +9553,18 @@ fn page_sheet(
             .chain(sheet_parts(sheets))
             .chain(user_css.map(Into::into)),
     );
-    stylesheet.set_tree_links(
-        sheets
-            .iter()
-            .filter_map(|((_, source, media, root, _, active), text)| {
-                if !active {
-                    return None;
-                }
-                let linked = matches!(source, StylesheetSource::External(_)) && !text.is_empty();
-                let text = under_media(media.as_deref(), text.as_str().into())?;
-                linked.then_some(((*root)?, text.into_owned()))
-            })
-            .collect(),
-    );
+    stylesheet.set_tree_styles(sheets.iter().filter_map(
+        |((_, _, media, root, _, active), text)| {
+            let root = (*root)?;
+            if !active || text.is_empty() {
+                return None;
+            }
+            Some((
+                root,
+                under_media(media.as_deref(), text.as_str().into())?.into_owned(),
+            ))
+        },
+    ));
     (stylesheet, dropped)
 }
 
@@ -30089,6 +30088,89 @@ rustup</i></span></p>
                 .evaluate_script("widths() + \" \" + seen.sort()")
                 .unwrap(),
             "110,110,60,35 animationend,animationstart,transitionend"
+        );
+    }
+
+    #[test]
+    fn shadow_sheets_keep_tree_order_media_and_cssom_edits() {
+        let mut resources = bundle(
+            r#"<!doctype html><body><div id="host"></div>
+            <script>
+                const root = document.getElementById("host").attachShadow({ mode: "open" });
+                root.innerHTML = '<style>u {width:22px}</style><link rel="stylesheet" href="/s.css">' +
+                    '<div><style>u {height:13px}</style></div><style media="print">u {height:6px}</style><u></u>';
+                const mark = root.querySelector("u");
+                const link = root.querySelector("link");
+                const size = () => [mark.offsetWidth, mark.offsetHeight].join();
+            </script>"#,
+        );
+        resources
+            .insert(
+                "/s.css",
+                "text/css",
+                b"u { display:block; width:73px; height:8px }".to_vec(),
+            )
+            .unwrap();
+        let mut browser = Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(100).unwrap();
+        let mut seen = |script: &str| browser.evaluate_script(script).unwrap();
+        assert_eq!(seen("size()"), "73,13");
+        assert_eq!(
+            seen("link.sheet.insertRule('u {width:91px}', 1); size()"),
+            "91,13"
+        );
+        assert_eq!(
+            seen("root.querySelector('div style').textContent = 'u {height:14px}'; size()"),
+            "91,14"
+        );
+        assert_eq!(
+            seen("root.append(root.querySelector('style')); size()"),
+            "22,14"
+        );
+        assert_eq!(
+            seen(
+                "const sheet = new CSSStyleSheet(); sheet.replaceSync('u {width:42px}'); root.adoptedStyleSheets = [sheet]; size()"
+            ),
+            "42,14"
+        );
+        assert_eq!(
+            seen("root.adoptedStyleSheets = []; root.lastChild.remove(); size()"),
+            "91,14"
+        );
+        assert_eq!(seen("link.sheet.deleteRule(1); size()"), "73,14");
+    }
+
+    #[test]
+    fn large_stylesheet_lists_include_open_and_closed_shadow_trees() {
+        let mut resources = bundle(
+            r#"<!doctype html><body><div id="a"></div><div id="b"></div>
+            <script>
+                const roots = ["open","closed"].map((mode,i) => {
+                    const root = document.getElementById(i ? 'b' : 'a').attachShadow({mode});
+                    root.innerHTML = '<link rel="stylesheet" href="/s.css"><u></u>';
+                    return root;
+                });
+                const widths = () => roots.map(root => root.querySelector('u').offsetWidth).join();
+                for (let i=0; i<62; i++) document.head.append(document.createElement('style'));
+            </script>"#,
+        );
+        resources
+            .insert(
+                "/s.css",
+                "text/css",
+                b"u { display:block; width:73px }".to_vec(),
+            )
+            .unwrap();
+        let mut browser = Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(100).unwrap();
+        assert_eq!(browser.evaluate_script("widths()").unwrap(), "73,73");
+        assert_eq!(
+            browser
+                .evaluate_script("document.head.append(document.createElement('style')); widths()")
+                .unwrap(),
+            "73,73"
         );
     }
 

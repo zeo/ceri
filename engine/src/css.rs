@@ -9452,14 +9452,14 @@ pub struct Stylesheet {
     // each media query list the rules are under, once, so a kept cascade can stand while
     // none of their answers changes, whatever size the viewport takes
     media: Vec<Rc<crate::media::MediaQueryList>>,
-    // shadow root style elements, by their text
-    shadow_sheets: RefCell<HashMap<String, Rc<Stylesheet>>>,
+    // preserve sheet boundaries when reusing parsed styles across shadow trees
+    shadow_sheets: RefCell<HashMap<Vec<String>, Rc<Stylesheet>>>,
     // the sheet of each shadow root asked about, for the document and rules it leads with
     shadow_sheets_by_root: RefCell<ShadowSheets>,
     // set by parsing a shadow sheet, which the cascade of every element it styles does first
     shadow_replaces_content: std::cell::Cell<bool>,
-    // the sheets that links inside shadow trees loaded, each with the root of its tree
-    tree_links: Vec<(NodeId, String)>,
+    // an empty map means navigation checked the sources and none applied
+    tree_styles: Option<HashMap<NodeId, Vec<String>>>,
     // whether a selector reads text nodes or the style attribute, which change without the
     // document's selector version moving
     reads_unversioned: bool,
@@ -12127,7 +12127,7 @@ impl Stylesheet {
             shadow_sheets: RefCell::default(),
             shadow_sheets_by_root: RefCell::default(),
             shadow_replaces_content: std::cell::Cell::default(),
-            tree_links: Vec::new(),
+            tree_styles: None,
             styled_pseudo_elements: styled_pseudo,
             font_faces,
             scope_chains,
@@ -16192,8 +16192,12 @@ impl Stylesheet {
         layers.finish()
     }
 
-    pub(crate) fn set_tree_links(&mut self, links: Vec<(NodeId, String)>) {
-        self.tree_links = links;
+    pub(crate) fn set_tree_styles(&mut self, sources: impl Iterator<Item = (NodeId, String)>) {
+        let mut styles = HashMap::<_, Vec<_>>::default();
+        for (root, text) in sources {
+            styles.entry(root).or_default().push(text);
+        }
+        self.tree_styles = Some(styles);
         self.cascades.borrow_mut().shadows.entries.clear();
         self.shadow_sheets_by_root.take();
     }
@@ -16376,26 +16380,27 @@ impl Stylesheet {
 
     // the parsed sheet of a shadow root's own text
     fn shadow_sheet_by_text(&self, document: &Document, root: NodeId) -> Option<Rc<Stylesheet>> {
-        let text = self
-            .tree_links
-            .iter()
-            .filter(|(tree, _)| *tree == root)
-            .map(|(_, linked)| linked.clone())
-            .chain([document.shadow_style_text(root)])
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.trim().is_empty() {
+        let fallback;
+        let texts = match &self.tree_styles {
+            Some(styles) => styles.get(&root)?.as_slice(),
+            None => {
+                fallback = [document.shadow_style_text(root)];
+                &fallback
+            }
+        };
+        if texts.iter().all(|text| text.trim().is_empty()) {
             return None;
         }
         let mut sheets = self.shadow_sheets.borrow_mut();
-        if let Some(sheet) = sheets.get(&text) {
+        if let Some(sheet) = sheets.get(texts) {
             return Some(sheet.clone());
         }
-        let sheet = Rc::new(Stylesheet::parse_parts([Cow::Borrowed(text.as_str())]).0);
+        let parts = texts.iter().map(|text| Cow::Borrowed(text.as_str()));
+        let sheet = Rc::new(Stylesheet::parse_parts(parts).0);
         if sheet.has_replacing_content {
             self.shadow_replaces_content.set(true);
         }
-        sheets.insert(text, sheet.clone());
+        sheets.insert(texts.to_vec(), sheet.clone());
         Some(sheet)
     }
 
