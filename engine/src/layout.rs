@@ -17258,6 +17258,19 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     }
 
     // collect items into contiguous line ranges
+    // an orthogonal flexbox has a definite inline size after intrinsic sizing
+    let (available_main, main_gap) =
+        if vertical && logical_row && available_main.is_none() && main.has_percent() {
+            let intrinsic = items
+                .iter()
+                .map(|item| item.outer_hypothetical(row))
+                .sum::<f32>()
+                + main_gap * items.len().saturating_sub(1) as f32;
+            let size = Some(intrinsic.min(height_bounds.1).max(height_bounds.0));
+            (size, gap(main, size))
+        } else {
+            (available_main, main_gap)
+        };
     let mut one_line = 0..0;
     let mut extra_lines: Vec<std::ops::Range<usize>> = Vec::new();
     let mut line_count = 0_usize;
@@ -17468,6 +17481,16 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         line_cross.iter().sum::<f32>() + cross_gap * lines.len().saturating_sub(1) as f32;
     let container_cross = available_cross.unwrap_or_else(|| bound_cross(cross_used));
     // align-content shares leftover cross space among lines
+    let (cross_gap, cross_used) =
+        if vertical && !logical_row && available_cross.is_none() && cross.has_percent() {
+            let used_gap = gap(cross, Some(container_cross));
+            (
+                used_gap,
+                cross_used + (used_gap - cross_gap) * lines.len().saturating_sub(1) as f32,
+            )
+        } else {
+            (cross_gap, cross_used)
+        };
     let free_cross = container_cross - cross_used;
     let align = if lines.len() > 1 || wrap {
         style.align_content
@@ -44112,6 +44135,20 @@ mod tests {
         assert_eq!(positions, [14.328125, 163.0, 311.6875, 460.0 + 23.0 / 64.0]);
         positions.reverse();
         assert_eq!(render("row-reverse", 584.71, "space-around"), positions);
+    }
+
+    #[test]
+    fn orthogonal_flex_percent_gaps_use_the_resolved_inline_size() {
+        let render = |flow: &str| {
+            let page = laid_out_page(&format!(
+                "<style>body{{margin:0}}main{{display:flex;writing-mode:vertical-lr;flex-flow:{flow} wrap;width:220px;gap:10% 12.5%;align-content:start}}i{{flex:none;width:84px;height:36px}}</style><main><i></i><i></i><i></i><i></i></main>"
+            ));
+            places_of(&page.root, "i")
+        };
+        let row = render("row");
+        assert_eq!((row[1].1, row[3].0), (54.0, 106.0));
+        let column = render("column");
+        assert_eq!((column[1].0, column[2].1), (106.0, 45.0));
     }
 
     #[test]
