@@ -15415,6 +15415,60 @@ r.join('|')"#
     }
 
     #[test]
+    fn resize_observer_changes_box_and_reports_integral_device_pixels() {
+        let mut browser = Browser::new(bundle(
+            r#"<div style="width: 50px; height: 10px; border: 1px solid"></div><script>
+            const box=document.querySelector('div');
+            const sizes=new ResizeObserver(([entry])=>console.log(entry.devicePixelContentBoxSize[0].inlineSize));
+            sizes.observe(box);
+            for(const check of [()=>sizes.observe(box,{box:'other'}),()=>sizes.observe(document),()=>sizes.unobserve(document.createTextNode('x'))]){
+                try{check()}catch(e){console.log(e.name)}
+            }
+        </script>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            2.0,
+        );
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(16).unwrap();
+        for change in [
+            "box.style.borderWidth='2px'",
+            "sizes.observe(box,{box:'border-box'})",
+            "sizes.observe(box,{box:'border-box'})",
+            "box.style.borderWidth='3px'",
+            "sizes.observe(box,{box:'device-pixel-content-box'})",
+            "box.style.width='50.1px'",
+            "box.style.width='50.6px'",
+        ] {
+            browser
+                .page
+                .as_mut()
+                .unwrap()
+                .runtime
+                .execute(change)
+                .unwrap();
+            browser.advance_time(16).unwrap();
+        }
+        assert_eq!(
+            browser.page.as_ref().unwrap().runtime.logs(),
+            [
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "100",
+                "100",
+                "100",
+                "100",
+                "101"
+            ]
+        );
+    }
+
+    #[test]
     fn resize_and_intersection_observers_report_at_the_rendering_step() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } #box { width: 100px; height: 50px; padding: 5px } #far { margin-top: 2000px; height: 10px }</style><div id="box"></div><div id="far"></div><p id="status">idle</p><script>

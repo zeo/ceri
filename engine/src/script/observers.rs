@@ -105,6 +105,13 @@ struct MutationOptions {
     attribute_filter: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResizeBox {
+    Content,
+    Border,
+    DevicePixels,
+}
+
 enum Observation {
     Mutation {
         node: NodeId,
@@ -112,7 +119,7 @@ enum Observation {
     },
     Resize {
         node: NodeId,
-        border_box: bool,
+        observed: ResizeBox,
         // the last size reported, starting at zero so an empty box reports nothing
         last: (f32, f32),
     },
@@ -471,6 +478,26 @@ impl ScriptRuntime {
         })
     }
 
+    fn resize_box(&mut self, options: Option<&Value>) -> Result<ResizeBox, ScriptError> {
+        let options = options.map(Value::resolve).unwrap_or(Value::Undefined);
+        if matches!(options, Value::Null | Value::Undefined) {
+            return Ok(ResizeBox::Content);
+        }
+        if is_primitive(&options) {
+            return Err(self.type_error("ResizeObserver options must be an object".to_string()));
+        }
+        let value = self.get_property(&options, "box")?;
+        if matches!(value, Value::Undefined) {
+            return Ok(ResizeBox::Content);
+        }
+        match self.coerce_string(value)?.as_str() {
+            "content-box" => Ok(ResizeBox::Content),
+            "border-box" => Ok(ResizeBox::Border),
+            "device-pixel-content-box" => Ok(ResizeBox::DevicePixels),
+            _ => Err(self.type_error("Invalid ResizeObserver box option".to_string())),
+        }
+    }
+
     pub(super) fn call_observer_method(
         &mut self,
         method: ObserverMethod,
@@ -484,6 +511,12 @@ impl ScriptRuntime {
             Some(Value::Document) => Some(self.document_node()),
             _ => None,
         };
+        if matches!(method, ObserverMethod::Observe | ObserverMethod::Unobserve)
+            && kind != ObserverKind::Mutation
+            && !target.is_some_and(|node| self.document.borrow().element(node).is_some())
+        {
+            return Err(self.type_error(format!("{} requires an Element target", kind.name())));
+        }
         match method {
             ObserverMethod::Observe => {
                 let Some(node) = target else {
@@ -502,20 +535,11 @@ impl ScriptRuntime {
                         node,
                         options: self.mutation_options(arguments.get(1))?,
                     },
-                    ObserverKind::Resize => {
-                        let border_box = match arguments.get(1).map(Value::resolve) {
-                            Some(options) if !is_primitive(&options) => {
-                                let value = self.get_property(&options, "box")?;
-                                matches!(value, Value::String(ref name) if &**name == "border-box")
-                            }
-                            _ => false,
-                        };
-                        Observation::Resize {
-                            node,
-                            border_box,
-                            last: (0.0, 0.0),
-                        }
-                    }
+                    ObserverKind::Resize => Observation::Resize {
+                        node,
+                        observed: self.resize_box(arguments.get(1))?,
+                        last: (0.0, 0.0),
+                    },
                     ObserverKind::Intersection => Observation::Intersection {
                         node,
                         previous_index: -1,
@@ -536,6 +560,17 @@ impl ScriptRuntime {
                     (Some(index), ObserverKind::Mutation) => {
                         record.removed.remove(&node);
                         record.observations[index] = observation;
+                    }
+                    (Some(index), ObserverKind::Resize) => {
+                        if let (
+                            Observation::Resize { observed: old, .. },
+                            Observation::Resize { observed: new, .. },
+                        ) = (&record.observations[index], &observation)
+                            && old != new
+                        {
+                            record.observations[index] = observation;
+                            record.looked = Weak::new();
+                        }
                     }
                     (Some(_), _) => {}
                     (None, _) => {
@@ -944,19 +979,22 @@ impl ScriptRuntime {
                 .in_frame(node, |rt| rt.box_sizes(node))
                 .unwrap_or_else(|| self.box_sizes(node))
                 .unwrap_or((Rect::default(), Rect::default()));
-            let Some(Observation::Resize {
-                border_box, last, ..
-            }) = self
+            let Some(Observation::Resize { observed, last, .. }) = self
                 .observers
                 .get_mut(&id)
                 .and_then(|record| record.observations.get_mut(index))
             else {
                 continue;
             };
-            let size = if *border_box {
-                (border.width, border.height)
-            } else {
-                (content.width, content.height)
+            let scale = self.viewport.device_pixel_ratio;
+            let physical = (
+                (content.width * scale).round(),
+                (content.height * scale).round(),
+            );
+            let size = match observed {
+                ResizeBox::Border => (border.width, border.height),
+                ResizeBox::Content => (content.width, content.height),
+                ResizeBox::DevicePixels => physical,
             };
             if size == *last {
                 continue;
@@ -975,10 +1013,7 @@ impl ScriptRuntime {
                 ),
                 (
                     "devicePixelContentBoxSize".to_string(),
-                    size_object(
-                        content.width * self.viewport.device_pixel_ratio,
-                        content.height * self.viewport.device_pixel_ratio,
-                    ),
+                    size_object(physical.0, physical.1),
                 ),
             ]);
             entries.push(self.observer_entry("ResizeObserverEntry", entry));
