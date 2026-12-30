@@ -9130,10 +9130,10 @@ fn resolve_insets(edges: Edges, containing: ContainingBlock, font_size: f32) -> 
         return ResolvedInsets::default();
     }
     ResolvedInsets {
-        top: edges.top.resolve(containing.height, font_size),
-        right: edges.right.resolve(containing.width, font_size),
-        bottom: edges.bottom.resolve(containing.height, font_size),
-        left: edges.left.resolve(containing.width, font_size),
+        top: edges.top.box_length(containing.height, font_size),
+        right: edges.right.box_length(containing.width, font_size),
+        bottom: edges.bottom.box_length(containing.height, font_size),
+        left: edges.left.box_length(containing.width, font_size),
     }
 }
 
@@ -44675,6 +44675,28 @@ mod tests {
         assert_eq!(badge(2), (90.0, 250.0));
         // opacity makes a stacking context but no containing block
         assert_eq!(badge(3), (50.0, 330.0));
+    }
+
+    #[test]
+    fn insets_use_layout_units_before_their_offsets_are_combined() {
+        let document=Document::parse_markup(
+           "<style>section{position:absolute;left:1.381px;top:-2.388px;width:365px;height:340px}div{position:relative;left:0.11%;top:-0.11%}i{position:absolute;left:47.376px;top:-47.376px}</style><section><div></div><i></i></section>"
+        ).unwrap();
+        let stylesheet = Stylesheet::parse(&document.style_text()).unwrap();
+        let result = layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+        );
+        let parent = &result.root.children[0];
+        let normal = &parent.children[0];
+        let absolute = &parent.children[1];
+        assert_eq!((parent.rect.x, parent.rect.y), (1.375, -2.375));
+        assert_eq!(normal.visual_offset, (25.0 / 64.0, -23.0 / 64.0));
+        assert_eq!((absolute.rect.x, absolute.rect.y), (48.75, -49.75));
     }
 
     #[test]

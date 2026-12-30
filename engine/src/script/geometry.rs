@@ -5857,15 +5857,18 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         side @ ("top" | "right" | "bottom" | "left")
             if let Some(geometry) = geometry
                 && !undisplayed
-                && (matches!(style.position, Position::Absolute | Position::Fixed)
-                    || style.position == Position::Relative
-                        && match side {
-                            "top" | "bottom" => [style.inset.top, style.inset.bottom],
-                            _ => [style.inset.left, style.inset.right],
-                        }
-                        .into_iter()
-                        .any(crate::css::Length::has_percent)) =>
+                && matches!(
+                    style.position,
+                    Position::Absolute | Position::Fixed | Position::Relative
+                ) =>
         {
+            let inset = style.inset;
+            let declared = [inset.top, inset.right, inset.bottom, inset.left][edge_index(side)];
+            if !declared.has_percent()
+                && let Some(value) = declared.resolve(0.0, font_size)
+            {
+                return px(value);
+            }
             let used = edge_values(geometry.inset);
             if style.position != Position::Relative {
                 return px(used[edge_index(side)]);
