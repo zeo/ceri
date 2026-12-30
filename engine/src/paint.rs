@@ -17245,7 +17245,7 @@ const TEXT_GAMMA: (f32, f32) = if cfg!(windows) {
 };
 
 // the coverage correction chromium's skia applies to text, one table per eighth of the text colour's luminance, so light text on dark keeps its weight
-fn text_gamma_table(color: Color) -> &'static [u8; 256] {
+pub(crate) fn text_gamma_table(color: Color) -> &'static [u8; 256] {
     // skia's integer luminance of the gamma-encoded channels
     let luminance =
         (u32::from(color.red) * 54 + u32::from(color.green) * 183 + u32::from(color.blue) * 19)

@@ -1467,30 +1467,61 @@ impl CanvasContextData {
         let clip = self.state.clip.clone();
         let stride = (self.bitmap.width as usize).max(1);
         let pixels = Rc::make_mut(&mut self.bitmap.pixels);
-        for (at, pixel) in pixels.iter_mut().enumerate() {
-            let (x, y) = (at % stride, at / stride);
-            let reach = clip.as_ref().map_or(255, |clip| clip.at(x, y));
-            if reach == 0 {
-                continue;
+        let height = pixels.len() / stride;
+        let (columns, rows) = if let Some(clip) = &clip {
+            (clip.columns.clone(), clip.rows.clone())
+        } else {
+            // each of these operators clears the destination outside the source
+            let Some(source) = coverage.as_ref().filter(|c| c.width > 0) else {
+                pixels.fill([0; 4]);
+                self.snapshot = None;
+                return;
+            };
+            let left = (source.left as usize).min(stride);
+            let top = (source.top as usize).min(height);
+            let right = (left + source.width).min(stride);
+            let bottom = (top + source.values.len() / source.width).min(height);
+            pixels[..top * stride].fill([0; 4]);
+            pixels[bottom * stride..].fill([0; 4]);
+            (left..right, top..bottom)
+        };
+        for y in rows {
+            let row = &mut pixels[y * stride..(y + 1) * stride];
+            if clip.is_none() {
+                row[..columns.start].fill([0; 4]);
+                row[columns.end..].fill([0; 4]);
             }
-            let value = coverage.as_ref().map_or(0, |coverage| {
-                x.checked_sub(coverage.left as usize)
-                    .filter(|&column| column < coverage.width)
-                    .zip(y.checked_sub(coverage.top as usize))
-                    .and_then(|(column, row)| coverage.values.get(row * coverage.width + column))
-                    .map_or(0, |&value| value)
-            });
-            let amount = (f32::from(value) * alpha).round() as u32;
-            let source = (amount > 0)
-                .then(|| pixel_at(crate::svg::map(back, (x as f32 + 0.5, y as f32 + 0.5))))
-                .flatten()
-                .map_or([0; 4], |color| scale(color, amount));
-            let mut blended = *pixel;
-            composite.blend(source, &mut blended);
-            *pixel = std::array::from_fn(|channel| {
-                let (new, old) = (u32::from(blended[channel]), u32::from(pixel[channel]));
-                ((new * u32::from(reach) + old * (255 - u32::from(reach)) + 127) / 255) as u8
-            });
+            for (column, pixel) in row[columns.clone()].iter_mut().enumerate() {
+                let x = column + columns.start;
+                let reach = clip.as_ref().map_or(255, |clip| clip.at(x, y));
+                if reach == 0 {
+                    continue;
+                }
+                let value = coverage.as_ref().map_or(0, |coverage| {
+                    x.checked_sub(coverage.left as usize)
+                        .filter(|&column| column < coverage.width)
+                        .zip(y.checked_sub(coverage.top as usize))
+                        .and_then(|(column, row)| {
+                            coverage.values.get(row * coverage.width + column)
+                        })
+                        .map_or(0, |&value| value)
+                });
+                let amount = (f32::from(value) * alpha).round() as u32;
+                let source = (amount > 0)
+                    .then(|| pixel_at(crate::svg::map(back, (x as f32 + 0.5, y as f32 + 0.5))))
+                    .flatten()
+                    .map_or([0; 4], |color| scale(color, amount));
+                if reach == 255 {
+                    composite.blend(source, pixel);
+                    continue;
+                }
+                let mut blended = *pixel;
+                composite.blend(source, &mut blended);
+                *pixel = std::array::from_fn(|channel| {
+                    let (new, old) = (u32::from(blended[channel]), u32::from(pixel[channel]));
+                    ((new * u32::from(reach) + old * (255 - u32::from(reach)) + 127) / 255) as u8
+                });
+            }
         }
         self.snapshot = None;
     }
@@ -3044,35 +3075,21 @@ impl ScriptRuntime {
                 });
             }
             if context.casts_shadow()
-                && let (Some(left), Some(top)) = (
-                    glyphs.iter().map(|glyph| glyph.left).min(),
-                    glyphs.iter().map(|glyph| glyph.top).min(),
-                )
+                && let Some(shadow) =
+                    line_coverage(&glyphs, text_gamma(&Paint::Color(state.shadow_color)))
             {
-                let edge = |far: fn(&Coverage) -> i32| glyphs.iter().map(far).max().unwrap_or(0);
-                let right = edge(|glyph| glyph.left + glyph.width as i32);
-                let bottom =
-                    edge(|glyph| glyph.top + (glyph.values.len() / glyph.width.max(1)) as i32);
-                let width = (right - left) as usize;
-                let mut values = vec![0_u8; width * (bottom - top) as usize];
-                for glyph in &glyphs {
-                    for (index, &value) in glyph.values.iter().enumerate() {
-                        let x = (glyph.left - left) as usize + index % glyph.width;
-                        let y = (glyph.top - top) as usize + index / glyph.width;
-                        let slot = &mut values[y * width + x];
-                        *slot = (*slot).max(value);
-                    }
-                }
-                let line = Coverage {
-                    left,
-                    top,
-                    width,
-                    values,
-                };
-                context.cast_shadow(&line, &state.fill_style);
+                context.cast_shadow(&shadow, &state.fill_style);
             }
-            for glyph in glyphs {
-                context.lay(Some(glyph), &state.fill_style);
+            let gamma = text_gamma(&state.fill_style);
+            if context.state.composite.reaches_everywhere() {
+                context.lay(line_coverage(&glyphs, gamma), &state.fill_style);
+            } else {
+                for mut glyph in glyphs {
+                    for value in &mut glyph.values {
+                        *value = gamma[*value as usize];
+                    }
+                    context.lay(Some(glyph), &state.fill_style);
+                }
             }
             context.end_filter(filtered);
             return;
@@ -4609,6 +4626,68 @@ fn gradient_object(gradient: GradientHandle) -> Value {
 }
 
 // the letter and word spacing the characters before one add, each character carrying its own
+fn text_gamma(paint: &Paint) -> &'static [u8; 256] {
+    let color = match paint {
+        Paint::Color(color) => *color,
+        Paint::Pattern(..) => Color::BLACK,
+        Paint::Gradient(g, _) => {
+            let gradient = g.borrow();
+            let average = |get: fn(&Color) -> u8| {
+                let sum = gradient
+                    .stops
+                    .iter()
+                    .map(|(_, c)| u64::from(get(c)))
+                    .sum::<u64>();
+                (sum / gradient.stops.len().max(1) as u64) as u8
+            };
+            Color::opaque(
+                average(|c| c.red),
+                average(|c| c.green),
+                average(|c| c.blue),
+            )
+        }
+    };
+    let channel = |value: u8| {
+        let level = value >> 5;
+        (level << 5) | (level << 2) | (level >> 1)
+    };
+    crate::paint::text_gamma_table(Color::opaque(
+        channel(color.red),
+        channel(color.green),
+        channel(color.blue),
+    ))
+}
+
+fn line_coverage(glyphs: &[Coverage], gamma: &[u8; 256]) -> Option<Coverage> {
+    let left = glyphs.iter().map(|g| g.left).min()?;
+    let top = glyphs.iter().map(|g| g.top).min()?;
+    let width = glyphs
+        .iter()
+        .map(|g| (g.left - left) as usize + g.width)
+        .max()?;
+    let height = glyphs
+        .iter()
+        .map(|g| (g.top - top) as usize + g.values.len() / g.width)
+        .max()?;
+    let mut values = vec![0u8; width * height];
+    for glyph in glyphs {
+        let start = (glyph.top - top) as usize * width + (glyph.left - left) as usize;
+        for (row, src) in glyph.values.chunks_exact(glyph.width).enumerate() {
+            let at = start + row * width;
+            for (dst, &v) in values[at..at + glyph.width].iter_mut().zip(src) {
+                let a = u32::from(gamma[v as usize]);
+                *dst = (a + mul255(u32::from(*dst), 255 - a)) as u8;
+            }
+        }
+    }
+    Some(Coverage {
+        left,
+        top,
+        width,
+        values,
+    })
+}
+
 struct CanvasLine {
     run: Rc<crate::font::ShapedRun>,
     size: f32,
@@ -5157,6 +5236,60 @@ mod tests {
             document.text_content(status),
             "[object CanvasPattern] true 255,0,0,255 0,0,255,255 255,0,0,255 true 0,0,255,255 0,0,0,0 255,0,0,255 0,0,255,255 0,0,0,0 SyntaxError [object CanvasGradient] 253,0,2,255 130,0,125,255"
         );
+    }
+
+    #[test]
+    fn text_composites_once_per_line_even_with_a_clip_or_no_visible_ink() {
+        let face = crate::font::FontFace::parse(
+            include_bytes!("../../tests/fixtures/fonts/ceri-test.ttf").to_vec(),
+        )
+        .unwrap();
+        let fonts = Rc::new(crate::font::FontSet::new(Rc::new(face), None));
+        let _active = crate::font::use_fonts(fonts, 1.0);
+        let document = Rc::new(RefCell::new(
+            crate::dom::Document::parse("<canvas width=144 height=40></canvas>").unwrap(),
+        ));
+        let mut rt = ScriptRuntime::new(document);
+        let result = rt
+            .evaluate_script(
+                r#"
+            const c=document.querySelector('canvas').getContext('2d');
+            c.font='20px sans-serif';
+            function columns(){
+                const data=c.getImageData(0,0,144,40).data;
+                let left=144,right=-1;
+                for(let i=3;i<data.length;i+=4) if (data[i]){
+                    const x=(i>>2)%144;
+                    left=Math.min(x,left);right=Math.max(x,right);
+                }
+                return [left,right];
+            }
+            const word='A  A';
+            c.fillText(word,6,24);
+            const [a,b]=columns(),checks=[b-a>c.measureText('A').width];
+            for(const mode of ['copy','source-in','destination-in']){
+                c.globalCompositeOperation='source-over';c.fillRect(0,0,144,40);
+                c.globalCompositeOperation=mode;c.fillText(word,6,24);
+                const [l,r]=columns();
+                checks.push(l===a && r===b);
+                c.fillText(' ',6,24);
+                checks.push(columns()[1]===-1);
+            }
+            c.globalCompositeOperation='copy';
+            c.fillText(word,6,24,16);
+            const [l,r]=columns();
+            checks.push(l<=r && r-l<18);
+            c.fillText(word,6,24,0);
+            checks.push(columns()[1]===r);
+            c.fillRect(0,0,144,40);
+            c.beginPath();c.rect(30,0,30,40);c.clip();c.fillText(word,-1000,24);
+            const row=c.getImageData(0,12,144,1).data;
+            checks.push(row[3]===255,row[4*45+3]===0,row[4*62+3]===255);
+            checks.join()
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ["true"; 12].join(","));
     }
 
     #[test]
