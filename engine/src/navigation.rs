@@ -251,7 +251,7 @@ impl AppUrl {
     }
 
     // where the file a local url names is on disk
-    fn local_path(&self) -> Option<PathBuf> {
+    pub fn local_path(&self) -> Option<PathBuf> {
         if !self.is_local() {
             return None;
         }
@@ -1094,6 +1094,15 @@ pub trait ResourceProvider {
         None
     }
 
+    // reads a file on this machine for a page opened from one, where the browser's pages run
+    // without the right to; none has the engine read it from disk
+    fn provide_local(
+        &self,
+        _request: &ResourceRequest,
+    ) -> Option<Result<Resource, NavigationError>> {
+        None
+    }
+
     // how a WebSocket to a ws or wss URL reaches its server; the connector runs off the page's
     // thread, and the default refuses, so a page has no sockets the embedder did not give it
     fn connect_socket(&self, _url: &str) -> Option<SocketConnector> {
@@ -1122,10 +1131,19 @@ fn read_local(url: &AppUrl) -> Result<Resource, NavigationError> {
     Ok(Resource::new(mime_type_for(&path), body))
 }
 
+impl LocalFiles {
+    fn read(&self, request: &ResourceRequest) -> Result<Resource, NavigationError> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.provide_local(request))
+            .unwrap_or_else(|| read_local(request.url()))
+    }
+}
+
 impl ResourceProvider for LocalFiles {
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
         if url.is_local() {
-            return read_local(url).map(Some);
+            return self.read(&ResourceRequest::get(url.clone())).map(Some);
         }
         self.inner
             .as_ref()
@@ -1157,7 +1175,7 @@ impl ResourceProvider for LocalFiles {
     ) -> Result<Option<Resource>, NavigationError> {
         if request.url().is_local() {
             return match request.method() {
-                "GET" => read_local(request.url()).map(Some),
+                "GET" => self.read(request).map(Some),
                 _ => Ok(None),
             };
         }
@@ -1195,10 +1213,12 @@ impl ResourceProvider for LocalFiles {
 
     fn media(&self, url: &AppUrl) -> Option<crate::MediaSource> {
         if url.is_local() {
-            return url
-                .local_path()
-                .filter(|path| path.is_file())
-                .map(crate::MediaSource::File);
+            let held = self.inner.as_ref().and_then(|inner| inner.media(url));
+            return held.or_else(|| {
+                url.local_path()
+                    .filter(|path| path.is_file())
+                    .map(crate::MediaSource::File)
+            });
         }
         self.inner.as_ref()?.media(url)
     }
@@ -1394,6 +1414,12 @@ pub trait FilePicker {
     // asks the user whether the page may read, or write, a path they picked earlier
     fn confirm_access(&self, _path: &Path, _write: bool) -> bool {
         false
+    }
+
+    // reads a file dropped on the page, where the browser's pages run without the right to; none
+    // has the engine read it from disk
+    fn read_dropped(&self, _path: &Path) -> Option<Result<FileSelection, NavigationError>> {
+        None
     }
 }
 
@@ -5776,7 +5802,14 @@ impl Browser {
             self.cancel_drag()?;
             return Ok(false);
         }
-        page.runtime.release_files(paths);
+        let handed_over = self.file_picker.as_ref().and_then(|picker| {
+            let files = paths.iter().map(|path| picker.read_dropped(path));
+            files.collect::<Option<Vec<_>>>()
+        });
+        match handed_over {
+            Some(files) => page.runtime.release_selections(files),
+            None => page.runtime.release_files(paths),
+        }
         self.drop_drag(viewport, x, y)
     }
 
@@ -27754,6 +27787,70 @@ rustup</i></span></p>
         assert_eq!(*provider.asked.borrow(), Vec::<String>::new());
         drop(browser);
         let _ = fs::remove_dir_all(&site);
+    }
+
+    #[test]
+    fn a_browser_that_reads_files_itself_is_asked_for_them() {
+        struct Reader(RefCell<Vec<PathBuf>>);
+        impl ResourceProvider for Reader {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+
+            fn provide_local(
+                &self,
+                request: &ResourceRequest,
+            ) -> Option<Result<Resource, NavigationError>> {
+                let path = request.url().local_path()?;
+                assert_eq!(request.is_top_level(), path.ends_with("page.html"));
+                self.0.borrow_mut().push(path.clone());
+                Some(match path.extension()?.to_str()? {
+                    "html" => Ok(Resource::new(
+                        "text/html",
+                        "<script src='a.js'></script><img src='no.png'>",
+                    )),
+                    "js" => Ok(Resource::new(
+                        "text/javascript",
+                        "window.ran = 'handed over'",
+                    )),
+                    _ => Err(NavigationError::Refused("not for pages".to_string())),
+                })
+            }
+
+            fn media(&self, url: &AppUrl) -> Option<crate::MediaSource> {
+                url.is_local().then(|| crate::MediaSource::Bytes {
+                    body: crate::MediaBytes::Mapped(Arc::new(b"sound")),
+                    mime_type: "audio/wav".to_string(),
+                })
+            }
+        }
+
+        // nothing is there on disk, so what the page shows can only come from the reader
+        let folder = std::env::temp_dir().join(format!("ceri nowhere {}", std::process::id()));
+        let reader = Rc::new(Reader(RefCell::default()));
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), reader.clone())
+                .with_web_mode(true)
+                .with_local_files(true);
+        let page = file_url(&folder.join("page.html"));
+        assert_eq!(browser.navigate(&page), Ok(NavigationStatus::Loaded));
+        let _ = browser.advance_time(50);
+        assert_eq!(
+            browser.evaluate_script("window.ran").as_deref(),
+            Ok("handed over")
+        );
+        let asked = reader.0.borrow();
+        for name in ["page.html", "a.js", "no.png"] {
+            assert!(asked.contains(&folder.join(name)), "{name}: {asked:?}");
+        }
+        let files = LocalFiles {
+            inner: Some(reader.clone()),
+        };
+        let sound = AppUrl::parse_local(&file_url(&folder.join("a.wav"))).unwrap();
+        assert!(matches!(
+            files.media(&sound),
+            Some(crate::MediaSource::Bytes { body, .. }) if &*body == b"sound"
+        ));
     }
 
     #[test]

@@ -895,7 +895,12 @@ fn read_file(path: &Path, name: String) -> Result<FileData, Refusal> {
 // a file held over the page, which hears its type but reads it only once it is let go
 pub(super) fn held_file(path: &Path) -> Option<FileData> {
     let name = path.file_name()?.to_string_lossy().into_owned();
-    fs::metadata(path).ok()?.is_file().then(|| FileData {
+    // the word of the host stands for one that this process may not look at
+    let is_file = match fs::metadata(path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(error) => error.kind() == io::ErrorKind::PermissionDenied,
+    };
+    is_file.then(|| FileData {
         bytes: Vec::new(),
         mime_type: file_type(&name).to_string(),
         name,

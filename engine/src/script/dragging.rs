@@ -3,6 +3,7 @@
 use super::filesystem::{dropped_file, held_file};
 use super::transfer::{Access, Store, StoreHandle, Transfer, transfer_value};
 use super::*;
+use crate::navigation::FileSelection;
 
 pub(super) struct Drag {
     // none for files brought from outside the page
@@ -87,6 +88,27 @@ impl ScriptRuntime {
             match dropped_file(path) {
                 Ok(file) => files.push(file),
                 Err(reason) => self.push_console_entry("error", reason),
+            }
+        }
+        self.drag_files(files);
+    }
+
+    // the same for files that the host read
+    pub(crate) fn release_selections(
+        &mut self,
+        selections: Vec<Result<FileSelection, NavigationError>>,
+    ) {
+        let _heap = heap::enter(self.heap_id);
+        let mut files = Vec::new();
+        for selection in selections {
+            match selection {
+                Ok(file) => files.push(FileData {
+                    bytes: file.bytes().to_vec(),
+                    mime_type: file.mime_type().to_string(),
+                    name: file.name().to_string(),
+                    last_modified: file.last_modified(),
+                }),
+                Err(error) => self.push_console_entry("error", error.to_string()),
             }
         }
         self.drag_files(files);
@@ -623,6 +645,68 @@ mod tests {
             logs(&mut host)
         );
         std::fs::remove_dir_all(&folder).expect("cleanup");
+    }
+
+    #[test]
+    fn a_host_that_reads_files_itself_hands_over_what_was_dropped() {
+        use crate::{FileSelection, NavigationError};
+
+        struct Reader;
+        impl crate::FilePicker for Reader {
+            fn pick_files(
+                &self,
+                _request: &crate::FilePickerRequest,
+            ) -> Result<Option<Vec<FileSelection>>, NavigationError> {
+                Ok(None)
+            }
+
+            fn read_dropped(
+                &self,
+                path: &std::path::Path,
+            ) -> Option<Result<FileSelection, NavigationError>> {
+                let name = path.file_name()?.to_str()?;
+                Some(match name {
+                    "a.txt" => FileSelection::new(name, "text/plain", "handed over", 5),
+                    _ => Err(NavigationError::Refused(format!("{name} stays closed"))),
+                })
+            }
+        }
+
+        let script = r#"t.ondragover = (e) => e.preventDefault();
+            t.ondrop = async (e) => { const [a, b] = e.dataTransfer.files; console.log("files", a.name, a.type, a.lastModified, b, await a.text()); };"#;
+        let mut resources = ResourceBundle::default();
+        let html = format!("{PAGE}<script>{script}</script>");
+        resources
+            .insert("/index.html", "text/html", html.into_bytes())
+            .expect("page");
+        let mut host = EngineHost::new(
+            Browser::new(resources).with_file_picker(std::rc::Rc::new(Reader)),
+            crate::Size {
+                width: 320.0,
+                height: 240.0,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/").expect("page");
+        // neither is there on disk
+        let paths = ["a.txt", "b.txt"].map(|name| std::path::Path::new("nowhere").join(name));
+        send(
+            &mut host,
+            InputEvent::FilesDropped {
+                x: 10.0,
+                y: 50.0,
+                paths: paths.to_vec(),
+            },
+        );
+        let seen = logs(&mut host);
+        assert!(
+            seen.contains("files a.txt text/plain 5 undefined handed over"),
+            "{seen}"
+        );
+        let entries = host.browser_mut().take_console_logs();
+        assert!(
+            entries.contains(&("error".to_string(), "b.txt stays closed".to_string())),
+            "{entries:?}"
+        );
     }
 
     #[test]

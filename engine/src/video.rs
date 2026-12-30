@@ -27,6 +27,8 @@ pub enum MediaSource {
 pub enum MediaBytes {
     Shared(Arc<[u8]>),
     Static(&'static [u8]),
+    // a file the embedder mapped into memory, which stays mapped while a reader holds it
+    Mapped(Arc<dyn AsRef<[u8]> + Send + Sync>),
 }
 
 impl std::ops::Deref for MediaBytes {
@@ -36,6 +38,7 @@ impl std::ops::Deref for MediaBytes {
         match self {
             Self::Shared(body) => body,
             Self::Static(body) => body,
+            Self::Mapped(body) => (**body).as_ref(),
         }
     }
 }
