@@ -4519,7 +4519,7 @@ impl ScriptRuntime {
             .unwrap_or_else(|| self.style_snapshot(node, pseudo));
         // an element out of the document has no style: every property reads empty and none
         // are listed
-        let connected = framed || self.document.borrow().is_connected(node);
+        let connected = framed || self.document.borrow().in_flat_tree(node);
         if !connected {
             values.retain(|property, _| !property.starts_with("--"));
             values.values_mut().for_each(String::clear);
@@ -4608,7 +4608,7 @@ impl ScriptRuntime {
         {
             return value;
         }
-        if !self.document.borrow().is_connected(node) {
+        if !self.document.borrow().in_flat_tree(node) {
             return Some(String::new());
         }
         match pseudo {
@@ -5197,7 +5197,7 @@ impl ScriptRuntime {
                     if key_str.starts_with("--") {
                         let value = match pseudo {
                             _ if self.frame_of_node(node).is_none()
-                                && !self.document.borrow().is_connected(node) =>
+                                && !self.document.borrow().in_flat_tree(node) =>
                             {
                                 None
                             }

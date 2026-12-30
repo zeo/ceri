@@ -3055,6 +3055,33 @@ impl Document {
 
     // connected through any number of shadow roots to their hosts, as the DOM's
     // shadow-including root defines it
+    pub(crate) fn in_flat_tree(&self, mut node: NodeId) -> bool {
+        if !self.has_shadow_roots() {
+            return self.is_connected(node);
+        }
+        while node != self.root.get() {
+            if let Some(parent) = self.parent(node) {
+                if self.hosts_shadow(parent) {
+                    let Some(slot) = self.assigned_slot(node) else {
+                        return false;
+                    };
+                    node = slot;
+                } else if self.elements_named(parent, "slot")
+                    && !self.assigned_nodes(parent).is_empty()
+                {
+                    return false;
+                } else {
+                    node = parent;
+                }
+            } else if let Some((host, _)) = self.shadow_host(node) {
+                node = host;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn is_connected(&self, id: NodeId) -> bool {
         self.contains(id) && self.shadow_including_root(id) == self.root.get()
     }

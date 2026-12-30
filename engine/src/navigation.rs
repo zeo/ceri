@@ -30341,6 +30341,62 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn custom_properties_follow_shadow_slots_and_their_fallback_content() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html>
+        <style>x-host {display:block;--in:24px} b{display:block;width:var(--in)} .own {--own:calc(1px + var(--in));width:var(--own)}</style>
+        <x-host><b slot=a>A</b><b slot=a class="own">B</b></x-host>
+        <script>
+        const host=document.querySelector('x-host'), root=host.attachShadow({mode:'open'});
+        root.innerHTML='<style>slot[name=a]{--in:31px}slot[name=b]{--in:45px}b{display:block;width:var(--in)}</style><p>Item</p><slot name=a><b>Fallback</b></slot><slot name=b></slot>';
+        const a=host.firstChild,b=host.lastChild,slot=root.querySelector('slot'),p=root.querySelector('p');
+        const live=getComputedStyle(a),fallback=getComputedStyle(slot.firstChild);
+        const snapshot=()=>[live.getPropertyValue('--in'),a.offsetWidth,b.offsetWidth,getComputedStyle(p).getPropertyValue('--in'),fallback.width].join();
+        function move(n){a.setAttribute('slot',n);b.setAttribute('slot',n);return snapshot()}
+        </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        for (code, want) in [
+            ("snapshot()", "31px,31,32,24px,"),
+            ("move('b')", "45px,45,46,24px,31px"),
+            ("move('a')", "31px,31,32,24px,"),
+            ("move('gone')", ",0,0,24px,31px"),
+            (
+                "move('a');slot.style.setProperty('--in','79px');snapshot()",
+                "79px,79,80,24px,",
+            ),
+            ("slot.name='b';snapshot()", ",0,0,24px,79px"),
+            ("slot.name='a';snapshot()", "79px,79,80,24px,"),
+        ] {
+            assert_eq!(browser.evaluate_script(code).unwrap(), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn registered_properties_reach_slotted_elements_through_the_right_slot() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html>
+        <style>@property --size{syntax:"<length>";inherits:true;initial-value:2px}div{--size:12px}b{display:block;width:var(--size)}</style>
+        <div><b>Child</b></div>
+        <script>
+        const host=document.querySelector("div"),child=host.firstChild;
+        const root=host.attachShadow({mode:"open"});
+        root.innerHTML='<slot style="--size:31px"></slot>';
+        </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(browser.evaluate_script("child.offsetWidth").unwrap(), "31");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "root.firstChild.style.setProperty('--size','51px');child.offsetWidth"
+                )
+                .unwrap(),
+            "51"
+        );
+    }
+
+    #[test]
     fn only_a_shadow_tree_can_match_its_own_host() {
         let mut browser = Browser::new(bundle(
             r#"<!doctype html>

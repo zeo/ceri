@@ -13254,6 +13254,13 @@ impl Stylesheet {
                 if node == doc_root {
                     return ReachedCustomProperties::Everything;
                 }
+                if shadows && document.element(node).is_some_and(|el| el.name == "slot") {
+                    for assigned in document.assigned_nodes(node) {
+                        if dirty.insert(assigned) {
+                            stack.push(assigned);
+                        }
+                    }
+                }
                 let inside = shadows.then(|| document.shadow_root(node)).flatten();
                 for child in document.children(node).iter().copied().chain(inside) {
                     if dirty.insert(child) {
@@ -13290,12 +13297,12 @@ impl Stylesheet {
         }
         let mut leading = crate::hashing::HashSet::default();
         for root in roots {
-            let mut above = document.composed_parent(root);
+            let mut above = document.event_parent(root);
             while let Some(node) = above
                 && !dirty.contains(&node)
                 && leading.insert(node)
             {
-                above = document.composed_parent(node);
+                above = document.event_parent(node);
             }
         }
         ReachedCustomProperties::Within(ReachedNodes { dirty, leading })
@@ -13397,7 +13404,7 @@ impl Stylesheet {
                     return resolve_custom_value(raw, CustomPropsRef::Props(map))
                         .map(std::borrow::Cow::into_owned);
                 }
-                current = document.parent(id);
+                current = document.event_parent(id);
             }
             return self
                 .registered_property(document, name)
@@ -13412,7 +13419,7 @@ impl Stylesheet {
                 .map(std::borrow::Cow::into_owned);
         }
         let mut chain = std::iter::once(node)
-            .chain(document.ancestors(node))
+            .chain(document.event_ancestors(node))
             .filter(|&id| document.element(id).is_some())
             .collect::<Vec<_>>();
         chain.reverse();
@@ -13940,18 +13947,15 @@ impl Stylesheet {
         let _populating = self
             .has_style_container_queries
             .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
-        for child in document.element_children(node) {
+        let children = if shadows {
+            document.flat_children(node)
+        } else {
+            document.children(node).into()
+        };
+        for &child in children.iter().filter(|&&id| document.is_element(id)) {
             self.populate_element_custom_properties_registered(
                 document, child, properties, regs, font_size, false, state, shadows, within, custom,
             );
-        }
-        if shadows && let Some(shadow) = document.shadow_root(node) {
-            for child in document.element_children(shadow) {
-                self.populate_element_custom_properties_registered(
-                    document, child, properties, regs, font_size, false, state, shadows, within,
-                    custom,
-                );
-            }
         }
         drop(_populating);
         if let Some(own) = own {
@@ -13999,17 +14003,15 @@ impl Stylesheet {
         let _populating = self
             .has_style_container_queries
             .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
-        for child in document.element_children(node) {
+        let children = if shadows {
+            document.flat_children(node)
+        } else {
+            document.children(node).into()
+        };
+        for &child in children.iter().filter(|&&id| document.is_element(id)) {
             self.populate_element_custom_properties(
                 document, child, properties, state, shadows, within, custom,
             );
-        }
-        if shadows && let Some(shadow) = document.shadow_root(node) {
-            for child in document.element_children(shadow) {
-                self.populate_element_custom_properties(
-                    document, child, properties, state, shadows, within, custom,
-                );
-            }
         }
         drop(_populating);
         if let Some(own) = own {
@@ -37506,7 +37508,7 @@ pub(crate) fn inherited_custom_map<'a>(
             };
             return Some(node);
         }
-        let Some(first_parent) = document.composed_parent(node) else {
+        let Some(first_parent) = document.event_parent(node) else {
             if idx >= cache.slots.len() {
                 cache.slots.resize(idx + 1, InheritedCustomSlot::default());
             }
@@ -37563,7 +37565,7 @@ pub(crate) fn inherited_custom_map<'a>(
             }
             chain.push(current);
             max_idx = max_idx.max(cur_idx);
-            let Some(parent) = document.composed_parent(current) else {
+            let Some(parent) = document.event_parent(current) else {
                 break;
             };
             current = parent;
