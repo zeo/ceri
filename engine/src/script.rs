@@ -213,7 +213,7 @@ pub(crate) use content::extension_address;
 pub(crate) use custom::valid_custom_element_name;
 pub use dates::TimeZone;
 pub(crate) use debugger::{Incoming, PauseSource, SharedDebug};
-pub use extension_fetch::fetch_for_extension;
+pub use extension_fetch::{fetch_for_extension, fetch_for_extension_with_files};
 pub(crate) use frame_views::FramePaint;
 pub(crate) use frames::{Delegation, ForeignLoad};
 pub(crate) use geometry::LayoutInputs;
@@ -14532,7 +14532,7 @@ impl ScriptRuntime {
             .unwrap_or_else(|| url.to_string());
         let package = target.starts_with("chrome-extension://");
         if package
-            && (self.worker_scope.is_some()
+            && ((self.worker_scope.is_some() && self.extension_scripts.is_none())
                 || self.script_frame().is_some()
                 || destination != Directive::Connect
                 || !matches!(asker, Some(netfetch::Asker::Page)))
@@ -14540,7 +14540,7 @@ impl ScriptRuntime {
             return self.rejected_promise("Failed to fetch");
         }
         // the host authorizes page and content script package reads against the manifest
-        if !package || self.extension_page {
+        if !package || self.extension_page || self.extension_scripts.is_some() {
             let check =
                 self.content_security_policy()
                     .url(destination, &target, Initiator::default());
@@ -14572,12 +14572,19 @@ impl ScriptRuntime {
                 return self.rejected_promise(error.message);
             }
         }
-        if package {
-            return self.fetch_extension(target, &options);
-        }
-        if let Some(held) = held {
+        let url = if package {
+            if self.extension_scripts.is_none() {
+                return self.fetch_extension(target, &options);
+            }
+            let Ok(file) = self.location.borrow().resolve(&target) else {
+                return self.rejected_promise("Failed to fetch");
+            };
+            file
+        } else if let Some(held) = held {
             return self.fetch_held(held, &options.method, &options.policy.integrity);
-        }
+        } else {
+            url
+        };
         // a page opened from disk loads the files it refers to and reads none of them
         if url.is_local() && destination == Directive::Connect {
             return self.rejected_promise("Failed to fetch");
@@ -14603,7 +14610,10 @@ impl ScriptRuntime {
             return self.fetch_external(target, &request, kind, options.signal.clone());
         }
         if self.extension_page || self.extension_scripts.is_some() {
-            if destination != Directive::Connect || !url.is_web() || self.script_frame().is_some() {
+            if destination != Directive::Connect
+                || !(url.is_web() || package)
+                || self.script_frame().is_some()
+            {
                 return self.rejected_promise("Failed to fetch");
             }
             let Some(asker @ (netfetch::Asker::Page | netfetch::Asker::Xhr(..))) = asker else {

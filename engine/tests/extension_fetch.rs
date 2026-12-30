@@ -1,7 +1,7 @@
 use ceri_engine::{
     AppUrl, Browser, CommandCall, CommandError, CommandReply, CommandRouter, ExtensionWorker,
     NavigationError, Resource, ResourceProvider, ResourceRequest, ResourceResponse,
-    fetch_for_extension,
+    fetch_for_extension, fetch_for_extension_with_files,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -63,7 +63,8 @@ impl CommandRouter for Network {
         assert_eq!(call.window, ID);
         assert_eq!(call.origin, ORIGIN);
         assert_eq!(call.command, "network.fetch");
-        let answer = fetch_for_extension(ID, None, &call.payload, self, |url| {
+        let files = [("data/a b.json".to_string(), br#"{"a":3}"#.to_vec())].into();
+        let answer = fetch_for_extension_with_files(ID, None, &call.payload, self, &files, |url| {
             Ok(url.host() == "allowed.example")
         });
         reply.send(answer.map_err(CommandError::failed));
@@ -112,6 +113,48 @@ fn run(source: &str) -> (Rc<Network>, Value) {
     let message = host.messages.borrow_mut().pop().expect("worker answer");
     assert_eq!(message["error"], Value::Null, "{message}");
     (host, message["value"].clone())
+}
+
+#[test]
+fn workers_fetch_approved_package_files_without_contacting_the_network() {
+    let (host, result) = run(r#"
+        const url=chrome.runtime.getURL("data/a%20b.json") + "?v=1#item";
+        const r = await fetch(url,{mode:"same-origin"});
+        const range=await fetch("/data/a%20b.json",{headers:{Range:"bytes=1-3"}});
+        const head=await fetch("/data/a%20b.json",{method:"HEAD"});
+        const missing=await fetch("missing.txt").then(()=>false,()=>true);
+        const foreign=await fetch("chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/data/a%20b.json").then(()=>false,()=>true);
+        return [r.url,r.type,r.status,r.statusText,r.headers.get("content-type"),await r.json(),await range.text(),await head.text(),missing,foreign];
+    "#);
+    assert_eq!(
+        result,
+        json!([format!("{ORIGIN}/data/a%20b.json?v=1"),"basic",200,"OK","application/json",{"a":3},r#""a""#,r#"{"a":3}"#,true,true])
+    );
+    assert!(host.requests.borrow().is_empty());
+}
+
+#[test]
+fn package_reads_check_identity_and_policy_before_returning_file_bytes() {
+    let provider = Network::default();
+    let files = [("data.txt".to_string(), b"text".to_vec())].into();
+    let request = |target: &str, policy| {
+        let packet = json!({"url":target,"method":"GET","body":"","headers":{}});
+        fetch_for_extension_with_files(ID, policy, &packet.to_string(), &provider, &files, |_| {
+            panic!("web permission on a packaged request")
+        })
+    };
+    let own = format!("{ORIGIN}/data.txt");
+    assert!(request(&own, Some("connect-src 'self'")).is_ok());
+    assert!(request(&own, Some("connect-src 'none'")).is_err());
+    assert!(
+        request(
+            "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/data.txt",
+            None
+        )
+        .is_err()
+    );
+    assert!(request("data.txt", None).is_err());
+    assert!(provider.requests.borrow().is_empty());
 }
 
 #[test]

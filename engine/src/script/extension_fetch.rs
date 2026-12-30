@@ -51,11 +51,31 @@ pub fn fetch_for_extension(
     provider: &dyn ResourceProvider,
     access: impl Fn(&AppUrl) -> Result<bool, String>,
 ) -> Result<String, String> {
-    if payload.len() > MAX_REQUEST || AppUrl::extension_script(id, "worker.js").is_none() {
+    fetch_for_extension_with_files(id, policy, payload, provider, &BTreeMap::new(), access)
+}
+
+pub fn fetch_for_extension_with_files(
+    id: &str,
+    policy: Option<&str>,
+    payload: &str,
+    provider: &dyn ResourceProvider,
+    files: &BTreeMap<String, Vec<u8>>,
+    access: impl Fn(&AppUrl) -> Result<bool, String>,
+) -> Result<String, String> {
+    if payload.len() > MAX_REQUEST {
         return Err(INVALID.into());
     }
+    let entry = AppUrl::extension_script(id, "worker.js").ok_or(INVALID)?;
     let mut args: Json = serde_json::from_str(payload).map_err(|_| INVALID)?;
-    let url = AppUrl::parse_web(args["url"].as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
+    let target = args["url"].as_str().ok_or(INVALID)?;
+    let url = if target.starts_with("chrome-extension://") {
+        entry
+            .resolve(target)
+            .map_err(|_| INVALID)?
+            .without_fragment()
+    } else {
+        AppUrl::parse_web(target).map_err(|_| INVALID)?
+    };
     let method =
         cors::request_method(args["method"].as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
     let mut headers = crate::navigation::normalize_headers(
@@ -94,6 +114,18 @@ pub fn fetch_for_extension(
     if let Some(policy) = policy {
         policies.add(policy);
     }
+    if request.url().scheme() == "chrome-extension" {
+        let url = request.url();
+        let address = url.to_string();
+        policies.url(Directive::Connect, &address, Initiator::default())?;
+        let resource = crate::navigation::packaged_resource(files, url)
+            .map_err(|_| INVALID)?
+            .ok_or("Failed to fetch")?;
+        let range = request.headers().get("range").map(String::as_str);
+        let response = content::packaged_response(address, resource, range, &options.integrity)
+            .ok_or("Failed to fetch")?;
+        return encode_response(response);
+    }
     let check = |url: &AppUrl| {
         if !url.is_web() {
             return Err(INVALID.into());
@@ -116,10 +148,16 @@ pub fn fetch_for_extension(
         resolved,
         matches!(options.redirect, FetchRedirectMode::Manual),
     );
-    if response.body.len() > MAX_RESPONSE
-        || (!options.integrity.is_empty()
-            && (response.status == 0 || !cors::integrity_holds(&options.integrity, &response.body)))
+    if !options.integrity.is_empty()
+        && (response.status == 0 || !cors::integrity_holds(&options.integrity, &response.body))
     {
+        return Err("Failed to fetch".into());
+    }
+    encode_response(response)
+}
+
+fn encode_response(response: cors::Filtered) -> Result<String, String> {
+    if response.body.len() > MAX_RESPONSE {
         return Err("Failed to fetch".into());
     }
     Ok(json!({

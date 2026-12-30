@@ -24,6 +24,38 @@ pub(crate) fn extension_address(reference: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+pub(super) fn packaged_response(
+    address: String,
+    resource: crate::Resource,
+    range: Option<&str>,
+    integrity: &str,
+) -> Option<cors::Filtered> {
+    let (mime, mut bytes) = resource.into_parts();
+    if let Some(value) = range {
+        let range = file_range(value, bytes.len())?;
+        bytes.copy_within(range.clone(), 0);
+        bytes.truncate(range.len());
+    }
+    if !integrity.is_empty() && !cors::integrity_holds(integrity, &bytes) {
+        return None;
+    }
+    let headers = BTreeMap::from([
+        ("content-type".into(), mime.clone()),
+        ("access-control-allow-origin".into(), "*".into()),
+        ("cross-origin-resource-policy".into(), "cross-origin".into()),
+        ("cache-control".into(), "no-cache".into()),
+    ]);
+    Some(cors::Filtered {
+        url: address,
+        status: 200,
+        mime,
+        headers,
+        body: bytes,
+        redirected: false,
+        kind: "basic".into(),
+    })
+}
+
 fn file_range(value: &str, len: usize) -> Option<std::ops::Range<usize>> {
     let (unit, range) = value.split_once('=')?;
     let (start, end) = range.trim().split_once('-')?;
@@ -555,36 +587,11 @@ impl ScriptRuntime {
             return self.rejected_promise("Failed to fetch");
         };
         // chromium reads the same immutable file for every method, including head
-        let (mime, mut bytes) = resource.into_parts();
-        if let Some(value) = options.headers.get("range") {
-            let Some(range) = file_range(value, bytes.len()) else {
-                return self.rejected_promise("Failed to fetch");
-            };
-            bytes.copy_within(range.clone(), 0);
-            bytes.truncate(range.len());
+        let range = options.headers.get("range").map(String::as_str);
+        match packaged_response(address, resource, range, &options.policy.integrity) {
+            Some(response) => self.fulfilled_promise(response.value(false)),
+            None => self.rejected_promise("Failed to fetch"),
         }
-        let integrity = &options.policy.integrity;
-        if !integrity.is_empty() && !cors::integrity_holds(integrity, &bytes) {
-            return self.rejected_promise("Failed to fetch");
-        }
-        let headers = BTreeMap::from([
-            ("content-type".into(), mime.clone()),
-            ("access-control-allow-origin".into(), "*".into()),
-            ("cross-origin-resource-policy".into(), "cross-origin".into()),
-            ("cache-control".into(), "no-cache".into()),
-        ]);
-        self.fulfilled_promise(Value::Response(Rc::new(response_data(
-            address,
-            200,
-            "OK".into(),
-            mime,
-            headers_handle(headers, false),
-            Some(bytes),
-            ResponseMetadata {
-                redirected: false,
-                response_type: "basic".to_string(),
-            },
-        ))))
     }
 
     fn new_content_world(&self, provider: &Arc<dyn ContentScripts>, revision: u64) -> Box<Self> {

@@ -2474,6 +2474,27 @@ impl ExtensionPage {
     }
 }
 
+pub(crate) fn packaged_resource(
+    files: &BTreeMap<String, Vec<u8>>,
+    url: &AppUrl,
+) -> Result<Option<Resource>, NavigationError> {
+    let path = url
+        .path()
+        .strip_prefix('/')
+        .ok_or(NavigationError::WrongOrigin)?;
+    let path = String::from_utf8(crate::weburl::percent_decode(path))
+        .map_err(|_| NavigationError::InvalidPercentEncoding)?;
+    Ok(files.get(&path).map(|body| {
+        Resource::new(
+            match Path::new(&path).extension().and_then(|s| s.to_str()) {
+                Some(s) if s.eq_ignore_ascii_case("txt") => "text/plain",
+                _ => mime_type_for(Path::new(&path)),
+            },
+            body.clone(),
+        )
+    }))
+}
+
 impl ResourceProvider for ExtensionPage {
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
         if url.origin() != self.entry.origin() {
@@ -2485,15 +2506,7 @@ impl ResourceProvider for ExtensionPage {
             }
             ExtensionSource::Popup { files, .. } => files,
         };
-        let path = url
-            .path()
-            .strip_prefix('/')
-            .ok_or(NavigationError::WrongOrigin)?;
-        let path = String::from_utf8(crate::weburl::percent_decode(path))
-            .map_err(|_| NavigationError::InvalidPercentEncoding)?;
-        Ok(files
-            .get(&path)
-            .map(|body| Resource::new(mime_type_for(Path::new(&path)), body.clone())))
+        packaged_resource(files, url)
     }
 
     fn provide_request(
