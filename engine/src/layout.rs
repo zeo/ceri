@@ -16304,24 +16304,28 @@ fn widest_piece(
     narrowest
 }
 
-// the free space a line leaves, shared out as justify-content asks: an offset before the
-// first item and extra space between each pair
-fn justify_offsets(justify: JustifyContent, free: f32, count: usize) -> (f32, f32) {
-    if count == 0 {
-        return (0.0, 0.0);
-    }
-    let count_f = count as f32;
-    match justify {
-        JustifyContent::Center => (layout_half(free), 0.0),
-        JustifyContent::FlexEnd => (free, 0.0),
-        JustifyContent::SpaceBetween if count > 1 && free > 0.0 => (0.0, free / (count_f - 1.0)),
-        JustifyContent::SpaceAround if free > 0.0 => (free / count_f / 2.0, free / count_f),
-        JustifyContent::SpaceEvenly if free > 0.0 => {
-            (free / (count_f + 1.0), free / (count_f + 1.0))
-        }
-        // with no room to share, the distributed values fall back to start or center
-        JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => (layout_half(free), 0.0),
-        _ => (0.0, 0.0),
+// distribute in logical order even when walking a reversed line
+fn flex_offsets(
+    justify: JustifyContent,
+    free: f32,
+    count: usize,
+    reverse: bool,
+) -> impl Fn(usize) -> f32 {
+    let grid = crate::font::device_scale() * 64.0;
+    let step = |slots: usize| ((free.max(0.0) * grid).round() / slots.max(1) as f32).trunc() / grid;
+    let (start, slots) = match justify {
+        JustifyContent::Center => (layout_half(free), 0),
+        JustifyContent::SpaceBetween if free > 0.0 && count > 1 => (0.0, count - 1),
+        JustifyContent::SpaceAround => (step(2 * count), count),
+        JustifyContent::SpaceEvenly => (step(count + 1), count + 1),
+        JustifyContent::FlexEnd => (if reverse { 0.0 } else { free }, 0),
+        _ => (if reverse { free } else { 0.0 }, 0),
+    };
+    let shares = (slots > 0 && free > 0.0 && count > 1).then(|| space_shares(free, slots));
+    move |index| {
+        let logical = if reverse { count - 1 - index } else { index };
+        let offset = start + shares.as_ref().map_or(0.0, |f| f(logical));
+        if reverse { free - offset } else { offset }
     }
 }
 
@@ -16457,25 +16461,35 @@ fn vertical_shift(
     LineShift::Raise(parent.raise + raise)
 }
 
-fn share_auto_margins(space: f32, count: usize, reverse: bool) -> impl FnMut() -> f32 {
+fn space_shares(space: f32, count: usize) -> impl Fn(usize) -> f32 {
     let grid = crate::font::device_scale() * 64.0;
     let total = (space.max(0.0) * grid).round() as i64;
     let count = count.max(1) as i64;
-    let mut slot = if reverse { count } else { 0 };
     let base = total / count;
     let extra = total % count;
-    let allocated = move |index: i64| (extra * index + count / 2) / count;
-    let mut previous = allocated(slot);
-    move || {
-        slot += if reverse { -1 } else { 1 };
-        let edge = allocated(slot);
-        let size = base + (edge - previous).abs();
-        previous = edge;
-        size as f32 / grid
+    move |index| {
+        let index = index as i64;
+        (base * index + (extra * index + count / 2) / count) as f32 / grid
     }
 }
 
-// resolves flexible lengths for one line, as CSS Flexbox section 9.7 describes
+fn share_space(space: f32, count: usize, reverse: bool) -> impl FnMut() -> f32 {
+    let allocated = space_shares(space, count);
+    let mut slot = if reverse { count } else { 0 };
+    let mut previous = allocated(slot);
+    move || {
+        if reverse {
+            slot -= 1;
+        } else {
+            slot += 1;
+        }
+        let edge = allocated(slot);
+        let size = (edge - previous).abs();
+        previous = edge;
+        size
+    }
+}
+
 fn resolve_flexible_lengths(items: &mut [FlexItem<'_>], available: f32, gaps: f32, row: bool) {
     let used: f32 = items
         .iter()
@@ -17455,36 +17469,29 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let container_cross = available_cross.unwrap_or_else(|| bound_cross(cross_used));
     // align-content shares leftover cross space among lines
     let free_cross = container_cross - cross_used;
-    let (mut cross_cursor, line_extra) = if lines.len() > 1 || wrap {
-        match style.align_content {
-            crate::css::AlignContent::Stretch if free_cross > 0.0 => {
-                let extra = free_cross / lines.len() as f32;
-                for size in line_cross.iter_mut() {
-                    *size += extra;
-                }
-                (0.0, 0.0)
-            }
-            crate::css::AlignContent::Stretch | crate::css::AlignContent::FlexStart => (0.0, 0.0),
-            crate::css::AlignContent::FlexEnd => (free_cross, 0.0),
-            crate::css::AlignContent::Center => (free_cross / 2.0, 0.0),
-            crate::css::AlignContent::SpaceBetween => {
-                justify_offsets(JustifyContent::SpaceBetween, free_cross, lines.len())
-            }
-            crate::css::AlignContent::SpaceAround => {
-                justify_offsets(JustifyContent::SpaceAround, free_cross, lines.len())
-            }
-            crate::css::AlignContent::SpaceEvenly => {
-                justify_offsets(JustifyContent::SpaceEvenly, free_cross, lines.len())
-            }
-        }
+    let align = if lines.len() > 1 || wrap {
+        style.align_content
     } else {
-        (0.0, 0.0)
+        AlignContent::FlexStart
     };
-
+    if align == AlignContent::Stretch && free_cross > 0.0 {
+        let mut extra = share_space(free_cross, lines.len(), wrap_reverse);
+        for size in line_cross.iter_mut() {
+            *size += extra();
+        }
+    }
+    let line_offset = flex_offsets(
+        justify_for_content(align),
+        free_cross,
+        lines.len(),
+        wrap_reverse,
+    );
+    let mut cross_start = 0.0;
     let mut children = Vec::with_capacity(items.len());
     let mut first_line_baseline: Option<f32> = None;
     for (line_index, line) in lines.iter().enumerate() {
         let cross_size = line_cross[line_index];
+        let cross_cursor = cross_start + line_offset(line_index);
         // stretched items take the line's cross size
         for item in &mut items[line.clone()] {
             let stretch = item.align(style.align_items) == AlignItems::Stretch
@@ -17522,11 +17529,16 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             .sum::<usize>();
         // auto margins take positive free space before justify-content sees it
         let mut auto_share = (auto_count > 0 && free > 0.0).then(|| {
-            let shares = share_auto_margins(free, auto_count, main_reverse);
+            let shares = share_space(free, auto_count, main_reverse);
             free = 0.0;
             shares
         });
-        let (start, between) = justify_offsets(style.justify_content, free, line.len());
+        let item_offset = flex_offsets(
+            style.justify_content,
+            free,
+            line.len(),
+            style.flex_direction.is_reverse(),
+        );
         // in a row, baseline-aligned items share the lowest of their baselines
         let mut line_baseline = 0.0_f32;
         let mut line_has_baseline = false;
@@ -17545,8 +17557,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 first_line_baseline = Some(content_y + cross_cursor + line_baseline);
             }
         }
-        let mut cursor = start;
-        for item in &mut items[line.clone()] {
+        let mut cursor = 0.0;
+        for (index, item) in items[line.clone()].iter_mut().enumerate() {
             let Some(mut child) = item.layout.take() else {
                 continue;
             };
@@ -17606,7 +17618,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     align_offset(item.align(style.align_items), cross_size, outer_cross)
                 }
             };
-            let main_position = cursor + start_auto + main_start_margin;
+            let main_position = cursor + item_offset(index) + start_auto + main_start_margin;
             // a reversed axis runs from the main end
             let main_position = if main_reverse {
                 container_main - main_position - main_size
@@ -17659,17 +17671,12 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     left,
                 };
             }
-            cursor += main_start_margin
-                + main_size
-                + main_end_margin
-                + start_auto
-                + end_auto
-                + main_gap
-                + between;
+            cursor +=
+                main_start_margin + main_size + main_end_margin + start_auto + end_auto + main_gap;
             stack_item(&mut child, &item.style);
             children.push(child);
         }
-        cross_cursor += cross_size + cross_gap + line_extra;
+        cross_start += cross_size + cross_gap;
     }
     let content_height = if row { container_cross } else { container_main };
     let rect = Rect {
@@ -32719,7 +32726,9 @@ fn grid_track_offsets(
             let step = share(visible + 1);
             (step, step)
         }
-        _ => justify_offsets(distribution, free, visible),
+        JustifyContent::Center if visible > 0 => (layout_half(free), 0.0),
+        JustifyContent::FlexEnd if visible > 0 => (free, 0.0),
+        _ => (0.0, 0.0),
     };
     let mut offsets = Vec::with_capacity(sizes.len());
     let mut first = true;
@@ -43532,9 +43541,9 @@ mod tests {
         let grid = 64.0;
         for extra in 0..8 {
             let amount = 24.0 + extra as f32 / grid;
-            let mut share = share_auto_margins(amount, 6, false);
+            let mut share = share_space(amount, 6, false);
             let forward: [f32; 6] = std::array::from_fn(|_| share());
-            let mut backwards = share_auto_margins(amount, 6, true);
+            let mut backwards = share_space(amount, 6, true);
             assert_eq!(forward.iter().sum::<f32>(), amount);
             assert!(forward.into_iter().rev().all(|n| n == backwards()));
         }
@@ -44079,6 +44088,30 @@ mod tests {
         assert_eq!((column[1].1, column[2].0), (47.0, 95.0));
         assert_eq!(render("column", "auto")[1].1, 37.0);
         assert_eq!(render("row wrap", "auto")[2].1, 37.0);
+    }
+
+    #[test]
+    fn flex_distribution_keeps_overflow_visible_and_splits_subpixels_in_logical_order() {
+        let render = |flow: &str, width: f32, align: &str| {
+            let page = laid_out_page(&format!(
+                "<style>body{{margin:0}}main{{display:flex;flex-flow:{flow};width:{width}px;gap:10px;justify-content:{align}}}i{{flex:none;width:110px;height:1px}}</style><main><i></i><i></i><i></i><i></i></main>"
+            ));
+            places_of(&page.root, "i")
+                .into_iter()
+                .map(|pos| pos.0)
+                .collect::<Vec<_>>()
+        };
+        for align in ["space-around", "space-evenly"] {
+            assert_eq!(render("row", 300.0, align), [0.0, 120.0, 240.0, 360.0]);
+            assert_eq!(
+                render("row-reverse", 300.0, align),
+                [360.0, 240.0, 120.0, 0.0]
+            );
+        }
+        let mut positions = render("row", 584.71, "space-around");
+        assert_eq!(positions, [14.328125, 163.0, 311.6875, 460.0 + 23.0 / 64.0]);
+        positions.reverse();
+        assert_eq!(render("row-reverse", 584.71, "space-around"), positions);
     }
 
     #[test]
