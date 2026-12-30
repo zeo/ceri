@@ -286,6 +286,18 @@ fn windows_standard_faces(family: &str) -> Option<(&'static str, &'static [Stand
                 ("seguibli.ttf", 900, true),
             ],
         ),
+        "segoe ui black" => (
+            "segoe ui black",
+            &[("seguibl.ttf", 900, false), ("seguibli.ttf", 900, true)],
+        ),
+        "segoe ui semibold" => (
+            "segoe ui semibold",
+            &[("seguisb.ttf", 600, false), ("seguisbi.ttf", 600, true)],
+        ),
+        "segoe ui light" => (
+            "segoe ui light",
+            &[("segoeuil.ttf", 300, false), ("seguili.ttf", 300, true)],
+        ),
         "arial" => (
             "arial",
             &[
@@ -296,6 +308,7 @@ fn windows_standard_faces(family: &str) -> Option<(&'static str, &'static [Stand
                 ("ariblk.ttf", 900, false),
             ],
         ),
+        "arial black" => ("arial black", &[("ariblk.ttf", 900, false)]),
         "consolas" => (
             "consolas",
             &[
@@ -387,6 +400,10 @@ fn windows_standard_faces(family: &str) -> Option<(&'static str, &'static [Stand
                 ("calibrib.ttf", 700, false),
                 ("calibriz.ttf", 700, true),
             ],
+        ),
+        "calibri light" => (
+            "calibri light",
+            &[("calibril.ttf", 300, false), ("calibrili.ttf", 300, true)],
         ),
         "cascadia mono" => ("cascadia mono", &[("CascadiaMono.ttf", 400, false)]),
         "cascadia code" => ("cascadia code", &[("CascadiaCode.ttf", 400, false)]),
@@ -1498,6 +1515,22 @@ mod tests {
             assert!(path.ends_with(file), "{family} {weight}: {path:?}");
         }
 
+        for (family, regular, italic) in [
+            ("arial black", "ariblk.ttf", "ariblk.ttf"),
+            ("segoe ui light", "segoeuil.ttf", "seguili.ttf"),
+            ("segoe ui semibold", "seguisb.ttf", "seguisbi.ttf"),
+            ("segoe ui black", "seguibl.ttf", "seguibli.ttf"),
+            ("calibri light", "calibril.ttf", "calibrili.ttf"),
+        ] {
+            for (file, italic) in [(regular, false), (italic, true)] {
+                let style = FontStyle {
+                    italic,
+                    ..FontStyle::NORMAL
+                };
+                let path = fonts.lookup_path(family, style).expect(family);
+                assert!(path.ends_with(file), "{family} {style:?}: {path:?}");
+            }
+        }
         assert_eq!(
             scans.load(Ordering::SeqCst),
             0,
