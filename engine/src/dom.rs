@@ -836,6 +836,18 @@ struct MetaReferrers {
     roots: HashMap<NodeId, Option<&'static str>>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct SlotIndex {
+    names: HashMap<String, NodeId>,
+    children: std::cell::OnceCell<HashMap<NodeId, Vec<NodeId>>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ShadowSlots {
+    version: u64,
+    roots: HashMap<NodeId, SlotIndex>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     slots: Vec<Slot>,
@@ -898,6 +910,7 @@ pub struct Document {
     content_security_policy: Rc<crate::csp::Policies>,
     content_css: HashMap<NodeId, Vec<String>>,
     meta_referrers: RefCell<MetaReferrers>,
+    shadow_slots: RefCell<ShadowSlots>,
     // the policies of the documents in frames, by their roots
     frame_policies: HashMap<NodeId, Rc<crate::csp::Policies>>,
     // elements whose markup style attribute the policy refused, until script sets one
@@ -1164,6 +1177,7 @@ impl Document {
             content_security_policy: Rc::default(),
             content_css: HashMap::default(),
             meta_referrers: RefCell::default(),
+            shadow_slots: RefCell::default(),
             frame_policies: HashMap::default(),
             blocked_styles: HashSet::default(),
             sheet_rules: HashMap::default(),
@@ -3150,12 +3164,27 @@ impl Document {
         self.is_element(node) || self.is_text(node)
     }
 
+    fn with_slots<R>(&self, root: NodeId, read: impl FnOnce(&SlotIndex) -> R) -> R {
+        let mut slots = self.shadow_slots.borrow_mut();
+        if slots.version != self.version {
+            slots.roots.clear();
+            slots.version = self.version;
+        }
+        let index = slots.roots.entry(root).or_insert_with(|| {
+            let mut index = SlotIndex::default();
+            for node in self.descendants(root) {
+                if self.elements_named(node, "slot") {
+                    let name = self.attribute(node, "name").unwrap_or_default();
+                    index.names.entry(name.to_string()).or_insert(node);
+                }
+            }
+            index
+        });
+        read(index)
+    }
+
     pub(crate) fn slot_named(&self, root: NodeId, name: &str) -> Option<NodeId> {
-        self.descendants(root).find(|&candidate| {
-            self.element(candidate).is_some_and(|element| {
-                element.name == "slot" && element.attr("name").unwrap_or_default() == name
-            })
-        })
+        self.with_slots(root, |slots| slots.names.get(name).copied())
     }
 
     pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
@@ -3171,18 +3200,21 @@ impl Document {
         let Some((host, _)) = self.shadow_host(root) else {
             return Vec::new();
         };
-        let name = self.attribute(slot, "name").unwrap_or_default();
-        if self.slot_named(root, name) != Some(slot) {
-            return Vec::new();
-        }
-        self.children(host)
-            .iter()
-            .copied()
-            .filter(|&child| {
-                self.is_slottable(child)
-                    && self.attribute(child, "slot").unwrap_or_default() == name
-            })
-            .collect()
+        self.with_slots(root, |slots| {
+            let children = slots.children.get_or_init(|| {
+                let mut children = HashMap::<NodeId, Vec<NodeId>>::default();
+                for &child in self.children(host) {
+                    if self.is_slottable(child) {
+                        let name = self.attribute(child, "slot").unwrap_or_default();
+                        if let Some(&target) = slots.names.get(name) {
+                            children.entry(target).or_default().push(child);
+                        }
+                    }
+                }
+                children
+            });
+            children.get(&slot).cloned().unwrap_or_default()
+        })
     }
 
     pub(crate) fn flattened_slot_nodes(&self, slot: NodeId) -> Vec<NodeId> {
@@ -6056,6 +6088,38 @@ mod tests {
         }
         assert_eq!(doc.title().as_deref(), Some("Card"));
         assert_eq!(doc.text_content(doc.body().unwrap()), "Done");
+    }
+
+    #[test]
+    fn slot_assignments_follow_renames_reordering_and_light_children() {
+        let mut doc=Document::parse("<div id=host><template shadowrootmode=open><slot name=a></slot><slot name=a></slot><slot></slot></template><i slot=a></i>text</div>").unwrap();
+        let host = doc.find_element_by_id("host").unwrap();
+        let root = doc.shadow_root(host).unwrap();
+        let [first, next, default] = *doc.children(root) else {
+            panic!()
+        };
+        let [item, text] = *doc.children(host) else {
+            panic!()
+        };
+        assert_eq!(doc.assigned_slot(item), Some(first));
+        assert_eq!(doc.assigned_nodes(first), [item]);
+        assert!(doc.assigned_nodes(next).is_empty());
+        assert_eq!(doc.assigned_nodes(default), [text]);
+        doc.set_attribute(first, "name", "b".into());
+        assert_eq!(doc.assigned_slot(item), Some(next));
+        assert!(doc.assigned_nodes(first).is_empty());
+        doc.set_attribute(item, "slot", "b".into());
+        assert_eq!(doc.assigned_nodes(first), [item]);
+        doc.remove_attribute(item, "slot");
+        assert_eq!(doc.assigned_nodes(default), [item, text]);
+        doc.remove_attribute(first, "name");
+        assert_eq!(doc.assigned_slot(item), Some(first));
+        assert_eq!(doc.assigned_nodes(first), [item, text]);
+        doc.append_child(root, first).unwrap();
+        assert_eq!(doc.assigned_slot(item), Some(default));
+        assert_eq!(doc.assigned_nodes(default), [item, text]);
+        doc.append_child(host, item).unwrap();
+        assert_eq!(doc.assigned_nodes(default), [text, item]);
     }
 
     #[test]
