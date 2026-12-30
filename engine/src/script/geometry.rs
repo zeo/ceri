@@ -309,7 +309,7 @@ pub(crate) enum WindowMethod {
     PerformanceSetResourceTimingBufferSize,
     RequestIdleCallback,
     CancelIdleCallback,
-    IdleTimeRemaining,
+    IdleTimeRemaining(u64),
 }
 
 pub(super) struct MediaQueryRecord {
@@ -5275,14 +5275,26 @@ impl ScriptRuntime {
                         "Failed to execute 'requestIdleCallback' on 'Window': The callback provided as parameter 1 is not a function.",
                     ));
                 }
-                self.schedule_task(vec![first], TaskKind::Idle)?
+                let timeout = match arguments.get(1) {
+                    None | Some(Value::Null | Value::Undefined) => 0,
+                    Some(options) if is_primitive(options) => {
+                        return Err(self.type_error("IdleRequestOptions must be an object"));
+                    }
+                    Some(options) => {
+                        let timeout = self.get_property(options, "timeout")?;
+                        super::operations::to_uint32_number(self.coerce_number(timeout)?)
+                    }
+                };
+                let expires = (timeout > 0)
+                    .then(|| self.idle_now().saturating_add(u64::from(timeout) * 1000));
+                self.schedule_task(vec![first], TaskKind::Idle(expires))?
             }
             WindowMethod::CancelIdleCallback => {
                 self.cancel_task(first, TaskHandle::Idle(self.active_realm))?;
                 Value::Undefined
             }
-            WindowMethod::IdleTimeRemaining => {
-                Value::Number((IDLE_PERIOD - self.page_time.gone()).max(0.0))
+            WindowMethod::IdleTimeRemaining(end) => {
+                Value::Number((end.saturating_sub(self.idle_now()) / 1000) as f64)
             }
         })
     }
@@ -5427,24 +5439,30 @@ impl ScriptRuntime {
 
     // the IdleDeadline handed to an idle callback; the page clock stands still while a task
     // runs, so the whole idle period remains
-    pub(super) fn idle_deadline(&self) -> Value {
+    pub(super) fn idle_now(&self) -> u64 {
+        (self.page_time.now() * 1000.0) as u64
+    }
+
+    pub(super) fn idle_deadline(&self, expires: Option<u64>, end: u64) -> Value {
+        let timed_out = expires.is_some_and(|due| self.idle_now() >= due);
+        let end = if timed_out { 0 } else { end };
         let deadline = plain_object([
             (
                 "timeRemaining".to_string(),
                 self.native_function(
-                    Native::Window(WindowMethod::IdleTimeRemaining),
+                    Native::Window(WindowMethod::IdleTimeRemaining(end)),
                     "timeRemaining",
                     0,
                 ),
             ),
-            ("didTimeout".to_string(), Value::Bool(false)),
+            ("didTimeout".to_string(), Value::Bool(timed_out)),
         ]);
         self.host_object(deadline, "IdleDeadline")
     }
 }
 
 // the longest idle period the HTML standard allows a callback
-const IDLE_PERIOD: f64 = 50.0;
+pub(super) const IDLE_PERIOD: u64 = 50_000;
 
 // what one element's computed values are read from
 struct ComputedInputs<'a> {

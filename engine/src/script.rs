@@ -3149,7 +3149,7 @@ enum TaskKind {
     Posted(Rc<scheduler::Posting>),
     Interval(u64),
     AnimationFrame,
-    Idle,
+    Idle(Option<u64>),
     // tells the scrollers script has moved, ahead of the frame's own callbacks
     Scroll,
     // moves each smooth scroll on by a frame
@@ -7355,8 +7355,11 @@ impl ScriptRuntime {
         // likewise in a window the idle callbacks asked for once this frame's idle period
         // began, however long the frame took
         let mut next_idle = None;
+        let mut idle_end = None;
         while let Some(index) = self.next_due_task(target, next_frame, next_idle) {
-            if one_frame && next_idle.is_none() && matches!(self.tasks[index].kind, TaskKind::Idle)
+            if one_frame
+                && next_idle.is_none()
+                && matches!(self.tasks[index].kind, TaskKind::Idle(_))
             {
                 next_idle = Some(self.next_task_id);
             }
@@ -7405,7 +7408,12 @@ impl ScriptRuntime {
                     task.arguments.clone()
                 }
                 TaskKind::AnimationFrame => vec![Value::Number(self.clock as f64)],
-                TaskKind::Idle => vec![self.idle_deadline()],
+                TaskKind::Idle(expires) => {
+                    let end = *idle_end.get_or_insert_with(|| {
+                        self.idle_now().saturating_add(geometry::IDLE_PERIOD)
+                    });
+                    vec![self.idle_deadline(expires, end)]
+                }
                 TaskKind::Scroll | TaskKind::SmoothScroll => Vec::new(),
             };
             let callback = task.callback.clone();
@@ -7413,7 +7421,7 @@ impl ScriptRuntime {
                 Some(TaskHandle::Timer(owner)) => self.realm_this_value(owner),
                 _ => Value::Undefined,
             };
-            let idle = matches!(task.kind, TaskKind::Idle);
+            let idle = matches!(task.kind, TaskKind::Idle(_));
             if let TaskKind::Interval(period) = task.kind {
                 let period = period.max(1);
                 let mut due = task.due.saturating_add(period);
@@ -15061,9 +15069,12 @@ impl ScriptRuntime {
                 TaskHandle::AnimationFrame(realm),
                 Vec::new(),
             ),
-            TaskKind::Idle => {
+            TaskKind::Idle(expires) => {
                 let delay = if self.in_idle_callback {
-                    self.frame_interval
+                    expires.map_or(self.frame_interval, |due| {
+                        self.frame_interval
+                            .min(due.saturating_sub(self.idle_now()).div_ceil(1000))
+                    })
                 } else {
                     0
                 };
@@ -15100,11 +15111,22 @@ impl ScriptRuntime {
                 .filter(|(_, task)| task.due <= until && self.runs(task))
                 .filter(|(_, task)| match task.kind {
                     TaskKind::AnimationFrame => next_frame.is_none_or(|first| task.id < first),
-                    TaskKind::Idle => next_idle.is_none_or(|first| task.id < first),
+                    TaskKind::Idle(_) => next_idle.is_none_or(|first| task.id < first),
                     _ => true,
                 })
         };
-        let (index, first) = ready().min_by_key(|(_, task)| (task.due, task.id))?;
+        let mut now = None;
+        let (index, first) = ready().min_by_key(|(_, task)| match task.kind {
+            TaskKind::Idle(Some(expiry))
+                if expiry <= *now.get_or_insert_with(|| self.idle_now()) =>
+            {
+                (0, expiry, task.id)
+            }
+            _ => (1, task.due, task.id),
+        })?;
+        if matches!(first.kind,TaskKind::Idle(Some(expiry)) if now.is_some_and(|v|expiry<=v)) {
+            return Some(start + index);
+        }
         if !candidates
             .iter()
             .any(|task| matches!(task.kind, TaskKind::Posted(_)))
@@ -21024,6 +21046,31 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some("9|012|2|later|https://app.ceri.invalid/")
+        );
+    }
+
+    #[test]
+    fn an_idle_timeout_expires_once_and_the_original_deadline_does_not_restart() {
+        let doc = document(r#"<p id="status"></p>"#);
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime.execute(r#"
+            const seen=[];
+            let ordinary,expired;
+            const cancelled=requestIdleCallback(()=>seen.push('cancelled'),{
+                get timeout(){seen.push('read');return 2}
+            });
+            cancelIdleCallback(cancelled);
+            try{requestIdleCallback(()=>seen.push('threw'),{get timeout(){throw Error('option')}})}
+            catch(e){seen.push(e.message)}
+            requestIdleCallback(d=>{ordinary=d;seen.push('idle',d.didTimeout,d.timeRemaining()<=50)},{timeout:0});
+            requestIdleCallback(d=>{expired=d;seen.push('late',d.didTimeout,d.timeRemaining())},{timeout:1});
+        "#).unwrap();
+        runtime.advance_tick(20).unwrap();
+        runtime.advance_tick(100).unwrap();
+        runtime.execute("document.getElementById('status').textContent=seen.concat(expired.timeRemaining(),ordinary.timeRemaining()).join('/')").unwrap();
+        assert_eq!(
+            status_text(&doc).as_deref(),
+            Some("read/option/late/true/0/idle/false/true/0/0")
         );
     }
 
