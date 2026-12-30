@@ -3555,6 +3555,7 @@ impl SandboxedRenderer {
     pub fn terminate_child(&mut self) -> Result<(), crate::sandbox::SandboxError> {
         if let Some(child) = self.child.as_mut() {
             child.kill()?;
+            child.wait()?;
         }
         Ok(())
     }
@@ -6242,6 +6243,15 @@ mod tests {
 
         // crash #1: terminate the live worker and verify automatic crash detection + restart
         renderer.terminate_child().expect("kill first worker");
+        assert!(
+            renderer
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .expect("first worker status")
+                .is_some()
+        );
         let after_restart = renderer
             .render()
             .expect("render across crash")
