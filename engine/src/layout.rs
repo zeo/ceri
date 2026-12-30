@@ -79,6 +79,7 @@ pub struct TextRun {
     // UTF-16 length of the source word, which text-transform may change in text
     pub source_len: usize,
     // how much of y a relatively positioned inline element around the word added
+    pub(crate) line_advance: f32,
     pub(crate) relative_y: f32,
 }
 
@@ -19404,6 +19405,7 @@ fn layout_vertical_block_element(
                             node: text_node,
                             node_offset: start,
                             source_len: spaces.encode_utf16().count(),
+                            line_advance: 0.0,
                             relative_y: 0.0,
                         },
                         inline_advance: adv,
@@ -19518,6 +19520,7 @@ fn layout_vertical_block_element(
                         node: text_node,
                         node_offset: word_start + seg_start,
                         source_len: segment.encode_utf16().count(),
+                        line_advance: 0.0,
                         relative_y: 0.0,
                     },
                     inline_advance: adv,
@@ -20572,6 +20575,7 @@ fn emit_ruby_runs_horizontal(
             writing_mode: crate::css::WritingMode::HorizontalTb,
             text_orientation: crate::css::TextOrientation::Mixed,
             decoration: piece.style.text_decoration,
+            line_advance: 0.0,
             relative_y: 0.0,
         }
     };
@@ -20672,6 +20676,7 @@ fn emit_ruby_runs_vertical(
                 crate::css::TextOrientation::Sideways
             },
             decoration: piece.style.text_decoration,
+            line_advance: 0.0,
             relative_y: 0.0,
         }
     };
@@ -23873,6 +23878,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     node: pieces.first().and_then(|(n, ..)| *n),
                     node_offset: 0,
                     source_len: 0,
+                    line_advance: 0.0,
                     relative_y: 0.0,
                 };
                 Some(Rc::new(anonymous_box(
@@ -37648,7 +37654,10 @@ fn flush_line_inner(
         (fragments, extents) = visual_fragments(fragments, line);
     }
     let mut places = Vec::new();
+    let mut advance = 0.0;
     for fragment in fragments {
+        let line_advance = advance;
+        advance += fragment.width;
         if reordered {
             places.push(x);
         }
@@ -37697,6 +37706,7 @@ fn flush_line_inner(
             writing_mode: crate::css::WritingMode::HorizontalTb,
             text_orientation: crate::css::TextOrientation::Mixed,
             decoration: fragment.decoration,
+            line_advance,
             relative_y: carried.1,
         });
         x += fragment.width;
@@ -37877,6 +37887,7 @@ fn outside_marker(
                 writing_mode: crate::css::WritingMode::HorizontalTb,
                 text_orientation: crate::css::TextOrientation::Mixed,
                 decoration: style.text_decoration,
+                line_advance: 0.0,
                 relative_y: 0.0,
             };
             let mut marker = anonymous_box(node, rect, vec![run], (font_size, style.cursor), 1.0);

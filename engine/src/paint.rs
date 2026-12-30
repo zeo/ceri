@@ -735,7 +735,7 @@ impl Canvas {
         clip: Option<crate::layout::Rect>,
     ) {
         let bounds = glyph_bounds(self.width, self.height, clip);
-        let tables = [color.red, color.green, color.blue].map(text_gamma_mask);
+        let tables = subpixel_masks(color);
         let no_masks = self.masks.is_empty();
         self.blend_subpixels_prepared(x, y, glyph, color, bounds, tables, no_masks);
     }
@@ -766,99 +766,37 @@ impl Canvas {
                 (x + col_end as i32) as u32,
                 (y + row_end as i32) as u32,
             );
-        let source = [color.red, color.green, color.blue].map(i32::from);
+        let source = [color.red, color.green, color.blue];
         let stride = self.width as usize * 4;
-        if unmasked {
-            let dst_left = (x + col_start as i32) as usize;
-            let dst_right = (x + col_end as i32) as usize;
-            let [t0, t1, t2] = tables;
-            let [sr, sg, sb] = source;
-            if color.alpha == 255 {
-                for row in row_start..row_end {
-                    let pixel_y = (y + row as i32) as usize;
-                    let row_pixels = &mut self.pixels[pixel_y * stride..(pixel_y + 1) * stride];
-                    let dst_row = &mut row_pixels.as_chunks_mut::<4>().0[dst_left..dst_right];
-                    let glyph_row = row * glyph.width;
-                    let src_row = glyph.coverage
-                        [(glyph_row + col_start) * 3..(glyph_row + col_end) * 3]
-                        .as_chunks::<3>()
-                        .0;
-                    for (dst, &[cr, cg, cb]) in dst_row.iter_mut().zip(src_row.iter()) {
-                        if (cr | cg | cb) == 0 {
-                            continue;
-                        }
-                        let m0 = i32::from(t0[usize::from(cr)]);
-                        let m1 = i32::from(t1[usize::from(cg)]);
-                        let m2 = i32::from(t2[usize::from(cb)]);
-                        if (m0 | m1 | m2) == 0 {
-                            continue;
-                        }
-                        let d0 = i32::from(dst[0]);
-                        let d1 = i32::from(dst[1]);
-                        let d2 = i32::from(dst[2]);
-                        dst[0] = (d0 + (((sr - d0) * m0) >> 5)) as u8;
-                        dst[1] = (d1 + (((sg - d1) * m1) >> 5)) as u8;
-                        dst[2] = (d2 + (((sb - d2) * m2) >> 5)) as u8;
-                    }
+        for row in row_start..row_end {
+            let pixel_y = (y + row as i32) as usize;
+            let glyph_row = row * glyph.width;
+            let src_row = glyph.coverage[(glyph_row + col_start) * 3..(glyph_row + col_end) * 3]
+                .as_chunks::<3>()
+                .0;
+            let left = (x + col_start as i32) as usize;
+            if unmasked {
+                let start = pixel_y * stride + left * 4;
+                let dst_row = self.pixels[start..start + src_row.len() * 4]
+                    .as_chunks_mut::<4>()
+                    .0;
+                for (dst, &coverage) in dst_row.iter_mut().zip(src_row) {
+                    blend_lcd(dst, source, coverage, tables, color.alpha);
                 }
             } else {
-                let alpha = i32::from(color.alpha) + 1;
-                for row in row_start..row_end {
-                    let pixel_y = (y + row as i32) as usize;
-                    let row_pixels = &mut self.pixels[pixel_y * stride..(pixel_y + 1) * stride];
-                    let dst_row = &mut row_pixels.as_chunks_mut::<4>().0[dst_left..dst_right];
-                    let glyph_row = row * glyph.width;
-                    let src_row = glyph.coverage
-                        [(glyph_row + col_start) * 3..(glyph_row + col_end) * 3]
-                        .as_chunks::<3>()
-                        .0;
-                    for (dst, &[cr, cg, cb]) in dst_row.iter_mut().zip(src_row.iter()) {
-                        if (cr | cg | cb) == 0 {
-                            continue;
-                        }
-                        let m0 = (i32::from(t0[usize::from(cr)]) * alpha) >> 8;
-                        let m1 = (i32::from(t1[usize::from(cg)]) * alpha) >> 8;
-                        let m2 = (i32::from(t2[usize::from(cb)]) * alpha) >> 8;
-                        if (m0 | m1 | m2) == 0 {
-                            continue;
-                        }
-                        let d0 = i32::from(dst[0]);
-                        let d1 = i32::from(dst[1]);
-                        let d2 = i32::from(dst[2]);
-                        dst[0] = (d0 + (((sr - d0) * m0) >> 5)) as u8;
-                        dst[1] = (d1 + (((sg - d1) * m1) >> 5)) as u8;
-                        dst[2] = (d2 + (((sb - d2) * m2) >> 5)) as u8;
-                    }
-                }
-            }
-            return;
-        }
-        for row in row_start..row_end {
-            let pixel_y = (y + row as i32) as u32;
-            let glyph_row = row * glyph.width;
-            for column in col_start..col_end {
-                let pixel_x = (x + column as i32) as u32;
-                let at = (glyph_row + column) * 3;
-                let mut masks = [0, 1, 2].map(|channel| {
-                    i32::from(tables[channel][usize::from(glyph.coverage[at + channel])])
-                });
-                if masks == [0; 3] {
-                    continue;
-                }
-                let alpha = color.scale_alpha(self.mask_at(pixel_x, pixel_y)).alpha;
-                if alpha == 0 {
-                    continue;
-                }
-                if alpha < 255 {
-                    let alpha = i32::from(alpha) + 1;
-                    masks = masks.map(|mask| (mask * alpha) >> 8);
-                }
-                let index = ((pixel_y * self.width + pixel_x) * 4) as usize;
-                for channel in 0..3 {
-                    let destination = i32::from(self.pixels[index + channel]);
-                    self.pixels[index + channel] = (destination
-                        + (((source[channel] - destination) * masks[channel]) >> 5))
-                        as u8;
+                for (i, &coverage) in src_row.iter().enumerate() {
+                    let px = left + i;
+                    let alpha = color
+                        .scale_alpha(self.mask_at(px as u32, pixel_y as u32))
+                        .alpha;
+                    let start = pixel_y * stride + px * 4;
+                    blend_lcd(
+                        &mut self.pixels[start..start + 4],
+                        source,
+                        coverage,
+                        tables,
+                        alpha,
+                    );
                 }
             }
         }
@@ -14697,6 +14635,7 @@ fn paint_media_controls(
             writing_mode: crate::css::WritingMode::HorizontalTb,
             text_orientation: crate::css::TextOrientation::Mixed,
             decoration: Default::default(),
+            line_advance: 0.0,
             relative_y: 0.0,
         };
         paint_text(canvas, &run, clip, (0.0, 0.0));
@@ -14788,6 +14727,7 @@ fn paint_captions(
             writing_mode: crate::css::WritingMode::HorizontalTb,
             text_orientation: crate::css::TextOrientation::Mixed,
             decoration: Default::default(),
+            line_advance: 0.0,
             relative_y: 0.0,
         };
         paint_text(canvas, &run, clip, (0.0, 0.0));
@@ -15922,7 +15862,7 @@ fn paint_text_shadow(
                     .ascent())
                 * scale,
         );
-        let pen = (run.x + at.0 - layer_shift.0) * scale;
+        let pen = ink_x(run, at.0, layer_shift.0, scale);
         let floats = [
             run.font_size.to_bits(),
             run.letter_spacing.to_bits(),
@@ -16923,6 +16863,7 @@ fn paint_emphasis_mark(
                 writing_mode: crate::css::WritingMode::HorizontalTb,
                 text_orientation: crate::css::TextOrientation::Mixed,
                 decoration: crate::css::TextDecoration::default(),
+                line_advance: 0.0,
                 relative_y: 0.0,
             };
             paint_glyphs_colored(canvas, &mark_run, color, clip, (0.0, 0.0), false);
@@ -17090,6 +17031,12 @@ fn paint_glyphs_colored(
 
 // blink holds positions in 1/64 device pixel layout units, so a half pixel is exact and rounds
 // up where float error would land just under it
+// quantize only the line origin so kerning and shaping retain their fractional advances
+fn ink_x(run: &TextRun, offset: f32, shift: f32, scale: f32) -> f32 {
+    let start = (run.x - run.line_advance) * scale;
+    (start * 64.0).floor() / 64.0 + (run.line_advance + offset - shift) * scale
+}
+
 fn layout_units(device: f32) -> f32 {
     (device * 64.0).round() / 64.0
 }
@@ -17177,7 +17124,7 @@ fn paint_outline_text_colored(
                 .ascent())
             * scale,
     );
-    let pen = (run.x + offset.0 - shift.0) * scale;
+    let pen = ink_x(run, offset.0, shift.0, scale);
     let device_clip = clip.map(|clip| Rect {
         x: (clip.x - shift.0) * scale,
         y: (clip.y - shift.1) * scale,
@@ -17218,8 +17165,7 @@ fn paint_outline_text_colored(
     let lcd = device_size <= 48.0;
     let no_planes = canvas.planes().is_empty();
     let no_masks = canvas.masks.is_empty();
-    let subpixel_tables = (lcd && canvas.opaque && no_planes)
-        .then(|| [color.red, color.green, color.blue].map(text_gamma_mask));
+    let subpixel_tables = (lcd && canvas.opaque && no_planes).then(|| subpixel_masks(color));
     let baseline_y = baseline.round() as i32;
     let has_clip = device_clip.is_some();
     let glyph_pad = device_size + stroke * scale + 4.0;
@@ -17329,18 +17275,41 @@ fn text_gamma(luminance: u8) -> &'static [u8; 256] {
 }
 
 // pre-quantized 0..=32 lcd16 blend masks for each luminance bucket
-fn text_gamma_mask(luminance: u8) -> &'static [u8; 256] {
-    static MASKS: std::sync::OnceLock<[[u8; 256]; 8]> = std::sync::OnceLock::new();
+fn subpixel_masks(color: Color) -> [&'static [u8; 256]; 3] {
+    // lcd glyphs use rgb565 coverage, with an extra bit for green
+    static MASKS: std::sync::OnceLock<[[u8; 256]; 16]> = std::sync::OnceLock::new();
     let masks = MASKS.get_or_init(|| {
         std::array::from_fn(|level| {
-            let table = text_gamma((level as u8) << 5);
-            std::array::from_fn(|i| {
-                let five = table[i] >> 3;
-                five + (five >> 4)
-            })
+            let table = text_gamma(((level % 8) as u8) << 5);
+            let shift = if level >= 8 { 2 } else { 3 };
+            let max = 255u16 >> shift;
+            table.map(|v| ((u16::from(v >> shift) * 255 + max / 2) / max) as u8)
         })
     });
-    &masks[usize::from(luminance >> 5)]
+    [
+        &masks[usize::from(color.red >> 5)],
+        &masks[8 + usize::from(color.green >> 5)],
+        &masks[usize::from(color.blue >> 5)],
+    ]
+}
+
+#[inline]
+fn blend_lcd(
+    dst: &mut [u8],
+    source: [u8; 3],
+    coverage: [u8; 3],
+    tables: [&[u8; 256]; 3],
+    alpha: u8,
+) {
+    if coverage == [0; 3] || alpha == 0 {
+        return;
+    }
+    let mul = |v: u8, m: u8| ((u16::from(v) * u16::from(m) + 127) / 255) as u8;
+    for c in 0..3 {
+        let mask = tables[c][usize::from(coverage[c])];
+        let m = if alpha == 255 { mask } else { mul(mask, alpha) };
+        dst[c] = mul(source[c], m) + mul(dst[c], 255 - m);
+    }
 }
 
 fn correcting_table(src: f32, (gamma, contrast): (f32, f32)) -> [u8; 256] {
@@ -18036,6 +18005,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn subpixel_text_uses_the_full_green_mask_and_preserves_opaque_destinations() {
+        let masks = subpixel_masks(Color::BLACK);
+        for coverage in 0..=255 {
+            let raw = u16::from(text_gamma(0)[coverage]);
+            let expected = [(raw >> 3) * 255, (raw >> 2) * 255, (raw >> 3) * 255];
+            let mut dst = [255; 4];
+            blend_lcd(&mut dst, [0; 3], [coverage as u8; 3], masks, 255);
+            for (i, max) in [31u16, 63, 31].into_iter().enumerate() {
+                assert_eq!(dst[i], 255 - ((expected[i] + max / 2) / max) as u8);
+            }
+            assert_eq!(dst[3], 255);
+        }
+        let mut dst = [15, 32, 63, 255];
+        blend_lcd(
+            &mut dst,
+            [255, 255, 255],
+            [255; 3],
+            subpixel_masks(Color::WHITE),
+            0,
+        );
+        assert_eq!(dst, [15, 32, 63, 255]);
+        blend_lcd(
+            &mut dst,
+            [255, 255, 255],
+            [255; 3],
+            subpixel_masks(Color::WHITE),
+            128,
+        );
+        assert_eq!(dst, [135, 144, 159, 255]);
     }
 
     #[test]
@@ -19228,6 +19229,7 @@ mod tests {
                     writing_mode: crate::css::WritingMode::HorizontalTb,
                     text_orientation: crate::css::TextOrientation::Mixed,
                     decoration: Default::default(),
+                    line_advance: 0.0,
                     relative_y: 0.0,
                 }],
                 control_value: None,
@@ -20200,6 +20202,7 @@ mod tests {
                     writing_mode: crate::css::WritingMode::HorizontalTb,
                     text_orientation: crate::css::TextOrientation::Mixed,
                     decoration: Default::default(),
+                    line_advance: 0.0,
                     relative_y: 0.0,
                 }],
                 control_value: None,
@@ -20391,6 +20394,7 @@ mod tests {
                         writing_mode: crate::css::WritingMode::HorizontalTb,
                         text_orientation: crate::css::TextOrientation::Mixed,
                         decoration: Default::default(),
+                        line_advance: 0.0,
                         relative_y: 0.0,
                     },
                     TextRun {
@@ -20410,6 +20414,7 @@ mod tests {
                         writing_mode: crate::css::WritingMode::HorizontalTb,
                         text_orientation: crate::css::TextOrientation::Mixed,
                         decoration: Default::default(),
+                        line_advance: 0.0,
                         relative_y: 0.0,
                     },
                 ],
