@@ -335,7 +335,7 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     const VIEW: Size = Size {
@@ -351,6 +351,7 @@ mod tests {
     struct Site {
         page: String,
         asked: Arc<Mutex<Vec<String>>>,
+        images: Option<Arc<(Mutex<bool>, Condvar)>>,
     }
 
     impl Site {
@@ -360,6 +361,7 @@ mod tests {
                     "<style>body {{ margin: 0 }}</style><script>let log = [];</script>{page}"
                 ),
                 asked: Arc::default(),
+                images: None,
             }
         }
 
@@ -391,6 +393,19 @@ mod tests {
             let path = request.url().path().to_string();
             let wait = url.split("ms=").nth(1).and_then(|ms| ms.parse().ok());
             self.asked.lock().unwrap().push(url);
+            if path != "/"
+                && let Some(images) = &self.images
+            {
+                let (ready, changed) = images.as_ref();
+                let (released, _) = changed
+                    .wait_timeout_while(ready.lock().unwrap(), Duration::from_secs(20), |open| {
+                        !*open
+                    })
+                    .unwrap();
+                if !*released {
+                    return Ok(None);
+                }
+            }
             std::thread::sleep(Duration::from_millis(wait.unwrap_or(0)));
             let (status, body) = match path.as_str() {
                 "/" => (200, self.page.clone().into_bytes()),
@@ -456,19 +471,22 @@ mod tests {
 
     #[test]
     fn a_page_goes_on_and_draws_while_its_pictures_are_on_their_way() {
-        let site = Site::new(
-            "<img id=pic src='/red.png?ms=300' style='display: block'>\
-             <img src='/red.png?ms=300' style='display: block'>\
-             <div style='width: 30px; height: 20px; background: url(/blue.png?ms=300)'></div>\
+        let mut site = Site::new(
+            "<img id=pic src='/red.png' style='display: block'>\
+             <img src='/red.png' style='display: block'>\
+             <div style='width: 30px; height: 20px; background: url(/blue.png)'></div>\
              <script>pic.onload = () => log.push('picture ' + pic.naturalWidth);
              onload = () => log.push('page'); setTimeout(() => log.push('timer'), 1);</script>",
         );
-        let started = Instant::now();
+        let images = Arc::new((Mutex::new(false), Condvar::new()));
+        site.images = Some(images.clone());
         let mut browser = site.open();
         browser.layout(VIEW).expect("a layout");
         settle(&mut browser, "log.join() === 'timer' && !pic.complete");
-        browser.layout(VIEW).expect("a layout");
-        assert!(started.elapsed() < Duration::from_millis(280));
+        assert_ne!(pixel(&browser, 5, 5), RED);
+        assert_ne!(pixel(&browser, 5, 45), BLUE);
+        *images.0.lock().unwrap() = true;
+        images.1.notify_all();
         settle(&mut browser, "log.join() === 'timer,picture 30,page'");
         let deadline = Instant::now() + Duration::from_secs(20);
         while pixel(&browser, 5, 45) != BLUE {
