@@ -70,6 +70,7 @@ mod intl;
 mod iterator_helpers;
 mod json;
 pub use leaving::LEAVE_QUESTION;
+pub use logins::LoginFieldKind;
 mod leaving;
 mod lookups;
 mod markup;
@@ -119,6 +120,7 @@ mod lexer;
 mod locale;
 mod locale_aliases;
 mod locale_data;
+mod logins;
 #[cfg(feature = "media")]
 mod media;
 #[cfg(not(feature = "media"))]
@@ -1766,6 +1768,8 @@ pub struct ScriptRuntime {
     // compiled inline on* attributes, keyed by their source so an edit recompiles
     attribute_handlers: HashMap<(NodeId, String), (String, Value)>,
     focused_element: Option<NodeId>,
+    // fields the user has typed a password in, whatever the page has turned them into since
+    password_fields: Vec<NodeId>,
     // the iframe whose window has the focus, or none for the page's
     focused_frame: Option<NodeId>,
     // the frame, or the page, whose document runs an editing command
@@ -3462,6 +3466,7 @@ impl ScriptRuntime {
             event_handlers: HashMap::default(),
             attribute_handlers: HashMap::default(),
             focused_element: None,
+            password_fields: Vec::new(),
             focused_frame: None,
             edited_frame: None,
             target_element: None,
@@ -5855,6 +5860,11 @@ impl ScriptRuntime {
             });
         }
         document.body().or_else(|| document.document_element())
+    }
+
+    pub(crate) fn focused_field(&self) -> Option<NodeId> {
+        self.focused_element
+            .filter(|&node| self.is_text_control(node))
     }
 
     pub(crate) fn focused_text_control(&self) -> bool {
@@ -19968,6 +19978,7 @@ impl ScriptRuntime {
             event_handlers: _,
             attribute_handlers: _,
             focused_element: _,
+            password_fields: _,
             focused_frame: _,
             edited_frame: _,
             target_element: _,

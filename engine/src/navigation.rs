@@ -32,6 +32,8 @@ mod inspector;
 pub(crate) mod isolation;
 use isolation::{Embedder, PagePolicy, RequestMode, ResponsePolicy};
 mod kept;
+mod logins;
+pub(crate) use logins::{FormPress, LoginStamp};
 mod menu;
 pub(crate) mod observe;
 mod opened;
@@ -6293,11 +6295,14 @@ impl Browser {
 
     // the address of the link the pointer is over
     pub(crate) fn hovered_link(&self) -> Option<String> {
-        let over = match self.hovered_in_frame {
-            Some((_, node)) => node,
-            None => self.hovered_node?,
-        };
-        self.page.as_ref()?.runtime.link_around(over)
+        self.page.as_ref()?.runtime.link_around(self.hovered()?)
+    }
+
+    fn hovered(&self) -> Option<NodeId> {
+        match self.hovered_in_frame {
+            Some((_, node)) => Some(node),
+            None => self.hovered_node,
+        }
     }
 
     pub(crate) fn hit_test_element(

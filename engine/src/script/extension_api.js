@@ -160,8 +160,9 @@
 
     const manifest = runtime.getManifest();
     if (manifest.permissions?.includes("privacy")) {
-        // the browser has no built-in password, payment or address store
-        function unavailableService(name) {
+        const keepsPasswords = method("privacy.keepsPasswords");
+        // the browser has no built-in payment or address store
+        function service(name) {
             function operation(method) {
                 return function(details, callback) {
                     const path = "privacy.services." + name + "." + method;
@@ -174,8 +175,9 @@
                             key !== "scope" && !(method === "set" && key === "value"))) {
                         throw new TypeError("Invalid arguments for " + path);
                     }
+                    const value = name === "passwordSavingEnabled" ? keepsPasswords : async () => false;
                     const result = read && !details.incognito
-                        ? Promise.resolve({ value: false, levelOfControl: "not_controllable" })
+                        ? value().then(value => ({ value, levelOfControl: "not_controllable" }))
                         : Promise.reject(new Error(read ? "Private settings are unavailable." : "This setting cannot be changed."));
                     if (!callback) return result;
                     result.then(callback, error => fail(path, callback, error));
@@ -185,7 +187,7 @@
         }
         const services = {};
         for (const name of ["autofillAddressEnabled", "autofillCreditCardEnabled", "passwordSavingEnabled"]) {
-            services[name] = unavailableService(name);
+            services[name] = service(name);
         }
         chrome.privacy = { services };
     }

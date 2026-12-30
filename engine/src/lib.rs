@@ -419,9 +419,9 @@ pub use host::{
     GpuShaderModule, GpuShaderSource, GpuStoreOp, GpuTexture, GpuTextureDescriptor,
     GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, HostGpu, HostImageDecoder,
     ImageDecodeOptions, ImageDecoderConfig, ImageTrackInfo, InputEvent, InputResult, KeyModifiers,
-    LiveAnnouncement, LivePoliteness, PointerButton, PointerMoves, PrintDocument, PrintOptions,
-    PrintPage, PrintProvider, RegionPress, SharedAccessibility, Toggle,
-    diff_accessibility_snapshots, encode_pdf,
+    LiveAnnouncement, LivePoliteness, LoginEvent, LoginField, LoginFill, LoginSent, PointerButton,
+    PointerMoves, PrintDocument, PrintOptions, PrintPage, PrintProvider, RegionPress,
+    SharedAccessibility, Toggle, diff_accessibility_snapshots, encode_pdf,
 };
 pub use image::{decode_base64, decode_rgba, icon_png, rasterize_icon};
 #[cfg(feature = "media")]
@@ -457,9 +457,9 @@ pub use presenter::{
     WindowD3d11Presenter, convert_nv12_to_bgra_cpu, convert_p010_to_bgra_cpu,
 };
 pub use script::{
-    ExtensionWorker, HostBridge, HostRuntimeInfo, LEAVE_QUESTION, NetworkRegex, NetworkRegexError,
-    ScriptError, ScriptRuntime, TimeZone, fetch_for_extension, fetch_for_extension_with_files,
-    seed_local_storage,
+    ExtensionWorker, HostBridge, HostRuntimeInfo, LEAVE_QUESTION, LoginFieldKind, NetworkRegex,
+    NetworkRegexError, ScriptError, ScriptRuntime, TimeZone, fetch_for_extension,
+    fetch_for_extension_with_files, seed_local_storage,
 };
 pub use sound::{AudioChunk, AudioInfo, AudioReader};
 pub use video::{

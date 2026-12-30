@@ -129,6 +129,9 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
     if has("idle") {
         commands.extend(["idle.queryState", "idle.setDetectionInterval"]);
     }
+    if has("privacy") {
+        commands.push("privacy.keepsPasswords");
+    }
     if has("declarativeNetRequest") || has("declarativeNetRequestWithHostAccess") {
         commands.extend([
             "declarativeNetRequest.getEnabledRulesets",

@@ -2860,7 +2860,7 @@ impl ScriptRuntime {
         Ok(self.renders(node, opacity, visibility))
     }
 
-    fn renders(&mut self, node: NodeId, opacity: bool, visibility: bool) -> bool {
+    pub(super) fn renders(&mut self, node: NodeId, opacity: bool, visibility: bool) -> bool {
         if let Some(found) = self.in_frame(node, |rt| rt.renders(node, opacity, visibility)) {
             return found;
         }

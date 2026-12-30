@@ -24,6 +24,7 @@ pub(crate) mod between;
 pub mod gpu;
 pub mod image_decoder;
 pub(crate) mod interrupt;
+mod logins;
 pub mod pdf;
 #[cfg(all(target_os = "windows", feature = "windowed"))]
 pub(crate) mod uia;
@@ -53,6 +54,7 @@ pub use gpu::{
 pub use image_decoder::{
     DecodedImageFrame, HostImageDecoder, ImageDecodeOptions, ImageDecoderConfig, ImageTrackInfo,
 };
+pub use logins::{LoginEvent, LoginField, LoginFill, LoginSent};
 pub use pdf::encode_pdf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -718,6 +720,8 @@ pub struct EngineHost {
     touch_prevented: bool,
     // the host has a video in a window of its own to close when the page lets go of it
     picture_in_picture: bool,
+    // for a host that keeps logins
+    logins: Option<logins::LoginWatch>,
 }
 
 #[derive(Clone, Copy)]
@@ -883,6 +887,8 @@ pub enum EngineWorkerEvent {
     // the next frame of a video in a window of its own, answered with
     // PictureInPictureAction::Shown to get another, or none once the window should close
     PictureInPicture(Option<crate::PictureInPictureFrame>),
+    // from a live worker told to watch for logins
+    Login(LoginEvent),
     // a live worker's page changed on its own and has a new frame to render
     Invalidated,
     // a live worker's own clock failed
@@ -926,6 +932,8 @@ pub(crate) enum EngineWorkerCommand {
     SetMuted {
         muted: bool,
     },
+    WatchLogins,
+    FillLogin(Box<LoginFill>),
     TrimMemory,
     DropKeptPages,
     QueryMetrics {
@@ -1291,6 +1299,15 @@ impl EngineWorker {
         let request_id = self.next_request();
         self.queue(EngineWorkerCommand::SetZoom { zoom })?;
         Ok(request_id)
+    }
+
+    // has the page's login forms told of as EngineWorkerEvent::Login from here on
+    pub fn watch_logins(&mut self) -> Result<(), String> {
+        self.queue(EngineWorkerCommand::WatchLogins)
+    }
+
+    pub fn fill_login(&mut self, fill: LoginFill) -> Result<(), String> {
+        self.queue(EngineWorkerCommand::FillLogin(Box::new(fill)))
     }
 
     pub fn set_muted(&mut self, muted: bool) -> Result<u64, String> {
@@ -2046,6 +2063,13 @@ fn run_live_engine_worker(
         {
             break;
         }
+        let logins = host.take_login_events();
+        if logins
+            .into_iter()
+            .any(|event| !send(EngineWorkerEvent::Login(event)))
+        {
+            break;
+        }
         let mut console_broken = false;
         for (level, message) in host.browser.take_console_logs() {
             if !send(EngineWorkerEvent::Console { level, message }) {
@@ -2469,6 +2493,16 @@ fn answer(
             host.set_zoom(zoom);
             return None;
         }
+        EngineWorkerCommand::WatchLogins => {
+            host.watch_logins();
+            return None;
+        }
+        EngineWorkerCommand::FillLogin(fill) => {
+            if let Err(error) = host.fill_login(*fill) {
+                return Some(EngineWorkerEvent::Failed(error));
+            }
+            return None;
+        }
         EngineWorkerCommand::SetMuted { muted } => {
             host.set_muted(muted);
             return None;
@@ -2635,6 +2669,7 @@ impl EngineHost {
             touch_tap_start: None,
             touch_prevented: false,
             picture_in_picture: false,
+            logins: None,
         }
     }
 
@@ -2685,6 +2720,7 @@ impl EngineHost {
         self.active_touches.clear();
         self.touch_tap_start = None;
         self.touch_prevented = false;
+        self.leave_login();
         let status = self.browser.navigate(url)?;
         self.browser.sample_transitions(self.viewport)?;
         self.dirty = true;
@@ -2710,6 +2746,7 @@ impl EngineHost {
         self.active_touches.clear();
         self.touch_tap_start = None;
         self.touch_prevented = false;
+        self.leave_login();
         let handled = self.browser.go(delta)?;
         self.dirty |= handled;
         Ok(handled)
@@ -2740,6 +2777,7 @@ impl EngineHost {
         self.active_touches.clear();
         self.touch_tap_start = None;
         self.touch_prevented = false;
+        self.leave_login();
         let status = self.browser.reload()?;
         self.browser.sample_transitions(self.viewport)?;
         self.dirty = true;
@@ -2824,6 +2862,7 @@ impl EngineHost {
     }
 
     pub fn input(&mut self, event: InputEvent) -> Result<InputResult, NavigationError> {
+        self.notice_login(&event);
         self.pump_workers()?;
         // a window that takes a press or a key has the focus, told so or not
         if matches!(

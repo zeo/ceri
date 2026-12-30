@@ -196,6 +196,38 @@ impl ScriptRuntime {
         Ok(true)
     }
 
+    // puts a whole text into a field that need not have the focus, as the user has the browser do
+    pub(super) fn fill_field(&mut self, node: NodeId, text: &str) -> Result<(), ScriptError> {
+        if self.is_disabled(node) || self.is_readonly(node) {
+            return Ok(());
+        }
+        let input_type = "insertReplacementText";
+        let before = self.field_state(node);
+        let text = self.fit_text(node, (0, utf16_len(&before.value)), text);
+        if text == before.value {
+            return Ok(());
+        }
+        let caret = utf16_len(&text);
+        let history = self.edit_history.entry(node).or_default();
+        history.record(before, input_type);
+        history.last = Some(LastEdit {
+            value: text.clone(),
+            caret,
+            input_type,
+        });
+        let selection = TextSelection {
+            start: caret,
+            end: caret,
+            direction: SelectionDirection::None,
+        };
+        self.set_field_state(node, text.clone(), selection);
+        self.uncommitted.remove(&node);
+        self.fire_input_event(node, "input", input_type, &text)?;
+        self.drain_microtasks()?;
+        self.dispatch_event(node, "change")?;
+        self.drain_microtasks()
+    }
+
     // a drop on a field puts its text in at the point and leaves it selected
     pub(super) fn drop_text(
         &mut self,

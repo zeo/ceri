@@ -238,6 +238,10 @@ impl CommandRouter for Host {
                 assert_eq!(call.payload, "null");
                 reply.send(Ok("null".into()));
             }
+            "privacy.keepsPasswords" => {
+                assert_eq!(call.payload, "null");
+                reply.send(Ok("true".into()));
+            }
             "permissions.getAll" => {
                 assert_eq!(call.payload, "null");
                 reply.send(Ok(
@@ -1988,7 +1992,7 @@ fn permissions_use_host_answers_and_dispatch_changes_without_storage() {
 }
 
 #[test]
-fn privacy_settings_report_the_absence_of_builtin_autofill_only_with_permission() {
+fn privacy_settings_tell_what_the_browser_fills_in_only_with_permission() {
     let code = r#"
         chrome.runtime.onMessage.addListener(async () => {
             if (!chrome.privacy) return typeof browser.privacy;
@@ -2024,22 +2028,14 @@ fn privacy_settings_report_the_absence_of_builtin_autofill_only_with_permission(
         )
         .unwrap();
         message(&mut worker, 1, "read");
-        let value = if allowed {
-            json!(vec![
-                json!([
-                    false,
-                    "not_controllable",
-                    true,
-                    true,
-                    true,
-                    false,
-                    true
-                ]);
-                3
-            ])
-        } else {
-            json!("undefined")
-        };
+        let value =
+            if allowed {
+                json!([false, false, true].map(|value| {
+                    json!([value, "not_controllable", true, true, true, false, true])
+                }))
+            } else {
+                json!("undefined")
+            };
         assert_eq!(host.responses.take(), [json!({"id":1,"value":value})]);
     }
 }
