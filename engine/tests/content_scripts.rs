@@ -486,6 +486,51 @@ fn an_https_frame_also_needs_secure_ancestors() {
 }
 
 #[test]
+fn a_content_script_uses_the_documents_time_zone_and_language() {
+    struct Zone;
+    impl ceri_engine::TimeZone for Zone {
+        fn offset_minutes(&self, t: f64) -> i32 {
+            if t < 1_777_000_000_000.0 { 120 } else { 180 }
+        }
+    }
+    const CLOCK: &str = "[new Date(1768998852000).getTimezoneOffset(),new Date(1784637252000).getTimezoneOffset(),navigator.language].join(',')";
+    for local in [true, false] {
+        let scripts = Arc::new(Scripts {
+            revision: AtomicU64::new(1),
+            entries: |_| {
+                vec![script(
+                    PACKAGE,
+                    ScriptTiming::End,
+                    &format!("document.body.dataset.clock = {CLOCK}"),
+                )]
+            },
+        });
+        let mut browser =
+            Browser::with_resource_provider(Default::default(), Rc::new(Site("<body>")))
+                .with_web_mode(true)
+                .with_locale("en-GB".to_string())
+                .with_content_scripts(scripts);
+        if local {
+            browser = browser.with_time_zone(Rc::new(Zone));
+        }
+        browser.navigate("https://example.test/").unwrap();
+        browser.advance_time(16).unwrap();
+        let wanted = if local {
+            "-120,-180,en-GB"
+        } else {
+            "0,0,en-GB"
+        };
+        assert_eq!(browser.evaluate_script(CLOCK).unwrap(), wanted);
+        assert_eq!(
+            browser
+                .evaluate_script("document.body.dataset.clock")
+                .unwrap(),
+            wanted
+        );
+    }
+}
+
+#[test]
 fn the_document_worker_and_isolated_world_use_the_final_requests_user_agent() {
     use ceri_engine::{ResourceRequest, ResourceResponse};
     use std::collections::BTreeMap;

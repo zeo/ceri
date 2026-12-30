@@ -189,6 +189,10 @@ impl TimeZone for DesktopTimeZone {
     fn name(&self, utc_milliseconds: f64) -> Option<String> {
         platform::zone_name(utc_milliseconds)
     }
+
+    fn worker_copy(&self) -> Option<Box<dyn TimeZone + Send>> {
+        Some(Box::new(Self))
+    }
 }
 
 // the user's region setting as a BCP 47 tag, so Intl formats dates and numbers the way the OS does

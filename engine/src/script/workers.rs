@@ -621,6 +621,8 @@ impl WorkerScope {
 // what a new thread needs to become a worker
 struct WorkerStart {
     user_agent: Arc<str>,
+    time_zone: Option<Box<dyn dates::TimeZone + Send>>,
+    locale: String,
     url: AppUrl,
     // the script when the page already held it, in a blob: or data: URL
     body: Option<Vec<u8>>,
@@ -737,6 +739,11 @@ impl WorkerStart {
         runtime.worker_sender = Some(self.parent);
         runtime.worker_script_type = Some(self.script_type);
         runtime.user_agent = self.user_agent;
+        if let Some(zone) = self.time_zone {
+            let zone: Box<dyn dates::TimeZone> = zone;
+            runtime.set_time_zone(Rc::from(zone));
+        }
+        runtime.set_locale(self.locale);
         if self.web_mode {
             runtime.set_web_policy(self.policy, self.secure_context);
         } else {
@@ -885,6 +892,8 @@ impl ScriptRuntime {
             body => {
                 let start = WorkerStart {
                     user_agent: self.user_agent.clone(),
+                    time_zone: self.time_zone.worker_copy(),
+                    locale: self.locale.clone(),
                     url,
                     body: body.flatten(),
                     address,
@@ -1446,6 +1455,44 @@ mod tests {
         step(&mut runtime, |runtime| runtime.logs().len() >= lines);
         let logs = runtime.logs().to_vec();
         (runtime, logs)
+    }
+
+    #[test]
+    fn workers_use_the_callers_portable_clock_and_language() {
+        struct Zone;
+        impl dates::TimeZone for Zone {
+            fn offset_minutes(&self, t: f64) -> i32 {
+                if t < 1_777_000_000_000.0 { 120 } else { 180 }
+            }
+            fn worker_copy(&self) -> Option<Box<dyn dates::TimeZone + Send>> {
+                Some(Box::new(Self))
+            }
+        }
+        for local in [true, false] {
+            let mut resources = ResourceBundle::default();
+            resources.insert("/clock.js","text/javascript",b"postMessage([new Date(1768998852000).getTimezoneOffset(),new Date(1784637252000).getTimezoneOffset(),navigator.language].join(','))".to_vec()).unwrap();
+            let document = Rc::new(RefCell::new(Document::parse("<p></p>").unwrap()));
+            let mut runtime = ScriptRuntime::with_resources(
+                document,
+                resources,
+                AppUrl::parse("https://app.ceri.invalid/").unwrap(),
+            );
+            runtime.set_locale("en-GB".to_string());
+            if local {
+                runtime.set_time_zone(Rc::new(Zone));
+            }
+            runtime.follow_real_time();
+            runtime.execute("const clock = new Worker('/clock.js'); clock.onmessage = e => console.log(e.data)").unwrap();
+            step(&mut runtime, |rt| !rt.logs().is_empty());
+            assert_eq!(
+                runtime.logs(),
+                [if local {
+                    "-120,-180,en-GB"
+                } else {
+                    "0,0,en-GB"
+                }]
+            );
+        }
     }
 
     #[test]

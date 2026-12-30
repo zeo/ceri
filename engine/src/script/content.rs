@@ -609,6 +609,8 @@ impl ScriptRuntime {
             self.storage_handles.1.clone(),
             None,
         ));
+        world.set_time_zone(self.time_zone.clone());
+        world.set_locale(self.locale.clone());
         world.content_provider = Some(provider.clone());
         world.content_revision = revision;
         if self.web_mode {

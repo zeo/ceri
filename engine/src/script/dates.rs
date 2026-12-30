@@ -21,6 +21,11 @@ pub trait TimeZone {
     fn name(&self, _utc_milliseconds: f64) -> Option<String> {
         None
     }
+
+    // a worker owns its clock on another thread, embedders without a portable clock keep utc there
+    fn worker_copy(&self) -> Option<Box<dyn TimeZone + Send>> {
+        None
+    }
 }
 
 pub(super) struct Utc;
