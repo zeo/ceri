@@ -159,6 +159,36 @@
     }
 
     const manifest = runtime.getManifest();
+    if (manifest.permissions?.includes("privacy")) {
+        // the browser has no built-in password, payment or address store
+        function unavailableService(name) {
+            function operation(method) {
+                return function(details, callback) {
+                    const path = "privacy.services." + name + "." + method;
+                    const read = method === "get";
+                    if (arguments.length > 2 || !details || typeof details !== "object" || Array.isArray(details) ||
+                        (callback != null && typeof callback !== "function") ||
+                        (read && details.incognito != null && typeof details.incognito !== "boolean") ||
+                        (method === "set" && typeof details.value !== "boolean") ||
+                        Object.keys(details).some(key => read ? key !== "incognito" :
+                            key !== "scope" && !(method === "set" && key === "value"))) {
+                        throw new TypeError("Invalid arguments for " + path);
+                    }
+                    const result = read && !details.incognito
+                        ? Promise.resolve({ value: false, levelOfControl: "not_controllable" })
+                        : Promise.reject(new Error(read ? "Private settings are unavailable." : "This setting cannot be changed."));
+                    if (!callback) return result;
+                    result.then(callback, error => fail(path, callback, error));
+                };
+            }
+            return { get: operation("get"), set: operation("set"), clear: operation("clear"), onChange: event(new Set()) };
+        }
+        const services = {};
+        for (const name of ["autofillAddressEnabled", "autofillCreditCardEnabled", "passwordSavingEnabled"]) {
+            services[name] = unavailableService(name);
+        }
+        chrome.privacy = { services };
+    }
     chrome.management = {
         getSelf(...args) {
             const callback = args[0];

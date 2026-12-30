@@ -1935,6 +1935,63 @@ fn permissions_use_host_answers_and_dispatch_changes_without_storage() {
 }
 
 #[test]
+fn privacy_settings_report_the_absence_of_builtin_autofill_only_with_permission() {
+    let code = r#"
+        chrome.runtime.onMessage.addListener(async () => {
+            if (!chrome.privacy) return typeof browser.privacy;
+            const names=["autofillAddressEnabled","autofillCreditCardEnabled","passwordSavingEnabled"];
+            const results=[];
+            for(const name of names){
+                const setting=browser.privacy.services[name];
+                const value=await setting.get({});
+                const details=await new Promise(resolve=>setting.get({incognito:false},resolve));
+                const denied=await setting.set({value:true}).then(()=>false,()=>true);
+                const failed=await new Promise(resolve=>setting.clear({},()=>resolve(!!chrome.runtime.lastError)));
+                const listener=()=>{};
+                setting.onChange.addListener(listener);
+                const added=setting.onChange.hasListener(listener);
+                setting.onChange.removeListener(listener);
+                let missing=false;
+                try{setting.get()}catch(e){missing=e instanceof TypeError}
+                results.push([value.value,details.levelOfControl,denied,failed,added,setting.onChange.hasListeners(),missing]);
+            }
+            return results;
+        });
+    "#;
+    for allowed in [false, true] {
+        let permissions = if allowed {
+            json!(["privacy"])
+        } else {
+            json!([])
+        };
+        let (mut worker, host) = start(
+            &[("worker.js", code)],
+            false,
+            json!({"permissions":permissions}),
+        )
+        .unwrap();
+        message(&mut worker, 1, "read");
+        let value = if allowed {
+            json!(vec![
+                json!([
+                    false,
+                    "not_controllable",
+                    true,
+                    true,
+                    true,
+                    false,
+                    true
+                ]);
+                3
+            ])
+        } else {
+            json!("undefined")
+        };
+        assert_eq!(host.responses.take(), [json!({"id":1,"value":value})]);
+    }
+}
+
+#[test]
 fn workers_share_extension_namespaces_and_only_get_declared_alarms() {
     let (mut worker,host)=classic(
         "browser.runtime.onMessage.addListener((_, __, reply) => reply([
