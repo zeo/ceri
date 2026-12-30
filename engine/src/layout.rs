@@ -24564,7 +24564,10 @@ fn grid_item_width_contribution(
         _ => false,
     };
     let floor = if need.floor {
-        let scrolls = item.style.overflow_axes()[0] != Overflow::Visible;
+        let scrolls = !matches!(
+            item.style.overflow_axes()[0],
+            Overflow::Visible | Overflow::Clip
+        );
         let own = item.style.min_width.resolve(content_width, font_size);
         match own {
             _ if preferred => get_min(cache),
@@ -24601,7 +24604,10 @@ fn grid_item_row_contribution(
         .map_or(0.0, |layout| layout.rect.height)
         + margins;
     let own = item.style.height;
-    let scrolls = item.style.overflow_axes()[1] != Overflow::Visible;
+    let scrolls = !matches!(
+        item.style.overflow_axes()[1],
+        Overflow::Visible | Overflow::Clip
+    );
     let minimum = if (item.style.min_height != Length::Auto || scrolls || !need.content_floor)
         && (own == Length::Auto || own.has_percent())
     {
@@ -29790,6 +29796,29 @@ fn input_type(element: &Element) -> String {
     )
 }
 
+fn compressible_control(node: Subject<'_>) -> bool {
+    match node.name() {
+        "input" => node.element().is_some_and(|element| {
+            !matches!(
+                input_type(element).as_str(),
+                "button"
+                    | "submit"
+                    | "reset"
+                    | "color"
+                    | "date"
+                    | "datetime-local"
+                    | "time"
+                    | "month"
+                    | "week"
+                    | "hidden"
+                    | "image"
+            )
+        }),
+        "select" | "textarea" | "meter" | "progress" => true,
+        _ => false,
+    }
+}
+
 fn control_type(node: Subject<'_>, style_state: &StyleState) -> Option<ControlType> {
     let element = node.element()?;
     Some(match element.name.as_str() {
@@ -30471,12 +30500,15 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     let beside_bar = |width: f32| {
         bounded(width + measured_scrollbar(node, stylesheet, &style, font_size, style_state))
     };
-    if minimum
-        && !definite
-        && node.replaced(&style)
-        && (style.width.has_percent() || style.max_width.has_percent())
-    {
-        return extras + bounded(0.0);
+    if minimum {
+        let replaced = !definite
+            && node.replaced(&style)
+            && (style.width.has_percent() || style.max_width.has_percent());
+        let field =
+            (!definite || !own_width) && style.width.has_percent() && compressible_control(node);
+        if replaced || field {
+            return extras + bounded(0.0);
+        }
     }
     if matches!(style.display, Display::Table | Display::InlineTable) {
         return margin.left
@@ -30551,7 +30583,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     }
     if let (Some(width), _) = control_content_size(node, &style, font_size, style_state) {
         if style.natural.is_none() {
-            return extras + width;
+            return extras + bounded(width);
         }
         return extras + bounded(constrained(width));
     }
@@ -42305,6 +42337,68 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn percentage_fields_leave_room_for_their_flex_and_grid_neighbors() {
+        let sheet = Stylesheet::parse(
+            "div { width:200px; gap:8px; grid-template-columns:1fr auto }
+             input, select { box-sizing:border-box; width:100%; margin:0 }
+             button { width:80px; flex:none }",
+        )
+        .unwrap();
+        for display in ["flex", "grid"] {
+            for (field, width) in [
+                ("<input>", 112.0),
+                ("<input type=search>", 112.0),
+                ("<input type=number>", 112.0),
+                ("<input type=range>", 112.0),
+                ("<input type=file>", 112.0),
+                (
+                    "<select><option>MMMMMMMMMMMMMMMMMMMM</option></select>",
+                    112.0,
+                ),
+                ("<input style='min-width:140px'>", 140.0),
+                ("<input size=60 style='width:150px'>", 150.0),
+            ] {
+                let doc = Document::parse_markup(&format!(
+                    "<div id=row style='display:{display}'>{field}<button id=action>Search</button></div>"
+                )).unwrap();
+                let tree = layout(
+                    &doc,
+                    &sheet,
+                    Size {
+                        width: 400.0,
+                        height: 100.0,
+                    },
+                );
+                let index = tree.box_index();
+                let x = |id| index[&doc.find_element_by_id(id).unwrap()][0].rect.x;
+                assert_eq!(x("action") - x("row"), width + 8.0, "{display} {field}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_max_width_bounds_the_track_of_a_centered_field() {
+        let doc = Document::parse_markup("<div id=row><input id=field></div>").unwrap();
+        let sheet = Stylesheet::parse(
+            "div { width:64px; display:grid; place-items:center }
+            input { max-width:44px; box-sizing:border-box }",
+        )
+        .unwrap();
+        let tree = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 300.0,
+                height: 100.0,
+            },
+        );
+        let index = tree.box_index();
+        let rect = |id| index[&doc.find_element_by_id(id).unwrap()][0].rect;
+        assert_eq!(rect("field").width, 44.0);
+        assert_eq!(rect("field").x - rect("row").x, 10.0);
     }
 
     #[test]
