@@ -816,10 +816,10 @@ fn worker_globals_are_isolated_from_pages_and_host_commands() {
         "const denied = fn => { try { fn(); return false; } catch { return true; } };
          const exposed = ['window', 'document', 'localStorage', 'sessionStorage', 'ceri',
                           'Worker', 'WebSocket', 'XMLHttpRequest', 'postMessage', 'close',
-                          'indexedDB', 'caches', 'WebAssembly', 'showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']
+                          'caches', 'WebAssembly', 'showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']
              .filter(name => typeof globalThis[name] !== 'undefined');
          chrome.runtime.onMessage.addListener((message, sender, reply) => reply([
-             self === globalThis, exposed, typeof navigator.storage, typeof chrome.storage,
+             self === globalThis, exposed, typeof indexedDB.open, typeof navigator.storage, typeof chrome.storage,
              typeof chrome.action, chrome.runtime.id, chrome.runtime.getManifest().name,
              chrome.runtime.getURL('/ui/color.png'), denied(() => eval('1')), denied(() => new Function(''))
          ]));",
@@ -828,7 +828,7 @@ fn worker_globals_are_isolated_from_pages_and_host_commands() {
     assert_eq!(
         host.responses.take(),
         [json!({"id": 1, "value": [
-            true, [], "undefined", "undefined", "undefined", ID, "Colors", format!("chrome-extension://{ID}/ui/color.png"), true, true
+            true, [], "function", "undefined", "undefined", "undefined", ID, "Colors", format!("chrome-extension://{ID}/ui/color.png"), true, true
         ]})]
     );
 }

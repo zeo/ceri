@@ -674,7 +674,7 @@ impl DatabaseData {
             .cloned()
     }
 
-    fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         self.stores.iter().map(|store| store.borrow().bytes).sum()
     }
 }
@@ -837,12 +837,16 @@ impl Core {
         self.log.borrow_mut().push(undo);
     }
 
-    pub(super) fn commit(&self) {
+    pub(super) fn changed(&self) -> bool {
+        !self.log.borrow().is_empty()
+    }
+
+    pub(super) fn commit(&self, local: bool) {
         if self.finished.replace(true) {
             return;
         }
         let log = self.log.take();
-        if log.is_empty() {
+        if !local || log.is_empty() {
             return;
         }
         let mut database = self.database.borrow_mut();
@@ -1353,7 +1357,7 @@ fn read_path(reader: &mut StorageReader<'_>) -> io::Result<Option<KeyPath>> {
 }
 
 // none for a database whose first upgrade has not committed
-fn encode_database(database: &DatabaseData) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn encode_database(database: &DatabaseData) -> io::Result<Option<Vec<u8>>> {
     if database.version == 0 {
         return Ok(None);
     }
@@ -1386,7 +1390,7 @@ fn encode_database(database: &DatabaseData) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(writer.bytes))
 }
 
-fn decode_database(bytes: &[u8]) -> io::Result<DatabaseRef> {
+pub(super) fn decode_database(bytes: &[u8]) -> io::Result<DatabaseRef> {
     let mut reader = StorageReader::new(bytes);
     if reader.take(FILE_MAGIC.len())? != FILE_MAGIC || reader.read_u32()? != FILE_VERSION {
         return Err(storage_invalid("not a database file of this version"));

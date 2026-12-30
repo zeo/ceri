@@ -228,6 +228,7 @@ impl ExtensionWorker {
             name,
             "message"
                 | super::broadcast::EXTENSION_EVENT
+                | "extension.database"
                 | "port"
                 | "changed"
                 | "installed"
@@ -554,7 +555,6 @@ pub(super) fn hidden_in_extension(name: &str) -> bool {
         || matches!(
             name,
             "WebAssembly"
-                | "indexedDB"
                 | "caches"
                 | "Worker"
                 | "FileReaderSync"

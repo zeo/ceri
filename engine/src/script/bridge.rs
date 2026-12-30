@@ -385,6 +385,9 @@ impl ScriptRuntime {
     pub fn dispatch_host_event(&mut self, name: &str, payload: &str) -> Result<usize, ScriptError> {
         let _heap = super::heap::enter(self.heap_id);
         let _profile = crate::profile::scope("script: host event");
+        if self.is_extension() && name == "extension.database" {
+            return self.database_notice(payload);
+        }
         if name == super::broadcast::EXTENSION_EVENT
             && (self.extension_page || self.extension_scripts.is_some())
         {

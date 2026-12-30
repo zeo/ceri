@@ -1,6 +1,7 @@
 // indexeddb: the objects script sees, their transactions and the task that runs their requests
 
 mod data;
+mod extension;
 
 use super::events::ListenerTarget;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, new_object};
@@ -487,6 +488,7 @@ struct Open {
 
 #[derive(Default)]
 pub(super) struct IndexedDb {
+    remote: Option<Box<extension::Remote>>,
     transactions: Vec<Rc<TransactionState>>,
     // made in the running task, and active until it ends
     fresh: Vec<Rc<TransactionState>>,
@@ -501,6 +503,11 @@ pub(super) struct IndexedDb {
 
 impl IndexedDb {
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        if let Some(remote) = &self.remote {
+            for (promise, _) in &remote.lists {
+                tracer.trace_promise(promise);
+            }
+        }
         for transaction in self.transactions.iter().chain(&self.fresh) {
             trace_transaction(transaction, tracer);
         }
@@ -528,7 +535,10 @@ impl IndexedDb {
 
     // whether requests or transactions are under way
     pub(super) fn is_busy(&self) -> bool {
-        !self.transactions.is_empty() || !self.opens.is_empty() || self.is_asked_to_close()
+        !self.transactions.is_empty()
+            || !self.opens.is_empty()
+            || self.is_asked_to_close()
+            || self.remote.as_ref().is_some_and(|remote| remote.pending())
     }
 
     // whether another page wants a newer version of a database this one has open
@@ -742,6 +752,19 @@ impl ScriptRuntime {
         }
     }
 
+    fn idb_database_list(&self, entries: Vec<(String, u64)>) -> Value {
+        let entries = entries
+            .into_iter()
+            .map(|(name, version)| {
+                self.object_from_entries(vec![
+                    ("name".to_string(), Value::String(name.into())),
+                    ("version".to_string(), Value::Number(version as f64)),
+                ])
+            })
+            .collect();
+        Self::new_array(entries)
+    }
+
     fn call_idb_factory(
         &mut self,
         storage: &StorageHandle,
@@ -755,6 +778,12 @@ impl ScriptRuntime {
                 Ok(Value::Number(f64::from(one.cmp(&other) as i8)))
             }
             "databases" => {
+                if let Some(remote) = &mut self.indexed_db.remote {
+                    let promise = Self::pending_promise();
+                    remote.list(self.bridge.as_ref().unwrap(), promise.clone());
+                    self.schedule_indexed_db();
+                    return Ok(Value::Promise(promise));
+                }
                 let entries: Vec<(String, u64)> = storage
                     .borrow()
                     .databases
@@ -763,18 +792,8 @@ impl ScriptRuntime {
                     .map(|(name, database)| (name.clone(), database.borrow().version))
                     .filter(|&(_, version)| version > 0)
                     .collect();
-                let entries = entries
-                    .into_iter()
-                    .map(|(name, version)| {
-                        self.object_from_entries(vec![
-                            ("name".to_string(), Value::String(name.into())),
-                            ("version".to_string(), Value::Number(version as f64)),
-                        ])
-                    })
-                    .collect();
-                Ok(Value::Promise(
-                    self.fulfilled_promise(Self::new_array(entries)),
-                ))
+                let values = self.idb_database_list(entries);
+                Ok(Value::Promise(self.fulfilled_promise(values)))
             }
             _ => {
                 let deletes = name == "deleteDatabase";
@@ -1924,7 +1943,7 @@ impl ScriptRuntime {
 
     // one turn for each notice, transaction and open request; false when all of them wait
     fn step_indexed_db(&mut self) -> Result<bool, ScriptError> {
-        let mut moved = false;
+        let mut moved = self.remote_database_lists();
         self.indexed_db
             .connections
             .retain(|connection| connection.strong_count() > 0);
@@ -1960,6 +1979,7 @@ impl ScriptRuntime {
         for ticket in waiting {
             moved |= self.step_idb_open(&ticket)?;
         }
+        self.release_databases();
         Ok(moved)
     }
 
@@ -2022,9 +2042,30 @@ impl ScriptRuntime {
         if !matches!(phase, Phase::Inactive | Phase::Committing) || !transaction.core.can_run() {
             return Ok(false);
         }
+        if let Some(remote) = &mut self.indexed_db.remote {
+            match remote.begin(self.bridge.as_ref().unwrap(), transaction) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(error) => {
+                    self.idb_abort(transaction, exception(error));
+                    return Ok(true);
+                }
+            }
+        }
         let queued = transaction.queue.borrow_mut().pop_front();
         let Some(Queued { request, operation }) = queued else {
-            transaction.core.commit();
+            if let Some(remote) = &mut self.indexed_db.remote {
+                transaction.phase.set(Phase::Committing);
+                match remote.commit(self.bridge.as_ref().unwrap(), transaction) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(error) => {
+                        self.idb_abort(transaction, exception(error));
+                        return Ok(true);
+                    }
+                }
+            }
+            transaction.core.commit(self.indexed_db.remote.is_none());
             self.idb_end(transaction, "complete")?;
             return Ok(true);
         };
@@ -2075,6 +2116,9 @@ impl ScriptRuntime {
         transaction: &Rc<TransactionState>,
         event_type: &str,
     ) -> Result<(), ScriptError> {
+        if let Some(remote) = &mut self.indexed_db.remote {
+            remote.finish(self.bridge.as_ref().unwrap(), transaction);
+        }
         transaction.phase.set(Phase::Finished);
         let connection = &transaction.connection;
         connection.live.set(connection.live.get().saturating_sub(1));
@@ -2103,6 +2147,9 @@ impl ScriptRuntime {
             OpenPhase::Waiting => {
                 if !storage.borrow_mut().databases.is_turn(&name, ticket) {
                     return Ok(false);
+                }
+                if let Some(moved) = self.poll_database_open(index)? {
+                    return Ok(moved);
                 }
                 let database = storage.borrow().databases.open.get(&name).cloned();
                 if deletes && database.is_none() {
@@ -2169,16 +2216,22 @@ impl ScriptRuntime {
                     self.idb_version_event("blocked", request.target, old, new)?;
                     return Ok(true);
                 }
+                if let Some(moved) = self.poll_database_open(index)? {
+                    return Ok(moved);
+                }
                 let Some(new) = new else {
                     {
                         let mut storage = storage.borrow_mut();
                         storage.databases.open.remove(&name);
-                        storage.databases.deleted.borrow_mut().push(name);
+                        if self.indexed_db.remote.is_none() {
+                            storage.databases.deleted.borrow_mut().push(name);
+                        }
                     }
                     self.idb_finish_open(index, Ok(Value::Undefined));
                     self.idb_version_event("success", request.target, old, None)?;
                     return Ok(true);
                 };
+                let database = storage.borrow().databases.open[&name].clone();
                 let connection = self.idb_connect(&database);
                 let transaction = self.idb_transaction(
                     &connection,
@@ -2186,6 +2239,9 @@ impl ScriptRuntime {
                     Vec::new(),
                     "default".to_string(),
                 );
+                if let Some(remote) = &mut self.indexed_db.remote {
+                    remote.begin_upgrade(&transaction);
+                }
                 transaction.core.change(Change::Version(new));
                 connection.version.set(new);
                 *connection.upgrade.borrow_mut() = Rc::downgrade(&transaction);

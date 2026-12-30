@@ -516,6 +516,7 @@ impl ScriptRuntime {
         &mut self,
         tab_id: Option<u64>,
     ) -> Result<(), ScriptError> {
+        self.enable_extension_databases();
         let _heap = heap::enter(self.heap_id);
         let install = self.eval_script_value(include_str!("extension_api.js"))?;
         let os = match std::env::consts::OS {
