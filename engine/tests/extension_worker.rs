@@ -300,6 +300,83 @@ fn message(worker: &mut ExtensionWorker, id: u64, message: &str) {
 }
 
 #[test]
+fn web_requests_only_notify_matching_listeners_with_their_requested_fields() {
+    let source = r#"
+        const api=browser.webRequest;
+        const log=[];
+        if (api) {
+            const event=api.onCompleted;
+            const onAll=info=>log.push([info.tabId,typeof info.responseHeaders]);
+            event.addListener(onAll,{urls:["<all_urls>"]});
+            const specific = {urls:["*://*.media.test/img/*/icon*size=2"],tabId:12,windowId:1,types:["image"]};
+            event.addListener(info=>log.push(info.responseHeaders[0].value),specific,
+                [api.OnCompletedOptions.RESPONSE_HEADERS]);
+            specific.types.length=0;
+            event.addListener(info=>log.push("wrong host"),{urls:["https://notmedia.test/*"]});
+            for(const bad of [{urls:[12]},{tabs:[],urls:["<all_urls>"]},{types:["unknown"],urls:["*://*/*"]}]) {
+                try {event.addListener(()=>{},bad);} catch(e) {log.push("bad");}
+            }
+            try { api.onBeforeRequest.addListener(()=>{}, {urls:["<all_urls>"]},["blocking"]); }
+            catch(e) {log.push("readonly");}
+            api.onErrorOccurred.addListener(onAll,{urls:["https://*.media.test/*"]});
+            api.onErrorOccurred.removeListener(onAll);
+        }
+        chrome.runtime.onMessage.addListener(async () => api ? log : typeof chrome.webRequest);
+    "#;
+    for allowed in [false, true] {
+        let permissions = if allowed {
+            json!(["webRequest"])
+        } else {
+            json!(["declarativeNetRequest"])
+        };
+        let (mut worker, host) = start(
+            &[("worker.js", source)],
+            false,
+            json!({"permissions":permissions}),
+        )
+        .unwrap();
+        for (tab, url) in [
+            (12, "https://media.test/img/0/icon?size=2"),
+            (12, "http://cdn.media.test/img/1/icon?size=2"),
+            (8, "https://media.test/img/1/icon?size=2"),
+            (12, "https://other.test/img/1/icon?size=2"),
+            (12, "https://media.test/img/1/icon?size=3"),
+        ] {
+            let payload = json!(["onCompleted",{"url":url,"type":"image","tabId":tab,"responseHeaders":[{"name":"content-type","value":"image/png"}]}]);
+            worker.dispatch("webRequest", &payload.to_string()).unwrap();
+        }
+        message(&mut worker, 1, "log");
+        let value = if allowed {
+            assert_eq!(
+                host.tab_events.take(),
+                [
+                    json!(["onCompleted"]),
+                    json!(["onCompleted", "onErrorOccurred"]),
+                    json!(["onCompleted"])
+                ]
+            );
+            json!([
+                "bad",
+                "bad",
+                "bad",
+                "readonly",
+                [12, "undefined"],
+                "image/png",
+                [12, "undefined"],
+                "image/png",
+                [8, "undefined"],
+                [12, "undefined"],
+                [12, "undefined"]
+            ])
+        } else {
+            assert!(host.tab_events.take().is_empty());
+            json!("undefined")
+        };
+        assert_eq!(host.responses.take(), [json!({"id":1,"value":value})]);
+    }
+}
+
+#[test]
 fn network_rule_commands_require_permission_and_support_callbacks_and_promises() {
     let code = r#"
         chrome.runtime.onMessage.addListener(async () => {

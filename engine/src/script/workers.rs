@@ -110,6 +110,13 @@ impl ModuleSourceLoader for ExtensionScripts {
 pub(super) const EXTENSION_STEPS: u64 = 5_000_000;
 pub(super) const EXTENSION_MICROTASKS: usize = 10_000;
 
+fn extension_startup_steps(bytes: usize) -> u64 {
+    // large entries can unpack megabytes of bundled data before registering listeners
+    (bytes as u64)
+        .saturating_mul(8)
+        .clamp(EXTENSION_STEPS, 5 * EXTENSION_STEPS)
+}
+
 pub struct ExtensionWorker {
     runtime: ScriptRuntime,
     events: Receiver<WorkerEvent>,
@@ -173,7 +180,7 @@ impl ExtensionWorker {
         runtime.set_web_policy(crate::navigation::isolation::PagePolicy::default(), true);
         runtime.follow_real_time();
         runtime.enter_worker_globals(String::new());
-        runtime.set_step_limit(Some(EXTENSION_STEPS));
+        runtime.set_step_limit(Some(extension_startup_steps(source.len())));
         runtime.microtask_limit = EXTENSION_MICROTASKS;
 
         let storage = manifest["permissions"]
@@ -228,6 +235,7 @@ impl ExtensionWorker {
                 | "contextMenu"
                 | "tabs"
                 | "webNavigation"
+                | "webRequest"
                 | "permissions.added"
                 | "permissions.removed"
                 | "alarm"
@@ -1356,6 +1364,42 @@ mod tests {
     use super::*;
 
     // runs a page with workers in real time until it logged as many lines as asked for
+    #[test]
+    fn large_extension_entries_get_extra_work_only_during_startup() {
+        assert_eq!(extension_startup_steps(64), EXTENSION_STEPS);
+        assert_eq!(extension_startup_steps(usize::MAX), 5 * EXTENSION_STEPS);
+
+        struct NoCommands;
+        impl CommandRouter for NoCommands {
+            fn invoke(&self, call: crate::CommandCall, _: crate::CommandReply) {
+                panic!("unexpected command {}", call.command);
+            }
+        }
+        let manifest = serde_json::json!({
+            "manifest_version":3,"name":"Schedule","version":"1",
+            "background":{"service_worker":"worker.js"}
+        });
+        let source = " ".repeat(1 << 20);
+        let budget = extension_startup_steps(source.len());
+        assert!(budget > EXTENSION_STEPS);
+        let mut worker = ExtensionWorker::new(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &manifest,
+            "worker.js",
+            false,
+            BTreeMap::from([("worker.js".to_string(), source)]),
+            Rc::new(NoCommands),
+        )
+        .unwrap();
+        assert!(worker.runtime.step_limit.unwrap() >= budget);
+        let before = worker.runtime.steps;
+        worker.dispatch("startup", "null").unwrap();
+        assert_eq!(worker.runtime.step_limit, Some(before + EXTENSION_STEPS));
+        let before = worker.runtime.steps;
+        worker.pump().unwrap();
+        assert_eq!(worker.runtime.step_limit, Some(before + EXTENSION_STEPS));
+    }
+
     fn run(page: &str, workers: &[(&str, &str)], lines: usize) -> (ScriptRuntime, Vec<String>) {
         let mut resources = ResourceBundle::default();
         for (path, source) in workers {

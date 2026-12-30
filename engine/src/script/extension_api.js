@@ -14,12 +14,12 @@
 
     function event(listeners, watch, filter) {
         return {
-            addListener(fn, options) {
+            addListener(fn, options, extra) {
                 if (typeof fn !== "function") throw new TypeError("Expected a listener function");
                 const first = listeners.size === 0;
                 if (filter) {
                     if (listeners.has(fn)) return;
-                    listeners.set(fn, arguments.length === 1 ? null : filter(options));
+                    listeners.set(fn, filter(options, extra, arguments.length));
                 } else {
                     listeners.add(fn);
                 }
@@ -447,6 +447,7 @@
     };
 
     const tabEvents = new Map();
+    const requestEvents = new Map();
     const navigationEvents = new Map();
     const idleListeners = new Set();
     function watchTabs() {
@@ -459,6 +460,9 @@
                 names.push("webNavigation");
                 break;
             }
+        }
+        for (const [name, listeners] of requestEvents) {
+            if (listeners.size) names.push(name);
         }
         if (idleListeners.size) names.push("idle");
         emit("tabs.watch", names);
@@ -508,6 +512,100 @@
             api["get" + scope] = method("declarativeNetRequest.get" + scope, (value = {}) => options(value));
             api["update" + scope] = method("declarativeNetRequest.update" + scope, options);
         }
+    }
+
+    if (manifest.permissions?.includes("webRequest")) {
+        const api = chrome.webRequest = {};
+        const types = ["main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object",
+            "xmlhttprequest", "ping", "csp_report", "media", "websocket", "webtransport", "webbundle", "other"];
+
+        function invalid() {
+            throw new TypeError("Invalid webRequest listener filter or options");
+        }
+
+        function pattern(value) {
+            if (value === "<all_urls>") return () => true;
+            if (typeof value !== "string" || value.length > 8192) invalid();
+            const match = /^(\*|https?|wss?|ftp|file):\/\/([^/]*)(\/.*)$/.exec(value);
+            if (!match) invalid();
+            const scheme = match[1];
+            let host = match[2].toLowerCase();
+            const port = /:(\*|\d+)$/.exec(host);
+            if (port) {
+                if (Number(port[1]) > 65535) invalid();
+                host = host.slice(0, -port[0].length);
+            }
+            const suffix = host.startsWith("*.");
+            if (suffix) host = host.slice(2);
+            if ((!host && scheme !== "file") || /[\s@?#]/.test(host) ||
+                ((suffix || host !== "*") && host.includes("*"))) invalid();
+            const parts = match[3].split("*");
+            return url => {
+                if (scheme === "*" ? !["http:", "https:"].includes(url.protocol) : scheme + ":" !== url.protocol) return false;
+                if (host !== "*" && host !== url.hostname && !(suffix && url.hostname.endsWith("." + host))) return false;
+                if (port && port[1] !== "*" && Number(port[1]) !== Number(url.port || (url.protocol === "https:" ? 443 : 80))) return false;
+                const path = url.pathname + url.search;
+                if (parts.length === 1) return path === parts[0];
+                const last = parts[parts.length - 1];
+                if (!path.startsWith(parts[0]) || !path.endsWith(last)) return false;
+                let start = parts[0].length;
+                for (let i = 1; i < parts.length - 1; ++i) {
+                    const pos = path.indexOf(parts[i], start);
+                    if (pos < 0) return false;
+                    start = pos + parts[i].length;
+                }
+                return start <= path.length - last.length;
+            };
+        }
+
+        function requestFilter(input, extra = []) {
+            if (!input || !Array.isArray(input.urls) || !Array.isArray(extra)) invalid();
+            if (Object.keys(input).some(k => !["urls", "types", "tabId", "windowId"].includes(k))) invalid();
+            const { tabId, windowId } = input;
+            if ([tabId, windowId].some(n => n !== undefined && !Number.isInteger(n))) invalid();
+            if (input.types !== undefined && (!Array.isArray(input.types) || input.types.some(t => !types.includes(t)))) invalid();
+            const urls = input.urls.map(pattern);
+            const resources = input.types?.slice();
+            return {
+                headers: extra.slice(),
+                matches: (info, url) => (tabId === undefined || tabId === info.tabId) &&
+                    (windowId === undefined || windowId === 1) &&
+                    (!resources || resources.includes(info.type)) && urls.some(test => test(url))
+            };
+        }
+
+        for (const name of ["onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived",
+                            "onBeforeRedirect", "onResponseStarted", "onCompleted", "onErrorOccurred"]) {
+            const listeners = new Map();
+            requestEvents.set(name, listeners);
+            const options = { EXTRA_HEADERS: "extraHeaders" };
+            if (name === "onBeforeSendHeaders" || name === "onSendHeaders") {
+                options.REQUEST_HEADERS = "requestHeaders";
+            } else if (name !== "onErrorOccurred" && name !== "onBeforeRequest") {
+                options.RESPONSE_HEADERS = "responseHeaders";
+            }
+            api["O" + name.slice(1) + "Options"] = options;
+            api[name] = event(listeners, watchTabs, (filter, extra) => {
+                const parsed = requestFilter(filter, extra);
+                if (parsed.headers.some(key => !Object.values(options).includes(key))) invalid();
+                return parsed;
+            });
+        }
+        listen("webRequest", event => {
+            const [name, detail] = event.payload;
+            const listeners = requestEvents.get(name);
+            if (!listeners?.size) return;
+            const url = new URL(detail.url);
+            for (const [fn, filter] of [...listeners]) {
+                if (!filter.matches(detail, url)) continue;
+                const info = {...detail};
+                for (const key of ["requestHeaders", "responseHeaders"]) {
+                    if (!filter.headers.includes(key)) delete info[key];
+                    else if (info[key]) info[key] = info[key].map(header => ({...header}));
+                }
+                fire([fn], info);
+            }
+        });
     }
 
     if (manifest.permissions?.includes("webNavigation")) {
@@ -569,7 +667,8 @@
             };
         }
 
-        function navigationFilter(filter) {
+        function navigationFilter(filter, extra, count) {
+            if (count === 1) return null;
             if (!filter || typeof filter !== "object" || Array.isArray(filter)) invalidFilter();
             if (Object.keys(filter).some(key => key !== "url")) invalidFilter();
             if (filter.url === undefined) return null;
