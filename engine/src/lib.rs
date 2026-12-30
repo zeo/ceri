@@ -456,8 +456,9 @@ pub use presenter::{
     WindowD3d11Presenter, convert_nv12_to_bgra_cpu, convert_p010_to_bgra_cpu,
 };
 pub use script::{
-    ExtensionWorker, HostBridge, HostRuntimeInfo, LEAVE_QUESTION, ScriptError, ScriptRuntime,
-    TimeZone, fetch_for_extension, fetch_for_extension_with_files, seed_local_storage,
+    ExtensionWorker, HostBridge, HostRuntimeInfo, LEAVE_QUESTION, NetworkRegex, NetworkRegexError,
+    ScriptError, ScriptRuntime, TimeZone, fetch_for_extension, fetch_for_extension_with_files,
+    seed_local_storage,
 };
 pub use sound::{AudioChunk, AudioInfo, AudioReader};
 pub use video::{

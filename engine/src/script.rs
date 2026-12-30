@@ -220,6 +220,7 @@ pub(crate) use geometry::LayoutInputs;
 pub(crate) use images::{image_key, image_reference, is_drawn_image};
 pub(crate) use inspector::{Answer, NodeArgument, NodeCall, encoded_body, frame_id, set_frame_id};
 pub(crate) use interfaces::content_editable_state;
+pub use pattern::{NetworkRegex, NetworkRegexError};
 pub(crate) use websocket::accept_key;
 pub use workers::ExtensionWorker;
 

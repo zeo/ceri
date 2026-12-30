@@ -3,6 +3,9 @@
 // instruction set, and a backtracking matcher with an explicit stack and a step limit so a
 // pathological pattern fails instead of hanging the page; subjects are UTF-16 code units
 
+mod network;
+pub use network::{NetworkRegex, NetworkRegexError};
+
 use std::collections::VecDeque;
 use std::rc::Rc;
 
