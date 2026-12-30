@@ -28602,22 +28602,61 @@ impl TableRowLayoutCtx<'_> {
     }
 
     // the measured cell in a row of this height, laid out again if a child takes a share of it
-    fn fill_cell(
+    fn finish_cell(
         &self,
         cell: &TableCellSlot<'_>,
-        measured: Rc<LayoutBox>,
-        (cell_y, height): (f32, f32),
+        mut layout: Rc<LayoutBox>,
+        cell_y: f32,
+        height: f32,
+        baseline: Option<f32>,
+        padding: ResolvedEdges,
     ) -> Rc<LayoutBox> {
+        let own_cell = cell.style.display == Display::TableCell;
+        let cell_x = self.cell_x(cell);
+        let taller = height > layout.rect.height;
+        let positioned =
+            taller && layout.has_stacking_descendant && layout.anchoring.contains_absolute();
         let settled = resolve_height(cell.style.height, None, self.font_size).is_some()
-            || self.sized && height > measured.rect.height;
-        if cell.style.display != Display::TableCell
-            || !settled
-            || self.height_shares(cell).is_none()
+            || self.sized && taller;
+        if own_cell
+            && (positioned || settled && self.height_shares(cell).is_some())
+            && let Some(filled) = self.lay_out_cell(cell, (cell_x, cell_y), Some(height))
         {
-            return measured;
+            layout = filled;
         }
-        self.lay_out_cell(cell, (self.cell_x(cell), cell_y), Some(height))
-            .unwrap_or(measured)
+
+        let grow = own_cell && height > layout.rect.height;
+        let flatten = own_cell && self.style.border_collapse && layout.radii != [(0.0, 0.0); 4];
+        let shift = cell_content_shift(&layout, &cell.style, padding, (height, baseline));
+        let offset = (cell_x - layout.rect.x, cell_y - layout.rect.y);
+        if grow || flatten || shift != 0.0 || offset != (0.0, 0.0) {
+            let laid = Rc::make_mut(&mut layout);
+            if grow {
+                laid.rect.height = height;
+                if !self.style.border_collapse {
+                    laid.radii = box_radii(&cell.style, laid.rect, laid.font_size);
+                }
+            }
+            if flatten {
+                laid.radii = [(0.0, 0.0); 4];
+            }
+            if shift != 0.0 {
+                if !laid.children.is_empty() {
+                    laid.child_shift.1 += shift;
+                    laid.has_child_shift = true;
+                    // content alignment moves the flow, leaving the cell's padding box in place
+                    if laid.has_stacking_descendant {
+                        hold_pinned_children(laid, (0.0, shift), true);
+                    }
+                }
+                for run in &mut laid.text {
+                    run.y += shift;
+                }
+            }
+            translate_layout_box(laid, offset.0, offset.1);
+            hold_pinned(laid, offset.0, offset.1);
+        }
+        layout
     }
 
     fn lay_out_cell(
@@ -28797,31 +28836,14 @@ fn layout_cached_table_row<'a>(
             let Some(laid_out) = cell_box else {
                 continue;
             };
-            let mut laid_out = ctx.fill_cell(cell, laid_out, (row_top, height));
-            let own_cell = cell.style.display == Display::TableCell;
-            let grow_height = own_cell && height > laid_out.rect.height;
-            let vertical_shift = cell_content_shift(
-                &laid_out,
-                &cell.style,
+            let mut laid_out = ctx.finish_cell(
+                cell,
+                laid_out,
+                row_top,
+                height,
+                baseline.map(|(row, _)| row),
                 cell_padding,
-                (height, baseline.map(|(row, _)| row)),
             );
-            if grow_height || vertical_shift != 0.0 {
-                let laid = Rc::make_mut(&mut laid_out);
-                if grow_height {
-                    laid.rect.height = height;
-                }
-                if vertical_shift != 0.0 {
-                    if !laid.children.is_empty() {
-                        laid.child_shift.1 += vertical_shift;
-                        laid.has_child_shift = true;
-                        hold_pinned(laid, 0.0, vertical_shift);
-                    }
-                    for run in &mut laid.text {
-                        run.y += vertical_shift;
-                    }
-                }
-            }
             if laid_out.has_child_shift {
                 flush_child_shifts(Rc::make_mut(&mut laid_out), (0.0, 0.0));
             }
@@ -29203,32 +29225,14 @@ fn layout_table_rows_and_sections<'a>(
             .iter()
             .sum::<f32>()
             + gaps(cell.row..cell.row + cell.rows);
-        let mut laid_out = ctx.fill_cell(cell, laid_out, (row_y[cell.row], height));
-        let cell_padding = ctx.cell_padding(cell);
-        let own_cell = cell.style.display == Display::TableCell;
-        let grow_height = own_cell && height > laid_out.rect.height;
-        let baseline = row_baselines[cell.row];
-        let vertical_shift =
-            cell_content_shift(&laid_out, &cell.style, cell_padding, (height, baseline));
-        let target = (ctx.cell_x(cell), row_y[cell.row]);
-        let offset = (target.0 - laid_out.rect.x, target.1 - laid_out.rect.y);
-        if grow_height || vertical_shift != 0.0 || offset != (0.0, 0.0) {
-            let laid = Rc::make_mut(&mut laid_out);
-            if grow_height {
-                laid.rect.height = height;
-            }
-            if vertical_shift != 0.0 {
-                if !laid.children.is_empty() {
-                    laid.child_shift.1 += vertical_shift;
-                    laid.has_child_shift = true;
-                }
-                for run in &mut laid.text {
-                    run.y += vertical_shift;
-                }
-            }
-            translate_layout_box(laid, offset.0, offset.1);
-            hold_pinned(laid, offset.0, offset.1 + vertical_shift);
-        }
+        let laid_out = ctx.finish_cell(
+            cell,
+            laid_out,
+            row_y[cell.row],
+            height,
+            row_baselines[cell.row],
+            ctx.cell_padding(cell),
+        );
         cell_boxes[cell.row].push(laid_out);
     }
 
@@ -46388,6 +46392,73 @@ mod tests {
         visible_b.overflow = Overflow::Visible;
         visible_b.scroll_content.height += 12.0;
         assert_eq!(visible_a.paint_diff(&visible_b), PaintDiff::Same);
+    }
+
+    #[test]
+    fn separate_cell_corners_follow_the_final_row_height() {
+        let doc = Document::parse_markup(
+            r#"<style>table{border-collapse:separate;border-spacing:3px}tr{height:20px}
+            td{width:40px;padding:0;border-radius:50%;background:green}
+            #day{width:10px;border:.5px solid black;border-radius:3px}</style>
+            <table><tr><td id="day"></td><td id="pct"></td></tr></table>
+            <table><tr><td id="span" rowspan="2"></td><td></td></tr><tr><td></td></tr></table>
+            <table style="border-collapse:collapse"><tr><td id="flat" style="height:16px"></td></tr></table>"#,
+        ).unwrap();
+        let sheet = Stylesheet::parse(&doc.style_text()).unwrap();
+        let tree = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 320.0,
+                height: 240.0,
+            },
+        );
+        let cell = |id| find_box_by_node(&tree.root, doc.find_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(cell("day").radii, [(3.0, 3.0); 4]);
+        assert_eq!(cell("pct").radii, [(20.0, 10.0); 4]);
+        assert_eq!(cell("span").radii, [(20.0, 21.5); 4]);
+        assert_eq!(cell("flat").radii, [(0.0, 0.0); 4]);
+    }
+
+    #[test]
+    fn vertical_cell_alignment_leaves_insets_relative_to_the_full_cell() {
+        let doc = Document::parse_markup(
+            r#"<style>table{border-collapse:separate;border-spacing:3px}
+            tr{height:20px}td{position:relative;vertical-align:middle;width:40px;padding:2px 0}
+            span{position:absolute;height:6px;width:5px}b{display:block;height:4px}</style>
+            <table><tr>
+            <td id="a"><span id="top" style="top:0"></span><span id="bottom" style="bottom:-3px"></span>
+            <span id="half" style="top:50%"></span><b id="flow"></b></td>
+            <td id="b" style="vertical-align:bottom"><div><span id="nested" style="top:1px"></span></div><b id="last"></b></td>
+            <td id="c" style="vertical-align:bottom"><div style="position:relative"><span id="inside" style="top:1px"></span><b></b></div></td>
+            </tr></table>
+            <table><tr><td id="span" rowspan="2"><span id="end" style="bottom:2px"></span>
+            <b id="middle"></b></td><td></td></tr><tr><td></td></tr></table>"#,
+        ).unwrap();
+        let sheet = Stylesheet::parse(&doc.style_text()).unwrap();
+        let tree = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 320.0,
+                height: 240.0,
+            },
+        );
+        let index = tree.box_index();
+        let y = |id| index[&doc.find_element_by_id(id).unwrap()][0].rect.y;
+        for (parent, child, offset) in [
+            ("a", "top", 0.0),
+            ("a", "bottom", 17.0),
+            ("a", "half", 10.0),
+            ("a", "flow", 8.0),
+            ("b", "nested", 1.0),
+            ("b", "last", 14.0),
+            ("c", "inside", 15.0),
+            ("span", "end", 35.0),
+            ("span", "middle", 19.5),
+        ] {
+            assert_eq!(y(child) - y(parent), offset, "{child}");
+        }
     }
 
     #[test]
