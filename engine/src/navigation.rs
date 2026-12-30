@@ -2459,6 +2459,7 @@ struct ExtensionPage {
 
 enum ExtensionSource {
     Popup {
+        tab_id: Option<u64>,
         files: BTreeMap<String, Vec<u8>>,
         router: Rc<dyn crate::CommandRouter>,
     },
@@ -3174,6 +3175,18 @@ impl Browser {
         files: BTreeMap<String, Vec<u8>>,
         router: Rc<dyn crate::CommandRouter>,
     ) -> Result<Self, String> {
+        Self::extension_view(id, manifest, messages, entry, files, router, None)
+    }
+
+    pub fn extension_view(
+        id: &str,
+        manifest: serde_json::Value,
+        messages: BTreeMap<String, String>,
+        entry: &str,
+        files: BTreeMap<String, Vec<u8>>,
+        router: Rc<dyn crate::CommandRouter>,
+        tab_id: Option<u64>,
+    ) -> Result<Self, String> {
         let url = AppUrl::extension_script(id, entry).ok_or("invalid extension page address")?;
         if !files.contains_key(entry) || mime_type_for(Path::new(entry)) != "text/html" {
             return Err("extension page must name a packaged HTML file".into());
@@ -3188,7 +3201,11 @@ impl Browser {
             entry: url,
             messages,
             manifest,
-            source: ExtensionSource::Popup { files, router },
+            source: ExtensionSource::Popup {
+                files,
+                router,
+                tab_id,
+            },
         });
         let mut browser = Self::with_resource_provider(ResourceBundle::default(), page.clone())
             .with_web_mode(true);
@@ -4369,11 +4386,12 @@ impl Browser {
         if let Some(page) = &self.extension_page {
             runtime.enter_extension_page();
             match &page.source {
-                ExtensionSource::Popup { router, .. } => runtime.install_extension_page(
+                ExtensionSource::Popup { router, tab_id, .. } => runtime.install_extension_page(
                     page.entry.host(),
                     &page.manifest,
                     &page.messages,
                     router.clone(),
+                    *tab_id,
                 ),
                 ExtensionSource::Frame { info, scripts } => {
                     runtime

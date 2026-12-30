@@ -1,4 +1,4 @@
-(function(invoke, listen, emit, os, arch) {
+(function(invoke, listen, emit, os, arch, viewTab) {
     "use strict";
     const runtime = chrome.runtime;
     runtime.getPlatformInfo = function(callback) {
@@ -123,6 +123,40 @@
     runtime.setUninstallURL = method("runtime.setUninstallURL", url =>
         typeof url === "string" && url.length <= 1023 ? url : undefined
     );
+
+    function access(callback) {
+        if (arguments.length > 1 || (callback != null && typeof callback !== "function")) {
+            throw new TypeError("Expected an optional callback");
+        }
+        // extension permissions are confined to regular web tabs
+        const result = Promise.resolve(false);
+        if (callback == null) return result;
+        result.then(callback);
+    }
+    const extension = chrome.extension = {
+        inIncognitoContext: false,
+        ViewType: { POPUP: "popup", TAB: "tab" },
+        isAllowedFileSchemeAccess: access,
+        isAllowedIncognitoAccess: access
+    };
+    if (typeof document !== "undefined") {
+        const type = viewTab == null ? "popup" : "tab";
+        extension.getViews = function(filter) {
+            filter ??= {};
+            const ids = [filter.tabId, filter.windowId];
+            if (arguments.length > 1 || typeof filter !== "object" || Array.isArray(filter) ||
+                    Object.keys(filter).some(key => !["type", "tabId", "windowId"].includes(key)) ||
+                    (filter.type != null && !["popup", "tab"].includes(filter.type)) ||
+                    ids.some(id => id != null && (!Number.isInteger(id) || id < -2147483648 || id > 2147483647))) {
+                throw new TypeError("Invalid arguments for extension.getViews");
+            }
+            if (filter.type != null && filter.type !== type) return [];
+            if (filter.windowId != null && filter.windowId !== -1 && filter.windowId !== 1) return [];
+            if (filter.tabId != null && filter.tabId !== -1 && filter.tabId !== viewTab) return [];
+            // each extension page has a separate renderer
+            return [window];
+        };
+    }
 
     const manifest = runtime.getManifest();
     chrome.management = {

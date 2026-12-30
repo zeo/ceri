@@ -159,6 +159,46 @@ fn open(manifest: Value, html: &str, source: &str) -> (EngineHost, Rc<Router>) {
 }
 
 #[test]
+fn extension_views_filter_by_kind_window_and_tab() {
+    for id in [None, Some(27)] {
+        let files = [(ENTRY.into(), b"<body>".to_vec())].into();
+        let browser = Browser::extension_view(
+            ID,
+            manifest(),
+            Default::default(),
+            ENTRY,
+            files,
+            Rc::new(Router::default()),
+            id,
+        )
+        .unwrap();
+        let mut host = EngineHost::new(browser, SIZE);
+        host.navigate(&format!("chrome-extension://{ID}/{ENTRY}"))
+            .unwrap();
+        let result = host
+            .browser_mut()
+            .evaluate_script(
+                r#"(() => {
+            const api=browser.extension;
+            const size = filter=>api.getViews(filter).length;
+            let invalid=0;
+            for (const data of [{extra:true},{tabId:"7"},{windowId:3.5},{type:"background"}]) {
+                try { size(data); } catch(e) { if(e instanceof TypeError)++invalid; }
+            }
+            return [api===chrome.extension, api.inIncognitoContext, api.getViews()[0]===window,
+                size(null),size({windowId:1}),size({windowId:-1}),size({windowId:-2}),
+                size({tabId:-1}),size({tabId:0}),invalid,
+                size({type:api.ViewType.POPUP}),size({type:"tab",tabId:27,windowId:1})
+            ].join();
+        })()"#,
+            )
+            .unwrap();
+        let expected = if id.is_some() { "0,1" } else { "1,0" };
+        assert_eq!(result, format!("true,false,true,1,1,1,0,1,0,4,{expected}"));
+    }
+}
+
+#[test]
 fn popup_languages_and_predefined_messages_work_without_a_catalog() {
     let (mut host, _) = open(
         manifest(),

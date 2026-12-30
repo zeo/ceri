@@ -206,7 +206,7 @@ impl ExtensionWorker {
         if storage {
             runtime.install_extension_api(include_str!("content_storage.js"), true)?;
         }
-        runtime.install_privileged_api()?;
+        runtime.install_privileged_api(None)?;
         runtime.install_extension_api(include_str!("message_listener.js"), true)?;
         runtime.install_extension_api(include_str!("content_messaging.js"), true)?;
         runtime.install_extension_api(include_str!("ports.js"), true)?;

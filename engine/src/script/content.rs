@@ -417,6 +417,7 @@ impl ScriptRuntime {
         manifest: &serde_json::Value,
         messages: &BTreeMap<String, String>,
         router: Rc<dyn crate::CommandRouter>,
+        tab_id: Option<u64>,
     ) -> Result<(), ScriptError> {
         let origin = format!("chrome-extension://{id}");
         if !self.is_extension() || self.location.borrow().origin() != origin {
@@ -426,7 +427,7 @@ impl ScriptRuntime {
         let storage = manifest["permissions"]
             .as_array()
             .is_some_and(|permissions| permissions.iter().any(|name| name == "storage"));
-        self.install_extension_client(id, Some(router), storage, true, Some(manifest))
+        self.install_extension_client(id, Some(router), storage, true, Some((manifest, tab_id)))
     }
 
     fn install_extension_client(
@@ -435,7 +436,7 @@ impl ScriptRuntime {
         router: Option<Rc<dyn crate::CommandRouter>>,
         storage: bool,
         messaging: bool,
-        page: Option<&serde_json::Value>,
+        page: Option<(&serde_json::Value, Option<u64>)>,
     ) -> Result<(), ScriptError> {
         let connected = router.is_some();
         if let Some(router) = router {
@@ -444,7 +445,7 @@ impl ScriptRuntime {
             } else {
                 Vec::new()
             };
-            if let Some(manifest) = page {
+            if let Some((manifest, _)) = page {
                 commands.extend(extension_commands(manifest));
             }
             commands.extend(PORT_COMMANDS.map(String::from));
@@ -462,8 +463,8 @@ impl ScriptRuntime {
                 origin,
                 self.socket_waker(),
             );
-            if page.is_some() {
-                self.install_privileged_api()?;
+            if let Some((_, tab_id)) = page {
+                self.install_privileged_api(tab_id)?;
             }
             if storage {
                 self.install_extension_api(include_str!("content_storage.js"), true)?;
@@ -511,7 +512,10 @@ impl ScriptRuntime {
         ]
     }
 
-    pub(super) fn install_privileged_api(&mut self) -> Result<(), ScriptError> {
+    pub(super) fn install_privileged_api(
+        &mut self,
+        tab_id: Option<u64>,
+    ) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let install = self.eval_script_value(include_str!("extension_api.js"))?;
         let os = match std::env::consts::OS {
@@ -528,6 +532,7 @@ impl ScriptRuntime {
         let mut arguments = Self::extension_bridge();
         arguments.push(Value::String(os.into()));
         arguments.push(Value::String(arch.into()));
+        arguments.push(tab_id.map_or(Value::Undefined, |n| Value::Number(n as f64)));
         self.call(install, arguments)?;
         Ok(())
     }
