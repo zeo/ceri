@@ -580,7 +580,8 @@
         }
         emit("tabs.watch", names);
     }
-    for (const name of ["onCreated", "onUpdated", "onMoved", "onActivated", "onHighlighted", "onRemoved"]) {
+    for (const name of ["onCreated", "onUpdated", "onMoved", "onActivated", "onHighlighted", "onRemoved",
+            "onDetached", "onAttached"]) {
         const listeners = new Set();
         tabEvents.set(name, listeners);
         chrome.tabs[name] = event(listeners, watchTabs);
