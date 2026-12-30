@@ -619,7 +619,12 @@ impl ScriptRuntime {
         entry
     }
 
-    fn mutation_record(&self, entry: &MutationEntry, include_old: bool) -> Value {
+    fn mutation_record(
+        &self,
+        entry: &MutationEntry,
+        include_old: bool,
+        prior: &std::cell::OnceCell<JsStr>,
+    ) -> Value {
         let document = self.document.borrow();
         let node = |id: Option<NodeId>| {
             id.filter(|&id| document.contains(id))
@@ -655,9 +660,11 @@ impl ScriptRuntime {
                 list(&[]),
                 Value::Null,
                 Value::Null,
-                Value::String(name.clone().into()),
+                Value::String(name.into()),
                 match old {
-                    Some(old) if include_old => Value::String(old.clone().into()),
+                    Some(old) if include_old => {
+                        Value::String(prior.get_or_init(|| old.into()).clone())
+                    }
                     _ => Value::Null,
                 },
             ),
@@ -669,7 +676,7 @@ impl ScriptRuntime {
                 Value::Null,
                 Value::Null,
                 if include_old {
-                    Value::String(old.clone().into())
+                    Value::String(prior.get_or_init(|| old.into()).clone())
                 } else {
                     Value::Null
                 },
@@ -824,13 +831,14 @@ impl ScriptRuntime {
         if ids.is_empty() {
             return;
         }
-        for entry in &entries {
+        for entry in entries {
+            let prior = std::cell::OnceCell::new();
             for &id in &ids {
                 let Some(record) = self.observers.get_mut(&id) else {
                     continue;
                 };
-                if let Some(keep_old) = Self::interested(record, entry) {
-                    let value = self.mutation_record(entry, keep_old);
+                if let Some(keep_old) = Self::interested(record, &entry) {
+                    let value = self.mutation_record(&entry, keep_old, &prior);
                     self.observers.get_mut(&id).unwrap().queue.push(value);
                 }
             }
@@ -1220,6 +1228,33 @@ impl ScriptRuntime {
 }
 
 #[cfg(test)]
+#[test]
+fn old_values_are_independent_of_other_observers_record_options() {
+    let doc = Rc::new(RefCell::new(
+        Document::parse("<main title=a>text</main>").unwrap(),
+    ));
+    let mut runtime = ScriptRuntime::new(doc);
+    runtime.execute(r#"
+    const root=document.querySelector("main");
+    const a=Array.from({length:3},()=>new MutationObserver(()=>{}));
+    a.forEach((m,i)=>m.observe(root,{subtree:true,attributes:true,characterData:true,characterDataOldValue:i!==1,attributeOldValue:i!==1}));
+    root.firstChild.data="after";root.title="b";
+    root.firstChild.data="end";root.title="c";
+    const records=a.map(m=>m.takeRecords());
+    console.log(records[0][0]===records[2][0]);
+    for(const list of records)console.log(list.map(r=>String(r.oldValue)).join(","));
+ "#).unwrap();
+    assert_eq!(
+        runtime.logs(),
+        [
+            "false",
+            "text,a,after,b",
+            "null,null,null,null",
+            "text,a,after,b"
+        ]
+    );
+}
+
 #[test]
 fn taking_records_keeps_the_delivery_turn_before_later_promises() {
     let doc = Rc::new(RefCell::new(
