@@ -236,6 +236,7 @@ impl ExtensionWorker {
                 | "tabs"
                 | "webNavigation"
                 | "webRequest"
+                | "windows"
                 | "permissions.added"
                 | "permissions.removed"
                 | "alarm"

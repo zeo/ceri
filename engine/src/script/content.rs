@@ -58,6 +58,7 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
         "runtime.openOptionsPage",
         "runtime.setUninstallURL",
         "tabs.query",
+        "windows.get",
         "tabs.get",
         "tabs.getCurrent",
         "tabs.create",

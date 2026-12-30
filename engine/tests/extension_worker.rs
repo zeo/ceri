@@ -70,6 +70,25 @@ impl CommandRouter for Host {
                 assert_eq!(call.payload, r#"{"removeRuleIds":[9]}"#);
                 reply.send(Err("Update denied".into()));
             }
+            "windows.get" => {
+                let info: Value = serde_json::from_str(&call.payload).unwrap();
+                let mut window = json!({"id":1,"type":"normal","focused":true});
+                if info["populate"] == true {
+                    window["tabs"] = json!([{"id":13}]);
+                }
+                if info["id"] == 2 {
+                    reply.send(Err("No window with id: 2.".into()));
+                } else if info["all"] == true {
+                    reply.send(Ok(if info["normal"] == true {
+                        json!([window])
+                    } else {
+                        json!([])
+                    }
+                    .to_string()));
+                } else {
+                    reply.send(Ok(window.to_string()));
+                }
+            }
             "runtime.openOptionsPage" => {
                 assert_eq!(call.payload, "null");
                 reply.send(Ok("null".into()));
@@ -297,6 +316,59 @@ fn message(worker: &mut ExtensionWorker, id: u64, message: &str) {
     let request = json!({"id": id, "message": message, "sender": {"id": ID, "tab": {"id": 13}}});
     worker.dispatch("message", &request.to_string()).unwrap();
     worker.pump().unwrap();
+}
+
+#[test]
+fn extension_windows_report_focus_and_bounds_and_support_populated_reads() {
+    let (mut worker, host) = classic(
+        r#"
+        const api=browser.windows;
+        const log=[];
+        const remove= id => log.push("closed"+id);
+        api.onFocusChanged.addListener(id=>log.push(id));
+        api.onRemoved.addListener(remove);
+        api.onRemoved.addListener(()=>log.push("popup"), {windowTypes:["popup"]});
+        api.onCreated.addListener(window=>log.push(window.type));
+        api.onBoundsChanged.addListener(window=>log.push(window.width));
+        chrome.runtime.onMessage.addListener(async () => {
+            const here=await api.getCurrent({populate:true});
+            const all=await api.getAll({windowTypes:["popup"]});
+            const last=await api.getLastFocused();
+            const one=await api.get(api.WINDOW_ID_CURRENT);
+            const missing=await new Promise(resolve=>api.get(2,
+                () => resolve(chrome.runtime.lastError.message)));
+            return [log,here.tabs[0].id,all,last.focused,one.id,missing,api.WINDOW_ID_NONE];
+        });
+    "#,
+    );
+    for payload in [
+        json!(["onCreated",{"id":1,"type":"normal"}]),
+        json!(["onBoundsChanged",{"id":1,"width":916}]),
+        json!(["onFocusChanged", -1]),
+        json!(["onFocusChanged", 1]),
+        json!(["onRemoved", 1]),
+    ] {
+        worker.dispatch("windows", &payload.to_string()).unwrap();
+    }
+    message(&mut worker, 1, "state");
+    for _ in 0..10 {
+        if !host.responses.borrow().is_empty() {
+            break;
+        }
+        worker.pump().unwrap();
+    }
+    assert_eq!(
+        host.responses.take(),
+        [
+            json!({"id":1,"value":[["normal",916,-1,1,"closed1"],13,[],true,1,"No window with id: 2.",-1]})
+        ]
+    );
+    assert!(
+        host.tab_events
+            .borrow()
+            .iter()
+            .all(|events| *events == json!(["windows"]))
+    );
 }
 
 #[test]

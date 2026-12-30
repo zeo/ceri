@@ -450,6 +450,47 @@
     const requestEvents = new Map();
     const navigationEvents = new Map();
     const idleListeners = new Set();
+    const windowEvents = new Map();
+    function windowTypes(options) {
+        const types = options.windowTypes;
+        if (types === undefined) return true;
+        if (!Array.isArray(types) || types.some(type =>
+            !["normal", "popup", "panel", "app", "devtools"].includes(type))) {
+            throw new TypeError("Invalid window types");
+        }
+        return !types.length || types.includes("normal");
+    }
+    function windowQuery(id, options = {}, all = false) {
+        if (!Number.isInteger(id) || id < -2 || id > 2147483647 ||
+            !options || typeof options !== "object" || Array.isArray(options) ||
+            Object.keys(options).some(key => key !== "windowTypes" && key !== "populate") ||
+            (options.populate !== undefined && typeof options.populate !== "boolean")) return;
+        return { id, all, normal: windowTypes(options), populate: !!options.populate };
+    }
+    chrome.windows = {
+        WINDOW_ID_CURRENT: -2,
+        WINDOW_ID_NONE: -1,
+        get: method("windows.get", windowQuery, 2),
+        getCurrent: method("windows.get", options => windowQuery(-2, options)),
+        getLastFocused: method("windows.get", options => windowQuery(-2, options)),
+        getAll: method("windows.get", options => windowQuery(-2, options, true))
+    };
+    for (const name of ["onCreated", "onRemoved", "onFocusChanged", "onBoundsChanged"]) {
+        const listeners = new Map();
+        windowEvents.set(name, listeners);
+        chrome.windows[name] = event(listeners, watchTabs, (options = {}) => windowTypes(options));
+    }
+    listen("windows", event => {
+        const [name, detail] = event.payload;
+        const listeners = windowEvents.get(name);
+        if (!listeners?.size) return;
+        const matches = [];
+        for (const [fn, include] of listeners) {
+            if (include) matches.push(fn);
+        }
+        fire(matches, detail);
+    });
+
     function watchTabs() {
         const names = [];
         for (const [name, listeners] of tabEvents) {
@@ -465,6 +506,12 @@
             if (listeners.size) names.push(name);
         }
         if (idleListeners.size) names.push("idle");
+        for (const listeners of windowEvents.values()) {
+            if (listeners.size) {
+                names.push("windows");
+                break;
+            }
+        }
         emit("tabs.watch", names);
     }
     for (const name of ["onCreated", "onUpdated", "onMoved", "onActivated", "onHighlighted", "onRemoved"]) {
