@@ -67,7 +67,7 @@ pub struct FontFace {
     bitmap_strike: std::cell::Cell<Option<(i32, bool)>>,
     #[cfg(windows)]
     directwrite:
-        std::cell::OnceCell<Option<windows::Win32::Graphics::DirectWrite::IDWriteFontFace>>,
+        [std::cell::OnceCell<Option<windows::Win32::Graphics::DirectWrite::IDWriteFontFace>>; 4],
     // the auto-hinter's widths and blue zones, measured on first use
     autohint: std::cell::OnceCell<Option<crate::autohint::Metrics>>,
     // an instance's outlines and advances, varied once per glyph
@@ -444,17 +444,41 @@ impl FontFace {
         let allowed = self.table(b"EBLC").is_some()
             && crate::dwrite::has_bitmap_strike(self, ppem)
             && self
-                .directwrite()
+                .directwrite(false, false)
                 .is_some_and(|face| crate::dwrite::allows_bitmaps(&face));
         self.bitmap_strike.set(Some((ppem, allowed)));
         allowed
     }
 
+    #[inline]
+    fn bitmap_metrics(&self, device_size: f32) -> bool {
+        #[cfg(windows)]
+        {
+            device_size > 0.0
+                && self.uses_bitmap_strike(
+                    crate::dwrite::gdi_size(device_size * self.size_adjust) as i32
+                )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = device_size;
+            false
+        }
+    }
+
     #[cfg(windows)]
-    fn directwrite(&self) -> Option<windows::Win32::Graphics::DirectWrite::IDWriteFontFace> {
-        self.directwrite
-            .get_or_init(|| crate::dwrite::font_face(&self.data, &self.axis_values))
+    fn directwrite(
+        &self,
+        bold: bool,
+        italic: bool,
+    ) -> Option<windows::Win32::Graphics::DirectWrite::IDWriteFontFace> {
+        self.directwrite[usize::from(bold) * 2 + usize::from(italic)]
+            .get_or_init(|| crate::dwrite::font_face(&self.data, &self.axis_values, bold, italic))
             .clone()
+    }
+
+    fn native_styles(&self) -> bool {
+        cfg!(windows) && self.table(b"EBDT").is_some()
     }
 
     pub(crate) fn table(&self, tag: &[u8; 4]) -> Option<usize> {
@@ -1538,7 +1562,7 @@ impl ShapedRun {
     }
 }
 
-type ShapeKey = (String, FontStack, u32, FontStyle, bool);
+type ShapeKey = (String, FontStack, u32, u32, FontStyle, bool);
 
 // font-stretch normal, in hundredths of a percent
 pub(crate) const NORMAL_STRETCH: u16 = 10_000;
@@ -2295,6 +2319,23 @@ pub(crate) struct ChosenFace {
 }
 
 impl ChosenFace {
+    #[cfg(windows)]
+    fn directwrite(
+        &self,
+    ) -> Option<(windows::Win32::Graphics::DirectWrite::IDWriteFontFace, bool)> {
+        let native = (self.synthetic_bold || self.synthetic_italic) && self.face.native_styles();
+        let face = self.face.directwrite(
+            native && self.synthetic_bold,
+            native && self.synthetic_italic,
+        )?;
+        Some((face, !native && self.synthetic_italic))
+    }
+
+    fn fitted_metrics(&self, device_size: f32) -> bool {
+        self.face.bitmap_metrics(device_size)
+            || (device_size > 0.0 && self.synthetic_bold && self.face.native_styles())
+    }
+
     // a variable face draws at the instance the style picks within what it is used for, and a
     // face is taken to be as bold and as slanted as its @font-face rule says it is
     fn new(face: &Rc<FontFace>, style: FontStyle, used_for: FaceRange) -> Self {
@@ -2786,7 +2827,14 @@ impl FontSet {
         style: FontStyle,
         options: LineOptions,
     ) -> Rc<ShapedRun> {
-        self.shape_line_at_size(text, stack, drawn_size(size), style, options)
+        self.shape_line_scaled(
+            text,
+            stack,
+            drawn_size(size),
+            style,
+            options,
+            device_scale(),
+        )
     }
 
     pub(crate) fn shape_line_at_size(
@@ -2797,8 +2845,27 @@ impl FontSet {
         style: FontStyle,
         options: LineOptions,
     ) -> Rc<ShapedRun> {
+        self.shape_line_scaled(text, stack, size, style, options, 1.0)
+    }
+
+    fn shape_line_scaled(
+        &self,
+        text: &str,
+        stack: FontStack,
+        size: f32,
+        style: FontStyle,
+        options: LineOptions,
+        scale_factor: f32,
+    ) -> Rc<ShapedRun> {
         let shape = |part: &str| {
-            self.shape_at_size(part, stack, size, style, options.letter_spacing == 0.0)
+            self.shape_scaled(
+                part,
+                stack,
+                size,
+                style,
+                options.letter_spacing == 0.0,
+                scale_factor,
+            )
         };
         let bidi = crate::dom::text_has_bidi_trigger(text);
         let split = options.split_words && !bidi && text.contains(' ');
@@ -2897,7 +2964,14 @@ impl FontSet {
         style: FontStyle,
         ligatures: bool,
     ) -> Rc<ShapedRun> {
-        self.shape_at_size(text, stack, drawn_size(size), style, ligatures)
+        self.shape_scaled(
+            text,
+            stack,
+            drawn_size(size),
+            style,
+            ligatures,
+            device_scale(),
+        )
     }
 
     pub(crate) fn shape_at_size(
@@ -2908,7 +2982,26 @@ impl FontSet {
         style: FontStyle,
         ligatures: bool,
     ) -> Rc<ShapedRun> {
-        let key = (text.to_string(), stack, size.to_bits(), style, ligatures);
+        self.shape_scaled(text, stack, size, style, ligatures, 1.0)
+    }
+
+    fn shape_scaled(
+        &self,
+        text: &str,
+        stack: FontStack,
+        size: f32,
+        style: FontStyle,
+        ligatures: bool,
+        scale_factor: f32,
+    ) -> Rc<ShapedRun> {
+        let key = (
+            text.to_string(),
+            stack,
+            size.to_bits(),
+            scale_factor.to_bits(),
+            style,
+            ligatures,
+        );
         if let Some(cached) = self.answers.borrow().shaped.borrow().get(&key) {
             return cached.clone();
         }
@@ -3005,7 +3098,25 @@ impl FontSet {
                         combined = tags;
                         combined.as_slice()
                     };
-                    for shaped in crate::shaping::Shaper::new(&chosen.face).shape(visible, set) {
+                    let positions = crate::shaping::Shaper::new(&chosen.face).shape(visible, set);
+                    #[cfg(windows)]
+                    let positions = if chosen.fitted_metrics(size * scale_factor)
+                        && let Some((face, _)) = chosen.directwrite()
+                    {
+                        let mut positioned = positions;
+                        crate::dwrite::fitted_advances(
+                            &chosen.face,
+                            &face,
+                            size,
+                            scale_factor,
+                            chosen.face.bitmap_metrics(size * scale_factor),
+                            &mut positioned,
+                        );
+                        positioned
+                    } else {
+                        positions
+                    };
+                    for shaped in positions {
                         let advance = shaped.advance * scale;
                         if shaped.offset != 0.0
                             || shaped.rtl_offset != 0.0
@@ -3087,7 +3198,10 @@ impl FontSet {
                 && let Some(base) = entry.source.resolve()
             {
                 let face = base.instance(style, entry.used_for);
-                if face.features == FontFeatureSettings::default() {
+                if face.features == FontFeatureSettings::default()
+                    && !face.bitmap_metrics(drawn_size(size) * device_scale())
+                    && !(style.weight >= 600 && face.weight() < 600 && face.native_styles())
+                {
                     let metrics = face.ascii_metrics();
                     if metrics.plain && text.bytes().all(|b| metrics.glyphs[usize::from(b)] != 0) {
                         let scale = drawn_size(size) / face.units_per_em();
@@ -3106,6 +3220,9 @@ impl FontSet {
 
     pub fn advance(&self, character: char, stack: FontStack, size: f32, style: FontStyle) -> f32 {
         match self.face_for(character, stack, style) {
+            Some(chosen) if chosen.fitted_metrics(drawn_size(size) * device_scale()) => {
+                self.measure(character.encode_utf8(&mut [0u8; 4]), stack, size, style)
+            }
             Some(chosen) => chosen
                 .face
                 .advance(chosen.face.glyph_for(character), drawn_size(size)),
@@ -3237,7 +3354,9 @@ impl FontSet {
             synthetic_bold: chosen.synthetic_bold,
             synthetic_italic: chosen.synthetic_italic,
             quarter: 0,
-            system: cfg!(windows) && !chosen.synthetic_bold && drawn <= 256.0,
+            system: cfg!(windows)
+                && (!chosen.synthetic_bold || chosen.face.native_styles())
+                && drawn <= 256.0,
             stroke: 0,
         };
         if let Some(bounds) = self.glyph_bounds.borrow().get(&key) {
@@ -3252,14 +3371,8 @@ impl FontSet {
                         [x, y, x + bitmap.width as f32, y + bitmap.height as f32]
                     });
                 }
-                if let Some(dwrite) = chosen.face.directwrite() {
-                    return crate::dwrite::ink_bounds(
-                        &chosen.face,
-                        &dwrite,
-                        glyph,
-                        drawn,
-                        chosen.synthetic_italic,
-                    );
+                if let Some((dwrite, oblique)) = chosen.directwrite() {
+                    return crate::dwrite::ink_bounds(&chosen.face, &dwrite, glyph, drawn, oblique);
                 }
             }
             let edges = glyph_edges(&chosen.face, glyph, size);
@@ -3303,13 +3416,16 @@ impl FontSet {
         #[cfg(windows)]
         let drawn = size * chosen.face.size_adjust;
         #[cfg(windows)]
-        if stroke <= 0.0 && !chosen.synthetic_bold && drawn <= 256.0 {
+        if stroke <= 0.0
+            && (!chosen.synthetic_bold || chosen.face.native_styles())
+            && drawn <= 256.0
+        {
             let quarter = (((subpixel - subpixel.floor()) * 4.0).round() as u8) % 4;
             let key = GlyphKey {
                 face: chosen.face.cache_id,
                 glyph,
                 size: size.to_bits(),
-                synthetic_bold: false,
+                synthetic_bold: chosen.synthetic_bold,
                 synthetic_italic: chosen.synthetic_italic,
                 quarter,
                 system: true,
@@ -3318,14 +3434,14 @@ impl FontSet {
             if let Some(cached) = self.glyphs.borrow().get(&key) {
                 return cached.clone();
             }
-            if let Some(dwrite) = chosen.face.directwrite() {
+            if let Some((dwrite, oblique)) = chosen.directwrite() {
                 let bitmap = crate::dwrite::glyph(
                     &chosen.face,
                     &dwrite,
                     glyph,
                     drawn,
                     f32::from(quarter) / 4.0,
-                    chosen.synthetic_italic,
+                    oblique,
                 )
                 .map(Rc::new);
                 self.glyphs.borrow_mut().insert(key, bitmap.clone());
@@ -5107,6 +5223,28 @@ pub(crate) mod tests {
         let _ = fonts.line_height(stack, 16.0);
         assert_eq!(latin_loads.get(), 1);
         assert_eq!(cyrillic_loads.get(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fitted_advances_keep_positioning_across_batches() {
+        let face = fixture("ceri-test.ttf");
+        let dwrite = face.directwrite(false, false).unwrap();
+        let base = crate::shaping::Shaper::new(&face).shape(&['A'; 67], &[]);
+        assert_eq!(base.len(), 67);
+        let mut glyphs = base.clone();
+        let advance = face.advance_units(glyphs[66].glyph);
+        glyphs[64].advance = 0.0;
+        glyphs[65].advance = advance - 40.0;
+        crate::dwrite::fitted_advances(&face, &dwrite, 10.0, 1.25, true, &mut glyphs);
+        let scale = 12.5 / face.units_per_em();
+        let snapped = glyphs[66].advance * scale;
+        assert!(snapped > 0.0 && (snapped - snapped.round()).abs() < 0.0001);
+        assert_eq!(glyphs[64].advance, 0.0);
+        assert!(((glyphs[65].advance + 40.0) * scale - snapped).abs() < 0.0001);
+        let mut design = base.clone();
+        crate::dwrite::fitted_advances(&face, &dwrite, 10.0, 1.25, false, &mut design);
+        assert_eq!(design, base);
     }
 
     #[test]

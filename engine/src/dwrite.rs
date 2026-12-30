@@ -126,7 +126,19 @@ unsafe extern "system" fn release_font_bytes(this: *mut c_void) -> u32 {
     left
 }
 
-pub(crate) fn font_face(data: &Arc<[u8]>, axes: &[([u8; 4], f32)]) -> Option<IDWriteFontFace> {
+pub(crate) fn font_face(
+    data: &Arc<[u8]>,
+    axes: &[([u8; 4], f32)],
+    bold: bool,
+    italic: bool,
+) -> Option<IDWriteFontFace> {
+    let mut style = DWRITE_FONT_SIMULATIONS_NONE;
+    if bold {
+        style |= DWRITE_FONT_SIMULATIONS_BOLD;
+    }
+    if italic {
+        style |= DWRITE_FONT_SIMULATIONS_OBLIQUE;
+    }
     with_factory(|entry| {
         let (factory, loader) = (&entry.factory, &entry.loader);
         let owner = Box::into_raw(Box::new(FontBytes {
@@ -152,7 +164,7 @@ pub(crate) fn font_face(data: &Arc<[u8]>, axes: &[([u8; 4], f32)]) -> Option<IDW
                 )
                 .ok()?;
             factory
-                .CreateFontFaceReference(&file, 0, DWRITE_FONT_SIMULATIONS_NONE, &values)
+                .CreateFontFaceReference(&file, 0, style, &values)
                 .and_then(|reference| reference.CreateFontFace())
                 .and_then(|face| face.cast())
                 .ok()
@@ -283,6 +295,72 @@ fn texture(
     })
 }
 
+pub(crate) fn gdi_size(size: f32) -> f32 {
+    match (size * 64.0).round() / 64.0 {
+        0.0 => 1.0,
+        rounded => rounded,
+    }
+}
+
+pub(crate) fn fitted_advances(
+    face: &FontFace,
+    dwrite: &IDWriteFontFace,
+    size: f32,
+    scale: f32,
+    grid_fit: bool,
+    glyphs: &mut [crate::shaping::ShapedGlyph],
+) {
+    let em = gdi_size(size * scale * face.size_adjust);
+    let per_unit = em / face.units_per_em();
+
+    let mut ids = [0u16; 64];
+    let mut metrics = [DWRITE_GLYPH_METRICS::default(); 64];
+    for run in glyphs.chunks_mut(ids.len()) {
+        for (id, glyph) in ids.iter_mut().zip(run.iter()) {
+            *id = glyph.glyph;
+        }
+        // both arrays cover the current chunk and stay alive through the call
+        let result = unsafe {
+            if grid_fit {
+                dwrite.GetGdiCompatibleGlyphMetrics(
+                    em,
+                    1.0,
+                    None,
+                    false,
+                    ids.as_ptr(),
+                    run.len() as u32,
+                    metrics.as_mut_ptr(),
+                    false,
+                )
+            } else {
+                dwrite.GetDesignGlyphMetrics(
+                    ids.as_ptr(),
+                    run.len() as u32,
+                    metrics.as_mut_ptr(),
+                    false,
+                )
+            }
+        };
+        if result.is_err() {
+            continue;
+        }
+        for (glyph, metric) in run.iter_mut().zip(metrics.iter()) {
+            if glyph.advance == 0.0 {
+                continue;
+            }
+            let delta = glyph.advance - face.advance_units(glyph.glyph);
+            let width = metric.advanceWidth as f32;
+            let fit = if grid_fit {
+                (width * per_unit).round() * face.units_per_em() / (size * scale)
+            } else {
+                width
+            };
+            // keep kerning and other positioning changes in design units
+            glyph.advance = fit + delta;
+        }
+    }
+}
+
 // skia's choice of size and modes: gdi classic for a bitmap strike, the gasp table's symmetric
 // smoothing flag when it has a version 1 table, symmetric above 20px or for unhinted faces, and
 // asymmetric natural rendering at the gdi-rounded size for small hinted text
@@ -291,10 +369,7 @@ fn rendering_mode(
     size: f32,
     oblique: bool,
 ) -> (f32, DWRITE_RENDERING_MODE, DWRITE_MEASURING_MODE) {
-    let gdi_size = match (size * 64.0).round() / 64.0 {
-        0.0 => 1.0,
-        rounded => rounded,
-    };
+    let gdi_size = gdi_size(size);
     if face.uses_bitmap_strike(gdi_size.trunc() as i32) {
         return if oblique {
             (
