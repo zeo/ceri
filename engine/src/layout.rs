@@ -321,6 +321,7 @@ pub(crate) struct Placement {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Sticky {
     inset: Edges,
+    moves: bool,
     // the padding of the box around it, which it also keeps inside
     around: ResolvedEdges,
     // the padding of the scroller it sticks in, and how far sticking has moved it, for a scroll
@@ -351,6 +352,7 @@ impl Placement {
             Box::new(Self {
                 sticky: Some(Sticky {
                     inset: style.inset,
+                    moves: false,
                     around: ResolvedEdges::default(),
                     port: ResolvedEdges::default(),
                     stuck: (0.0, 0.0),
@@ -10376,6 +10378,7 @@ fn hit_test_non_context(
 }
 
 pub(crate) struct StackingContextEntry<'a> {
+    pub(crate) grayscale_text: bool,
     pub(crate) layout: &'a LayoutBox,
     pub(crate) clip: Option<Rect>,
     // clipping boxes between the context and its stacking ancestor, with their ancestor
@@ -10452,6 +10455,7 @@ fn collect_stacking_contexts<'a>(
         };
         if child.creates_stacking_context || child.paints_positioned() {
             entries.push(StackingContextEntry {
+                grayscale_text: false,
                 layout: child,
                 clip,
                 clippers: clippers[..depth].to_vec(),
@@ -10513,6 +10517,15 @@ fn stacking_child_clip(
 }
 
 impl LayoutBox {
+    pub(crate) fn moves_with_scroll(&self) -> bool {
+        self.position == Position::Sticky
+            && self
+                .placement
+                .as_deref()
+                .and_then(|placement| placement.sticky)
+                .is_some_and(|sticky| sticky.moves)
+    }
+
     // whether the box paints in its stacking context's positioned layer without being a
     // context itself; an inline box paints with its line
     pub(crate) fn paints_positioned(&self) -> bool {
@@ -33276,8 +33289,10 @@ fn stick_contents(layout: &mut LayoutBox, padding: ResolvedEdges) {
     // a sticky box keeps its insets from the edges its scroller's own padding leaves
     let scrollport = inner_rect(inner_rect(scrollport, border), padding);
     // the scrollport and its contents share the scroller's own visual offset
+    let span = user_scroll_span(layout);
     apply_sticky_descendants(
         &mut layout.children,
+        span,
         (scrollport, padding),
         scroll_area,
         (0.0, 0.0),
@@ -33769,6 +33784,7 @@ fn scroll_boxes(
 
 fn apply_sticky_descendants(
     children: &mut [Rc<LayoutBox>],
+    span: ScrollSpan,
     (scrollport, port): (Rect, ResolvedEdges),
     containing_block: Rect,
     ancestor_offset: (f32, f32),
@@ -33812,6 +33828,8 @@ fn apply_sticky_descendants(
             if let Some(placement) = &mut child.placement {
                 placement.sticky = Some(Sticky {
                     port,
+                    moves: (span.y.0 < span.y.1 && (top.is_some() || bottom.is_some()))
+                        || (span.x.0 < span.x.1 && (left.is_some() || right.is_some())),
                     stuck: (shift_x, shift_y),
                     ..sticky
                 });
@@ -33826,6 +33844,7 @@ fn apply_sticky_descendants(
         let child_inner = inner_rect(child_rect, child.border.widths);
         apply_sticky_descendants(
             &mut child.children,
+            span,
             (scrollport, port),
             child_inner,
             child_offset,

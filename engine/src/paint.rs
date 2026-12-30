@@ -10753,7 +10753,7 @@ fn paint_context_multi(
     canvas.opaque &=
         !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
     let mut contexts = stacking_context_entries(layout_box, None, ancestor_offset);
-    contexts.sort_by_key(|entry| (top_layer_order(entry.layout), entry.z_index, entry.order));
+    order_for_paint(layout_box, &mut contexts);
     for entry in contexts.iter().filter(|entry| entry.z_index < 0) {
         paint_context_entry_multi(
             canvas,
@@ -10841,10 +10841,11 @@ fn paint_context_entry_multi(
         }
     }
     let opaque = canvas.opaque;
-    canvas.opaque &= !entry
-        .clippers
-        .iter()
-        .any(|&(clipper, _)| scrolls_in_own_layer(canvas, clipper));
+    canvas.opaque &= !entry.grayscale_text
+        && !entry
+            .clippers
+            .iter()
+            .any(|&(clipper, _)| scrolls_in_own_layer(canvas, clipper));
     if active.len() == 1 {
         let clip = Some(active[0]);
         if entry.layout.creates_stacking_context {
@@ -11802,7 +11803,7 @@ fn paint_context_contents(
     canvas.opaque &=
         !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
     let mut contexts = stacking_context_entries(layout_box, clip, ancestor_offset);
-    contexts.sort_by_key(|entry| (top_layer_order(entry.layout), entry.z_index, entry.order));
+    order_for_paint(layout_box, &mut contexts);
     for entry in contexts.iter().filter(|entry| entry.z_index < 0) {
         paint_context_entry(canvas, entry, images, prose_selections, skip);
     }
@@ -11846,6 +11847,78 @@ fn paint_context_contents(
     }
 }
 
+fn order_for_paint(parent: &LayoutBox, entries: &mut [StackingContextEntry<'_>]) {
+    entries.sort_by_key(|entry| (top_layer_order(entry.layout), entry.z_index, entry.order));
+    let Some(first) = entries.iter().position(|entry| {
+        entry.layout.position == Position::Fixed
+            || (parent.has_sticky && entry.layout.moves_with_scroll())
+    }) else {
+        return;
+    };
+    if first + 1 == entries.len() {
+        return;
+    }
+    let span = user_scroll_span(parent);
+    let mut unbounded = false;
+    let mut clipped = ClipList::default();
+    let mut surface = None;
+    for entry in &mut entries[first..] {
+        let node = entry.layout;
+        if !node.visible {
+            continue;
+        }
+        let rect = visual_rect_for(node, entry.ancestor_offset);
+        if node.position == Position::Fixed || node.moves_with_scroll() {
+            // include the whole scroll path so text smoothing stays stable while scrolling
+            if !unbounded {
+                if clipped.count == ClipList::MAX {
+                    unbounded = true;
+                } else if node.position == Position::Fixed {
+                    clipped.push(Rect {
+                        x: rect.x + span.x.0 - parent.scroll_offset.0,
+                        y: rect.y + span.y.0 - parent.scroll_offset.1,
+                        width: rect.width + span.x.1 - span.x.0,
+                        height: rect.height + span.y.1 - span.y.0,
+                    });
+                } else if let Some(&(clipper, offset)) = entry.clippers.last() {
+                    clipped.push(visual_rect_for(clipper, offset));
+                } else {
+                    unbounded = true;
+                }
+            }
+            surface = None;
+            continue;
+        }
+        if separate_surface(node) {
+            surface = None;
+            continue;
+        }
+        if let Some((bounds, gray)) = surface
+            && contains_rect(bounds, rect)
+        {
+            entry.grayscale_text = gray;
+            continue;
+        }
+        if !unbounded
+            && !clipped
+                .as_slice()
+                .iter()
+                .any(|clip| intersect_clip(Some(*clip), rect).is_some())
+        {
+            continue;
+        }
+        let opaque = |b: &LayoutBox| {
+            b.background.alpha == 255 && !b.background_clip_text && b.opacity == 1.0 && b.visible
+        };
+        let covered = opaque(node)
+            || (node.text.is_empty()
+                && matches!(node.children.as_slice(), [child] if opaque(child)
+            && !child.paints_positioned() && contains_rect(visual_rect_for(child,visual_offset_for(node,entry.ancestor_offset)),rect)));
+        entry.grayscale_text = !covered;
+        surface = (covered || !node.text.is_empty()).then_some((rect, entry.grayscale_text));
+    }
+}
+
 fn scrolls_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
     canvas.scale >= 1.5
         && !layout_box.is_document()
@@ -11856,6 +11929,7 @@ fn scrolls_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
 
 fn separate_surface(layout_box: &LayoutBox) -> bool {
     layout_box.text_layer != TextLayer::Inherited
+        || layout_box.moves_with_scroll()
         || layout_box.top_layer
         || layout_box.position == Position::Fixed
 }
@@ -11951,10 +12025,11 @@ fn paint_context_entry(
         }
     }
     let opaque = canvas.opaque;
-    canvas.opaque &= !entry
-        .clippers
-        .iter()
-        .any(|&(clipper, _)| scrolls_in_own_layer(canvas, clipper));
+    canvas.opaque &= !entry.grayscale_text
+        && !entry
+            .clippers
+            .iter()
+            .any(|&(clipper, _)| scrolls_in_own_layer(canvas, clipper));
     if entry.layout.creates_stacking_context {
         paint_context(
             canvas,
@@ -19675,6 +19750,42 @@ mod tests {
             true,
         );
         check("background:white;will-change:translate", "sample", true);
+    }
+
+    #[test]
+    fn only_a_sticky_box_that_moves_separates_later_positioned_text() {
+        let check = |style: &str, height: f32, layered: bool| {
+            let document = Document::parse_markup(
+                "<html><body><header>top</header><main>entry</main><article>body</article></body></html>"
+            ).unwrap();
+            let sheet = Stylesheet::parse(&format!(
+                "header {{ position: sticky; {style} }} main {{ position:relative }} article {{ height:500px }}"
+            )).unwrap();
+            let layout = crate::layout::layout(
+                &document,
+                &sheet,
+                Size {
+                    width: 260.0,
+                    height,
+                },
+            );
+            let root = &layout.root;
+            let mut entries = stacking_context_entries(root, None, (0.0, 0.0));
+            order_for_paint(root, &mut entries);
+            let main = entries.iter().find(|e| e.layout.tag == "main").unwrap();
+            assert_eq!(main.grayscale_text, layered, "{style} {height}");
+        };
+        check("top:0", 120.0, true);
+        check("bottom:0", 120.0, true);
+        check("top:0", 800.0, false);
+        check("top:0;z-index:1", 120.0, false);
+        check("left:0", 120.0, false);
+        check("top:auto", 120.0, false);
+        check("top:0;visibility:hidden", 120.0, false);
+        check("position:fixed;top:0;width:150px", 120.0, true);
+        check("position:fixed;left:300px;top:0;width:30px", 120.0, false);
+        check("position:fixed;bottom:0;width:150px", 800.0, false);
+        check("position:fixed;bottom:0;width:150px", 120.0, false);
     }
 
     #[test]
