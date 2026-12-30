@@ -35498,6 +35498,17 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
     if style.display == Display::None {
         return;
     }
+    if input.node.name() == "wbr"
+        && style.display == Display::Inline
+        && !style.position.is_out_of_flow()
+        && style.float == Float::None
+        && line.has_content()
+    {
+        line.last_break = Some(InlineBreak {
+            frag_idx: line.content_end(),
+            kind: InlineBreakKind::BetweenFragments,
+        });
+    }
     if input.node.name() == "br" {
         let clear = style.clear;
         place_break(input.node.node, style, &input.context, line);
@@ -36717,17 +36728,16 @@ impl TextPlacer {
         }
         let active_visible = active_visible_owned.as_deref().unwrap_or(visible);
 
-        if (self.context.text.wrap || wraps)
+        let may_break = active_breakable && (self.context.text.wrap || wraps);
+        if (self.context.text.wrap || wraps || line.last_break.is_some())
             && line.has_content()
             && line.overflows(line.used + space_width + active_width, content_width)
         {
-            if active_breakable {
+            if may_break {
                 wrap_line(line, text, content_x, content_width, self.context.align);
-                // the space that broke the line is not drawn at the start of the next
                 space_width = 0.0;
-            } else if flush_at_last_break(line, text, content_x, content_width, self.context.align)
-            {
-                // moving the unbreakable chain to the next line keeps leading punctuation attached
+            } else {
+                flush_at_last_break(line, text, content_x, content_width, self.context.align);
             }
         }
         let mut recorded_break: Option<InlineBreak> = None;
@@ -36770,7 +36780,7 @@ impl TextPlacer {
                     Some(mut space) => {
                         space.level = space_level;
                         space_width = space.width;
-                        if self.context.text.wrap && active_breakable && line.has_content() {
+                        if may_break && line.has_content() {
                             recorded_break = Some(InlineBreak {
                                 frag_idx: at,
                                 kind: InlineBreakKind::DropSpaceFrag,
@@ -36789,8 +36799,7 @@ impl TextPlacer {
                         previous.width += space_width;
                         line.used += space_width;
                         if let Some(idx) = last_content
-                            && self.context.text.wrap
-                            && active_breakable
+                            && may_break
                             && line.has_content()
                         {
                             recorded_break = Some(InlineBreak {
@@ -36810,7 +36819,7 @@ impl TextPlacer {
                 (font, stack, size, spacing, line_height, leading, baseline, shift),
             )) = split
             {
-                if self.context.text.wrap && active_breakable && line.has_content() {
+                if may_break && line.has_content() {
                     recorded_break = Some(InlineBreak {
                         frag_idx: insert_at,
                         kind: InlineBreakKind::DropSpaceFrag,
@@ -36848,7 +36857,7 @@ impl TextPlacer {
         // a word too wide for any line breaks between grapheme clusters when overflow-wrap allows
         if self.context.text.wrap
             && self.context.text.overflow_wrap != OverflowWrap::Normal
-            && line.overflows(active_width, content_width)
+            && line.overflows(line.used + active_width, content_width)
         {
             let bounds = grapheme_boundaries(active_visible);
             if bounds.len() > 1 {
@@ -36870,20 +36879,24 @@ impl TextPlacer {
                     let cluster = &active_visible[start..end];
                     let mut candidate = piece.clone();
                     candidate.push_str(cluster);
-                    if !piece.is_empty()
+                    if (line.has_content() || !piece.is_empty())
                         && line.overflows(line.used + self.measure(&candidate), content_width)
                     {
-                        let width = self.measure(&piece);
-                        let length = piece.encode_utf16().count();
-                        self.push_segmented(
-                            &std::mem::take(&mut piece),
-                            width,
-                            piece_offset,
-                            length,
-                            line,
-                        );
-                        piece_offset += length;
-                        flush_line(line, text, content_x, content_width, self.context.align);
+                        if piece.is_empty() {
+                            wrap_line(line, text, content_x, content_width, self.context.align);
+                        } else {
+                            let width = self.measure(&piece);
+                            let length = piece.encode_utf16().count();
+                            self.push_segmented(
+                                &std::mem::take(&mut piece),
+                                width,
+                                piece_offset,
+                                length,
+                                line,
+                            );
+                            piece_offset += length;
+                            flush_line(line, text, content_x, content_width, self.context.align);
+                        }
                     }
                     piece.push_str(cluster);
                     start = end;
@@ -36905,7 +36918,7 @@ impl TextPlacer {
                     || kern_before.abs() > 0.0001)
         {
             if space_width > 0.0 {
-                if self.context.text.wrap && active_breakable && line.has_content() {
+                if may_break && line.has_content() {
                     recorded_break = Some(InlineBreak {
                         frag_idx: line.fragments.len(),
                         kind: InlineBreakKind::DropSpaceFrag,
@@ -36920,7 +36933,7 @@ impl TextPlacer {
                     space_level,
                     line,
                 );
-            } else if self.context.text.wrap && active_breakable && line.has_content() {
+            } else if may_break && line.has_content() {
                 recorded_break.get_or_insert(InlineBreak {
                     frag_idx: line.content_end(),
                     kind: InlineBreakKind::BetweenFragments,
@@ -36939,13 +36952,13 @@ impl TextPlacer {
             return;
         }
         if space_width > 0.0 {
-            if self.context.text.wrap && active_breakable && line.has_content() {
+            if may_break && line.has_content() {
                 recorded_break = Some(InlineBreak {
                     frag_idx: line.fragments.len(),
                     kind: InlineBreakKind::StripLeadingSpace,
                 });
             }
-        } else if self.context.text.wrap && active_breakable && line.has_content() {
+        } else if may_break && line.has_content() {
             recorded_break.get_or_insert(InlineBreak {
                 frag_idx: line.content_end(),
                 kind: InlineBreakKind::BetweenFragments,
@@ -37718,7 +37731,9 @@ fn flush_at_last_break(
     let Some(InlineBreak { frag_idx, kind }) = line.last_break.take() else {
         return false;
     };
-    if frag_idx >= line.fragments.len() {
+    if frag_idx > line.fragments.len()
+        || frag_idx == line.fragments.len() && !matches!(kind, InlineBreakKind::BetweenFragments)
+    {
         return false;
     }
     let mut split_idx = match kind {
@@ -48110,6 +48125,40 @@ mod tests {
         let space = apart - joined;
         assert!(space > 0.0);
         assert!((wide - 16.0 - space).abs() < 0.01, "{wide} {space}");
+    }
+
+    #[test]
+    fn inline_boundaries_preserve_the_allowed_breaks() {
+        let height = |style: &str, content: &str| {
+            let [(_, _, _, height)] = boxes_of(
+                &format!("<div id=a style='font:10px/16px sans-serif;{style}'>{content}</div>"),
+                ["a"],
+            );
+            height
+        };
+        let link = "Read <span style='white-space:nowrap'>More info</span>";
+        assert_eq!(height("width:61px", link), 32.0);
+        assert_eq!(height("width:61px;white-space:nowrap", link), 16.0);
+        assert_eq!(
+            height(
+                "width:31px;overflow-wrap:anywhere",
+                "<span>aaaaa</span>bbbb"
+            ),
+            32.0
+        );
+        assert_eq!(
+            height(
+                "width:31px;overflow-wrap:break-word",
+                "aaa<span>bbbbb</span>"
+            ),
+            32.0
+        );
+        assert_eq!(height("width:25px", "aaa<wbr>bbb"), 32.0);
+        assert_eq!(height("width:25px;white-space:nowrap", "aaa<wbr>bbb"), 32.0);
+        assert_eq!(
+            height("width:25px", "aaa<wbr style='display:none'>bbb"),
+            16.0
+        );
     }
 
     #[test]
