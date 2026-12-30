@@ -54,6 +54,15 @@ impl CommandRouter for Host {
                 assert_eq!(call.payload, "null");
                 reply.send(Ok(r#"["base"]"#.into()));
             }
+            "declarativeNetRequest.updateEnabledRulesets" => {
+                let args: Value = serde_json::from_str(&call.payload).unwrap();
+                assert_eq!(args, json!({"enableRulesetIds":["reading"]}));
+                reply.send(Ok("null".into()));
+            }
+            "declarativeNetRequest.getAvailableStaticRuleCount" => {
+                assert_eq!(call.payload, "null");
+                reply.send(Ok("29700".into()));
+            }
             "declarativeNetRequest.getDynamicRules" => {
                 assert_eq!(call.payload, "{}");
                 reply.send(Ok("[]".into()));
@@ -485,12 +494,14 @@ fn network_rule_commands_require_permission_and_support_callbacks_and_promises()
             const api = browser.declarativeNetRequest;
             if (!api) return typeof chrome.declarativeNetRequest;
             const sets = await api.getEnabledRulesets();
+            const available = await new Promise(resolve => api.getAvailableStaticRuleCount(resolve));
+            const changed = await api.updateEnabledRulesets({enableRulesetIds:["reading"]});
             const rules = await api.getDynamicRules();
             const selected = await new Promise(resolve => api.getSessionRules({ruleIds:[8]}, resolve));
             const done = await api.updateSessionRules({removeRuleIds:[8]});
             const error = await new Promise(resolve => api.updateDynamicRules({removeRuleIds:[9]},
                 () => resolve(chrome.runtime.lastError.message)));
-            return [sets, rules, selected, done === undefined, error, !chrome.runtime.lastError];
+            return [sets, available, changed === undefined, rules, selected, done === undefined, error, !chrome.runtime.lastError];
         });
     "#;
     for permissions in [
@@ -516,7 +527,7 @@ fn network_rule_commands_require_permission_and_support_callbacks_and_promises()
             permissions[0].as_str(),
             Some("declarativeNetRequest" | "declarativeNetRequestWithHostAccess")
         ) {
-            json!([["base"],[],[{"id":8}],true,"Update denied",true])
+            json!([["base"],29700,true,[],[{"id":8}],true,"Update denied",true])
         } else {
             json!("undefined")
         };

@@ -550,6 +550,9 @@
             MAX_NUMBER_OF_SESSION_RULES: 5000,
             MAX_NUMBER_OF_STATIC_RULESETS: 100,
             MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50,
+            GUARANTEED_MINIMUM_STATIC_RULES: 30000,
+            getAvailableStaticRuleCount: method("declarativeNetRequest.getAvailableStaticRuleCount"),
+            updateEnabledRulesets: method("declarativeNetRequest.updateEnabledRulesets", options),
             getEnabledRulesets: method("declarativeNetRequest.getEnabledRulesets")
         };
         function options(value) {
