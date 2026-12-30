@@ -25,6 +25,7 @@ pub mod gpu;
 pub mod image_decoder;
 pub(crate) mod interrupt;
 mod logins;
+mod names;
 pub mod pdf;
 #[cfg(all(target_os = "windows", feature = "windowed"))]
 pub(crate) mod uia;
@@ -55,6 +56,7 @@ pub use image_decoder::{
     DecodedImageFrame, HostImageDecoder, ImageDecodeOptions, ImageDecoderConfig, ImageTrackInfo,
 };
 pub use logins::{LoginEvent, LoginField, LoginFill, LoginSent};
+pub use names::PageNames;
 pub use pdf::encode_pdf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -722,6 +724,8 @@ pub struct EngineHost {
     picture_in_picture: bool,
     // for a host that keeps logins
     logins: Option<logins::LoginWatch>,
+    // for one that hides things
+    names: Option<names::NameWatch>,
 }
 
 #[derive(Clone, Copy)]
@@ -889,6 +893,8 @@ pub enum EngineWorkerEvent {
     PictureInPicture(Option<crate::PictureInPictureFrame>),
     // from a live worker told to watch for logins
     Login(LoginEvent),
+    // from one told to watch for names
+    Names(PageNames),
     // a live worker's page changed on its own and has a new frame to render
     Invalidated,
     // a live worker's own clock failed
@@ -933,6 +939,7 @@ pub(crate) enum EngineWorkerCommand {
         muted: bool,
     },
     WatchLogins,
+    WatchNames,
     FillLogin(Box<LoginFill>),
     TrimMemory,
     DropKeptPages,
@@ -1304,6 +1311,12 @@ impl EngineWorker {
     // has the page's login forms told of as EngineWorkerEvent::Login from here on
     pub fn watch_logins(&mut self) -> Result<(), String> {
         self.queue(EngineWorkerCommand::WatchLogins)
+    }
+
+    // has the classes and ids of the page told of as EngineWorkerEvent::Names from here on, and
+    // all of them once more when that was so already
+    pub fn watch_names(&mut self) -> Result<(), String> {
+        self.queue(EngineWorkerCommand::WatchNames)
     }
 
     pub fn fill_login(&mut self, fill: LoginFill) -> Result<(), String> {
@@ -1727,6 +1740,8 @@ fn run_live_engine_worker(
                     SCRIPTS_WITHIN.saturating_sub(since.elapsed())
                 })
             }))
+            .chain(host.logins_wait())
+            .chain(host.names_wait())
             .min();
         let wait = match offered.filter(|_| !unfinished) {
             Some((at, within)) if at.elapsed() < within => Some(within - at.elapsed()),
@@ -2067,6 +2082,12 @@ fn run_live_engine_worker(
         if logins
             .into_iter()
             .any(|event| !send(EngineWorkerEvent::Login(event)))
+        {
+            break;
+        }
+        // before the frame that could do without what the host hides
+        if let Some(names) = host.take_names()
+            && !send(EngineWorkerEvent::Names(names))
         {
             break;
         }
@@ -2497,6 +2518,10 @@ fn answer(
             host.watch_logins();
             return None;
         }
+        EngineWorkerCommand::WatchNames => {
+            host.watch_names();
+            return None;
+        }
         EngineWorkerCommand::FillLogin(fill) => {
             if let Err(error) = host.fill_login(*fill) {
                 return Some(EngineWorkerEvent::Failed(error));
@@ -2670,6 +2695,7 @@ impl EngineHost {
             touch_prevented: false,
             picture_in_picture: false,
             logins: None,
+            names: None,
         }
     }
 

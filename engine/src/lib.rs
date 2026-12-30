@@ -419,9 +419,9 @@ pub use host::{
     GpuShaderModule, GpuShaderSource, GpuStoreOp, GpuTexture, GpuTextureDescriptor,
     GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, HostGpu, HostImageDecoder,
     ImageDecodeOptions, ImageDecoderConfig, ImageTrackInfo, InputEvent, InputResult, KeyModifiers,
-    LiveAnnouncement, LivePoliteness, LoginEvent, LoginField, LoginFill, LoginSent, PointerButton,
-    PointerMoves, PrintDocument, PrintOptions, PrintPage, PrintProvider, RegionPress,
-    SharedAccessibility, Toggle, diff_accessibility_snapshots, encode_pdf,
+    LiveAnnouncement, LivePoliteness, LoginEvent, LoginField, LoginFill, LoginSent, PageNames,
+    PointerButton, PointerMoves, PrintDocument, PrintOptions, PrintPage, PrintProvider,
+    RegionPress, SharedAccessibility, Toggle, diff_accessibility_snapshots, encode_pdf,
 };
 pub use image::{decode_base64, decode_rgba, icon_png, rasterize_icon};
 #[cfg(feature = "media")]

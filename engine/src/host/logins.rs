@@ -159,6 +159,16 @@ impl EngineHost {
         }
     }
 
+    // when a page that changed since it was looked over gets another look
+    pub(super) fn logins_wait(&self) -> Option<Duration> {
+        let watch = self.logins.as_ref()?;
+        let (seen, at) = watch.looked_at?;
+        let waits = watch.sent_at.is_some() || watch.fill.is_some();
+        let stamp = self.browser.login_stamp().filter(|_| waits)?;
+        let changed = (seen.document, seen.structure) != (stamp.document, stamp.structure);
+        changed.then(|| LOOKS_AGAIN.saturating_sub(at.elapsed()))
+    }
+
     pub(super) fn take_login_events(&mut self) -> Vec<LoginEvent> {
         let Some(mut watch) = self.logins.take() else {
             return Vec::new();

@@ -2818,6 +2818,7 @@ impl AppWindow {
                 | EngineWorkerEvent::NodeInspected { .. }
                 | EngineWorkerEvent::PictureInPicture(_)
                 | EngineWorkerEvent::Login(_)
+                | EngineWorkerEvent::Names(_)
                 | EngineWorkerEvent::Pdf { .. } => {}
             }
         }
