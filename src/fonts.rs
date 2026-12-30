@@ -239,19 +239,22 @@ fn installed_in<'a>(
 
 // slant first, then the weight that stands nearest to the one asked for
 fn best_matching_face(matching: &[IndexedFace], style: FontStyle) -> Option<&IndexedFace> {
-    if matching.is_empty() {
-        return None;
+    if cfg!(windows) {
+        return matching.iter().min_by_key(|face| {
+            let slant = match (style.italic, face.italic) {
+                (true, false) => 1,
+                (false, true) => 2,
+                _ => 0,
+            };
+            nearest_distance(style.weight, face.weight, slant)
+        });
     }
-    let slant = if matching.iter().any(|face| face.italic == style.italic) {
-        style.italic
-    } else {
-        !style.italic
-    };
-    let wanted = style.weight;
-    matching
-        .iter()
-        .filter(|face| face.italic == slant)
-        .min_by_key(|face| weight_distance(wanted, face.weight))
+    matching.iter().min_by_key(|face| {
+        (
+            face.italic != style.italic,
+            css_distance(style.weight, face.weight),
+        )
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -522,20 +525,13 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "noto sans hebrew",
 ];
 
-// how far an installed face's weight is from the one asked for: windows takes the nearest, so
-// a medium text is drawn in a semibold face there
-fn weight_distance(wanted: u16, weight: u16) -> (u8, u16) {
-    if cfg!(target_os = "windows") {
-        nearest_distance(wanted, weight)
-    } else {
-        css_distance(wanted, weight)
-    }
-}
-
-// of two weights as near, the one further from regular
-fn nearest_distance(wanted: u16, weight: u16) -> (u8, u16) {
+// directwrite treats a step between upright, oblique and italic as 140 weight units
+fn nearest_distance(wanted: u16, weight: u16, slant: u32) -> (u32, bool) {
     let toward_regular = (weight > wanted) == (wanted < 400);
-    (0, weight.abs_diff(wanted) * 2 + u16::from(toward_regular))
+    (
+        u32::from(weight.abs_diff(wanted)).pow(2) + (slant * 140).pow(2),
+        toward_regular,
+    )
 }
 
 // by the css matching rules: up to 500 look lighter first, then heavier; past 500 the reverse
@@ -1327,7 +1323,7 @@ mod tests {
         let nearest = |wanted, weights: &[u16]| {
             *weights
                 .iter()
-                .min_by_key(|weight| nearest_distance(wanted, **weight))
+                .min_by_key(|weight| nearest_distance(wanted, **weight, 0))
                 .expect("weights")
         };
         // the faces edge draws segoe ui, arial and calibri with
@@ -1530,6 +1526,15 @@ mod tests {
                 let path = fonts.lookup_path(family, style).expect(family);
                 assert!(path.ends_with(file), "{family} {style:?}: {path:?}");
             }
+        }
+        for (weight, file) in [(848, "arialbi.ttf"), (849, "ariblk.ttf")] {
+            let style = FontStyle {
+                weight,
+                italic: true,
+                ..FontStyle::NORMAL
+            };
+            let path = fonts.lookup_path("arial", style).expect("italic arial");
+            assert!(path.ends_with(file), "{weight}: {path:?}");
         }
         assert_eq!(
             scans.load(Ordering::SeqCst),
