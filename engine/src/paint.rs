@@ -2,7 +2,7 @@ use crate::border::BorderStyle;
 use crate::css::{
     BackgroundLayer, BackgroundSize, BlendMode, Color, Gradient, GradientKind, GradientStop,
     LayerImage, MaskBox, MaskMode, ObjectFit, Overflow, Position, PseudoElement, Radial,
-    RadialSize, Style,
+    RadialSize, Style, TextLayer,
 };
 use crate::hashing::{HashMap, HashSet};
 use crate::image::Image;
@@ -10992,7 +10992,8 @@ fn paint_non_context_subtree_multi(
         canvas.push_mask(mask);
     }
     let opaque = canvas.opaque;
-    canvas.opaque &= !scrolls_in_own_layer(canvas, layout_box);
+    canvas.opaque &=
+        !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
     if !content_clips.as_slice().is_empty() {
         if skip.is_none() {
             let box_selections = prose_selections_for_box(layout_box, prose_selections);
@@ -11158,13 +11159,19 @@ fn paint_context(
         );
         return;
     }
-    if let Some(transform) = layout_box.transform.as_deref() {
+    if layout_box.backface_hidden
+        && layout_box
+            .transform
+            .as_deref()
+            .is_some_and(|t| t.shows_back())
+    {
+        return;
+    }
+    if let Some(transform) = layout_box.transform.as_deref()
+        && !transform.leaves_plane_in_place()
+    {
         let rect = visual_rect_for(layout_box, ancestor_offset);
-        // the stored transform is relative to the border box corner
         let full = transform.about(rect.x, rect.y);
-        if layout_box.backface_hidden && full.shows_back() {
-            return;
-        }
         // an svg leaf that only moves draws its vectors at the fractional spot, as skia's matrix
         // places them, instead of resampling a layer
         if let Some(translation) = full.translation().filter(|_| {
@@ -11839,36 +11846,88 @@ fn paint_context_contents(
     }
 }
 
-// from a device scale of 1.5 chromium composites any scroller that can scroll, opaque
-// background or not, and text in a layer that is not opaque loses subpixel blending
 fn scrolls_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
     canvas.scale >= 1.5
         && !layout_box.is_document()
         && layout_box.background.alpha < 255
         && user_scroll_span(layout_box) != ScrollSpan::default()
+        && !text_has_backing(layout_box, None, (0.0, 0.0), canvas.scale)
 }
 
-// chromium gives a box in the top layer a layer of its own, and a fixed box too, and text in a
-// layer that is not opaque all over is drawn in grayscale: a see-through background or a shadow
-// painted past the box always counts, and rounded corners do on a dense display or in the top
-// layer (fixed boxes measured against webview2 157 at 1x, 1.5x and 2x)
+fn separate_surface(layout_box: &LayoutBox) -> bool {
+    layout_box.text_layer != TextLayer::Inherited
+        || layout_box.top_layer
+        || layout_box.position == Position::Fixed
+}
+
+fn has_rounded_corners(layout_box: &LayoutBox) -> bool {
+    layout_box.radii.iter().any(|(x, y)| *x > 0.0 && *y > 0.0)
+}
+
+// subpixel blending needs a known background behind all text on the same surface
+fn text_has_backing(
+    layout_box: &LayoutBox,
+    backing: Option<Rect>,
+    parent: (f32, f32),
+    scale: f32,
+) -> bool {
+    if crate::stack::is_low() {
+        return false;
+    }
+    let offset = visual_offset_for(layout_box, parent);
+    let backing = if layout_box.background.alpha == 255
+        && !layout_box.background_clip_text
+        && !has_rounded_corners(layout_box)
+        && layout_box.opacity == 1.0
+    {
+        Some(translate_rect(layout_box.rect, offset))
+    } else {
+        backing
+    };
+    if layout_box.visible
+        && layout_box.text.iter().any(|run| {
+            if run.color.alpha == 0 || run.text.trim().is_empty() {
+                return false;
+            }
+            let Some(rect) = backing else {
+                return true;
+            };
+            let left = run.x + offset.0;
+            let top = run.y + offset.1;
+            (rect.x * scale).round() > (left * scale).floor()
+                || ((rect.x + rect.width) * scale).round() < ((left + run.width) * scale).ceil()
+                || (rect.y * scale).round() > (top * scale).floor()
+                || ((rect.y + rect.height) * scale).round() < ((top + run.font_size) * scale).ceil()
+        })
+    {
+        return false;
+    }
+    layout_box
+        .children
+        .iter()
+        .all(|child| separate_surface(child) || text_has_backing(child, backing, offset, scale))
+}
+
 fn floats_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
-    let dense = canvas.scale >= 1.5;
-    let shadowed = layout_box.shadows.iter().any(|shadow| {
+    if !separate_surface(layout_box) {
+        return false;
+    }
+    if layout_box.text_layer == TextLayer::Moving {
+        return true;
+    }
+    if layout_box.shadows.iter().any(|shadow| {
         !shadow.inset
             && (shadow.blur > 0.0
                 || shadow.spread > 0.0
                 || shadow.offset_x != 0.0
                 || shadow.offset_y != 0.0)
-    });
-    let rounded = layout_box
-        .radii
-        .iter()
-        .any(|(across, down)| *across > 0.0 && *down > 0.0);
-    (layout_box.top_layer || layout_box.position == Position::Fixed)
-        && (layout_box.background.alpha < 255
-            || shadowed
-            || ((dense || layout_box.top_layer) && rounded))
+    }) {
+        return true;
+    }
+    if layout_box.background.alpha == 255 && has_rounded_corners(layout_box) {
+        return canvas.scale >= 1.5 || layout_box.top_layer;
+    }
+    !text_has_backing(layout_box, None, (0.0, 0.0), canvas.scale)
 }
 
 fn paint_context_entry(
@@ -12007,7 +12066,8 @@ fn paint_non_context_subtree(
         canvas.push_mask(mask);
     }
     let opaque = canvas.opaque;
-    canvas.opaque &= !scrolls_in_own_layer(canvas, layout_box);
+    canvas.opaque &=
+        !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
     if skip.is_none() {
         paint_inline_fragments(canvas, layout_box, images, content_clip, offset);
         paint_box_text(
@@ -19195,6 +19255,7 @@ mod tests {
                 top_layer: false,
                 transform: None,
                 backface_hidden: false,
+                text_layer: TextLayer::Inherited,
                 preserve_3d: false,
                 clip_path: None,
                 radii: SQUARE_CORNERS,
@@ -19557,6 +19618,63 @@ mod tests {
         };
         assert_eq!(layered(1.0), [false, true, false, true]);
         assert_eq!(layered(2.0), [false, true, true, true]);
+    }
+
+    #[test]
+    fn text_layers_retain_the_compositing_intent_of_identity_transforms() {
+        let check = |style: &str, body: &str, gray: bool| {
+            let document =
+                Document::parse_markup(&format!("<html><body><main>{body}</main></body></html>"))
+                    .unwrap();
+            let sheet = Stylesheet::parse(&format!("main {{ height: 100px; {style} }}")).unwrap();
+            let layout = crate::layout::layout(
+                &document,
+                &sheet,
+                Size {
+                    width: 260.0,
+                    height: 180.0,
+                },
+            );
+            let mut node = &layout.root;
+            while node.tag != "main" {
+                node = &node.children[0];
+            }
+            let canvas = Canvas::scaled(1.0, 1.0, 1.0, Color::WHITE);
+            assert_eq!(floats_in_own_layer(&canvas, node), gray, "{style} {body}");
+        };
+        for style in [
+            "transform:translateZ(0)",
+            "transform:rotateX(0deg)",
+            "transform:scale3d(1,1,1)",
+            "rotate:x 0deg",
+            "will-change:opacity",
+            "backface-visibility:hidden",
+        ] {
+            check(style, "sample", true);
+            check(&format!("{style};background:white"), "sample", false);
+            check(style, "<div style='background:white'>sample</div>", false);
+            check(
+                style,
+                "<div style='background:white'>sample</div><div>second</div>",
+                true,
+            );
+        }
+        for style in [
+            "transform:translateX(0)",
+            "transform:rotateZ(0deg)",
+            "translate:0 0 0",
+            "contain:paint",
+            "isolation:isolate",
+            "will-change:scroll-position",
+        ] {
+            check(style, "sample", false);
+        }
+        check(
+            "background:white;will-change:transform,opacity",
+            "sample",
+            true,
+        );
+        check("background:white;will-change:translate", "sample", true);
     }
 
     #[test]
@@ -20168,6 +20286,7 @@ mod tests {
                 top_layer: false,
                 transform: None,
                 backface_hidden: false,
+                text_layer: TextLayer::Inherited,
                 preserve_3d: false,
                 clip_path: None,
                 radii: SQUARE_CORNERS,
@@ -20359,6 +20478,7 @@ mod tests {
                 top_layer: false,
                 transform: None,
                 backface_hidden: false,
+                text_layer: TextLayer::Inherited,
                 preserve_3d: false,
                 clip_path: None,
                 radii: SQUARE_CORNERS,

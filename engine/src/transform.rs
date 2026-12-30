@@ -114,6 +114,10 @@ impl Matrix {
             .all(|(value, identity)| (value - identity).abs() < 1e-6)
     }
 
+    pub(crate) fn leaves_plane_in_place(&self) -> bool {
+        self.flattened() == Self::IDENTITY.flattened()
+    }
+
     // the x and y offset when the matrix does nothing but move the plane
     pub(crate) fn translation(&self) -> Option<(f32, f32)> {
         let mut rest = *self;
@@ -267,7 +271,10 @@ impl TransformOp {
 
 // a parsed function list kept outside the copyable computed style
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct TransformList(u32);
+pub(crate) struct TransformList {
+    id: u32,
+    pub(crate) has_depth: bool,
+}
 
 thread_local! {
     static TRANSFORM_LISTS: RefCell<crate::intern::Table<[TransformOp]>> =
@@ -275,13 +282,29 @@ thread_local! {
 }
 
 impl TransformList {
-    pub(crate) fn intern(source: &str, ops: Vec<TransformOp>) -> Self {
-        TRANSFORM_LISTS.with(|lists| Self(lists.borrow_mut().insert(source, ops.into())))
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let (ops, has_depth) = parse_operations(value)?;
+        Some(Self::intern(value.trim(), ops, has_depth))
+    }
+
+    pub(crate) fn individual(source: &str, op: TransformOp) -> Self {
+        let has_depth = match &op {
+            TransformOp::Translate(_, _, z) => *z != Length::px(0.0),
+            TransformOp::Scale(_, _, z) => *z != 1.0,
+            TransformOp::Rotate(x, y, ..) => *x != 0.0 || *y != 0.0,
+            _ => false,
+        };
+        Self::intern(source, vec![op], has_depth)
+    }
+
+    fn intern(source: &str, ops: Vec<TransformOp>, has_depth: bool) -> Self {
+        let id = TRANSFORM_LISTS.with(|lists| lists.borrow_mut().insert(source, ops.into()));
+        Self { id, has_depth }
     }
 
     pub(crate) fn ops(self) -> Rc<[TransformOp]> {
         TRANSFORM_LISTS
-            .with(|lists| lists.borrow().get(self.0))
+            .with(|lists| lists.borrow().get(self.id))
             .unwrap_or_else(|| Rc::from(Vec::new()))
     }
 
@@ -453,14 +476,32 @@ pub(crate) fn functions(value: &str) -> Option<Vec<(&str, Vec<&str>)>> {
 
 // the whole list, or None when any function is unknown or malformed
 pub(crate) fn parse_transform_list(value: &str) -> Option<Vec<TransformOp>> {
+    parse_operations(value).map(|(ops, _)| ops)
+}
+
+fn parse_operations(value: &str) -> Option<(Vec<TransformOp>, bool)> {
     let mut ops = Vec::new();
+    let mut has_depth = false;
     for (name, arguments) in functions(value)? {
-        ops.push(parse_function(&name.to_ascii_lowercase(), &arguments)?);
+        let name = name.to_ascii_lowercase();
+        ops.push(parse_function(&name, &arguments)?);
         if ops.len() > MAX_TRANSFORM_FUNCTIONS {
             return None;
         }
+        // even an identity translateZ can move text onto its own surface
+        has_depth |= matches!(
+            name.as_str(),
+            "translatez"
+                | "translate3d"
+                | "rotatex"
+                | "rotatey"
+                | "rotate3d"
+                | "scalez"
+                | "scale3d"
+                | "matrix3d"
+        );
     }
-    (!ops.is_empty()).then_some(ops)
+    (!ops.is_empty()).then_some((ops, has_depth))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

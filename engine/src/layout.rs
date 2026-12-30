@@ -217,6 +217,7 @@ pub struct LayoutBox {
     // the CSS transform about its origin, in coordinates relative to the border box corner
     pub(crate) transform: Option<Box<crate::transform::Matrix>>,
     pub(crate) backface_hidden: bool,
+    pub(crate) text_layer: crate::css::TextLayer,
     pub(crate) preserve_3d: bool,
     // relative to the border box corner
     pub(crate) clip_path: Option<Box<crate::clip_path::ClipRegion>>,
@@ -444,6 +445,7 @@ impl Clone for LayoutBox {
             top_layer: self.top_layer,
             transform: self.transform.clone(),
             backface_hidden: self.backface_hidden,
+            text_layer: self.text_layer,
             preserve_3d: self.preserve_3d,
             clip_path: self.clip_path.clone(),
             radii: self.radii,
@@ -3288,6 +3290,7 @@ fn lay_out_document(
         top_layer: false,
         transform: None,
         backface_hidden: false,
+        text_layer: crate::css::TextLayer::Inherited,
         preserve_3d: false,
         clip_path: None,
         radii: SQUARE_CORNERS,
@@ -5547,6 +5550,7 @@ fn patch_scroll_target_box(
         layout.has_motion_path = true;
     }
     layout.transform = None;
+    layout.text_layer = next_style.text_layer();
     apply_transform(layout, next_style, font_size);
 }
 
@@ -15017,6 +15021,7 @@ fn layout_skipped_element_box(
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
+        text_layer: style.text_layer(),
         preserve_3d: false,
         clip_path: None,
         radii: box_radii(style, rect, font_size),
@@ -15397,6 +15402,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
+        text_layer: style.text_layer(),
         preserve_3d: preserves_3d(style, style.opacity * parent_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
@@ -15664,6 +15670,7 @@ fn anonymous_box(
         top_layer: false,
         transform: None,
         backface_hidden: false,
+        text_layer: crate::css::TextLayer::Inherited,
         preserve_3d: false,
         clip_path: None,
         radii: SQUARE_CORNERS,
@@ -17644,6 +17651,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
+        text_layer: style.text_layer(),
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
@@ -18814,6 +18822,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
+        text_layer: style.text_layer(),
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
@@ -20111,6 +20120,7 @@ fn layout_vertical_block_element(
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
+        text_layer: style.text_layer(),
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
@@ -21199,6 +21209,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
+        text_layer: style.text_layer(),
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
         radii: resolve_corner_radii(
@@ -23334,6 +23345,7 @@ fn layout_multicol_element(
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
+        text_layer: style.text_layer(),
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
@@ -24260,6 +24272,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
+        text_layer: style.text_layer(),
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
@@ -26137,6 +26150,7 @@ fn finalize_subgrid(
         top_layer: false,
         transform: None,
         backface_hidden: sub.style.backface_hidden,
+        text_layer: sub.style.text_layer(),
         preserve_3d: preserves_3d(&sub.style, box_opacity),
         clip_path: None,
         radii: resolve_corner_radii(
@@ -29837,6 +29851,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
+        text_layer: style.text_layer(),
         preserve_3d: preserves_3d(style, box_opacity),
         clip_path: None,
         radii: box_radii(style, border_rect, font_size),
@@ -39610,6 +39625,7 @@ impl LayoutBox {
             top_layer,
             transform,
             backface_hidden,
+            text_layer,
             preserve_3d,
             clip_path,
             radii,
@@ -39684,6 +39700,7 @@ impl LayoutBox {
             && *top_layer == other.top_layer
             && *transform == other.transform
             && *backface_hidden == other.backface_hidden
+            && *text_layer == other.text_layer
             && *preserve_3d == other.preserve_3d
             && *clip_path == other.clip_path
             && *radii == other.radii

@@ -1585,24 +1585,34 @@ pub(crate) enum Visibility {
 
 // what contain keeps inside a box, or what the properties will-change names would make of it
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Containment(u8);
+pub(crate) enum TextLayer {
+    #[default]
+    Inherited,
+    Separate,
+    Moving,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Containment(u16);
 
 impl Containment {
-    const SIZE: u8 = 1;
-    const INLINE_SIZE: u8 = 2;
-    const LAYOUT: u8 = 4;
-    const STYLE: u8 = 8;
-    const PAINT: u8 = 16;
-    const STACKS: u8 = 32;
-    const HOLDS_ABSOLUTE: u8 = 64;
-    const KEYWORDS: [(&str, u8); 5] = [
+    const SIZE: u16 = 1;
+    const INLINE_SIZE: u16 = 2;
+    const LAYOUT: u16 = 4;
+    const STYLE: u16 = 8;
+    const PAINT: u16 = 16;
+    const STACKS: u16 = 32;
+    const HOLDS_ABSOLUTE: u16 = 64;
+    const OWN_LAYER: u16 = 128;
+    const MOVING: u16 = 256;
+    const KEYWORDS: [(&str, u16); 5] = [
         ("size", Self::SIZE),
         ("inline-size", Self::INLINE_SIZE),
         ("layout", Self::LAYOUT),
         ("style", Self::STYLE),
         ("paint", Self::PAINT),
     ];
-    const CONTENT: u8 = Self::LAYOUT | Self::STYLE | Self::PAINT;
+    const CONTENT: u16 = Self::LAYOUT | Self::STYLE | Self::PAINT;
 
     fn parse(value: &str) -> Option<Self> {
         let value = value.trim().to_ascii_lowercase();
@@ -1655,15 +1665,15 @@ impl Containment {
             let name = crate::properties::standard(name);
             made | match name {
                 "transform" | "translate" | "rotate" | "scale" | "perspective"
-                | "transform-style" | "offset-path" | "filter" | "backdrop-filter" | "contain"
-                | "position" => Self::STACKS | Self::HOLDS_ABSOLUTE,
-                "opacity"
-                | "isolation"
-                | "mix-blend-mode"
-                | "clip-path"
-                | "mask"
-                | "mask-image"
-                | "view-transition-name" => Self::STACKS,
+                | "transform-style" => Self::STACKS | Self::HOLDS_ABSOLUTE | Self::MOVING,
+                "filter" | "backdrop-filter" => {
+                    Self::STACKS | Self::HOLDS_ABSOLUTE | Self::OWN_LAYER
+                }
+                "opacity" | "mix-blend-mode" => Self::STACKS | Self::OWN_LAYER,
+                "offset-path" | "contain" | "position" => Self::STACKS | Self::HOLDS_ABSOLUTE,
+                "isolation" | "clip-path" | "mask" | "mask-image" | "view-transition-name" => {
+                    Self::STACKS
+                }
                 _ => 0,
             }
         }))
@@ -8795,6 +8805,23 @@ impl Style {
             || self.rotate_property.is_some()
             || self.scale_property.is_some()
             || self.has_motion_path()
+    }
+
+    pub(crate) fn text_layer(&self) -> TextLayer {
+        if self.will_change.0 & Containment::MOVING != 0 {
+            TextLayer::Moving
+        } else if self.will_change.0 & Containment::OWN_LAYER != 0
+            || self.backface_hidden
+            || self.backdrop_filter.is_some()
+            || self.transform.is_some_and(|t| t.has_depth)
+            || self.translate_property.is_some_and(|t| t.has_depth)
+            || self.scale_property.is_some_and(|t| t.has_depth)
+            || self.rotate_property.is_some_and(|t| t.has_depth)
+        {
+            TextLayer::Separate
+        } else {
+            TextLayer::Inherited
+        }
     }
 
     pub(crate) fn has_transform(&self) -> bool {
@@ -32654,9 +32681,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             {
                 style.translate = translate;
                 style.transform = None;
-            } else if let Some(list) = crate::transform::parse_transform_list(value)
-                .map(|ops| crate::transform::TransformList::intern(value.trim(), ops))
-            {
+            } else if let Some(list) = crate::transform::TransformList::parse(value) {
                 style.translate = (Length::px(0.0), Length::px(0.0));
                 style.transform = Some(list);
             }
@@ -32667,9 +32692,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             } else {
                 parse_individual_transform(property, value)
                     .map(|op| {
-                        crate::transform::TransformList::intern(
+                        crate::transform::TransformList::individual(
                             &format!("{property}:{}", value.trim()),
-                            vec![op],
+                            op,
                         )
                     })
                     .map(Some)
