@@ -16029,18 +16029,18 @@ fn text_intrinsic_width(pieces: &[TextPiece<'_>], context: InlineContext, minimu
             while let Some(run) = runs.next() {
                 let context = context.inheriting(&run[0].2);
                 let one_space = || text_run_measure(&context, " ");
-                let mut chars = run.iter().flat_map(|(_, value, _)| value.chars());
+                let mut bytes = run.iter().flat_map(|(_, value, _)| value.bytes());
                 let collapses = !matches!(
                     context.text.space_collapse,
                     SpaceCollapse::Preserve | SpaceCollapse::BreakSpaces
                 );
-                if collapses && chars.clone().all(char::is_whitespace) {
+                if collapses && bytes.clone().all(item_space) {
                     space = space.or_else(|| (width > 0.0).then(one_space));
                     continue;
                 }
-                let starts = collapses && chars.next().is_some_and(char::is_whitespace);
+                let starts = collapses && bytes.next().is_some_and(item_space);
                 let before = space.or_else(|| (starts && width > 0.0).then(one_space));
-                let ends = collapses && chars.next_back().is_some_and(char::is_whitespace);
+                let ends = collapses && bytes.next_back().is_some_and(item_space);
                 space = (ends && runs.peek().is_some()).then(one_space);
                 let extent = text_run_width(run, &context, minimum, std::mem::take(&mut indent));
                 if minimum && context.text.wrap {
@@ -16532,6 +16532,14 @@ fn resolve_flexible_lengths(items: &mut [FlexItem<'_>], available: f32, gaps: f3
     }
 }
 
+fn item_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t'..=b'\r')
+}
+
+fn has_item_text(text: &str) -> bool {
+    !text.bytes().all(item_space)
+}
+
 fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let _profile = crate::profile::scope("layout: flex");
     let FlexLayoutInput {
@@ -16711,10 +16719,10 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     ) -> Option<Vec<TextPiece<'t>>> {
         if run.is_empty() {
             match pending.take() {
-                Some(piece) if !piece.1.trim().is_empty() => Some(vec![piece]),
+                Some(piece) if has_item_text(piece.1) => Some(vec![piece]),
                 _ => None,
             }
-        } else if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
+        } else if run.iter().any(|(_, value, _)| has_item_text(value)) {
             Some(std::mem::take(run))
         } else {
             run.clear();
@@ -17953,10 +17961,10 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     ) -> Option<Vec<TextPiece<'t>>> {
         if run.is_empty() {
             match pending.take() {
-                Some(piece) if !piece.1.trim().is_empty() => Some(vec![piece]),
+                Some(piece) if has_item_text(piece.1) => Some(vec![piece]),
                 _ => None,
             }
-        } else if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
+        } else if run.iter().any(|(_, value, _)| has_item_text(value)) {
             Some(std::mem::take(run))
         } else {
             run.clear();
@@ -23785,7 +23793,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
             Child::Element(child) => {
                 let (child_style, child_momentary) = pre_style.expect("display child style");
-                if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
+                if run.iter().any(|(_, value, _)| has_item_text(value)) {
                     sources.push((FlexSource::Text(std::mem::take(&mut run)), None, None));
                 }
                 run.clear();
@@ -23802,7 +23810,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
         },
     );
-    if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
+    if run.iter().any(|(_, value, _)| has_item_text(value)) {
         sources.push((FlexSource::Text(run), None, None));
     }
     let mut anonymous_style: Option<Rc<Style>> = None;
@@ -24956,7 +24964,7 @@ fn prepare_subgrid_item<'a>(
                 if child_style.display == Display::None {
                     continue;
                 }
-                if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
+                if run.iter().any(|(_, value, _)| has_item_text(value)) {
                     sources.push((FlexSource::Text(std::mem::take(&mut run)), None));
                 }
                 run.clear();
@@ -24971,7 +24979,7 @@ fn prepare_subgrid_item<'a>(
             }
         }
     }
-    if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
+    if run.iter().any(|(_, value, _)| has_item_text(value)) {
         sources.push((FlexSource::Text(run), None));
     }
     push_generated(
@@ -31119,15 +31127,14 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     indent = 0.0;
                 }
                 // a run of text in a flex row is an item of its own, with gaps beside it
-                let item =
-                    row_flex && style.display != Display::TableRow && !value.trim().is_empty();
-                let same_item = !keeps_lines && begun.is_some() && !value.trim().is_empty();
+                let item = row_flex && style.display != Display::TableRow && has_item_text(&value);
+                let same_item = !keeps_lines && begun.is_some() && has_item_text(&value);
                 if item && !same_item && (nowrap_row || !minimum) && broken.is_none() {
                     flex_items += 1;
                 }
                 if !keeps_lines {
                     let is_space = |c: char| c.is_ascii_whitespace();
-                    if value.trim().is_empty() {
+                    if !has_item_text(&value) {
                         begun = begun.map(|space| space.or_else(|| Some(measure(" "))));
                     } else {
                         let owed = begun.flatten();
@@ -31386,7 +31393,7 @@ fn measure_grid_intrinsic_width(
                 if child_style.display == Display::None {
                     continue;
                 }
-                if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
+                if run.iter().any(|(_, value, _)| has_item_text(value)) {
                     sources.push((FlexSource::Text(std::mem::take(&mut run)), None, None));
                 }
                 run.clear();
@@ -31401,7 +31408,7 @@ fn measure_grid_intrinsic_width(
             }
         }
     }
-    if run.iter().any(|(_, value, _)| !value.trim().is_empty()) {
+    if run.iter().any(|(_, value, _)| has_item_text(value)) {
         sources.push((FlexSource::Text(run), None, None));
     }
     let mut anonymous_style: Option<Rc<Style>> = None;
@@ -43984,6 +43991,37 @@ mod tests {
         assert!((grid.children[1].rect.x - 73.333).abs() < 0.01);
         assert_eq!(grid.children[2].rect.y, 40.0);
         assert_eq!(grid.children[3].rect.y, 40.0);
+    }
+
+    #[test]
+    fn spacing_characters_form_anonymous_grid_and_flex_items() {
+        for display in ["grid", "flex"] {
+            for (text, expected) in [
+                (" \t\r\n\u{b}\u{c}", 1),
+                ("\u{a0}", 2),
+                ("\u{2002}", 2),
+                ("\u{202f}", 2),
+            ] {
+                let document=Document::parse_markup(&format!("<div style='display:{display};grid-template-columns:100px 100px;gap:12px'>{text}<b style='width:10px;height:5px'></b></div>")).unwrap();
+                let result = layout(
+                    &document,
+                    &Stylesheet::parse("").unwrap(),
+                    Size {
+                        width: 220.0,
+                        height: 80.0,
+                    },
+                );
+                let children = &result.root.children[0].children;
+                assert_eq!(children.len(), expected, "{display} {text:?}");
+                if expected == 2 {
+                    if display == "grid" {
+                        assert_eq!(children[1].rect.x, 112.0);
+                    } else {
+                        assert!(children[1].rect.x > 12.0, "{text:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
