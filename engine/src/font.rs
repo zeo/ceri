@@ -2379,6 +2379,32 @@ pub(crate) struct FontMetrics {
 }
 
 impl FontMetrics {
+    pub(crate) fn em_box(&self) -> (f32, f32) {
+        let round = |n: f32| (n * 64.0).round() / 64.0;
+        let size = round(self.size);
+        let Some(face) = &self.face else {
+            return (size, 0.0);
+        };
+        // canvas uses the typographic split even when line boxes use windows metrics
+        let ratio = face
+            .tables
+            .get(b"OS/2")
+            .and_then(|&(start, len)| {
+                if len < 72 {
+                    return None;
+                }
+                let up = f32::from(read_i16(&face.data, start + 68).ok()?);
+                let down = f32::from(read_i16(&face.data, start + 70).ok()?);
+                if up <= 0.0 || down > 0.0 {
+                    return None;
+                }
+                Some(up / (up - down))
+            })
+            .unwrap_or_else(|| face.ascent / (face.ascent - face.descent).max(1.0));
+        let above = round(self.size * ratio);
+        (above, size - above)
+    }
+
     pub(crate) fn ascent(&self) -> f32 {
         let size = self.size;
 

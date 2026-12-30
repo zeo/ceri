@@ -697,7 +697,7 @@ impl Default for DrawState {
             ),
             text_align: "start",
             text_baseline: "alphabetic",
-            direction: "ltr",
+            direction: "inherit",
             letter_spacing: ("0px".into(), 0.0),
             word_spacing: ("0px".into(), 0.0),
             font_kerning: "auto",
@@ -2891,80 +2891,135 @@ impl ScriptRuntime {
 
     // a line of text in the context's font: how wide it sets, and how far its face reaches
     // above and below the baseline
-    fn canvas_text_metrics(&self, context: &CanvasContextHandle, text: &str) -> (f32, f32, f32) {
-        let (_, size, stack, style) = context.borrow().state.font.clone();
-        let spacing = spacing_before(&context.borrow().state, text, usize::MAX);
-        let fonts = self.canvas_fonts();
-        let _active = crate::font::use_fonts(fonts.clone(), 1.0);
+    fn canvas_line(
+        &mut self,
+        context: &CanvasContextHandle,
+        text: &str,
+        fonts: &crate::font::FontSet,
+    ) -> CanvasLine {
+        let (node, direction) = {
+            let ctx = context.borrow();
+            (ctx.node, ctx.state.direction)
+        };
+        let rtl = match direction {
+            "rtl" => true,
+            "inherit" => {
+                self.refresh_stylesheet();
+                let bidi = self.document.borrow().has_bidi_content()
+                    || self
+                        .layout_inputs
+                        .as_ref()
+                        .is_some_and(|inputs| inputs.borrow().stylesheet.has_bidi_properties());
+                bidi && self
+                    .with_computed_styles(Some(node), |sheet, document, state| {
+                        sheet
+                            .computed_style(document, node, state)
+                            .map(|(style, _)| style.rtl)
+                    })
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
+        let ctx = context.borrow();
+        let state = &ctx.state;
+        let (_, size, stack, mut style) = state.font;
+        style.features.no_kerning = state.font_kerning == "none";
+        let options = crate::font::LineOptions {
+            rtl,
+            letter_spacing: state.letter_spacing.1,
+            word_spacing: state.word_spacing.1,
+            split_words: true,
+        };
+        let spaces = ['\t', '\n', '\r', '\u{c}'];
+        let normalized;
+        let text = if text.contains(spaces) {
+            normalized = text.replace(spaces, " ");
+            &normalized
+        } else {
+            text
+        };
+        let run = fonts.shape_line(text, stack, size, style, options);
         let metrics = fonts.metrics(stack, size, style);
         let ascent = metrics.ascent();
-        (
-            fonts.measure(text, stack, size, style) + spacing,
+        let descent = metrics.content_height() - ascent;
+        let (em_ascent, em_descent) = metrics.em_box();
+        let align = match (state.text_align, rtl) {
+            ("center", _) => run.width / 2.0,
+            ("right", _) | ("start", true) | ("end", false) => run.width,
+            _ => 0.0,
+        };
+        let baseline = match state.text_baseline {
+            "top" => em_ascent,
+            "hanging" => ascent * 0.8,
+            "middle" => (em_ascent - em_descent) * 0.5,
+            "bottom" => -em_descent,
+            "ideographic" => -descent,
+            _ => 0.0,
+        };
+        CanvasLine {
+            run,
+            size,
+            align,
+            baseline,
             ascent,
-            metrics.content_height() - ascent,
-        )
+            descent,
+            em_ascent,
+            em_descent,
+        }
     }
 
-    // fillText and strokeText: the line set from the point as the alignment and the baseline
-    // say; upright text at one scale takes the glyphs text on the page takes, and any other
-    // transform, or a stroke, takes their outlines
     fn draw_canvas_text(
         &mut self,
         context: &CanvasContextHandle,
         text: &str,
         (x, y): (f32, f32),
+        max_width: Option<f32>,
         stroke: bool,
     ) {
-        let (width, ascent, descent) = self.canvas_text_metrics(context, text);
         let fonts = self.canvas_fonts();
+        let _active = crate::font::use_fonts(fonts.clone(), 1.0);
+        let line = self.canvas_line(context, text, &fonts);
         let mut context = context.borrow_mut();
         let state = context.state.clone();
-        let (_, size, stack, style) = state.font;
-        let x = x - match state.text_align {
-            "center" => width / 2.0,
-            "right" | "end" => width,
-            _ => 0.0,
-        };
-        let y = y + match state.text_baseline {
-            "top" => ascent,
-            "hanging" => ascent * 0.8,
-            "middle" => (ascent - descent) / 2.0,
-            "bottom" | "ideographic" => -descent,
-            _ => 0.0,
-        };
+        let shaped = &line.run;
+        let size = line.size;
+        let squeeze = max_width
+            .filter(|&w| w < shaped.width)
+            .map_or(1.0, |w| w / shaped.width);
+        let x = x - line.align * squeeze;
+        let y = y + line.baseline;
         let [a, b, c, d, _, _] = state.transform;
         let upright = b == 0.0 && c == 0.0 && a == d && a > 0.0 && !stroke;
-        let _active = crate::font::use_fonts(fonts.clone(), 1.0);
-        if upright && !fonts.is_builtin() {
+        if upright && squeeze == 1.0 && !fonts.is_builtin() {
             let device_size = size * a;
             let filtered = context.begin_filter();
             let origin = context.place((x, y));
-            let shaped = fonts.shape(text, stack, device_size, style, true);
             let (canvas_width, canvas_height) = context.size();
             // the line casts one shadow, so the glyphs gather before any of them is laid
             let mut glyphs = Vec::new();
-            let spaced = shaped.glyphs.len() == text.chars().count();
             for (index, glyph) in shaped.glyphs.iter().enumerate() {
                 let Some(face) = &glyph.face else {
                     continue;
                 };
-                let spacing = if spaced {
-                    spacing_before(&state, text, index) * a
-                } else {
-                    0.0
-                };
-                let pen = ((origin.0 + glyph.x + spacing) * 4.0).round() / 4.0;
+                let (ox, oy) = shaped.offset(index, glyph.rtl);
+                let pen = ((origin.0 + (glyph.x + ox) * a) * 4.0).round() / 4.0;
                 let Some(bitmap) = fonts.text_glyph(face, glyph.glyph, device_size, pen, 0.0)
                 else {
                     continue;
                 };
                 // the part of the glyph's box that lands on the canvas
                 let (left, top) = (
-                    pen.floor() as i32 + bitmap.left,
-                    origin.1.round() as i32 + bitmap.top,
+                    (pen.floor() as i32).saturating_add(bitmap.left),
+                    ((origin.1 - oy * a).round() as i32).saturating_add(bitmap.top),
                 );
-                let columns = left.max(0)..(left + bitmap.width as i32).min(canvas_width as i32);
-                let rows = top.max(0)..(top + bitmap.height as i32).min(canvas_height as i32);
+                let columns = left.max(0)
+                    ..left
+                        .saturating_add(bitmap.width as i32)
+                        .min(canvas_width as i32);
+                let rows = top.max(0)
+                    ..top
+                        .saturating_add(bitmap.height as i32)
+                        .min(canvas_height as i32);
                 if columns.is_empty() || rows.is_empty() {
                     continue;
                 }
@@ -3023,21 +3078,16 @@ impl ScriptRuntime {
             return;
         }
         // the outlines as a path in user space, each glyph where the line sets it
-        let shaped = fonts.shape(text, stack, size, style, true);
-        let spaced = shaped.glyphs.len() == text.chars().count();
         let mut path = Vec::new();
         for (index, glyph) in shaped.glyphs.iter().enumerate() {
             let Some(face) = &glyph.face else {
                 continue;
             };
-            let spacing = if spaced {
-                spacing_before(&state, text, index)
-            } else {
-                0.0
-            };
+            let (ox, oy) = shaped.offset(index, glyph.rtl);
             let mut last = None;
             for (from, to) in crate::font::glyph_edges(&face.face, glyph.glyph, size) {
-                let at = |point: (f32, f32)| (x + glyph.x + spacing + point.0, y + point.1);
+                let at =
+                    |point: (f32, f32)| (x + (glyph.x + ox + point.0) * squeeze, y - oy + point.1);
                 if last != Some(from) {
                     path.push(Segment::Move(at(from)));
                 }
@@ -3531,8 +3581,18 @@ impl ScriptRuntime {
                     .map(Value::string_value)
                     .unwrap_or_default();
                 let rest = arguments.get(1..).unwrap_or_default();
-                if let Some(&[x, y]) = self.canvas_numbers(name, rest, 2)?.as_deref() {
-                    self.draw_canvas_text(context, &text, (x, y), name == "strokeText");
+                let count = if rest.len() > 2 { 3 } else { 2 };
+                if let Some(args) = self.canvas_numbers(name, rest, count)? {
+                    let width = args.get(2).copied();
+                    if width.is_none_or(|w| w > 0.0) {
+                        self.draw_canvas_text(
+                            context,
+                            &text,
+                            (args[0], args[1]),
+                            width,
+                            name == "strokeText",
+                        );
+                    }
                 }
                 Ok(Value::Undefined)
             }
@@ -3541,27 +3601,25 @@ impl ScriptRuntime {
                     .first()
                     .map(Value::string_value)
                     .unwrap_or_default();
-                let (width, ascent, descent) = self.canvas_text_metrics(context, &text);
-                let align = context.borrow().state.text_align;
-                let left = match align {
-                    "center" => width / 2.0,
-                    "right" | "end" => width,
-                    _ => 0.0,
-                };
+                let fonts = self.canvas_fonts();
+                let _active = crate::font::use_fonts(fonts.clone(), 1.0);
+                let line = self.canvas_line(context, &text, &fonts);
+                let [left, top, right, bottom] = line.ink(&fonts);
+                let base = line.baseline;
                 let metrics = plain_object(
                     [
-                        ("width", width),
-                        ("actualBoundingBoxLeft", left),
-                        ("actualBoundingBoxRight", width - left),
-                        ("actualBoundingBoxAscent", ascent),
-                        ("actualBoundingBoxDescent", descent),
-                        ("fontBoundingBoxAscent", ascent),
-                        ("fontBoundingBoxDescent", descent),
-                        ("emHeightAscent", ascent),
-                        ("emHeightDescent", descent),
-                        ("hangingBaseline", ascent * 0.8),
-                        ("alphabeticBaseline", 0.0),
-                        ("ideographicBaseline", -descent),
+                        ("width", line.run.width),
+                        ("actualBoundingBoxLeft", line.align - left),
+                        ("actualBoundingBoxRight", right - line.align),
+                        ("actualBoundingBoxAscent", -top - base),
+                        ("actualBoundingBoxDescent", bottom + base),
+                        ("fontBoundingBoxAscent", line.ascent - base),
+                        ("fontBoundingBoxDescent", line.descent + base),
+                        ("emHeightAscent", line.em_ascent - base),
+                        ("emHeightDescent", line.em_descent + base),
+                        ("hangingBaseline", line.ascent * 0.8 - base),
+                        ("alphabeticBaseline", -base),
+                        ("ideographicBaseline", -line.descent - base),
                     ]
                     .map(|(key, value)| (key.to_string(), Value::Number(value.into()))),
                 );
@@ -4551,15 +4609,36 @@ fn gradient_object(gradient: GradientHandle) -> Value {
 }
 
 // the letter and word spacing the characters before one add, each character carrying its own
-fn spacing_before(state: &DrawState, text: &str, index: usize) -> f32 {
-    let (letter, word) = (state.letter_spacing.1, state.word_spacing.1);
-    if letter == 0.0 && word == 0.0 {
-        return 0.0;
+struct CanvasLine {
+    run: Rc<crate::font::ShapedRun>,
+    size: f32,
+    align: f32,
+    baseline: f32,
+    ascent: f32,
+    descent: f32,
+    em_ascent: f32,
+    em_descent: f32,
+}
+
+impl CanvasLine {
+    fn ink(&self, fonts: &crate::font::FontSet) -> [f32; 4] {
+        let mut bounds = None;
+        let size = crate::font::pixel_size(self.size);
+        for (i, glyph) in self.run.glyphs.iter().enumerate() {
+            let Some(chosen) = &glyph.face else { continue };
+            let Some([l, t, r, b]) = fonts.glyph_ink(chosen, glyph.glyph, size) else {
+                continue;
+            };
+            let (ox, oy) = self.run.offset(i, glyph.rtl);
+            let x = glyph.x + ox;
+            let [left, top, right, bottom] = bounds.get_or_insert([x + l, t - oy, x + r, b - oy]);
+            *left = left.min(x + l);
+            *top = top.min(t - oy);
+            *right = right.max(x + r);
+            *bottom = bottom.max(b - oy);
+        }
+        bounds.unwrap_or_default()
     }
-    text.chars()
-        .take(index)
-        .map(|character| letter + if character == ' ' { word } else { 0.0 })
-        .sum()
 }
 
 fn canvas_attribute(context: &CanvasContextHandle, name: &str) -> Value {
@@ -5081,6 +5160,34 @@ mod tests {
     }
 
     #[test]
+    fn text_metrics_share_the_drawn_baseline_and_alignment() {
+        let document = Rc::new(RefCell::new(
+            crate::dom::Document::parse("<canvas></canvas>").unwrap(),
+        ));
+        let mut rt = ScriptRuntime::new(document);
+        let got=rt.evaluate_script(r#"
+        const ctx=document.querySelector('canvas').getContext('2d');
+        ctx.font='20px Arial';
+        const first=ctx.measureText('Test');
+        const result=[ctx.measureText('').actualBoundingBoxAscent===0,ctx.measureText('').actualBoundingBoxDescent===0];
+        let top,bottom;
+        for(const baseline of ['top','middle','alphabetic','bottom','hanging','ideographic']){
+            ctx.textBaseline=baseline;
+            const m=ctx.measureText('Test');
+            if(baseline==='top')top=m.alphabeticBaseline;
+            if(baseline==='bottom')bottom=m.alphabeticBaseline;
+            result.push(Math.abs(m.fontBoundingBoxAscent-first.fontBoundingBoxAscent-m.alphabeticBaseline)<.01);
+            result.push(Math.abs(m.actualBoundingBoxDescent-first.actualBoundingBoxDescent+m.alphabeticBaseline)<.01);
+        }
+        ctx.direction='rtl';
+        ctx.textAlign='start';
+        const rtl=ctx.measureText('Test');
+        result.push(Math.abs(bottom-top-20)<.01,Math.abs(rtl.actualBoundingBoxLeft-first.actualBoundingBoxLeft-first.width)<.01);
+        result.every(Boolean)"#).unwrap();
+        assert_eq!(got, "true");
+    }
+
+    #[test]
     fn text_settings_keep_what_they_understand_and_measure_in_the_font() {
         let document = crate::dom::Document::parse(
             r#"<html><body><canvas id="c" width="20" height="20"></canvas><p id="status"></p></body></html>"#,
@@ -5117,7 +5224,7 @@ mod tests {
         let status = document.find_element_by_id("status").expect("status");
         assert_eq!(
             document.text_content(status),
-            "10px sans-serif|start|alphabetic|ltr|bold 20px Arial|start|middle|true|true|0|number|true|bold 20px Arial"
+            "10px sans-serif|start|alphabetic|inherit|bold 20px Arial|start|middle|true|true|0|number|true|bold 20px Arial"
         );
     }
 
