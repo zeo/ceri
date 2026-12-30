@@ -32139,7 +32139,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         }
         "width" | "height" => {
             let axis = usize::from(property == "height");
-            if let Some(length) = parse_length(value) {
+            if let Some(length) = parse_size_length(value) {
                 style.content_size[axis] = ContentSize::None;
                 if axis == 0 {
                     style.width = length;
@@ -38755,7 +38755,10 @@ fn parse_flex_basis(value: &str) -> Option<Length> {
     if value.trim().eq_ignore_ascii_case("content") {
         return Some(Length::Auto);
     }
-    // a basis of no percent differs from one of no pixels where the container's size is open
+    parse_size_length(value)
+}
+
+fn parse_size_length(value: &str) -> Option<Length> {
     Some(match parse_length(value)? {
         Length::Px(0.0) if value.trim_end().ends_with('%') => Length::Percent(0.0),
         basis => basis,

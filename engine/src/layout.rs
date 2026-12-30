@@ -11595,7 +11595,7 @@ struct TableAutoCellMeta {
     columns: usize,
     min_width: f32,
     max_width: f32,
-    percent_share: f32,
+    percent: Option<f32>,
     has_explicit_width: bool,
 }
 
@@ -26313,7 +26313,12 @@ impl HeightWish {
 }
 
 // hands out height by weight in steps of 1/64 px, what the steps leave going to the last
-fn hand_out(heights: &mut [f32], amount: f32, shares: &[(usize, f32)]) {
+fn table_length(value: f32) -> f32 {
+    let units = 64.0 * crate::font::device_scale();
+    (value * units).floor() / units
+}
+
+fn hand_out(sizes: &mut [f32], amount: f32, shares: &[(usize, f32)]) {
     let total = shares.iter().map(|share| share.1).sum::<f32>();
     let mut left = amount;
     for &(index, weight) in shares {
@@ -26322,12 +26327,12 @@ fn hand_out(heights: &mut [f32], amount: f32, shares: &[(usize, f32)]) {
         } else {
             amount / shares.len() as f32
         };
-        let part = (part * 64.0).floor() / 64.0;
-        heights[index] += part;
+        let part = table_length(part);
+        sizes[index] += part;
         left -= part;
     }
     if let Some(&(last, _)) = shares.last() {
-        heights[last] += left;
+        sizes[last] += left;
     }
 }
 
@@ -27644,10 +27649,31 @@ fn collect_table_cells<'a>(
 struct TableColumnLimits {
     min: f32,
     max: f32,
-    share: f32,
+    percent: Option<f32>,
     constrained: bool,
     // a column that no cell begins and ends in and nothing sizes takes no room, nor a gap
     merged: bool,
+}
+
+impl TableColumnLimits {
+    fn share(&self) -> f32 {
+        self.percent.unwrap_or_default() / 100.0
+    }
+
+    fn include_percent(&mut self, percent: f32) {
+        self.percent = Some(self.percent.unwrap_or_default().max(percent));
+        self.merged = false;
+    }
+}
+
+fn table_percent(length: Length, font_size: f32) -> Option<f32> {
+    match length {
+        Length::Percent(value) => Some(value),
+        _ if length.has_percent() => {
+            Some(length.resolve(100.0, font_size)? - length.resolve(0.0, font_size)?)
+        }
+        _ => None,
+    }
 }
 
 struct TableColumnSizes {
@@ -27669,7 +27695,7 @@ impl TableColumnSizes {
     }
 
     fn has_shares(&self) -> bool {
-        self.limits.iter().any(|column| column.share > 0.0)
+        self.limits.iter().any(|column| column.share() > 0.0)
     }
 
     // the width at which every column has its widest content, where a percentage column asks
@@ -27678,8 +27704,8 @@ impl TableColumnSizes {
         let mut most = self.limits.iter().map(|column| column.max).sum::<f32>();
         if shares {
             let (sharing, others): (Vec<&TableColumnLimits>, Vec<_>) =
-                self.limits.iter().partition(|column| column.share > 0.0);
-            let left = 1.0 - sharing.iter().map(|column| column.share).sum::<f32>();
+                self.limits.iter().partition(|column| column.share() > 0.0);
+            let left = 1.0 - sharing.iter().map(|column| column.share()).sum::<f32>();
             let others = others.iter().map(|column| column.max).sum::<f32>();
             if !sharing.is_empty() && others > 0.0 {
                 most = most.max(if left > f32::EPSILON {
@@ -27689,7 +27715,7 @@ impl TableColumnSizes {
                 });
             }
             for column in sharing {
-                most = most.max(column.max / column.share);
+                most = most.max(column.max / column.share());
             }
         }
         (most + self.spacing()).min(Self::MOST).max(self.least())
@@ -27715,8 +27741,8 @@ fn share_out(target: f32, columns: &[TableColumnLimits], grows_constrained: bool
         let (min, max) = (column.min, column.max);
         if column.merged {
             [0.0; 4]
-        } else if column.share > 0.0 {
-            let share = min.max(target * column.share);
+        } else if let Some(percent) = column.percent {
+            let share = min.max(table_length(target * percent / 100.0));
             [min, share, share, share]
         } else if column.constrained {
             [min, min, max, max]
@@ -27728,88 +27754,184 @@ fn share_out(target: f32, columns: &[TableColumnLimits], grows_constrained: bool
     let sum = |step: usize| guesses.iter().map(|guess| guess[step]).sum::<f32>();
     if let Some(step) = (0..4).find(|&step| sum(step) >= target) {
         let before = step.saturating_sub(1);
-        let (low, high) = (sum(before), sum(step));
-        let ratio = if high > low {
-            (target - low) / (high - low)
-        } else {
-            0.0
-        };
-        return guesses
-            .iter()
-            .map(|guess| guess[before] + (guess[step] - guess[before]) * ratio)
-            .collect();
+        let mut widths: Vec<_> = guesses.iter().map(|guess| guess[before]).collect();
+        let left = target - sum(before);
+        if left > 0.0 {
+            let shares: Vec<_> = guesses
+                .iter()
+                .enumerate()
+                .filter_map(|(i, guess)| {
+                    let weight = guess[step] - guess[before];
+                    let column = &columns[i];
+                    let grows = match step {
+                        1 => column.percent.is_some(),
+                        2 => column.percent.is_none() && column.constrained,
+                        _ => column.percent.is_none() && !column.constrained,
+                    };
+                    (grows && !column.merged).then_some((i, weight))
+                })
+                .collect();
+            hand_out(&mut widths, left, &shares);
+        }
+        return widths;
     }
-    let free =
-        |column: &TableColumnLimits| !column.merged && column.share <= 0.0 && !column.constrained;
-    let given =
-        |column: &TableColumnLimits| !column.merged && column.share <= 0.0 && column.constrained;
-    let weights: Vec<Option<f32>> = if columns.iter().any(free) {
-        let weigh = |column| free(column).then_some(column.max);
-        columns.iter().map(weigh).collect()
-    } else if grows_constrained && columns.iter().any(given) {
-        let weigh = |column| given(column).then_some(column.max);
-        columns.iter().map(weigh).collect()
-    } else {
-        let weigh = |column: &TableColumnLimits| (column.share > 0.0).then_some(column.share);
-        columns.iter().map(weigh).collect()
+    let free = |column: &TableColumnLimits| {
+        !column.merged && column.percent.is_none() && !column.constrained
     };
-    let whole = weights.iter().flatten().sum::<f32>();
-    let count = weights.iter().flatten().count() as f32;
-    let rest = target - sum(3);
-    guesses
+    let given = |column: &TableColumnLimits| {
+        !column.merged && column.percent.is_none() && column.constrained
+    };
+    let grow: fn(&TableColumnLimits) -> bool = if columns.iter().any(free) {
+        free
+    } else if grows_constrained && columns.iter().any(given) {
+        given
+    } else {
+        |column| column.percent.is_some()
+    };
+    let shares: Vec<_> = columns
         .iter()
-        .zip(weights)
-        .map(|(guess, weight)| {
-            guess[3]
-                + match weight {
-                    Some(weight) if whole > 0.0 => rest * weight / whole,
-                    Some(_) => rest / count,
-                    None => 0.0,
-                }
-        })
-        .collect()
+        .enumerate()
+        .filter_map(|(i, column)| grow(column).then_some((i, column.percent.unwrap_or(column.max))))
+        .collect();
+    let mut widths: Vec<_> = guesses.iter().map(|guess| guess[3]).collect();
+    hand_out(&mut widths, target - sum(3), &shares);
+    widths
 }
 
 // the widths given to the columns of a table with a fixed layout, by the columns themselves
 // or else by the cells of the first row, and whether each is a percentage
+#[derive(Clone, Copy)]
+enum FixedColumn {
+    Auto,
+    Length(f32),
+    Percent { value: f32, extra: f32 },
+}
+
 fn fixed_column_widths(
     structure: &TableStructure<'_>,
     grid: &TableCellGrid<'_>,
     font_size: f32,
     available: f32,
-) -> Vec<Option<(f32, bool)>> {
+) -> Vec<FixedColumn> {
+    let measure = |length: Length, em: f32, padding: f32, border_box: bool| {
+        let Some(width) = length.resolve(available, em) else {
+            return FixedColumn::Auto;
+        };
+        let extra = if border_box { 0.0 } else { padding };
+        if let Some(value) = table_percent(length, em) {
+            FixedColumn::Percent {
+                value,
+                extra: extra + (width - value * available / 100.0),
+            }
+        } else {
+            FixedColumn::Length((width + extra).max(padding))
+        }
+    };
     let mut widths = (0..grid.column_count)
         .map(|column| {
-            let length = table_col_width_of(&structure.table_columns, column)?;
-            let width = length.resolve(available, font_size)?;
-            Some((width.max(0.0), length.has_percent()))
+            table_col_width_of(&structure.table_columns, column)
+                .map_or(FixedColumn::Auto, |length| {
+                    measure(length, font_size, 0.0, false)
+                })
         })
         .collect::<Vec<_>>();
     for cell in &grid.cells {
-        if cell.row > 0 || cell.columns > 1 || widths[cell.column].is_some() {
+        if cell.row > 0 || cell.columns > 1 || !matches!(widths[cell.column], FixedColumn::Auto) {
             continue;
         }
         let font_size = cell.font_size(font_size);
-        widths[cell.column] = cell.style.width.resolve(available, font_size).map(|width| {
-            let outer = if cell.style.box_sizing == crate::css::BoxSizing::BorderBox {
-                width
-            } else {
-                let inner = resolve_edges(cell.style.padding, available, font_size);
-                let edges = used_border(&cell.style);
-                width + inner.left + inner.right + edges.left + edges.right
-            };
-            (outer, cell.style.width.has_percent())
-        });
+        let inner = resolve_edges(cell.style.padding, available, font_size);
+        let edges = used_border(&cell.style);
+        widths[cell.column] = measure(
+            cell.style.width,
+            font_size,
+            inner.left + inner.right + edges.left + edges.right,
+            cell.style.box_sizing == crate::css::BoxSizing::BorderBox,
+        );
     }
     widths
 }
 
-fn given_lengths(widths: &[Option<(f32, bool)>]) -> f32 {
-    let lengths = widths.iter().flatten().filter(|(_, percent)| !percent);
-    lengths.map(|(width, _)| width).sum()
+fn given_lengths(columns: &[FixedColumn]) -> f32 {
+    columns
+        .iter()
+        .map(|column| match *column {
+            FixedColumn::Length(width) => width,
+            _ => 0.0,
+        })
+        .sum()
 }
 
-// a table is never narrower than its captions' narrowest content
+fn fit_fixed_columns(columns: &[FixedColumn], available: f32) -> Vec<f32> {
+    let mut open = Vec::new();
+    let mut percent = Vec::new();
+    let mut total = 0.0;
+    let mut sizes = vec![0.0; columns.len()];
+    for (i, column) in columns.iter().enumerate() {
+        match *column {
+            FixedColumn::Auto => open.push((i, 1.0)),
+            FixedColumn::Percent { value, extra } => {
+                total += value;
+                percent.push((i, value, extra));
+            }
+            FixedColumn::Length(width) => sizes[i] = width,
+        }
+    }
+
+    let mut requested = 0.0;
+    for &(i, value, extra) in &percent {
+        let percent = if total > 100.0 {
+            value * 100.0 / total
+        } else {
+            value
+        };
+        sizes[i] = table_length((percent * available / 100.0 + extra).max(0.0));
+        requested += sizes[i];
+    }
+    let fixed = given_lengths(columns);
+    let mut left = available;
+    let mut last = None;
+    if fixed > 0.0 {
+        let scale = if open.is_empty() {
+            ((available - requested) / fixed).max(1.0)
+        } else {
+            1.0
+        };
+        for (i, column) in columns.iter().enumerate() {
+            if let FixedColumn::Length(width) = *column
+                && width > 0.0
+            {
+                sizes[i] = table_length(width * scale);
+                left -= sizes[i];
+                last = Some(i);
+            }
+        }
+    }
+    let scale = if requested > 0.0 && (requested > left || open.is_empty()) {
+        left.max(0.0) / requested
+    } else {
+        1.0
+    };
+    for &(i, _, _) in &percent {
+        sizes[i] = table_length(if requested == 0.0 && open.is_empty() {
+            left.max(0.0) / percent.len() as f32
+        } else {
+            sizes[i] * scale
+        });
+        left -= sizes[i];
+        last = Some(i);
+    }
+    if last.is_none() && open.is_empty() {
+        open.extend((0..columns.len()).map(|i| (i, 1.0)));
+    }
+    if !open.is_empty() {
+        hand_out(&mut sizes, left.max(0.0), &open);
+    } else if let Some(i) = last {
+        sizes[i] = (sizes[i] + left).max(0.0);
+    }
+    sizes
+}
+
 fn captions_least(
     structure: &TableStructure<'_>,
     stylesheet: &Stylesheet,
@@ -27992,27 +28114,7 @@ fn resolve_table_column_widths(
             .max(least + spacing_total);
         let available = (table_width - spacing_total).max(0.0);
         let widths = fixed_column_widths(structure, grid, font_size, available);
-        let fixed = widths.iter().flatten().map(|(width, _)| width).sum::<f32>();
-        let open = widths.iter().filter(|width| width.is_none()).count();
-        let share = if open > 0 {
-            ((available - fixed) / open as f32).max(0.0)
-        } else {
-            0.0
-        };
-        let lengths = given_lengths(&widths);
-        let grow = if open == 0 && lengths > 0.0 && available > fixed {
-            1.0 + (available - fixed) / lengths
-        } else {
-            1.0
-        };
-        let column_widths = widths
-            .into_iter()
-            .map(|width| match width {
-                Some((width, false)) => width * grow,
-                Some((width, true)) => width,
-                None => share,
-            })
-            .collect();
+        let column_widths = fit_fixed_columns(&widths, available);
         return (table_width, column_widths);
     }
     let columns = table_column_limits(
@@ -28106,23 +28208,14 @@ fn table_column_limits(
                 let least = intrinsic(cell, true, true);
                 (least, intrinsic(cell, false, true).max(least))
             };
-            let at = |basis: f32| {
-                cell.style
-                    .width
-                    .resolve(basis, cell.font_size(font_size))
-                    .unwrap_or(0.0)
-            };
+            let percent = table_percent(cell.style.width, cell.font_size(font_size));
             let meta = TableAutoCellMeta {
                 column: cell.column,
                 columns: cell.columns,
                 min_width,
                 max_width,
-                percent_share: if cell.style.width.has_percent() {
-                    at(1.0) - at(0.0)
-                } else {
-                    0.0
-                },
-                has_explicit_width: sized && !cell.style.width.has_percent(),
+                percent,
+                has_explicit_width: sized && percent.is_none(),
             };
             row_auto.push(meta);
             auto_cells.push(meta);
@@ -28199,7 +28292,9 @@ fn table_column_limits(
         };
         column.min = column.min.max(cell.min_width);
         column.max = column.max.max(column.min);
-        column.share = column.share.max(cell.percent_share);
+        if let Some(percent) = cell.percent {
+            column.include_percent(percent);
+        }
         column.constrained |= cell.has_explicit_width;
         column.merged = false;
     }
@@ -28207,9 +28302,8 @@ fn table_column_limits(
         let Some(length) = table_col_width_of(&structure.table_columns, index) else {
             continue;
         };
-        if length.has_percent() {
-            let at = |basis: f32| length.resolve(basis, font_size).unwrap_or(0.0);
-            column.share = column.share.max(at(1.0) - at(0.0));
+        if let Some(percent) = table_percent(length, font_size) {
+            column.include_percent(percent);
         } else if let Some(width) = length.resolve(containing_width, font_size) {
             let content = if column.constrained {
                 column.max
@@ -28219,7 +28313,7 @@ fn table_column_limits(
             column.max = content.max(width);
             column.constrained = true;
         }
-        column.merged &= column.share <= 0.0 && !column.constrained;
+        column.merged &= !column.constrained;
     }
     let mut spanning = (auto_cells.iter())
         .filter(|cell| cell.columns > 1)
@@ -28232,20 +28326,24 @@ fn table_column_limits(
         }
         let gaps = columns.iter().filter(|column| !column.merged).count() - 1;
         let room = |width: f32| (width - spacing_x * gaps as f32).max(0.0);
-        let surplus = cell.percent_share - columns.iter().map(|column| column.share).sum::<f32>();
+        let surplus = cell.percent.unwrap_or_default()
+            - columns
+                .iter()
+                .filter_map(|column| column.percent)
+                .sum::<f32>();
         if surplus > 0.0 {
-            let open = |column: &TableColumnLimits| !column.merged && column.share <= 0.0;
+            let open = |column: &TableColumnLimits| !column.merged && column.percent.is_none();
             let count = columns.iter().filter(|column| open(column)).count() as f32;
             let whole = (columns.iter())
                 .filter(|column| open(column))
                 .map(|column| column.max)
                 .sum::<f32>();
             for column in columns.iter_mut().filter(|column| open(column)) {
-                column.share = if whole > 0.0 {
+                column.include_percent(if whole > 0.0 {
                     surplus * column.max / whole
                 } else {
                     surplus / count
-                };
+                });
             }
         }
         let least = share_out(room(cell.min_width), columns, true);
@@ -28258,10 +28356,13 @@ fn table_column_limits(
             column.max = column.max.max(most);
         }
     }
-    let mut left = 1.0_f32;
-    for column in &mut limits {
-        column.share = column.share.min(left);
-        left -= column.share;
+    let mut left = 100.0_f32;
+    for value in limits
+        .iter_mut()
+        .filter_map(|column| column.percent.as_mut())
+    {
+        *value = value.min(left);
+        left -= *value;
     }
     TableColumnSizes {
         limits,
@@ -28724,6 +28825,15 @@ impl TableRowLayoutCtx<'_> {
         });
         // a cell with nothing in it paints no borders or backgrounds under empty-cells: hide,
         // which collapsed borders ignore
+        if self.style.table_fixed
+            && cell.style.display == Display::TableCell
+            && let Some(ref mut laid) = laid_out
+            && laid.rect.width > width
+        {
+            let laid = Rc::make_mut(laid);
+            laid.rect.width = width;
+            laid.radii = box_radii(&cell.style, laid.rect, laid.font_size);
+        }
         if !self.use_collapsed_grid
             && cell.style.empty_cells_hide
             && cell.style.display == Display::TableCell
@@ -44600,6 +44710,79 @@ mod tests {
         assert_eq!(widths, [100.0, 100.0]);
         let cell = find_box(table, "div").expect("grid");
         assert_eq!(cell.rect.width, 100.0);
+    }
+
+    #[test]
+    fn table_columns_distribute_percentages_and_keep_the_rounding_remainder() {
+        let doc = Document::parse_markup(
+            "<table><tr><td id=a></td><td id=b></td><td id=c></td></tr></table>",
+        )
+        .unwrap();
+        for (layout_mode, widths, expected) in [
+            ("auto", ["auto"; 3], [33.328125, 33.328125, 33.34375]),
+            ("auto", ["34px"; 3], [33.328125, 33.328125, 33.34375]),
+            ("auto", ["60%"; 3], [60.0, 40.0, 0.0]),
+            ("auto", ["17%", "23%", "0%"], [42.5, 57.5, 0.0]),
+            ("fixed", ["17%", "23%", "0%"], [42.5, 57.5, 0.0]),
+            ("fixed", ["auto"; 3], [33.328125, 33.328125, 33.34375]),
+            (
+                "fixed",
+                ["10%", "20%", "40%"],
+                [14.28125, 28.5625, 57.15625],
+            ),
+            ("fixed", ["40px", "70%", "30%"], [40.0, 42.0, 18.0]),
+            ("fixed", ["20%", "auto", "20%"], [20.0, 60.0, 20.0]),
+            ("fixed", ["90px", "20px", "40%"], [90.0, 20.0, 0.0]),
+            ("fixed", ["0px"; 3], [33.328125, 33.328125, 33.34375]),
+        ] {
+            let [a, b, c] = widths;
+            let sheet=Stylesheet::parse(&format!(
+                "table{{width:100px;border-spacing:0;table-layout:{layout_mode}}}td{{padding:0;height:10px}}
+                 #a{{width:{a}}}#b{{width:{b}}}#c{{width:{c}}}"
+            )).unwrap();
+            let tree = layout(
+                &doc,
+                &sheet,
+                Size {
+                    width: 300.0,
+                    height: 100.0,
+                },
+            );
+            let index = tree.box_index();
+            let got =
+                ["a", "b", "c"].map(|id| index[&doc.find_element_by_id(id).unwrap()][0].rect.width);
+            assert_eq!(got, expected, "{layout_mode} {widths:?}");
+        }
+    }
+
+    #[test]
+    fn fixed_table_scales_percentages_before_adding_padding() {
+        let doc = Document::parse_markup(
+            "<table><tr><td id=a></td><td id=b></td><td id=c></td></tr></table>",
+        )
+        .unwrap();
+        for (widths, expected) in [
+            (["25%", "50%", "75%"], [17.59375, 33.328125, 49.078125]),
+            (["40px", "60%", "auto"], [42.0, 58.0, 0.0]),
+        ] {
+            let [a, b, c] = widths;
+            let sheet=Stylesheet::parse(&format!(
+                "table{{width:100px;border-spacing:0;table-layout:fixed}}td{{padding:1px;height:10px}}
+                 #a{{width:{a}}}#b{{width:{b}}}#c{{width:{c}}}"
+            )).unwrap();
+            let tree = layout(
+                &doc,
+                &sheet,
+                Size {
+                    width: 300.0,
+                    height: 100.0,
+                },
+            );
+            let index = tree.box_index();
+            let got =
+                ["a", "b", "c"].map(|id| index[&doc.find_element_by_id(id).unwrap()][0].rect.width);
+            assert_eq!(got, expected, "{widths:?}");
+        }
     }
 
     #[test]
