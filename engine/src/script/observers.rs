@@ -94,7 +94,7 @@ pub(super) fn create(
     ObserverInterfaces { prototypes }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct MutationOptions {
     child_list: bool,
     attributes: bool,
@@ -150,12 +150,17 @@ pub(super) struct ObserverRecord {
     callback: Value,
     observations: Vec<Observation>,
     queue: Vec<Value>,
+    removed: BTreeMap<NodeId, crate::hashing::HashSet<NodeId>>,
     intersection: IntersectionConfig,
     // the layout every observed element was last looked at in
     looked: Weak<LayoutDocument>,
 }
 
 impl ObserverRecord {
+    fn pending(&self) -> bool {
+        !self.queue.is_empty() || !self.removed.is_empty()
+    }
+
     // an observer whose code is gone observes nothing more
     pub(super) fn quiet(&mut self, gone: impl Fn(&Value) -> bool) {
         if gone(&self.callback) {
@@ -163,6 +168,7 @@ impl ObserverRecord {
             self.held = None;
             self.observations.clear();
             self.queue.clear();
+            self.removed.clear();
         }
     }
 
@@ -295,6 +301,7 @@ impl ScriptRuntime {
                 callback,
                 observations: Vec::new(),
                 queue: Vec::new(),
+                removed: BTreeMap::new(),
                 intersection,
                 looked: Weak::new(),
             },
@@ -518,7 +525,7 @@ impl ScriptRuntime {
                 // what the document logged before this call belongs to the observers already
                 // watching, not to this observation
                 if kind == ObserverKind::Mutation {
-                    self.queue_mutation_records();
+                    self.collect_mutations();
                 }
                 let record = self.observers.get_mut(&id).expect("observer is registered");
                 let existing = record
@@ -527,6 +534,7 @@ impl ScriptRuntime {
                     .position(|current| current.node() == node);
                 match (existing, kind) {
                     (Some(index), ObserverKind::Mutation) => {
+                        record.removed.remove(&node);
                         record.observations[index] = observation;
                     }
                     (Some(_), _) => {}
@@ -550,10 +558,11 @@ impl ScriptRuntime {
                 let record = self.observers.get_mut(&id).expect("observer is registered");
                 record.observations.clear();
                 record.queue.clear();
+                record.removed.clear();
                 record.held = None;
             }
             ObserverMethod::TakeRecords => {
-                self.queue_mutation_records();
+                self.collect_mutations();
                 let record = self.observers.get_mut(&id).expect("observer is registered");
                 let records = std::mem::take(&mut record.queue);
                 return Ok(Self::new_array(records));
@@ -578,7 +587,7 @@ impl ScriptRuntime {
         entry
     }
 
-    fn mutation_record(&self, entry: &MutationEntry, options: &MutationOptions) -> Value {
+    fn mutation_record(&self, entry: &MutationEntry, include_old: bool) -> Value {
         let document = self.document.borrow();
         let node = |id: Option<NodeId>| {
             id.filter(|&id| document.contains(id))
@@ -616,7 +625,7 @@ impl ScriptRuntime {
                 Value::Null,
                 Value::String(name.clone().into()),
                 match old {
-                    Some(old) if options.attribute_old_value => Value::String(old.clone().into()),
+                    Some(old) if include_old => Value::String(old.clone().into()),
                     _ => Value::Null,
                 },
             ),
@@ -627,7 +636,7 @@ impl ScriptRuntime {
                 Value::Null,
                 Value::Null,
                 Value::Null,
-                if options.character_data_old_value {
+                if include_old {
                     Value::String(old.clone().into())
                 } else {
                     Value::Null
@@ -650,27 +659,54 @@ impl ScriptRuntime {
         )
     }
 
-    // the options of the first registration of an observer that wants this mutation
-    fn interested(observations: &[Observation], entry: &MutationEntry) -> Option<MutationOptions> {
-        observations.iter().find_map(|observation| {
+    fn interested(record: &mut ObserverRecord, entry: &MutationEntry) -> Option<bool> {
+        let mut old = None;
+        for observation in &record.observations {
             let Observation::Mutation { node, options } = observation else {
-                return None;
+                continue;
             };
-            let reaches =
-                entry.target == *node || (options.subtree && entry.ancestors.contains(node));
-            let wanted = match &entry.mutation {
-                Mutation::ChildList { .. } => options.child_list,
-                Mutation::Attribute { name, .. } => {
-                    options.attributes
+            let reaches = entry.target == *node
+                || (options.subtree
+                    && (entry.ancestors.contains(node)
+                        || record.removed.get(node).is_some_and(|targets| {
+                            targets.contains(&entry.target)
+                                || entry.ancestors.iter().any(|id| targets.contains(id))
+                        })));
+            if !reaches {
+                continue;
+            }
+            let keep_old = match &entry.mutation {
+                Mutation::ChildList { removed, .. } => {
+                    // removed subtrees stay observed until delivery, even without child list records
+                    if options.subtree && !removed.is_empty() {
+                        record
+                            .removed
+                            .entry(*node)
+                            .or_default()
+                            .extend(removed.iter().copied());
+                    }
+                    if !options.child_list {
+                        continue;
+                    }
+                    false
+                }
+                Mutation::Attribute { name, .. }
+                    if options.attributes
                         && options
                             .attribute_filter
                             .as_ref()
-                            .is_none_or(|filter| filter.contains(name))
+                            .is_none_or(|filter| filter.contains(name)) =>
+                {
+                    options.attribute_old_value
                 }
-                Mutation::CharacterData { .. } => options.character_data,
+                Mutation::CharacterData { .. } if options.character_data => {
+                    options.character_data_old_value
+                }
+                _ => continue,
             };
-            (reaches && wanted).then(|| options.clone())
-        })
+            old = Some(keep_old || old == Some(true));
+        }
+        old
     }
 
     pub(super) fn has_mutations(&self) -> bool {
@@ -686,10 +722,7 @@ impl ScriptRuntime {
     }
 
     pub(super) fn mutation_records_waiting(&self) -> bool {
-        self.observers
-            .values()
-            .any(|record| !record.queue.is_empty())
-            || self.slots.waiting()
+        self.observers.values().any(ObserverRecord::pending) || self.slots.waiting()
     }
 
     pub(super) fn observes_mutations(&self) -> bool {
@@ -711,6 +744,14 @@ impl ScriptRuntime {
     }
 
     // turns journaled mutations into records queued on the observers that want them
+    fn collect_mutations(&mut self) {
+        if self.has_mutations() {
+            // taking records clears the queue, but preserves the delivery turn
+            self.observers_turn.get_or_insert(self.microtasks.len());
+            self.queue_mutation_records();
+        }
+    }
+
     fn queue_mutation_records(&mut self) {
         let entries = if self.is_content_script {
             let Some(journal) = &self.content_journal else {
@@ -720,6 +761,9 @@ impl ScriptRuntime {
         } else {
             self.document.borrow_mut().take_mutations()
         };
+        if entries.is_empty() {
+            return;
+        }
         self.note_slot_mutations(&entries);
         // a page may hold thousands of intersection and resize observers, which no mutation
         // concerns, so each entry is checked against the mutation observers alone
@@ -729,15 +773,12 @@ impl ScriptRuntime {
         }
         for entry in &entries {
             for &id in &ids {
-                let options = match self.observers.get(&id) {
-                    Some(record) => Self::interested(&record.observations, entry),
-                    None => None,
+                let Some(record) = self.observers.get_mut(&id) else {
+                    continue;
                 };
-                if let Some(options) = options {
-                    let value = self.mutation_record(entry, &options);
-                    if let Some(record) = self.observers.get_mut(&id) {
-                        record.queue.push(value);
-                    }
+                if let Some(keep_old) = Self::interested(record, entry) {
+                    let value = self.mutation_record(entry, keep_old);
+                    self.observers.get_mut(&id).unwrap().queue.push(value);
                 }
             }
         }
@@ -748,10 +789,11 @@ impl ScriptRuntime {
         self.queue_mutation_records();
         // observers that keep changing the page can go on for long before the next task
         self.relieve_memory();
-        for id in self.observer_ids_where(|record| !record.queue.is_empty()) {
+        for id in self.observer_ids_where(ObserverRecord::pending) {
             let Some(record) = self.observers.get_mut(&id) else {
                 continue;
             };
+            record.removed.clear();
             if record.queue.is_empty() {
                 continue;
             }
@@ -1125,6 +1167,107 @@ impl ScriptRuntime {
 }
 
 #[cfg(test)]
+#[test]
+fn taking_records_keeps_the_delivery_turn_before_later_promises() {
+    let doc = Rc::new(RefCell::new(
+        Document::parse("<main><b>x</b></main>").unwrap(),
+    ));
+    let mut runtime = ScriptRuntime::new(doc);
+    runtime
+        .execute(
+            r#"
+    const root=document.querySelector("main"),child=root.firstChild;
+    const a=new MutationObserver(()=>console.log('unexpected'));
+    a.observe(root,{childList:true,subtree:true,characterData:true});
+    child.remove();console.log(a.takeRecords().length);
+    Promise.resolve().then(()=>{child.firstChild.data='after';console.log(a.takeRecords().length)});
+ "#,
+        )
+        .unwrap();
+    assert_eq!(runtime.logs(), ["1", "0"]);
+}
+
+#[test]
+fn overlapping_mutation_targets_keep_old_values_once_per_observer() {
+    let document = Rc::new(RefCell::new(
+        Document::parse("<main><b title='a'>first</b></main>").unwrap(),
+    ));
+    let mut runtime = ScriptRuntime::new(document);
+    runtime
+        .execute(
+            r#"
+    const root=document.querySelector("main"),child=root.firstChild,text=child.firstChild;
+    const records=obs=>obs.takeRecords().map(r=>r.type+":"+r.oldValue).join();
+    const a=new MutationObserver(()=>{}), b=new MutationObserver(()=>{});
+    a.observe(root,{subtree:true,attributes:true,characterData:true});
+    a.observe(child,{subtree:true,attributeOldValue:true,characterDataOldValue:true});
+    b.observe(child,{attributes:true});
+    b.observe(root,{subtree:true,attributeOldValue:true,attributeFilter:["class"]});
+    text.appendData("!");
+    child.title="b";
+    child.className="first";
+    child.className="second";
+    console.log(records(a));
+    console.log(records(b));
+ "#,
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.logs(),
+        [
+            "characterData:first,attributes:a,attributes:null,attributes:first",
+            "attributes:null,attributes:null,attributes:first"
+        ]
+    );
+}
+
+#[test]
+fn a_removed_subtree_stays_observed_until_the_delivery_turn() {
+    let doc = Rc::new(RefCell::new(
+        Document::parse("<main><b><i>x</i></b></main>").unwrap(),
+    ));
+    let mut runtime = ScriptRuntime::new(doc);
+    runtime.execute(r#"
+    const root=document.querySelector("main"),b=root.firstChild,i=b.firstChild,t=i.firstChild;
+    const a=new MutationObserver(()=>console.log("unexpected")),second=new MutationObserver(r=>console.log(r.length+":"+r[0].oldValue));
+    a.observe(root,{subtree:true,childList:true,characterDataOldValue:true});
+    second.observe(root,{subtree:true,characterDataOldValue:true});
+    b.remove();
+    console.log(a.takeRecords().length);
+    i.remove();
+    t.data="y";
+    console.log(a.takeRecords().map(r=>r.type+":"+r.oldValue).join());
+ "#).unwrap();
+    runtime
+        .execute("t.data='z';console.log(a.takeRecords().length,second.takeRecords().length)")
+        .unwrap();
+    assert_eq!(
+        runtime.logs(),
+        ["1", "childList:null,characterData:x", "1:x", "0 0"]
+    );
+}
+
+#[test]
+fn renewing_one_registration_clears_only_its_removed_subtrees() {
+    let doc = Rc::new(RefCell::new(
+        Document::parse("<main><b>x</b></main><aside></aside>").unwrap(),
+    ));
+    let mut runtime = ScriptRuntime::new(doc);
+    runtime.execute(r#"
+    const first=document.querySelector("main"),second=document.querySelector("aside"),child=first.firstChild;
+    const a=new MutationObserver(()=>{});
+    a.observe(first,{subtree:true,characterDataOldValue:true});
+    a.observe(second,{subtree:true,characterData:true});
+    second.append(child);
+    child.remove();
+    a.observe(first,{attributes:true});
+    child.firstChild.data="after";
+    const list=a.takeRecords();
+    console.log(list.length+":"+list[0].oldValue);
+ "#).unwrap();
+    assert_eq!(runtime.logs(), ["1:null"]);
+}
+
 #[test]
 fn mutation_observers_drain_independently_across_content_scripts_and_page() {
     let document = Rc::new(RefCell::new(Document::parse("<main></main>").unwrap()));
