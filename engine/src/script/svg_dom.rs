@@ -640,11 +640,7 @@ impl ScriptRuntime {
         match held {
             Some(text) if valid(value.kind, &text) => text,
             None if value.attr == "textLength" => {
-                let run: f32 = self
-                    .svg_characters(owner.id)
-                    .iter()
-                    .map(|c| c.advance)
-                    .sum();
+                let run = svg::Character::length(&self.svg_characters(owner.id));
                 run.to_string()
             }
             _ => value.default.to_string(),
@@ -1467,9 +1463,8 @@ impl ScriptRuntime {
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
         let characters = self.svg_characters(node);
-        let advance = |run: &[svg::Character]| {
-            Value::Number(f64::from(run.iter().map(|c| c.advance).sum::<f32>()))
-        };
+        let advance =
+            |run: &[svg::Character]| Value::Number(f64::from(svg::Character::length(run)));
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         match name {
             "getNumberOfChars" => return Ok(Value::Number(characters.len() as f64)),

@@ -17108,54 +17108,6 @@ fn paint_outline_text(
     );
 }
 
-#[cold]
-fn compute_run_glyph_offsets(
-    glyphs: &[crate::font::RunGlyph],
-    device_size: f32,
-    features: crate::font::FontFeatures,
-    ligatures: bool,
-    rtl: bool,
-) -> Option<Vec<(f32, f32)>> {
-    let overrides = features.overrides(ligatures);
-    let mut out = vec![(0.0_f32, 0.0_f32); glyphs.len()];
-    let mut any = false;
-    let mut start = 0;
-    while start < glyphs.len() {
-        let Some(chosen) = &glyphs[start].face else {
-            start += 1;
-            continue;
-        };
-        let mut end = start + 1;
-        while end < glyphs.len()
-            && glyphs[end]
-                .face
-                .as_ref()
-                .is_some_and(|next| Rc::ptr_eq(&chosen.face, &next.face))
-        {
-            end += 1;
-        }
-        let scale = device_size / chosen.face.units_per_em();
-        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-        let ids: Vec<u16> = glyphs[start..end].iter().map(|g| g.glyph).collect();
-        let advs: Vec<f32> = glyphs[start..end]
-            .iter()
-            .map(|g| g.advance * inv_scale)
-            .collect();
-        if let Some(seg) =
-            crate::shaping::lookup_glyph_offsets(&chosen.face, &ids, &advs, &overrides, rtl)
-        {
-            for (dst, (ox, oy)) in out[start..end].iter_mut().zip(seg) {
-                if ox != 0.0 || oy != 0.0 {
-                    *dst = (ox * scale, oy * scale);
-                    any = true;
-                }
-            }
-        }
-        start = end;
-    }
-    any.then_some(out)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn paint_outline_text_colored(
     canvas: &mut Canvas,
@@ -17201,17 +17153,13 @@ fn paint_outline_text_colored(
         run.font,
         run.letter_spacing == 0.0,
     );
-    let gpos_offsets = if crate::shaping::has_any_glyph_offsets() {
-        compute_run_glyph_offsets(
-            &shaped.glyphs,
-            device_size,
-            run.font.features,
-            run.letter_spacing == 0.0,
-            run.rtl,
-        )
-    } else {
-        None
-    };
+    let gpos_offsets = crate::font::glyph_offsets(
+        &shaped.glyphs,
+        device_size,
+        run.font.features,
+        run.letter_spacing == 0.0,
+        run.rtl,
+    );
     let spacing = run.letter_spacing * scale;
     let total = shaped.width + spacing * shaped.glyphs.len() as f32;
     let gamma = text_gamma_table(color);

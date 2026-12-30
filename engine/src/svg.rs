@@ -1724,55 +1724,20 @@ fn svg_baseline_shift(baseline: u8, metrics: &crate::font::FontMetrics, font_siz
     }
 }
 
-fn svg_glyph_offsets(
-    glyphs: &[crate::font::RunGlyph],
-    font_size: f32,
-    features: crate::font::FontFeatures,
-) -> Option<Vec<(f32, f32)>> {
-    if !crate::shaping::has_any_glyph_offsets() || glyphs.is_empty() {
-        return None;
+fn text_scale(frame: Frame) -> f32 {
+    let [a, b, c, d, _, _] = frame.transform;
+    let scale = ((a * a + b * b + c * c + d * d) * 0.5).sqrt() * crate::font::device_scale();
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
     }
-    let overrides = features.overrides(true);
-    let mut out = vec![(0.0_f32, 0.0_f32); glyphs.len()];
-    let mut any = false;
-    let mut start = 0;
-    while start < glyphs.len() {
-        let Some(chosen) = &glyphs[start].face else {
-            start += 1;
-            continue;
-        };
-        let mut end = start + 1;
-        while end < glyphs.len()
-            && glyphs[end]
-                .face
-                .as_ref()
-                .is_some_and(|next| Rc::ptr_eq(&chosen.face, &next.face))
-        {
-            end += 1;
-        }
-        let scale = font_size / chosen.face.units_per_em();
-        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-        let ids: Vec<u16> = glyphs[start..end].iter().map(|g| g.glyph).collect();
-        let advs: Vec<f32> = glyphs[start..end]
-            .iter()
-            .map(|g| g.advance * inv_scale)
-            .collect();
-        if let Some(seg) =
-            crate::shaping::lookup_glyph_offsets(&chosen.face, &ids, &advs, &overrides, false)
-        {
-            for (dst, (ox, oy)) in out[start..end].iter_mut().zip(seg) {
-                if ox != 0.0 || oy != 0.0 {
-                    *dst = (ox * scale, oy * scale);
-                    any = true;
-                }
-            }
-        }
-        start = end;
-    }
-    any.then_some(out)
 }
 
-// the glyphs a text draws as, set apart by its letter and word spacing
+fn span_width(width: f32, scale: f32) -> f32 {
+    (width * (scale * 64.0)).ceil() / (scale * 64.0)
+}
+
 fn spaced_run(text: &str, style: &Style, font_size: f32) -> Rc<crate::font::ShapedRun> {
     let spacing = |length: Length| length.resolve(font_size, font_size).unwrap_or(0.0);
     let (letters, words) = (spacing(style.letter_spacing), spacing(style.word_spacing));
@@ -1810,8 +1775,12 @@ fn append_shaped_run(
     features: crate::font::FontFeatures,
     origin: Point,
     track: Option<&Track>,
-) {
-    let offsets = svg_glyph_offsets(&run.glyphs, font_size, features);
+    scale: f32,
+) -> Option<Extent> {
+    let offsets = crate::font::glyph_offsets(&run.glyphs, font_size, features, true, false);
+    let mut ink = None;
+    let fonts = crate::font::active_fonts();
+    let size = crate::font::pixel_size(font_size * scale);
     for (index, glyph) in run.glyphs.iter().enumerate() {
         let turn = match track {
             Some(track) => match track.turn(origin.0 + glyph.x, glyph.advance) {
@@ -1823,18 +1792,32 @@ fn append_shaped_run(
         let Some(chosen) = &glyph.face else {
             continue;
         };
+        let (ox, oy) = offsets.as_ref().map_or((0.0, 0.0), |o| o[index]);
+        let left = origin.0 + glyph.x + ox;
+        let base_y = origin.1 - oy;
+        if track.is_none()
+            && let Some([l, t, r, b]) = fonts.glyph_ink(chosen, glyph.glyph, size)
+        {
+            ink = union(
+                ink,
+                Some([
+                    left + l / scale,
+                    base_y + t / scale,
+                    left + r / scale,
+                    base_y + b / scale,
+                ]),
+            );
+        }
         let Some(outline) = chosen.face.outline(glyph.glyph) else {
             continue;
         };
         let scale = font_size / chosen.face.units_per_em();
-        let (ox, oy) = offsets.as_ref().map_or((0.0, 0.0), |o| o[index]);
-        let left = origin.0 + glyph.x + ox;
-        let base_y = origin.1 - oy;
         // font units grow upwards and user space grows downwards
         append_glyph(path, &outline.contours, |gx, gy| {
             map(turn, (left + gx * scale, base_y - gy * scale))
         });
     }
+    ink
 }
 
 fn resolve_text_anchor(document: &Document, node: NodeId, style: &Style) -> u8 {
@@ -1872,8 +1855,10 @@ fn text_path(
     element: &Element,
     style: &Style,
     font_size: f32,
-    viewport: Point,
+    frame: Frame,
 ) -> Option<TextOutline> {
+    let viewport = frame.size;
+    let scale = text_scale(frame);
     let text = svg_text_content(document, node);
     if text.is_empty() {
         return None;
@@ -1897,15 +1882,24 @@ fn text_path(
         + offset("dy", viewport.1)
         + svg_baseline_shift(baseline, &metrics, font_size);
     let anchor = resolve_text_anchor(document, node, style);
+    let width = span_width(run.width, scale);
     let start = match anchor {
-        1 => x - run.width / 2.0,
-        2 => x - run.width,
+        1 => x - width / 2.0,
+        2 => x - width,
         _ => x,
     };
     let mut path = Vec::new();
-    append_shaped_run(&mut path, &run, font_size, font.features, (start, y), None);
-    let cell = text_cell(&metrics, (start, y), run.width);
-    let characters = run_characters(&text, &run, style, font_size, (start, y));
+    let ink = append_shaped_run(
+        &mut path,
+        &run,
+        font_size,
+        font.features,
+        (start, y),
+        None,
+        scale,
+    );
+    let cell = text_cell(&metrics, (start, y), width, ink);
+    let characters = run_characters(&text, &run, style, font_size, (start, y), scale);
     Some((Rc::from(path), cell, characters))
 }
 
@@ -1916,12 +1910,25 @@ pub(crate) struct Character {
     pub(crate) baseline: f32,
     pub(crate) top: f32,
     pub(crate) advance: f32,
+    overlap: f32,
     pub(crate) height: f32,
     // moves it from the straight line it is measured on to the path its text follows
     pub(crate) turn: Affine,
 }
 
 impl Character {
+    pub(crate) fn length(chars: &[Self]) -> f32 {
+        // adjacent character boxes can share a fractional unit at their common edge
+        let mut total = 0.0;
+        for (i, c) in chars.iter().enumerate() {
+            total += c.advance;
+            if i > 0 {
+                total -= c.overlap;
+            }
+        }
+        total
+    }
+
     pub(crate) fn point(&self, along: f32) -> Point {
         map(self.turn, (self.x + along, self.baseline))
     }
@@ -1962,6 +1969,7 @@ fn run_characters(
     style: &Style,
     font_size: f32,
     (x, baseline): Point,
+    scale: f32,
 ) -> Vec<Character> {
     let metrics = crate::layout::style_metrics(style, font_size);
     let top = baseline - metrics.ascent();
@@ -1979,13 +1987,17 @@ fn run_characters(
             (left, spaced_run(before, style, font_size).width)
         };
         left = right;
+        let start = (at * (scale * 64.0)).floor() / (scale * 64.0);
+        let edge = span_width(right, scale);
+        let overlap = span_width(at, scale) - start;
         for unit in 0..character.len_utf16() {
             let second = unit == 1;
             characters.push(Character {
-                x: x + if second { right } else { at },
+                x: x + if second { edge } else { start },
                 baseline,
                 top,
-                advance: if second { 0.0 } else { right - at },
+                advance: if second { 0.0 } else { edge - start },
+                overlap: if second { 0.0 } else { overlap },
                 height,
                 turn: IDENTITY,
             });
@@ -2121,10 +2133,11 @@ fn text_cell(
     metrics: &crate::font::FontMetrics,
     (x, baseline): Point,
     width: f32,
+    ink: Option<Extent>,
 ) -> Rc<[Segment]> {
     let top = baseline - metrics.ascent();
-    let height = metrics.content_height();
-    Rc::from(rounded_rect(x, top, width, height, 0.0, 0.0))
+    let cell = [x, top, x + width, top + metrics.content_height()];
+    box_path(union(Some(cell), ink).unwrap_or(cell))
 }
 
 fn shape_path(
@@ -3895,8 +3908,7 @@ fn render_text(
     let mut places = TextPlaces::default();
     places.enter(element, frame.size, font_size);
     if !has_parts && places.places.len() <= 1 {
-        let (path, cell, characters) =
-            text_path(document, node, element, style, font_size, frame.size)?;
+        let (path, cell, characters) = text_path(document, node, element, style, font_size, frame)?;
         let shape_bbox = if matches!(style.svg.fill, Paint::Server(_))
             || matches!(style.svg.stroke, Paint::Server(_))
         {
@@ -3926,6 +3938,7 @@ fn render_text(
         return ext;
     }
 
+    let scale = text_scale(frame);
     let root_anchor = resolve_text_anchor(document, node, style);
     // leading whitespace in svg text is trimmed
     let mut prev_space = true;
@@ -3985,7 +3998,7 @@ fn render_text(
             let font = crate::layout::font_style(&span.style, span.font_size);
             let run = spaced_run(&span.text, &span.style, span.font_size);
             let span_x = cx;
-            cx += run.width;
+            cx += span_width(run.width, scale);
             shaped_runs.push((span, run, font.features, span_x, cy));
         }
         let chunk_width = (cx - start_x).max(0.0);
@@ -4026,13 +4039,14 @@ fn render_text(
             );
             let base_y = span_y + svg_baseline_shift(span.baseline, &metrics, span.font_size);
             let mut segs = Vec::new();
-            append_shaped_run(
+            let ink = append_shaped_run(
                 &mut segs,
                 &run,
                 span.font_size,
                 features,
                 (span_x + anchor_shift, base_y),
                 track,
+                scale,
             );
             if walk.use_owner.is_none() {
                 let mut characters = run_characters(
@@ -4041,6 +4055,7 @@ fn render_text(
                     &span.style,
                     span.font_size,
                     (span_x + anchor_shift, base_y),
+                    scale,
                 );
                 if span.follows.is_some() {
                     for character in &mut characters {
@@ -4060,12 +4075,12 @@ fn render_text(
                 continue;
             }
             if track.is_none() {
-                drawn_to = (span_x + anchor_shift + run.width, span_y);
+                drawn_to = (span_x + anchor_shift + span_width(run.width, scale), span_y);
             }
             let mut cells = Vec::new();
             let mut add_cell = |x: f32, width: f32, transform: Affine| {
                 let baseline = (span_x + anchor_shift + x, base_y);
-                let cell = text_cell(&metrics, baseline, width);
+                let cell = text_cell(&metrics, baseline, width, ink);
                 cells.push((cell, transform));
             };
             if let Some(track) = track {
@@ -4076,7 +4091,7 @@ fn render_text(
                     }
                 }
             } else {
-                add_cell(0.0, run.width, frame.transform);
+                add_cell(0.0, span_width(run.width, scale), frame.transform);
             }
             let mut run_extent = None;
             for (cell, transform) in cells {
@@ -5225,7 +5240,7 @@ fn collect_clip_shapes(
                                     target_el,
                                     &t_style,
                                     t_font,
-                                    t_frame.size,
+                                    t_frame,
                                 )
                                 .map(|(path, ..)| path)
                                 .filter(|path| !path.is_empty())
@@ -5253,7 +5268,7 @@ fn collect_clip_shapes(
                 element,
                 &style,
                 font_size,
-                child_frame.size,
+                child_frame,
             )
             .map(|(path, ..)| path)
             .filter(|path| !path.is_empty())

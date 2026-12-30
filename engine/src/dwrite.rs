@@ -5,7 +5,7 @@ use crate::font::{FontFace, GlyphBitmap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
-use windows::Win32::Foundation::{E_NOINTERFACE, S_OK};
+use windows::Win32::Foundation::{E_NOINTERFACE, RECT, S_OK};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, s, w};
@@ -170,6 +170,35 @@ pub(crate) fn glyph(
     subpixel: f32,
     oblique: bool,
 ) -> Option<GlyphBitmap> {
+    analyze(face, dwrite, glyph, size, subpixel, oblique, texture)
+}
+
+pub(crate) fn ink_bounds(
+    face: &FontFace,
+    dwrite: &IDWriteFontFace,
+    glyph: u16,
+    size: f32,
+    oblique: bool,
+) -> Option<[f32; 4]> {
+    analyze(face, dwrite, glyph, size, 0.0, oblique, |_, _, rect| {
+        Some([
+            rect.left as f32,
+            rect.top as f32,
+            rect.right as f32,
+            rect.bottom as f32,
+        ])
+    })
+}
+
+fn analyze<T>(
+    face: &FontFace,
+    dwrite: &IDWriteFontFace,
+    glyph: u16,
+    size: f32,
+    subpixel: f32,
+    oblique: bool,
+    read: impl Fn(&IDWriteGlyphRunAnalysis, DWRITE_TEXTURE_TYPE, RECT) -> Option<T>,
+) -> Option<T> {
     let (render_size, rendering, measuring) = rendering_mode(face, size, oblique);
     let index = glyph;
     let advance = 0.0f32;
@@ -195,52 +224,39 @@ pub(crate) fn glyph(
     let mask = with_factory(|entry| {
         // the original factory's analysis, which takes pixels per dip as skia calls it
         let factory: &IDWriteFactory = &entry.factory;
-        let analysis = unsafe {
-            factory.CreateGlyphRunAnalysis(
-                &run,
-                1.0,
-                Some(&transform),
-                rendering,
-                measuring,
-                0.0,
-                0.0,
-            )
-        }
-        .ok()?;
-        texture(&analysis, DWRITE_TEXTURE_CLEARTYPE_3x1).or_else(|| {
-            // a glyph with no smoothed coverage, as in a bitmap strike, comes back bilevel
+        let attempt = |mode, kind| {
             let analysis = unsafe {
                 factory.CreateGlyphRunAnalysis(
                     &run,
                     1.0,
                     Some(&transform),
-                    DWRITE_RENDERING_MODE_ALIASED,
+                    mode,
                     measuring,
                     0.0,
                     0.0,
                 )
             }
             .ok()?;
-            let mut mask = texture(&analysis, DWRITE_TEXTURE_ALIASED_1x1)?;
-            mask.coverage = mask
-                .coverage
-                .iter()
-                .flat_map(|&value| [if value & 0x80 != 0 { 255 } else { 0 }; 3])
-                .collect();
-            Some(mask)
-        })
+            let bounds = unsafe { analysis.GetAlphaTextureBounds(kind) }.ok()?;
+            if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
+                return None;
+            }
+            read(&analysis, kind, bounds)
+        };
+        attempt(rendering, DWRITE_TEXTURE_CLEARTYPE_3x1)
+            .or_else(|| attempt(DWRITE_RENDERING_MODE_ALIASED, DWRITE_TEXTURE_ALIASED_1x1))
     });
     drop(std::mem::ManuallyDrop::into_inner(run.fontFace));
     mask
 }
 
-fn texture(analysis: &IDWriteGlyphRunAnalysis, kind: DWRITE_TEXTURE_TYPE) -> Option<GlyphBitmap> {
-    let bounds = unsafe { analysis.GetAlphaTextureBounds(kind) }.ok()?;
-    if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
-        return None;
-    }
-    let width = usize::try_from(bounds.right - bounds.left).ok()?;
-    let height = usize::try_from(bounds.bottom - bounds.top).ok()?;
+fn texture(
+    analysis: &IDWriteGlyphRunAnalysis,
+    kind: DWRITE_TEXTURE_TYPE,
+    bounds: RECT,
+) -> Option<GlyphBitmap> {
+    let width = usize::try_from(bounds.right.checked_sub(bounds.left)?).ok()?;
+    let height = usize::try_from(bounds.bottom.checked_sub(bounds.top)?).ok()?;
     let channels = if kind == DWRITE_TEXTURE_CLEARTYPE_3x1 {
         3
     } else {
@@ -251,6 +267,12 @@ fn texture(analysis: &IDWriteGlyphRunAnalysis, kind: DWRITE_TEXTURE_TYPE) -> Opt
         .filter(|&pixels| pixels <= crate::font::MAX_GLYPH_PIXELS)?;
     let mut coverage = vec![0; pixels * channels];
     unsafe { analysis.CreateAlphaTexture(kind, &bounds, &mut coverage) }.ok()?;
+    if channels == 1 {
+        coverage = coverage
+            .iter()
+            .flat_map(|&value| [if value & 0x80 != 0 { 255 } else { 0 }; 3])
+            .collect();
+    }
     Some(GlyphBitmap {
         left: bounds.left,
         top: bounds.top,

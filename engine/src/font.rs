@@ -1372,6 +1372,56 @@ pub(crate) struct ShapedRun {
     pub(crate) width: f32,
 }
 
+pub(crate) fn glyph_offsets(
+    glyphs: &[RunGlyph],
+    device_size: f32,
+    features: FontFeatures,
+    ligatures: bool,
+    rtl: bool,
+) -> Option<Vec<(f32, f32)>> {
+    if glyphs.is_empty() || !crate::shaping::has_any_glyph_offsets() {
+        return None;
+    }
+    let overrides = features.overrides(ligatures);
+    let mut out = vec![(0.0_f32, 0.0_f32); glyphs.len()];
+    let mut any = false;
+    let mut start = 0;
+    while start < glyphs.len() {
+        let Some(chosen) = &glyphs[start].face else {
+            start += 1;
+            continue;
+        };
+        let mut end = start + 1;
+        while end < glyphs.len()
+            && glyphs[end]
+                .face
+                .as_ref()
+                .is_some_and(|next| Rc::ptr_eq(&chosen.face, &next.face))
+        {
+            end += 1;
+        }
+        let scale = device_size / chosen.face.units_per_em();
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let ids: Vec<u16> = glyphs[start..end].iter().map(|g| g.glyph).collect();
+        let advs: Vec<f32> = glyphs[start..end]
+            .iter()
+            .map(|g| g.advance * inv_scale)
+            .collect();
+        if let Some(seg) =
+            crate::shaping::lookup_glyph_offsets(&chosen.face, &ids, &advs, &overrides, rtl)
+        {
+            for (dst, (ox, oy)) in out[start..end].iter_mut().zip(seg) {
+                if ox != 0.0 || oy != 0.0 {
+                    *dst = (ox * scale, oy * scale);
+                    any = true;
+                }
+            }
+        }
+        start = end;
+    }
+    any.then_some(out)
+}
+
 type ShapeKey = (String, FontStack, u32, FontStyle, bool);
 
 // font-stretch normal, in hundredths of a percent
@@ -2180,6 +2230,7 @@ pub struct FontSet {
     without_web_faces: Rc<FontAnswers>,
     glyphs: RefCell<HashMap<GlyphKey, Option<Rc<GlyphBitmap>>>>,
     color_glyphs: RefCell<ColorGlyphCache>,
+    glyph_bounds: RefCell<HashMap<GlyphKey, Option<[f32; 4]>>>,
 }
 
 impl Default for FontSet {
@@ -2300,6 +2351,7 @@ impl FontSet {
             without_web_faces: answers,
             glyphs: RefCell::default(),
             color_glyphs: RefCell::default(),
+            glyph_bounds: RefCell::default(),
         }
     }
 
@@ -2518,6 +2570,7 @@ impl FontSet {
         if changes {
             self.forget_answers();
             self.glyphs.borrow_mut().clear();
+            self.glyph_bounds.borrow_mut().clear();
             self.color_glyphs.borrow_mut().clear();
         }
         before
@@ -2541,6 +2594,11 @@ impl FontSet {
             let mut glyphs = self.glyphs.borrow_mut();
             glyphs.clear();
             glyphs.shrink_to_fit();
+        }
+        {
+            let mut bounds = self.glyph_bounds.borrow_mut();
+            bounds.clear();
+            bounds.shrink_to_fit();
         }
         {
             let mut cg = self.color_glyphs.borrow_mut();
@@ -2884,6 +2942,73 @@ impl FontSet {
     // a glyph as the page's text draws it: on windows a filled glyph comes from directwrite
     // with its subpixel coverage, as chromium draws it; synthetic bold is a stroked outline
     // there, so it stays with our rasterizer like strokes do
+    pub(crate) fn glyph_ink(&self, chosen: &ChosenFace, glyph: u16, size: f32) -> Option<[f32; 4]> {
+        let drawn = size * chosen.face.size_adjust;
+        if !(0.0..=f32::from(u16::MAX)).contains(&drawn) {
+            return None;
+        }
+        let key = GlyphKey {
+            face: chosen.face.cache_id,
+            glyph,
+            size: size.to_bits(),
+            synthetic_bold: chosen.synthetic_bold,
+            synthetic_italic: chosen.synthetic_italic,
+            quarter: 0,
+            system: cfg!(windows) && !chosen.synthetic_bold && drawn <= 256.0,
+            stroke: 0,
+        };
+        if let Some(bounds) = self.glyph_bounds.borrow().get(&key) {
+            return *bounds;
+        }
+        let bounds = (|| {
+            #[cfg(windows)]
+            if key.system {
+                if let Some(cached) = self.glyphs.borrow().get(&key) {
+                    return cached.as_ref().map(|bitmap| {
+                        let (x, y) = (bitmap.left as f32, bitmap.top as f32);
+                        [x, y, x + bitmap.width as f32, y + bitmap.height as f32]
+                    });
+                }
+                if let Some(dwrite) = chosen.face.directwrite() {
+                    return crate::dwrite::ink_bounds(
+                        &chosen.face,
+                        &dwrite,
+                        glyph,
+                        drawn,
+                        chosen.synthetic_italic,
+                    );
+                }
+            }
+            let edges = glyph_edges(&chosen.face, glyph, size);
+            let slant = if chosen.synthetic_italic { 0.2 } else { 0.0 };
+            let mut points = edges
+                .iter()
+                .flat_map(|&(a, b)| [a, b])
+                .map(|(x, y)| (x - y * slant, y));
+            let (x, y) = points.next()?;
+            let [l, t, r, b] = points.fold([x, y, x, y], |[l, t, r, b], (x, y)| {
+                [l.min(x), t.min(y), r.max(x), b.max(y)]
+            });
+            let spread = if chosen.synthetic_bold {
+                bold_growth(drawn)
+            } else {
+                0.0
+            };
+            Some([
+                (l - spread).floor(),
+                (t - spread).floor(),
+                (r + spread).ceil(),
+                (b + spread).ceil(),
+            ])
+        })();
+        let mut cache = self.glyph_bounds.borrow_mut();
+        if cache.len() >= 16384 {
+            cache.clear();
+        }
+        cache.insert(key, bounds);
+        bounds
+    }
+
     pub(crate) fn text_glyph(
         &self,
         chosen: &ChosenFace,
@@ -3688,6 +3813,25 @@ pub(crate) mod tests {
             .map(u16::to_be_bytes)
             .concat();
         assert!(font_with_map(past_the_end).is_ok());
+    }
+
+    #[test]
+    fn measuring_ink_does_not_allocate_a_texture() {
+        let fonts = FontSet::builtin();
+        let face = ChosenFace {
+            face: Rc::new(fixture("ceri-test.ttf")),
+            synthetic_bold: false,
+            synthetic_italic: false,
+        };
+        let glyph = face.face.glyph_for('A');
+        let ink = fonts.glyph_ink(&face, glyph, 24.0).unwrap();
+        assert!(ink[0] < ink[2] && ink[1] < ink[3]);
+        assert!(fonts.glyphs.borrow().is_empty());
+        assert_eq!(fonts.glyph_ink(&face, glyph, 24.0), Some(ink));
+        assert_eq!(fonts.glyph_bounds.borrow().len(), 1);
+        assert!(fonts.glyph_ink(&face, glyph, f32::INFINITY).is_none());
+        fonts.trim_caches();
+        assert!(fonts.glyph_bounds.borrow().is_empty());
     }
 
     #[test]
