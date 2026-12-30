@@ -811,12 +811,16 @@ pub(crate) fn resolve_corner_radii(
     if radii == crate::border::SQUARE_CORNERS {
         return [(0.0, 0.0); 4];
     }
-    let mut resolved = radii.map(|(horizontal, vertical)| {
+    let resolved = radii.map(|(horizontal, vertical)| {
         (
             horizontal.resolve(width, font_size).unwrap_or(0.0).max(0.0),
             vertical.resolve(height, font_size).unwrap_or(0.0).max(0.0),
         )
     });
+    fit_corner_radii(resolved, width, height)
+}
+
+pub(crate) fn fit_corner_radii(mut resolved: CornerRadii, width: f32, height: f32) -> CornerRadii {
     let [top_left, top_right, bottom_right, bottom_left] = resolved;
     let scale = [
         (width, top_left.0 + top_right.0),
@@ -825,7 +829,7 @@ pub(crate) fn resolve_corner_radii(
         (height, top_right.1 + bottom_right.1),
     ]
     .into_iter()
-    .filter(|(_, sum)| *sum > 0.0)
+    .filter(|(side, sum)| *sum > 0.0 && *sum > *side)
     .map(|(side, sum)| side.max(0.0) / sum)
     .fold(1.0_f32, f32::min);
     if scale < 1.0 {
@@ -10249,32 +10253,24 @@ fn hit_target(layout: &LayoutBox, rect: Rect, x: f32, y: f32) -> bool {
 }
 
 // whether a point inside a box's rectangle is also inside its rounded corners
+#[inline]
+pub(crate) fn corner_offsets(rect: Rect, x: f32, y: f32) -> [(f32, f32); 4] {
+    let (left, top) = (x - rect.x, y - rect.y);
+    let (right, bottom) = (rect.width - left, rect.height - top);
+    [(left, top), (right, top), (right, bottom), (left, bottom)]
+}
+
 fn inside_corners(rect: Rect, radii: CornerRadii, x: f32, y: f32) -> bool {
-    let right = x > rect.x + rect.width / 2.0;
-    let bottom = y > rect.y + rect.height / 2.0;
-    let corner = match (right, bottom) {
-        (false, false) => 0,
-        (true, false) => 1,
-        (true, true) => 2,
-        (false, true) => 3,
-    };
-    let (radius_x, radius_y) = radii[corner];
-    if radius_x <= 0.0 || radius_y <= 0.0 {
-        return true;
-    }
-    let along_x = if right {
-        x - (rect.x + rect.width - radius_x)
-    } else {
-        rect.x + radius_x - x
-    };
-    let along_y = if bottom {
-        y - (rect.y + rect.height - radius_y)
-    } else {
-        rect.y + radius_y - y
-    };
-    along_x <= 0.0
-        || along_y <= 0.0
-        || (along_x / radius_x).powi(2) + (along_y / radius_y).powi(2) <= 1.0
+    radii
+        .into_iter()
+        .zip(corner_offsets(rect, x, y))
+        .all(|((rx, ry), (dx, dy))| {
+            dx >= rx
+                || dy >= ry
+                || rx <= 0.0
+                || ry <= 0.0
+                || ((rx - dx) / rx).powi(2) + ((ry - dy) / ry).powi(2) <= 1.0
+        })
 }
 
 fn inset_corner_radii(radii: CornerRadii, border: ResolvedEdges) -> CornerRadii {
@@ -43268,6 +43264,33 @@ mod tests {
             "<style>body { margin: 0 } b { float: right; width: 100px; height: 20px; margin: 0 auto }</style><b></b>",
         );
         assert_eq!(places_of(&result.root, "b"), [(500.0, 0.0)]);
+    }
+
+    #[test]
+    fn corner_hits_follow_each_curve_across_the_middle_of_the_box() {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 60.0,
+        };
+        for i in 0..4 {
+            let mut corners = [(0.0, 0.0); 4];
+            corners[i] = (90.0, 60.0);
+            let hit = |x, y| {
+                inside_corners(
+                    rect,
+                    corners,
+                    if i == 0 || i == 3 { x } else { 100.0 - x },
+                    if i < 2 { y } else { 60.0 - y },
+                )
+            };
+            assert!(!hit(51.0, 1.0));
+            assert!(!hit(1.0, 31.0));
+            assert!(hit(95.0, 1.0));
+            assert!(hit(50.0, 30.0));
+            assert!(hit(90.0, 0.0));
+        }
     }
 
     #[test]

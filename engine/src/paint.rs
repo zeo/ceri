@@ -137,6 +137,7 @@ fn next_revision() -> u64 {
 #[derive(Clone, Debug)]
 enum Mask {
     Rounded(Shape),
+    Background(Shape),
     Polygon {
         even_odd: bool,
         points: Vec<(f32, f32)>,
@@ -158,6 +159,9 @@ impl Mask {
     fn coverage(&self, point: (f32, f32)) -> f32 {
         match self {
             Self::Rounded(shape) => shape.coverage(point),
+            Self::Background(shape) => {
+                (0.5 - shape.edge_distance(point, CurveEdge::Clip)).clamp(0.0, 1.0)
+            }
             Self::Polygon { even_odd, points } => {
                 crate::clip_path::polygon_coverage(points, *even_odd, point)
             }
@@ -2216,6 +2220,16 @@ impl Canvas {
                 outer.y + outer.height - bot_c.max(0.5),
             )
         };
+        // an elliptical cutout can touch the adjacent device row
+        let clearance = if inner
+            .radii
+            .iter()
+            .any(|&(x, y)| x > 0.0 && y > 0.0 && x != y)
+        {
+            1.0
+        } else {
+            0.5
+        };
         let mut straight_vertical_row: Option<Vec<(usize, Color)>> = None;
         for pixel_y in top..bottom {
             let row = pixel_y as f32 + 0.5;
@@ -2249,7 +2263,7 @@ impl Canvas {
                                 let center = (pixel_x as f32 + 0.5, row);
                                 let mut coverage = outer.coverage(center);
                                 if hollow {
-                                    coverage *= 1.0 - inner.coverage(center);
+                                    coverage *= 1.0 - inner.inner_coverage(center);
                                 }
                                 if coverage > 0.0 {
                                     let blended = color.scale_alpha(coverage.min(1.0));
@@ -2266,7 +2280,10 @@ impl Canvas {
                         continue;
                     }
                     // rows completely outside the inner shape skip inner coverage and fill whole spans
-                    if !hollow || inner.y - row >= 0.5 || row - inner.y - inner.height >= 0.5 {
+                    if !hollow
+                        || inner.y - row >= clearance
+                        || row - inner.y - inner.height >= clearance
+                    {
                         let whole = outer.whole_run(row, left..right);
                         for pixel_x in (left..whole.start).chain(whole.end..right) {
                             let center = (pixel_x as f32 + 0.5, row);
@@ -2288,7 +2305,7 @@ impl Canvas {
                         let center = (pixel_x as f32 + 0.5, row);
                         let mut coverage = outer.coverage(center);
                         if hollow {
-                            coverage *= 1.0 - inner.coverage(center);
+                            coverage *= 1.0 - inner.inner_coverage(center);
                         }
                         if coverage <= 0.0 {
                             continue;
@@ -2303,7 +2320,7 @@ impl Canvas {
                         let center = (pixel_x as f32 + 0.5, row);
                         let mut coverage = outer.coverage(center);
                         if hollow {
-                            coverage *= 1.0 - inner.coverage(center);
+                            coverage *= 1.0 - inner.inner_coverage(center);
                         }
                         if coverage <= 0.0 {
                             continue;
@@ -2317,7 +2334,7 @@ impl Canvas {
                 let center = (pixel_x as f32 + 0.5, row);
                 let mut coverage = outer.coverage(center);
                 if hollow {
-                    coverage *= 1.0 - inner.coverage(center);
+                    coverage *= 1.0 - inner.inner_coverage(center);
                 }
                 if coverage <= 0.0 {
                     continue;
@@ -3460,7 +3477,9 @@ impl Canvas {
     fn masks_cover_rect(&self, left: u32, top: u32, right: u32, bottom: u32) -> bool {
         self.masks.is_empty()
             || self.masks.iter().all(|mask| match mask {
-                Mask::Rounded(shape) => shape.contains_whole_rect(left, top, right, bottom),
+                Mask::Rounded(shape) | Mask::Background(shape) => {
+                    shape.contains_whole_rect(left, top, right, bottom)
+                }
                 _ => false,
             })
     }
@@ -3472,7 +3491,7 @@ impl Canvas {
         let mut run = pixels;
         for mask in &self.masks {
             match mask {
-                Mask::Rounded(shape) => run = shape.whole_run(row, run),
+                Mask::Rounded(shape) | Mask::Background(shape) => run = shape.whole_run(row, run),
                 _ => return run.start..run.start,
             }
             if run.is_empty() {
@@ -6033,6 +6052,13 @@ fn has_backdrop_descendant(layout_box: &LayoutBox) -> bool {
                 .any(|child| child.has_backdrop_filter))
 }
 
+#[derive(Clone, Copy)]
+enum CurveEdge {
+    Outer,
+    Inner,
+    Clip,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Shape {
     x: f32,
@@ -6049,7 +6075,7 @@ impl Shape {
             y: rect.y,
             width: rect.width,
             height: rect.height,
-            radii,
+            radii: crate::layout::fit_corner_radii(radii, rect.width, rect.height),
         }
     }
 
@@ -6155,25 +6181,16 @@ impl Shape {
         if pixels.is_empty() || self.y - row > -0.5 || row - self.y - self.height > -0.5 {
             return pixels.start..pixels.start;
         }
-        let bottom = row > self.y + self.height / 2.0;
-        // how far in from its side a corner's curve ends, where the row crosses the corner
-        let curve = |corner: usize| {
-            let (radius_x, radius_y) = self.radii[corner];
-            let (radius_x, radius_y) = (radius_x.min(self.width), radius_y.min(self.height));
-            let along_y = if bottom {
-                row - (self.y + self.height - radius_y)
-            } else {
-                self.y + radius_y - row
-            };
-            (radius_x > 0.0 && radius_y > 0.0 && along_y > 0.0).then_some(radius_x)
+        let top = row - self.y;
+        let bottom = self.height - top;
+        let radius = |i: usize, distance: f32| {
+            let (rx, ry) = self.radii[i];
+            if ry > distance && rx > 0.0 { rx } else { 0.0 }
         };
-        let (near, far) = if bottom {
-            (curve(3), curve(2))
-        } else {
-            (curve(0), curve(1))
-        };
+        let near = radius(0, top).max(radius(3, bottom));
+        let far = radius(1, top).max(radius(2, bottom));
         let right_bound = self.x + self.width;
-        if near.is_none() && far.is_none() {
+        if near == 0.0 && far == 0.0 {
             let lo = (self.x)
                 .floor()
                 .clamp(pixels.start as f32, pixels.end as f32) as u32;
@@ -6202,23 +6219,18 @@ impl Shape {
                 start..end
             };
         }
-        let middle = self.x + self.width * 0.5;
-        let near_edge = near.map(|radius| self.x + radius);
-        let far_edge = far.map(|radius| right_bound - radius);
+        let left_edge = self.x + near.max(0.5);
+        let right_edge = right_bound - far.max(0.5);
+        if left_edge > right_edge {
+            return pixels.start..pixels.start;
+        }
         let holds = |pixel: u32| {
             let x = pixel as f32 + 0.5;
             self.x - x <= -0.5
                 && x - self.x - self.width <= -0.5
-                && if x > middle {
-                    far_edge.is_none_or(|edge| x <= edge)
-                } else {
-                    near_edge.is_none_or(|edge| x >= edge)
-                }
+                && x - self.x >= near
+                && self.width - (x - self.x) >= far
         };
-        let left_edge = near_edge.map_or(self.x + 0.5, |edge| (self.x + 0.5).max(edge.min(middle)));
-        let right_edge = far_edge.map_or(right_bound - 0.5, |edge| {
-            (right_bound - 0.5).min(edge.max(middle))
-        });
         let lo = (left_edge - 0.5)
             .floor()
             .clamp(pixels.start as f32, pixels.end as f32) as u32;
@@ -6240,45 +6252,46 @@ impl Shape {
     }
 
     fn signed_distance(self, point: (f32, f32)) -> f32 {
-        let edge = (self.x - point.0)
-            .max(point.0 - self.x - self.width)
-            .max(self.y - point.1)
-            .max(point.1 - self.y - self.height);
-        let right = point.0 > self.x + self.width / 2.0;
-        let bottom = point.1 > self.y + self.height / 2.0;
-        let corner = match (right, bottom) {
-            (false, false) => 0,
-            (true, false) => 1,
-            (true, true) => 2,
-            (false, true) => 3,
-        };
-        let (radius_x, radius_y) = self.radii[corner];
-        let (radius_x, radius_y) = (radius_x.min(self.width), radius_y.min(self.height));
-        if radius_x <= 0.0 || radius_y <= 0.0 {
-            return edge;
+        self.edge_distance(point, CurveEdge::Outer)
+    }
+
+    fn inner_coverage(self, point: (f32, f32)) -> f32 {
+        (0.5 - self.edge_distance(point, CurveEdge::Inner)).clamp(0.0, 1.0)
+    }
+
+    fn edge_distance(self, (x, y): (f32, f32), kind: CurveEdge) -> f32 {
+        let inner = matches!(kind, CurveEdge::Inner);
+        let clipped = matches!(kind, CurveEdge::Clip);
+        let offsets = crate::layout::corner_offsets(shape_rect(self), x, y);
+        let [(left, top), _, (right, bottom), _] = offsets;
+        let side = -left.min(right).min(top).min(bottom);
+        let mut edge = side;
+        for (index, ((rx, ry), (dx, dy))) in self.radii.into_iter().zip(offsets).enumerate() {
+            if rx <= 0.0 || ry <= 0.0 || dx >= rx || dy >= ry {
+                continue;
+            }
+            let (u, v) = (rx - dx, ry - dy);
+            // the ellipse equation divided by its gradient gives distance along the normal
+            let distance = if rx == ry && !clipped {
+                let rr = u * u + v * v;
+                (rr - rx * rx) / (2.0 * rr.sqrt().max(f32::MIN_POSITIVE))
+            } else {
+                let (nx, ny) = (u / rx, v / ry);
+                let (gx, gy) = (nx / rx, ny / ry);
+                let gradient = if inner || clipped {
+                    gx + gy
+                } else {
+                    (gx * gx + gy * gy).sqrt()
+                };
+                (nx * nx + ny * ny - 1.0) / (2.0 * gradient.max(f32::MIN_POSITIVE))
+            };
+            if inner && rx != ry && (if index % 2 == 0 { dy } else { dx }) >= 0.0 {
+                edge = distance;
+            } else {
+                edge = edge.max(distance);
+            }
         }
-        let along_x = if right {
-            point.0 - (self.x + self.width - radius_x)
-        } else {
-            self.x + radius_x - point.0
-        };
-        let along_y = if bottom {
-            point.1 - (self.y + self.height - radius_y)
-        } else {
-            self.y + radius_y - point.1
-        };
-        if along_x <= 0.0 || along_y <= 0.0 {
-            return edge;
-        }
-        if radius_x == radius_y {
-            return (along_x * along_x + along_y * along_y).sqrt() - radius_x;
-        }
-        // the ellipse's implicit distance over its gradient approximates the true distance
-        let (normal_x, normal_y) = (along_x / radius_x, along_y / radius_y);
-        let length = (normal_x * normal_x + normal_y * normal_y).sqrt();
-        let gradient =
-            ((normal_x / radius_x).powi(2) + (normal_y / radius_y).powi(2)).sqrt() / length;
-        (length - 1.0) / gradient
+        edge
     }
 }
 
@@ -13380,7 +13393,7 @@ fn paint_layers_multi(
 ) {
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
-        let (origin, painted) = layer_areas(layer, outer, surface);
+        let (origin, painted) = layer_areas(layer, outer, surface, &layout_box.border);
         let origin = attached_origin(canvas, layout_box, layer).unwrap_or(origin);
         let area = shape_rect(origin);
         let repeat = (layer.repeat.x, layer.repeat.y);
@@ -13388,7 +13401,16 @@ fn paint_layers_multi(
             LayerImage::Gradient(gradient) => {
                 let tile = background_placement(area, None, layer, font_size);
                 if let Some(ramp) = Ramp::new(canvas, gradient, tile, repeat, font_size, opacity) {
-                    canvas.fill_shape_multi(painted, &Paint::Ramp(ramp), clips);
+                    paint_gradient_area(
+                        canvas,
+                        painted,
+                        outer,
+                        surface,
+                        layer.clip,
+                        |canvas, area| {
+                            canvas.fill_shape_multi(area, &Paint::Ramp(ramp), clips);
+                        },
+                    );
                 }
             }
             LayerImage::Url(source) => {
@@ -13463,7 +13485,51 @@ fn attached_origin(
 
 // a background layer is placed in its origin box and painted across its clip box, of the border
 // box `outer`, the padding box `surface`, and the content box inset from it by the layer's insets
-fn layer_areas(layer: &BackgroundLayer, outer: Shape, surface: Shape) -> (Shape, Shape) {
+fn paint_gradient_area(
+    canvas: &mut Canvas,
+    painted: Shape,
+    outer: Shape,
+    surface: Shape,
+    clip: MaskBox,
+    draw: impl FnOnce(&mut Canvas, Shape),
+) {
+    if clip == MaskBox::BorderBox
+        && (painted.width != outer.width || painted.height != outer.height)
+    {
+        canvas
+            .masks
+            .push(Mask::Background(canvas.device_shape(painted)));
+        draw(canvas, Shape::square(shape_rect(surface)));
+        canvas.pop_mask();
+    } else {
+        draw(canvas, painted);
+    }
+}
+
+fn border_background(outer: Shape, border: &BoxBorder) -> Shape {
+    if border.is_none()
+        || outer.is_square()
+        || border.styles != [BorderStyle::Solid; 4]
+        || border.colors.iter().any(|color| color.alpha < 255)
+    {
+        return outer;
+    }
+    // keep the antialiased background edge under the solid portion of the border
+    let w = border.widths;
+    outer.inset(ResolvedEdges {
+        top: w.top * 0.5,
+        right: w.right * 0.5,
+        bottom: w.bottom * 0.5,
+        left: w.left * 0.5,
+    })
+}
+
+fn layer_areas(
+    layer: &BackgroundLayer,
+    outer: Shape,
+    surface: Shape,
+    border: &BoxBorder,
+) -> (Shape, Shape) {
     let area = |which: MaskBox| match (which, layer.mask_insets.as_deref()) {
         (MaskBox::ContentBox, Some(&[top, right, bottom, left])) => surface.inset(ResolvedEdges {
             top,
@@ -13474,16 +13540,23 @@ fn layer_areas(layer: &BackgroundLayer, outer: Shape, surface: Shape) -> (Shape,
         (MaskBox::PaddingBox | MaskBox::ContentBox, _) => surface,
         _ => outer,
     };
-    (area(layer.origin), area(layer.clip))
+    let clip = if layer.clip == MaskBox::BorderBox {
+        border_background(outer, border)
+    } else {
+        area(layer.clip)
+    };
+    (area(layer.origin), clip)
 }
 
-// the background color takes the clip of the lowest layer
 fn color_area(layout_box: &LayoutBox, outer: Shape, surface: Shape) -> Shape {
     layout_box
         .backgrounds
         .last()
         .filter(|layer| !layer.replaces)
-        .map_or(outer, |layer| layer_areas(layer, outer, surface).1)
+        .map_or_else(
+            || border_background(outer, &layout_box.border),
+            |layer| layer_areas(layer, outer, surface, &layout_box.border).1,
+        )
 }
 
 fn shape_rect(shape: Shape) -> Rect {
@@ -13509,7 +13582,7 @@ fn paint_layers(
 ) {
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
-        let (origin, painted) = layer_areas(layer, outer, surface);
+        let (origin, painted) = layer_areas(layer, outer, surface, &layout_box.border);
         let origin = attached_origin(canvas, layout_box, layer).unwrap_or(origin);
         let area = shape_rect(origin);
         let repeat = (layer.repeat.x, layer.repeat.y);
@@ -13517,7 +13590,16 @@ fn paint_layers(
             LayerImage::Gradient(gradient) => {
                 let tile = background_placement(area, None, layer, font_size);
                 if let Some(ramp) = Ramp::new(canvas, gradient, tile, repeat, font_size, opacity) {
-                    canvas.fill_shape(painted, &Paint::Ramp(ramp), clip);
+                    paint_gradient_area(
+                        canvas,
+                        painted,
+                        outer,
+                        surface,
+                        layer.clip,
+                        |canvas, area| {
+                            canvas.fill_shape(area, &Paint::Ramp(ramp), clip);
+                        },
+                    );
                 }
             }
             LayerImage::Url(source) => {
@@ -20236,6 +20318,123 @@ mod tests {
             "the frame's rounded corner cuts the fade"
         );
         assert!((120..136).contains(&pixel(20, 20)[0]));
+    }
+
+    #[test]
+    fn uneven_rounding_uses_the_corner_bounds_even_beyond_the_midpoint() {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 60.0,
+        };
+        for i in 0..4 {
+            let mut radii = SQUARE_CORNERS;
+            radii[i] = (90.0, 60.0);
+            let shape = Shape::from_rect(rect, radii);
+            let point = |x, y| {
+                (
+                    if i == 0 || i == 3 { x } else { 100.0 - x },
+                    if i < 2 { y } else { 60.0 - y },
+                )
+            };
+            for p in [point(51.5, 1.5), point(1.5, 31.5)] {
+                assert_eq!(shape.coverage(p), 0.0);
+                assert!(!shape.whole_run(p.1, 0..100).contains(&(p.0 as u32)));
+            }
+            assert_eq!(shape.coverage(point(95.5, 1.5)), 1.0);
+            for row in 0..60 {
+                let y = row as f32 + 0.5;
+                assert!(
+                    shape
+                        .whole_run(y, 0..100)
+                        .all(|x| shape.coverage((x as f32 + 0.5, y)) == 1.0)
+                );
+            }
+        }
+        let scaled = Shape::from_rect(
+            rect,
+            [(100.0, 20.0), (25.0, 20.0), (10.0, 10.0), (10.0, 10.0)],
+        );
+        assert_eq!(
+            scaled.radii,
+            [(80.0, 16.0), (20.0, 16.0), (8.0, 8.0), (8.0, 8.0)]
+        );
+    }
+
+    #[test]
+    fn ellipse_edges_keep_their_coverage_on_rows_beside_the_cutout() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let outer = Shape::from_rect(
+                Rect {
+                    x: 8.0,
+                    y: 8.0,
+                    width: 48.0,
+                    height: 48.0,
+                },
+                [(24.0, 3.0); 4],
+            );
+            let width = (2.0 * scale).floor() / scale;
+            let inner = outer.inset(ResolvedEdges {
+                top: width,
+                bottom: width,
+                left: width,
+                right: width,
+            });
+            let sides = BorderSides {
+                widths: [width; 4],
+                styles: [BorderStyle::Solid; 4],
+                colors: [Color::BLACK; 4],
+            };
+            let mut canvas = Canvas::scaled(64.0, 64.0, scale, Color::WHITE);
+            canvas.fill_border(outer, inner, &sides, None);
+            let outer = canvas.device_shape(outer);
+            let inner = canvas.device_shape(inner);
+            let y = (inner.y + inner.height).round() as usize;
+            let pixels = canvas.rgba_pixels();
+            for x in 0..canvas.width() as usize {
+                let center = (x as f32 + 0.5, y as f32 + 0.5);
+                let covered = outer.coverage(center) * (1.0 - inner.inner_coverage(center));
+                let gray = pixels[(y * canvas.width() as usize + x) * 4];
+                assert_eq!(
+                    gray,
+                    255 - Color::BLACK.scale_alpha(covered).alpha,
+                    "scale {scale} at {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_backgrounds_stop_inside_opaque_borders_only() {
+        let outer = Shape::from_rect(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 24.0,
+            },
+            [(10.0, 6.0); 4],
+        );
+        let mut border = BoxBorder {
+            widths: ResolvedEdges {
+                top: 2.0,
+                right: 4.0,
+                bottom: 3.0,
+                left: 1.0,
+            },
+            styles: [BorderStyle::Solid; 4],
+            colors: [Color::WHITE; 4],
+        };
+        let under = border_background(outer, &border);
+        assert_eq!(under.radii[0], (9.5, 5.0));
+        assert_eq!(under.radii[2], (8.0, 4.5));
+        assert_eq!((under.x, under.y), (0.5, 1.0));
+        border.styles[2] = BorderStyle::Dashed;
+        assert_eq!(border_background(outer, &border).radii, outer.radii);
+        border.styles[2] = BorderStyle::Solid;
+        border.colors[0].alpha = 128;
+        assert_eq!(border_background(outer, &border).radii, outer.radii);
     }
 
     #[test]
