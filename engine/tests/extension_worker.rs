@@ -59,6 +59,11 @@ impl CommandRouter for Host {
                 assert_eq!(args, json!({"enableRulesetIds":["reading"]}));
                 reply.send(Ok("null".into()));
             }
+            "declarativeNetRequest.isRegexSupported" => {
+                let args: Value = serde_json::from_str(&call.payload).unwrap();
+                assert_eq!(args, json!({"regex":"ad[0-9]","isCaseSensitive":true}));
+                reply.send(Ok(r#"{"isSupported":true}"#.into()));
+            }
             "declarativeNetRequest.getAvailableStaticRuleCount" => {
                 assert_eq!(call.payload, "null");
                 reply.send(Ok("29700".into()));
@@ -530,6 +535,7 @@ fn network_rule_commands_require_permission_and_support_callbacks_and_promises()
         chrome.runtime.onMessage.addListener(async () => {
             const api = browser.declarativeNetRequest;
             if (!api) return typeof chrome.declarativeNetRequest;
+            const allowed = await new Promise(resolve => api.isRegexSupported({regex:"ad[0-9]",isCaseSensitive:true}, resolve));
             const sets = await api.getEnabledRulesets();
             const available = await new Promise(resolve => api.getAvailableStaticRuleCount(resolve));
             const changed = await api.updateEnabledRulesets({enableRulesetIds:["reading"]});
@@ -538,7 +544,7 @@ fn network_rule_commands_require_permission_and_support_callbacks_and_promises()
             const done = await api.updateSessionRules({removeRuleIds:[8]});
             const error = await new Promise(resolve => api.updateDynamicRules({removeRuleIds:[9]},
                 () => resolve(chrome.runtime.lastError.message)));
-            return [sets, available, changed === undefined, rules, selected, done === undefined, error, !chrome.runtime.lastError];
+            return [api.MAX_NUMBER_OF_REGEX_RULES, allowed.isSupported, sets, available, changed === undefined, rules, selected, done === undefined, error, !chrome.runtime.lastError];
         });
     "#;
     for permissions in [
@@ -554,7 +560,7 @@ fn network_rule_commands_require_permission_and_support_callbacks_and_promises()
         )
         .unwrap();
         message(&mut worker, 1, "rules");
-        for _ in 0..10 {
+        for _ in 0..12 {
             if !host.responses.borrow().is_empty() {
                 break;
             }
@@ -564,7 +570,7 @@ fn network_rule_commands_require_permission_and_support_callbacks_and_promises()
             permissions[0].as_str(),
             Some("declarativeNetRequest" | "declarativeNetRequestWithHostAccess")
         ) {
-            json!([["base"],29700,true,[],[{"id":8}],true,"Update denied",true])
+            json!([1000,true,["base"],29700,true,[],[{"id":8}],true,"Update denied",true])
         } else {
             json!("undefined")
         };

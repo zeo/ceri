@@ -131,6 +131,7 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
     if has("declarativeNetRequest") || has("declarativeNetRequestWithHostAccess") {
         commands.extend([
             "declarativeNetRequest.getEnabledRulesets",
+            "declarativeNetRequest.isRegexSupported",
             "declarativeNetRequest.getAvailableStaticRuleCount",
             "declarativeNetRequest.updateEnabledRulesets",
             "declarativeNetRequest.getDynamicRules",

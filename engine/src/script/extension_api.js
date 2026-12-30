@@ -548,9 +548,11 @@
             SESSION_RULESET_ID: "_session",
             MAX_NUMBER_OF_DYNAMIC_RULES: 30000,
             MAX_NUMBER_OF_SESSION_RULES: 5000,
+            MAX_NUMBER_OF_REGEX_RULES: 1000,
             MAX_NUMBER_OF_STATIC_RULESETS: 100,
             MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50,
             GUARANTEED_MINIMUM_STATIC_RULES: 30000,
+            isRegexSupported: method("declarativeNetRequest.isRegexSupported", options),
             getAvailableStaticRuleCount: method("declarativeNetRequest.getAvailableStaticRuleCount"),
             updateEnabledRulesets: method("declarativeNetRequest.updateEnabledRulesets", options),
             getEnabledRulesets: method("declarativeNetRequest.getEnabledRulesets")
