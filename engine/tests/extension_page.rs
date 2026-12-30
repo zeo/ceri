@@ -272,7 +272,12 @@ fn popup_storage_checks_permissions_and_routes_changes_by_area() {
         )
         .unwrap();
     assert_eq!(router.subscriptions.take(), [true, false]);
-    assert!(router.request.borrow().is_none());
+    let (message, reply) = router.request.take().expect("query other extension pages");
+    assert_eq!(message, "ping");
+    reply.send(Err(
+        "Could not establish connection. Receiving end does not exist.".into(),
+    ));
+    browser.pump().unwrap();
     assert_eq!(
         browser
             .evaluate_script(

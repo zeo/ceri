@@ -425,10 +425,7 @@ impl ScriptRuntime {
         let storage = manifest["permissions"]
             .as_array()
             .is_some_and(|permissions| permissions.iter().any(|name| name == "storage"));
-        let messaging = manifest["background"]["service_worker"]
-            .as_str()
-            .is_some_and(|path| !path.is_empty());
-        self.install_extension_client(id, Some(router), storage, messaging, Some(manifest))
+        self.install_extension_client(id, Some(router), storage, true, Some(manifest))
     }
 
     fn install_extension_client(
@@ -471,9 +468,7 @@ impl ScriptRuntime {
                 self.install_extension_api(include_str!("content_storage.js"), true)?;
             }
         }
-        if page.is_none() {
-            self.install_extension_api(include_str!("message_listener.js"), connected)?;
-        }
+        self.install_extension_api(include_str!("message_listener.js"), connected)?;
         self.install_extension_api(include_str!("content_messaging.js"), connected && messaging)?;
         self.install_extension_api(include_str!("ports.js"), connected)?;
         self.install_browser_namespace()

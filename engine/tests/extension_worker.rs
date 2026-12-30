@@ -159,6 +159,14 @@ impl CommandRouter for Host {
                     reply.send(Err("Unknown script".into()));
                 }
             }
+            "sendMessage" => {
+                let message: Value = serde_json::from_str(&call.payload).unwrap();
+                if message == "missing" {
+                    reply.send(Err("No extension page".into()));
+                } else {
+                    reply.send(Ok(json!({"value":{"received":message}}).to_string()));
+                }
+            }
             "tabs.sendMessage" => {
                 let args: Value = serde_json::from_str(&call.payload).unwrap();
                 if args["tabId"] == 99 {
@@ -325,6 +333,35 @@ fn message(worker: &mut ExtensionWorker, id: u64, message: &str) {
     let request = json!({"id": id, "message": message, "sender": {"id": ID, "tab": {"id": 13}}});
     worker.dispatch("message", &request.to_string()).unwrap();
     worker.pump().unwrap();
+}
+
+#[test]
+fn workers_send_to_other_extension_contexts_and_reject_unavailable_destinations() {
+    let (mut worker, host) = classic(
+        r#"
+        chrome.runtime.onMessage.addListener(async () => {
+            const id = chrome.runtime.id;
+            const own = await chrome.runtime.sendMessage({open: true});
+            const explicit = await browser.runtime.sendMessage(id, "panel", {});
+            const error = await new Promise(resolve => chrome.runtime.sendMessage("missing",
+                () => resolve(chrome.runtime.lastError.message)));
+            const other = await chrome.runtime.sendMessage("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "outside")
+                .then(() => false, e => e.message.includes("Receiving end does not exist"));
+            return [own.received, explicit.received, error, other, chrome.runtime.lastError === undefined];
+        });
+    "#,
+    );
+    message(&mut worker, 1, "go");
+    for _ in 0..8 {
+        if !host.responses.borrow().is_empty() {
+            break;
+        }
+        worker.pump().unwrap();
+    }
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":1,"value":[{"open":true},"panel","No extension page",true,true]})]
+    );
 }
 
 #[test]

@@ -1,12 +1,16 @@
 (function(invoke, listen, emit) {
     "use strict";
     const messages = new Set();
+    const page = emit && typeof document !== "undefined" && location.protocol === "chrome-extension:";
     chrome.runtime.onMessage = {
         addListener(fn) {
             if (typeof fn !== "function") throw new TypeError("Expected a listener function");
+            if (page && !messages.size) emit("message.watch", true);
             messages.add(fn);
         },
-        removeListener(fn) { messages.delete(fn); },
+        removeListener(fn) {
+            if (messages.delete(fn) && page && !messages.size) emit("message.watch", false);
+        },
         hasListener(fn) { return messages.has(fn); },
         hasListeners() { return messages.size !== 0; }
     };

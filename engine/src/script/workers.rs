@@ -194,6 +194,7 @@ impl ExtensionWorker {
         commands.extend(super::content::extension_commands(manifest));
         commands.extend(super::content::PORT_COMMANDS.map(String::from));
         commands.push("commands.getAll".to_string());
+        commands.push("sendMessage".to_string());
         let origin = url.origin().to_string();
         let capabilities = Capabilities::default().grant(Grant {
             windows: vec![id.to_string()],
@@ -207,6 +208,7 @@ impl ExtensionWorker {
         }
         runtime.install_privileged_api()?;
         runtime.install_extension_api(include_str!("message_listener.js"), true)?;
+        runtime.install_extension_api(include_str!("content_messaging.js"), true)?;
         runtime.install_extension_api(include_str!("ports.js"), true)?;
         runtime.install_browser_namespace()?;
         if module {
