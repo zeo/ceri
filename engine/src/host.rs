@@ -909,6 +909,7 @@ pub(crate) enum EngineWorkerCommand {
     Evaluate {
         request_id: u64,
         source: String,
+        after_scripts: bool,
     },
     Inject {
         request_id: u64,
@@ -1244,10 +1245,20 @@ impl EngineWorker {
     }
 
     pub fn evaluate(&mut self, source: impl Into<String>) -> Result<u64, String> {
+        self.queue_evaluation(source.into(), true)
+    }
+
+    /// read or update the current document without draining the deferred script queue
+    pub fn evaluate_current(&mut self, source: impl Into<String>) -> Result<u64, String> {
+        self.queue_evaluation(source.into(), false)
+    }
+
+    fn queue_evaluation(&mut self, source: String, after_scripts: bool) -> Result<u64, String> {
         let request_id = self.next_request();
         self.queue(EngineWorkerCommand::Evaluate {
             request_id,
-            source: source.into(),
+            source,
+            after_scripts,
         })?;
         Ok(request_id)
     }
@@ -1794,9 +1805,8 @@ fn run_live_engine_worker(
             Some(EngineWorkerCommand::PrintPdf { .. }) => true,
             _ if waiting_for_resource => false,
             Some(EngineWorkerCommand::Inject { injection, .. }) => !injection.immediately,
-            Some(EngineWorkerCommand::Evaluate { .. } | EngineWorkerCommand::QueryDom { .. }) => {
-                true
-            }
+            Some(EngineWorkerCommand::Evaluate { after_scripts, .. }) => *after_scripts,
+            Some(EngineWorkerCommand::QueryDom { .. }) => true,
             // a frame that was asked for comes first however late, and one between two turns
             // of the scripts
             Some(EngineWorkerCommand::Render { .. }) if undrawn.is_some() || !shown => false,
@@ -2445,7 +2455,9 @@ fn answer(
                 });
             return None;
         }
-        EngineWorkerCommand::Evaluate { request_id, source } => EngineWorkerEvent::Evaluated {
+        EngineWorkerCommand::Evaluate {
+            request_id, source, ..
+        } => EngineWorkerEvent::Evaluated {
             id: request_id,
             result: host.evaluate(&source),
         },
@@ -10972,6 +10984,24 @@ b
             _ => None,
         });
         assert_eq!(read.as_deref(), Ok("12,12,true"));
+        worker.shutdown();
+    }
+
+    #[test]
+    fn reading_progress_does_not_run_the_rest_of_a_loading_page() {
+        let mut worker = deferred_worker();
+        worker.navigate("https://defer.test/parts").unwrap();
+        worker.render().unwrap();
+        worker
+            .evaluate_current("parts < 12 && loaded === 0")
+            .unwrap();
+        let reply = |event| match event {
+            EngineWorkerEvent::Evaluated { result, .. } => Some(result),
+            _ => None,
+        };
+        assert_eq!(wait_for(&mut worker, reply).as_deref(), Ok("true"));
+        worker.evaluate("[parts, loaded].join()").unwrap();
+        assert_eq!(wait_for(&mut worker, reply).as_deref(), Ok("12,12"));
         worker.shutdown();
     }
 
