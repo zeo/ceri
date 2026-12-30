@@ -538,7 +538,7 @@ impl ScriptRuntime {
                     ObserverKind::Resize => Observation::Resize {
                         node,
                         observed: self.resize_box(arguments.get(1))?,
-                        last: (0.0, 0.0),
+                        last: (-1.0, -1.0),
                     },
                     ObserverKind::Intersection => Observation::Intersection {
                         node,
@@ -983,10 +983,10 @@ impl ScriptRuntime {
             .collect::<Vec<_>>();
         let mut entries = Vec::new();
         for (index, node) in nodes.into_iter().enumerate() {
-            let (border, content) = self
-                .in_frame(node, |rt| rt.box_sizes(node))
-                .unwrap_or_else(|| self.box_sizes(node))
-                .unwrap_or((Rect::default(), Rect::default()));
+            let sizes = self
+                .in_frame(node, |rt| rt.resize_sizes(node))
+                .unwrap_or_else(|| self.resize_sizes(node))
+                .unwrap_or_default();
             let Some(Observation::Resize { observed, last, .. }) = self
                 .observers
                 .get_mut(&id)
@@ -994,15 +994,10 @@ impl ScriptRuntime {
             else {
                 continue;
             };
-            let scale = self.viewport.device_pixel_ratio;
-            let physical = (
-                (content.width * scale).round(),
-                (content.height * scale).round(),
-            );
             let size = match observed {
-                ResizeBox::Border => (border.width, border.height),
-                ResizeBox::Content => (content.width, content.height),
-                ResizeBox::DevicePixels => physical,
+                ResizeBox::Border => sizes.border,
+                ResizeBox::Content => sizes.content,
+                ResizeBox::DevicePixels => sizes.physical,
             };
             if size == *last {
                 continue;
@@ -1010,18 +1005,18 @@ impl ScriptRuntime {
             *last = size;
             let entry = plain_object([
                 ("target".to_string(), self.node_value(node)),
-                ("contentRect".to_string(), self.rect_object(content)),
+                ("contentRect".to_string(), self.rect_object(sizes.rect)),
                 (
                     "borderBoxSize".to_string(),
-                    size_object(border.width, border.height),
+                    size_object(sizes.border.0, sizes.border.1),
                 ),
                 (
                     "contentBoxSize".to_string(),
-                    size_object(content.width, content.height),
+                    size_object(sizes.content.0, sizes.content.1),
                 ),
                 (
                     "devicePixelContentBoxSize".to_string(),
-                    size_object(physical.0, physical.1),
+                    size_object(sizes.physical.0, sizes.physical.1),
                 ),
             ]);
             entries.push(self.observer_entry("ResizeObserverEntry", entry));

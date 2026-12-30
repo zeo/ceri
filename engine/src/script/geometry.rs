@@ -1938,6 +1938,14 @@ fn is_grid(display: Option<crate::Display>) -> bool {
 }
 
 // when a page's document reached each part of its loading, zero until it does
+#[derive(Clone, Copy, Default)]
+pub(super) struct ResizeSizes {
+    pub(super) rect: Rect,
+    pub(super) content: (f32, f32),
+    pub(super) border: (f32, f32),
+    pub(super) physical: (f32, f32),
+}
+
 #[derive(Default)]
 pub(super) struct LoadTimes {
     pub(super) interactive: f64,
@@ -2637,6 +2645,7 @@ impl ScriptRuntime {
                 None => {
                     starting.entry(start).or_default().push(lines.len());
                     lines.push(BoxGeometry {
+                        pixel_origin: part.pixel_origin,
                         rect,
                         client: part.client,
                         transform: part.transform,
@@ -3101,6 +3110,99 @@ impl ScriptRuntime {
 
     // an element's border box, and its content box relative to the padding edge as
     // ResizeObserver reports it
+    pub(super) fn resize_sizes(&mut self, node: NodeId) -> Option<ResizeSizes> {
+        let _fonts = self.viewport_fonts();
+        let scale = self.viewport.device_pixel_ratio;
+        if crate::css::inside_drawing(&self.document.borrow(), node) {
+            let (_, scene) = self.svg_scene(node)?;
+            let [x, y, right, bottom] = scene.bounding_box(&self.document.borrow(), node)?;
+            let zoom = self.with_styles_as_laid_out(|sheet, document, state| {
+                Some(sheet.computed_style(document, node, state)?.0.zoom)
+            })?;
+            let width = right - x;
+            let height = bottom - y;
+            let pixels = |n: f32| (n * zoom * scale).round();
+            return Some(ResizeSizes {
+                rect: Rect {
+                    width,
+                    height,
+                    ..Rect::default()
+                },
+                content: (width, height),
+                border: (width, height),
+                physical: (pixels(width), pixels(height)),
+            });
+        }
+        let geometry = *self
+            .measure()?
+            .lookup_boxes(&self.document.borrow(), node)
+            .first()?;
+        let (padding, vertical) = self.with_styles_as_laid_out(|sheet, document, state| {
+            let (style, font_size) = sheet.computed_style(document, node, state)?;
+            if matches!(
+                style.display,
+                crate::Display::None | crate::Display::Contents
+            ) {
+                return None;
+            }
+            if style.display == crate::Display::Inline
+                && style.replaced_by.is_none()
+                && !takes_size(document, node, &style, false)
+                && style.float == crate::css::Float::None
+                && !style.position.is_out_of_flow()
+                && document.document_element() != Some(node)
+                && !is_flex_or_grid(parent_display(sheet, document, node, state))
+            {
+                return None;
+            }
+            let _unit_font = use_unit_font(&style, font_size);
+            let padding = resolve_edges(
+                style.used_padding(),
+                geometry.edge_base.unwrap_or(0.0),
+                font_size,
+            );
+            Some((padding, style.writing_mode.is_vertical()))
+        })?;
+        let BoxGeometry {
+            rect,
+            pixel_origin,
+            border,
+            scrollport,
+            zoom,
+            ..
+        } = geometry;
+        let width =
+            (scrollport.width - border.left - border.right - padding.left - padding.right).max(0.0);
+        let height =
+            (scrollport.height - border.top - border.bottom - padding.top - padding.bottom)
+                .max(0.0);
+        let logical = |w, h| if vertical { (h, w) } else { (w, h) };
+        // unzoom after recovering the device layout units, then truncate to css units
+        let units = |v: f32| (v * scale * 64.0).round();
+        let css = |v: f32| (units(v) / (scale * zoom)).trunc() / 64.0;
+        // snap both edges in the same painting space, including fractional offsets
+        let pixels = |start: f32, size: f32| {
+            let start = units(start);
+            let snap = |v: f32| ((v + 32.0) / 64.0).floor();
+            snap(start + units(size)) - snap(start)
+        };
+        let content = Rect {
+            x: css(padding.left),
+            y: css(padding.top),
+            width: css(width),
+            height: css(height),
+        };
+        Some(ResizeSizes {
+            rect: content,
+            content: logical(content.width, content.height),
+            border: logical(css(rect.width), css(rect.height)),
+            physical: logical(
+                pixels(rect.x - pixel_origin.0, width),
+                pixels(rect.y - pixel_origin.1, height),
+            ),
+        })
+    }
+
     pub(super) fn box_sizes(&self, node: NodeId) -> Option<(Rect, Rect)> {
         let geometry = *self.node_boxes(node).first()?;
         let padding = self.with_style(node, |style, font_size| {

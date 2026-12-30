@@ -15813,6 +15813,54 @@ r.join('|')"#
     }
 
     #[test]
+    fn resize_observers_snap_both_edges_and_keep_the_content_rect_physical() {
+        let mut browser = Browser::new(bundle(
+            r#"
+            <style>
+                div { position:absolute; left:1.375px; top:3.375px; width:64.25px; height:48.375px;
+                      writing-mode:vertical-rl; padding:2px 3px; border:1px solid }
+                #scaled { transform:scale(2) }
+            </style>
+            <div id="box"></div><div id="scaled"></div>
+            <span id="text">abc</span><span id="flat" style="display:contents">abc</span>
+            <svg width="100" height="100" viewBox="0 0 200 200">
+                <rect id="drawn" width="60.25" height="10.625"/>
+            </svg>
+            <script>
+                const sizes=new ResizeObserver(entries=>{
+                    for (const e of entries) {
+                        const r=e.contentRect;
+                        const pair=boxes=>[boxes[0].inlineSize,boxes[0].blockSize].join('/');
+                        console.log([e.target.id,r.x,r.y,r.width,r.height,pair(e.contentBoxSize),
+                                     pair(e.borderBoxSize),pair(e.devicePixelContentBoxSize)].join(' '));
+                    }
+                });
+                for (const node of document.querySelectorAll('[id]')) sizes.observe(node);
+            </script>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(16).unwrap();
+        browser.advance_time(16).unwrap();
+        assert_eq!(
+            browser.page.as_ref().unwrap().runtime.logs(),
+            [
+                "box 3 2 64.25 48.375 48.375/64.25 54.375/72.25 49/65",
+                "scaled 3 2 64.25 48.375 48.375/64.25 54.375/72.25 48/64",
+                "text 0 0 0 0 0/0 0/0 0/0",
+                "flat 0 0 0 0 0/0 0/0 0/0",
+                "drawn 0 0 60.25 10.625 60.25/10.625 60.25/10.625 60/11",
+            ]
+        );
+    }
+
+    #[test]
     fn resize_observer_changes_box_and_reports_integral_device_pixels() {
         let mut browser = Browser::new(bundle(
             r#"<div style="width: 50px; height: 10px; border: 1px solid"></div><script>
@@ -16075,7 +16123,7 @@ r.join('|')"#
             .navigate("https://app.ceri.invalid/")
             .expect("observer page should load");
         for (step, expected) in [
-            ("", "far=50,hidden:false,far:false"),
+            ("", "hidden=0,far=50,hidden:false,far:false"),
             ("", ""),
             (
                 "sizes.observe(get('near')); seen.observe(get('near'))",

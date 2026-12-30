@@ -545,6 +545,11 @@ impl Anchoring {
     const UNDER_CELLS: u8 = 16;
     // layout containment, under which the box has no baseline for others to stand on
     const NO_BASELINE: u8 = 32;
+    const PAINT_ROOT: u8 = 64;
+
+    fn with_pins(self, pins: Self) -> Self {
+        Self((self.0 & !(Self::PINNED_X | Self::PINNED_Y)) | pins.0 | Self::CONTAINS_ABSOLUTE)
+    }
 
     fn without_baseline(self) -> Self {
         Self(self.0 | Self::NO_BASELINE)
@@ -7626,6 +7631,7 @@ fn collect_prose_runs(
 // where a node's box sits in the viewport, as script geometry reads it
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BoxGeometry {
+    pub(crate) pixel_origin: (f32, f32),
     // the border box
     pub(crate) rect: Rect,
     // the box around the border box once the transforms on it and above it have moved it,
@@ -7669,6 +7675,7 @@ impl BoxGeometry {
     // what is drawn at a rectangle without a box of its own, such as a run of text
     fn drawn(rect: Rect, place: &Place, zoom: f32) -> Self {
         Self {
+            pixel_origin: place.pixel_origin,
             rect,
             client: transformed_client_rect(rect, place.transform),
             transform: place.transform,
@@ -7720,6 +7727,7 @@ impl BoxGeometry {
         Self {
             rect: rect(self.rect),
             client: rect(self.client),
+            pixel_origin: (self.pixel_origin.0 / zoom, self.pixel_origin.1 / zoom),
             border: edges(self.border),
             client_insets: (self.client_insets.0 / zoom, self.client_insets.1 / zoom),
             scrollport: rect(self.scrollport),
@@ -7742,6 +7750,7 @@ impl BoxGeometry {
 // and the blocks absolute and fixed boxes sit in
 #[derive(Clone, Copy)]
 struct Place {
+    pixel_origin: (f32, f32),
     offset: (f32, f32),
     moved: (f32, f32),
     absolute_moved: (f32, f32),
@@ -7843,6 +7852,7 @@ impl LayoutDocument {
 
     fn place(&self) -> Place {
         Place {
+            pixel_origin: (0.0, 0.0),
             offset: (0.0, 0.0),
             moved: (0.0, 0.0),
             absolute_moved: (0.0, 0.0),
@@ -9467,7 +9477,7 @@ fn resolve_deferred_abspos(
                 })
             {
                 let mut rebuilt_box = Rc::try_unwrap(rebuilt).unwrap_or_else(|rc| (*rc).clone());
-                rebuilt_box.anchoring = Anchoring::pinned(&style).with_contains_absolute(true);
+                rebuilt_box.anchoring = rebuilt_box.anchoring.with_pins(Anchoring::pinned(&style));
                 let [pinned_x, pinned_y] = rebuilt_box.anchoring.pinned_axes();
                 let dx = if pinned_x {
                     -shift.0
@@ -9600,7 +9610,7 @@ fn append_positioned_nodes_with_static(
             } else {
                 Anchoring::pinned(&style)
             };
-            let anchoring = pinned.with_contains_absolute(true);
+            let anchoring = layout.anchoring.with_pins(pinned);
             if layout.anchoring != anchoring {
                 Rc::make_mut(&mut layout).anchoring = anchoring;
             }
@@ -9709,9 +9719,22 @@ fn walk_boxes(
         _ => above.moved,
     };
     let translated = layout.translated();
+    let moved = (carried.0 + translated.0, carried.1 + translated.1);
+    let pixel_origin = if layout.anchoring.0 & Anchoring::PAINT_ROOT != 0
+        || layout.text_layer == crate::css::TextLayer::Moving
+        || layout
+            .transform
+            .as_ref()
+            .is_some_and(|t| t.translation().is_none())
+    {
+        (own.x - moved.0, own.y - moved.1)
+    } else {
+        above.pixel_origin
+    };
     let place = Place {
+        pixel_origin,
         offset,
-        moved: (carried.0 + translated.0, carried.1 + translated.1),
+        moved,
         transform,
         ..above
     };
@@ -9721,6 +9744,7 @@ fn walk_boxes(
         found(
             layout.node,
             BoxGeometry {
+                pixel_origin: (pixel_origin.0 + moved.0, pixel_origin.1 + moved.1),
                 rect: own,
                 client: transformed_client_rect(own, transform),
                 transform,
@@ -9834,6 +9858,7 @@ fn find_pseudo_box(
     if layout.node == target && layout.tag == tag {
         let own = translate_rect(layout.rect, offset);
         return Some(BoxGeometry {
+            pixel_origin: (0.0, 0.0),
             rect: own,
             client: own,
             transform: None,
@@ -12955,6 +12980,9 @@ fn layout_element_fresh_with_style(
     layout.anchoring = layout
         .anchoring
         .with_contains_absolute(!passes_containing_block(style));
+    if style.contain.clips() {
+        layout.anchoring.0 |= Anchoring::PAINT_ROOT;
+    }
     Some(layout)
 }
 
