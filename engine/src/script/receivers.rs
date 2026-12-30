@@ -26,6 +26,7 @@ impl Native {
         use super::navigator_apis::NavFunction as Nav;
         use super::perf_observers::ObserverMember as Observer;
         use super::streams::StreamFunction as Stream;
+        #[cfg(feature = "webgpu")]
         use super::webgpu::WebGpuMember as Gpu;
         use Receiver::{Inherits, Only};
         Some(match self {
@@ -80,6 +81,7 @@ impl Native {
             Self::Highlight(super::highlights::HighlightMember::FromPoint) => {
                 Only(|realm| Some(&realm.highlights.registry))
             }
+            #[cfg(feature = "webgpu")]
             Self::WebGpu(Gpu::GpuRequestAdapter | Gpu::GpuGetPreferredCanvasFormat) => {
                 Only(|realm| Some(&realm.webgpu.gpu_instance))
             }
@@ -139,8 +141,9 @@ impl Native {
         match self {
             Self::Font(Font::Ready | Font::SetLoad)
             | Self::Window(Window::OrientationLock)
-            | Self::FileSystem(super::filesystem::FileMember::Root)
-            | Self::WebGpu(super::webgpu::WebGpuMember::GpuRequestAdapter) => true,
+            | Self::FileSystem(super::filesystem::FileMember::Root) => true,
+            #[cfg(feature = "webgpu")]
+            Self::WebGpu(super::webgpu::WebGpuMember::GpuRequestAdapter) => true,
             Self::Nav(function) => !matches!(
                 **function,
                 Nav::HasBeenActive
