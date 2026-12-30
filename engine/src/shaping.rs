@@ -567,7 +567,10 @@ impl ScriptHint {
             if c.is_ascii() {
                 continue;
             }
-            if joining_type(c).is_some() {
+            if joins_letters(c)
+                || matches!(c, '\u{0600}'..='\u{06ff}')
+                    && crate::bidi::bidi_class(c) == crate::bidi::BidiClass::AL
+            {
                 return (Self::Arabic, true);
             }
             let u = u32::from(c);
@@ -1299,10 +1302,32 @@ impl<'a> Shaper<'a> {
             .iter()
             .any(|c| c.is_ascii())
             .then(|| self.face.ascii_metrics());
-        let mut glyphs = characters
-            .iter()
-            .enumerate()
-            .map(|(cluster, &character)| Glyph {
+        let (script, arabic) = ScriptHint::detect(characters);
+        let mut glyphs = Vec::<Glyph>::with_capacity(characters.len());
+        let mut starter = None::<(usize, char)>;
+        let mut last_class = 0;
+        let mut has_controls = false;
+        let mut has_spaces = false;
+        for (cluster, &character) in characters.iter().enumerate() {
+            if !character.is_ascii() {
+                has_controls |= hidden_character(character);
+                has_spaces |= character.is_whitespace();
+            }
+            let class = crate::unicode::combining_class(character);
+            if class == 0 {
+                starter = Some((glyphs.len(), character));
+            } else if !script.is_indic()
+                && last_class < class
+                && let Some((index, first)) = starter
+                && let Some(composite) = crate::unicode::compose_pair(first, character)
+                && self.face.has_glyph(composite)
+            {
+                glyphs[index].id = self.face.glyph_for(composite);
+                starter = Some((index, composite));
+                continue;
+            }
+            last_class = class;
+            glyphs.push(Glyph {
                 id: match ascii {
                     Some(metrics) if character.is_ascii() => metrics.glyphs[character as usize],
                     _ => self.face.glyph_for(character),
@@ -1315,9 +1340,8 @@ impl<'a> Shaper<'a> {
                 indic_cat: IndicCat::Other,
                 indic_pos: IndicPos::Start,
                 indic_mask: 0,
-            })
-            .collect::<Vec<_>>();
-        let (script, arabic) = ScriptHint::detect(characters);
+            });
+        }
         if arabic {
             assign_forms(characters, &mut glyphs);
         }
@@ -1367,6 +1391,11 @@ impl<'a> Shaper<'a> {
             }
             run_set
         };
+        if has_controls && !script.is_indic() {
+            glyphs.retain(|g| {
+                characters[g.cluster] != '\u{200d}' || g.id != self.face.glyph_for('\u{200d}')
+            });
+        }
         let mut shaped = glyphs
             .iter()
             .map(|glyph| {
@@ -1389,8 +1418,52 @@ impl<'a> Shaper<'a> {
                 }
             })
             .collect::<Vec<_>>();
-        self.apply_gpos(&mut shaped, &glyphs, &plan, run_set);
+        if has_controls {
+            for glyph in &mut shaped {
+                let ch = characters[glyph.cluster];
+                if hidden_character(ch) && glyph.glyph == self.face.glyph_for(ch) {
+                    glyph.glyph = self.face.glyph_for('\u{200b}');
+                    glyph.advance = 0.0;
+                }
+            }
+        }
+        self.apply_gpos(&mut shaped, &glyphs, &plan, run_set, !script.is_indic());
+        // substituting a blank before positioning can kern the characters on either side
+        if has_controls || has_spaces {
+            for glyph in &mut shaped {
+                let ch = characters[glyph.cluster];
+                if has_controls
+                    && hidden_character(ch)
+                    && glyph.glyph == self.face.glyph_for('\u{200b}')
+                {
+                    glyph.glyph = self.face.glyph_for(' ');
+                    glyph.advance = 0.0;
+                } else if has_spaces && glyph.glyph == 0 && ch.is_whitespace() {
+                    glyph.glyph = self.face.glyph_for(' ');
+                    glyph.advance = self.missing_space(ch);
+                }
+            }
+        }
         shaped
+    }
+
+    fn missing_space(&self, ch: char) -> f32 {
+        let em = self.face.units_per_em();
+        let width = |c| self.face.advance_units(self.face.glyph_for(c));
+        match ch {
+            '\u{2000}' | '\u{2002}' => em / 2.0,
+            '\u{2001}' | '\u{2003}' | '\u{3000}' => em,
+            '\u{2004}' => em / 3.0,
+            '\u{2005}' => em / 4.0,
+            '\u{2006}' => em / 6.0,
+            '\u{2007}' => width('0'),
+            '\u{2008}' => width('.'),
+            '\u{2009}' => em / 5.0,
+            '\u{200a}' => em / 16.0,
+            '\u{205f}' => em * 4.0 / 18.0,
+            '\u{202f}' => width(' ') * 0.5,
+            _ => width(' '),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2587,9 +2660,19 @@ impl<'a> Shaper<'a> {
         meta: &[Glyph],
         plan: &ShapingPlan,
         precomputed_set: Option<RunGlyphSet>,
+        zero_marks: bool,
     ) {
         let data = self.data;
         let len = glyphs.len();
+        let clear_marks = |glyphs: &mut [ShapedGlyph]| {
+            if zero_marks && plan.gdef.glyph_classes.is_some() {
+                for glyph in glyphs {
+                    if plan.gdef.is_mark(data, glyph.glyph) {
+                        glyph.advance = 0.0;
+                    }
+                }
+            }
+        };
         if plan.gpos_lookups.is_empty() {
             if let Some(kern) = plan.legacy_kern {
                 for index in 0..len.saturating_sub(1) {
@@ -2597,6 +2680,7 @@ impl<'a> Shaper<'a> {
                         legacy_kern(data, kern, glyphs[index].glyph, glyphs[index + 1].glyph);
                 }
             }
+            clear_marks(glyphs);
             return;
         }
         let gdef = &plan.gdef;
@@ -2824,6 +2908,9 @@ impl<'a> Shaper<'a> {
             }
         }
 
+        if run_set.has_marks {
+            clear_marks(glyphs);
+        }
         if !any_attached && !any_placed {
             return;
         }
@@ -3214,6 +3301,10 @@ fn legacy_kern(data: &[u8], table: usize, first: u16, second: u16) -> f32 {
         None
     };
     lookup().unwrap_or(0.0)
+}
+
+pub(crate) fn hidden_character(ch: char) -> bool {
+    matches!(ch,'\u{ad}'|'\u{34f}'|'\u{61c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
 }
 
 pub(crate) fn joins_letters(ch: char) -> bool {
@@ -3713,6 +3804,41 @@ mod tests {
             lookup_subtables(&table, 0, 0, 9),
             Some((2, 0, vec![24 + 256, 32 + 512]))
         );
+    }
+
+    #[test]
+    fn composed_letters_keep_the_first_source_index_and_the_faces_metrics() {
+        let chars = [
+            (32, 5),
+            (b'A' as u16, 1),
+            (b'j' as u16, 4),
+            (0x00c1, 3),
+            (0x0301, 2),
+        ];
+        let face = build_test_font(
+            &chars,
+            &[500, 600, 250, 650, 300, 150],
+            Some(build_gdef_classes(&[0, 1, 3, 1, 1, 1])),
+            None,
+            None,
+        );
+        let shaper = Shaper::new(&face);
+        let word = shaper.shape(&['A', '\u{301}', 'j', '\u{301}', '\u{3000}'], &[]);
+        assert_eq!(
+            word.iter()
+                .map(|g| (g.glyph, g.cluster, g.advance))
+                .collect::<Vec<_>>(),
+            [
+                (3, 0, 650.0),
+                (4, 2, 300.0),
+                (2, 3, 0.0),
+                (5, 4, face.units_per_em())
+            ]
+        );
+        assert!(matches!(
+            ScriptHint::detect(&['j', '\u{301}']),
+            (ScriptHint::Latin, false)
+        ));
     }
 
     #[test]

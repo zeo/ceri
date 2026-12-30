@@ -149,7 +149,7 @@ fn compose(characters: &mut Vec<char>) {
     *characters = output;
 }
 
-fn compose_pair(first: char, second: char) -> Option<char> {
+pub(crate) fn compose_pair(first: char, second: char) -> Option<char> {
     let (first, second) = (u32::from(first), u32::from(second));
     if (L_BASE..L_BASE + L_COUNT).contains(&first) && (V_BASE..V_BASE + V_COUNT).contains(&second) {
         let index = (first - L_BASE) * N_COUNT + (second - V_BASE) * T_COUNT;

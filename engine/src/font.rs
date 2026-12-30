@@ -1413,14 +1413,7 @@ impl ShapedRun {
         self.width += part.width;
     }
 
-    fn add_spacing(
-        &mut self,
-        first: usize,
-        base: usize,
-        text: &str,
-        options: LineOptions,
-        split: bool,
-    ) {
+    fn add_spacing(&mut self, first: usize, base: usize, text: &str, options: LineOptions) {
         let glyphs = &mut self.glyphs[first..];
         let mut before = Vec::with_capacity(text.len() + 1);
         let mut start = 0;
@@ -1429,12 +1422,17 @@ impl ShapedRun {
             let piece = &text[start..end];
             before.extend(piece.chars().map(|_| added));
             let ch = piece.chars().next().unwrap();
-            if !matches!(ch, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
+            if !crate::shaping::hidden_character(ch)
+                && ch != '\u{202f}'
+                && !crate::color_glyph::is_variation_selector(ch)
                 && !crate::shaping::joins_letters(ch)
             {
                 added += options.letter_spacing;
             }
-            if ch == '\u{a0}' || (!split && ch == ' ') {
+            if matches!(
+                ch,
+                ' ' | '\u{a0}' | '\u{1361}' | '\u{10100}' | '\u{10101}' | '\u{1039f}' | '\u{1091f}'
+            ) {
                 added += options.word_spacing;
             }
             start = end;
@@ -2807,7 +2805,7 @@ impl FontSet {
                 let previous = line.width;
                 line.extend(&run, start);
                 if spaced {
-                    line.add_spacing(first, start, part, options, false);
+                    line.add_spacing(first, start, part, options);
                 }
                 runs.push(level);
                 pieces.push((first..line.glyphs.len(), previous, line.width - previous));
@@ -2851,7 +2849,7 @@ impl FontSet {
                 line.extend(&shape(text), 0);
             }
             if spaced {
-                line.add_spacing(0, 0, text, options, split);
+                line.add_spacing(0, 0, text, options);
             }
         }
         Rc::new(line)
@@ -3363,7 +3361,7 @@ impl FontSet {
                 return Some(ChosenFace::new(&face, style, entry.used_for));
             }
         }
-        if !character.is_whitespace()
+        if (!character.is_whitespace() || character == '\u{1680}')
             && !character.is_control()
             && let Some(face) = self.fallback(character, style)
         {
